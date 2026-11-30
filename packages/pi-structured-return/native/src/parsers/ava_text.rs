@@ -86,7 +86,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     }
     let marker_re = Regex::new(r"^\s*✘\s+\[fail\]:\s+(.+?)(?:\s+Error thrown in test)?$").unwrap();
     let separator_re = Regex::new(r"^\s*─\s*$").unwrap();
-    let lines: Vec<_> = output.split('\n').collect();
+    let lines: Vec<_> = output.lines().collect();
     let names: Vec<_> = lines
         .iter()
         .filter_map(|line| marker_re.captures(line).map(|m| m[1].to_owned()))

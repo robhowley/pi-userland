@@ -263,11 +263,15 @@ export function formatResult(result: ParsedResult): string {
 
 /** Resolve and glob-expand artifact paths. Patterns that match nothing are kept as-is (parser handles missing files). */
 export function expandArtifactPaths(raw: string[], cwd: string): string[] {
-  return raw.flatMap((p) => {
-    const resolved = path.isAbsolute(p) ? p : path.join(cwd, p);
-    const expanded = globSync(resolved);
-    return expanded.length > 0 ? expanded.sort() : [resolved];
-  });
+  return [
+    ...new Set(
+      raw.flatMap((p) => {
+        const resolved = path.isAbsolute(p) ? p : path.join(cwd, p);
+        const expanded = globSync(resolved);
+        return expanded.length > 0 ? expanded.sort() : [resolved];
+      }),
+    ),
+  ];
 }
 
 export function stripCdPrefix(command: string): string {

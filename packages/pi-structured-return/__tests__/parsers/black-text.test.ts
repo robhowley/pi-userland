@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
 import parser from "../../extensions/structured-return/parsers/black-text";
+import { nativeParse } from "../native-parity-helper";
 import type { RunContext } from "../../extensions/structured-return/types";
 
 function makeCtx(stdout: string, stderr = "", cwd = "/project"): RunContext {
@@ -52,8 +53,10 @@ Oh no! 💥 💔 💥
     const stderr = `error: cannot format /project/bad.py: Cannot parse: 1:0: 
 Oh no! 💥 💔 💥
 1 file would fail to reformat.`;
-    const result = await parser.parse(makeCtx("", stderr));
+    // R107 intentionally corrects the frozen parser's reformat-only summary.
+    const result = await nativeParse('black-text', makeCtx("", stderr));
     expect(result.status).toBe("fail");
+    expect(result.summary).toBe("1 file failed to format");
     expect(result.failures).toHaveLength(1);
     expect(result.failures![0].file).toBe("bad.py");
     expect(result.failures![0].message).toContain("Cannot parse");

@@ -21,7 +21,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let failure_re = Regex::new(r"^(.+?)\s+\[(.+):([0-9]+)\]:$").unwrap();
     let error_re = Regex::new(r"^(.+):$").unwrap();
     let backtrace_re = Regex::new(r"^\s+(.+\.rb):([0-9]+):").unwrap();
-    let lines: Vec<_> = output.split('\n').collect();
+    let lines: Vec<_> = output.lines().collect();
     let mut i = 0;
     let mut failures = Vec::new();
     while i < lines.len() {

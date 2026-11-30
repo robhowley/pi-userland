@@ -26,6 +26,10 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         Some(v) => required_array(Some(v), "results")?,
         None => &[],
     };
+    let scan_errors = match report.get("errors").filter(|v| !v.is_null()) {
+        Some(v) => required_array(Some(v), "errors")?,
+        None => &[],
+    };
     let mut failures = Vec::new();
     let mut severities: HashMap<String, usize> = HashMap::new();
     for item in items {
@@ -65,6 +69,17 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 .map(|n| format!("{n} {s}"))
         })
         .collect();
+    for error in scan_errors {
+        let file = relative_input(
+            &ctx.cwd,
+            required_string(error.get("filename"), "filename")?,
+        );
+        failures.push(json!({
+            "id": format!("{file}:scan-error"),
+            "file": file,
+            "message": required_string(error.get("reason"), "reason")?,
+        }));
+    }
     let summary = if items.is_empty() {
         "no security issues".into()
     } else {
@@ -75,9 +90,29 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             parts.join(", ")
         )
     };
+    let summary = if scan_errors.is_empty() {
+        summary
+    } else {
+        let errors = format!(
+            "{} scan error{}",
+            scan_errors.len(),
+            if scan_errors.len() == 1 { "" } else { "s" }
+        );
+        if items.is_empty() {
+            errors
+        } else {
+            format!("{summary}; {errors}")
+        }
+    };
     Ok(result(
         "bandit",
-        if failures.is_empty() { "pass" } else { "fail" },
+        if !scan_errors.is_empty() {
+            "error"
+        } else if failures.is_empty() {
+            "pass"
+        } else {
+            "fail"
+        },
         summary,
         failures,
         ctx,

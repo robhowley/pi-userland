@@ -5,9 +5,9 @@ use crate::common::{read_file, result, trim, Context};
 use serde_json::{json, Map, Value};
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
-    // Preserve the baseline stderr-first concatenation, including mixed-stream parse errors.
-    let source = read_file(&ctx.stderr_path)? + &read_file(&ctx.stdout_path)?;
-    if trim(&source).is_empty() {
+    let stderr = read_file(&ctx.stderr_path)?;
+    let stdout = read_file(&ctx.stdout_path)?;
+    if trim(&stderr).is_empty() && trim(&stdout).is_empty() {
         return Ok(result(
             "htmlhint",
             "pass",
@@ -16,9 +16,14 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             ctx,
         ));
     }
-    let report: Value = match super::json_support::parse_json(trim(&source)) {
-        Ok(v) => v,
-        Err(_) => return Ok(parse_error("htmlhint", ctx)),
+    // Report JSON can be on either stream. Keep stderr precedence without
+    // letting chatter on the other stream invalidate a complete report.
+    let report = [&stderr, &stdout]
+        .into_iter()
+        .filter_map(|source| super::json_support::parse_json(trim(source)).ok())
+        .find(Value::is_array);
+    let Some(report) = report else {
+        return Ok(parse_error("htmlhint", ctx));
     };
     let mut failures = Vec::new();
     for entry in required_array(Some(&report), "htmlhint files")? {

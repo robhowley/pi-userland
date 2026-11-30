@@ -4,7 +4,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
-    let combined = read_file(&ctx.stdout_path)? + &read_file(&ctx.stderr_path)?;
+    let combined = read_file(&ctx.stdout_path)? + "\n" + &read_file(&ctx.stderr_path)?;
     if combined.trim().is_empty() {
         return Ok(result(
             "node:test",

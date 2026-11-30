@@ -10,7 +10,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let summary_pattern = regex(r"^(\d+) errors? generated");
     let mut failures = Vec::new();
     let mut summary_line = String::new();
-    for line in trim(&stderr).split('\n') {
+    for line in trim(&stderr).lines() {
         if let Some(m) = issue.captures(line) {
             let file = node_relative(&ctx.cwd, &m[1])?;
             let mut failure = json!({"id":format!("{file}:{}",&m[2]),"file":file,"line":number(&m[2]),"message":&m[4]});

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
     let stderr = read_file(&ctx.stderr_path)?;
-    let lines: Vec<_> = trim(&stderr).split('\n').collect();
+    let lines: Vec<_> = trim(&stderr).lines().collect();
     let issue = regex(r"^(.+?):(\d+): error: (.+)$");
     let driver_issue = regex(r"^(?:javac: )?error: (.+)$");
     let symbol = regex(r"^\s+symbol:\s+(.+)$");

@@ -5,12 +5,15 @@ use serde_json::{json, Value};
 pub fn parse(ctx: &Context) -> Result<Value, String> {
     let combined = read_file(&ctx.stdout_path)? + "\n" + &read_file(&ctx.stderr_path)?;
     let warning = regex(r"^\[warn\] (.+)$");
+    let footer = regex(
+        r"^Code style issues found in (?:the above file|\d+ files)\. Run Prettier with --write to fix\.$",
+    );
     let mut failures = Vec::new();
-    for line in trim(&combined).split('\n') {
+    for line in trim(&combined).lines() {
         let Some(m) = warning.captures(line) else {
             continue;
         };
-        if m[1].starts_with("Code style issues") || m[1].starts_with("Run Prettier") {
+        if footer.is_match(&m[1]) || &m[1] == "Run Prettier with --write to fix." {
             continue;
         }
         let file = node_relative(&ctx.cwd, &m[1])?;

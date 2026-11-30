@@ -9,7 +9,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let driver_issue = regex(r"^(?:(?:swiftc|<unknown>:0):\s*)?error:\s+(.+)$");
     let mut seen = HashSet::new();
     let mut failures = Vec::new();
-    for line in trim(&stderr).split('\n') {
+    for line in trim(&stderr).lines() {
         if let Some(m) = driver_issue.captures(line) {
             if seen.insert(m[1].to_owned()) {
                 failures.push(json!({"id":&m[1],"message":&m[1]}));

@@ -127,7 +127,6 @@ fn start(
 /// cases are discarded as soon as their closing tag is seen.
 pub fn parse_xml(source: &str) -> Result<Node, String> {
     let mut reader = Reader::from_str(source);
-    reader.config_mut().check_end_names = false;
     let mut stack = vec![Node::default()];
     let mut entities = BTreeMap::new();
     let mut remaining = MAX_ENTITY_EXPANSION;
@@ -162,9 +161,8 @@ pub fn parse_xml(source: &str) -> Result<Node, String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    while stack.len() > 1 {
-        let node = stack.pop().unwrap();
-        append_node(stack.last_mut().unwrap(), node);
+    if stack.len() != 1 {
+        return Err("XML ended before all elements were closed".into());
     }
     Ok(stack.pop().unwrap())
 }
@@ -172,6 +170,20 @@ pub fn parse_xml(source: &str) -> Result<Node, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_unclosed_and_mismatched_elements() {
+        for xml in [
+            "<root><child>",
+            "<root><child/>",
+            "<root><child></root></child>",
+            "<root></other>",
+            "</root>",
+        ] {
+            assert!(parse_xml(xml).is_err(), "{xml}");
+        }
+        assert!(parse_xml("<root><child/></root>").is_ok());
+    }
 
     #[test]
     fn entities_are_literal_and_do_not_apply_in_cdata() {

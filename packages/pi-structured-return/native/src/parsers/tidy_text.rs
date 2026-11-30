@@ -6,21 +6,24 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let stderr = read_file(&ctx.stderr_path)?;
     let issue = regex(r"^line (\d+) column \d+ - (Warning|Error): (.+)$");
     let summary_pattern = regex(r"^(\d+) warnings?, (\d+) errors? were found");
-    let file = ctx
+    let modern_summary = regex(r"^Tidy found \d+ warnings? and \d+ errors?[!.]?$");
+    let files: Vec<_> = ctx
         .argv
         .iter()
-        .filter(|arg| !arg.starts_with('-') && *arg != "tidy")
-        .last()
+        .skip(1)
+        .filter(|arg| !arg.starts_with('-'))
         .map(String::as_str)
-        .unwrap_or("input");
+        .collect();
+    let mut file_index = 0;
     let mut failures = Vec::new();
     let mut warnings = 0_f64;
     let mut errors = 0_f64;
     let mut observed_warnings = 0_f64;
     let mut observed_errors = 0_f64;
     let mut has_summary = false;
-    for line in trim(&stderr).split('\n') {
+    for line in trim(&stderr).lines() {
         if let Some(m) = issue.captures(line) {
+            let file = files.get(file_index).copied().unwrap_or("input");
             if &m[2] == "Error" {
                 observed_errors += 1.0;
             } else {
@@ -34,10 +37,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             has_summary = true;
             warnings = m[1].parse().unwrap_or(f64::INFINITY);
             errors = m[2].parse().unwrap_or(f64::INFINITY);
+            file_index += 1;
+        } else if modern_summary.is_match(line) || line == "No warnings or errors were found." {
+            file_index += 1;
         }
     }
-    // SR-004: parsed diagnostics still determine the result when Tidy omits its summary.
-    if !has_summary {
+    // Classic Tidy's error totals can carry over to later files. Count the
+    // diagnostic records in a multi-file run, not the last or summed totals.
+    // Preserve the single-file summary override and missing-summary fallback.
+    if files.len() > 1 || !has_summary {
         warnings = observed_warnings;
         errors = observed_errors;
     }

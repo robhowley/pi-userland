@@ -33,25 +33,18 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         ctx.artifact_paths.iter().map(String::as_str).collect()
     };
     let mut failures = Vec::new();
+    let mut invalid_report = false;
     let (mut errors, mut warnings, mut info) = (0, 0, 0);
     for source in sources {
-        let xml = read_file(source)?;
-        if xml.trim().is_empty() {
-            continue;
-        }
-        let doc = match parse_xml(&xml) {
+        let doc = match read_file(source).and_then(|xml| parse_xml(&xml)) {
             Ok(doc) => doc,
             Err(_) => {
-                return Ok(result(
-                    "checkstyle",
-                    "error",
-                    "failed to parse checkstyle XML output",
-                    Vec::new(),
-                    ctx,
-                ))
+                invalid_report = true;
+                continue;
             }
         };
         let Some(report) = doc.child("checkstyle") else {
+            invalid_report = true;
             continue;
         };
         for file in report.children_named("file") {
@@ -110,6 +103,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 failures.push(Value::Object(out));
             }
         }
+    }
+    if invalid_report {
+        return Ok(result(
+            "checkstyle",
+            "error",
+            "failed to parse checkstyle XML output",
+            failures,
+            ctx,
+        ));
     }
     let status = if errors > 0 || warnings > 0 {
         "fail"

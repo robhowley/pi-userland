@@ -15,7 +15,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         .unwrap_or("input");
     let mut line_number = None;
     let mut message = String::new();
-    for line in trim(&combined).split('\n') {
+    for line in trim(&combined).lines() {
         if let Some(m) = header.captures(line) {
             line_number = Some(number(&m[1]));
             continue;
