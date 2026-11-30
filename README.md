@@ -34,6 +34,10 @@ pi install npm:@robhowley/[name-of-package]
 pi install git:github.com/robhowley/pi-userland
 ```
 
+The Git bundle does not include Structured Return's native helper. Before loading that extension, build it in the installed checkout with Rust 1.88.0 via rustup and the host target (Linux also needs `musl-gcc`). Follow the [source build instructions](packages/pi-structured-return/README.md#building-and-publishing). Git installation does not build it automatically, and there is no TypeScript runtime fallback.
+
+For prebuilt helpers without Rust, install `pi install npm:@robhowley/pi-structured-return` individually instead of the Git bundle.
+
 ## Development
 
 ### Setup

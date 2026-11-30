@@ -200,7 +200,7 @@ Evaluated for structured parsing but raw output is already compact enough that a
 
 1. The agent runs commands through `structured_return` when it would reduce noise and token usage.
 2. Full output is captured and stored as a log.
-3. A parser converts noisy CLI output into a compact structured result. If no parser matches, the last 200 lines and the log path are returned as a fallback.
+3. A parser converts noisy CLI output into a compact structured result. If no parser matches, a successful command returns only `command completed; no parser matched`, with the log path in tool details. An unsuccessful unmatched command returns the last 200 log lines and the log path in the text.
 4. The agent receives the structured result in context — signal only, no noise.
 5. The full log is always available on disk for both the agent and humans to inspect.
 6. Run `/sr-stats` to see how many tokens structured-return has saved — for the current session, the current working directory, and lifetime across all sessions.
@@ -289,4 +289,4 @@ Every parser returns the same shape. The model always knows where to look.
 | `cwd`      | `string`                                  | Working directory — anchor for resolving relative paths in failures |
 | `failures` | `{ id, file?, line?, message?, rule? }[]` | Per-failure details with relative file paths                        |
 | `logPath`  | `string`                                  | Path to full stdout+stderr log                                      |
-| `rawTail`  | `string?`                                 | Last 200 lines of log, included on fallback when no parser matched  |
+| `rawTail`  | `string?`                                 | Last 200 log lines on unmatched errors, not successful unmatched commands  |

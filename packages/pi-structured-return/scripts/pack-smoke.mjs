@@ -94,13 +94,17 @@ assert.match(result.content[0].text, /no lint errors/);
 assert.equal(result.details.exitCode, 0);
 assert.equal(result.details.rawBytes, 2);
 fs.mkdirSync('.pi', {recursive:true});
-fs.writeFileSync('.pi/custom.mjs', "import fs from 'node:fs'; export default {id:'custom',parse(ctx){return {tool:'custom',status:'pass',summary:fs.readFileSync(ctx.stdoutPath,'utf8')}}}");
-fs.writeFileSync('.pi/structured-return.json', JSON.stringify({parsers:[{id:'custom',module:'custom.mjs'}]}));
-const custom = await tool.execute('custom', {command:'printf custom-output',parseAs:'custom'}, undefined, undefined, ctx);
-assert.match(custom.content[0].text, /custom-output/);
+fs.writeFileSync('.pi/custom.mjs', "import fs from 'node:fs'; export default {id:'custom',parse(ctx){return {tool:'custom',status:'pass',summary:'PARSER_ONLY_TRANSFORM: '+fs.readFileSync(ctx.stdoutPath,'utf8').toUpperCase()}}}");
+fs.writeFileSync('.pi/structured-return.json', JSON.stringify({parsers:[{id:'custom',match:{argvIncludes:['custom-output']},module:'custom.mjs'}]}));
+const custom = await tool.execute('custom', {command:'printf custom-output'}, undefined, undefined, ctx);
+assert.equal(custom.details.parser, 'custom');
+assert.equal(custom.details.exitCode, 0);
+assert.match(custom.content[0].text, /PARSER_ONLY_TRANSFORM: CUSTOM-OUTPUT/);
 console.log('Packed native runner, built-in/custom parsers and commands passed without Cargo.');
 `,
   );
+  const home = path.join(temp, 'home');
+  mkdirSync(home);
   execFileSync(process.execPath, [script], {
     cwd: temp,
     stdio: 'inherit',
@@ -108,9 +112,17 @@ console.log('Packed native runner, built-in/custom parsers and commands passed w
       ...process.env,
       PATH: '/no-cargo-or-other-tools',
       STRUCTURED_RETURN_NATIVE: '',
-      PI_STRUCTURED_RETURN_LOG_DIR: path.join(temp, 'logs'),
+      HOME: home,
     },
   });
+  const stats = readFileSync(path.join(home, '.pi/structured-return-stats.000.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    stats.map((entry) => entry.parser),
+    ['eslint-json', 'custom'],
+  );
   const probe = JSON.parse(
     execFileSync(
       path.join(consumer, 'native/bin', host, 'structured-return-native'),

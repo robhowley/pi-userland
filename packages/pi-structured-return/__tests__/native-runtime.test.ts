@@ -118,6 +118,32 @@ it('expands JUnit artifact globs after the command creates its reports', async (
   expect(result.content[0].text).toContain('bad total');
 });
 
+it.each([0, 7])(
+  'unmatched exit %s preserves logs and only shows a tail on error',
+  async (exitCode) => {
+    const cwd = temporary();
+    const command = `printf 'fallback-%s' output; exit ${exitCode}`;
+    const result = await tool().execute(
+      'fallback',
+      { command },
+      undefined,
+      undefined,
+      context(cwd),
+    );
+    expect(result.details).toMatchObject({ parser: 'tail-fallback', exitCode });
+    expect(fs.readFileSync(String(result.details.logPath), 'utf8')).toBe('fallback-output');
+    if (exitCode === 0) {
+      expect(result.content[0].text).toBe(
+        `${command} → cwd: ${fs.realpathSync.native(cwd)}\ncommand completed; no parser matched`,
+      );
+    } else {
+      expect(result.content[0].text).toContain('no parser matched; returning tail + log path');
+      expect(result.content[0].text).toContain(`log: ${result.details.logPath}`);
+      expect(result.content[0].text).toContain('fallback-output');
+    }
+  },
+);
+
 it('keeps project-local JavaScript parser modules working with native capture', async () => {
   const cwd = temporary();
   fs.mkdirSync(path.join(cwd, '.pi/parsers'), { recursive: true });
