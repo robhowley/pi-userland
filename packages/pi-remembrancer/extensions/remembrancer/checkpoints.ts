@@ -61,7 +61,7 @@ function absoluteTimestamp(value: string | null | undefined): string | null {
   return new Date(milliseconds).toISOString();
 }
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 function schemaVersion(db: DatabaseSync): number {
   const version = Number(db.prepare('PRAGMA user_version').get()!['user_version']);
@@ -219,6 +219,13 @@ export class CheckpointStore {
         CREATE INDEX IF NOT EXISTS capture_jobs_unresolved_session_order
           ON capture_jobs(session_id, admission_order) WHERE state <> 'completed';
       `);
+      if (version < 5)
+        this.db.exec(`
+          ALTER TABLE capture_jobs ADD COLUMN snapshot_cleanup_pending INTEGER NOT NULL DEFAULT 1
+            CHECK(snapshot_cleanup_pending IN (0, 1));
+          CREATE INDEX capture_jobs_snapshot_cleanup ON capture_jobs(snapshot_cleanup_pending)
+            WHERE state = 'completed' AND snapshot_cleanup_pending = 1;
+        `);
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT`);
     } catch (error) {
       try {
@@ -563,12 +570,25 @@ export class CheckpointStore {
     });
   }
 
-  completedCaptureJobIds(owner: CaptureWorkerOwnership): string[] {
+  pendingSnapshotCleanupIds(owner: CaptureWorkerOwnership): string[] {
     owner.assertStore(this.filename);
     return this.db
-      .prepare("SELECT id FROM capture_jobs WHERE state = 'completed' ORDER BY rowid")
+      .prepare(
+        `SELECT id FROM capture_jobs
+        WHERE state = 'completed' AND snapshot_cleanup_pending = 1 ORDER BY rowid`,
+      )
       .all()
       .map((row) => row['id'] as string);
+  }
+
+  acknowledgeSnapshotCleanup(owner: CaptureWorkerOwnership, id: string): void {
+    owner.assertStore(this.filename);
+    this.db
+      .prepare(
+        `UPDATE capture_jobs SET snapshot_cleanup_pending = 0
+        WHERE id = ? AND state = 'completed'`,
+      )
+      .run(id);
   }
 
   unresolvedSnapshot(snapshot: string): boolean {
@@ -591,6 +611,12 @@ export class CheckpointStore {
       if (existing) {
         if (JSON.stringify(existing.manifest) !== JSON.stringify(manifest))
           throw Error('Handoff ID metadata conflict');
+        // A replay can restore the snapshot after an earlier cleanup. Commit the
+        // maintenance debt before its ready signal can be removed again.
+        if (existing.state === 'completed')
+          this.db
+            .prepare('UPDATE capture_jobs SET snapshot_cleanup_pending = 1 WHERE id = ?')
+            .run(manifest.id);
         return existing;
       }
       // Publication sequences belong to one durable inbox, not the importer or

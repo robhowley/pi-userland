@@ -78,7 +78,7 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
   let store: CheckpointStore | undefined;
   const seenSignals = new Set<string>();
   const blockedSignals = new Set<string>();
-  const cleaned = new Set<string>();
+  const attemptedCleanup = new Set<string>();
   const diagnose = async (message: string) => {
     try {
       await appendFile(database + '.capture.log', `${new Date().toISOString()} ${message}\n`, {
@@ -96,11 +96,11 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
     } catch (error) {
       await localFailure('notice-publication', 'store', error);
     }
-    for (const id of store!.completedCaptureJobIds(owner!)) {
-      if (cleaned.has(id)) continue;
-      cleaned.add(id);
+    for (const id of store!.pendingSnapshotCleanupIds(owner!)) {
+      if (attemptedCleanup.has(id)) continue;
+      attemptedCleanup.add(id);
       try {
-        await cleanupCompletedSnapshot(store!, owner!, id);
+        if (await cleanupCompletedSnapshot(store!, owner!, id)) attemptedCleanup.delete(id);
       } catch (error) {
         await localFailure('snapshot-cleanup', id, error);
       }

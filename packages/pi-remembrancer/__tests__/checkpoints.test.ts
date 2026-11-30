@@ -159,7 +159,7 @@ it('repairs only changed legacy proposals once in every state, preserving all ot
     });
     expect(store.contextGeneration()).toBe(100 + changed);
     expect(store.proposalNotice()).toEqual({ generation: 200 + changed, pending: 4 });
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(4);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
     const repaired = sql.prepare('SELECT * FROM proposals ORDER BY rowid').all();
     store.close();
     store = new CheckpointStore(path);
@@ -219,7 +219,7 @@ it('rolls back repairs, generations, trigger replacement and migration marker on
     const repaired = new CheckpointStore(path);
     expect(repaired.proposals().map((value) => value.revision)).toEqual([8, 8]);
     expect(repaired.contextGeneration()).toBe(Number(context[0]!['generation']) + 2);
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(4);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
     const finalRows = sql.prepare('SELECT * FROM proposals ORDER BY rowid').all();
     repaired.close();
     const reopened = new CheckpointStore(path);
@@ -257,7 +257,7 @@ it('opens a current database without schema statements or a write lock, still re
     reopened?.close();
   }
   try {
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(4);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
     expect(sql.prepare('PRAGMA schema_version').get()).toEqual(schema);
     expect(sql.prepare('SELECT * FROM review_context').all()).toEqual(context);
     const store = new CheckpointStore(path);
@@ -272,7 +272,7 @@ it('opens a current database without schema statements or a write lock, still re
   }
 });
 
-it('upgrades version 3 with only queue indexes, preserving rows, triggers and generations', () => {
+it('upgrades version 3 with queue indexes and cleanup debt, preserving rows, triggers and generations', () => {
   const dir = mkdtempSync(join(tmpdir(), 'remembrancer-queue-migration-'));
   const path = join(dir, 'index.sqlite');
   const original = new CheckpointStore(path);
@@ -281,6 +281,8 @@ it('upgrades version 3 with only queue indexes, preserving rows, triggers and ge
   const sql = new DatabaseSync(path);
   sql.exec(`DROP INDEX capture_jobs_runnable_order;
     DROP INDEX capture_jobs_unresolved_session_order;
+    DROP INDEX capture_jobs_snapshot_cleanup;
+    ALTER TABLE capture_jobs DROP COLUMN snapshot_cleanup_pending;
     PRAGMA user_version = 3;`);
   sql.exec(`INSERT INTO capture_jobs
     (id, session_id, snapshot, accepted_at, admission_order, body, state, retry_eligible,
@@ -294,9 +296,11 @@ it('upgrades version 3 with only queue indexes, preserving rows, triggers and ge
   let upgraded: CheckpointStore | undefined;
   try {
     upgraded = new CheckpointStore(path);
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(4);
-    expect(sql.prepare('PRAGMA schema_version').get()!['schema_version']).toBe(schema + 2);
-    expect(sql.prepare('SELECT * FROM capture_jobs').all()).toEqual(jobs);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
+    expect(sql.prepare('PRAGMA schema_version').get()!['schema_version']).toBe(schema + 4);
+    expect(sql.prepare('SELECT * FROM capture_jobs').all()).toEqual(
+      jobs.map((job) => ({ ...job, snapshot_cleanup_pending: 1 })),
+    );
     expect(sql.prepare('SELECT * FROM review_context').all()).toEqual(context);
     expect(sql.prepare("SELECT * FROM sqlite_master WHERE type = 'trigger'").all()).toEqual(
       triggers,
@@ -310,6 +314,7 @@ it('upgrades version 3 with only queue indexes, preserving rows, triggers and ge
         .all(),
     ).toEqual([
       { name: 'capture_jobs_runnable_order' },
+      { name: 'capture_jobs_snapshot_cleanup' },
       { name: 'capture_jobs_unresolved_session_order' },
     ]);
   } finally {
@@ -391,7 +396,7 @@ it.each(['fresh', 'legacy'] as const)(
       const results = await Promise.all(children.map(({ result }) => result));
       expect(results[0]).toEqual(results[1]);
       expect(results[0]).toEqual({
-        version: 4,
+        version: 5,
         schema: sql.prepare('PRAGMA schema_version').get()!['schema_version'],
         sources: kind === 'legacy' ? [{ sessionId: 'a', file: a.file, seedSince: null }] : [],
         reviewed: kind === 'legacy' ? [{ ...a, since: null }] : [],
@@ -450,7 +455,9 @@ it('replaces persisted enrollment triggers without resetting rows or generation'
         UPDATE review_context SET generation = generation + 1 WHERE singleton = 1;
       END`);
   }
-  old.exec(`UPDATE review_context SET generation = 42 WHERE singleton = 1;
+  old.exec(`DROP INDEX capture_jobs_snapshot_cleanup;
+    ALTER TABLE capture_jobs DROP COLUMN snapshot_cleanup_pending;
+    UPDATE review_context SET generation = 42 WHERE singleton = 1;
     PRAGMA user_version = 2;`);
   old.close();
   store = new CheckpointStore(path);

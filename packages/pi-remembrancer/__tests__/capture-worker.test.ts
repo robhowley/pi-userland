@@ -1215,7 +1215,12 @@ describe.sequential('in-process drains', () => {
     const reviewed = db.reviewed();
     db.close();
     cleanup.mockRestore();
+    const repairedCleanup = vi.spyOn(handoffs, 'cleanupCompletedSnapshot');
     await runCaptureWorker({ ...f, review });
+    expect(repairedCleanup).toHaveBeenCalledTimes(1);
+    await runCaptureWorker({ ...f, review });
+    await runCaptureWorker({ ...f, review });
+    expect(repairedCleanup).toHaveBeenCalledTimes(1);
     expect(review).toHaveBeenCalledTimes(1);
     expect(existsSync(saved.manifest.snapshot)).toBe(false);
     const reopened = new CheckpointStore(f.database);

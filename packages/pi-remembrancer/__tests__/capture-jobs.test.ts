@@ -156,6 +156,84 @@ it('imports once, retains completed IDs, and safely repeats a post-commit manife
   expect(f.store.proposalNotice()).toEqual({ generation: 0, pending: 0 });
 });
 
+it('migrates version 4 completed identities to owed cleanup without changing capture effects', async () => {
+  const f = await prepared();
+  f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
+  const before = effects(f.store);
+  const job = f.store.captureJob('first');
+  f.owner.release();
+  stores.splice(stores.indexOf(f.store), 1);
+  f.store.close();
+  const sql = new DatabaseSync(f.path);
+  sql.exec(`DROP INDEX capture_jobs_snapshot_cleanup;
+    ALTER TABLE capture_jobs DROP COLUMN snapshot_cleanup_pending;
+    PRAGMA user_version = 4;`);
+  sql.close();
+  const migrated = new CheckpointStore(f.path);
+  stores.push(migrated);
+  const owner = own(migrated);
+  expect(migrated.captureJob('first')).toEqual(job);
+  expect(effects(migrated)).toEqual(before);
+  expect(migrated.pendingSnapshotCleanupIds(owner)).toEqual(['first']);
+  expect(await cleanupCompletedSnapshot(migrated, owner, 'first')).toBe(true);
+  expect(migrated.pendingSnapshotCleanupIds(owner)).toEqual([]);
+});
+
+it.each(['directory-sync', 'acknowledgement'] as const)(
+  'retries absent snapshots after %s failure without repeating completed work',
+  async (phase) => {
+    const f = await prepared();
+    f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
+    const before = effects(f.store);
+    const directory = await fsPromises.open(f.input.inbox, 'r');
+    const fault =
+      phase === 'directory-sync'
+        ? vi
+            .spyOn(Object.getPrototypeOf(directory), 'sync')
+            .mockRejectedValue(Error('injected sync failure'))
+        : vi.spyOn(f.store, 'acknowledgeSnapshotCleanup').mockImplementation(() => {
+            throw Error('crash before database acknowledgement');
+          });
+    try {
+      await expect(cleanupCompletedSnapshot(f.store, f.owner, 'first')).rejects.toThrow();
+      expect(existsSync(f.handoff.manifest.snapshot)).toBe(false);
+      expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual(['first']);
+    } finally {
+      fault.mockRestore();
+      await directory.close();
+    }
+    f.owner.release();
+    stores.splice(stores.indexOf(f.store), 1);
+    f.store.close();
+    await runCaptureWorker({ database: f.path, inbox: f.input.inbox });
+    const reopened = new CheckpointStore(f.path);
+    stores.push(reopened);
+    const owner = own(reopened);
+    expect(reopened.pendingSnapshotCleanupIds(owner)).toEqual([]);
+    expect(effects(reopened)).toEqual(before);
+    expect(reopened.captureJob('first')?.state).toBe('completed');
+  },
+);
+
+it('restores cleanup debt on completed replay, including a restored snapshot, without model replay', async () => {
+  const f = await prepared();
+  f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
+  const before = effects(f.store);
+  const bytes = readFileSync(f.handoff.manifest.snapshot);
+  expect(await cleanupCompletedSnapshot(f.store, f.owner, 'first')).toBe(true);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual([]);
+  writeFileSync(f.handoff.manifest.snapshot, bytes);
+  writeFileSync(f.handoff.ready, record(f.handoff.manifest));
+  const job = f.store.captureJob('first');
+  await importReadyHandoff(f.store, f.owner, f.handoff.ready);
+  expect(f.store.captureJob('first')).toEqual(job);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual(['first']);
+  expect(await cleanupCompletedSnapshot(f.store, f.owner, 'first')).toBe(true);
+  expect(existsSync(f.handoff.manifest.snapshot)).toBe(false);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual([]);
+  expect(effects(f.store)).toEqual(before);
+});
+
 it('uses relocated enrollment for live coverage without restoring the accepted path', async () => {
   const f = await fixture(
     'first',
@@ -209,13 +287,13 @@ it('imports physical inbox aliases without rewriting old manifest bodies', async
 
 it('enumerates completed cleanup authority only for the current owner', async () => {
   const f = await prepared();
-  expect(f.store.completedCaptureJobIds(f.owner)).toEqual([]);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual([]);
   f.store.finishCaptureJob(f.owner, f.attempt, []);
-  expect(f.store.completedCaptureJobIds(f.owner)).toEqual(['first']);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual(['first']);
   f.owner.release();
-  expect(() => f.store.completedCaptureJobIds(f.owner)).toThrow('ownership');
+  expect(() => f.store.pendingSnapshotCleanupIds(f.owner)).toThrow('ownership');
   const next = own(f.store);
-  expect(f.store.completedCaptureJobIds(next)).toEqual(['first']);
+  expect(f.store.pendingSnapshotCleanupIds(next)).toEqual(['first']);
 });
 
 it('persists classified immutable preparation failure and abandons its attempt once', async () => {
@@ -632,6 +710,7 @@ it('conservatively retains completed snapshots through ambiguous manifests and c
   mkdirSync(f.handoff.manifest.snapshot);
   await expect(cleanupCompletedSnapshot(f.store, f.owner, 'first')).rejects.toThrow();
   expect(f.store.captureJob('first')?.state).toBe('completed');
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual(['first']);
   rmSync(f.handoff.manifest.snapshot, { recursive: true });
   writeFileSync(f.handoff.manifest.snapshot, bytes);
   expect(await cleanupCompletedSnapshot(f.store, f.owner, 'first')).toBe(true);
