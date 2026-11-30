@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CaptureReview } from '../extensions/remembrancer/capture-review.js';
+import { CaptureRetryableError } from '../extensions/remembrancer/capture-jobs.js';
 import { reviewPreparedCapture } from '../extensions/remembrancer/capture.js';
 import {
   captureIsSatisfied,
@@ -171,6 +172,11 @@ const db = {
   contextGeneration: () => 0,
   proposals: (_state: unknown, offset: number, limit: number) => rows.slice(offset, offset + limit),
   proposal: (id: string) => rows.find((row) => row.id === id),
+  assertProposalRevision: (id: string, revision: number) => {
+    const row = rows.find((row) => row.id === id);
+    if (!row) throw new CaptureRetryableError('Missing proposal');
+    if (row.revision !== revision) throw new CaptureRetryableError('Stale proposal');
+  },
 } as CheckpointStore;
 function transcript(texts = ['accepted:comparison|Comparison']) {
   const file = join(dir, 'synthetic.jsonl');

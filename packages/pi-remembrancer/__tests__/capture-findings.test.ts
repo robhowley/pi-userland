@@ -131,6 +131,11 @@ beforeEach(() => {
     proposals: (_state: unknown, offset: number, limit: number) =>
       rows.slice(offset, offset + limit),
     proposal: (id: string) => rows.find((row) => row.id === id),
+    assertProposalRevision: (id: string, revision: number) => {
+      const row = rows.find((row) => row.id === id);
+      if (!row) throw new CaptureRetryableError('Missing proposal');
+      if (row.revision !== revision) throw new CaptureRetryableError('Stale proposal');
+    },
   } as CheckpointStore;
   runner.mockReset();
   scenario(({ evidence }) => ({
