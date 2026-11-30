@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -61,7 +62,7 @@ if (stdin === 'LARGE_FAIL') {
   fs.writeFileSync(2, 'y'.repeat(8192) + 'ERR_END');
   process.exit(31);
 }
-console.log(JSON.stringify({ stdin, argv: process.argv.slice(2) }));
+console.log(JSON.stringify({ stdin, argv: process.argv.slice(2), cwd: process.cwd() }));
 `,
   { mode: 0o755 },
 );
@@ -108,10 +109,10 @@ const gate = () => {
 };
 const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-async function worker(ready) {
+async function worker(ready, env = {}) {
   const child = fork(join(import.meta.dirname, 'process-child.mjs'), [], {
     cwd: root,
-    env: { ...process.env, PI_PROC_TEST_CWD: root, PI_PROC_TEST_READY: ready },
+    env: { ...process.env, PI_PROC_TEST_CWD: root, PI_PROC_TEST_READY: ready, ...env },
     execArgv: ['--experimental-strip-types'],
     silent: true,
   });
@@ -176,6 +177,30 @@ afterAll(async () => {
   // Let released detached wrappers record completion before removing their files.
   await pause();
   rmSync(root, { force: true, recursive: true });
+});
+
+test('relative PI_PROC_HOME supports a different child cwd and later run access', async () => {
+  const cwd = join(realpathSync(root), 'relative-home-child');
+  mkdirSync(cwd);
+  const env = { PI_PROC_HOME: 'state' };
+  const send = await worker(undefined, env);
+  const result = decode(await send({ action: 'run', prompt: 'RELATIVE_HOME', cwd }));
+  assert.equal(result.status, 'completed');
+  assert.equal(result.exitCode, 0);
+  const output = JSON.parse(result.result);
+  assert.equal(output.stdin, 'RELATIVE_HOME');
+  assert.equal(output.cwd, cwd);
+  const dir = join(realpathSync(runs), result.runId);
+  assert.equal(result.logPath, join(dir, 'stdout.log'));
+  assert.equal(readFileSync(join(dir, 'prompt.txt'), 'utf8'), 'RELATIVE_HOME');
+  assert.equal(readFileSync(join(dir, 'exit'), 'utf8'), '0');
+  assert.equal(JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8')).status, 'completed');
+  const reader = await worker(undefined, env);
+  const waited = decode(await reader({ action: 'wait', runIds: [result.runId], timeoutMs: 0 }));
+  assert.equal(waited.runs[0].status, 'completed');
+  assert.equal(waited.runs[0].exitCode, 0);
+  assert.equal(waited.runs[0].result, result.result);
+  assert.equal(waited.runs[0].logPath, result.logPath);
 });
 
 test('real async exits persist and notify without wait, including failure diagnostics', async () => {

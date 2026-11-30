@@ -35,7 +35,7 @@ import {
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
 
-const home = process.env['PI_PROC_HOME'] || join(getAgentDir(), 'pi-proc');
+const home = resolve(process.env['PI_PROC_HOME'] || join(getAgentDir(), 'pi-proc'));
 const runsDir = join(home, 'runs');
 const locksDir = join(home, 'locks');
 // Execute through POSIX sh: almost no overhead, and a detached process can record its exit after Pi exits.
