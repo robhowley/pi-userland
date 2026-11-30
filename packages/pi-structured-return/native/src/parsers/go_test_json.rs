@@ -21,6 +21,7 @@ struct PackageState {
     test_failed: bool,
     terminal_failed: bool,
     build_failed: bool,
+    failed_build: Option<String>,
     panic: Option<String>,
     diagnostic: Option<String>,
 }
@@ -71,6 +72,10 @@ struct GoEvent<'a> {
     test: Cow<'a, str>,
     #[serde(rename = "Output", borrow, default)]
     output: Cow<'a, str>,
+    #[serde(rename = "ImportPath", borrow, default)]
+    import_path: Cow<'a, str>,
+    #[serde(rename = "FailedBuild", borrow, default)]
+    failed_build: Cow<'a, str>,
 }
 
 fn observe(
@@ -81,8 +86,7 @@ fn observe(
     frame: &Regex,
     suffix: &Regex,
 ) {
-    // Parity first: the first source-prefixed diagnostic wins over a panic,
-    // including t.Log output. Preserve this behavior until the separate fix.
+    // The first source-prefixed diagnostic wins over a panic, including t.Log output.
     if state.assertion.is_some() {
         return;
     }
@@ -158,6 +162,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut states: HashMap<String, HashMap<String, TestState>> = HashMap::new();
     let mut failed_names = Vec::new();
     let mut packages: HashMap<String, PackageState> = HashMap::new();
+    let mut build_output: HashMap<String, Vec<String>> = HashMap::new();
     let mut failed_packages = Vec::new();
     let mut passed = 0;
     let has_content = records(&mut reader, |line| {
@@ -174,6 +179,20 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 return Ok(());
             }
         };
+        if event.action == "build-output" {
+            let diagnostics = build_output
+                .entry(event.import_path.into_owned())
+                .or_default();
+            diagnostics.extend(
+                event
+                    .output
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty() && !line.starts_with("# "))
+                    .map(compact),
+            );
+            return Ok(());
+        }
         let package = event.package.as_ref();
         let test = event.test.as_ref();
         if test.is_empty() {
@@ -186,6 +205,10 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                     observe_package(state, &event.output);
                 } else if !state.terminal_failed {
                     state.terminal_failed = true;
+                    if !event.failed_build.is_empty() {
+                        state.build_failed = true;
+                        state.failed_build = Some(event.failed_build.into_owned());
+                    }
                     failed_packages.push(package.to_owned());
                 }
             }
@@ -199,10 +222,16 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             by_package.insert(package.to_owned(), TestState::default());
         }
         match event.action.as_ref() {
+            "run" => *by_package.get_mut(package).unwrap() = TestState::default(),
             "pass" => passed += 1,
             "fail" => {
                 packages.entry(package.to_owned()).or_default().test_failed = true;
-                failed_names.push((event.package.into_owned(), event.test.into_owned()));
+                let snapshot = std::mem::take(by_package.get_mut(package).unwrap());
+                failed_names.push((
+                    event.package.into_owned(),
+                    event.test.into_owned(),
+                    snapshot,
+                ));
             }
             "output" => {
                 observe(
@@ -222,7 +251,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         return Ok(without_failures("go test", "error", "no output", ctx));
     }
     let mut failures = Vec::with_capacity(failed_names.len());
-    for (package, test) in &failed_names {
+    for (package, test, state) in &failed_names {
         let mut failure = Map::new();
         let by_package = states.get(test);
         let id = if by_package.is_some_and(|packages| packages.len() > 1) {
@@ -238,17 +267,16 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             test.clone()
         };
         failure.insert("id".to_owned(), json!(id));
-        let state = by_package.and_then(|packages| packages.get(package));
-        if let Some((file, line, message)) = state.and_then(|s| s.assertion.as_ref()) {
+        if let Some((file, line, message)) = state.assertion.as_ref() {
             failure.insert(
                 "file".to_owned(),
                 json!(relative_if_absolute(&ctx.cwd, file)),
             );
             failure.insert("line".to_owned(), json!(line));
             failure.insert("message".to_owned(), json!(message));
-        } else if let Some(message) = state.and_then(|s| s.panic.as_ref()) {
+        } else if let Some(message) = state.panic.as_ref() {
             failure.insert("message".to_owned(), json!(message));
-            if let Some((file, line)) = state.and_then(|s| s.frame.as_ref()) {
+            if let Some((file, line)) = state.frame.as_ref() {
                 failure.insert(
                     "file".to_owned(),
                     json!(relative_if_absolute(&ctx.cwd, file)),
@@ -263,9 +291,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut package_count = 0;
     for package in failed_packages {
         let state = &packages[&package];
-        // Go also emits a package failure after ordinary failed tests. That is
-        // a container outcome, not an additional failure to charge to the user.
-        if state.test_failed {
+        // Suppress the ordinary package footer after failed tests, but keep
+        // an independently observed cleanup panic/fatal or build failure.
+        if state.test_failed && state.panic.is_none() && !state.build_failed {
             continue;
         }
         package_count += 1;
@@ -274,9 +302,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         } else {
             &package
         };
+        let build_diagnostic = state
+            .failed_build
+            .as_ref()
+            .and_then(|import| build_output.get(import))
+            .filter(|lines| !lines.is_empty())
+            .map(|lines| lines.join("\n"));
         let diagnostic = state.panic.as_deref().unwrap_or_else(|| {
             if state.build_failed {
-                "build failed"
+                build_diagnostic.as_deref().unwrap_or("build failed")
             } else {
                 state.diagnostic.as_deref().unwrap_or("package failed")
             }

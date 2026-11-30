@@ -204,40 +204,14 @@ fn decode_entities(s: &str) -> String {
         .replace_all(&hex, |c: &regex::Captures<'_>| decode(&c[1], 10))
         .into_owned()
 }
-fn scalar_text(text: &str) -> bool {
-    text == "true" || text == "false" || (!text.is_empty() && !number_text(text).is_nan())
-}
-fn problem_truthy(problem: &Node) -> bool {
-    if problem.has_object_shape() {
-        return true;
-    }
-    let body = problem.body();
-    !body.is_empty() && body != "false" && (number_text(body).is_nan() || number_text(body) != 0.0)
-}
-fn problem_body(problem: &Node) -> Result<Option<&str>, String> {
-    let body = problem.body();
-    if body.is_empty() {
-        return Ok(None);
-    }
-    if scalar_text(body) {
-        if problem.has_object_shape() && body != "false" && number_text(body) != 0.0 {
-            return Err("JUnit failure body is not a string".into());
-        }
-        return Ok(None);
-    }
-    Ok(Some(body))
-}
 fn process_suite(suite: &Node, ctx: &Context, failures: &mut Vec<Value>) -> Result<(), String> {
     for tc in suite.children_named("testcase") {
         let Some(problem) = tc.child("failure").or_else(|| tc.child("error")) else {
             continue;
         };
-        // An empty failure/error element still marks a failed testcase.
-        let empty_problem = !problem.has_object_shape() && problem.body().is_empty();
-        if !problem_truthy(problem) && !empty_problem {
-            continue;
-        }
-        let body = problem_body(problem)?;
+        // Element presence marks failure independently of its textual content.
+        let empty_problem = problem.body().is_empty();
+        let body = (!empty_problem).then(|| problem.body());
         let body_loc = body.and_then(|s| body_location(s, tc.attr("classname")));
         let panic = if body_loc.is_none() {
             suite
@@ -300,10 +274,10 @@ fn process_suite(suite: &Node, ctx: &Context, failures: &mut Vec<Value>) -> Resu
                 .as_ref()
                 .and_then(|l| l.message.clone())
                 .or_else(|| panic.as_ref().and_then(|l| l.message.clone()))
-                .or_else(|| problem_message.map(str::to_owned))
                 .or_else(|| body.map(|s| s.trim().split('\n').next().unwrap_or("").to_owned()))
+                .or_else(|| problem_message.map(str::to_owned))
         };
-        let raw = raw.or_else(|| {
+        let raw = raw.filter(|s| !s.is_empty()).or_else(|| {
             empty_problem.then(|| {
                 if problem.name == "error" {
                     "test error".into()

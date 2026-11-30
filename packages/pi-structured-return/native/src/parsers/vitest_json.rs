@@ -11,7 +11,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         return Ok(no_output("vitest", ctx));
     }
     let mut failures = Vec::new();
+    let mut suite_failures = 0;
     for suite in required_array(report.get("testResults"), "testResults")? {
+        let before = failures.len();
         for test in required_array(suite.get("assertionResults"), "assertionResults")? {
             if test.get("status").and_then(Value::as_str) != Some("failed") {
                 continue;
@@ -31,15 +33,34 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             out.insert("message".into(), json!(message));
             failures.push(Value::Object(out));
         }
+        // A load/setup failure has no failed assertion to carry its message.
+        if suite.get("status").and_then(Value::as_str) == Some("failed") && failures.len() == before
+        {
+            suite_failures += 1;
+            let file = relative_input(&ctx.cwd, required_string(suite.get("name"), "suite name")?);
+            let message = suite
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or("suite failed to load");
+            failures.push(json!({"id":format!("suite::{file}"),"file":file,"message":message}));
+        }
     }
     let failed = report.get("numFailedTests");
     let passed = js_string(report.get("numPassedTests"));
-    let is_failure = number(failed) > 0.0;
-    let summary = if is_failure {
-        format!("{} failed, {passed} passed", js_string(failed))
-    } else {
-        format!("{passed} passed")
-    };
+    let is_failure = number(failed) > 0.0 || suite_failures > 0;
+    let mut parts = Vec::new();
+    if number(failed) > 0.0 {
+        parts.push(format!("{} failed", js_string(failed)));
+    }
+    if suite_failures > 0 {
+        parts.push(format!(
+            "{suite_failures} suite{} failed",
+            if suite_failures == 1 { "" } else { "s" }
+        ));
+    }
+    parts.push(format!("{passed} passed"));
+    let summary = parts.join(", ");
     Ok(result(
         "vitest",
         if is_failure { "fail" } else { "pass" },

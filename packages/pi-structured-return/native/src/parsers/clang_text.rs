@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 pub fn parse(ctx: &Context) -> Result<Value, String> {
     let stderr = read_file(&ctx.stderr_path)?;
     let issue = regex(r"^(.+?):(\d+):\d+: (error|fatal error): (.+?)(\s+\[-.+\])?$");
+    let driver_issue =
+        regex(r"^(?:clang(?:\+\+)?(?:-[0-9.]+)?|gcc|g\+\+|cc|c\+\+): (?:fatal )?error: (.+)$");
     let summary_pattern = regex(r"^(\d+) errors? generated");
     let mut failures = Vec::new();
     let mut summary_line = String::new();
@@ -20,6 +22,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             }
             failures.push(failure);
             continue;
+        }
+        if let Some(m) = driver_issue.captures(line) {
+            failures.push(json!({"id":&m[1],"message":&m[1]}));
         }
         if summary_pattern.is_match(line) {
             summary_line = line.to_owned();

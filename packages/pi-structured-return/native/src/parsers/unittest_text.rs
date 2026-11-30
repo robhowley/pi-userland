@@ -2,6 +2,7 @@ use super::test_helpers::relative_if_absolute;
 use crate::common::{read_file, result, Context};
 use regex::Regex;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
     let stderr = read_file(&ctx.stderr_path)?;
@@ -9,21 +10,28 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     if stderr.is_empty() {
         return Ok(result("unittest", "pass", "no output", Vec::new(), ctx));
     }
-    let ran_re = Regex::new(r"Ran\s+([0-9]+)\s+test").unwrap();
-    let skip_re = Regex::new(r"skipped=([0-9]+)").unwrap();
-    let total = ran_re
-        .captures(stderr)
+    // Only the terminal runner footer owns totals/status, never traceback text.
+    let footer_re = Regex::new(
+        r"(?m)^Ran\s+([0-9]+)\s+tests? in [^\n]+\n\s*\n(OK|FAILED)(?: \(([^\n)]*)\))?\s*\z",
+    )
+    .unwrap();
+    let footer = footer_re.captures(stderr);
+    let skip_re = Regex::new(r"(?:^|,\s*)skipped=([0-9]+)(?:,|$)").unwrap();
+    let total = footer
+        .as_ref()
         .map(|m| m[1].parse::<i64>().unwrap_or(0))
         .unwrap_or(0);
-    let skipped = skip_re
-        .captures(stderr)
+    let skipped = footer
+        .as_ref()
+        .and_then(|m| m.get(3))
+        .and_then(|counts| skip_re.captures(counts.as_str()))
         .map(|m| m[1].parse::<i64>().unwrap_or(0))
         .unwrap_or(0);
-    if stderr.contains("\nOK") {
+    if footer.as_ref().is_some_and(|m| &m[2] == "OK") {
         return Ok(result(
             "unittest",
             "pass",
-            format!("{} passed", total - skipped),
+            format!("{} passed", (total - skipped).max(0)),
             Vec::new(),
             ctx,
         ));
@@ -35,10 +43,16 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let ran_line_re = Regex::new(r"^Ran\s+[0-9]+\s+test").unwrap();
     let assertion_re = Regex::new(r"AssertionError:\s*(.+)").unwrap();
     let mut failures = Vec::new();
-    for block in split_re.split(stderr) {
+    let mut failed_methods = HashSet::new();
+    let trace_output = footer
+        .as_ref()
+        .map(|m| &stderr[..m.get(0).unwrap().start()])
+        .unwrap_or(stderr);
+    for block in split_re.split(trace_output) {
         let Some(header) = header_re.captures(block) else {
             continue;
         };
+        failed_methods.insert((header[2].to_owned(), header[3].to_owned()));
         let lines: Vec<_> = block.split('\n').collect();
         let mut location = None;
         for line in &lines {
@@ -94,12 +108,13 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         );
         failures.push(Value::Object(failure));
     }
-    let failed = failures.len() as i64;
-    let passed = total - failed - skipped;
+    let failed = failed_methods.len() as i64;
+    let passed = (total - failed - skipped).max(0);
+    let is_failure = failed > 0 || footer.as_ref().is_some_and(|m| &m[2] == "FAILED");
     Ok(result(
         "unittest",
-        if failed > 0 { "fail" } else { "pass" },
-        if failed > 0 {
+        if is_failure { "fail" } else { "pass" },
+        if is_failure {
             format!("{failed} failed, {passed} passed")
         } else {
             format!("{passed} passed")

@@ -7,6 +7,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     // SR-018: a UTF-8 BOM marks the stream, not its first JSON record.
     let stdout = stdout.strip_prefix('\u{feff}').unwrap_or(&stdout);
     let mut failures = Vec::new();
+    let mut build_failed = false;
     for line in stdout.split('\n') {
         if !trim(line).starts_with('{') {
             continue;
@@ -14,6 +15,11 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         let Ok(obj) = super::json_support::parse_json(line) else {
             continue;
         };
+        if obj.get("reason").and_then(Value::as_str) == Some("build-finished")
+            && obj.get("success").and_then(Value::as_bool) == Some(false)
+        {
+            build_failed = true;
+        }
         if obj.get("reason").and_then(Value::as_str) != Some("compiler-message") {
             continue;
         }
@@ -76,6 +82,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             failure.insert("rule".into(), code.clone());
         }
         failures.push(Value::Object(failure));
+    }
+    if build_failed && failures.is_empty() {
+        return Ok(result("cargo", "error", "build failed", failures, ctx));
     }
     Ok(result(
         "cargo",

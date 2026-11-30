@@ -132,23 +132,26 @@ pub fn stack_location(stack: Option<&Value>) -> Result<Option<(String, u64)>, St
         return Ok(None);
     };
     let stack = stack.as_str().ok_or("stack must be a string")?;
-    let with_parens =
-        Regex::new(r"at\s+\S+\s+\(([^)]+\.(?:[jt]sx?|mjs|cjs)):([0-9]+):[0-9]+\)").unwrap();
-    let bare = Regex::new(r"at\s+([^\s(]+\.(?:[jt]sx?|mjs|cjs)):([0-9]+):[0-9]+").unwrap();
+    // Take the final line/column suffix before decoding the URL. The path
+    // can contain ')' and the module URL can have a query or fragment.
+    let with_parens = Regex::new(r"^\s*at\s+.+?\s+\((.+):([0-9]+):[0-9]+\)\s*$").unwrap();
+    let bare = Regex::new(r"^\s*at\s+(.+):([0-9]+):[0-9]+\s*$").unwrap();
+    let extension = Regex::new(r"\.(?:[jt]sx?|mjs|cjs)$").unwrap();
     for line in stack.split('\n') {
-        for expression in [&with_parens, &bare] {
-            if let Some(m) = expression.captures(line) {
-                let file = if m[1].starts_with("file://") {
-                    let Some(local) = local_file_url(&m[1]) else {
-                        continue;
-                    };
-                    local
-                } else {
-                    m[1].to_owned()
+        if let Some(m) = with_parens.captures(line).or_else(|| bare.captures(line)) {
+            let file = if m[1].starts_with("file://") {
+                let Some(local) = local_file_url(&m[1]) else {
+                    continue;
                 };
-                if !file.contains("node_modules") && !file.contains("node:") {
-                    return Ok(Some((file, m[2].parse().map_err(|e| format!("{e}"))?)));
-                }
+                local
+            } else {
+                m[1].to_owned()
+            };
+            if extension.is_match(&file)
+                && !file.contains("node_modules")
+                && !file.contains("node:")
+            {
+                return Ok(Some((file, m[2].parse().map_err(|e| format!("{e}"))?)));
             }
         }
     }

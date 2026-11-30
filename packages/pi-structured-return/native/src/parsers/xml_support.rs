@@ -100,9 +100,6 @@ impl Node {
     pub fn body(&self) -> &str {
         self.text.trim()
     }
-    pub fn has_object_shape(&self) -> bool {
-        !self.attrs.is_empty() || !self.children.is_empty()
-    }
 }
 fn start(
     reader: &Reader<&[u8]>,

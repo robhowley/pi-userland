@@ -6,6 +6,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let stderr = read_file(&ctx.stderr_path)?;
     let lines: Vec<_> = trim(&stderr).split('\n').collect();
     let issue = regex(r"^(.+?):(\d+): error: (.+)$");
+    let driver_issue = regex(r"^(?:javac: )?error: (.+)$");
     let symbol = regex(r"^\s+symbol:\s+(.+)$");
     let location = regex(r"^\s+location:");
     let caret = regex(r"^\s+\^");
@@ -31,6 +32,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             }
             failures.push(json!({"id":format!("{file}:{}",&m[2]),"file":file,"line":number(&m[2]),"message":message}));
             continue;
+        }
+        if let Some(m) = driver_issue.captures(line) {
+            failures.push(json!({"id":&m[1],"message":&m[1]}));
         }
         if summary_pattern.is_match(line) {
             summary_line = (*line).to_owned();

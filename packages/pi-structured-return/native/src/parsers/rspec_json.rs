@@ -55,15 +55,30 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let passed = number(summary.get("example_count"))
         - number(failed)
         - number(summary.get("pending_count"));
-    let status = if number(failed) > 0.0 { "fail" } else { "pass" };
-    let summary = if status == "fail" {
-        format!(
-            "{} failed, {} passed",
-            js_string(failed),
-            number_text(passed)
-        )
+    let outside = number(summary.get("errors_outside_of_examples_count"));
+    let mut parts = Vec::new();
+    if number(failed) > 0.0 {
+        parts.push(format!("{} failed", js_string(failed)));
+    }
+    if outside > 0.0 {
+        parts.push(format!(
+            "{} error{} outside examples",
+            number_text(outside),
+            if outside == 1.0 { "" } else { "s" }
+        ));
+        let message = report
+            .get("summary_line")
+            .and_then(Value::as_str)
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or("error outside examples");
+        failures.push(json!({"id":"runner","message":message}));
+    }
+    parts.push(format!("{} passed", number_text(passed)));
+    let status = if number(failed) > 0.0 || outside > 0.0 {
+        "fail"
     } else {
-        format!("{} passed", number_text(passed))
+        "pass"
     };
+    let summary = parts.join(", ");
     Ok(result("rspec", status, summary, failures, ctx))
 }

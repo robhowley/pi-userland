@@ -6,9 +6,16 @@ use std::collections::HashSet;
 pub fn parse(ctx: &Context) -> Result<Value, String> {
     let stderr = read_file(&ctx.stderr_path)?;
     let issue = regex(r"^(.+?):(\d+):\d+:\s+(error|warning):\s+(.+)$");
+    let driver_issue = regex(r"^(?:(?:swiftc|<unknown>:0):\s*)?error:\s+(.+)$");
     let mut seen = HashSet::new();
     let mut failures = Vec::new();
     for line in trim(&stderr).split('\n') {
+        if let Some(m) = driver_issue.captures(line) {
+            if seen.insert(m[1].to_owned()) {
+                failures.push(json!({"id":&m[1],"message":&m[1]}));
+            }
+            continue;
+        }
         let Some(m) = issue.captures(line) else {
             continue;
         };
