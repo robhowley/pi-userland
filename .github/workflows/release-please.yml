@@ -87,16 +87,15 @@ jobs:
           node-version: '22.14'
           cache: 'pnpm'
           registry-url: 'https://registry.npmjs.org'
-      - uses: dtolnay/rust-toolchain@1.88.0
-        with:
-          targets: x86_64-unknown-linux-musl
-      - run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
       - name: Install npm 11
         # npm trusted publishing requires npm 11.5.1+ on Node 22.14+.
         run: npm install -g npm@11
       - run: pnpm install --frozen-lockfile
       - name: Build publishable packages
-        run: pnpm -r --filter './packages/*' --if-present build
+        run: pnpm -r --filter './packages/*' --filter '!./packages/pi-structured-return' --if-present build
+      - name: Prepare native artifact destination
+        if: matrix.packagePath == 'packages/pi-structured-return'
+        run: rm -rf packages/pi-structured-return/native/bin
       - name: Use tested native artifacts
         if: matrix.packagePath == 'packages/pi-structured-return'
         uses: actions/download-artifact@v4
@@ -118,6 +117,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.recovery_tags != ''
     runs-on: ubuntu-latest
     outputs:
+      releases: ${{ steps.select.outputs.releases }}
       native_ref: ${{ steps.select.outputs.native_ref }}
     steps:
       - uses: actions/checkout@v4
@@ -133,13 +133,9 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { appendFileSync } from 'node:fs';
-          import { spawnSync } from 'node:child_process';
-          import { selectReleases } from './scripts/recover-release.mjs';
-          const releases = selectReleases(process.env.RECOVERY_TAGS, process.cwd());
-          const native = releases.find(r => r.packagePath === 'packages/pi-structured-return');
-          if (native && spawnSync('git', ['cat-file', '-e', `${native.commit}:${native.packagePath}/scripts/native-artifacts.mjs`]).status === 0) {
-            appendFileSync(process.env.GITHUB_OUTPUT, `native_ref=${native.commit}\n`);
-          }
+          import { planRecovery } from './scripts/recover-release.mjs';
+          const { releases, native_ref } = planRecovery(process.env.RECOVERY_TAGS, process.cwd());
+          appendFileSync(process.env.GITHUB_OUTPUT, `releases=${JSON.stringify(releases)}\nnative_ref=${native_ref}\n`);
           JS
 
   recover-native:
@@ -171,10 +167,6 @@ jobs:
         with:
           node-version: '22.14'
           registry-url: 'https://registry.npmjs.org'
-      - uses: dtolnay/rust-toolchain@1.88.0
-        with:
-          targets: x86_64-unknown-linux-musl
-      - run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
       - name: Install npm 11
         run: npm install -g npm@11
       - uses: actions/download-artifact@v4
@@ -184,6 +176,6 @@ jobs:
           path: ${{ runner.temp }}/structured-return-artifacts
       - name: Publish selected existing releases
         env:
-          RECOVERY_TAGS: ${{ inputs.recovery_tags }}
+          RECOVERY_RELEASES: ${{ needs.recover-select.outputs.releases }}
           STRUCTURED_RETURN_RELEASE_ARTIFACTS: ${{ needs.recover-native.result == 'success' && format('{0}/structured-return-artifacts', runner.temp) || '' }}
         run: node scripts/recover-release.mjs
