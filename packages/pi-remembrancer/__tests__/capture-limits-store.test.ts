@@ -497,7 +497,7 @@ it('rolls back an interrupted legacy migration atomically, then preserves eviden
     expect(preserved()).toEqual(before);
     sql.exec('DROP TRIGGER migration_fault');
     const migrated = open(f.path);
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(3);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(4);
     expect(migrated.captureJob('first')).toMatchObject({
       state: 'failed',
       retryEligible: false,

@@ -21,7 +21,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import * as notices from '../extensions/remembrancer/capture-notices.js';
 import { captureJob, runtime } from './fixtures/capture-job.js';
-import { CapturePreparationError } from '../extensions/remembrancer/capture-jobs.js';
+import {
+  CAPTURE_MAX_ATTEMPTS,
+  CapturePreparationError,
+} from '../extensions/remembrancer/capture-jobs.js';
 import {
   cleanupCompletedSnapshot,
   importReadyHandoff,
@@ -677,6 +680,8 @@ it('preserves publication FIFO across processes and clock rollback, independent 
   expect(later.acceptedAt < f.handoff.manifest.acceptedAt).toBe(true);
   expect(later.admissionOrder > f.handoff.manifest.admissionOrder).toBe(true);
   expect(f.store.runnableCaptureJobs(owner)).toEqual([]);
+  expect(f.store.nextRunnableCaptureJob(owner)).toBeUndefined();
+  expect(f.store.captureRecoveryPending()).toBe(false);
   await importReadyHandoff(f.store, owner, f.handoff.ready);
   expect(f.store.runnableCaptureJobs(owner).map((job) => job.manifest.id)).toEqual(['first']);
   const attempt = f.store.claimCaptureAttempt(owner, 'first')!;
@@ -739,6 +744,8 @@ it.each([1, 2, 99, null])(
     const later = await preserveHandoff({ ...f.input, id: 'later' });
     f.store.importCaptureJob(owner, later.manifest);
     expect(f.store.runnableCaptureJobs(owner)).toEqual([]);
+    expect(f.store.nextRunnableCaptureJob(owner)).toBeUndefined();
+    expect(f.store.captureRecoveryPending()).toBe(false);
     expect(f.store.claimCaptureAttempt(owner, 'first')).toBeUndefined();
     const other = await preserveHandoff({
       ...f.input,
@@ -747,10 +754,91 @@ it.each([1, 2, 99, null])(
     });
     f.store.importCaptureJob(owner, other.manifest);
     expect(f.store.runnableCaptureJobs(owner).map((job) => job.manifest.id)).toEqual(['other']);
+    expect(f.store.nextRunnableCaptureJob(owner)?.manifest.id).toBe('other');
+    expect(f.store.captureRecoveryPending()).toBe(true);
     expect(f.store.captureJob('first')?.state).toBe('queued');
     expect(await cleanupCompletedSnapshot(f.store, owner, 'first')).toBe(false);
   },
 );
+
+it('selects only the next job through ordered indexes and revalidates targeted claims', async () => {
+  const f = await fixture();
+  const owner = own(f.store);
+  await importReadyHandoff(f.store, owner, f.handoff.ready);
+  const sql = new DatabaseSync(f.path);
+  try {
+    const insert = sql.prepare(`INSERT INTO capture_jobs
+      (id, session_id, snapshot, accepted_at, admission_order, body, state, retry_eligible)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    sql.exec('BEGIN');
+    for (let i = 2; i <= 1030; i++) {
+      const id = `job-${i}`;
+      const completed = i > 30;
+      const manifest = { ...f.handoff.manifest, id };
+      insert.run(
+        id,
+        id,
+        manifest.snapshot,
+        manifest.acceptedAt,
+        String(i).padStart(32, '0'),
+        JSON.stringify(manifest),
+        completed ? 'completed' : 'queued',
+        completed ? 0 : 1,
+      );
+    }
+    sql.exec('COMMIT');
+    const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare');
+    const read = vi.spyOn(f.store, 'captureJob');
+    let selection = '';
+    try {
+      expect(f.store.nextRunnableCaptureJob(owner)?.manifest.id).toBe('first');
+      expect(read.mock.calls).toEqual([['first']]);
+      selection = prepare.mock.calls
+        .map(([query]) => query)
+        .find((query) => query.startsWith('SELECT job.id FROM capture_jobs AS job'))!;
+      expect(selection).toContain('LIMIT ?');
+      read.mockClear();
+      expect(f.store.captureRecoveryPending()).toBe(true);
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      prepare.mockRestore();
+    }
+    const plan = sql
+      .prepare(`EXPLAIN QUERY PLAN ${selection}`)
+      .all(CAPTURE_MAX_ATTEMPTS, Date.now(), 1)
+      .map((row) => row['detail']);
+    expect(plan).toContain('SCAN job USING INDEX capture_jobs_runnable_order');
+    expect(plan).toContain(
+      'SEARCH earlier USING INDEX capture_jobs_unresolved_session_order (session_id=?)',
+    );
+    expect(plan.some((detail) => String(detail).includes('TEMP B-TREE'))).toBe(false);
+    for (const update of [
+      "state = 'failed', retry_eligible = 0, diagnostic = 'Stopped'",
+      'next_attempt_at = 1000',
+      `attempt_count = ${CAPTURE_MAX_ATTEMPTS}`,
+      "active_attempt_id = 'already-active'",
+    ]) {
+      sql.exec(`UPDATE capture_jobs SET ${update} WHERE id = 'first'`);
+      expect(f.store.nextRunnableCaptureJob(owner, 0)?.manifest.id).toBe('job-2');
+      expect(f.store.claimCaptureAttempt(owner, 'first', 0)).toBeUndefined();
+      sql.exec(`UPDATE capture_jobs SET state = 'queued', retry_eligible = 1,
+        diagnostic = NULL, next_attempt_at = NULL, attempt_count = 0,
+        active_attempt_id = NULL WHERE id = 'first'`);
+    }
+    // Claims may target a different session, not just the globally earliest job.
+    expect(f.store.claimCaptureAttempt(owner, 'job-30')).toBeDefined();
+    // A previously selected job is not authority after pause or a version change.
+    f.store.setCapturePaused(true);
+    expect(f.store.claimCaptureAttempt(owner, 'first')).toBeUndefined();
+    f.store.setCapturePaused(false);
+    sql.exec("UPDATE capture_jobs SET body = json_set(body, '$.version', 99) WHERE id = 'first'");
+    expect(f.store.claimCaptureAttempt(owner, 'first')).toBeUndefined();
+    expect(f.store.nextRunnableCaptureJob(owner)?.manifest.id).toBe('job-2');
+  } finally {
+    sql.close();
+  }
+});
 
 function probe(path: string) {
   const result = spawnSync(

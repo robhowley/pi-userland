@@ -61,7 +61,7 @@ function absoluteTimestamp(value: string | null | undefined): string | null {
   return new Date(milliseconds).toISOString();
 }
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 function schemaVersion(db: DatabaseSync): number {
   const version = Number(db.prepare('PRAGMA user_version').get()!['user_version']);
@@ -163,22 +163,23 @@ export class CheckpointStore {
       // Version 3 installs these triggers once, including on existing version 2 databases.
       // Triggers keep each mutation and its generation in the same transaction,
       // including existing single-statement manual proposal/application writes.
-      for (const table of ['sources', 'reviewed_boundaries', 'proposals']) {
-        for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
-          this.db.exec(`DROP TRIGGER IF EXISTS context_${table}_${operation}`);
-          let condition = '';
-          if (table === 'sources' && operation === 'INSERT')
-            condition = 'WHEN NEW.seed_since IS NOT NULL';
-          if (table === 'sources' && operation === 'UPDATE')
-            condition = 'WHEN NEW.seed_since IS NOT OLD.seed_since';
-          this.db.exec(`CREATE TRIGGER context_${table}_${operation}
+      if (version < 3)
+        for (const table of ['sources', 'reviewed_boundaries', 'proposals']) {
+          for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+            this.db.exec(`DROP TRIGGER IF EXISTS context_${table}_${operation}`);
+            let condition = '';
+            if (table === 'sources' && operation === 'INSERT')
+              condition = 'WHEN NEW.seed_since IS NOT NULL';
+            if (table === 'sources' && operation === 'UPDATE')
+              condition = 'WHEN NEW.seed_since IS NOT OLD.seed_since';
+            this.db.exec(`CREATE TRIGGER context_${table}_${operation}
             AFTER ${operation} ON ${table} ${condition} BEGIN
               UPDATE review_context SET generation = generation + 1
               ${table === 'proposals' ? ', notice_generation = notice_generation + 1' : ''}
               WHERE singleton = 1;
             END`);
+          }
         }
-      }
       if (version < 1) {
         const update = this.db.prepare('UPDATE proposals SET revision = ?, body = ? WHERE id = ?');
         for (const row of this.db.prepare('SELECT id, revision, body FROM proposals').iterate()) {
@@ -212,6 +213,12 @@ export class CheckpointStore {
           PRAGMA user_version = 2;
         `);
       }
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS capture_jobs_runnable_order ON capture_jobs(admission_order)
+          WHERE state = 'queued' OR (state = 'failed' AND retry_eligible = 1);
+        CREATE INDEX IF NOT EXISTS capture_jobs_unresolved_session_order
+          ON capture_jobs(session_id, admission_order) WHERE state <> 'completed';
+      `);
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT`);
     } catch (error) {
       try {
@@ -625,19 +632,31 @@ export class CheckpointStore {
     return this.runnableCaptureJobIds(nowMs).map((id) => this.captureJob(id)!);
   }
 
-  // Read-only exit-race check. A subsequent claim still grants authority.
-  captureRecoveryPending(nowMs = Date.now()): boolean {
-    return this.runnableCaptureJobIds(nowMs).length > 0;
+  nextRunnableCaptureJob(
+    owner: CaptureWorkerOwnership,
+    nowMs = Date.now(),
+  ): CaptureJob | undefined {
+    owner.assertStore(this.filename);
+    const id = this.runnableCaptureJobIds(nowMs, 1)[0];
+    return id === undefined ? undefined : this.captureJob(id);
   }
 
-  private runnableCaptureJobIds(nowMs: number): string[] {
+  // Read-only exit-race check. A subsequent claim still grants authority.
+  captureRecoveryPending(nowMs = Date.now()): boolean {
+    return this.runnableCaptureJobIds(nowMs, 1).length > 0;
+  }
+
+  private runnableCaptureJobIds(nowMs: number, limit = -1, jobId?: string): string[] {
     // Drain every visible ready signal before selection, regardless of discovery order.
     const first = this.db.prepare('SELECT snapshot FROM capture_jobs LIMIT 1').get();
     if (
       first &&
       readdirSync(dirname(first['snapshot'] as string)).some(
         (name) =>
-          name.endsWith('.ready.json') && !this.captureJob(name.slice(0, -'.ready.json'.length)),
+          name.endsWith('.ready.json') &&
+          !this.db
+            .prepare('SELECT 1 FROM capture_jobs WHERE id = ?')
+            .get(name.slice(0, -'.ready.json'.length)),
       )
     )
       return [];
@@ -649,9 +668,11 @@ export class CheckpointStore {
         AND (job.state = 'queued' OR (job.state = 'failed' AND job.retry_eligible = 1))
         AND job.active_attempt_id IS NULL AND job.attempt_count < ?
         AND (job.next_attempt_at IS NULL OR job.next_attempt_at <= ?)
-        AND NOT EXISTS (${predecessor}) ORDER BY job.admission_order`,
+        AND NOT EXISTS (${predecessor})
+        ${jobId === undefined ? '' : 'AND job.id = ?'}
+        ORDER BY job.admission_order LIMIT ?`,
       )
-      .all(CAPTURE_MAX_ATTEMPTS, nowMs)
+      .all(CAPTURE_MAX_ATTEMPTS, nowMs, ...(jobId === undefined ? [] : [jobId]), limit)
       .map((row) => row['id'] as string);
   }
 
@@ -664,7 +685,7 @@ export class CheckpointStore {
     try {
       return this.coordinateCapture(owner, () =>
         this.transaction(() => {
-          if (!this.runnableCaptureJobIds(nowMs).includes(jobId)) return undefined;
+          if (!this.runnableCaptureJobIds(nowMs, 1, jobId).length) return undefined;
           attempt = owner.startAttempt(jobId);
           this.db
             .prepare(

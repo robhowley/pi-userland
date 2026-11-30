@@ -146,7 +146,7 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
       }
       // Completed rows, not ready files or model replay, authorize repair on every wake.
       await repairCompleted();
-      const job = store.runnableCaptureJobs(owner)[0];
+      const job = store.nextRunnableCaptureJob(owner);
       if (!job) {
         // Repair commits arriving during the preceding asynchronous sidecar write.
         await repairCompleted();
