@@ -3,6 +3,7 @@ import { fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { getEventListeners, once } from 'node:events';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,10 +11,14 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterAll, test, vi } from 'vitest';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-process-'));
@@ -23,15 +28,33 @@ const locks = join(home, 'locks');
 mkdirSync(runs, { recursive: true });
 mkdirSync(locks);
 process.env.PI_PROC_HOME = home;
+process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const binary = join(root, 'fake-pi.cjs');
 writeFileSync(
   binary,
   `#!/usr/bin/env node
 const fs = require('node:fs');
 const stdin = fs.readFileSync(0, 'utf8');
-if (stdin.startsWith('GATE:')) {
+if (stdin.startsWith('TERM_GATE:')) {
+  const path = stdin.slice(10);
+  process.on('SIGTERM', () => fs.writeFileSync(path + '.term', 'terminating'));
+  fs.writeFileSync(path + '.ready', String(process.pid));
+  setInterval(() => { if (fs.existsSync(path)) process.exit(0); }, 10);
+} else if (stdin.startsWith('GATE:')) {
   const path = stdin.slice(5);
   while (!fs.existsSync(path)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+}
+if (stdin.startsWith('BACKGROUND:')) {
+  const [, code, path] = stdin.split(':');
+  const child = require('node:child_process').spawn(process.execPath, ['-e', \`
+    const fs = require('node:fs');
+    const path = process.argv[1];
+    fs.writeFileSync(path + '.ready', String(process.pid));
+    setInterval(() => { if (fs.existsSync(path)) process.exit(0); }, 10);
+  \`, path], { stdio: 'ignore' });
+  child.unref();
+  while (!fs.existsSync(path + '.ready')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  process.exitCode = Number(code);
 }
 if (stdin === 'LARGE_FAIL') {
   fs.writeFileSync(1, 'x'.repeat(32768) + 'OUT_END');
@@ -85,10 +108,10 @@ const gate = () => {
 };
 const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-async function worker() {
+async function worker(ready) {
   const child = fork(join(import.meta.dirname, 'process-child.mjs'), [], {
     cwd: root,
-    env: { ...process.env, PI_PROC_TEST_CWD: root },
+    env: { ...process.env, PI_PROC_TEST_CWD: root, PI_PROC_TEST_READY: ready },
     execArgv: ['--experimental-strip-types'],
     silent: true,
   });
@@ -133,6 +156,12 @@ function syntheticRun({ exit = false, sessionId = randomUUID() } = {}) {
   );
   if (exit) writeFileSync(join(dir, 'exit'), '0');
   return { runId, dir, sessionId };
+}
+
+function savedSession(sessionDir, id) {
+  const session = SessionManager.create(root, sessionDir, id ? { id } : undefined);
+  writeFileSync(session.getSessionFile(), JSON.stringify(session.getHeader()) + '\n');
+  return session;
 }
 
 function lockPath(sessionId) {
@@ -291,6 +320,361 @@ test('concurrent processes replace a terminal session pointer once, then wait an
   assert.equal(readFileSync(pointer, 'utf8'), resumed.runId);
   assert.equal(statSync(join(home, 'admission.sqlite')).mode & 0o777, 0o600);
 }, 20000);
+
+test('native ID, prefix and file aliases exclude each other without changing stored pointers', async () => {
+  const session = savedSession();
+  const id = session.getSessionId();
+  const file = session.getSessionFile();
+  const source = readFileSync(file, 'utf8');
+  const link = join(root, 'session-link.jsonl');
+  symlinkSync(file, link);
+  const aliases = [
+    id,
+    file,
+    relative(root, file),
+    id.slice(0, 8),
+    link,
+    relative(root, link),
+    pathToFileURL(file).href,
+  ];
+  for (const sessionId of aliases) {
+    const release = gate();
+    const send = await worker();
+    const first = decode(
+      await send({ action: 'run', prompt: `GATE:${release}`, sessionId, mode: 'detached' }),
+    );
+    try {
+      for (const alias of aliases) {
+        const response = await execute({ action: 'run', prompt: 'TASK', sessionId: alias });
+        assert.equal(
+          response.isError,
+          true,
+          `accepted ${alias} while ${sessionId} owns the session`,
+        );
+        assert.match(response.content[0].text, /already running/);
+      }
+      const otherCwd = await execute({ action: 'run', prompt: 'TASK', sessionId: file, cwd: '..' });
+      assert.equal(otherCwd.isError, true);
+      assert.match(otherCwd.content[0].text, /already running/);
+    } finally {
+      writeFileSync(release, 'release');
+      await call({ action: 'wait', runIds: [first.runId], timeoutMs: 3000 });
+    }
+  }
+  assert.equal(readFileSync(file, 'utf8'), source);
+});
+
+test.each(['cli', 'env', 'settings'])(
+  '%s session storage resolves ID/path aliases using native precedence',
+  async (option) => {
+    const sessionDir = join(root, `sessions-${option}`);
+    const session = savedSession(sessionDir);
+    const settings = join(root, '.pi', 'settings.json');
+    mkdirSync(join(root, '.pi'), { recursive: true });
+    writeFileSync(
+      settings,
+      JSON.stringify({
+        sessionDir:
+          option === 'settings' ? relative(root, sessionDir) : join(root, 'unused-settings'),
+      }),
+    );
+    const previous = process.env.PI_CODING_AGENT_SESSION_DIR;
+    if (option !== 'settings')
+      process.env.PI_CODING_AGENT_SESSION_DIR =
+        option === 'env' ? relative(root, sessionDir) : join(root, 'unused-env');
+    else delete process.env.PI_CODING_AGENT_SESSION_DIR;
+    const args = option === 'cli' ? ['--session-dir', relative(root, sessionDir)] : [];
+    const release = gate();
+    let first;
+    try {
+      const send = await worker();
+      first = decode(
+        await send({
+          action: 'run',
+          prompt: `GATE:${release}`,
+          sessionId: session.getSessionId().slice(0, 8),
+          mode: 'detached',
+          args,
+        }),
+      );
+      const response = await execute({
+        action: 'run',
+        prompt: 'TASK',
+        sessionId: session.getSessionFile(),
+        args,
+      });
+      assert.equal(response.isError, true);
+      assert.match(response.content[0].text, /already running/);
+    } finally {
+      writeFileSync(release, 'release');
+      if (first) await call({ action: 'wait', runIds: [first.runId], timeoutMs: 3000 });
+      rmSync(settings);
+      if (previous === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+      else process.env.PI_CODING_AGENT_SESSION_DIR = previous;
+    }
+  },
+);
+
+test('path-based admission reads only the header of a large saved transcript', async () => {
+  const session = savedSession();
+  const file = session.getSessionFile();
+  // Sparse, larger than readFileSync can load. Native discovery only needs the header.
+  truncateSync(file, 3 * 1024 ** 3);
+  const release = gate();
+  const send = await worker();
+  const first = decode(
+    await send({ action: 'run', prompt: `GATE:${release}`, sessionId: file, mode: 'detached' }),
+  );
+  try {
+    const response = await execute({
+      action: 'run',
+      prompt: 'TASK',
+      sessionId: session.getSessionId(),
+    });
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /already running/);
+  } finally {
+    writeFileSync(release, 'release');
+    await call({ action: 'wait', runIds: [first.runId], timeoutMs: 3000 });
+    rmSync(file);
+  }
+});
+
+test.each(['prefix', 'utf8', 'no-newline', 'limit-eof', 'limit-newline', 'empty'])(
+  'path admission preserves native header handling (%s)',
+  async (variant) => {
+    const session = savedSession();
+    const file = session.getSessionFile();
+    const header = JSON.stringify({ ...session.getHeader(), note: '🦉'.repeat(4096) });
+    const source = {
+      prefix: `\nmalformed JSON\nnull\nfalse\n0\n${header}\n`,
+      utf8: `${header}\n`,
+      'no-newline': header,
+      'limit-eof': ' '.repeat(1024 ** 2 - Buffer.byteLength(header)) + header,
+      'limit-newline': ' '.repeat(1024 ** 2 - Buffer.byteLength(header) - 1) + header + '\n',
+      empty: '',
+    }[variant];
+    writeFileSync(file, source);
+    const state = syntheticRun({ sessionId: file });
+    const pointer = lockPath(file);
+    writeFileSync(pointer, state.runId);
+    try {
+      const response = await execute({ action: 'run', prompt: 'TASK', sessionId: file });
+      assert.equal(response.isError, true);
+      assert.match(response.content[0].text, /already running/);
+      assert.equal(readFileSync(file, 'utf8'), source);
+    } finally {
+      rmSync(pointer);
+      rmSync(state.dir, { recursive: true });
+      rmSync(file);
+    }
+  },
+);
+
+test.each([
+  ['oversized', ' '.repeat(1024 ** 2 + 1), /Session header exceeds/],
+  ['non-header', '{"type":"message","id":"wrong"}\n', /Invalid session file/],
+  ['invalid ID', '{"type":"session","id":42}\n', /Invalid session file/],
+])('path admission fails closed on an %s header', async (_name, source, pattern) => {
+  const session = savedSession();
+  const file = session.getSessionFile();
+  writeFileSync(file, source + JSON.stringify(session.getHeader()) + '\n');
+  const state = syntheticRun({ sessionId: file });
+  const pointer = lockPath(file);
+  writeFileSync(pointer, state.runId);
+  try {
+    const response = await execute({ action: 'run', prompt: 'TASK', sessionId: file });
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, pattern);
+    assert.equal(readFileSync(pointer, 'utf8'), state.runId);
+  } finally {
+    rmSync(pointer);
+    rmSync(state.dir, { recursive: true });
+    rmSync(file);
+  }
+});
+
+test('an active prefix cannot resolve through a different caller storage directory', async () => {
+  const session = savedSession(join(root, 'custom-prefix-sessions'));
+  const prefix = session.getSessionId().slice(0, 8);
+  savedSession(undefined, prefix + randomUUID().slice(8));
+  const release = gate();
+  const send = await worker();
+  const first = decode(
+    await send({
+      action: 'run',
+      prompt: `GATE:${release}`,
+      mode: 'detached',
+      sessionId: prefix,
+      args: ['--session-dir', session.getSessionDir()],
+    }),
+  );
+  try {
+    const response = await execute({
+      action: 'run',
+      prompt: 'TASK',
+      sessionId: session.getSessionFile(),
+    });
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /already running/);
+  } finally {
+    writeFileSync(release, 'release');
+    await call({ action: 'wait', runIds: [first.runId], timeoutMs: 3000 });
+  }
+});
+
+test('fresh-run exclusion survives native session file creation', async () => {
+  const release = gate();
+  const send = await worker();
+  const first = decode(await send({ action: 'run', prompt: `GATE:${release}`, mode: 'detached' }));
+  try {
+    for (const byPath of [false, true]) {
+      const sessionId = byPath
+        ? savedSession(undefined, first.sessionId).getSessionFile()
+        : first.sessionId;
+      const response = await execute({ action: 'run', prompt: 'TASK', sessionId });
+      assert.equal(response.isError, true);
+      assert.match(response.content[0].text, /already running/);
+    }
+  } finally {
+    writeFileSync(release, 'release');
+    await call({ action: 'wait', runIds: [first.runId], timeoutMs: 3000 });
+  }
+});
+
+test('admission retains an unreadable or invalid active pointer and rejects a second launch', async () => {
+  for (const corrupt of [
+    (path) => {
+      chmodSync(path, 0);
+      return /EACCES|EPERM/;
+    },
+    (path) => {
+      rmSync(path);
+      mkdirSync(path);
+      return /EISDIR/;
+    },
+    (path) => {
+      writeFileSync(path, '{');
+      return /JSON/;
+    },
+    (path) => {
+      writeFileSync(path, JSON.stringify({ status: 'completed' }));
+      return /Invalid run state/;
+    },
+    (path) => {
+      rmSync(path);
+      return /ENOENT/;
+    },
+  ]) {
+    const state = syntheticRun();
+    const pointer = lockPath(state.sessionId);
+    const status = join(state.dir, 'status.json');
+    writeFileSync(pointer, state.runId);
+    const pattern = corrupt(status);
+    try {
+      for (const sessionId of [state.sessionId, randomUUID()]) {
+        const response = await execute({
+          action: 'run',
+          prompt: 'TASK',
+          sessionId,
+          mode: 'detached',
+        });
+        assert.equal(response.isError, true);
+        assert.match(response.content[0].text, pattern);
+        assert.equal(readFileSync(pointer, 'utf8'), state.runId);
+      }
+    } finally {
+      chmodSync(state.dir, 0o700);
+      if (existsSync(status)) chmodSync(status, 0o600);
+      rmSync(pointer, { force: true });
+      rmSync(state.dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test.each([0, 31])(
+  'recorded completion with exit %s releases the session despite a live background descendant',
+  async (code) => {
+    const release = gate();
+    let pid;
+    try {
+      const first = await run({ prompt: `BACKGROUND:${code}:${release}` });
+      assert.equal(first.status, code === 0 ? 'completed' : 'failed');
+      assert.equal(first.exitCode, code);
+      pid = Number(readFileSync(`${release}.ready`, 'utf8'));
+      process.kill(pid, 0);
+      const state = JSON.parse(readFileSync(join(runs, first.runId, 'status.json'), 'utf8'));
+      process.kill(-state.pid, 0);
+      const resumed = await run({ sessionId: first.sessionId });
+      assert.equal(resumed.status, 'completed');
+      assert.equal(readFileSync(lockPath(first.sessionId), 'utf8'), resumed.runId);
+      process.kill(pid, 0);
+    } finally {
+      writeFileSync(release, 'release');
+      if (pid) {
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          try {
+            process.kill(pid, 0);
+          } catch (error) {
+            if (error.code === 'ESRCH') break;
+            throw error;
+          }
+          await pause();
+        }
+      }
+    }
+  },
+);
+
+test('parent exit keeps ownership until a cooperatively terminating process group is gone', async () => {
+  const release = gate();
+  const ready = `${release}.ready`;
+  const send = await worker(ready);
+  const first = decode(
+    await send({ action: 'run', prompt: `TERM_GATE:${release}`, mode: 'async' }),
+  );
+  const pid = Number(readFileSync(ready, 'utf8'));
+  const until = async (predicate) => {
+    const deadline = Date.now() + 5000;
+    while (!predicate() && Date.now() < deadline) await pause();
+    assert.ok(predicate());
+  };
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if (error.code === 'ESRCH') return false;
+      throw error;
+    }
+  };
+  try {
+    await until(() => existsSync(`${release}.term`));
+    assert.ok(alive());
+    const pointer = lockPath(first.sessionId);
+    const contender = await worker();
+    const rejected = await contender({ action: 'run', prompt: 'TASK', sessionId: first.sessionId });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.content[0].text, /already running/);
+    assert.equal(readFileSync(pointer, 'utf8'), first.runId);
+    writeFileSync(release, 'release');
+    await until(() => !alive());
+    const resumed = await run({ sessionId: first.sessionId });
+    assert.equal(resumed.status, 'completed');
+    assert.equal(readFileSync(pointer, 'utf8'), resumed.runId);
+  } finally {
+    writeFileSync(release, 'release');
+  }
+});
+
+test('an absent run directory is a stale pointer, not an unreadable run', async () => {
+  const sessionId = randomUUID();
+  writeFileSync(lockPath(sessionId), randomUUID());
+  const resumed = await run({ sessionId });
+  assert.equal(resumed.status, 'completed');
+  assert.equal(readFileSync(lockPath(sessionId), 'utf8'), resumed.runId);
+});
 
 test('concurrent processes enforce the global 64-run admission limit', async () => {
   const live = Array.from({ length: 63 }, () => syntheticRun());

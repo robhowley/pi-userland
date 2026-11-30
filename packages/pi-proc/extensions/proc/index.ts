@@ -16,14 +16,21 @@ import {
   watch,
   type FSWatcher,
 } from 'node:fs';
+import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
+import { StringDecoder } from 'node:string_decoder';
 import { Container, Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { Type } from '@sinclair/typebox';
 import {
   getAgentDir,
   parseFrontmatter,
+  parseSessionEntries,
+  SessionManager,
+  SettingsManager,
+  type SessionInfo,
   type ExtensionAPI,
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
@@ -49,10 +56,7 @@ function stopOwnedChildren(): void {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
     try {
       const state = inspect(runId);
-      if (terminal.has(state.status)) continue;
-      state.status = 'failed';
       state.error = 'Parent Pi process exited';
-      state.finishedAt = new Date().toISOString();
       saveState(state);
     } catch {
       /* Cleanup must not prevent parent exit. */
@@ -211,7 +215,22 @@ interface State {
 
 function readState(id: string): State {
   if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error(`Invalid run ID: ${id}`);
-  return JSON.parse(readFileSync(join(runsDir, id, 'status.json'), 'utf8')) as State;
+  const state = JSON.parse(readFileSync(join(runsDir, id, 'status.json'), 'utf8')) as State;
+  if (
+    !state ||
+    state.runId !== id ||
+    typeof state.sessionId !== 'string' ||
+    !state.sessionId ||
+    typeof state.cwd !== 'string' ||
+    !isAbsolute(state.cwd) ||
+    !['sync', 'async', 'detached'].includes(state.mode) ||
+    !['starting', 'running', 'completed', 'failed'].includes(state.status) ||
+    !Number.isFinite(Date.parse(state.startedAt)) ||
+    (state.pid !== undefined && (!Number.isSafeInteger(state.pid) || state.pid <= 0)) ||
+    (state.status === 'running' && state.pid === undefined)
+  )
+    throw new Error(`Invalid run state: ${id}`);
+  return state;
 }
 
 function saveState(state: State): void {
@@ -231,7 +250,10 @@ function alive(pid?: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EPERM') return true;
+    if (code === 'ESRCH') return false;
+    throw error;
   }
 }
 
@@ -239,8 +261,14 @@ function inspect(id: string): State {
   const state = readState(id);
   if (!terminal.has(state.status)) {
     const exitPath = join(runsDir, id, 'exit');
-    if (existsSync(exitPath)) {
-      const code = Number(readFileSync(exitPath, 'utf8'));
+    let exit: string | undefined;
+    try {
+      exit = readFileSync(exitPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (exit !== undefined) {
+      const code = Number(exit);
       state.exitCode = Number.isInteger(code) ? code : null;
       state.status = code === 0 ? 'completed' : 'failed';
       state.finishedAt = new Date().toISOString();
@@ -249,9 +277,9 @@ function inspect(id: string): State {
     }
     const starting =
       state.status === 'starting' && Date.now() - Date.parse(state.startedAt) < 10000;
-    if (!starting && !alive(state.pid)) {
+    if (!starting && !alive(state.pid) && !(state.pid && alive(-state.pid))) {
       state.status = 'failed';
-      state.error = 'Pi process exited without reporting completion';
+      state.error ||= 'Pi process exited without reporting completion';
       state.finishedAt = new Date().toISOString();
       saveState(state);
     }
@@ -295,8 +323,125 @@ function result(state: State) {
   };
 }
 
+function nativePath(path: string, cwd: string): string {
+  if (path.startsWith('file://')) return fileURLToPath(path);
+  return resolve(
+    cwd,
+    path === '~' ? homedir() : path.startsWith('~/') ? join(homedir(), path.slice(2)) : path,
+  );
+}
+function sessionPath(sessionId: string): boolean {
+  return sessionId.includes('/') || sessionId.includes('\\') || sessionId.endsWith('.jsonl');
+}
+function sessionReference(cwd: string, sessionId: string, sessions: SessionInfo[]): string {
+  if (sessionPath(sessionId)) {
+    const path = nativePath(sessionId, cwd);
+    let fd: number;
+    try {
+      fd = openSync(path, 'r');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return path;
+      throw error;
+    }
+    try {
+      // Pi 1.2 has no public header-only reader. Match its bounded discovery scan,
+      // using the native parser to skip blank/malformed lines before the header.
+      const limit = 1024 * 1024;
+      const buffer = Buffer.allocUnsafe(4096);
+      const decoder = new StringDecoder('utf8');
+      let scanned = 0;
+      let pending = '';
+      for (;;) {
+        const bytes = readSync(fd, buffer, 0, Math.min(buffer.length, limit - scanned) || 1, null);
+        scanned += bytes;
+        if (scanned > limit)
+          throw new Error(`Session header exceeds ${limit}-byte scan limit: ${path}`);
+        if (!scanned) return path; // Native Pi initializes an empty explicit file.
+        pending += bytes ? decoder.write(buffer.subarray(0, bytes)) : `${decoder.end()}\n`;
+        let newline: number;
+        while ((newline = pending.indexOf('\n')) !== -1) {
+          const header = parseSessionEntries(pending.slice(0, newline))[0];
+          pending = pending.slice(newline + 1);
+          if (!header) continue;
+          if (header?.type !== 'session' || typeof header.id !== 'string')
+            throw new Error(`Invalid session file: ${path}`);
+          return `${resolve(cwd, header.cwd || cwd)}\0${header.id}`;
+        }
+        if (!bytes) throw new Error(`Invalid session file: ${path}`);
+      }
+    } finally {
+      closeSync(fd);
+    }
+  }
+  const local = sessions.filter((session) => resolve(session.cwd) === cwd);
+  const match =
+    local.find((session) => session.id === sessionId) ??
+    local.find((session) => session.id.startsWith(sessionId));
+  return `${cwd}\0${match?.id ?? sessionId}`;
+}
+async function resumeReferences(cwd: string, sessionId: string, args: string[]) {
+  const configured =
+    flagValue(args, '--session-dir') ||
+    process.env['PI_CODING_AGENT_SESSION_DIR'] ||
+    SettingsManager.create(cwd).getSessionDir();
+  const sessionDir = configured ? nativePath(configured, cwd) : undefined;
+  const exact = sessionPath(sessionId)
+    ? undefined
+    : SessionManager.findById(cwd, sessionId, sessionDir);
+  const sessions =
+    sessionPath(sessionId) || exact ? [] : await SessionManager.list(cwd, sessionDir);
+  return (run: Pick<State, 'cwd' | 'sessionId'>) => {
+    const requested = sessionReference(cwd, exact ?? sessionId, sessions);
+    const previous = sessionReference(run.cwd, run.sessionId, []);
+    // State stores the original selector, not its storage flags. A live prefix could
+    // name this session even when the caller's current storage resolves it elsewhere.
+    return (
+      previous === requested ||
+      (!sessionPath(run.sessionId) && requested.startsWith(previous)) ||
+      (!sessionPath(sessionId) &&
+        requested === `${cwd}\0${sessionId}` &&
+        previous.startsWith(requested))
+    );
+  };
+}
+function ownsSession(state: State): boolean {
+  if (!terminal.has(state.status)) return true;
+  // A recorded exit means Pi stopped, even if an unrelated background tool remains.
+  // Failed launches/shutdowns without completion still own any surviving group.
+  return (
+    state.status === 'failed' && state.exitCode === undefined && !!(state.pid && alive(-state.pid))
+  );
+}
+function lockedRun(path: string): State | undefined {
+  let runId: string;
+  try {
+    runId = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  try {
+    return inspect(runId);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // A removed run is stale. A missing file inside an existing run is uncertain.
+    try {
+      statSync(join(runsDir, runId));
+    } catch (missing) {
+      if ((missing as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw missing;
+    }
+    throw error;
+  }
+}
+
 // Serialize admission across Pi processes. No awaited work may hold this transaction.
-function admit(cwd: string, sessionId: string, runId: string): void {
+function admit(
+  cwd: string,
+  sessionId: string,
+  runId: string,
+  conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => boolean,
+): void {
   const path = join(home, 'admission.sqlite');
   try {
     closeSync(openSync(path, 'wx', 0o600));
@@ -306,7 +451,7 @@ function admit(cwd: string, sessionId: string, runId: string): void {
   const db = new DatabaseSync(path);
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
-    if (activeCount() >= 64) throw new Error('Pi process limit reached (64 active runs)');
+    if (activeCount(conflicts) >= 64) throw new Error('Pi process limit reached (64 active runs)');
     ensureLock(cwd, sessionId, runId);
     db.exec('COMMIT');
   } finally {
@@ -314,23 +459,17 @@ function admit(cwd: string, sessionId: string, runId: string): void {
   }
 }
 
-// Session lock files are pointers. Only admission replaces them, never completion or wait.
+// Keep pointer filenames and state unchanged. Admission compares normalized references
+// across existing pointers; completion and wait never replace them.
 function ensureLock(cwd: string, sessionId: string, runId: string): void {
   const identity =
     isAbsolute(sessionId) || sessionId.includes('/')
       ? resolve(cwd, sessionId)
       : `${cwd}\0${sessionId}`;
   const path = join(locksDir, createHash('sha256').update(identity).digest('hex') + '.lock');
-  if (existsSync(path)) {
-    const previous = readFileSync(path, 'utf8');
-    let stale: boolean;
-    try {
-      stale = terminal.has(inspect(previous).status);
-    } catch {
-      stale = true;
-    }
-    if (!stale) throw new Error(`Session ${sessionId} is already running (${previous})`);
-  }
+  const previous = lockedRun(path);
+  if (previous && ownsSession(previous))
+    throw new Error(`Session ${sessionId} is already running (${previous.runId})`);
   writeFileSync(path, runId, { mode: 0o600 });
 }
 
@@ -416,17 +555,14 @@ async function wait(ids: string[], timeoutMs?: number, signal?: AbortSignal) {
   };
 }
 
-function activeCount(): number {
-  if (!existsSync(locksDir)) return 0;
+function activeCount(conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => boolean): number {
   let active = 0;
   for (const file of readdirSync(locksDir)) {
-    const lock = join(locksDir, file);
-    try {
-      const runId = readFileSync(lock, 'utf8');
-      if (!terminal.has(inspect(runId).status)) active++;
-    } catch {
-      /* Missing or invalid runs are stale; admission may replace their pointers. */
-    }
+    const state = lockedRun(join(locksDir, file));
+    if (!state || !ownsSession(state)) continue;
+    if (conflicts?.(state))
+      throw new Error(`Session ${state.sessionId} is already running (${state.runId})`);
+    active++;
   }
   return active;
 }
@@ -932,6 +1068,9 @@ export default function piProc(pi: ExtensionAPI) {
             ? agent.instructions
             : undefined;
         const sessionId = params.sessionId ?? randomUUID();
+        const conflicts =
+          params.sessionId === undefined ? undefined : await resumeReferences(cwd, sessionId, args);
+        if (signal?.aborted) throw new Error('Run aborted before launch');
         const runId = randomUUID();
         const mode = params.mode ?? 'sync';
         mkdirSync(runsDir, { recursive: true, mode: 0o700 });
@@ -948,7 +1087,7 @@ export default function piProc(pi: ExtensionAPI) {
         };
         saveState(state);
         try {
-          admit(cwd, sessionId, runId);
+          admit(cwd, sessionId, runId, conflicts);
         } catch (error) {
           rmSync(dir, { force: true, recursive: true });
           throw error;

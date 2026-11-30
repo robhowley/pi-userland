@@ -27,6 +27,7 @@ const input=index<0?null:argv[index+1];
 const instructions=input===null?null:fs.existsSync(input)?fs.readFileSync(input,'utf8'):input;
 const stdin=fs.readFileSync(0,'utf8');
 const delay=/SLEEP:(\\d+)/.exec(stdin);
+if(process.env.PI_PROC_TEST_READY)fs.writeFileSync(process.env.PI_PROC_TEST_READY,String(process.pid));
 if(delay)Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,Number(delay[1]));
 console.log(JSON.stringify({argv,instructions,stdin}));
 if(stdin.includes('FAIL'))process.exit(31);
@@ -235,27 +236,42 @@ test('sync, async, detached, wait, resume, UI and failures remain functional', a
 });
 
 test('parent exit stops async but not detached jobs', async () => {
+  writeAgent(project, agent);
   const launch = (mode) => {
+    const ready = join(root, `${mode}.ready`);
     const child = spawnSync(
       process.execPath,
       ['--experimental-strip-types', join(import.meta.dirname, 'launch-and-exit.mjs'), mode],
       {
         cwd,
-        env: { ...process.env, PI_PROC_TEST_CWD: cwd },
+        env: { ...process.env, PI_PROC_TEST_CWD: cwd, PI_PROC_TEST_READY: ready },
         encoding: 'utf8',
         timeout: 5000,
       },
     );
     assert.equal(child.status, 0, child.stderr);
-    return JSON.parse(child.stdout.trim());
+    return { run: JSON.parse(child.stdout.trim()), pid: Number(readFileSync(ready, 'utf8')) };
   };
-  const asyncRun = launch('async');
-  const asyncState = JSON.parse(
-    readFileSync(join(root, 'state', 'runs', asyncRun.runId, 'status.json'), 'utf8'),
-  );
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      if (error.code === 'ESRCH') return false;
+      throw error;
+    }
+  };
+  const { run: asyncRun, pid } = launch('async');
+  const stopped = Date.now() + 3000;
+  while (alive(pid) && Date.now() < stopped)
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(alive(pid), false);
+  const asyncState = (await call({ action: 'wait', runIds: [asyncRun.runId], timeoutMs: 0 }))
+    .runs[0];
   assert.equal(asyncState.status, 'failed');
   assert.match(asyncState.error, /Parent Pi process exited/);
-  const detached = launch('detached');
+  const { run: detached, pid: detachedPid } = launch('detached');
+  assert.equal(alive(detachedPid), true);
   const directory = join(root, 'state', 'runs', detached.runId);
   const deadline = Date.now() + 3000;
   while (!existsSync(join(directory, 'exit')) && Date.now() < deadline) {
