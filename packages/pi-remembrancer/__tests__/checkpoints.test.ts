@@ -67,6 +67,28 @@ function legacyProposal(id: string, state: ProposalState): Proposal {
   };
 }
 
+it('checks scalar revisions without parsing bodies and observes concurrent edits and deletion', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'remembrancer-revision-'));
+  const store = new CheckpointStore(join(dir, 'index.sqlite'));
+  const sql = new DatabaseSync(store.file);
+  try {
+    sql
+      .prepare('INSERT INTO proposals VALUES (?, ?, ?, ?)')
+      .run('candidate', 7, 'pending', 'invalid JSON');
+    expect(() => store.assertProposalRevision('candidate', 7)).not.toThrow();
+    expect(() => store.assertProposalRevision('candidate', 6)).toThrow('Stale proposal');
+    sql.prepare('UPDATE proposals SET revision = 8 WHERE id = ?').run('candidate');
+    expect(() => store.assertProposalRevision('candidate', 7)).toThrow('Stale proposal');
+    expect(() => store.assertProposalRevision('candidate', 8)).not.toThrow();
+    sql.prepare('DELETE FROM proposals WHERE id = ?').run('candidate');
+    expect(() => store.assertProposalRevision('candidate', 8)).toThrow('Missing proposal');
+  } finally {
+    sql.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 function restoreLegacyCaptureSchema(sql: DatabaseSync) {
   sql.exec(`DROP TABLE capture_jobs; DROP TABLE capture_control;
     CREATE TABLE capture_jobs (

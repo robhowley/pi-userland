@@ -246,7 +246,8 @@ export async function reviewPreparedCapture(
         artifacts.assertDelivered();
         submitted = true;
         if (view)
-          for (const proposal of view.proposals) readProposal(db, proposal.id, proposal.revision);
+          for (const proposal of view.proposals)
+            db.assertProposalRevision(proposal.id, proposal.revision);
         staged = validateCaptureSubmission(args, current, view?.tasks ?? [], view?.proposals ?? []);
         assertFresh();
         return { ...reply({ accepted: true }), terminate: true };
@@ -267,7 +268,8 @@ export async function reviewPreparedCapture(
     artifacts.assertDelivered();
     if (!submitted || staged === undefined) throw new Error('Reviewer did not submit a result');
     if (view)
-      for (const proposal of view.proposals) readProposal(db, proposal.id, proposal.revision);
+      for (const proposal of view.proposals)
+        db.assertProposalRevision(proposal.id, proposal.revision);
   } finally {
     // runReviewer has already awaited disposal, including cancellation cleanup.
     artifacts.dispose();

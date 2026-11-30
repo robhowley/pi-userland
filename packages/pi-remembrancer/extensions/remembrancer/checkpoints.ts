@@ -296,6 +296,18 @@ export class CheckpointStore {
     );
   }
 
+  assertProposalRevision(id: string, revision: number): void {
+    const row = this.db.prepare('SELECT revision FROM proposals WHERE id = ?').get(id);
+    if (!row)
+      throw new CaptureRetryableError(
+        'Missing proposal; discard partial reads and refresh the list.',
+      );
+    if (row['revision'] !== revision)
+      throw new CaptureRetryableError(
+        'Stale proposal; discard partial reads and refresh the list/current detail.',
+      );
+  }
+
   proposal(id: string): Proposal | undefined {
     const row = this.db.prepare('SELECT body FROM proposals WHERE id = ?').get(id);
     return row ? (JSON.parse(row['body'] as string) as Proposal) : undefined;
