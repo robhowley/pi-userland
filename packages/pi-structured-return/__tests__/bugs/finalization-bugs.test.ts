@@ -12,7 +12,7 @@ it('SR-016 does not report a failed command as passing when no diagnostic matche
     fs.writeFileSync(log, "Error: Cannot find module '/project/missing-test.mjs'\n");
     const input = { tool: 'node:test', status: 'pass' as const, summary: 'tests completed', failures: [] };
     expect(prior(input, 1, log, '/project')).toMatchObject({ status: 'pass', summary: 'tests completed' });
-    expect(finalizeResult(input, 1, log, '/project')).toMatchObject({ status: 'error', summary: 'command exited 1; parser reported no failures', rawTail: "Error: Cannot find module '/project/missing-test.mjs'\n" });
+    expect(finalizeResult(input, 1, log, '/project')).toMatchObject({ status: 'error', summary: 'command exited 1; tests completed', rawTail: "Error: Cannot find module '/project/missing-test.mjs'\n" });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -64,6 +64,37 @@ it.each([
   fakeHelper(`process.stdout.write(${JSON.stringify(output)});setInterval(()=>{},1000);`);
   await expect(callNative({})).rejects.toThrow('native protocol error');
 });
+it.each([-1, 0, 1])(
+  'R015 bounds each protocol frame by UTF-8 bytes at limit %+i',
+  async (offset) => {
+    fakeHelper(`const metadata={protocol:1,version:${JSON.stringify(version)}};
+    console.log(JSON.stringify({...metadata,event:'ready'}));
+    process.stdin.once('data',()=>{
+      const message={...metadata,result:{tool:'fixture',status:'pass',summary:''}};
+      const overhead=Buffer.byteLength(JSON.stringify(message)+'\\n');
+      message.result.summary='x'.repeat(16*1024*1024+${offset}-overhead);
+      process.stdout.write(JSON.stringify(message)+'\\n',()=>process.exit(0));
+    });`);
+    if (offset > 0) await expect(callNative({})).rejects.toThrow('exceeds 16 MiB');
+    else
+      expect((await callNative<{ summary: string }>({})).summary.length).toBeGreaterThan(
+        16 * 1024 * 1024 - 1024,
+      );
+  },
+  10000,
+);
+
+it('R015 accepts split multibyte UTF-8 below the byte limit', async () => {
+  fakeHelper(`const metadata={protocol:1,version:${JSON.stringify(version)}};
+    console.log(JSON.stringify({...metadata,event:'ready'}));
+    process.stdin.once('data',()=>{
+      const bytes=Buffer.from(JSON.stringify({...metadata,result:{tool:'fixture',status:'pass',summary:'漢😀'}})+'\\n');
+      let offset=0;
+      const send=()=>{if(offset===bytes.length)return process.exit(0);process.stdout.write(bytes.subarray(offset,++offset),()=>setImmediate(send));};send();
+    });`);
+  expect(await callNative({})).toMatchObject({ summary: '漢😀' });
+});
+
 it('rejects truncated protocol output', async () => {
   fakeHelper(`process.stdout.write('{');`);
   await expect(callNative({})).rejects.toThrow('missing or incomplete protocol response');

@@ -40,8 +40,9 @@ export function callNative<T>(request: object, signal?: AbortSignal, isRun = fal
   const executable = nativeExecutable();
   return new Promise((resolve, reject) => {
     const child = spawn(executable, [], { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
-    let buffer = '',
-      stderr = '';
+    let chunks: Buffer[] = [];
+    let pendingBytes = 0;
+    let stderr = '';
     let value: T | undefined;
     let failure: Error | undefined;
     let commandPid: number | undefined;
@@ -77,17 +78,23 @@ export function callNative<T>(request: object, signal?: AbortSignal, isRun = fal
       signal?.removeEventListener('abort', abort);
       child.stdin.destroy();
     };
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    child.stdout.on('data', (chunk: Buffer) => {
       if (failure) return;
-      buffer += chunk;
-      if (buffer.length > 16 * 1024 * 1024) {
-        stop(new Error('Structured Return native protocol response exceeds 16 MiB.'));
-        return;
-      }
-      let newline: number;
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline);
-        buffer = buffer.slice(newline + 1);
+      let start = 0;
+      while (start < chunk.length) {
+        const newline = chunk.indexOf(10, start);
+        const end = newline < 0 ? chunk.length : newline + 1;
+        if (pendingBytes + end - start > 16 * 1024 * 1024) {
+          stop(new Error('Structured Return native protocol response exceeds 16 MiB.'));
+          return;
+        }
+        chunks.push(chunk.subarray(start, end));
+        pendingBytes += end - start;
+        start = end;
+        if (newline < 0) return;
+        const line = Buffer.concat(chunks, pendingBytes).subarray(0, -1).toString('utf8');
+        chunks = [];
+        pendingBytes = 0;
         try {
           const message = JSON.parse(line);
           if (message.protocol !== protocol || message.version !== version) {
@@ -153,7 +160,12 @@ export function callNative<T>(request: object, signal?: AbortSignal, isRun = fal
     });
     child.on('close', (code) => {
       cleanup();
-      if (code !== 0 || failure || value === undefined || buffer.trim()) {
+      if (
+        code !== 0 ||
+        failure ||
+        value === undefined ||
+        Buffer.concat(chunks, pendingBytes).toString('utf8').trim()
+      ) {
         if (commandPid) killTree(commandPid);
         reject(
           failure ??

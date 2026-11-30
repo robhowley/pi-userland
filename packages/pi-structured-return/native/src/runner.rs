@@ -68,6 +68,23 @@ fn terminate_group(pid: u32, force: bool) {
 }
 
 pub fn run(request: RunRequest) -> Result<Value, String> {
+    let result = run_command(&request);
+    result.map_err(|mut error| {
+        // Setup or capture may fail after creating some artifacts. Keep recovery paths.
+        for stream in ["stdout", "stderr", "combined"] {
+            let path = Path::new(&request.run_dir).join(format!("{}.{stream}.log", request.run_id));
+            if path.is_file() {
+                error.push_str(&format!(
+                    "\n{stream} log (may be incomplete): {}",
+                    path.display()
+                ));
+            }
+        }
+        error
+    })
+}
+
+fn run_command(request: &RunRequest) -> Result<Value, String> {
     if request.run_id.is_empty()
         || !request
             .run_id
@@ -87,7 +104,14 @@ pub fn run(request: RunRequest) -> Result<Value, String> {
     #[cfg(unix)]
     let mut command = {
         let mut c = Command::new("/bin/sh");
-        c.args(["-c", &request.command]);
+        // EOF on this private gate prevents command side effects if the helper dies
+        // before the parent can receive the command's process-group ID.
+        c.args([
+            "-c",
+            "read -r _sr_start && exec /bin/sh -c \"$1\" </dev/null",
+            "structured-return",
+            &request.command,
+        ]);
         c
     };
     #[cfg(windows)]
@@ -103,15 +127,35 @@ pub fn run(request: RunRequest) -> Result<Value, String> {
     }
     let child = command
         .current_dir(&request.cwd)
-        .stdin(Stdio::null())
+        .stdin(if cfg!(unix) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
     let mut guard = ChildGuard { child, armed: true };
     let pid = guard.child.id();
-    println!("{}", crate::message(json!({"event":"started", "pid":pid})));
-    io::stdout().flush().map_err(|e| e.to_string())?;
+    {
+        let mut output = io::stdout().lock();
+        writeln!(
+            output,
+            "{}",
+            crate::message(json!({"event":"started", "pid":pid}))
+        )
+        .map_err(|e| e.to_string())?;
+        output.flush().map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    guard
+        .child
+        .stdin
+        .take()
+        .ok_or("launch gate unavailable")?
+        .write_all(b"\n")
+        .map_err(|e| e.to_string())?;
     let mut stdout = guard.child.stdout.take().ok_or("stdout unavailable")?;
     let mut stderr = guard.child.stderr.take().ok_or("stderr unavailable")?;
     let cancelled = Arc::new(AtomicBool::new(false));

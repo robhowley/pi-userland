@@ -1,4 +1,5 @@
 import path from 'node:path';
+import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { globSync } from 'glob';
 import { Type } from '@sinclair/typebox';
@@ -10,6 +11,7 @@ import { runNative } from './native';
 import { loadProjectConfig } from './config/project-config';
 import { resolveParser, listParsers } from './config/registry';
 import { readTail } from './parsers/utils';
+import tailFallback from './parsers/tail-fallback';
 import {
   appendRun,
   readLifetimeStats,
@@ -123,32 +125,74 @@ export default function structuredReturn(pi: ExtensionAPI) {
       _onUpdate: unknown,
       ctx: ExtensionContext,
     ) {
-      const cwd = path.resolve(args.cwd ?? ctx.cwd ?? process.cwd());
+      // Resolve through the filesystem before normalizing symlink/.. components.
+      const cwd = fs.realpathSync.native(args.cwd ?? ctx.cwd ?? process.cwd());
       const runDir = ensureRunDir(cwd);
       const runId = randomUUID();
       const argv = shellSplit(args.command);
-      const { exitCode, rawBytes, cancelled, ...logs } = await runNative(
-        args.command,
+      const {
+        exitCode,
+        rawBytes,
+        cancelled: captureCancelled,
+        ...logs
+      } = await runNative(args.command, cwd, runDir, runId, signal);
+      let parserId = 'unknown';
+      let result: ParsedResult = {
+        tool: parserId,
+        status: 'error',
+        summary: 'command cancelled',
+        exitCode,
         cwd,
-        runDir,
-        runId,
-        signal,
-      );
-      const artifactPaths = expandArtifactPaths(args.artifactPaths ?? [], cwd);
-      const runCtx: RunContext = {
-        command: args.command,
-        argv,
-        cwd,
-        artifactPaths,
-        signal,
-        ...logs,
+        logPath: logs.logPath,
       };
-      const registrations = loadProjectConfig(cwd);
-      const parser = await resolveParser({ cwd, parseAs: args.parseAs, argv, registrations });
-      const parsed = cancelled
-        ? { tool: parser.id, status: 'error' as const, summary: 'command cancelled', failures: [] }
-        : await parser.parse(runCtx);
-      const result = finalizeResult(parsed, exitCode, logs.logPath, cwd);
+      if (!captureCancelled && !signal?.aborted) {
+        try {
+          const artifactPaths = expandArtifactPaths(args.artifactPaths ?? [], cwd);
+          const runCtx: RunContext = {
+            command: args.command,
+            argv,
+            cwd,
+            artifactPaths,
+            signal,
+            ...logs,
+          };
+          const registrations = loadProjectConfig(cwd);
+          const parser = await resolveParser({ cwd, parseAs: args.parseAs, argv, registrations });
+          parserId = parser.id;
+          if (!signal?.aborted) {
+            // Successful fallback output is summary-only. Do not read and transmit a
+            // potentially enormous tail just to discard it in formatResult.
+            const parsed =
+              parser === tailFallback && exitCode === 0
+                ? {
+                    tool: 'unknown',
+                    status: 'pass' as const,
+                    summary: 'command completed; no parser matched',
+                  }
+                : await parser.parse(runCtx);
+            result = finalizeResult(parsed, exitCode, logs.logPath, cwd);
+          }
+        } catch (error) {
+          // Capture succeeded. Parsing/configuration failures must not hide its
+          // exit status or logs, nor reread an oversized log into the response.
+          result = {
+            ...result,
+            tool: parserId,
+            summary: `could not parse command output: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+      }
+      const cancelled = captureCancelled || Boolean(signal?.aborted);
+      if (cancelled) {
+        result = {
+          tool: parserId,
+          status: 'error',
+          summary: 'command cancelled',
+          exitCode,
+          cwd,
+          logPath: logs.logPath,
+        };
+      }
       const resultText = formatResult(result);
 
       const parsedBytes = Buffer.byteLength(resultText, 'utf8');
@@ -156,7 +200,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
         appendRun({
           ts: new Date().toISOString(),
           session: ctx.sessionManager?.getSessionFile?.() ?? undefined,
-          parser: parser.id,
+          parser: parserId,
           rawBytes,
           parsedBytes,
           command: stripCdPrefix(args.command),
@@ -172,8 +216,8 @@ export default function structuredReturn(pi: ExtensionAPI) {
         ],
         details: {
           exitCode,
-          logPath: logs.logPath,
-          parser: parser.id,
+          ...logs,
+          parser: parserId,
           rawBytes,
           parsedBytes,
           cancelled,
@@ -263,7 +307,7 @@ export function finalizeResult(
   const finalized: ParsedResult = { ...result, exitCode, cwd, logPath };
   if (exitCode !== 0 && finalized.status === 'pass') {
     finalized.status = 'error';
-    finalized.summary = `command exited ${exitCode}; parser reported no failures`;
+    finalized.summary = `command exited ${exitCode}; ${finalized.summary}`;
   }
   // Surface catastrophic failures (command not found, permission denied, missing
   // interpreter, etc.) — the combined log contains the actual diagnostic.
