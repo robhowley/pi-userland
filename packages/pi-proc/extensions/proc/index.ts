@@ -1,0 +1,624 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+  openSync,
+  readSync,
+  closeSync,
+  watch,
+  type FSWatcher,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { Type } from '@sinclair/typebox';
+import { parseFrontmatter, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
+
+const home = process.env['PI_PROC_HOME'] || join(homedir(), '.pi', 'agent', 'pi-proc');
+const runsDir = join(home, 'runs');
+const locksDir = join(home, 'locks');
+// Execute through POSIX sh: almost no overhead, and a detached process can record its exit after Pi exits.
+const shellScript = [
+  'dir=$1; shift',
+  '"$@" <"$dir/prompt.txt" >"$dir/stdout.log" 2>"$dir/stderr.log"',
+  'code=$?',
+  'printf "%s" "$code" >"$dir/exit.tmp" && mv "$dir/exit.tmp" "$dir/exit"',
+  'exit "$code"',
+].join('\n');
+const terminal = new Set(['completed', 'failed']);
+const children = new Map<string, ChildProcess>();
+// Normal runs belong to this Pi process; detached runs do not.
+// A private process group lets cleanup signal Pi and its ordinary tool subprocesses.
+const ownedChildren = new Map<ChildProcess, string>();
+function stopOwnedChildren(): void {
+  for (const [child, runId] of ownedChildren) {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
+    try {
+      const state = inspect(runId);
+      if (terminal.has(state.status)) continue;
+      state.status = 'failed';
+      state.error = 'Parent Pi process exited';
+      state.finishedAt = new Date().toISOString();
+      saveState(state);
+    } catch {
+      /* Cleanup must not prevent parent exit. */
+    }
+    try {
+      process.kill(-child.pid, 'SIGTERM');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          /* Already gone. */
+        }
+      }
+    }
+  }
+}
+function trackOwnedChild(child: ChildProcess, runId: string): void {
+  if (!ownedChildren.size) process.on('exit', stopOwnedChildren);
+  ownedChildren.set(child, runId);
+}
+function releaseOwnedChild(child: ChildProcess): void {
+  if (!ownedChildren.delete(child)) return;
+  if (!ownedChildren.size) process.off('exit', stopOwnedChildren);
+}
+
+// Ephemeral, session-local UI state. No job history, timers, or additional persistence.
+const visibleRuns = new Map<string, { sessionId: string; detached: boolean }>();
+let currentSessionId: string | undefined;
+let statusUi: { setStatus(key: string, text: string | undefined): void } | undefined;
+
+function updateStatus(): void {
+  if (!statusUi || !currentSessionId) return;
+  let running = 0;
+  let detached = 0;
+  for (const run of visibleRuns.values()) {
+    if (run.sessionId !== currentSessionId) continue;
+    running++;
+    if (run.detached) detached++;
+  }
+  statusUi.setStatus(
+    'pi-proc',
+    running
+      ? `pi-proc · ${running} running${detached ? ` · ${detached} detached` : ''}`
+      : undefined,
+  );
+}
+// Opt-in agent files are launch configuration, not an orchestration runtime.
+// Reuse Pi's own YAML parser instead of shipping another parser/dependency.
+interface AgentConfig {
+  model: string | undefined;
+  tools: string | undefined;
+  thinking: string | undefined;
+  instructions: string;
+}
+function loadAgent(name: string, cwd: string): AgentConfig {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) {
+    throw new Error(`Invalid agent name: ${JSON.stringify(name)} (use letters, numbers, _ or -)`);
+  }
+  const project = join(cwd, '.pi', 'agents', `${name}.md`);
+  const user = join(homedir(), '.pi', 'agent', 'agents', `${name}.md`);
+  for (const path of [project, user]) {
+    let file;
+    try {
+      file = lstatSync(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw new Error(`Cannot inspect agent file ${path}: ${String(error)}`);
+    }
+    // A found project entry is authoritative, even if invalid. No symlink escapes.
+    if (!file.isFile()) throw new Error(`Invalid agent file ${path}: expected a regular file`);
+    try {
+      const source = readFileSync(path, 'utf8');
+      const normalized = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+      if (!/^---[ \t]*\n/.test(normalized) || !/\n---[ \t]*(?:\n|$)/.test(normalized.slice(4))) {
+        throw new Error('missing or unterminated YAML frontmatter');
+      }
+      const { frontmatter, body } = parseFrontmatter<Record<string, unknown>>(source);
+      if (!frontmatter || typeof frontmatter !== 'object' || Array.isArray(frontmatter)) {
+        throw new Error('YAML frontmatter must be a mapping');
+      }
+      const stringField = (key: 'model' | 'thinking'): string | undefined => {
+        const value = frontmatter[key];
+        if (!Object.hasOwn(frontmatter, key)) return undefined;
+        if (typeof value !== 'string' || !value.trim())
+          throw new Error(`${key} must be a nonempty string`);
+        return value.trim();
+      };
+      let tools: string | undefined;
+      if (Object.hasOwn(frontmatter, 'tools')) {
+        const value = frontmatter['tools'];
+        const entries = typeof value === 'string' ? value.split(',') : value;
+        if (
+          !Array.isArray(entries) ||
+          !entries.length ||
+          entries.some((t) => typeof t !== 'string' || !t.trim())
+        ) {
+          throw new Error('tools must be a nonempty comma-separated string or list of strings');
+        }
+        tools = entries.map((t) => (t as string).trim()).join(',');
+      }
+      return {
+        model: stringField('model'),
+        tools,
+        thinking: stringField('thinking'),
+        instructions: body,
+      };
+    } catch (error) {
+      throw new Error(
+        `Invalid agent file ${path}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  throw new Error(`Agent ${JSON.stringify(name)} not found. Checked:\n  ${project}\n  ${user}`);
+}
+function hasFlag(args: string[], ...names: string[]): boolean {
+  return args.some((arg) => names.includes(arg));
+}
+function flagValue(args: string[], name: string): string | undefined {
+  for (let i = args.length - 1; i >= 0; i--) {
+    if (args[i] === name) return args[i + 1];
+  }
+  return undefined;
+}
+function hasThinkingSuffix(model?: string): boolean {
+  return /:(?:off|minimal|low|medium|high|xhigh|max)$/.test(model ?? '');
+}
+const fallbackMs = 5000;
+const reserved = new Set([
+  '--',
+  '--print',
+  '-p',
+  '--mode',
+  '--session',
+  '--session-id',
+  '--no-session',
+  '--continue',
+  '-c',
+  '--resume',
+  '-r',
+  '--fork',
+]);
+
+interface State {
+  runId: string;
+  sessionId: string;
+  cwd: string;
+  mode: 'sync' | 'async' | 'detached';
+  status: 'starting' | 'running' | 'completed' | 'failed';
+  startedAt: string;
+  pid?: number;
+  finishedAt?: string;
+  exitCode?: number | null;
+  error?: string;
+}
+
+function readState(id: string): State {
+  if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error(`Invalid run ID: ${id}`);
+  return JSON.parse(readFileSync(join(runsDir, id, 'status.json'), 'utf8')) as State;
+}
+
+function saveState(state: State): void {
+  const dir = join(runsDir, state.runId);
+  const temp = join(dir, `status.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temp, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
+    renameSync(temp, join(dir, 'status.json'));
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+function alive(pid?: number): boolean {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function inspect(id: string): State {
+  const state = readState(id);
+  if (!terminal.has(state.status)) {
+    const exitPath = join(runsDir, id, 'exit');
+    if (existsSync(exitPath)) {
+      const code = Number(readFileSync(exitPath, 'utf8'));
+      state.exitCode = Number.isInteger(code) ? code : null;
+      state.status = code === 0 ? 'completed' : 'failed';
+      state.finishedAt = new Date().toISOString();
+      saveState(state);
+      return state;
+    }
+    const starting =
+      state.status === 'starting' && Date.now() - Date.parse(state.startedAt) < 10000;
+    if (!starting && !alive(state.pid)) {
+      state.status = 'failed';
+      state.error = 'Pi process exited without reporting completion';
+      state.finishedAt = new Date().toISOString();
+      saveState(state);
+    }
+  }
+  return state;
+}
+
+function tail(path: string, maxBytes: number): string | undefined {
+  if (!existsSync(path)) return undefined;
+  const size = statSync(path).size;
+  const length = Math.min(size, maxBytes);
+  const buf = Buffer.alloc(length);
+  const fd = openSync(path, 'r');
+  try {
+    readSync(fd, buf, 0, length, size - length);
+  } finally {
+    closeSync(fd);
+  }
+  return `${size > length ? '[truncated; see log]\n' : ''}${buf.toString('utf8').trim()}`;
+}
+
+function result(state: State) {
+  const dir = join(runsDir, state.runId);
+  return {
+    runId: state.runId,
+    sessionId: state.sessionId,
+    status: state.status,
+    ...(terminal.has(state.status)
+      ? {
+          exitCode: state.exitCode ?? null,
+          result: tail(join(dir, 'stdout.log'), 24 * 1024) ?? '',
+          ...(state.status === 'failed'
+            ? {
+                error:
+                  state.error || tail(join(dir, 'stderr.log'), 4096) || 'Pi exited unsuccessfully',
+              }
+            : {}),
+          logPath: join(dir, 'stdout.log'),
+        }
+      : {}),
+  };
+}
+
+// Serialize admission across Pi processes. No awaited work may hold this transaction.
+function admit(cwd: string, sessionId: string, runId: string): void {
+  const path = join(home, 'admission.sqlite');
+  try {
+    closeSync(openSync(path, 'wx', 0o600));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+  const db = new DatabaseSync(path);
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+    if (activeCount() >= 64) throw new Error('Pi process limit reached (64 active runs)');
+    ensureLock(cwd, sessionId, runId);
+    db.exec('COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
+// Session lock files are pointers. Only admission replaces them, never completion or wait.
+function ensureLock(cwd: string, sessionId: string, runId: string): void {
+  const identity =
+    isAbsolute(sessionId) || sessionId.includes('/')
+      ? resolve(cwd, sessionId)
+      : `${cwd}\0${sessionId}`;
+  const path = join(locksDir, createHash('sha256').update(identity).digest('hex') + '.lock');
+  if (existsSync(path)) {
+    const previous = readFileSync(path, 'utf8');
+    let stale: boolean;
+    try {
+      stale = terminal.has(inspect(previous).status);
+    } catch {
+      stale = true;
+    }
+    if (!stale) throw new Error(`Session ${sessionId} is already running (${previous})`);
+  }
+  writeFileSync(path, runId, { mode: 0o600 });
+}
+
+async function wait(ids: string[], timeoutMs?: number, signal?: AbortSignal) {
+  const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
+  const states = new Map(ids.map((id) => [id, inspect(id)]));
+  const pending = new Set(ids.filter((id) => !terminal.has(states.get(id)!.status)));
+  if (pending.size && timeoutMs !== 0 && !signal?.aborted) {
+    await new Promise<void>((resolve, reject) => {
+      const watchers: FSWatcher[] = [];
+      const listeners: Array<[ChildProcess, () => void]> = [];
+      let done = false;
+      const fallback = setInterval(() => refreshAll(), fallbackMs);
+      let timeout: NodeJS.Timeout | undefined;
+      const onAbort = () => finish();
+      const finish = (error?: unknown) => {
+        if (done) return;
+        done = true;
+        if (fallback) clearInterval(fallback);
+        if (timeout) clearTimeout(timeout);
+        for (const watcher of watchers) watcher.close();
+        for (const [child, listener] of listeners) child.off('close', listener);
+        signal?.removeEventListener('abort', onAbort);
+        if (error !== undefined) reject(error);
+        else resolve();
+      };
+      const refresh = (id: string) => {
+        if (!pending.has(id) || done) return;
+        try {
+          const state = inspect(id);
+          states.set(id, state);
+          if (terminal.has(state.status)) pending.delete(id);
+          if (!pending.size) finish();
+        } catch (error) {
+          finish(error);
+        }
+      };
+      const refreshAll = () => {
+        for (const id of pending) refresh(id);
+      };
+
+      for (const id of pending) {
+        const child = children.get(id);
+        if (child && child.exitCode === null && child.signalCode === null) {
+          const listener = () => refresh(id);
+          child.once('close', listener);
+          listeners.push([child, listener]);
+        } else {
+          // The run may belong to another Pi process, or have outlived its caller.
+          // The shell wrapper writes an 'exit' file before exiting.
+          try {
+            const watcher = watch(join(runsDir, id), (_event, file) => {
+              if (file === null || file === 'exit') refresh(id);
+            });
+            watcher.on('error', () => {
+              watcher.close();
+              refresh(id);
+            });
+            watchers.push(watcher);
+          } catch {
+            /* Fallback handles platforms where file watching is unavailable. */
+          }
+        }
+      }
+      // Close the gap between initial inspection and event subscription.
+      refreshAll();
+      if (done) return;
+      if (timeoutMs !== undefined)
+        timeout = setTimeout(() => finish(), Math.max(0, deadline - Date.now()));
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) finish();
+    });
+  }
+  // An exit may race a timeout or a dropped filesystem notification.
+  for (const id of pending) {
+    const state = inspect(id);
+    states.set(id, state);
+    if (terminal.has(state.status)) pending.delete(id);
+  }
+  return {
+    runs: ids.map((id) => result(states.get(id)!)),
+    timedOut: pending.size > 0,
+  };
+}
+
+function activeCount(): number {
+  if (!existsSync(locksDir)) return 0;
+  let active = 0;
+  for (const file of readdirSync(locksDir)) {
+    const lock = join(locksDir, file);
+    try {
+      const runId = readFileSync(lock, 'utf8');
+      if (!terminal.has(inspect(runId).status)) active++;
+    } catch {
+      /* Missing or invalid runs are stale; admission may replace their pointers. */
+    }
+  }
+  return active;
+}
+
+export default function piProc(pi: ExtensionAPI) {
+  pi.on('session_start', async (_event, ctx) => {
+    currentSessionId = ctx.sessionManager.getSessionId();
+    statusUi = ctx.hasUI ? ctx.ui : undefined;
+    updateStatus();
+  });
+  pi.on('session_shutdown', async (_event, ctx) => {
+    if (ctx.hasUI) ctx.ui.setStatus('pi-proc', undefined);
+    statusUi = undefined;
+  });
+
+  pi.registerTool({
+    name: 'pi_process',
+    label: 'Pi Process',
+    description:
+      'Run or resume a Pi process (sync, async, detached), optionally using a named agent Markdown file; or wait for runs. No orchestration policy.',
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal('run'), Type.Literal('wait')]),
+      prompt: Type.Optional(Type.String()),
+      mode: Type.Optional(
+        Type.Union([Type.Literal('sync'), Type.Literal('async'), Type.Literal('detached')]),
+      ),
+      sessionId: Type.Optional(Type.String()),
+      cwd: Type.Optional(Type.String()),
+      agent: Type.Optional(Type.String({ description: 'Named agent file for run only' })),
+      model: Type.Optional(Type.String()),
+      args: Type.Optional(Type.Array(Type.String())),
+      runIds: Type.Optional(Type.Array(Type.String())),
+      timeoutMs: Type.Optional(Type.Number({ minimum: 0 })),
+    }),
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      try {
+        if (params.action === 'wait') {
+          if (params.agent !== undefined) throw new Error('agent is only supported for run');
+          if (!params.runIds?.length) throw new Error('wait requires runIds');
+          const output = await wait(params.runIds, params.timeoutMs, signal);
+          return { content: [{ type: 'text', text: JSON.stringify(output) }], details: undefined };
+        }
+
+        if (signal?.aborted) throw new Error('Run aborted before launch');
+        if (!params.prompt?.trim()) throw new Error('run requires a prompt');
+        if (params.sessionId !== undefined && !params.sessionId.trim())
+          throw new Error('sessionId cannot be empty');
+        // Pi's native parser accepts separate values, not --key=value for built-in flags.
+        const args = (params.args ?? []).flatMap((arg) => {
+          const match = /^(--[^=]+)=(.*)$/s.exec(arg);
+          return match ? [match[1]!, match[2]!] : [arg];
+        });
+        if (params.model !== undefined) {
+          if (!params.model.trim()) throw new Error('model cannot be empty');
+          if (hasFlag(args, '--model')) {
+            throw new Error('Specify model or --model in args, not both');
+          }
+        }
+        for (const arg of args) {
+          if (reserved.has(arg)) {
+            throw new Error(`Pi manages ${arg}; remove it from args`);
+          }
+        }
+        const cwd = resolve(ctx.cwd ?? process.cwd(), params.cwd ?? '.');
+        if (!statSync(cwd).isDirectory()) throw new Error(`Not a directory: ${cwd}`);
+        const agent = params.agent === undefined ? undefined : loadAgent(params.agent, cwd);
+        const cliModel = hasFlag(args, '--model');
+        const model = cliModel ? undefined : (params.model ?? agent?.model);
+        const tools =
+          agent?.tools &&
+          !hasFlag(
+            args,
+            '--tools',
+            '-t',
+            '--exclude-tools',
+            '-xt',
+            '--no-tools',
+            '-nt',
+            '--no-builtin-tools',
+            '-nbt',
+          )
+            ? agent.tools
+            : undefined;
+        // An explicit model:thinking overrides a file's default thinking.
+        // The native --thinking argument takes precedence over both.
+        const thinking =
+          agent?.thinking &&
+          !hasFlag(args, '--thinking') &&
+          !hasThinkingSuffix(params.model ?? (cliModel ? flagValue(args, '--model') : undefined))
+            ? agent.thinking
+            : undefined;
+        const instructions =
+          agent?.instructions && !hasFlag(args, '--system-prompt', '--append-system-prompt')
+            ? agent.instructions
+            : undefined;
+        const sessionId = params.sessionId ?? randomUUID();
+        const runId = randomUUID();
+        const mode = params.mode ?? 'sync';
+        mkdirSync(runsDir, { recursive: true, mode: 0o700 });
+        mkdirSync(locksDir, { recursive: true, mode: 0o700 });
+        const dir = join(runsDir, runId);
+        mkdirSync(dir, { mode: 0o700 });
+        const state: State = {
+          runId,
+          sessionId,
+          cwd,
+          mode,
+          status: 'starting',
+          startedAt: new Date().toISOString(),
+        };
+        saveState(state);
+        try {
+          admit(cwd, sessionId, runId);
+        } catch (error) {
+          rmSync(dir, { force: true, recursive: true });
+          throw error;
+        }
+        let spawned: ChildProcess | undefined;
+        try {
+          writeFileSync(join(dir, 'prompt.txt'), params.prompt, { mode: 0o600 });
+          if (instructions)
+            writeFileSync(join(dir, 'agent-instructions.md'), instructions, { mode: 0o600 });
+          const cli = [
+            ...(model ? ['--model', model] : []),
+            ...(tools ? ['--tools', tools] : []),
+            ...(thinking ? ['--thinking', thinking] : []),
+            ...(instructions ? ['--append-system-prompt', join(dir, 'agent-instructions.md')] : []),
+            ...args,
+            '--print',
+            ...(params.sessionId !== undefined
+              ? ['--session', sessionId]
+              : ['--session-id', sessionId]),
+          ];
+          const child = spawn(
+            '/bin/sh',
+            ['-c', shellScript, 'pi-proc', dir, process.env['PI_PROC_BIN'] || 'pi', ...cli],
+            { cwd, detached: true, stdio: 'ignore' },
+          );
+          spawned = child;
+          // A private process group lets a parent's exit stop Pi and its tool children.
+          // POSIX detached process groups are distinct from pi-proc's detached *mode*.
+          if (mode !== 'detached') trackOwnedChild(child, runId);
+          children.set(runId, child);
+          child.once('close', () => {
+            children.delete(runId);
+            releaseOwnedChild(child);
+            if (visibleRuns.delete(runId)) updateStatus();
+          });
+          if (mode !== 'sync') child.unref();
+          await new Promise<void>((resolve, reject) => {
+            child.once('spawn', resolve);
+            child.once('error', reject);
+          });
+          if (child.pid === undefined) throw new Error('Pi process started without a PID');
+          state.pid = child.pid;
+          state.status = 'running';
+          saveState(state);
+          if (mode !== 'sync' && ctx.hasUI) {
+            currentSessionId = ctx.sessionManager.getSessionId();
+            statusUi = ctx.ui;
+            visibleRuns.set(runId, { sessionId: currentSessionId, detached: mode === 'detached' });
+            updateStatus();
+          }
+        } catch (error) {
+          children.delete(runId);
+          if (spawned) {
+            releaseOwnedChild(spawned);
+            if (spawned.pid) {
+              try {
+                process.kill(-spawned.pid, 'SIGTERM');
+              } catch {
+                /* Already exited. */
+              }
+            }
+          }
+          state.status = 'failed';
+          state.error = error instanceof Error ? error.message : String(error);
+          state.finishedAt = new Date().toISOString();
+          saveState(state);
+          throw error;
+        }
+        const output =
+          mode === 'sync'
+            ? { action: 'run', ...(await wait([runId], undefined, signal)).runs[0] }
+            : { action: 'run', runId, sessionId, status: 'running', mode };
+        return { content: [{ type: 'text', text: JSON.stringify(output) }], details: undefined };
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `pi_process: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+          details: undefined,
+          isError: true,
+        };
+      }
+    },
+  });
+}

@@ -1,0 +1,51 @@
+{
+  "name": "@robhowley/pi-proc",
+  "version": "0.1.0",
+  "description": "A tiny Pi process primitive: run, resume, and wait. No orchestration framework.",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "extensions",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-userland",
+    "pi-extension",
+    "process",
+    "async"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/proc"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/robhowley/pi-userland.git",
+    "directory": "packages/pi-proc"
+  },
+  "homepage": "https://github.com/robhowley/pi-userland/tree/main/packages/pi-proc",
+  "scripts": {
+    "lint": "eslint extensions/",
+    "format:check": "prettier --check extensions/ __tests__/",
+    "format:write": "prettier --write extensions/ __tests__/",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run __tests__"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.84.4",
+    "@sinclair/typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "0.84.4",
+    "@types/node": "^22.15.17"
+  }
+}
