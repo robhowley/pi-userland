@@ -290,6 +290,12 @@ describe('runReviewer', () => {
         retryable: false,
       })),
     ),
+    ...[
+      'Provider returned error: 500 prompt is too long',
+      'Provider returned error: 503 response truncated',
+      'Provider returned an error: prompt is too long; rate limit',
+      'The upstream provider returned an error: unknown upstream failure',
+    ].map((errorMessage) => ({ stopReason: 'error', errorMessage, retryable: false })),
     ...['Provider returned error', 'Provider returned an error'].flatMap((wrapper) =>
       [
         '',

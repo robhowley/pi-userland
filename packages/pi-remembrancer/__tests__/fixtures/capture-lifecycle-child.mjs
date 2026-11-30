@@ -1,12 +1,22 @@
 // Load the installed extension through the host's real loader (including aliases).
 // Only the terminal context is replaced; lifecycle, launch, review and notices are real.
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import process from 'node:process';
 import { setImmediate, setTimeout } from 'node:timers';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const [hostEntry, installed, inputFile, action, marker] = process.argv.slice(2);
+// Register detached workers at spawn, even if admission or provider startup fails.
+const spawn = childProcess.spawn;
+childProcess.spawn = (...args) => {
+  const child = spawn(...args);
+  if (args[2]?.detached && child.pid) appendFileSync(marker + '.workers', `${child.pid}\n`);
+  return child;
+};
+syncBuiltinESMExports();
 const { loadExtensions } = await import(
   pathToFileURL(join(dirname(hostEntry), 'core/extensions/loader.js')).href
 );
