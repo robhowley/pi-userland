@@ -1698,7 +1698,7 @@ describe.concurrent('child-only proofs', () => {
       const entry = fileURLToPath(new URL('./fixtures/capture-worker-hang.mjs', import.meta.url));
       const child = spawn(nodeExecutable, [entry, hostEntry, f.database, f.inbox], {
         env: { ...isolatedEnv(f), CAPTURE_HANG_STAGE: stage, CAPTURE_HANG_MARKER: marker },
-        stdio: ['ignore', 'ignore', 'pipe'],
+        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       });
       f.resources.children.add(child);
       let stderr = '';
@@ -1706,12 +1706,20 @@ describe.concurrent('child-only proofs', () => {
         stderr += String(chunk);
       });
       const ended = once(child, 'exit');
-      await waitFor(() => existsSync(marker));
+      await waitFor(() => {
+        if (child.exitCode !== null || child.signalCode !== null)
+          throw Error(
+            `Worker exited before prompt entry (${child.exitCode ?? child.signalCode}): ${stderr}`,
+          );
+        return existsSync(marker);
+      });
       expect(child.exitCode).toBeNull();
       const manual = new CheckpointStore(f.database);
       manual.claimReview();
       manual.releaseReview();
       manual.close();
+      // Start the real attempt deadline only after proving the prompt is hung.
+      child.send('start-deadline');
       const [code] = await ended;
       expect(code, stderr).toBe(1);
       expect(existsSync(marker), stderr).toBe(true);

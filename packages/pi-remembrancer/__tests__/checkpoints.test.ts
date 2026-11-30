@@ -300,7 +300,7 @@ it('upgrades version 3 with queue indexes and cleanup debt, preserving rows, tri
   const original = new CheckpointStore(path);
   original.finish({ sources: [{ ...a, seedSince: '2026-01-01' }], checkpoints: [a] });
   original.close();
-  const sql = new DatabaseSync(path);
+  let sql = new DatabaseSync(path);
   sql.exec(`DROP INDEX capture_jobs_runnable_order;
     DROP INDEX capture_jobs_unresolved_session_order;
     DROP INDEX capture_jobs_snapshot_cleanup;
@@ -318,6 +318,9 @@ it('upgrades version 3 with queue indexes and cleanup debt, preserving rows, tri
   let upgraded: CheckpointStore | undefined;
   try {
     upgraded = new CheckpointStore(path);
+    // Node 22 can retain stale SELECT * columns after another connection's ALTER TABLE.
+    sql.close();
+    sql = new DatabaseSync(path);
     expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
     expect(sql.prepare('PRAGMA schema_version').get()!['schema_version']).toBe(schema + 4);
     expect(sql.prepare('SELECT * FROM capture_jobs').all()).toEqual(
