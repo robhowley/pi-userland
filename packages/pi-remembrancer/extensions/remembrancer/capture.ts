@@ -23,7 +23,7 @@ import {
 import { buildOpeningPrompt, runReviewer, type ReviewerInput } from './reviewer.js';
 import { readTaskCatalog, type TaskRecord } from './taskwarrior.js';
 
-export const CAPTURE_BUDGET_MS = 300_000;
+export { CAPTURE_BUDGET_MS } from './capture-jobs.js';
 const cursor = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 
 /** One continuing reviewer stages results. Disposal and artifact cleanup precede publication. */

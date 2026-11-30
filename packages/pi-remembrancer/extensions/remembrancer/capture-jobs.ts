@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { openPrivateSqlite } from './private-sqlite.mjs';
 import type { ReadyManifest } from './capture-handoff.js';
 
+export const CAPTURE_BUDGET_MS = 300_000;
 export const CAPTURE_MAX_ATTEMPTS = 2;
 export const CAPTURE_RETRY_DELAY_MS = 60_000;
 
