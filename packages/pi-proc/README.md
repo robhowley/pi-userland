@@ -2,6 +2,8 @@
 
 **Burn down the orchestration runtime.**
 
+LLMs don't need orchestration frameworks. Give them a process primitive, let them organize their own work, and get out of the way.
+
 Run Pi. Resume Pi. Wait for Pi. Fan-out? Review loops? Write a skill. Pi is built on primitives, not bloat. **The workflow belongs to the model, not the runtime.**
 
 **One tool. Two actions. No framework.**
@@ -37,11 +39,11 @@ type PiProcessInput =
     };
 ```
 
-| Mode       | Behavior                                                                |
-| ---------- | ----------------------------------------------------------------------- |
-| `sync`     | Blocking. Wait for the result.                                          |
-| `async`    | Not blocking. Return immediately; stop the child on normal parent exit. |
-| `detached` | Fire and forget. Return immediately; survive parent exit.               |
+| Mode       | Behavior                                                               |
+| ---------- | ---------------------------------------------------------------------- |
+| `sync`     | Blocking. Wait for the result.                                         |
+| `async`    | Nonblocking. Return immediately; stop the child on normal parent exit. |
+| `detached` | Fire and forget. Return immediately; survive parent exit.              |
 
 `run` returns `runId`, `sessionId`, and `status`. Completed runs add `exitCode`, `result`, and `logPath`; failures add `error`.
 
@@ -53,7 +55,7 @@ Print, mode, and session-selection flags are managed by pi-proc; don't pass them
 
 ## Agent files are just configuration
 
-Yes, `agent: "reviewer"` works and loads `<cwd>/.pi/agents/reviewer.md`, falling back to `~/.pi/agent/agents/reviewer.md` only if absent. Agent files are just `pi` process configuration files; only primtives, no frameworks.
+Yes, `agent: "reviewer"` works and loads `<cwd>/.pi/agents/reviewer.md`, falling back to `~/.pi/agent/agents/reviewer.md` only if absent. An agent is just named Pi process configuration. Nothing more.
 
 ```md
 ---
@@ -65,18 +67,13 @@ thinking: high
 Review the implementation. Report concrete defects.
 ```
 
-Frontmatter sets defaults; the body appends system instructions. The LLM can override them in the tool call.
+Frontmatter sets defaults; the body appends system instructions. Explicit parameters and CLI arguments override frontmatter defaults.
 
 ## Under the hood
 
 - Everything is saved, nothing is pruned. Recover any run at `~/.pi/agent/pi-proc/runs/<runId>/`
 - Override the root with `PI_PROC_HOME`; choose another executable with `PI_PROC_BIN`.
-- Results contain ...
-  - last 24 KiB of stdout
-  - failure diagnostics
-  - 4 KiB of stderr
-  - `logPath` points to full stdout; stderr is alongside it.
-
+- Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
 - Parent-exit cleanup is best-effort SIGTERM. SIGKILL, ignored SIGTERM, or separately detached descendants can leave children running.
 
