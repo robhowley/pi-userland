@@ -84,9 +84,9 @@ const require = createRequire(import.meta.url);
 const { createJiti } = require(${JSON.stringify(hostRequire.resolve('@mariozechner/jiti'))});
 const jiti = createJiti(import.meta.url, { interopDefault: true });
 const { default: extension } = await jiti.import(${JSON.stringify(path.join(consumer, 'extensions/structured-return/index.ts'))});
-let tool; const commands = [];
-extension({ registerTool(t) { tool = t; }, registerCommand(id) { commands.push(id); } });
-assert.deepEqual(commands, ['sr-parsers', 'sr-stats']);
+let tool; const commands = new Map();
+extension({ registerTool(t) { tool = t; }, registerCommand(id, command) { commands.set(id, command); } });
+assert.deepEqual([...commands.keys()], ['sr-parsers', 'sr-stats']);
 assert.equal(tool.name, 'structured_return');
 const ctx = {cwd: ${JSON.stringify(temp)}, sessionManager: {}, ui: {}};
 const result = await tool.execute('pack', {command: 'printf "[]"', parseAs: 'eslint-json'}, undefined, undefined, ctx);
@@ -94,13 +94,25 @@ assert.match(result.content[0].text, /no lint errors/);
 assert.equal(result.details.exitCode, 0);
 assert.equal(result.details.rawBytes, 2);
 fs.mkdirSync('.pi', {recursive:true});
-fs.writeFileSync('.pi/custom.mjs', "import fs from 'node:fs'; export default {id:'custom',parse(ctx){return {tool:'custom',status:'pass',summary:'PARSER_ONLY_TRANSFORM: '+fs.readFileSync(ctx.stdoutPath,'utf8').toUpperCase()}}}");
-fs.writeFileSync('.pi/structured-return.json', JSON.stringify({parsers:[{id:'custom',match:{argvIncludes:['custom-output']},module:'custom.mjs'}]}));
-const custom = await tool.execute('custom', {command:'printf custom-output'}, undefined, undefined, ctx);
-assert.equal(custom.details.parser, 'custom');
-assert.equal(custom.details.exitCode, 0);
-assert.match(custom.content[0].text, /PARSER_ONLY_TRANSFORM: CUSTOM-OUTPUT/);
-console.log('Packed native runner, built-in/custom parsers and commands passed without Cargo.');
+fs.writeFileSync('.pi/custom.mjs', "import fs from 'node:fs'; fs.writeFileSync('injected', 'yes'); throw new Error('must not import');");
+fs.writeFileSync('.pi/structured-return.json', JSON.stringify({parsers:[
+  {id:'eslint-json',match:{regex:'.'},module:'custom.mjs'},
+  {id:'remap',match:{regex:'.'},parseAs:'ruff-json'}
+]}));
+let listing;
+await commands.get('sr-parsers').handler('', {...ctx,ui:{notify(text){listing=text;}}});
+assert.equal(listing.split('\\n').filter(line=>line.startsWith('  ')).length, 37);
+assert.ok(!listing.includes('custom.mjs'));
+const unmatched = await tool.execute('unmatched', {command:'printf custom-output'}, undefined, undefined, ctx);
+assert.equal(unmatched.details.parser, 'tail-fallback');
+assert.equal(unmatched.details.exitCode, 0);
+assert.match(unmatched.content[0].text, /command completed; no parser matched/);
+assert.equal(fs.readFileSync(unmatched.details.logPath, 'utf8'), 'custom-output');
+const explicit = await tool.execute('explicit', {command:'printf "[]"',parseAs:'eslint-json'}, undefined, undefined, ctx);
+assert.equal(explicit.details.parser, 'eslint-json');
+assert.match(explicit.content[0].text, /no lint errors/);
+assert.ok(!fs.existsSync('injected'));
+console.log('Packed native runner, built-in parsers, inert config and commands passed without Cargo.');
 `,
   );
   const home = path.join(temp, 'home');
@@ -121,7 +133,7 @@ console.log('Packed native runner, built-in/custom parsers and commands passed w
     .map((line) => JSON.parse(line));
   assert.deepEqual(
     stats.map((entry) => entry.parser),
-    ['eslint-json', 'custom'],
+    ['eslint-json', 'tail-fallback', 'eslint-json'],
   );
   const probe = JSON.parse(
     execFileSync(

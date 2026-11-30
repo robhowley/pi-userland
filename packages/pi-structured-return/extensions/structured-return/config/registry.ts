@@ -1,5 +1,4 @@
-import path from 'node:path';
-import type { ParserModule, ParserRegistration } from '../types';
+import type { ParserModule } from '../types';
 import ruffJson from '../parsers/ruff-json';
 import eslintJson from '../parsers/eslint-json';
 import vitestJson from '../parsers/vitest-json';
@@ -99,7 +98,7 @@ function hasFlag(argv: string[], flag: string, value: string): boolean {
   return false;
 }
 
-/** Built-in detection patterns — fire when no explicit parseAs or project registration matched. */
+/** Ordered detection patterns used when no explicit built-in parser is selected. */
 const AUTO_DETECT: Array<{ parserId: string; detect: (argv: string[]) => boolean }> = [
   {
     parserId: 'eslint-json',
@@ -271,36 +270,11 @@ export function listParsers(): { id: string; autoDetect: boolean }[] {
   return builtInIds.map((id) => ({ id, autoDetect: autoDetectIds.has(id) }));
 }
 
-export async function resolveParser(opts: {
-  cwd: string;
-  parseAs?: string;
-  argv: string[];
-  registrations: ParserRegistration[];
-}): Promise<ParserModule> {
-  if (opts.parseAs && builtIns[opts.parseAs]) return builtIns[opts.parseAs];
-
-  const matched = opts.registrations.find((reg) => matches(reg, opts.argv));
-  if (matched?.parseAs && builtIns[matched.parseAs]) return builtIns[matched.parseAs];
-  if (matched?.module) {
-    const modulePath = path.resolve(opts.cwd, '.pi', matched.module);
-    const loaded = await import(modulePath);
-    return loaded.default ?? loaded;
-  }
+export function resolveParser(opts: { parseAs?: string; argv: string[] }): ParserModule {
+  if (opts.parseAs && Object.hasOwn(builtIns, opts.parseAs)) return builtIns[opts.parseAs];
 
   const autoMatched = AUTO_DETECT.find((d) => d.detect(opts.argv));
   if (autoMatched) return builtIns[autoMatched.parserId];
 
   return builtIns['tail-fallback'];
-}
-
-function matches(reg: ParserRegistration, argv: string[]): boolean {
-  if (reg.match?.argvIncludes?.length) {
-    const ok = reg.match.argvIncludes.every((token) => argv.includes(token));
-    if (!ok) return false;
-  }
-  if (reg.match?.regex) {
-    const text = argv.join(' ');
-    if (!new RegExp(reg.match.regex).test(text)) return false;
-  }
-  return Boolean(reg.match?.argvIncludes?.length || reg.match?.regex);
 }

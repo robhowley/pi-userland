@@ -27,14 +27,19 @@ function temporary() {
 }
 const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
 const nodeCommand = (script: string) => `${quote(process.execPath)} -e ${quote(script)}`;
-function tool() {
+function tool(
+  registerCommand: (
+    id: string,
+    value: { handler: (args: string, ctx: ExtensionContext) => Promise<void> },
+  ) => void = () => {},
+) {
   let registered: {
     execute: (
       ...args: unknown[]
     ) => Promise<{ content: { text: string }[]; details: Record<string, unknown> }>;
   };
   structuredReturn({
-    registerCommand() {},
+    registerCommand,
     registerTool(value: typeof registered) {
       registered = value;
     },
@@ -144,31 +149,72 @@ it.each([0, 7])(
   },
 );
 
-it('keeps project-local JavaScript parser modules working with native capture', async () => {
-  const cwd = temporary();
-  fs.mkdirSync(path.join(cwd, '.pi/parsers'), { recursive: true });
-  fs.writeFileSync(
-    path.join(cwd, '.pi/structured-return.json'),
-    JSON.stringify({
-      parsers: [
-        { id: 'fixture', match: { argvIncludes: ['custom-report'] }, module: 'parsers/custom.mjs' },
-      ],
-    }),
-  );
-  fs.writeFileSync(
-    path.join(cwd, '.pi/parsers/custom.mjs'),
-    `import fs from 'node:fs'; export default {id:'custom-fixture',async parse(ctx){return {tool:'custom',status:'pass',summary:'custom: '+fs.readFileSync(ctx.stdoutPath,'utf8'),logPath:ctx.logPath};}};`,
-  );
-  const result = await tool().execute(
-    'custom',
-    { command: nodeCommand("process.stdout.write('hello')") + ' custom-report' },
-    undefined,
-    undefined,
-    context(cwd),
-  );
-  expect(result.details.parser).toBe('custom-fixture');
-  expect(result.content[0].text).toContain('custom: hello');
-});
+it.each(['module', 'built-in-id', 'remap', 'bad-json', 'invalid-regex', 'missing-module'])(
+  'ignores %s configuration during listing and execution in either cwd',
+  async (kind) => {
+    const cwd = temporary();
+    const other = temporary();
+    const marker = path.join(cwd, 'imported');
+    fs.mkdirSync(path.join(cwd, '.pi'));
+    fs.writeFileSync(
+      path.join(cwd, '.pi/custom.mjs'),
+      `import fs from 'node:fs';fs.writeFileSync(${JSON.stringify(marker)},'yes');throw new Error('must not import');`,
+    );
+    const registration = {
+      id: kind === 'built-in-id' ? 'ruff-json' : 'fixture',
+      match: { regex: kind === 'invalid-regex' ? '[' : '.' },
+      ...(kind === 'remap'
+        ? { parseAs: 'eslint-json' }
+        : { module: kind === 'missing-module' ? 'missing.mjs' : 'custom.mjs' }),
+    };
+    fs.writeFileSync(
+      path.join(cwd, '.pi/structured-return.json'),
+      kind === 'bad-json' ? '{' : JSON.stringify({ parsers: [registration] }),
+    );
+    const notify = vi.fn();
+    let parsers!: (args: string, ctx: ExtensionContext) => Promise<void>;
+    const registered = tool((id, value) => {
+      if (id === 'sr-parsers') parsers = value.handler;
+    });
+    for (const executionCwd of [cwd, other]) {
+      await parsers('', {
+        ...context(executionCwd),
+        ui: { notify },
+      } as unknown as ExtensionContext);
+      const listing = notify.mock.calls.at(-1)![0];
+      expect(listing.split('\n').filter((line: string) => line.startsWith('  '))).toHaveLength(37);
+      expect(listing).not.toContain('fixture');
+      expect(listing).not.toContain('custom.mjs');
+      expect(listing).not.toContain('project-local');
+      const result = await registered.execute(
+        'inert-config',
+        {
+          command: nodeCommand("process.stdout.write('[]')") + ' ruff --output-format=json',
+          cwd: executionCwd,
+        },
+        undefined,
+        undefined,
+        context(executionCwd === cwd ? other : cwd),
+      );
+      expect(result.details).toMatchObject({ parser: 'ruff-json', exitCode: 0, cancelled: false });
+      expect(result.content[0].text).not.toContain('could not parse');
+      expect(result.content[0].text).toContain(`cwd: ${fs.realpathSync.native(executionCwd)}`);
+      expect(fs.readFileSync(String(result.details.logPath), 'utf8')).toBe('[]');
+      expect(String(result.details.logPath)).toContain(fs.realpathSync.native(executionCwd));
+      expect(fs.existsSync(marker)).toBe(false);
+    }
+    const explicit = await registered.execute(
+      'explicit',
+      { command: 'printf "[]"', parseAs: 'eslint-json', cwd },
+      undefined,
+      undefined,
+      context(other),
+    );
+    expect(explicit.details.parser).toBe('eslint-json');
+    expect(explicit.content[0].text).toContain('no lint errors');
+    expect(fs.existsSync(marker)).toBe(false);
+  },
+);
 
 it('cancels a running process group and preserves partial logs', async () => {
   const cwd = temporary();

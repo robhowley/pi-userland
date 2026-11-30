@@ -6,7 +6,6 @@ use std::path::{Component, Path, PathBuf};
 #[serde(rename_all = "camelCase")]
 pub struct Context {
     #[allow(dead_code)]
-    // Part of the public parser context, retained for custom/report compatibility.
     pub command: String,
     pub argv: Vec<String>,
     pub cwd: String,

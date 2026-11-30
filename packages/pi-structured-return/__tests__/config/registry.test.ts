@@ -1,46 +1,39 @@
 import { describe, it, expect } from "vitest";
-import { resolveParser } from "../../extensions/structured-return/config/registry";
+import { listParsers, resolveParser } from "../../extensions/structured-return/config/registry";
 
-/** Resolve a parser from argv with no explicit parseAs or project registrations. */
-async function detect(argv: string[]) {
-  const parser = await resolveParser({ cwd: "/project", argv, registrations: [] });
-  return parser.id;
+function detect(argv: string[]) {
+  return resolveParser({ argv }).id;
 }
 
 describe("resolveParser priority", () => {
-  it("explicit parseAs wins over auto-detect", async () => {
-    // argv would auto-detect as ruff-json, but parseAs overrides
-    const parser = await resolveParser({
-      cwd: "/project",
-      parseAs: "eslint-json",
+  const ids = [...listParsers().map(({ id }) => id), "tail-fallback"];
+
+  it("lists 37 built-ins and accepts 38 explicit IDs", () => {
+    expect(listParsers()).toHaveLength(37);
+    expect(new Set(ids).size).toBe(38);
+  });
+
+  it.each(ids)("explicit %s wins over auto-detect", (parseAs) => {
+    expect(resolveParser({
+      parseAs,
       argv: ["ruff", "check", "--output-format=json"],
-      registrations: [],
-    });
-    expect(parser.id).toBe("eslint-json");
+    }).id).toBe(parseAs);
   });
 
-  it("explicit parseAs=checkstyle-xml works", async () => {
-    const parser = await resolveParser({
-      cwd: "/project",
-      parseAs: "checkstyle-xml",
-      argv: ["checkstyle", "src/"],
-      registrations: [],
-    });
-    expect(parser.id).toBe("checkstyle-xml");
+  it.each(["unknown", "custom", "./parsers/custom.mjs", "constructor", "toString", "__proto__"])(
+    "unknown hint %s falls through to detection or fallback",
+    (parseAs) => {
+      expect(resolveParser({ parseAs, argv: ["ruff", "--output-format=json"] }).id).toBe("ruff-json");
+      expect(resolveParser({ parseAs, argv: ["unknown-tool"] }).id).toBe("tail-fallback");
+    },
+  );
+
+  it("uses the first matching detector", () => {
+    expect(detect(["eslint", "-f", "json", "ruff", "--output-format=json"])).toBe("eslint-json");
   });
 
-  it("project registration wins over auto-detect", async () => {
-    const parser = await resolveParser({
-      cwd: "/project",
-      argv: ["ruff", "check", "--output-format=json"],
-      registrations: [{ id: "custom", match: { argvIncludes: ["ruff"] }, parseAs: "eslint-json" }],
-    });
-    expect(parser.id).toBe("eslint-json");
-  });
-
-  it("falls back to tail-fallback when nothing matches", async () => {
-    const parser = await resolveParser({ cwd: "/project", argv: ["unknown-tool"], registrations: [] });
-    expect(parser.id).toBe("tail-fallback");
+  it("falls back when nothing matches", () => {
+    expect(detect(["unknown-tool"])).toBe("tail-fallback");
   });
 });
 
