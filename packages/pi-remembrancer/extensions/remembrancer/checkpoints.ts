@@ -61,6 +61,17 @@ function absoluteTimestamp(value: string | null | undefined): string | null {
   return new Date(milliseconds).toISOString();
 }
 
+const SCHEMA_VERSION = 3;
+
+function schemaVersion(db: DatabaseSync): number {
+  const version = Number(db.prepare('PRAGMA user_version').get()!['user_version']);
+  if (version > SCHEMA_VERSION)
+    throw new Error(
+      `Unsupported remembrancer schema version ${version} (maximum ${SCHEMA_VERSION})`,
+    );
+  return version;
+}
+
 function tableHasColumn(db: DatabaseSync, table: string, column: string): boolean {
   return (db.prepare(`PRAGMA table_info(${table})`).all() as { name?: string }[]).some(
     (item) => item.name === column,
@@ -102,8 +113,18 @@ export class CheckpointStore {
     this.filename = filename;
     this.db = openPrivate(filename);
     if (filename !== ':memory:') this.filename = realpathSync(filename);
+    let migrating = false;
     try {
-      this.db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+      this.db.exec('PRAGMA busy_timeout = 5000');
+      if (schemaVersion(this.db) === SCHEMA_VERSION) return;
+      this.db.exec('BEGIN IMMEDIATE');
+      migrating = true;
+      // Another opener may have migrated while this connection waited for the lock.
+      const version = schemaVersion(this.db);
+      if (version === SCHEMA_VERSION) {
+        this.db.exec('COMMIT');
+        return;
+      }
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS sources (
           session_id TEXT PRIMARY KEY,
@@ -139,6 +160,7 @@ export class CheckpointStore {
             OR (state = 'failed' AND diagnostic IS NOT NULL AND length(trim(diagnostic)) > 0))
         );
       `);
+      // Version 3 installs these triggers once, including on existing version 2 databases.
       // Triggers keep each mutation and its generation in the same transaction,
       // including existing single-statement manual proposal/application writes.
       for (const table of ['sources', 'reviewed_boundaries', 'proposals']) {
@@ -157,7 +179,7 @@ export class CheckpointStore {
             END`);
         }
       }
-      if (Number(this.db.prepare('PRAGMA user_version').get()!['user_version']) < 1) {
+      if (version < 1) {
         const update = this.db.prepare('UPDATE proposals SET revision = ?, body = ? WHERE id = ?');
         for (const row of this.db.prepare('SELECT id, revision, body FROM proposals').iterate()) {
           const proposal = JSON.parse(row['body'] as string) as Proposal & { history?: unknown };
@@ -171,7 +193,7 @@ export class CheckpointStore {
         }
         this.db.exec('PRAGMA user_version = 1');
       }
-      if (Number(this.db.prepare('PRAGMA user_version').get()!['user_version']) < 2) {
+      if (version < 2) {
         this.db.exec(`
           ALTER TABLE capture_jobs ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0
             CHECK(attempt_count >= 0 AND attempt_count <= ${CAPTURE_MAX_ATTEMPTS});
@@ -190,10 +212,10 @@ export class CheckpointStore {
           PRAGMA user_version = 2;
         `);
       }
-      this.db.exec('COMMIT');
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}; COMMIT`);
     } catch (error) {
       try {
-        this.db.exec('ROLLBACK');
+        if (migrating) this.db.exec('ROLLBACK');
       } finally {
         this.db.close();
       }

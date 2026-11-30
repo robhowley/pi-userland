@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import type {
   Proposal,
@@ -159,7 +159,7 @@ it('repairs only changed legacy proposals once in every state, preserving all ot
     });
     expect(store.contextGeneration()).toBe(100 + changed);
     expect(store.proposalNotice()).toEqual({ generation: 200 + changed, pending: 4 });
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(2);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(3);
     const repaired = sql.prepare('SELECT * FROM proposals ORDER BY rowid').all();
     store.close();
     store = new CheckpointStore(path);
@@ -167,7 +167,7 @@ it('repairs only changed legacy proposals once in every state, preserving all ot
     expect(store.contextGeneration()).toBe(100 + changed);
     expect(store.proposalNotice()).toEqual({ generation: 200 + changed, pending: 4 });
     expect(untouched()).toEqual(before);
-    // Recreated triggers continue to invalidate previews and prepared captures.
+    // Migrated triggers continue to invalidate previews and prepared captures.
     const clean = store.proposal('pending-none')!;
     store.dismissProposal(clean.id, clean.revision);
     expect(store.contextGeneration()).toBe(101 + changed);
@@ -219,7 +219,7 @@ it('rolls back repairs, generations, trigger replacement and migration marker on
     const repaired = new CheckpointStore(path);
     expect(repaired.proposals().map((value) => value.revision)).toEqual([8, 8]);
     expect(repaired.contextGeneration()).toBe(Number(context[0]!['generation']) + 2);
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(2);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(3);
     const finalRows = sql.prepare('SELECT * FROM proposals ORDER BY rowid').all();
     repaired.close();
     const reopened = new CheckpointStore(path);
@@ -230,6 +230,142 @@ it('rolls back repairs, generations, trigger replacement and migration marker on
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('opens a current database without schema statements or a write lock, still repairing permissions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'remembrancer-current-schema-'));
+  const path = join(dir, 'index.sqlite');
+  const first = new CheckpointStore(path);
+  first.finish({ sources: [{ ...a, seedSince: '2026-01-01' }], checkpoints: [a] });
+  first.close();
+  const sql = new DatabaseSync(path);
+  const schema = sql.prepare('PRAGMA schema_version').get();
+  const context = sql.prepare('SELECT * FROM review_context').all();
+  chmodSync(path, 0o644);
+  sql.exec('BEGIN IMMEDIATE');
+  const exec = vi.spyOn(DatabaseSync.prototype, 'exec');
+  const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare');
+  let reopened: CheckpointStore | undefined;
+  try {
+    reopened = new CheckpointStore(path);
+    expect(exec.mock.calls).toEqual([['PRAGMA busy_timeout = 5000']]);
+    expect(prepare.mock.calls).toEqual([['PRAGMA user_version']]);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  } finally {
+    exec.mockRestore();
+    prepare.mockRestore();
+    sql.exec('ROLLBACK');
+    reopened?.close();
+  }
+  try {
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(3);
+    expect(sql.prepare('PRAGMA schema_version').get()).toEqual(schema);
+    expect(sql.prepare('SELECT * FROM review_context').all()).toEqual(context);
+    const store = new CheckpointStore(path);
+    try {
+      expect(store.reviewed()).toEqual([{ ...a, since: null }]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    sql.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('rejects a newer schema without changing its schema or data and still repairs permissions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'remembrancer-newer-schema-'));
+  const path = join(dir, 'index.sqlite');
+  const sql = new DatabaseSync(path);
+  sql.exec(`CREATE TABLE future_data (body TEXT);
+    INSERT INTO future_data VALUES ('preserved'); PRAGMA user_version = 99;`);
+  const schema = sql.prepare('PRAGMA schema_version').get();
+  chmodSync(path, 0o644);
+  try {
+    expect(() => new CheckpointStore(path)).toThrow('Unsupported remembrancer schema version 99');
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(99);
+    expect(sql.prepare('PRAGMA schema_version').get()).toEqual(schema);
+    expect(sql.prepare('SELECT * FROM future_data').all()).toEqual([{ body: 'preserved' }]);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    sql.exec('BEGIN IMMEDIATE; ROLLBACK');
+  } finally {
+    sql.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(['fresh', 'legacy'] as const)(
+  'migrates concurrent %s openers exactly once',
+  async (kind) => {
+    const dir = mkdtempSync(join(tmpdir(), 'remembrancer-concurrent-migration-'));
+    const path = join(dir, 'index.sqlite');
+    const sql = new DatabaseSync(path);
+    if (kind === 'legacy') {
+      sql.exec(`CREATE TABLE sources (session_id TEXT PRIMARY KEY, session_file TEXT NOT NULL);
+      CREATE TABLE reviewed_boundaries (session_id TEXT NOT NULL, tip_id TEXT NOT NULL,
+        PRIMARY KEY (session_id, tip_id));`);
+      sql.prepare('INSERT INTO sources VALUES (?, ?)').run(a.sessionId, a.file);
+      sql.prepare('INSERT INTO reviewed_boundaries VALUES (?, ?)').run(a.sessionId, a.entryId);
+    }
+    sql.exec('BEGIN IMMEDIATE');
+    const children = Array.from({ length: 2 }, () => {
+      const child = fork(
+        fileURLToPath(new URL('./fixtures/checkpoint-migration-child.mjs', import.meta.url)),
+        [path],
+        { execArgv: ['--experimental-strip-types'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] },
+      );
+      let stderr = '';
+      child.stderr!.on('data', (chunk) => {
+        stderr += String(chunk);
+      });
+      const exited = once(child, 'exit');
+      const waiting = once(child, 'message').then(([message]) => expect(message).toBe('waiting'));
+      const result = new Promise<unknown>((resolve, reject) => {
+        child.on('message', (message) => {
+          if (message !== 'waiting') resolve(message);
+        });
+        exited.then(([code]) => {
+          if (code !== 0) reject(new Error(stderr));
+        });
+      });
+      return { child, exited, waiting, result };
+    });
+    try {
+      await Promise.all(
+        children.map(({ waiting, exited }) =>
+          Promise.race([
+            waiting,
+            exited.then(() => {
+              throw new Error('Migration child exited before waiting');
+            }),
+          ]),
+        ),
+      );
+      sql.exec('COMMIT');
+      const results = await Promise.all(children.map(({ result }) => result));
+      expect(results[0]).toEqual(results[1]);
+      expect(results[0]).toEqual({
+        version: 3,
+        schema: sql.prepare('PRAGMA schema_version').get()!['schema_version'],
+        sources: kind === 'legacy' ? [{ sessionId: 'a', file: a.file, seedSince: null }] : [],
+        reviewed: kind === 'legacy' ? [{ ...a, since: null }] : [],
+      });
+      expect(
+        sql.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type = 'trigger'").get()![
+          'count'
+        ],
+      ).toBe(9);
+      for (const { exited } of children) expect(await exited).toEqual([0, null]);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    } finally {
+      for (const { child } of children) {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+      await Promise.all(children.map(({ exited }) => exited));
+      sql.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it('persists enrollment separately from finished boundaries and updates source paths', () => {
   const dir = mkdtempSync(join(tmpdir(), 'remembrancer-store-'));
@@ -267,7 +403,8 @@ it('replaces persisted enrollment triggers without resetting rows or generation'
         UPDATE review_context SET generation = generation + 1 WHERE singleton = 1;
       END`);
   }
-  old.exec('UPDATE review_context SET generation = 42 WHERE singleton = 1');
+  old.exec(`UPDATE review_context SET generation = 42 WHERE singleton = 1;
+    PRAGMA user_version = 2;`);
   old.close();
   store = new CheckpointStore(path);
   try {
