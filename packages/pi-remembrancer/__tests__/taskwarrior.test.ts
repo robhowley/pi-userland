@@ -1035,6 +1035,64 @@ async function driveUI(
   }
 }
 
+it('formats only visible collapsed summaries in a large Inbox', async () => {
+  const f = setup();
+  let formatted = 0;
+  const rows = Array.from(
+    { length: 2000 },
+    (_, index): Proposal => ({
+      ...f.proposal,
+      id: String(index).padStart(4, '0'),
+      change: {
+        operation: 'add',
+        fields: {
+          project: 'work',
+          get description() {
+            formatted++;
+            return `Task ${String(index).padStart(4, '0')}`;
+          },
+        },
+        annotations: [],
+      },
+    }),
+  );
+  vi.spyOn(f.store, 'proposals').mockImplementation((_state, offset = 0, limit = 50) =>
+    rows.slice(offset, offset + limit),
+  );
+  await driveUI(f.store, f.execute, async (screen) => {
+    const paint = () => {
+      formatted = 0;
+      const text = screen.text();
+      expect(formatted).toBeLessThanOrEqual(32);
+      expect(text).toContain('2000 Inbox');
+      expect(text).toContain('/4000');
+      return text;
+    };
+    expect(paint()).toContain('> "Task 0000"');
+    await screen.press(keys.pageDown);
+    expect(paint()).not.toContain('Task 0000');
+    await screen.press(keys.down);
+    expect(paint()).toContain('> "Task 0001"');
+    await screen.press(keys.pageDown);
+    await screen.press(keys.pageUp);
+    expect(paint()).toContain('Task 0001');
+    screen.resize(48, 24);
+    expect(paint()).toContain('> "Task 0001"');
+    screen.resize(20, 10);
+    formatted = 0;
+    expect(screen.text()).toContain('Resize terminal');
+    expect(formatted).toBe(0);
+    screen.resize(100, 40);
+    expect(paint()).toContain('> "Task 0001"');
+    await screen.press(keys.enter);
+    expect(screen.text()).toContain('Saved title');
+    expect(screen.text()).toContain('Task 0001');
+    expect(screen.text()).not.toContain('Task 0002');
+    await screen.press(keys.enter);
+    expect(paint()).toContain('> "Task 0001"');
+  });
+});
+
 it.each([
   { fields: { project: null }, label: '(no project)', beforeAnchor: true },
   { fields: {}, label: 'work', beforeAnchor: false },

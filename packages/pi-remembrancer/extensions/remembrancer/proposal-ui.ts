@@ -419,6 +419,7 @@ export async function openProposals(
                 ? [...feedback.slice(0, 2), ...wrap('Full feedback is in the body.')]
                 : feedback;
             let body: string[] = [];
+            const summaryRows = view === 'inbox' && !expanded ? queue.length * 2 : 0;
             let focusLine = 0;
             if (view === 'source')
               body = wrapTextWithAnsi(sourceBody || 'No saved sources.', bodyWidth);
@@ -463,9 +464,7 @@ export async function openProposals(
                 bodyWidth,
               );
             } else {
-              body = queue.length
-                ? queue.flatMap((item, index) => summary(item, index === selected))
-                : ['No proposals in Inbox. History remains available.'];
+              if (!queue.length) body = ['No proposals in Inbox. History remains available.'];
               focusLine = selected * 2;
             }
             if (feedback.length > 3) {
@@ -474,9 +473,10 @@ export async function openProposals(
             }
             // Keep collapsed summaries whole at both paging endpoints.
             if (view === 'inbox' && !expanded && body.length % 2) body.push('');
+            const bodyLength = summaryRows + body.length;
             // Reserve the longest range cue before allocating the single local viewport.
             const cueRows = wrap(
-              `Rows ${body.length}-${body.length}/${body.length} · above · more below`,
+              `Rows ${bodyLength}-${bodyLength}/${bodyLength} · above · more below`,
             ).length;
             pageSize = Math.max(
               1,
@@ -494,7 +494,7 @@ export async function openProposals(
               ).slice(0, height);
             }
             if (view === 'inbox' && !expanded) pageSize = Math.max(2, pageSize - (pageSize % 2));
-            const maxOffset = Math.max(0, body.length - pageSize);
+            const maxOffset = Math.max(0, bodyLength - pageSize);
             let offset = Math.max(0, Math.min(offsets[view], maxOffset));
             if (reveal && ((view === 'inbox' && !expanded) || view === 'history')) {
               const focusEnd = focusLine + (view === 'inbox' ? 2 : 1);
@@ -506,13 +506,24 @@ export async function openProposals(
             offsets[view] = offset;
             const thumbSize = Math.max(
               1,
-              Math.floor(pageSize * Math.min(1, pageSize / Math.max(1, body.length))),
+              Math.floor(pageSize * Math.min(1, pageSize / Math.max(1, bodyLength))),
             );
             const thumbStart = maxOffset
               ? Math.round((offset / maxOffset) * (pageSize - thumbSize))
               : 0;
+            const firstSummary = Math.floor(offset / 2);
+            const visibleSummaries = summaryRows
+              ? queue
+                  .slice(firstSummary, Math.ceil(Math.min(offset + pageSize, summaryRows) / 2))
+                  .flatMap((item, index) => summary(item, firstSummary + index === selected))
+              : [];
             const rows = Array.from({ length: pageSize }, (_, index) => {
-              const line = sliceByColumn(body[offset + index] ?? '', 0, bodyWidth, true);
+              const position = offset + index;
+              const text =
+                position < summaryRows
+                  ? visibleSummaries[position - firstSummary * 2]
+                  : body[position - summaryRows];
+              const line = sliceByColumn(text ?? '', 0, bodyWidth, true);
               const track = index >= thumbStart && index < thumbStart + thumbSize ? '█' : '│';
               return (
                 line +
@@ -521,7 +532,7 @@ export async function openProposals(
               );
             });
             const cue = wrap(
-              `Rows ${body.length ? offset + 1 : 0}-${Math.min(offset + pageSize, body.length)}/${body.length} · ${offset ? 'above · ' : ''}${offset < maxOffset ? 'more below' : 'end'}`,
+              `Rows ${bodyLength ? offset + 1 : 0}-${Math.min(offset + pageSize, bodyLength)}/${bodyLength} · ${offset ? 'above · ' : ''}${offset < maxOffset ? 'more below' : 'end'}`,
             );
             while (cue.length < cueRows) cue.push('');
             const row = (line: string) => {
