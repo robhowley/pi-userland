@@ -45,15 +45,11 @@ type PiProcessInput =
 | `async`    | Nonblocking. Return immediately; notify on completion; stop the child on normal parent exit. |
 | `detached` | Fire and forget. Return immediately; survive parent exit.                                    |
 
-`run` returns `runId`, `sessionId`, and `status`. Completed runs add `exitCode`, `result`, and `logPath`; failures add `error`.
+`run` returns `runId`, `sessionId`, and `status`. `wait` returns `{ runs, timedOut }`; `timedOut` means some runs remain pending.
 
-Async completions send the originating session a follow-up with `runId`, status, a short summary, and `logPath`. An idle parent resumes; a busy parent receives it after its current turn. Nearby completions share one message. A terminal result returned by `wait` suppresses its notification; session shutdown discards pending notifications. Sync and detached runs never notify.
+Only async runs notify the originating session. `wait` suppresses notifications for finished runs it returns. Timeout or cancellation stops waiting, **not the child**.
 
-`wait` returns `{ runs, timedOut }`; `timedOut` means some runs remain pending. Timeout or cancellation stops waiting, **never the child**. A cancelled sync wait can return a running status; wait again with its `runId`.
-
-Resume with `sessionId`, keeping `cwd` and session-storage flags unchanged. Multiple runs allow parallel work, not file isolation.
-
-Print, mode, and session-selection flags are managed by pi-proc; don't pass them in `args`.
+Resume with `sessionId`, keeping `cwd` and session-storage flags unchanged. Parallel runs do not isolate files.
 
 ## Agent files are just configuration
 
