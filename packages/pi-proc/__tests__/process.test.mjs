@@ -45,13 +45,28 @@ console.log(JSON.stringify({ stdin, argv: process.argv.slice(2) }));
 process.env.PI_PROC_BIN = binary;
 const { default: piProc } = await import('../extensions/proc/index.ts');
 let tool;
+const hooks = new Map();
+const notifications = [];
 piProc({
-  on() {},
+  on: (event, callback) => hooks.set(event, callback),
+  sendMessage(message, options) {
+    for (const run of message.details.runs) {
+      const saved = JSON.parse(readFileSync(join(runs, run.runId, 'status.json'), 'utf8'));
+      assert.equal(saved.status, run.status);
+      assert.ok(existsSync(run.logPath));
+    }
+    notifications.push({ message, options });
+  },
   registerTool(value) {
     tool = value;
   },
 });
-const ctx = { cwd: root, hasUI: false };
+const ctx = {
+  cwd: root,
+  hasUI: false,
+  sessionManager: { getSessionId: () => 'process-tests' },
+};
+await hooks.get('session_start')({}, ctx);
 const execute = (params, signal = new AbortController().signal) =>
   tool.execute('test', params, signal, () => {}, ctx);
 const decode = (response) => {
@@ -125,11 +140,53 @@ function lockPath(sessionId) {
 
 afterAll(async () => {
   vi.useRealTimers();
+  await hooks.get('session_shutdown')({}, ctx);
   for (const path of gates) writeFileSync(path, 'release');
   for (const child of processes) child.kill();
   // Let released detached wrappers record completion before removing their files.
   await pause();
   rmSync(root, { force: true, recursive: true });
+});
+
+test('real async exits persist and notify without wait, including failure diagnostics', async () => {
+  for (const prompt of ['TASK', 'LARGE_FAIL']) {
+    const before = notifications.length;
+    const launched = await run({ mode: 'async', prompt });
+    assert.equal(launched.status, 'running');
+    assert.equal(notifications.length, before);
+    const deadline = Date.now() + 3000;
+    while (notifications.length === before && Date.now() < deadline) await pause();
+    assert.equal(notifications.length, before + 1);
+    const { message, options } = notifications.at(-1);
+    assert.deepEqual(options, { deliverAs: 'followUp', triggerTurn: true });
+    const notice = message.details.runs[0];
+    assert.equal(notice.runId, launched.runId);
+    assert.equal(notice.status, prompt === 'TASK' ? 'completed' : 'failed');
+    if (prompt === 'LARGE_FAIL') {
+      assert.equal(notice.exitCode, 31);
+      assert.match(notice.summary, /y/);
+    }
+    const full = await call({ action: 'wait', runIds: [launched.runId] });
+    assert.equal(full.runs[0].status, notice.status);
+    assert.equal(notifications.length, before + 1);
+  }
+});
+
+test('real timeout and cancellation stop waiting, not the child or eventual notification', async () => {
+  const before = notifications.length;
+  const release = gate();
+  const launched = await run({ mode: 'async', prompt: `GATE:${release}` });
+  const timed = await call({ action: 'wait', runIds: [launched.runId], timeoutMs: 10 });
+  assert.equal(timed.timedOut, true);
+  const controller = new AbortController();
+  const waiting = execute({ action: 'wait', runIds: [launched.runId] }, controller.signal);
+  controller.abort();
+  assert.equal(decode(await waiting).runs[0].status, 'running');
+  writeFileSync(release, 'release');
+  const deadline = Date.now() + 3000;
+  while (notifications.length === before && Date.now() < deadline) await pause();
+  assert.equal(notifications.length, before + 1);
+  assert.equal(notifications.at(-1).message.details.runs[0].runId, launched.runId);
 });
 
 test('pre-aborted and blank-session runs create no run and spawn nothing', async () => {

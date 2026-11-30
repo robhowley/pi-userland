@@ -39,13 +39,15 @@ type PiProcessInput =
     };
 ```
 
-| Mode       | Behavior                                                               |
-| ---------- | ---------------------------------------------------------------------- |
-| `sync`     | Blocking. Wait for the result.                                         |
-| `async`    | Nonblocking. Return immediately; stop the child on normal parent exit. |
-| `detached` | Fire and forget. Return immediately; survive parent exit.              |
+| Mode       | Behavior                                                                                     |
+| ---------- | -------------------------------------------------------------------------------------------- |
+| `sync`     | Blocking. Wait for the result.                                                               |
+| `async`    | Nonblocking. Return immediately; notify on completion; stop the child on normal parent exit. |
+| `detached` | Fire and forget. Return immediately; survive parent exit.                                    |
 
 `run` returns `runId`, `sessionId`, and `status`. Completed runs add `exitCode`, `result`, and `logPath`; failures add `error`.
+
+Async completions send the originating session a follow-up with `runId`, status, a short summary, and `logPath`. An idle parent resumes; a busy parent receives it after its current turn. Nearby completions share one message. A terminal result returned by `wait` suppresses its notification; session shutdown discards pending notifications. Sync and detached runs never notify.
 
 `wait` returns `{ runs, timedOut }`; `timedOut` means some runs remain pending. Timeout or cancellation stops waiting, **never the child**. A cancelled sync wait can return a running status; wait again with its `runId`.
 

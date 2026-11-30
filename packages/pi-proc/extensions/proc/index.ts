@@ -20,7 +20,11 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Type } from '@sinclair/typebox';
-import { parseFrontmatter, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import {
+  parseFrontmatter,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from '@earendil-works/pi-coding-agent';
 
 const home = process.env['PI_PROC_HOME'] || join(homedir(), '.pi', 'agent', 'pi-proc');
 const runsDir = join(home, 'runs');
@@ -426,14 +430,90 @@ function activeCount(): number {
 }
 
 export default function piProc(pi: ExtensionAPI) {
+  // A lifecycle token also distinguishes reloads or replacements with the same session ID.
+  let session: { id: string; manager: ExtensionContext['sessionManager'] } | undefined;
+  const unreportedRuns = new Set<string>();
+  const activeWaits = new Set<Set<string>>();
+  const completions = new Map<
+    string,
+    {
+      runId: string;
+      status: 'completed' | 'failed';
+      summary: string;
+      exitCode: number | null;
+      logPath: string;
+    }
+  >();
+  let completionTimer: NodeJS.Timeout | undefined;
+  const isCurrent = (origin: typeof session) =>
+    origin !== undefined && session === origin && origin.manager.getSessionId() === origin.id;
+  const clearCompletions = () => {
+    if (completionTimer) clearTimeout(completionTimer);
+    completionTimer = undefined;
+    completions.clear();
+    unreportedRuns.clear();
+    activeWaits.clear();
+  };
+  const scheduleCompletions = (origin: typeof session) => {
+    if (completionTimer || !completions.size || !isCurrent(origin)) return;
+    // Batch nearby exits and let wait continuations consume their terminal results first.
+    completionTimer = setTimeout(() => {
+      completionTimer = undefined;
+      if (!isCurrent(origin)) return;
+      // A multi-run wait may still return this result. Its finally block releases the batch.
+      const runs = [...completions.values()].filter(
+        (run) => ![...activeWaits].some((ids) => ids.has(run.runId)),
+      );
+      if (!runs.length) return;
+      // Claim before sending: even a reentrant or failed send must not send twice.
+      for (const run of runs) {
+        completions.delete(run.runId);
+        unreportedRuns.delete(run.runId);
+      }
+      try {
+        pi.sendMessage(
+          {
+            customType: 'pi-proc-completion',
+            content: `Pi process completion:\n${JSON.stringify({ runs })}\nUse pi_process wait for full results.`,
+            display: true,
+            details: { runs },
+          },
+          { deliverAs: 'followUp', triggerTurn: true },
+        );
+      } catch (error) {
+        console.error('pi-proc: Could not send completion notification:', error);
+      }
+    }, 25);
+    completionTimer.unref();
+  };
+  const queueCompletion = (state: State, origin: typeof session) => {
+    if (state.status !== 'completed' && state.status !== 'failed') return;
+    if (!isCurrent(origin) || !unreportedRuns.has(state.runId)) return;
+    const output = result(state);
+    const summary = (output.error || output.result || 'No output').replace(/\s+/g, ' ').trim();
+    completions.set(state.runId, {
+      runId: state.runId,
+      status: state.status,
+      summary: summary.length > 300 ? `${summary.slice(0, 299)}…` : summary,
+      exitCode: output.exitCode ?? null,
+      logPath: output.logPath!,
+    });
+    scheduleCompletions(origin);
+  };
+
   pi.on('session_start', async (_event, ctx) => {
-    currentSessionId = ctx.sessionManager.getSessionId();
+    clearCompletions();
+    session = { id: ctx.sessionManager.getSessionId(), manager: ctx.sessionManager };
+    currentSessionId = session.id;
     statusUi = ctx.hasUI ? ctx.ui : undefined;
     updateStatus();
   });
   pi.on('session_shutdown', async (_event, ctx) => {
+    session = undefined;
+    clearCompletions();
     if (ctx.hasUI) ctx.ui.setStatus('pi-proc', undefined);
     statusUi = undefined;
+    currentSessionId = undefined;
   });
 
   pi.registerTool({
@@ -456,12 +536,30 @@ export default function piProc(pi: ExtensionAPI) {
       timeoutMs: Type.Optional(Type.Number({ minimum: 0 })),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
+      const origin = session;
       try {
         if (params.action === 'wait') {
           if (params.agent !== undefined) throw new Error('agent is only supported for run');
           if (!params.runIds?.length) throw new Error('wait requires runIds');
-          const output = await wait(params.runIds, params.timeoutMs, signal);
-          return { content: [{ type: 'text', text: JSON.stringify(output) }], details: undefined };
+          const waiting = new Set(params.runIds);
+          activeWaits.add(waiting);
+          try {
+            const output = await wait(params.runIds, params.timeoutMs, signal);
+            if (isCurrent(origin)) {
+              for (const run of output.runs) {
+                if (!terminal.has(run.status)) continue;
+                unreportedRuns.delete(run.runId);
+                completions.delete(run.runId);
+              }
+            }
+            return {
+              content: [{ type: 'text', text: JSON.stringify(output) }],
+              details: undefined,
+            };
+          } finally {
+            activeWaits.delete(waiting);
+            scheduleCompletions(origin);
+          }
         }
 
         if (signal?.aborted) throw new Error('Run aborted before launch');
@@ -568,6 +666,14 @@ export default function piProc(pi: ExtensionAPI) {
             children.delete(runId);
             releaseOwnedChild(child);
             if (visibleRuns.delete(runId)) updateStatus();
+            if (mode === 'async') {
+              try {
+                const completed = inspect(runId); // Persist terminal state before notification.
+                queueCompletion(completed, origin);
+              } catch (error) {
+                console.error(`pi-proc: Could not record completion for ${runId}:`, error);
+              }
+            }
           });
           if (mode !== 'sync') child.unref();
           await new Promise<void>((resolve, reject) => {
@@ -578,7 +684,8 @@ export default function piProc(pi: ExtensionAPI) {
           state.pid = child.pid;
           state.status = 'running';
           saveState(state);
-          if (mode !== 'sync' && ctx.hasUI) {
+          if (mode === 'async' && isCurrent(origin)) unreportedRuns.add(runId);
+          if (mode !== 'sync' && ctx.hasUI && isCurrent(origin)) {
             currentSessionId = ctx.sessionManager.getSessionId();
             statusUi = ctx.ui;
             visibleRuns.set(runId, { sessionId: currentSessionId, detached: mode === 'detached' });
