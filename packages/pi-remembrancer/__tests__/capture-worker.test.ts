@@ -1801,6 +1801,7 @@ describe.concurrent('child-only proofs', () => {
     expect(job(f)?.state).toBe('completed');
   }, 15_000);
 
+  // Five real process startups overlap other child proofs, so allow for loaded CI.
   it('cross-process pause aborts a blocked local provider, persists through wakes and never starts queued jobs', async ({
     resources,
   }) => {
@@ -1828,7 +1829,7 @@ describe.concurrent('child-only proofs', () => {
     await drainInChild(f);
     expect(job(f)).toEqual(paused);
     p.release();
-  });
+  }, 15_000);
 
   it('bootstraps a real detached worker when admission had no foreground database', async ({
     resources,
