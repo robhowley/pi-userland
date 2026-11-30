@@ -41,11 +41,11 @@
     "node": ">=22.19.0"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=0.84.4",
+    "@earendil-works/pi-coding-agent": ">=1.7.0",
     "@sinclair/typebox": "*"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "0.84.4",
+    "@earendil-works/pi-coding-agent": "1.7.0",
     "@types/node": "^22.15.17"
   }
 }
