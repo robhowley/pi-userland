@@ -1,6 +1,14 @@
 # pi-proc
 
-Run, resume, and wait for Pi processes through one tool, `pi_process`. Workflow decisions belong in prompts and skills, not an orchestration runtime.
+**Burn down the orchestration runtime.**
+
+LLMs can decompose work, delegate, parallelize, review, retry, and decide what happens next. They don't need task-graph engines, agent teams, message buses, director modes, or a growing pile of orchestration machinery to do it.
+
+Pi is built on small, powerful primitives. `pi-proc` follows that lead: **run Pi, resume Pi, wait for Pi.** Fan-out/fan-in? Review loops? A background director? Write a skill. **The workflow belongs to the model, not the runtime.**
+
+`pi_process` starts processes, keeps their logs, and lets you wait for results. It does not decide who reviews whom, when to retry, or what happens next. Those are instructions, not infrastructure.
+
+**One tool. Two actions. No framework.**
 
 ## Install
 
@@ -55,7 +63,9 @@ Pass the returned `runId` to `wait`. Pass the returned `sessionId` to a later `r
 
 Pi's print, mode, and session-selection flags are managed by pi-proc and rejected in `args`. Long `--key=value` arguments are normalized to `--key value`. Prompts are sent through stdin, so leading `@` or `--` remains literal text.
 
-## Named agents
+## Agent files are just configuration
+
+Yes, `agent: "reviewer"` works. Not because this is an agent framework, but because a Markdown file is a convenient way to configure a Pi process.
 
 `agent: "reviewer"` loads `<cwd>/.pi/agents/reviewer.md`, falling back to `~/.pi/agent/agents/reviewer.md` only when the project file is absent. Missing or invalid files, symlinked files, and unsafe names are errors. Only select agents from projects you trust.
 
@@ -70,6 +80,8 @@ Review the implementation. Report concrete defects.
 ```
 
 Frontmatter sets defaults; the body is appended to the system prompt. Explicit `model` or native arguments override the corresponding defaults. Do not supply both `model` and `--model`. Explicit tool-selection flags replace the file's tool list; explicit system-prompt flags replace its instructions. A thinking suffix on an explicit model overrides the file's thinking default.
+
+No agent registry, inheritance, special roles, or workflow logic. A file configures a process. A skill tells the model what to do with it.
 
 ## State and limits
 
