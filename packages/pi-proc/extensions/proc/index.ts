@@ -19,7 +19,7 @@ import {
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
-import { Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import { Container, Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { Type } from '@sinclair/typebox';
 import {
   getAgentDir,
@@ -438,17 +438,20 @@ function plainText(text: string): string {
   );
 }
 
-function excerpt(text: string): string {
-  return truncateToWidth(plainText(text).replace(/\s+/g, ' ').trim(), 160);
+function excerpt(text: string, width = 160): string {
+  return stripVTControlCharacters(
+    truncateToWidth(plainText(text).replace(/\s+/g, ' ').trim(), width),
+  );
 }
 
-function processText(text: string, expanded = false) {
+function processText(text: string, expanded = false, style = (line: string) => line) {
   const component = new Text(text, 0, 0);
   return {
     render(width: number) {
       if (width <= 0) return [];
       const lines = expanded ? component.render(width) : text.split('\n');
-      return lines.map((line) => truncateToWidth(line, width));
+      // Clip plain text before styling so truncation resets cannot clear the tool shell background.
+      return lines.map((line) => style(stripVTControlCharacters(truncateToWidth(line, width))));
     },
     invalidate() {
       component.invalidate();
@@ -768,10 +771,11 @@ export default function piProc(pi: ExtensionAPI) {
       else if (context.executionStarted && context.isPartial) {
         header += input.action === 'wait' ? ' · Waiting…' : ' · Running…';
       }
-      const prompt = typeof input.prompt === 'string' ? excerpt(input.prompt) : '';
-      return processText(
-        theme.fg('toolTitle', header) + (prompt ? `\n${theme.fg('dim', prompt)}` : ''),
-      );
+      const prompt = typeof input.prompt === 'string' ? excerpt(input.prompt, 80) : '';
+      const call = new Container();
+      call.addChild(processText(header, false, (line) => theme.fg('toolTitle', line)));
+      if (prompt) call.addChild(processText(prompt, false, (line) => theme.fg('dim', line)));
+      return call;
     },
     renderResult(response, { expanded, isPartial }, theme, context) {
       const raw = (Array.isArray(response?.content) ? response.content : [])
@@ -841,9 +845,12 @@ export default function piProc(pi: ExtensionAPI) {
       if (expanded) {
         const details =
           !isPartial && (run || runs) ? (runs ?? [run!]).map(expandedRun).join('\n\n') : raw;
-        return processText(`${theme.fg(color, plainText(summary))}\n${plainText(details)}`, true);
+        const result = new Container();
+        result.addChild(processText(plainText(summary), true, (line) => theme.fg(color, line)));
+        result.addChild(processText(plainText(details), true));
+        return result;
       }
-      return processText(theme.fg(color, plainText(summary)));
+      return processText(plainText(summary), false, (line) => theme.fg(color, line));
     },
     async execute(_id, params, signal, _onUpdate, ctx) {
       const origin = session;

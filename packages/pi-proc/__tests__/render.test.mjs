@@ -11,7 +11,14 @@ const hostRequire = createRequire(
     new URL('../node_modules/@earendil-works/pi-coding-agent/package.json', import.meta.url),
   ),
 );
-const { visibleWidth } = await import(hostRequire.resolve('@earendil-works/pi-tui'));
+const { Box, Text, visibleWidth } = await import(hostRequire.resolve('@earendil-works/pi-tui'));
+const { getThemeByName } = await import(
+  new URL(
+    '../node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js',
+    import.meta.url,
+  ).href
+);
+const coloredTheme = getThemeByName('dark');
 
 let tool;
 piProc({
@@ -102,6 +109,158 @@ function result(value, { args = runArgs, width = 120, ...overrides } = {}) {
 
 const noSuccess = (text) => assert.doesNotMatch(text, /✓|↗ Launched|↗ Detached/);
 
+// Only the SGR attributes used by native theme foreground/background wrappers.
+// Record effective state at each character, including resets and trailing padding.
+function styledCharacters(text) {
+  const state = { fg: null, bg: null, faint: false };
+  const characters = [];
+  for (const token of text.match(/\x1b\[[\d;]*m|[^\x1b]/gu) ?? []) {
+    if (!token.startsWith('\x1b')) {
+      characters.push({ char: token, ...state });
+      continue;
+    }
+    const codes = token.slice(2, -1).split(';').map(Number);
+    for (let index = 0; index < codes.length; index++) {
+      const code = codes[index];
+      if (code === 0) Object.assign(state, { fg: null, bg: null, faint: false });
+      else if (code === 2) state.faint = true;
+      else if (code === 22) state.faint = false;
+      else if (code === 39) state.fg = null;
+      else if (code === 49) state.bg = null;
+      else if (code === 38 || code === 48) {
+        const count = codes[index + 1] === 2 ? 4 : 2;
+        state[code === 38 ? 'fg' : 'bg'] = codes.slice(index + 1, index + count + 1).join(';');
+        index += count;
+      } else assert.fail(`Unexpected test SGR code: ${code}`);
+    }
+  }
+  return characters;
+}
+
+function coloredBox(component, background, width) {
+  const box = new Box(1, 0, (text) => coloredTheme.bg(background, text));
+  box.addChild(component);
+  box.addChild(new Text('Sibling', 0, 0));
+  return box.render(width);
+}
+
+function assertBoxStyles(rendered, background, foregrounds, width) {
+  const expectedBg = styledCharacters(coloredTheme.bg(background, 'x'))[0].bg;
+  assert.ok(expectedBg, 'Fixture must use a colored native tool background');
+  for (const [index, line] of rendered.entries()) {
+    assert.equal(visibleWidth(line), width);
+    const chars = styledCharacters(`${line}AFTER`);
+    const content = chars.slice(0, -5);
+    assert.ok(
+      content.every((char) => char.bg === expectedBg),
+      'Background includes ellipsis/padding',
+    );
+    const foreground = foregrounds[index];
+    if (foreground) {
+      assert.match(stripVTControlCharacters(line), /\.\.\.\s*$/);
+      const expected = styledCharacters(coloredTheme.fg(foreground, 'x'))[0];
+      const end = content.findLastIndex((char) => char.char !== ' ');
+      for (const char of content.slice(end - 2, end + 1)) {
+        assert.equal(char.char, '.');
+        assert.equal(char.fg, expected.fg, 'Ellipsis keeps its local text color');
+        assert.equal(char.faint, expected.faint, 'Ellipsis keeps its local faint styling');
+      }
+    }
+    assert.equal(content.at(-1).fg, null, 'Right padding does not inherit local text color');
+    assert.equal(content.at(-1).faint, false);
+    assert.ok(chars.slice(-5).every((char) => !char.bg && !char.fg && !char.faint));
+  }
+  const sibling = styledCharacters(rendered.at(-1));
+  assert.ok(
+    sibling.every((char) => !char.fg && !char.faint),
+    'No style leaks into sibling',
+  );
+}
+
+test.each(['toolPendingBg', 'toolSuccessBg', 'toolErrorBg'])(
+  'native %s box preserves capped prompt ellipsis and padding styles',
+  (background) => {
+    const args = { ...runArgs, prompt: '界面 👩‍💻 e\u0301 '.repeat(40) };
+    const component = tool.renderCall(args, coloredTheme, context(args));
+    const rendered = coloredBox(component, background, 120);
+    assertBoxStyles(rendered, background, [null, 'dim'], 120);
+    const preview = stripVTControlCharacters(rendered[1]).trim();
+    assert.ok(visibleWidth(preview) <= 80);
+    assert.ok(preview.startsWith('界面 👩‍💻 e\u0301'));
+    assert.doesNotMatch(preview, /\ufffd/);
+  },
+);
+
+test.each(['toolPendingBg', 'toolSuccessBg', 'toolErrorBg'])(
+  'native %s box preserves viewport-clipped header and prompt styles',
+  (background) => {
+    const args = { ...runArgs, agent: 'reviewer'.repeat(20), prompt: '界面 task '.repeat(40) };
+    const component = tool.renderCall(args, coloredTheme, context(args));
+    assertBoxStyles(coloredBox(component, background, 24), background, ['toolTitle', 'dim'], 24);
+  },
+);
+
+test.each([3, 4, 5])('native box keeps styles when only %s columns fit', (width) => {
+  const component = tool.renderCall(runArgs, coloredTheme, context(runArgs));
+  const rendered = coloredBox(component, 'toolSuccessBg', width);
+  assertBoxStyles(rendered, 'toolSuccessBg', [], width);
+  const expected = styledCharacters(coloredTheme.fg('dim', 'x'))[0];
+  const preview = styledCharacters(rendered[1]).filter((char) => char.char !== ' ');
+  assert.equal(preview.length, width - 2);
+  assert.ok(preview.every((char) => char.char === '.' && char.fg === expected.fg));
+});
+
+test('native box preserves the 160-column result excerpt ellipsis and padding', () => {
+  const ctx = context(runArgs);
+  const component = tool.renderResult(
+    runResponse({ result: '界面 output '.repeat(40) }),
+    { expanded: false, isPartial: false },
+    coloredTheme,
+    ctx,
+  );
+  const rendered = coloredBox(component, 'toolSuccessBg', 240);
+  assertBoxStyles(rendered, 'toolSuccessBg', [null, 'success'], 240);
+  assert.ok(visibleWidth(stripVTControlCharacters(rendered[1]).trim()) <= 160);
+});
+
+test('expanded native results style wrapped summaries without coloring detail lines', () => {
+  const ctx = context(runArgs, { expanded: true });
+  const component = tool.renderResult(
+    runResponse({ result: '界面 output '.repeat(40) }),
+    { expanded: true, isPartial: false },
+    coloredTheme,
+    ctx,
+  );
+  const rendered = coloredBox(component, 'toolSuccessBg', 24);
+  assertBoxStyles(rendered, 'toolSuccessBg', [], 24);
+  const summaryColor = styledCharacters(coloredTheme.fg('success', 'x'))[0].fg;
+  assert.equal(styledCharacters(rendered[1]).find((char) => char.char === '界').fg, summaryColor);
+  const detail = rendered.find((line) => stripVTControlCharacters(line).includes('Run:'));
+  assert.ok(detail, 'Expanded identifiers still render');
+  assert.ok(styledCharacters(detail).every((char) => !char.fg && !char.faint));
+});
+
+test.each([
+  ['completed', 'toolSuccessBg', 'success'],
+  ['failed', 'toolErrorBg', 'error'],
+  ['running', 'toolPendingBg', 'muted'],
+])('native box preserves %s result color across viewport ellipsis', (status, background, color) => {
+  const ctx = context(runArgs);
+  const value = runResponse({
+    status,
+    result: '界面 output '.repeat(40),
+    error: 'failure '.repeat(40),
+  });
+  const component = tool.renderResult(
+    value,
+    { expanded: false, isPartial: false },
+    coloredTheme,
+    ctx,
+  );
+  const rendered = coloredBox(component, background, 12);
+  assertBoxStyles(rendered, background, Array(rendered.length - 1).fill(color), 12);
+});
+
 test.each(['sync', 'async', 'detached'])(
   'call describes run %s and normalizes the prompt',
   (mode) => {
@@ -127,6 +286,28 @@ test('call truncates a long task instead of wrapping the entire prompt or dumpin
   assert.match(text, /TASK_START/);
   assert.doesNotMatch(text, /PRIVATE_PROMPT_END|"prompt"/);
   assert.ok(text.length < 500);
+});
+
+test.each([
+  ['ASCII', 'Inspect '.repeat(40), 'Inspect Inspect'],
+  ['Unicode', '界面 👩‍💻 e\u0301 '.repeat(40), '界面 👩‍💻 e\u0301'],
+  [
+    'whitespace/control',
+    `  Inspect\n\t\u001b[2Jthe\r\ncode\u0007 ${'task '.repeat(80)}`,
+    'Inspect the code',
+  ],
+])('call caps the %s prompt at 80 display columns on wide terminals', (_label, prompt, prefix) => {
+  const args = Object.freeze({ ...runArgs, mode: 'async', prompt });
+  for (const width of [120, 240]) {
+    const rendered = call(args, {}, width).split('\n');
+    assert.equal(rendered.length, 2, 'Prompt stays on one preview line');
+    const preview = rendered[1];
+    assert.ok(preview.startsWith(prefix));
+    assert.ok(visibleWidth(preview) <= 80, 'Cap includes the ellipsis');
+    assert.match(preview, /\.\.\.$/);
+    assert.doesNotMatch(preview, /\s{2,}|\ufffd/);
+  }
+  assert.equal(args.prompt, prompt, 'Rendering leaves the full tool argument untouched');
 });
 
 test.each([
@@ -171,6 +352,18 @@ test.each(['Inspection complete', ''])(
     assert.doesNotMatch(text, /"result"/);
   },
 );
+
+test.each(['result', 'error'])('%s preview retains its 160-column cap', (field) => {
+  const output = 'x'.repeat(200);
+  const value = runResponse({
+    [field]: output,
+    ...(field === 'error' ? { status: 'failed', exitCode: 23 } : {}),
+  });
+  const preview = result(value, { width: 240 }).split('\n')[1];
+  assert.equal(visibleWidth(preview), 160);
+  assert.ok(preview.startsWith('x'.repeat(157)));
+  assert.match(preview, /\.\.\.$/);
+});
 
 test.each(['run', 'wait'])(
   '%s completed with a nonzero exit uses bounded plain-text fallback',
