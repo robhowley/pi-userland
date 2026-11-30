@@ -74,6 +74,12 @@ const option = (out, key) => {
 const expectError = async (params, pattern) => {
   await assert.rejects(run(params), pattern);
 };
+const assertForwarded = (out, args) => {
+  assert.ok(
+    out.argv.some((_, index) => args.every((arg, offset) => out.argv[index + offset] === arg)),
+    `Caller args changed: ${JSON.stringify({ args, argv: out.argv })}`,
+  );
+};
 const writeAgent = (where, body) => writeFileSync(join(where, 'worker.md'), body);
 const instructions = 'Read the subsystem and address review findings.';
 const agent = `---\nmodel: file/model\ntools: [read, grep]\nthinking: high\n---\n${instructions}`;
@@ -114,18 +120,23 @@ test('prompts reach stdin literally, never the native attachment or flag parser'
   }
 });
 
-test('long equals arguments normalize into native Pi options, ordinary flags survive', async () => {
-  const out = await output({
-    args: [
-      '--model=native/model:high',
-      '--thinking=low',
-      '--tools=read,grep',
-      '--provider=example',
-      '--api-key=a=b',
-      '--no-extensions',
-      '-ns',
-    ],
-  });
+test('native separate-token options and ordinary flags survive unchanged', async () => {
+  const args = [
+    '--model',
+    'native/model:high',
+    '--thinking',
+    'low',
+    '--tools',
+    'read,grep',
+    '--provider',
+    'example',
+    '--api-key',
+    'a=b',
+    '--no-extensions',
+    '-ns',
+  ];
+  const out = await output({ args });
+  assertForwarded(out, args);
   const parsed = parseArgs(out.argv);
   assert.equal(parsed.model, 'native/model:high');
   assert.equal(parsed.thinking, 'low');
@@ -136,11 +147,139 @@ test('long equals arguments normalize into native Pi options, ordinary flags sur
   assert.equal(parsed.noSkills, true);
   assert.equal(parsed.unknownFlags.size, 0);
   assert.deepEqual(parsed.diagnostics, []);
-  await expectError({ args: ['--session=forbidden'] }, /Pi manages --session/);
-  await expectError({ model: 'one', args: ['--model=two'] }, /Specify model or --model/);
+  await expectError({ args: ['--session', 'forbidden'] }, /Pi manages --session/);
+  await expectError({ model: 'one', args: ['--model', 'two'] }, /Specify model or --model/);
+});
+
+test.each(['@note', '', 'a=b'])('native extension assignment preserves %j', async (value) => {
+  const args = [`--custom=${value}`];
+  const out = await output({ args });
+  assertForwarded(out, args);
+  const parsed = parseArgs(out.argv);
+  assert.equal(parsed.unknownFlags.get('custom'), value);
+  assert.deepEqual(parsed.fileArgs, []);
+  assert.deepEqual(parsed.messages, []);
+});
+
+test('built-in equals spelling is not translated or treated as a model override', async () => {
+  writeAgent(project, agent);
+  const args = ['--model=extension-value'];
+  const out = await output({ agent: 'worker', model: 'explicit/model', args });
+  assertForwarded(out, args);
+  const parsed = parseArgs(out.argv);
+  assert.equal(parsed.model, 'explicit/model');
+  assert.equal(parsed.unknownFlags.get('model'), 'extension-value');
+  assert.deepEqual(parsed.fileArgs, []);
+});
+
+test.each([
+  '--session=example',
+  '--session',
+  '--model',
+  '--tools',
+  '--thinking',
+  '--system-prompt',
+  '--',
+])('append-system-prompt value stays literal: %s', async (value) => {
+  writeAgent(project, agent);
+  const args = ['--append-system-prompt', value];
+  const result = await run({ agent: 'worker', model: 'explicit/model', args });
+  const out = JSON.parse(result.result);
+  assertForwarded(out, args);
+  const parsed = parseArgs(out.argv);
+  assert.equal(parsed.model, 'explicit/model');
+  assert.deepEqual(parsed.tools, ['read', 'grep']);
+  assert.equal(parsed.thinking, 'high');
+  assert.equal(parsed.systemPrompt, undefined);
+  assert.equal(parsed.session, undefined);
+  assert.equal(parsed.sessionId, result.sessionId);
+  assert.equal(parsed.print, true);
+  assert.deepEqual(parsed.fileArgs, []);
+  assert.deepEqual(parsed.appendSystemPrompt, [value]);
+  assert.equal(out.instructions, value);
+});
+
+test.each(['--model', '--tools', '--thinking', '--system-prompt'])(
+  'literal %s does not suppress agent defaults',
+  async (value) => {
+    writeAgent(project, agent);
+    const args = ['--api-key', value];
+    const out = await output({ agent: 'worker', args });
+    assertForwarded(out, args);
+    const parsed = parseArgs(out.argv);
+    assert.equal(parsed.apiKey, value);
+    assert.equal(parsed.model, 'file/model');
+    assert.deepEqual(parsed.tools, ['read', 'grep']);
+    assert.equal(parsed.thinking, 'high');
+    assert.equal(out.instructions, instructions);
+  },
+);
+
+test.each([
+  ['--print'],
+  ['-p'],
+  ['--mode', 'json'],
+  ['--session', 'other'],
+  ['--session-id', 'other'],
+  ['--no-session'],
+  ['--continue'],
+  ['-c'],
+  ['--resume'],
+  ['-r'],
+  ['--fork', 'other'],
+])('actual wrapper-owned option remains blocked: %j', async (...args) => {
+  await expectError({ args }, /Pi manages/);
+});
+
+test('standalone -- preserves launch controls for fresh and resumed sessions', async () => {
+  const args = ['--'];
+  const fresh = await run({ args });
+  const out = JSON.parse(fresh.result);
+  assertForwarded(out, args);
+  const parsed = parseArgs(out.argv);
+  assert.equal(parsed.print, true);
+  assert.equal(parsed.sessionId, fresh.sessionId);
+  assert.equal(parsed.session, undefined);
+  assert.deepEqual(parsed.messages, []);
+
+  const resumed = await run({ sessionId: fresh.sessionId, args });
+  const resumedOut = JSON.parse(resumed.result);
+  assertForwarded(resumedOut, args);
+  const resumedArgs = parseArgs(resumedOut.argv);
+  assert.equal(resumedArgs.print, true);
+  assert.equal(resumedArgs.session, fresh.sessionId);
+  assert.equal(resumedArgs.sessionId, undefined);
+  assert.deepEqual(resumedArgs.messages, []);
+});
+
+test.each([
+  ['--provider'],
+  ['--append-system-prompt'],
+  ['--model', 'native/model', '--api-key'],
+  ['--session-dir'],
+])('trailing value option cannot swallow launch controls: %j', async (...args) => {
+  let result;
+  try {
+    result = await run({ args });
+  } catch (error) {
+    assert.match(error.message, /value|argument|requires|missing|incomplete|print|session/i);
+    return;
+  }
+  const out = JSON.parse(result.result);
+  assertForwarded(out, args);
+  const parsed = parseArgs(out.argv);
+  assert.equal(parsed.print, true);
+  assert.equal(parsed.sessionId, result.sessionId);
+  assert.equal(parsed.session, undefined);
+  const resumed = await run({ sessionId: result.sessionId, args });
+  const resumedArgs = parseArgs(JSON.parse(resumed.result).argv);
+  assert.equal(resumedArgs.print, true);
+  assert.equal(resumedArgs.session, resumed.sessionId);
+  assert.equal(resumedArgs.sessionId, undefined);
 });
 
 test('project wins; missing project falls back to user', async () => {
+  rmSync(join(project, 'worker.md'), { force: true });
   writeAgent(user, agent.replace('file/model', 'user/model'));
   assert.equal(option(await output({ agent: 'worker' }), '--model'), 'user/model');
   writeAgent(project, agent);
@@ -176,6 +315,7 @@ test('invalid project file never falls back; symlinks rejected', async () => {
 });
 
 test('native arguments override file defaults, explicit model conflict rejected', async () => {
+  writeAgent(project, agent);
   let result = await output({ agent: 'worker', model: 'new/model:max' });
   assert.equal(option(result, '--model'), 'new/model:max');
   assert.equal(option(result, '--thinking'), undefined);
@@ -198,7 +338,7 @@ test('native arguments override file defaults, explicit model conflict rejected'
   assert.equal(result.instructions, 'explicit');
   result = await output({
     agent: 'worker',
-    args: ['--model=native/model:high', '--no-tools', '--system-prompt', 'new'],
+    args: ['--model', 'native/model:high', '--no-tools', '--system-prompt', 'new'],
   });
   assert.equal(option(result, '--tools'), undefined);
   assert.equal(option(result, '--thinking'), undefined);
@@ -216,7 +356,7 @@ test.each([
     ['read', 'grep'],
     ['read', 'grep'],
   ],
-  [['--exclude-tools=grep', '--tools', 'read,find'], ['read', 'find'], ['grep']],
+  [['--exclude-tools', 'grep', '--tools', 'read,find'], ['read', 'find'], ['grep']],
   [['--exclude-tools', 'grep', '--no-tools'], undefined, ['grep']],
 ])('tool exclusions preserve the selected tool list (%j)', async (args, tools, excluded) => {
   writeAgent(project, agent);
@@ -245,8 +385,17 @@ test('sync, async, detached, wait, resume, UI and failures remain functional', a
   assert.match(status, /detached/);
   const finished = await call({ action: 'wait', runIds: [detached.runId], timeoutMs: 3000 });
   assert.equal(finished.runs[0].status, 'completed');
-  const resumed = await output({ sessionId: detached.sessionId, agent: 'worker' });
-  assert.equal(option(resumed, '--session'), detached.sessionId);
+  const resumed = await run({
+    sessionId: detached.sessionId,
+    agent: 'worker',
+    args: ['--append-system-prompt', 'resumed instructions'],
+  });
+  const resumedArgs = parseArgs(JSON.parse(resumed.result).argv);
+  assert.equal(resumedArgs.session, resumed.sessionId);
+  assert.equal(resumedArgs.session, detached.sessionId);
+  assert.equal(resumedArgs.sessionId, undefined);
+  assert.equal(resumedArgs.print, true);
+  assert.deepEqual(resumedArgs.appendSystemPrompt, ['resumed instructions']);
   const failed = await run({ agent: 'worker', prompt: 'FAIL' });
   assert.equal(failed.status, 'failed');
   assert.equal(failed.exitCode, 31);

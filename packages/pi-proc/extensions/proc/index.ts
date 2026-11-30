@@ -26,6 +26,7 @@ import { Container, Text, truncateToWidth, visibleWidth } from '@earendil-works/
 import { Type } from '@sinclair/typebox';
 import {
   getAgentDir,
+  parseArgs,
   parseFrontmatter,
   parseSessionEntries,
   SessionManager,
@@ -172,33 +173,20 @@ function loadAgent(name: string, cwd: string): AgentConfig {
   }
   throw new Error(`Agent ${JSON.stringify(name)} not found. Checked:\n  ${project}\n  ${user}`);
 }
-function hasFlag(args: string[], ...names: string[]): boolean {
-  return args.some((arg) => names.includes(arg));
-}
-function flagValue(args: string[], name: string): string | undefined {
-  for (let i = args.length - 1; i >= 0; i--) {
-    if (args[i] === name) return args[i + 1];
-  }
-  return undefined;
-}
 function hasThinkingSuffix(model?: string): boolean {
   return /:(?:off|minimal|low|medium|high|xhigh|max)$/.test(model ?? '');
 }
 const fallbackMs = 5000;
-const reserved = new Set([
-  '--',
-  '--print',
-  '-p',
-  '--mode',
-  '--session',
-  '--session-id',
-  '--no-session',
-  '--continue',
-  '-c',
-  '--resume',
-  '-r',
-  '--fork',
-]);
+const reserved = {
+  print: '--print',
+  mode: '--mode',
+  session: '--session',
+  sessionId: '--session-id',
+  noSession: '--no-session',
+  continue: '--continue',
+  resume: '--resume',
+  fork: '--fork',
+} as const;
 
 interface State {
   runId: string;
@@ -379,9 +367,9 @@ function sessionReference(cwd: string, sessionId: string, sessions: SessionInfo[
     local.find((session) => session.id.startsWith(sessionId));
   return `${cwd}\0${match?.id ?? sessionId}`;
 }
-async function resumeReferences(cwd: string, sessionId: string, args: string[]) {
+async function resumeReferences(cwd: string, sessionId: string, sessionDirArg?: string) {
   const configured =
-    flagValue(args, '--session-dir') ||
+    sessionDirArg ||
     process.env['PI_CODING_AGENT_SESSION_DIR'] ||
     SettingsManager.create(cwd).getSessionDir();
   const sessionDir = configured ? nativePath(configured, cwd) : undefined;
@@ -870,7 +858,8 @@ export default function piProc(pi: ExtensionAPI) {
       ),
       args: Type.Optional(
         Type.Array(Type.String(), {
-          description: 'Native Pi CLI flags; wrapper-owned flags are excluded.',
+          description:
+            'Native Pi CLI tokens, forwarded unchanged. Use separate option/value tokens for built-ins; wrapper-owned flags are excluded.',
         }),
       ),
       runIds: Type.Optional(
@@ -1020,47 +1009,47 @@ export default function piProc(pi: ExtensionAPI) {
         if (!params.prompt?.trim()) throw new Error('run requires a prompt');
         if (params.sessionId !== undefined && !params.sessionId.trim())
           throw new Error('sessionId cannot be empty');
-        // Pi's native parser accepts separate values, not --key=value for built-in flags.
-        const args = (params.args ?? []).flatMap((arg) => {
-          const match = /^(--[^=]+)=(.*)$/s.exec(arg);
-          return match ? [match[1]!, match[2]!] : [arg];
-        });
+        const args = params.args ?? [];
+        const parsed = parseArgs(args);
         if (params.model !== undefined) {
           if (!params.model.trim()) throw new Error('model cannot be empty');
-          if (hasFlag(args, '--model')) {
+          if (parsed.model !== undefined) {
             throw new Error('Specify model or --model in args, not both');
           }
         }
-        for (const arg of args) {
-          if (reserved.has(arg)) {
-            throw new Error(`Pi manages ${arg}; remove it from args`);
+        for (const key of Object.keys(reserved) as (keyof typeof reserved)[]) {
+          if (parsed[key] !== undefined) {
+            throw new Error(`Pi manages ${reserved[key]}; remove it from args`);
           }
         }
         const cwd = resolve(ctx.cwd ?? process.cwd(), params.cwd ?? '.');
         if (!statSync(cwd).isDirectory()) throw new Error(`Not a directory: ${cwd}`);
         const agent = params.agent === undefined ? undefined : loadAgent(params.agent, cwd);
-        const cliModel = hasFlag(args, '--model');
+        const cliModel = parsed.model !== undefined;
         const model = cliModel ? undefined : (params.model ?? agent?.model);
         const tools =
-          agent?.tools &&
-          !hasFlag(args, '--tools', '-t', '--no-tools', '-nt', '--no-builtin-tools', '-nbt')
+          agent?.tools && parsed.tools === undefined && !parsed.noTools && !parsed.noBuiltinTools
             ? agent.tools
             : undefined;
         // An explicit model:thinking overrides a file's default thinking.
         // The native --thinking argument takes precedence over both.
         const thinking =
           agent?.thinking &&
-          !hasFlag(args, '--thinking') &&
-          !hasThinkingSuffix(params.model ?? (cliModel ? flagValue(args, '--model') : undefined))
+          parsed.thinking === undefined &&
+          !hasThinkingSuffix(params.model ?? parsed.model)
             ? agent.thinking
             : undefined;
         const instructions =
-          agent?.instructions && !hasFlag(args, '--system-prompt', '--append-system-prompt')
+          agent?.instructions &&
+          parsed.systemPrompt === undefined &&
+          parsed.appendSystemPrompt === undefined
             ? agent.instructions
             : undefined;
         const sessionId = params.sessionId ?? randomUUID();
         const conflicts =
-          params.sessionId === undefined ? undefined : await resumeReferences(cwd, sessionId, args);
+          params.sessionId === undefined
+            ? undefined
+            : await resumeReferences(cwd, sessionId, parsed.sessionDir);
         if (signal?.aborted) throw new Error('Run aborted before launch');
         const runId = randomUUID();
         const mode = params.mode ?? 'sync';
@@ -1094,11 +1083,13 @@ export default function piProc(pi: ExtensionAPI) {
             ...(tools ? ['--tools', tools] : []),
             ...(thinking ? ['--thinking', thinking] : []),
             ...(instructions ? ['--append-system-prompt', join(dir, 'agent-instructions.md')] : []),
-            ...args,
+            // Keep owned controls before caller tokens: -- and dangling options cannot swallow them.
+            // Put a session option directly after --print so it cannot consume a caller message.
             '--print',
             ...(params.sessionId !== undefined
               ? ['--session', sessionId]
               : ['--session-id', sessionId]),
+            ...args,
           ];
           const child = spawn(
             '/bin/sh',

@@ -51,6 +51,8 @@ Only async runs notify the originating session. `wait` suppresses notifications 
 
 Resume with `sessionId`, keeping `cwd` and session-storage flags unchanged. Parallel runs do not isolate files.
 
+`args` tokens are forwarded unchanged, in order. Use separate option/value tokens for built-ins, for example `['--model', 'provider/model']`, not `['--model=provider/model']`. Extension assignments such as `--custom=@note` are not rewritten. Pi's native `--` ends option parsing. Print mode and session selection belong to `pi_process`; use `sessionId` to resume.
+
 ## Agent files are just configuration
 
 Yes, `agent: "reviewer"` works and loads `<cwd>/.pi/agents/reviewer.md`, falling back to `<agentDir>/agents/reviewer.md` only if absent. An agent is just named Pi process configuration. Nothing more.
