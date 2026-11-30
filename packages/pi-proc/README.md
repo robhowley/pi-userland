@@ -63,6 +63,8 @@ Results show completion with a short output excerpt, launch snapshots for async/
 
 Expand a result to see full run/session IDs, statuses, known exit codes, all returned output/error text, and log paths. Returned text is bounded to the limits below; expansion does not read full disk logs. Rendering does not change the tool's returned data.
 
+Completion follow-ups use the transcript background: a status header and summary for one run, or completed/failed counts and up to three rows for a batch, failures first. Expand to see every run, full run IDs, known exit codes, supplied summaries, and log paths. Summaries are capped at 300 characters; use `pi_process wait` for results. Expansion does not read logs or change notification delivery.
+
 ## Agent files are just configuration
 
 Yes, `agent: "reviewer"` works and loads `<cwd>/.pi/agents/reviewer.md`, falling back to `<agentDir>/agents/reviewer.md` only if absent. An agent is just named Pi process configuration. Nothing more.

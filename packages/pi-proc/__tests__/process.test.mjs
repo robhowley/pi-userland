@@ -48,6 +48,7 @@ let tool;
 const hooks = new Map();
 const notifications = [];
 piProc({
+  registerMessageRenderer() {},
   on: (event, callback) => hooks.set(event, callback),
   sendMessage(message, options) {
     for (const run of message.details.runs) {

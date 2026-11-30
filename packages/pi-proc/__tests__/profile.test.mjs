@@ -34,6 +34,7 @@ async function loadTool() {
   const { default: piProc } = await import('../extensions/proc/index.ts');
   let tool;
   piProc({
+    registerMessageRenderer() {},
     on() {},
     registerTool(value) {
       tool = value;

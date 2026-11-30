@@ -12,6 +12,7 @@ const ctx = {
   },
 };
 piProc({
+  registerMessageRenderer() {},
   on() {},
   registerTool(value) {
     tool = value;

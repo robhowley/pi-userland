@@ -3,6 +3,7 @@ import piProc from '../extensions/proc/index.ts';
 
 let tool;
 piProc({
+  registerMessageRenderer() {},
   on() {},
   registerTool(value) {
     tool = value;

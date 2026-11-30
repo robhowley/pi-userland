@@ -15,6 +15,7 @@ const { visibleWidth } = await import(hostRequire.resolve('@earendil-works/pi-tu
 
 let tool;
 piProc({
+  registerMessageRenderer() {},
   on() {},
   registerTool(value) {
     tool = value;

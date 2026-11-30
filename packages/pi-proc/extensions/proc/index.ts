@@ -19,7 +19,7 @@ import {
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
-import { Text, truncateToWidth } from '@earendil-works/pi-tui';
+import { Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { Type } from '@sinclair/typebox';
 import {
   getAgentDir,
@@ -498,7 +498,106 @@ function expandedRun(run: RunResult): string {
   ].join('\n');
 }
 
+type CompletionRun = {
+  runId: string;
+  status: 'completed' | 'failed';
+  summary: string;
+  exitCode?: number | null;
+  logPath: string;
+};
+
+function isCompletionRun(value: unknown): value is CompletionRun {
+  if (!value || typeof value !== 'object') return false;
+  const run = value as Record<string, unknown>;
+  return (
+    typeof run['runId'] === 'string' &&
+    !!run['runId'].trim() &&
+    (run['status'] === 'completed' || run['status'] === 'failed') &&
+    typeof run['summary'] === 'string' &&
+    typeof run['logPath'] === 'string' &&
+    (run['exitCode'] === undefined ||
+      run['exitCode'] === null ||
+      (typeof run['exitCode'] === 'number' && Number.isFinite(run['exitCode']))) &&
+    (run['status'] !== 'completed' || typeof run['exitCode'] !== 'number' || run['exitCode'] === 0)
+  );
+}
+
 export default function piProc(pi: ExtensionAPI) {
+  pi.registerMessageRenderer('pi-proc-completion', (message, { expanded, outputPad }, theme) => {
+    const details = message.details;
+    const supplied =
+      details && typeof details === 'object' && 'runs' in details ? details.runs : undefined;
+    const runs =
+      Array.isArray(supplied) && supplied.length > 0 && supplied.every(isCompletionRun)
+        ? [...supplied].sort(
+            (a, b) => Number(b.status === 'failed') - Number(a.status === 'failed'),
+          )
+        : undefined;
+    const dim = (text: string) => theme.fg('dim', text);
+    const status = (run: CompletionRun) =>
+      theme.fg(run.status === 'failed' ? 'error' : 'success', run.status === 'failed' ? '✕' : '✓');
+    const exit = (run: CompletionRun) =>
+      run.status === 'failed' && typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : '';
+    const singleLine = (text: string) => plainText(text).replace(/\s+/g, ' ').trim();
+    const failed = runs?.filter((run) => run.status === 'failed').length ?? 0;
+    const batchHeader = `pi_process${dim(' · ')}${theme.fg(failed ? 'dim' : 'success', `${(runs?.length ?? 0) - failed} completed`)}${dim(' · ')}${theme.fg(failed ? 'error' : 'dim', `${failed} failed`)}`;
+    let text: string;
+    if (!runs) {
+      const content =
+        typeof message.content === 'string'
+          ? message.content
+          : (Array.isArray(message.content) ? message.content : [])
+              .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+              .map((block) => (block.type === 'text' ? block.text : ''))
+              .join('\n');
+      text = expanded ? plainText(content) : excerpt(content);
+    } else if (expanded) {
+      text = runs
+        .map((run) =>
+          [
+            `${status(run)} ${theme.fg(run.status === 'failed' ? 'error' : 'success', run.status === 'failed' ? 'Failed' : 'Completed')}${dim((runs.length === 1 ? ' · pi_process · ' : ' · ') + singleLine(run.runId))}${typeof run.exitCode === 'number' ? dim(` · exit ${run.exitCode}`) : ''}`,
+            plainText(run.summary),
+            dim(`Log: ${plainText(run.logPath)}`),
+          ].join('\n'),
+        )
+        .join('\n\n');
+      if (runs.length > 1) text = `${batchHeader}\n${text}`;
+    } else if (runs.length === 1) {
+      const run = runs[0]!;
+      text = `${status(run)} ${theme.fg(run.status === 'failed' ? 'error' : 'success', run.status === 'failed' ? 'Failed' : 'Completed')}${dim(' · pi_process · ' + singleLine(run.runId).slice(0, 8))}${dim(exit(run))}\n  ${singleLine(run.summary)}`;
+    } else {
+      text = batchHeader;
+    }
+    const component = processText(text, expanded);
+    return {
+      render(width: number) {
+        if (width <= 0) return [];
+        const pad = Math.min(Math.max(0, outputPad), Math.max(0, Math.floor((width - 1) / 2)));
+        const available = width - pad * 2;
+        const lines = component.render(available);
+        if (!expanded && runs && runs.length > 1) {
+          for (const run of runs.slice(0, 3)) {
+            const prefix = `  ${status(run)} ${dim(singleLine(run.runId).slice(0, 8))}  `;
+            const suffix = dim(exit(run));
+            const budget = Math.max(0, available - visibleWidth(prefix) - visibleWidth(suffix));
+            lines.push(
+              truncateToWidth(
+                prefix + truncateToWidth(singleLine(run.summary), budget) + suffix,
+                available,
+              ),
+            );
+          }
+          if (runs.length > 3)
+            lines.push(truncateToWidth(dim(`  +${runs.length - 3} more`), available));
+        }
+        return lines.map((line) => ' '.repeat(pad) + line + ' '.repeat(pad));
+      },
+      invalidate() {
+        component.invalidate();
+      },
+    };
+  });
+
   // A lifecycle token also distinguishes reloads or replacements with the same session ID.
   let session: { id: string; manager: ExtensionContext['sessionManager'] } | undefined;
   const unreportedRuns = new Set<string>();
