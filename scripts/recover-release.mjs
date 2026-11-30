@@ -1,5 +1,13 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +57,43 @@ export function selectReleases(input, root, run = command) {
   });
 }
 
+export function selectCreatedReleases(outputs, root, run = command) {
+  const paths = JSON.parse(outputs.paths_released);
+  if (!Array.isArray(paths) || !paths.length || paths.some((value) => typeof value !== 'string')) {
+    throw new Error('Expected released package paths from Release Please.');
+  }
+  const tags = paths.map((packagePath) => {
+    const tag = outputs[`${packagePath}--tag_name`];
+    if (typeof tag !== 'string' || !tag || /[\s,]/.test(tag)) {
+      throw new Error(`Missing or invalid release tag for ${packagePath}`);
+    }
+    return tag;
+  });
+  const releases = selectReleases(tags.join(','), root, run);
+  for (const [index, release] of releases.entries()) {
+    if (release.packagePath !== paths[index]) {
+      throw new Error(`Release tag does not match package path: ${paths[index]}`);
+    }
+  }
+  return releases;
+}
+
+export function assembleNativeArtifacts(packageDirectory, artifacts, run = command) {
+  if (!existsSync(path.join(packageDirectory, 'scripts/native-artifacts.mjs'))) return;
+  if (!artifacts)
+    throw new Error(
+      'Recovery requires tested Structured Return artifacts from the selected commit.',
+    );
+  const destination = path.join(packageDirectory, 'native/bin');
+  rmSync(destination, { recursive: true, force: true });
+  cpSync(artifacts, destination, { recursive: true });
+  for (const key of readdirSync(destination)) {
+    chmodSync(path.join(destination, key, 'structured-return-native'), 0o755);
+  }
+  run('node', ['scripts/native-artifacts.mjs'], packageDirectory);
+  run('node', ['scripts/pack-smoke.mjs'], packageDirectory);
+}
+
 export function recover(input, root, run = command, log = console.log) {
   // Validate the entire selection before any install, build, or publication.
   const releases = selectReleases(input, root, run);
@@ -95,6 +140,13 @@ export function recover(input, root, run = command, log = console.log) {
       log(`${tag}: publishing ${name}@${version} from ${commit}`);
       run('pnpm', ['install', '--frozen-lockfile'], checkout);
       run('pnpm', ['-r', '--filter', './packages/*', '--if-present', 'build'], checkout);
+      if (packagePath === 'packages/pi-structured-return') {
+        assembleNativeArtifacts(
+          path.join(checkout, packagePath),
+          process.env.STRUCTURED_RETURN_RELEASE_ARTIFACTS,
+          run,
+        );
+      }
       run(
         'npm',
         ['publish', '--access', 'public', '--registry', registry],

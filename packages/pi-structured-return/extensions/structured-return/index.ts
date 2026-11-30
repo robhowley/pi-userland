@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { globSync } from 'glob';
@@ -6,10 +5,11 @@ import { Type } from '@sinclair/typebox';
 import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
 import { Text } from '@mariozechner/pi-tui';
 import type { ObservedRunArgs, ParsedResult, RunContext } from './types';
-import { ensureRunDir, writeRunArtifacts } from './storage/log-store';
+import { ensureRunDir } from './storage/log-store';
+import { runNative } from './native';
 import { loadProjectConfig } from './config/project-config';
 import { resolveParser, listParsers } from './config/registry';
-import { safeReadFile } from './parsers/utils';
+import { readTail } from './parsers/utils';
 import {
   appendRun,
   readLifetimeStats,
@@ -119,32 +119,39 @@ export default function structuredReturn(pi: ExtensionAPI) {
     async execute(
       _toolCallId: string,
       args: ObservedRunArgs,
-      _signal: AbortSignal | undefined,
+      signal: AbortSignal | undefined,
       _onUpdate: unknown,
       ctx: ExtensionContext,
     ) {
-      const cwd = args.cwd ?? ctx.cwd ?? process.cwd();
+      const cwd = path.resolve(args.cwd ?? ctx.cwd ?? process.cwd());
       const runDir = ensureRunDir(cwd);
       const runId = randomUUID();
       const argv = shellSplit(args.command);
-      const { stdout, stderr, exitCode } = await runCommand(args.command, cwd);
-      const logs = writeRunArtifacts(runDir, runId, stdout, stderr);
+      const { exitCode, rawBytes, cancelled, ...logs } = await runNative(
+        args.command,
+        cwd,
+        runDir,
+        runId,
+        signal,
+      );
       const artifactPaths = expandArtifactPaths(args.artifactPaths ?? [], cwd);
       const runCtx: RunContext = {
         command: args.command,
         argv,
         cwd,
         artifactPaths,
+        signal,
         ...logs,
       };
       const registrations = loadProjectConfig(cwd);
       const parser = await resolveParser({ cwd, parseAs: args.parseAs, argv, registrations });
-      const parsed = await parser.parse(runCtx);
+      const parsed = cancelled
+        ? { tool: parser.id, status: 'error' as const, summary: 'command cancelled', failures: [] }
+        : await parser.parse(runCtx);
       const result = finalizeResult(parsed, exitCode, logs.logPath, cwd);
       const resultText = formatResult(result);
 
-      const rawBytes = stdout.length + stderr.length;
-      const parsedBytes = resultText.length;
+      const parsedBytes = Buffer.byteLength(resultText, 'utf8');
       try {
         appendRun({
           ts: new Date().toISOString(),
@@ -163,7 +170,14 @@ export default function structuredReturn(pi: ExtensionAPI) {
         content: [
           { type: 'text' as const, text: `${stripCdPrefix(args.command)} → ${resultText}` },
         ],
-        details: { exitCode, logPath: logs.logPath, parser: parser.id, rawBytes, parsedBytes },
+        details: {
+          exitCode,
+          logPath: logs.logPath,
+          parser: parser.id,
+          rawBytes,
+          parsedBytes,
+          cancelled,
+        },
       };
     },
     renderCall(args: ObservedRunArgs) {
@@ -196,6 +210,9 @@ export function formatResult(result: ParsedResult): string {
   ) {
     if (result.logPath) lines.push(`log: ${result.logPath}`);
     if (result.rawTail) lines.push(result.rawTail);
+  } else if (result.tool === 'dbt' && result.rawTail) {
+    // DBT returns compiled SQL (and test diffs) here even when diagnostics exist.
+    lines.push(result.rawTail);
   }
   return lines.join('\n');
 }
@@ -219,31 +236,18 @@ function shellSplit(command: string): string[] {
   );
 }
 
-function runCommand(
-  command: string,
-  cwd: string,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  return new Promise((resolve) => {
-    const proc = spawn(command, { cwd, shell: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    proc.stdout.on('data', (d) => {
-      stdout += d.toString();
-    });
-    proc.stderr.on('data', (d) => {
-      stderr += d.toString();
-    });
-    proc.on('close', (code) => resolve({ stdout, stderr, exitCode: code ?? 1 }));
-  });
-}
-
 export function finalizeResult(
   result: Omit<ParsedResult, 'exitCode'>,
   exitCode: number,
   logPath: string,
   cwd: string,
 ): ParsedResult {
-  if (result.status === 'error' && exitCode === 0) {
+  if (
+    result.tool === 'unknown' &&
+    result.status === 'error' &&
+    result.summary === 'no parser matched; returning tail + log path' &&
+    exitCode === 0
+  ) {
     return {
       ...result,
       exitCode,
@@ -257,12 +261,14 @@ export function finalizeResult(
     };
   }
   const finalized: ParsedResult = { ...result, exitCode, cwd, logPath };
+  if (exitCode !== 0 && finalized.status === 'pass') {
+    finalized.status = 'error';
+    finalized.summary = `command exited ${exitCode}; parser reported no failures`;
+  }
   // Surface catastrophic failures (command not found, permission denied, missing
   // interpreter, etc.) — the combined log contains the actual diagnostic.
-  if (finalized.status === 'error' && exitCode !== 0 && !finalized.rawTail) {
-    const log = safeReadFile(logPath);
-    const lines = log.split(/\r?\n/);
-    finalized.rawTail = lines.slice(-200).join('\n');
+  if (finalized.status === 'error' && !finalized.rawTail) {
+    finalized.rawTail = readTail(logPath);
   }
   // Safety net: if the parser reports failures but couldn't extract any details
   // (e.g., tool output format changed), append the log tail so the model isn't
@@ -272,9 +278,7 @@ export function finalizeResult(
     (finalized.failures ?? []).length === 0 &&
     !finalized.rawTail
   ) {
-    const log = safeReadFile(logPath);
-    const lines = log.split(/\r?\n/);
-    finalized.rawTail = lines.slice(-200).join('\n');
+    finalized.rawTail = readTail(logPath);
   }
   return finalized;
 }

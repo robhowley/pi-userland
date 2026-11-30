@@ -6,8 +6,15 @@
   "files": [
     "extensions",
     "skills",
+    "native/src",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "native/bin",
+    "native/THIRD-PARTY-LICENSES.txt",
+    "scripts/build-native.mjs",
+    "scripts/native-artifacts.mjs",
     "README.md",
-    "../LICENSE"
+    "LICENSE"
   ],
   "publishConfig": {
     "access": "public"
@@ -37,17 +44,24 @@
     "format:check": "prettier --check extensions/",
     "format:write": "prettier --write extensions/",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run __tests__"
+    "test": "vitest run __tests__",
+    "build": "node scripts/build-native.mjs",
+    "build:native": "node scripts/build-native.mjs",
+    "prepack": "node scripts/native-artifacts.mjs",
+    "pack:smoke": "node scripts/pack-smoke.mjs --host",
+    "test:parity": "vitest run --config vitest.native.config.ts",
+    "test:native": "cargo test --manifest-path native/Cargo.toml --locked"
   },
   "dependencies": {
-    "fast-xml-parser": "^5.4.1",
     "glob": "^11.0.0"
   },
   "peerDependencies": {
     "@mariozechner/pi-coding-agent": "*",
-    "@mariozechner/pi-tui": "*"
+    "@mariozechner/pi-tui": "*",
+    "@sinclair/typebox": "*"
   },
   "devDependencies": {
-    "@types/node": "^22.15.17"
+    "@types/node": "^22.15.17",
+    "fast-xml-parser": "^5.4.1"
   }
 }

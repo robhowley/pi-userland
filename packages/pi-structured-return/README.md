@@ -54,6 +54,42 @@ pytest test_math.py --junitxml=.tmp/report.xml → cwd: project
 pi install npm:@robhowley/pi-structured-return
 ```
 
+## Native engine
+
+All 38 built-ins (37 named parsers and the tail fallback) and command capture run in Rust. There is no TypeScript runtime fallback. TypeScript retains Pi registration, parser selection/configuration, artifact glob expansion, formatting, statistics, and project-local JS/TS parsers. Custom parsers still receive file-based `RunContext` values, but their commands require the native helper too.
+
+### Supported npm installations
+
+The published package contains these helpers. Installation does not compile code or download binaries, and supported consumers do not need Cargo.
+
+| Host | Packaged target | Compatibility |
+| --- | --- | --- |
+| macOS x64 | `x86_64-apple-darwin` | macOS 11+ |
+| macOS arm64 | `aarch64-apple-darwin` | macOS 11+ |
+| Linux x64 | `x86_64-unknown-linux-musl` | Static musl executable, runs on glibc and musl hosts |
+| Linux arm64 | `aarch64-unknown-linux-musl` | Static musl executable, runs on glibc and musl hosts |
+
+Node/Pi's own OS and libc requirements still apply. Windows and other architectures are not supported. A missing helper, wrong architecture, or protocol/version mismatch is an error, not a request to compile or fall back. Reinstall the npm package, or rebuild a source checkout. `STRUCTURED_RETURN_NATIVE=/absolute/path/to/structured-return-native` can select a trusted, matching-version helper built externally; it does not bypass the protocol check.
+
+Helper startup must complete its protocol handshake within 5 seconds. Built-in parsing has a 30-second deadline and a 16 MiB JSON-response limit; command execution itself has no added timeout. Invalid or incomplete responses fail with a native-helper error.
+
+### Behavior changes
+
+- Cancellation terminates the shell's process group, escalates TERM to KILL, reports `command cancelled` with exit code 130, and retains partial logs. Cancellation before launch rejects without running anything. Closing the parent control pipe also cancels work. Background descendants that close the capture pipes are killed when the command completes; descendants that retain the pipes remain part of the operation and can be cancelled. Processes that deliberately leave the process group are not covered.
+- A nonzero command exit cannot remain a parser `pass`. A parser `error` at exit zero remains an error. Only a successful, unmatched command becomes `command completed; no parser matched`.
+- Full stdout/stderr bytes are preserved, including invalid UTF-8. The combined log remains stdout followed by a separating newline (when both streams are nonempty), then stderr. `rawBytes` counts the original stream bytes; `parsedBytes` counts formatted UTF-8 bytes. Older saved statistics retain UTF-16 string-length values, so historical totals mix units until those records are removed.
+- Regression fixes preserve missing JUnit failures/counts/skips, package-specific Go failures, multiple Cargo test binaries, CRLF/global TypeScript diagnostics, BOM-prefixed Cargo/DBT diagnostics, partial DBT errors and compiled SQL, valid local paths, and npm-audit/ESLint service or report-shape errors. Executable old/new cases live in `__tests__/bugs/`.
+
+### Building and publishing
+
+Source/git checkouts require rustup's **Rust 1.88.0** toolchain and the host target. Run `pnpm install --frozen-lockfile`, then `pnpm --filter @robhowley/pi-structured-return build` before tests or loading the extension. On Linux, install the host's `musl-tools` package and add the appropriate Rust musl target. No install hook builds native code. `npm run build:native` is the equivalent package-local build command.
+
+`npm test` stays `vitest run __tests__` for the root package runner. `npm run test:parity` compares unchanged cases with frozen test-only TypeScript parsers. `cargo +1.88.0 test --manifest-path native/Cargo.toml --locked` runs Rust regressions. `node scripts/pack-smoke.mjs --host` tests a host-only development pack; it is not a publishable four-target package.
+
+The shared native CI job builds from locked source on all four target hosts, runs runtime/differential/lifecycle tests and a packed consumer with Cargo absent from PATH, and checks static Linux linkage plus execution in Alpine. It assembles all four tested artifacts and verifies target, package version, source hash, and binary hash before packaging. Release Please and recovery use that same job, with recovery building from the selected tag's resolved commit. `prepack` refuses incomplete or stale artifact sets. It never invokes Cargo. Cargo metadata is updated alongside npm metadata by Release Please; builds reject version drift. After Cargo dependency updates, preserve the `x-release-please-version` comment on this package's version in `native/Cargo.lock` (the build checks it).
+
+Binaries and Cargo `target/` are ignored, not committed. The package includes Rust sources, Cargo lockfile, notices, and build scripts. CI execution is the required evidence for foreign targets; a local host build alone does not verify them.
+
 ## Design
 
 `structured_return` is a separate tool, not a wrapper around `bash`. Intercepting `bash` to silently rewrite commands would override a primitive the model and platform both rely on. Pi's philosophy is to extend rather than obfuscate: features are built on top of the platform, not hidden inside it. A dedicated tool honors that. It adds to the available surface, keeps `bash` honest, and leaves the choice explicit. The skill guides the model toward it; nothing is hijacked to get there.
