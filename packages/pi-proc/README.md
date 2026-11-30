@@ -55,6 +55,14 @@ Resume with `sessionId`, keeping `cwd` and session-storage flags unchanged. Mult
 
 Print, mode, and session-selection flags are managed by pi-proc; don't pass them in `args`.
 
+## Tool display
+
+Calls show the action, mode, supplied agent (or explicit model), and a short prompt. Wait calls show the run count and poll or timeout setting.
+
+Results show completion with a short output excerpt, launch snapshots for async/detached runs, or separate completed/failed/running counts for waits. Launch rows do not track later changes; completion follow-ups and the footer remain separate. An interrupted sync wait shows its returned nonterminal status, not completion.
+
+Expand a result to see full run/session IDs, statuses, known exit codes, all returned output/error text, and log paths. Returned text is bounded to the limits below; expansion does not read full disk logs. Rendering does not change the tool's returned data.
+
 ## Agent files are just configuration
 
 Yes, `agent: "reviewer"` works and loads `<cwd>/.pi/agents/reviewer.md`, falling back to `<agentDir>/agents/reviewer.md` only if absent. An agent is just named Pi process configuration. Nothing more.

@@ -18,6 +18,8 @@ import {
 } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { stripVTControlCharacters } from 'node:util';
+import { Text, truncateToWidth } from '@earendil-works/pi-tui';
 import { Type } from '@sinclair/typebox';
 import {
   getAgentDir,
@@ -429,6 +431,73 @@ function activeCount(): number {
   return active;
 }
 
+// Render only returned snapshots. In particular, never inspect run files here.
+function plainText(text: string): string {
+  return stripVTControlCharacters(text.replace(/\r\n?/g, '\n')).replace(/\p{Cc}/gu, (char) =>
+    char === '\n' || char === '\t' ? char : '',
+  );
+}
+
+function excerpt(text: string): string {
+  return truncateToWidth(plainText(text).replace(/\s+/g, ' ').trim(), 160);
+}
+
+function processText(text: string, expanded = false) {
+  const component = new Text(text, 0, 0);
+  return {
+    render(width: number) {
+      if (width <= 0) return [];
+      const lines = expanded ? component.render(width) : text.split('\n');
+      return lines.map((line) => truncateToWidth(line, width));
+    },
+    invalidate() {
+      component.invalidate();
+    },
+  };
+}
+
+type RunResult = ReturnType<typeof result>;
+function isRunResult(value: unknown): value is RunResult {
+  if (!value || typeof value !== 'object') return false;
+  const run = value as Record<string, unknown>;
+  if (
+    typeof run['runId'] !== 'string' ||
+    !run['runId'] ||
+    typeof run['sessionId'] !== 'string' ||
+    !run['sessionId'] ||
+    typeof run['status'] !== 'string' ||
+    !['starting', 'running', 'completed', 'failed'].includes(run['status']) ||
+    ['result', 'error', 'logPath'].some(
+      (key) => run[key] !== undefined && typeof run[key] !== 'string',
+    )
+  )
+    return false;
+  if (!terminal.has(String(run['status']))) return true;
+  return (
+    typeof run['result'] === 'string' &&
+    typeof run['logPath'] === 'string' &&
+    (run['exitCode'] === undefined ||
+      run['exitCode'] === null ||
+      (typeof run['exitCode'] === 'number' && Number.isFinite(run['exitCode']))) &&
+    (run['status'] !== 'completed' ||
+      typeof run['exitCode'] !== 'number' ||
+      run['exitCode'] === 0) &&
+    (run['status'] !== 'failed' || typeof run['error'] === 'string')
+  );
+}
+
+function expandedRun(run: RunResult): string {
+  return [
+    `Run: ${run.runId}`,
+    `Session: ${run.sessionId}`,
+    `Status: ${run.status}`,
+    ...(typeof run.exitCode === 'number' ? [`Exit code: ${run.exitCode}`] : []),
+    ...(run.result !== undefined ? [`Output:\n${run.result || 'No output'}`] : []),
+    ...(run.error !== undefined ? [`Error:\n${run.error}`] : []),
+    ...(run.logPath !== undefined ? [`Log: ${run.logPath}`] : []),
+  ].join('\n');
+}
+
 export default function piProc(pi: ExtensionAPI) {
   // A lifecycle token also distinguishes reloads or replacements with the same session ID.
   let session: { id: string; manager: ExtensionContext['sessionManager'] } | undefined;
@@ -569,6 +638,105 @@ export default function piProc(pi: ExtensionAPI) {
         }),
       ),
     }),
+    renderCall(args, theme, context) {
+      const input = args ?? {};
+      let header = 'pi_process';
+      if (input.action === 'wait') {
+        header += ' · wait';
+        if (Array.isArray(input.runIds)) {
+          header += ` · ${input.runIds.length} run${input.runIds.length === 1 ? '' : 's'}`;
+        }
+        if (input.timeoutMs === 0) header += ' · poll';
+        else if (typeof input.timeoutMs === 'number') header += ` · timeout ${input.timeoutMs} ms`;
+        else if (context.argsComplete) header += ' · indefinite wait';
+      } else if (input.action === 'run') {
+        header += ' · run';
+        if (typeof input.mode === 'string') header += ` ${excerpt(input.mode)}`;
+        else if (context.argsComplete) header += ' sync';
+        const label = typeof input.agent === 'string' ? input.agent : input.model;
+        if (typeof label === 'string' && label.trim()) header += ` · ${excerpt(label)}`;
+      }
+      if (!context.argsComplete) header += ' · Preparing…';
+      else if (context.executionStarted && context.isPartial) {
+        header += input.action === 'wait' ? ' · Waiting…' : ' · Running…';
+      }
+      const prompt = typeof input.prompt === 'string' ? excerpt(input.prompt) : '';
+      return processText(
+        theme.fg('toolTitle', header) + (prompt ? `\n${theme.fg('dim', prompt)}` : ''),
+      );
+    },
+    renderResult(response, { expanded, isPartial }, theme, context) {
+      const raw = (Array.isArray(response?.content) ? response.content : [])
+        .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      let payload: unknown;
+      try {
+        payload = JSON.parse(raw);
+      } catch {
+        // Invocation errors and streaming JSON are plain-text fallback results.
+      }
+      const data =
+        payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : undefined;
+      const run =
+        data?.['action'] === 'run' &&
+        (data['mode'] === undefined ||
+          ['sync', 'async', 'detached'].includes(String(data['mode']))) &&
+        isRunResult(data)
+          ? data
+          : undefined;
+      const runs =
+        Array.isArray(data?.['runs']) &&
+        data['runs'].length > 0 &&
+        data['runs'].every(isRunResult) &&
+        typeof data['timedOut'] === 'boolean'
+          ? (data['runs'] as RunResult[])
+          : undefined;
+      let summary: string;
+      let color: 'error' | 'success' | 'muted' = 'muted';
+      const failure =
+        run?.status === 'failed' ? run : runs?.find((item) => item.status === 'failed');
+      if (context.isError) {
+        summary = '✕ Failed';
+        const errorRun = failure ?? run;
+        if (typeof errorRun?.exitCode === 'number') summary += ` · exit ${errorRun.exitCode}`;
+        summary += `\n${excerpt(errorRun?.error || errorRun?.result || raw) || 'No error details'}`;
+        color = 'error';
+      } else if (isPartial) {
+        summary = `Partial result${raw ? `\n${excerpt(raw)}` : ''}`;
+      } else if (runs) {
+        const completed = runs.filter((item) => item.status === 'completed').length;
+        const failed = runs.filter((item) => item.status === 'failed').length;
+        const running = runs.length - completed - failed;
+        const allSucceeded = completed === runs.length && data?.['timedOut'] === false;
+        summary = `${allSucceeded ? '✓ ' : failed ? '✕ Failed · ' : ''}${completed} completed · ${failed} failed · ${running} running`;
+        color = failed ? 'error' : allSucceeded ? 'success' : 'muted';
+        if (failure) {
+          if (typeof failure.exitCode === 'number') summary += ` · exit ${failure.exitCode}`;
+          summary += `\n${excerpt(failure.error || failure.result || 'No error details')}`;
+        } else if (running) summary += '\nWait ended with pending runs';
+      } else if (run) {
+        if (run.status === 'failed') {
+          summary = `✕ Failed${typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : ''}\n${excerpt(run.error || run.result || 'No error details')}`;
+          color = 'error';
+        } else if (data?.['mode'] === 'async' || data?.['mode'] === 'detached') {
+          summary = `↗ ${data['mode'] === 'async' ? 'Launched' : 'Detached'} · ${excerpt(run.runId.slice(0, 8))}`;
+        } else if (run.status === 'completed') {
+          summary = `✓ Completed\n${excerpt(run.result || '') || 'No output'}`;
+          color = 'success';
+        } else {
+          summary = `${run.status === 'starting' ? 'Starting' : 'Still running'} · ${excerpt(run.runId.slice(0, 8))}`;
+        }
+      } else {
+        summary = excerpt(raw) || 'No result text';
+      }
+      if (expanded) {
+        const details =
+          !isPartial && (run || runs) ? (runs ?? [run!]).map(expandedRun).join('\n\n') : raw;
+        return processText(`${theme.fg(color, plainText(summary))}\n${plainText(details)}`, true);
+      }
+      return processText(theme.fg(color, plainText(summary)));
+    },
     async execute(_id, params, signal, _onUpdate, ctx) {
       const origin = session;
       try {
