@@ -533,14 +533,16 @@ export default function piProc(pi: ExtensionAPI) {
             (a, b) => Number(b.status === 'failed') - Number(a.status === 'failed'),
           )
         : undefined;
-    const dim = (text: string) => theme.fg('dim', text);
+    const muted = (text: string) => theme.fg('muted', text);
     const status = (run: CompletionRun) =>
       theme.fg(run.status === 'failed' ? 'error' : 'success', run.status === 'failed' ? '✕' : '✓');
     const exit = (run: CompletionRun) =>
       run.status === 'failed' && typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : '';
     const singleLine = (text: string) => plainText(text).replace(/\s+/g, ' ').trim();
     const failed = runs?.filter((run) => run.status === 'failed').length ?? 0;
-    const batchHeader = `pi_process${dim(' · ')}${theme.fg(failed ? 'dim' : 'success', `${(runs?.length ?? 0) - failed} completed`)}${dim(' · ')}${theme.fg(failed ? 'error' : 'dim', `${failed} failed`)}`;
+    const batchHeader = muted(
+      `pi_process · ${(runs?.length ?? 0) - failed} completed · ${failed} failed`,
+    );
     let text: string;
     if (!runs) {
       const content =
@@ -550,47 +552,54 @@ export default function piProc(pi: ExtensionAPI) {
               .filter((block) => block?.type === 'text' && typeof block.text === 'string')
               .map((block) => (block.type === 'text' ? block.text : ''))
               .join('\n');
-      text = expanded ? plainText(content) : excerpt(content);
+      text = muted(
+        expanded ? plainText(content) : truncateToWidth(singleLine(content), 160, muted('...')),
+      );
     } else if (expanded) {
       text = runs
         .map((run) =>
           [
-            `${status(run)} ${theme.fg(run.status === 'failed' ? 'error' : 'success', run.status === 'failed' ? 'Failed' : 'Completed')}${dim((runs.length === 1 ? ' · pi_process · ' : ' · ') + singleLine(run.runId))}${typeof run.exitCode === 'number' ? dim(` · exit ${run.exitCode}`) : ''}`,
-            plainText(run.summary),
-            dim(`Log: ${plainText(run.logPath)}`),
+            `${status(run)} ${muted((run.status === 'failed' ? 'Failed' : 'Completed') + (runs.length === 1 ? ' · pi_process · ' : ' · ') + singleLine(run.runId) + (typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : ''))}`,
+            muted(plainText(run.summary)),
+            muted(`Log: ${plainText(run.logPath)}`),
           ].join('\n'),
         )
         .join('\n\n');
       if (runs.length > 1) text = `${batchHeader}\n${text}`;
     } else if (runs.length === 1) {
       const run = runs[0]!;
-      text = `${status(run)} ${theme.fg(run.status === 'failed' ? 'error' : 'success', run.status === 'failed' ? 'Failed' : 'Completed')}${dim(' · pi_process · ' + singleLine(run.runId).slice(0, 8))}${dim(exit(run))}\n  ${singleLine(run.summary)}`;
+      text = `${status(run)} ${muted((run.status === 'failed' ? 'Failed' : 'Completed') + ' · pi_process · ' + singleLine(run.runId).slice(0, 8) + exit(run))}\n${muted('  ' + singleLine(run.summary))}`;
     } else {
       text = batchHeader;
     }
-    const component = processText(text, expanded);
+    const component = new Text(text, 0, 0);
     return {
       render(width: number) {
         if (width <= 0) return [];
         const pad = Math.min(Math.max(0, outputPad), Math.max(0, Math.floor((width - 1) / 2)));
-        const available = width - pad * 2;
-        const lines = component.render(available);
+        const gutter = width - pad * 2 > 2 ? muted('│ ') : '';
+        const available = width - pad * 2 - visibleWidth(gutter);
+        const lines = expanded ? [...component.render(available)] : text.split('\n');
         if (!expanded && runs && runs.length > 1) {
           for (const run of runs.slice(0, 3)) {
-            const prefix = `  ${status(run)} ${dim(singleLine(run.runId).slice(0, 8))}  `;
-            const suffix = dim(exit(run));
+            const prefix = `  ${status(run)} ${muted(singleLine(run.runId).slice(0, 8))}  `;
+            const suffix = muted(exit(run));
             const budget = Math.max(0, available - visibleWidth(prefix) - visibleWidth(suffix));
             lines.push(
-              truncateToWidth(
-                prefix + truncateToWidth(singleLine(run.summary), budget) + suffix,
-                available,
-              ),
+              prefix +
+                muted(truncateToWidth(singleLine(run.summary), budget, muted('...'))) +
+                suffix,
             );
           }
-          if (runs.length > 3)
-            lines.push(truncateToWidth(dim(`  +${runs.length - 3} more`), available));
+          if (runs.length > 3) lines.push(muted(`  +${runs.length - 3} more`));
         }
-        return lines.map((line) => ' '.repeat(pad) + line + ' '.repeat(pad));
+        return lines.map(
+          (line) =>
+            ' '.repeat(pad) +
+            gutter +
+            truncateToWidth(line, available, muted('...')) +
+            ' '.repeat(pad),
+        );
       },
       invalidate() {
         component.invalidate();

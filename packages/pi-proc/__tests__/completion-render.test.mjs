@@ -98,8 +98,8 @@ test('registers a renderer that renders restored messages without live state and
 test('single success has a short-ID header and one indented summary, not the internal message', () => {
   const output = render();
   assert.equal(output.length, 2);
-  assert.match(output[0], /^✓ Completed · pi_process · 12345678\s*$/);
-  assert.match(output[1], /^\s+Inspection complete\.\s*$/);
+  assert.match(output[0], /^│ ✓ Completed · pi_process · 12345678\s*$/);
+  assert.match(output[1], /^│   Inspection complete\.\s*$/);
   assert.doesNotMatch(
     output.join('\n'),
     /pi-proc-completion|"runs"|"summary"|Pi process completion|Use pi_process wait/,
@@ -158,7 +158,7 @@ test.each([
       assert.match(output[0], new RegExp(`${failures.length} failed`));
       assert.doesNotMatch(output[0], /✓/, 'Mixed batch header must not imply overall success');
     }
-    const rows = output.filter((line) => /^\s*[✓✕]/.test(line));
+    const rows = output.filter((line) => /^│\s+[✓✕]/.test(line));
     assert.equal(rows.length, Math.min(3, runs.length));
     const ordered = [...failures, ...successes];
     rows.forEach((row, index) => {
@@ -174,21 +174,43 @@ test.each([
   },
 );
 
-test('mixed header never receives all-success coloring', () => {
-  const successPaint = [];
+test('every card row has a muted rule and text, with semantic color only on status icons', () => {
+  const colors = { muted: '90', success: '32', error: '31' };
   const activeTheme = {
     ...theme,
     fg: (color, text) => {
-      if (color === 'success') successPaint.push(text);
-      return text;
+      assert.ok(color in colors, `Unexpected completion color: ${color}`);
+      return `\x1b[${colors[color]}m${text}\x1b[39m`;
     },
   };
-  render(message(batch(['completed', 'failed'])), { activeTheme });
-  assert.ok(
-    successPaint.every(
-      (text) => !text.includes('pi_process') && !/\d+ completed|\d+ failed/.test(text),
-    ),
-  );
+  const values = [
+    message(),
+    message([entry({ status: 'failed', exitCode: 23 })]),
+    message(batch(['completed', 'failed', 'completed', 'failed', 'completed'])),
+    { ...message(), details: undefined, content: 'Fallback text '.repeat(30) },
+  ];
+  for (const value of values) {
+    for (const expanded of [false, true]) {
+      const component = renderer()(value, { expanded, outputPad: 3 }, activeTheme);
+      const output = lines(component, 40);
+      assert.ok(output.every((line) => line.startsWith('   │ ')));
+      for (const line of component.render(40)) {
+        assert.ok(line.includes(activeTheme.fg('muted', '│ ')), 'Mute the visible gutter');
+        let color;
+        for (const token of line.matchAll(/\x1b\[([\d;]+)m|([^\x1b]+)/g)) {
+          if (token[1]) color = token[1];
+          else if (token[2].trim()) {
+            const text = token[2].trim();
+            assert.equal(
+              color,
+              text === '✓' ? '32' : text === '✕' ? '31' : '90',
+              JSON.stringify({ text, expanded, line }),
+            );
+          }
+        }
+      }
+    }
+  }
 });
 
 test('expansion retains all supplied summary text, full IDs, status, numeric exits and log paths', () => {
@@ -210,10 +232,16 @@ test('expansion retains all supplied summary text, full IDs, status, numeric exi
       assert.ok(expanded.toLowerCase().includes(token.toLowerCase()), token);
   }
   // Wrapping may insert newlines; it must not silently apply the sender's 300-character cap again.
-  const normalized = expanded.replace(/\s+/g, ' ');
+  const normalized = expanded.replace(/│ /g, '').replace(/\s+/g, ' ');
   assert.ok(normalized.includes(summary.replace(/\s+/g, ' ')));
   assert.match(expanded, /exit(?: code)?\s*[:=]?\s*23\b/i);
   assert.doesNotMatch(render(value).join('\n'), /SUMMARY_END|SECOND_LINE|\/nonexistent\//);
+  const narrow = render(value, { expanded: true, width: 40, outputPad: 3 });
+  assert.ok(narrow.every((line) => line.startsWith('   │ ')));
+  const unwrapped = narrow.join('').replace(/│ /g, '').replace(/\s+/g, '');
+  for (const run of runs)
+    for (const supplied of [run.runId, run.summary, run.logPath])
+      assert.ok(unwrapped.includes(supplied.replace(/\s+/g, '')), supplied);
 });
 
 test.each([
@@ -286,8 +314,8 @@ for (const width of [40, 80, 120]) {
       );
       assert.match(collapsed[1], /VISIBLE/);
       assert.doesNotMatch(collapsed.join('\n'), /HIDDEN_TAIL/);
-      assert.ok(collapsed[0].startsWith(`${' '.repeat(outputPad)}✓`));
-      assert.ok(collapsed[1].startsWith(' '.repeat(outputPad + 2)));
+      assert.ok(collapsed[0].startsWith(`${' '.repeat(outputPad)}│ ✓`));
+      assert.ok(collapsed[1].startsWith(`${' '.repeat(outputPad)}│   `));
       for (const line of collapsed) {
         assert.ok(line.endsWith(' '.repeat(outputPad)), 'Include right-side padding');
         assert.ok(
@@ -309,19 +337,41 @@ test.each([40, 80, 120])('batch rendering stays bounded and repeatable at %i col
   assert.equal(first.length, 5, 'One header, three rows, one omitted-count hint');
   assert.equal(
     first[0].trim(),
-    stripVTControlCharacters(truncateToWidth('pi_process · 3 completed · 2 failed', width - 6)),
+    '│ ' +
+      stripVTControlCharacters(truncateToWidth('pi_process · 3 completed · 2 failed', width - 8)),
   );
   assert.match(first[1], /✕ 00000002/);
   assert.match(first[2], /✕ 00000004/);
   assert.match(first.at(-1), /\+2 more/);
   for (const line of first) {
-    assert.ok(line.startsWith('   '));
+    assert.ok(line.startsWith('   │ '));
     assert.ok(line.endsWith('   '));
     assert.ok(visibleWidth(line.trimEnd()) <= width - 3);
   }
   assert.deepEqual(lines(component, width), first);
   component.invalidate();
   assert.deepEqual(lines(component, width), first);
+});
+
+test('very narrow cards omit the rule when it would leave no content column', () => {
+  const values = [
+    message(),
+    message(batch(['completed', 'failed'])),
+    { ...message(), details: undefined, content: '界 👩‍💻 e\u0301 fallback' },
+  ];
+  for (const width of [0, 1, 2, 3, 4, 5, 8]) {
+    for (const outputPad of [0, 3]) {
+      for (const expanded of [false, true]) {
+        for (const value of values) {
+          const output = render(value, { width, outputPad, expanded });
+          if (width === 0) assert.deepEqual(output, []);
+          else if (width <= 2 || (outputPad === 3 && width <= 8))
+            assert.ok(output.every((line) => !line.includes('│')));
+          else assert.ok(output.every((line) => line.startsWith('│ ')));
+        }
+      }
+    }
+  }
 });
 
 test('real Pi 1.2.0 host uses the component instead of its purple box, and forwards expansion/padding', () => {
