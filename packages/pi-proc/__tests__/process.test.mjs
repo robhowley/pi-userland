@@ -249,14 +249,53 @@ test('pre-aborted and blank-session runs create no run and spawn nothing', async
   const signal = AbortSignal.abort();
   const response = await execute({ action: 'run', prompt: 'TASK' }, signal);
   assert.equal(response.isError, true);
-  assert.match(response.content[0].text, /aborted before launch/);
+  assert.equal(response.content[0].text, 'pi_process: Run aborted before launch');
   for (const sessionId of ['', ' \n\t']) {
     const invalid = await execute({ action: 'run', prompt: 'TASK', sessionId });
     assert.equal(invalid.isError, true);
-    assert.match(invalid.content[0].text, /sessionId cannot be empty/);
+    assert.equal(invalid.content[0].text, 'pi_process: sessionId cannot be empty');
   }
   assert.deepEqual(readdirSync(runs), before);
 });
+
+test.each([false, true])(
+  'result retrieval errors retain stored IDs (resumed: %s)',
+  async (resumed) => {
+    const sessionId = resumed ? savedSession().getSessionId() : undefined;
+    const release = gate();
+    const before = new Set(readdirSync(runs));
+    const pending = execute({ action: 'run', prompt: `TERM_GATE:${release}`, sessionId });
+    const deadline = Date.now() + 3000;
+    while (!existsSync(`${release}.ready`) && Date.now() < deadline) await pause();
+    assert.ok(existsSync(`${release}.ready`), 'Pi child started');
+    const added = readdirSync(runs).filter((id) => !before.has(id));
+    assert.equal(added.length, 1);
+    const dir = join(runs, added[0]);
+    const state = JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8'));
+    if (resumed) assert.equal(state.sessionId, sessionId);
+    const stdout = join(dir, 'stdout.log');
+    rmSync(stdout);
+    mkdirSync(stdout);
+    writeFileSync(release, 'release');
+    try {
+      const response = await pending;
+      assert.equal(response.isError, true);
+      assert.match(response.content[0].text, /^pi_process: EISDIR: .*read/);
+      assert.ok(
+        response.content[0].text.endsWith(`\nrunId: ${state.runId}\nsessionId: ${state.sessionId}`),
+      );
+      assert.doesNotMatch(response.content[0].text, /status:/);
+      assert.equal(readFileSync(lockPath(state.sessionId), 'utf8'), state.runId);
+    } finally {
+      rmSync(stdout, { recursive: true });
+      writeFileSync(stdout, '');
+    }
+    const recovered = await call({ action: 'wait', runIds: [state.runId] });
+    assert.equal(recovered.runs[0].runId, state.runId);
+    assert.equal(recovered.runs[0].sessionId, state.sessionId);
+    assert.equal(recovered.runs[0].status, 'completed');
+  },
+);
 
 test('output tails are bounded while full logs and private prompt remain on disk', async () => {
   const result = await run({ prompt: 'LARGE_FAIL' });
@@ -380,6 +419,7 @@ test.each(['id', 'file', 'relative file', 'prefix', 'link', 'relative link', 'fi
           `accepted ${alias} while ${sessionId} owns the session`,
         );
         assert.match(response.content[0].text, /already running/);
+        assert.doesNotMatch(response.content[0].text, /runId:|sessionId:/);
       }
       const otherCwd = await execute({ action: 'run', prompt: 'TASK', sessionId: file, cwd: '..' });
       assert.equal(otherCwd.isError, true);

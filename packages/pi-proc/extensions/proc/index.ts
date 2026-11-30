@@ -990,6 +990,7 @@ export default function piProc(pi: ExtensionAPI) {
     },
     async execute(_id, params, signal, _onUpdate, ctx) {
       const origin = session;
+      let retainedRun: State | undefined;
       try {
         if (params.action === 'wait') {
           if (params.agent !== undefined) throw new Error('agent is only supported for run');
@@ -1082,6 +1083,7 @@ export default function piProc(pi: ExtensionAPI) {
           rmSync(dir, { force: true, recursive: true });
           throw error;
         }
+        retainedRun = state;
         let spawned: ChildProcess | undefined;
         try {
           writeFileSync(join(dir, 'prompt.txt'), params.prompt, { mode: 0o600 });
@@ -1165,7 +1167,7 @@ export default function piProc(pi: ExtensionAPI) {
           content: [
             {
               type: 'text',
-              text: `pi_process: ${error instanceof Error ? error.message : String(error)}`,
+              text: `pi_process: ${error instanceof Error ? error.message : String(error)}${retainedRun ? `\nrunId: ${retainedRun.runId}\nsessionId: ${retainedRun.sessionId}` : ''}`,
             },
           ],
           details: undefined,
