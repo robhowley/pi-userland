@@ -321,30 +321,33 @@ test('concurrent processes replace a terminal session pointer once, then wait an
   assert.equal(statSync(join(home, 'admission.sqlite')).mode & 0o777, 0o600);
 }, 20000);
 
-test('native ID, prefix and file aliases exclude each other without changing stored pointers', async () => {
-  const session = savedSession();
-  const id = session.getSessionId();
-  const file = session.getSessionFile();
-  const source = readFileSync(file, 'utf8');
-  const link = join(root, 'session-link.jsonl');
-  symlinkSync(file, link);
-  const aliases = [
-    id,
-    file,
-    relative(root, file),
-    id.slice(0, 8),
-    link,
-    relative(root, link),
-    pathToFileURL(file).href,
-  ];
-  for (const sessionId of aliases) {
+// Give each cold worker startup its own test budget, retaining the full alias matrix.
+test.each(['id', 'file', 'relative file', 'prefix', 'link', 'relative link', 'file URL'])(
+  'native %s excludes all session aliases without changing stored pointers',
+  async (selector) => {
+    const session = savedSession();
+    const id = session.getSessionId();
+    const file = session.getSessionFile();
+    const source = readFileSync(file, 'utf8');
+    const link = join(root, `${id}-link.jsonl`);
+    symlinkSync(file, link);
+    const aliases = {
+      id,
+      file,
+      'relative file': relative(root, file),
+      prefix: id.slice(0, 8),
+      link,
+      'relative link': relative(root, link),
+      'file URL': pathToFileURL(file).href,
+    };
+    const sessionId = aliases[selector];
     const release = gate();
     const send = await worker();
     const first = decode(
       await send({ action: 'run', prompt: `GATE:${release}`, sessionId, mode: 'detached' }),
     );
     try {
-      for (const alias of aliases) {
+      for (const alias of Object.values(aliases)) {
         const response = await execute({ action: 'run', prompt: 'TASK', sessionId: alias });
         assert.equal(
           response.isError,
@@ -360,9 +363,9 @@ test('native ID, prefix and file aliases exclude each other without changing sto
       writeFileSync(release, 'release');
       await call({ action: 'wait', runIds: [first.runId], timeoutMs: 3000 });
     }
-  }
-  assert.equal(readFileSync(file, 'utf8'), source);
-});
+    assert.equal(readFileSync(file, 'utf8'), source);
+  },
+);
 
 test.each(['cli', 'env', 'settings'])(
   '%s session storage resolves ID/path aliases using native precedence',
