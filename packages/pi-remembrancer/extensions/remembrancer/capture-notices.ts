@@ -8,6 +8,9 @@ export type ProposalNotice = { generation: number; pending: number };
 /** Derived only from committed SQLite state. The singleton worker serializes replacement. */
 export async function publishProposalNotice(store: CheckpointStore): Promise<void> {
   const notice = store.proposalNotice();
+  // Read and validate on every publication so deleted/corrupt sidecars are repaired.
+  const previous = await readProposalNotice(store.file).catch(() => undefined);
+  if (previous?.generation === notice.generation && previous.pending === notice.pending) return;
   const target = store.file + '.notice.json';
   const temporary = target + '.' + randomUUID() + '.tmp';
   try {

@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { readFile, unlink } from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -837,6 +838,40 @@ it('surfaces an early child failure without waiting forever in teardown', async 
   );
 });
 
+it('skips all durable writes for an unchanged validated notice', async () => {
+  const f = await fixture();
+  await publishProposalNotice(f.store);
+  const before = await fsPromises.stat(f.path + '.notice.json');
+  const open = vi.spyOn(fsPromises, 'open');
+  try {
+    await publishProposalNotice(f.store);
+    expect(open).not.toHaveBeenCalled();
+    const after = await fsPromises.stat(f.path + '.notice.json');
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+  } finally {
+    open.mockRestore();
+  }
+});
+
+it.each([
+  undefined,
+  '{',
+  'null',
+  '{}',
+  '{"generation":-1,"pending":0}',
+  '{"generation":0,"pending":"0"}',
+  '{"generation":1,"pending":0}',
+  '{"generation":0,"pending":1}',
+])('repairs a notice changed or removed after publication: %s', async (body) => {
+  const f = await fixture();
+  await publishProposalNotice(f.store);
+  if (body === undefined) await unlink(f.path + '.notice.json');
+  else writeFileSync(f.path + '.notice.json', body);
+  await publishProposalNotice(f.store);
+  expect(await readProposalNotice(f.path)).toEqual({ generation: 0, pending: 0 });
+});
+
 it('delays notices across commit-before-replacement SIGKILL, then repairs from SQLite on recovery', async () => {
   const f = await fixture();
   await publishProposalNotice(f.store);
@@ -886,38 +921,42 @@ it('repairs same-count proposal edits after a failed notice-publication wake wit
   expect(await readProposalNotice(f.path)).toEqual({ generation: 2, pending: 1 });
 });
 
-it('repairs a committed change arriving during startup replacement before clean worker exit', async () => {
-  const f = await prepared();
-  const [proposal] = f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
-  f.owner.release();
-  const read = CheckpointStore.prototype.proposalNotice;
-  let changed = false;
-  vi.spyOn(CheckpointStore.prototype, 'proposalNotice').mockImplementation(function (
-    this: CheckpointStore,
-  ) {
-    const snapshot = read.call(this);
-    if (!changed) {
-      changed = true;
-      f.store.editProposal(proposal!.id, proposal!.revision, {
-        change: proposal!.change,
-        expected: null,
-        question: 'Changed during sidecar write',
-      });
-    }
-    return snapshot;
-  });
-  try {
-    await runCaptureWorker({
-      database: f.path,
-      inbox: f.input.inbox,
-      afterRelease: async () => {
-        expect(await readProposalNotice(f.path)).toEqual({ generation: 2, pending: 1 });
-      },
+it.each([false, true])(
+  'repairs a committed change before clean worker exit (existing notice: %s)',
+  async (existing) => {
+    const f = await prepared();
+    const [proposal] = f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
+    f.owner.release();
+    if (existing) await publishProposalNotice(f.store);
+    const read = CheckpointStore.prototype.proposalNotice;
+    let changed = false;
+    vi.spyOn(CheckpointStore.prototype, 'proposalNotice').mockImplementation(function (
+      this: CheckpointStore,
+    ) {
+      const snapshot = read.call(this);
+      if (!changed) {
+        changed = true;
+        f.store.editProposal(proposal!.id, proposal!.revision, {
+          change: proposal!.change,
+          expected: null,
+          question: 'Changed during sidecar write',
+        });
+      }
+      return snapshot;
     });
-  } finally {
-    vi.restoreAllMocks();
-  }
-});
+    try {
+      await runCaptureWorker({
+        database: f.path,
+        inbox: f.input.inbox,
+        afterRelease: async () => {
+          expect(await readProposalNotice(f.path)).toEqual({ generation: 2, pending: 1 });
+        },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it.each([
   'import-insert',
