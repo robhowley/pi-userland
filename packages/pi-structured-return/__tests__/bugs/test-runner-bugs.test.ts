@@ -139,6 +139,9 @@ describe('test-runner bugs: frozen prior results and individual native fixes', (
       '---- suite::second stdout ----',
       "thread 'suite::second' panicked at src/lib.rs:20:5:",
       'second failure', '',
+      'failures:',
+      '    suite::first',
+      '    suite::second', '',
       'test result: FAILED. 1 passed; 2 failed; 0 ignored;',
     ].join('\n'));
     const failures = [

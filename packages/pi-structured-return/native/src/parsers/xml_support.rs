@@ -1,8 +1,58 @@
+use quick_xml::escape::resolve_xml_entity;
 use quick_xml::{
     events::{BytesStart, Event},
     Reader,
 };
-use std::collections::BTreeMap;
+use regex::Regex;
+use std::{collections::BTreeMap, sync::LazyLock};
+
+// Match literal general entities, skipping comments and quoted DTD text so
+// declarations inside either cannot become entities. SYSTEM/PUBLIC and
+// parameter entities are never loaded or substituted.
+static DTD_TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?s)<!--.*?-->|<!ENTITY\s+([^\s%<>"']+)\s+(?:"([^"]*)"|'([^']*)')\s*>|"[^"]*"|'[^']*'"#,
+    )
+    .unwrap()
+});
+const MAX_ENTITY_COUNT: usize = 100;
+const MAX_ENTITY_SIZE: usize = 10_000;
+const MAX_ENTITY_EXPANSION: usize = 16 * 1024 * 1024;
+
+fn internal_entities(doctype: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut entities = BTreeMap::new();
+    let mut count = 0;
+    for token in DTD_TOKENS.captures_iter(doctype) {
+        let Some(name) = token.get(1) else { continue };
+        let value = token.get(2).or_else(|| token.get(3)).unwrap().as_str();
+        // Match the previous parser's literal-only support. No recursive or
+        // parameter entity expansion, including exponential entity chains.
+        if value.contains('&') {
+            continue;
+        }
+        count += 1;
+        if count > MAX_ENTITY_COUNT || value.len() > MAX_ENTITY_SIZE {
+            return Err("XML internal entity declaration limit exceeded".into());
+        }
+        entities
+            .entry(name.as_str().to_owned())
+            .or_insert_with(|| value.to_owned());
+    }
+    Ok(entities)
+}
+
+fn resolve_entity<'a>(
+    name: &str,
+    entities: &'a BTreeMap<String, String>,
+    remaining: &mut usize,
+) -> Option<&'a str> {
+    if let Some(value) = resolve_xml_entity(name) {
+        return Some(value);
+    }
+    let value = entities.get(name)?;
+    *remaining = remaining.checked_sub(value.len())?;
+    Some(value)
+}
 
 #[derive(Debug, Default)]
 pub struct CaseCounts {
@@ -54,7 +104,12 @@ impl Node {
         !self.attrs.is_empty() || !self.children.is_empty()
     }
 }
-fn start(reader: &Reader<&[u8]>, event: &BytesStart<'_>) -> Result<Node, String> {
+fn start(
+    reader: &Reader<&[u8]>,
+    event: &BytesStart<'_>,
+    entities: &BTreeMap<String, String>,
+    remaining: &mut usize,
+) -> Result<Node, String> {
     let mut node = Node {
         name: String::from_utf8_lossy(event.name().as_ref()).into_owned(),
         ..Node::default()
@@ -63,7 +118,9 @@ fn start(reader: &Reader<&[u8]>, event: &BytesStart<'_>) -> Result<Node, String>
         let attr = attr.map_err(|e| e.to_string())?;
         let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
         let value = attr
-            .decode_and_unescape_value(reader.decoder())
+            .decode_and_unescape_value_with(reader.decoder(), |name| {
+                resolve_entity(name, entities, remaining)
+            })
             .map_err(|e| e.to_string())?;
         node.attrs.insert(key, value.trim().to_owned());
     }
@@ -75,18 +132,23 @@ pub fn parse_xml(source: &str) -> Result<Node, String> {
     let mut reader = Reader::from_str(source);
     reader.config_mut().check_end_names = false;
     let mut stack = vec![Node::default()];
+    let mut entities = BTreeMap::new();
+    let mut remaining = MAX_ENTITY_EXPANSION;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => stack.push(start(&reader, &e)?),
+            Ok(Event::DocType(e)) => {
+                let doctype = std::str::from_utf8(e.as_ref()).map_err(|e| e.to_string())?;
+                entities = internal_entities(doctype)?;
+            }
+            Ok(Event::Start(e)) => stack.push(start(&reader, &e, &entities, &mut remaining)?),
             Ok(Event::Empty(e)) => {
-                let node = start(&reader, &e)?;
+                let node = start(&reader, &e, &entities, &mut remaining)?;
                 append_node(stack.last_mut().unwrap(), node);
             }
-            Ok(Event::Text(e)) => stack
-                .last_mut()
-                .unwrap()
-                .text
-                .push_str(&e.unescape().map_err(|e| e.to_string())?),
+            Ok(Event::Text(e)) => stack.last_mut().unwrap().text.push_str(
+                &e.unescape_with(|name| resolve_entity(name, &entities, &mut remaining))
+                    .map_err(|e| e.to_string())?,
+            ),
             Ok(Event::CData(e)) => stack
                 .last_mut()
                 .unwrap()
@@ -108,4 +170,63 @@ pub fn parse_xml(source: &str) -> Result<Node, String> {
         append_node(stack.last_mut().unwrap(), node);
     }
     Ok(stack.pop().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entities_are_literal_and_do_not_apply_in_cdata() {
+        let doc = parse_xml(
+            r#"<!DOCTYPE root [
+            <!-- <!ENTITY fake "not a declaration"> -->
+            <!ENTITY local "hello">
+        ]><root attr="&local; &amp; &#65;">&local;<![CDATA[&local;]]></root>"#,
+        )
+        .unwrap();
+        let root = doc.child("root").unwrap();
+        assert_eq!(root.attr("attr"), Some("hello & A"));
+        assert_eq!(root.text, "hello&local;");
+        assert!(parse_xml(
+            r#"<!DOCTYPE root [<!-- <!ENTITY fake "hidden"> -->]><root>&fake;</root>"#
+        )
+        .is_err());
+        assert!(
+            parse_xml(r#"<!DOCTYPE root [<!ENTITY local '&local;'>]><root>&local;</root>"#)
+                .is_err()
+        );
+        assert!(parse_xml(
+            r#"<!DOCTYPE root [<!ENTITY a 'hello'><!ENTITY b '&a;&a;'>]><root>&b;</root>"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn entity_declarations_and_expansion_are_bounded() {
+        let value = "x".repeat(MAX_ENTITY_SIZE);
+        assert!(internal_entities(&format!("root [<!ENTITY local '{value}'>]")).is_ok());
+        assert!(internal_entities(&format!("root [<!ENTITY local '{value}x'>]")).is_err());
+        let declarations: String = (0..MAX_ENTITY_COUNT)
+            .map(|i| format!("<!ENTITY e{i} 'x'>"))
+            .collect();
+        assert!(internal_entities(&format!("root [{declarations}]")).is_ok());
+        assert!(internal_entities(&format!("root [{declarations}<!ENTITY extra 'x'>]")).is_err());
+        let references = "&local;".repeat(MAX_ENTITY_EXPANSION / MAX_ENTITY_SIZE + 1);
+        let xml = format!("<!DOCTYPE root [<!ENTITY local '{value}'>]><root>{references}</root>");
+        assert!(parse_xml(&xml).is_err());
+    }
+
+    #[test]
+    fn never_resolves_external_or_parameter_entities() {
+        for declaration in [
+            r#"<!ENTITY ext SYSTEM "file:///etc/passwd">"#,
+            r#"<!ENTITY ext SYSTEM "http://127.0.0.1:1/secret">"#,
+            r#"<!ENTITY ext PUBLIC "public-id" "file:///etc/passwd">"#,
+            r#"<!ENTITY % ext "secret">"#,
+        ] {
+            let xml = format!("<!DOCTYPE root [{declaration}]><root>&ext;</root>");
+            assert!(parse_xml(&xml).is_err(), "{declaration}");
+        }
+    }
 }

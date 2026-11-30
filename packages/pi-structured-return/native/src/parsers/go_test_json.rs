@@ -161,6 +161,8 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut failed_packages = Vec::new();
     let mut passed = 0;
     let has_content = records(&mut reader, |line| {
+        let source = super::json_support::json_source(line);
+        let line = source.as_ref();
         let event = match serde_json::from_str::<GoEvent<'_>>(line) {
             Ok(event) => event,
             Err(_) => {

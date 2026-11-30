@@ -17,7 +17,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             ctx,
         ));
     }
-    let report: Value = match serde_json::from_str(trim(&source)) {
+    let report: Value = match super::json_support::parse_json(trim(&source)) {
         Ok(v) => v,
         Err(_) => return Ok(parse_error("bandit", ctx)),
     };

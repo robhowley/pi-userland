@@ -29,7 +29,27 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let lines: Vec<_> = log.split('\n').map(str::trim).collect();
     let count_re =
         Regex::new(r"^test result: [A-Za-z0-9_]+\. ([0-9]+) passed; ([0-9]+) failed").unwrap();
-    if !lines.iter().any(|line| count_re.is_match(line)) {
+    let header_re = Regex::new(r"^---- (.+) stdout ----$").unwrap();
+    let mut passed = 0_u64;
+    let mut failed = 0_u64;
+    let mut found_summary = false;
+    let mut captured_stdout = false;
+    for line in &lines {
+        if header_re.is_match(line) {
+            captured_stdout = true;
+        } else if *line == "failures:" || *line == "successes:" {
+            captured_stdout = false;
+        } else if !captured_stdout {
+            if let Some(m) = count_re.captures(line) {
+                // Sum each binary/doc-test footer, not saved summaries printed
+                // inside a test's captured stdout.
+                found_summary = true;
+                passed += m[1].parse::<u64>().unwrap_or(0);
+                failed += m[2].parse::<u64>().unwrap_or(0);
+            }
+        }
+    }
+    if !found_summary {
         return Ok(result(
             "cargo",
             "error",
@@ -38,17 +58,6 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             ctx,
         ));
     }
-    let mut passed = 0_u64;
-    let mut failed = 0_u64;
-    for line in &lines {
-        if let Some(m) = count_re.captures(line) {
-            // Cargo prints a summary for every test binary and doc-test run.
-            // A later passing target must not erase earlier failures.
-            passed += m[1].parse::<u64>().unwrap_or(0);
-            failed += m[2].parse::<u64>().unwrap_or(0);
-        }
-    }
-    let header_re = Regex::new(r"^---- (.+) stdout ----$").unwrap();
     let new_re =
         Regex::new(r"^thread '.+?' (?:\([0-9]+\) )?panicked at (.+?):([0-9]+):[0-9]+:?$").unwrap();
     let old_re = Regex::new(r"(?s)thread '.+?' panicked at '(.*)', (.+?):([0-9]+):[0-9]+").unwrap();

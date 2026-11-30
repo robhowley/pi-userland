@@ -11,7 +11,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         if !trim(line).starts_with('{') {
             continue;
         }
-        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+        let Ok(obj) = super::json_support::parse_json(line) else {
             continue;
         };
         if obj.get("reason").and_then(Value::as_str) != Some("compiler-message") {

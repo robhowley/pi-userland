@@ -23,7 +23,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         if trim(line).is_empty() {
             continue;
         }
-        if let Ok(item) = serde_json::from_str::<Value>(trim(line)) {
+        if let Ok(item) = super::json_support::parse_json(trim(line)) {
             if item.is_null() {
                 return Err("Cannot read properties of null (reading 'severity')".into());
             }

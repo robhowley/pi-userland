@@ -8,7 +8,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     if stdout.is_empty() {
         return Ok(without_failures("mocha", "error", "no output", ctx));
     }
-    let report: Value = match serde_json::from_str(stdout) {
+    let report: Value = match super::json_support::parse_json(stdout) {
         Ok(value) => value,
         Err(_) => {
             return Ok(without_failures(

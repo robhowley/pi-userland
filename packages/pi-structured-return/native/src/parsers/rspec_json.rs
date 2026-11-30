@@ -8,7 +8,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let report: Value = if stdout.is_empty() {
         Value::Null
     } else {
-        serde_json::from_str(stdout).map_err(|e| e.to_string())?
+        super::json_support::parse_json(stdout).map_err(|e| e.to_string())?
     };
     if !truthy(&report) {
         return Ok(without_failures("rspec", "error", "no output", ctx));

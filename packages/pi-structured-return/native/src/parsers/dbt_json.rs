@@ -75,7 +75,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         if !line.trim().starts_with('{') {
             continue;
         }
-        if let Ok(value) = serde_json::from_str(line) {
+        if let Ok(value) = super::json_support::parse_json(line) {
             events.push(value);
         }
     }

@@ -1,12 +1,59 @@
 use crate::common::{read_file, trim, Context};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
+
+// JSON permits lone UTF-16 surrogates, but Rust strings cannot contain them.
+// Replace only those code units with U+FFFD, without expanding the input or
+// changing valid pairs, literal backslashes, or the original report on disk.
+pub fn json_source(source: &str) -> Cow<'_, str> {
+    fn code_unit(bytes: &[u8], offset: usize) -> Option<u16> {
+        let escape = bytes.get(offset..offset + 6)?;
+        if !escape.starts_with(b"\\u") {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(&escape[2..]).ok()?, 16).ok()
+    }
+    let bytes = source.as_bytes();
+    let mut normalized = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if let Some(unit) = code_unit(bytes, i) {
+            if (0xD800..=0xDBFF).contains(&unit)
+                && code_unit(bytes, i + 6).is_some_and(|low| (0xDC00..=0xDFFF).contains(&low))
+            {
+                i += 12;
+                continue;
+            }
+            if (0xD800..=0xDFFF).contains(&unit) {
+                let output = normalized.get_or_insert_with(|| bytes.to_vec());
+                output[i + 2..i + 6].copy_from_slice(b"fffd");
+            }
+            i += 6;
+        } else {
+            // Skip an escaped backslash, quote, or other escape together.
+            i += 2;
+        }
+    }
+    match normalized {
+        Some(bytes) => Cow::Owned(String::from_utf8(bytes).unwrap()),
+        None => Cow::Borrowed(source),
+    }
+}
+
+pub fn parse_json(source: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str(&json_source(source))
+}
 
 pub fn read_json(path: &str, empty: Value) -> Result<Value, String> {
     let source = read_file(path)?;
     if trim(&source).is_empty() {
         return Ok(empty);
     }
-    serde_json::from_str(trim(&source)).map_err(|e| format!("Invalid JSON: {e}"))
+    parse_json(trim(&source)).map_err(|e| format!("Invalid JSON: {e}"))
 }
 pub fn array(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or(&[])
@@ -194,5 +241,47 @@ pub fn entries(value: &Value) -> Result<Vec<(String, &Value)>, String> {
         Value::Null => Err("Cannot convert null to object".into()),
         Value::String(_) => Err("String entries are not supported by this report schema".into()),
         _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_only_unpaired_surrogates() {
+        for (source, expected) in [
+            (r#""\ud800""#, "�"),
+            (r#""\uDFFF""#, "�"),
+            (r#""\ud800\ud801\udc00""#, "�𐐀"),
+            (r#""\udc00\ud800""#, "��"),
+            (r#""\ud83d\ude00""#, "😀"),
+            (r#""\\ud800""#, r"\ud800"),
+            (r#""\\\ud800""#, "\\�"),
+            (r#""\"\ud800""#, "\"�"),
+            (r#""café \u0061""#, "café a"),
+        ] {
+            assert_eq!(parse_json(source).unwrap(), json!(expected), "{source}");
+            assert_eq!(json_source(source).len(), source.len());
+        }
+        assert!(matches!(json_source(r#""ordinary""#), Cow::Borrowed(_)));
+        assert_eq!(parse_json(r#"{"\ud800":"kept"}"#).unwrap()["�"], "kept");
+    }
+
+    #[test]
+    fn preserves_invalid_json_and_depth_rejection() {
+        for source in [
+            r#""\ud80""#,
+            r#""\ud80x""#,
+            r#""\x\ud800""#,
+            r#"["\ud800",]"#,
+        ] {
+            assert!(parse_json(source).is_err(), "{source}");
+        }
+        let deep = format!("{}null{}", "[".repeat(140), "]".repeat(140));
+        assert!(parse_json(&deep)
+            .unwrap_err()
+            .to_string()
+            .contains("recursion limit"));
     }
 }

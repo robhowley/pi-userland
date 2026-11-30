@@ -10,7 +10,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     if trim(&source).is_empty() || trim(&source) == "[]" {
         return Ok(lint_result("pylint", Vec::new(), ctx));
     }
-    let data: Value = match serde_json::from_str(trim(&source)) {
+    let data: Value = match super::json_support::parse_json(trim(&source)) {
         Ok(value) => value,
         Err(_) => return Ok(parse_error("pylint", ctx)),
     };
