@@ -209,6 +209,23 @@ test('native arguments override file defaults, explicit model conflict rejected'
   );
 });
 
+test.each([
+  [['--exclude-tools', 'grep'], ['read', 'grep'], ['grep']],
+  [
+    ['-xt', 'read,grep'],
+    ['read', 'grep'],
+    ['read', 'grep'],
+  ],
+  [['--exclude-tools=grep', '--tools', 'read,find'], ['read', 'find'], ['grep']],
+  [['--exclude-tools', 'grep', '--no-tools'], undefined, ['grep']],
+])('tool exclusions preserve the selected tool list (%j)', async (args, tools, excluded) => {
+  writeAgent(project, agent);
+  const result = await output({ agent: 'worker', args });
+  const parsed = parseArgs(result.argv);
+  assert.deepEqual(parsed.tools, tools);
+  assert.deepEqual(parsed.excludeTools, excluded);
+});
+
 test('sync, async, detached, wait, resume, UI and failures remain functional', async () => {
   const sync = await run({ agent: 'worker' });
   assert.equal(sync.status, 'completed');

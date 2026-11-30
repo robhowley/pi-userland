@@ -1042,17 +1042,7 @@ export default function piProc(pi: ExtensionAPI) {
         const model = cliModel ? undefined : (params.model ?? agent?.model);
         const tools =
           agent?.tools &&
-          !hasFlag(
-            args,
-            '--tools',
-            '-t',
-            '--exclude-tools',
-            '-xt',
-            '--no-tools',
-            '-nt',
-            '--no-builtin-tools',
-            '-nbt',
-          )
+          !hasFlag(args, '--tools', '-t', '--no-tools', '-nt', '--no-builtin-tools', '-nbt')
             ? agent.tools
             : undefined;
         // An explicit model:thinking overrides a file's default thinking.
