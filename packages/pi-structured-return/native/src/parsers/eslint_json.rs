@@ -1,0 +1,58 @@
+use super::json_support::{
+    array, copy_field, js_string, read_json, relative_input, required_array, required_string,
+};
+use crate::common::{result, Context};
+use serde_json::{json, Map, Value};
+
+pub fn parse(ctx: &Context) -> Result<Value, String> {
+    let files = read_json(&ctx.stdout_path, json!([]))?;
+    if !files.is_array() {
+        return Ok(result(
+            "eslint",
+            "error",
+            "invalid eslint JSON report: expected an array",
+            Vec::new(),
+            ctx,
+        ));
+    }
+    let mut failures = Vec::new();
+    for file in array(&files) {
+        let rel = relative_input(&ctx.cwd, required_string(file.get("filePath"), "filePath")?);
+        let messages = match file.get("messages").filter(|v| !v.is_null()) {
+            Some(v) => required_array(Some(v), "messages")?,
+            None => &[],
+        };
+        for message in messages {
+            let rule = message.get("ruleId").filter(|v| !v.is_null());
+            let mut out = Map::new();
+            out.insert(
+                "id".into(),
+                json!(format!(
+                    "{}:{}:{}",
+                    rel,
+                    js_string(message.get("line")),
+                    rule.map(|v| js_string(Some(v)))
+                        .unwrap_or_else(|| "unknown".into())
+                )),
+            );
+            out.insert("file".into(), json!(rel));
+            copy_field(&mut out, "line", message.get("line"));
+            copy_field(&mut out, "message", message.get("message"));
+            copy_field(&mut out, "rule", rule);
+            failures.push(Value::Object(out));
+        }
+    }
+    let failed = !failures.is_empty();
+    let summary = if failed {
+        format!("{} lint errors", failures.len())
+    } else {
+        "no lint errors".into()
+    };
+    Ok(result(
+        "eslint",
+        if failed { "fail" } else { "pass" },
+        summary,
+        failures,
+        ctx,
+    ))
+}

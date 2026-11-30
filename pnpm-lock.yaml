@@ -149,9 +149,9 @@ importers:
       '@mariozechner/pi-tui':
         specifier: '*'
         version: 0.68.1
-      fast-xml-parser:
-        specifier: ^5.4.1
-        version: 5.5.8
+      '@sinclair/typebox':
+        specifier: '*'
+        version: 0.34.49
       glob:
         specifier: ^11.0.0
         version: 11.1.0
@@ -159,6 +159,9 @@ importers:
       '@types/node':
         specifier: ^22.15.17
         version: 22.19.17
+      fast-xml-parser:
+        specifier: ^5.4.1
+        version: 5.5.8
 
   packages/pi-structured-return/benchmarks/linters/npm-audit:
     dependencies:

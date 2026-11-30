@@ -13,6 +13,34 @@ export function safeReadFile(filePath: string): string {
   }
 }
 
+/** Preserve the last 200 lines without loading the whole command log into Pi. */
+export function readTail(filePath: string): string {
+  let descriptor: number;
+  try {
+    descriptor = fs.openSync(filePath, 'r');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw error;
+  }
+  try {
+    let position = fs.fstatSync(descriptor).size;
+    let newlines = 0;
+    const chunks: Buffer[] = [];
+    while (position > 0 && newlines < 200) {
+      const length = Math.min(65536, position);
+      position -= length;
+      const chunk = Buffer.allocUnsafe(length);
+      const bytes = fs.readSync(descriptor, chunk, 0, length, position);
+      const read = chunk.subarray(0, bytes);
+      for (const byte of read) if (byte === 10) newlines++;
+      chunks.push(read);
+    }
+    return Buffer.concat(chunks.reverse()).toString('utf8').split(/\r?\n/).slice(-200).join('\n');
+  } finally {
+    fs.closeSync(descriptor);
+  }
+}
+
 /**
  * Extract the first user-code file:line from a JS/TS stack trace string.
  * Skips node_modules and Node.js internal frames.

@@ -24,64 +24,133 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || inputs.recovery_tags == ''
     runs-on: ubuntu-latest
     outputs:
-      paths_released: ${{ steps.release.outputs.paths_released }}
+      releases: ${{ steps.select.outputs.releases }}
+      native_ref: ${{ steps.select.outputs.native_ref }}
+      releases_created: ${{ steps.release.outputs.releases_created }}
     steps:
       - uses: googleapis/release-please-action@v4
         id: release
         with:
           config-file: .github/release-please-config.json
           manifest-file: .github/release-please-manifest.json
-
       - uses: actions/checkout@v4
         if: steps.release.outputs.releases_created == 'true'
-
-      - uses: pnpm/action-setup@v4
-        if: steps.release.outputs.releases_created == 'true'
         with:
-          version: 10
-
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@v4
         if: steps.release.outputs.releases_created == 'true'
         with:
           node-version: '22.14'
+      - id: select
+        name: Resolve released tags to immutable commits
+        if: steps.release.outputs.releases_created == 'true'
+        env:
+          RELEASE_OUTPUTS: ${{ toJSON(steps.release.outputs) }}
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from 'node:fs';
+          import { selectCreatedReleases } from './scripts/recover-release.mjs';
+          const releases = selectCreatedReleases(JSON.parse(process.env.RELEASE_OUTPUTS), process.cwd());
+          const native = releases.find(r => r.packagePath === 'packages/pi-structured-return');
+          appendFileSync(process.env.GITHUB_OUTPUT, `releases=${JSON.stringify(releases)}\nnative_ref=${native?.commit ?? ''}\n`);
+          JS
+
+  native:
+    needs: release
+    if: needs.release.outputs.native_ref != ''
+    uses: ./.github/workflows/structured-return-native.yml
+    with:
+      ref: ${{ needs.release.outputs.native_ref }}
+      artifact-prefix: structured-return-release
+    permissions:
+      contents: read
+
+  publish:
+    needs: [release, native]
+    if: always() && needs.release.result == 'success' && needs.release.outputs.releases_created == 'true' && (needs.native.result == 'success' || needs.native.result == 'skipped')
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.release.outputs.releases || '[]') }}
+    name: Publish ${{ matrix.tag }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.commit }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14'
           cache: 'pnpm'
           registry-url: 'https://registry.npmjs.org'
-
       - name: Install npm 11
-        if: steps.release.outputs.releases_created == 'true'
         # npm trusted publishing requires npm 11.5.1+ on Node 22.14+.
         run: npm install -g npm@11
-
-      - name: Install dependencies
-        if: steps.release.outputs.releases_created == 'true'
-        run: pnpm install --frozen-lockfile
-
+      - run: pnpm install --frozen-lockfile
       - name: Build publishable packages
-        if: steps.release.outputs.releases_created == 'true'
-        run: pnpm -r --filter './packages/*' --if-present build
-
-      - name: Publish changed packages
-        if: steps.release.outputs.releases_created == 'true'
+        run: pnpm -r --filter './packages/*' --filter '!./packages/pi-structured-return' --if-present build
+      - name: Prepare native artifact destination
+        if: matrix.packagePath == 'packages/pi-structured-return'
+        run: rm -rf packages/pi-structured-return/native/bin
+      - name: Use tested native artifacts
+        if: matrix.packagePath == 'packages/pi-structured-return'
+        uses: actions/download-artifact@v4
+        with:
+          name: structured-return-release
+          path: packages/pi-structured-return/native/bin
+      - name: Verify assembled native package
+        if: matrix.packagePath == 'packages/pi-structured-return'
+        working-directory: packages/pi-structured-return
         run: |
-          echo "Released packages: ${{ steps.release.outputs.paths_released }}"
-          echo '${{ steps.release.outputs.paths_released }}' | jq -r '.[]' | (
-            failed_packages=()
-            while IFS= read -r pkg; do
-              echo "Publishing $pkg"
-              if ! (cd "$pkg" && npm publish); then
-                failed_packages+=("$pkg")
-              fi
-            done
+          find native/bin -name structured-return-native -exec chmod +x {} +
+          node scripts/native-artifacts.mjs
+          node scripts/pack-smoke.mjs
+      - name: Publish released package
+        working-directory: ${{ matrix.packagePath }}
+        run: npm publish
 
-            if ((${#failed_packages[@]} > 0)); then
-              echo "Failed to publish packages:"
-              printf '  %s\n' "${failed_packages[@]}"
-              exit 1
-            fi
-          )
+  recover-select:
+    if: github.event_name == 'workflow_dispatch' && inputs.recovery_tags != ''
+    runs-on: ubuntu-latest
+    outputs:
+      releases: ${{ steps.select.outputs.releases }}
+      native_ref: ${{ steps.select.outputs.native_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.14'
+      - id: select
+        env:
+          RECOVERY_TAGS: ${{ inputs.recovery_tags }}
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from 'node:fs';
+          import { planRecovery } from './scripts/recover-release.mjs';
+          const { releases, native_ref } = planRecovery(process.env.RECOVERY_TAGS, process.cwd());
+          appendFileSync(process.env.GITHUB_OUTPUT, `releases=${JSON.stringify(releases)}\nnative_ref=${native_ref}\n`);
+          JS
+
+  recover-native:
+    needs: recover-select
+    if: needs.recover-select.outputs.native_ref != ''
+    uses: ./.github/workflows/structured-return-native.yml
+    with:
+      ref: ${{ needs.recover-select.outputs.native_ref }}
+      artifact-prefix: structured-return-recovery
+    permissions:
+      contents: read
 
   recover:
-    if: github.event_name == 'workflow_dispatch' && inputs.recovery_tags != ''
+    needs: [recover-select, recover-native]
+    if: always() && needs.recover-select.result == 'success' && (needs.recover-native.result == 'success' || needs.recover-native.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -91,23 +160,22 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-
       - uses: pnpm/action-setup@v4
         with:
           version: 10
-
       - uses: actions/setup-node@v4
         with:
           node-version: '22.14'
           registry-url: 'https://registry.npmjs.org'
-
       - name: Install npm 11
-        # Same trusted publishing identity as the normal release job.
         run: npm install -g npm@11
-
+      - uses: actions/download-artifact@v4
+        if: needs.recover-native.result == 'success'
+        with:
+          name: structured-return-recovery
+          path: ${{ runner.temp }}/structured-return-artifacts
       - name: Publish selected existing releases
-        # Stable tags only, one per package. Already published versions are skipped.
-        # Package-level npm 404s fail closed; new packages need separate bootstrap.
         env:
-          RECOVERY_TAGS: ${{ inputs.recovery_tags }}
+          RECOVERY_RELEASES: ${{ needs.recover-select.outputs.releases }}
+          STRUCTURED_RETURN_RELEASE_ARTIFACTS: ${{ needs.recover-native.result == 'success' && format('{0}/structured-return-artifacts', runner.temp) || '' }}
         run: node scripts/recover-release.mjs

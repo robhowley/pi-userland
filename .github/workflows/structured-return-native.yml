@@ -1,0 +1,121 @@
+name: Structured Return native artifacts
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      artifact-prefix:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            key: darwin-x64
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            key: darwin-arm64
+            target: aarch64-apple-darwin
+          - runner: ubuntu-24.04
+            key: linux-x64-musl
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            key: linux-arm64-musl
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt
+      - name: Install static Linux linker
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
+      - run: pnpm install --frozen-lockfile
+      - name: Build from locked source
+        env:
+          NATIVE_KEY: ${{ matrix.key }}
+        run: |
+          node --input-type=module -e "import {host} from './packages/pi-structured-return/scripts/native-artifacts.mjs'; if(host!==process.env.NATIVE_KEY) throw Error('wrong target host: '+host)"
+          node packages/pi-structured-return/scripts/build-native.mjs "$NATIVE_KEY"
+      - name: Rust format and tests
+        working-directory: packages/pi-structured-return
+        run: |
+          cargo +1.88.0 fmt --manifest-path native/Cargo.toml -- --check
+          cargo +1.88.0 test --manifest-path native/Cargo.toml --locked
+      - name: Runtime, regression, lifecycle and differential tests on target host
+        working-directory: packages/pi-structured-return
+        run: |
+          pnpm exec vitest run __tests__ --maxWorkers=1 --minWorkers=1
+          pnpm exec vitest run --config vitest.native.config.ts --maxWorkers=1 --minWorkers=1
+      - name: Packed consumer without Cargo
+        working-directory: packages/pi-structured-return
+        run: node scripts/pack-smoke.mjs --host
+      - name: Check static linkage and execute on musl
+        if: runner.os == 'Linux'
+        env:
+          NATIVE_KEY: ${{ matrix.key }}
+        run: |
+          binary="$PWD/packages/pi-structured-return/native/bin/$NATIVE_KEY/structured-return-native"
+          readelf -l "$binary" >"$RUNNER_TEMP/native-elf-headers.txt"
+          if grep -q INTERP "$RUNNER_TEMP/native-elf-headers.txt"; then echo 'Linux binary must be static'; exit 1; fi
+          docker run --rm -v "$binary:/native:ro" alpine:3.21 /native --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}-${{ matrix.key }}
+          path: packages/pi-structured-return/native/bin/
+          if-no-files-found: error
+
+  assemble:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.artifact-prefix }}-*
+          path: packages/pi-structured-return/native/bin
+          merge-multiple: true
+      - name: Verify complete package and packed consumer
+        working-directory: packages/pi-structured-return
+        run: |
+          find native/bin -name structured-return-native -exec chmod +x {} +
+          node scripts/native-artifacts.mjs
+          npm pack --dry-run --json
+          node scripts/pack-smoke.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}
+          path: packages/pi-structured-return/native/bin/
+          if-no-files-found: error

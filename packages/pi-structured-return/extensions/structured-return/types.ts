@@ -27,6 +27,7 @@ export type ObservedRunArgs = {
 };
 
 export type RunContext = {
+  signal?: AbortSignal;
   command: string;
   argv: string[];
   cwd: string;

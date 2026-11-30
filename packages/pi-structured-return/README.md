@@ -1,6 +1,6 @@
 # pi-structured-return
 
-A [Pi](https://pi.dev/) extension that adds a `structured_return` tool alongside `bash`, returning compact parsed results with full logs — 60–95% fewer tokens without losing signal.
+A Rust-powered [Pi](https://pi.dev/) extension that cuts token costs with compact command results and preserves full logs. Adds the `structured_return` tool.
 
 A failing test run, before and after:
 
@@ -54,9 +54,20 @@ pytest test_math.py --junitxml=.tmp/report.xml → cwd: project
 pi install npm:@robhowley/pi-structured-return
 ```
 
+Supports macOS 11+ and Linux on x64/arm64. Windows is not supported.
+
 ## Design
 
-`structured_return` is a separate tool, not a wrapper around `bash`. Intercepting `bash` to silently rewrite commands would override a primitive the model and platform both rely on. Pi's philosophy is to extend rather than obfuscate: features are built on top of the platform, not hidden inside it. A dedicated tool honors that. It adds to the available surface, keeps `bash` honest, and leaves the choice explicit. The skill guides the model toward it; nothing is hijacked to get there.
+`structured_return` is a separate tool, not a wrapper around `bash`. It doesn't intercept `bash` calls or silently rewrite commands. The agent chooses which tool to use, with the skill guiding it toward `structured_return` when compact output helps. This follows Pi's approach: build on, don't obfuscate, existing primitives to extend the harness.
+
+## How it works
+
+1. The agent runs commands through `structured_return` when it would reduce noise and token usage.
+2. Full output is captured.
+3. A parser converts noisy CLI output into a compact structured result. If no parser matches, a successful command returns only `command completed; no parser matched`, with the log path in tool details. An unsuccessful unmatched command returns the last 200 log lines and the log path in the text.
+4. The agent receives the structured result in context — signal only, no noise.
+
+Full logs remain on disk for the agent and humans to inspect. Run `/sr-parsers` in a pi session to see all registered parsers with their match rules. Run `/sr-stats` to see token savings for the current session, cwd lifetime, and lifetime.
 
 ## Token reduction
 
@@ -160,17 +171,6 @@ Evaluated for structured parsing but raw output is already compact enough that a
 | `vulture`       | 58         | `file:line: message (confidence%)`   | single line per finding                                          |
 | `pydocstyle`    | 48         | `file:line context + CODE: message`  | two lines per issue; structured format would repeat file paths   |
 
-## How it works
-
-1. The agent runs commands through `structured_return` when it would reduce noise and token usage.
-2. Full output is captured and stored as a log.
-3. A parser converts noisy CLI output into a compact structured result. If no parser matches, the last 200 lines and the log path are returned as a fallback.
-4. The agent receives the structured result in context — signal only, no noise.
-5. The full log is always available on disk for both the agent and humans to inspect.
-6. Run `/sr-stats` to see how many tokens structured-return has saved — for the current session, the current working directory, and lifetime across all sessions.
-
-Run `/sr-parsers` in a pi session to see all registered parsers with their match rules. Run `/sr-stats` to see token savings for the current session, cwd lifetime, and lifetime.
-
 ## Extending with project-local parsers
 
 Built-in parsers cover common tools. For everything else — internal CLIs, custom test runners, proprietary lint tools — add a `.pi/structured-return.json` to your project root.
@@ -253,4 +253,23 @@ Every parser returns the same shape. The model always knows where to look.
 | `cwd`      | `string`                                  | Working directory — anchor for resolving relative paths in failures |
 | `failures` | `{ id, file?, line?, message?, rule? }[]` | Per-failure details with relative file paths                        |
 | `logPath`  | `string`                                  | Path to full stdout+stderr log                                      |
-| `rawTail`  | `string?`                                 | Last 200 lines of log, included on fallback when no parser matched  |
+| `rawTail`  | `string?`                                 | Last 200 log lines on unmatched errors, not successful unmatched commands  |
+
+## Native engine
+
+Command capture and built-in parsers run in Rust. Project-local JS/TS parsers are still supported.
+
+- Prebuilt binaries ship with npm. No Rust toolchain or install-time downloads required.
+- Linux binaries support glibc and musl; Node/Pi requirements still apply.
+- There is no TypeScript runtime fallback.
+
+### Building and publishing
+
+Source checkouts require Rust 1.88.0 via rustup. Linux also needs `musl-gcc` and the host's Rust musl target.
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --filter @robhowley/pi-structured-return build
+```
+
+Build before testing or loading the extension. CI assembles all four platform binaries for publishing; `prepack` rejects incomplete or stale artifacts.
