@@ -8,7 +8,6 @@ import { Text } from '@mariozechner/pi-tui';
 import type { ObservedRunArgs, ParsedResult, RunContext } from './types';
 import { ensureRunDir } from './storage/log-store';
 import { runNative } from './native';
-import { loadProjectConfig } from './config/project-config';
 import { resolveParser, listParsers } from './config/registry';
 import { readTail } from './parsers/utils';
 import tailFallback from './parsers/tail-fallback';
@@ -21,34 +20,13 @@ import {
 
 export default function structuredReturn(pi: ExtensionAPI) {
   pi.registerCommand('sr-parsers', {
-    description: 'List all structured-return parsers: built-ins and project-local registrations',
+    description: 'List built-in structured-return parsers',
     handler: async (_args, ctx) => {
       const lines: string[] = ['structured-return parsers', ''];
 
       lines.push('built-in:');
       for (const { id, autoDetect } of listParsers()) {
         lines.push(`  ${id}${autoDetect ? '  (auto-detect)' : ''}`);
-      }
-
-      const projectRegistrations = loadProjectConfig(ctx.cwd);
-      lines.push('');
-      lines.push('project-local (.pi/structured-return.json):');
-      if (projectRegistrations.length === 0) {
-        lines.push('  (none)');
-      } else {
-        for (const reg of projectRegistrations) {
-          const via = reg.parseAs
-            ? `→ ${reg.parseAs}`
-            : reg.module
-              ? `→ module: ${reg.module}`
-              : '';
-          const match = reg.match?.argvIncludes
-            ? `argv includes [${reg.match.argvIncludes.join(', ')}]`
-            : reg.match?.regex
-              ? `regex: ${reg.match.regex}`
-              : '(no match rule)';
-          lines.push(`  ${reg.id}  ${match}  ${via}`);
-        }
       }
 
       ctx.ui.notify(lines.join('\n'), 'info');
@@ -108,7 +86,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
     name: 'structured_return',
     label: 'Structured Return',
     description:
-      'Run a command, store full logs, apply an explicit or registered parser when available, and fall back to tail + log path.',
+      'Run a command, store full logs, apply a built-in parser when available, and fall back to tail + log path.',
     promptGuidelines: [
       'Prefer structured_return over bash for test suites, linters, type checkers, and build commands - it returns compact results. Check the structured-return skill for the right flags and parseAs value for each tool.',
     ],
@@ -156,8 +134,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
             signal,
             ...logs,
           };
-          const registrations = loadProjectConfig(cwd);
-          const parser = await resolveParser({ cwd, parseAs: args.parseAs, argv, registrations });
+          const parser = resolveParser({ parseAs: args.parseAs, argv });
           parserId = parser.id;
           if (!signal?.aborted) {
             // Successful fallback output is summary-only. Do not read and transmit a
@@ -173,7 +150,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
             result = finalizeResult(parsed, exitCode, logs.logPath, cwd);
           }
         } catch (error) {
-          // Capture succeeded. Parsing/configuration failures must not hide its
+          // Capture succeeded. Parsing failures must not hide its
           // exit status or logs, nor reread an oversized log into the response.
           result = {
             ...result,

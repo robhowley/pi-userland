@@ -67,7 +67,7 @@ Supports macOS 11+ and Linux on x64/arm64. Windows is not supported.
 3. A parser converts noisy CLI output into a compact structured result. If no parser matches, a successful command returns only `command completed; no parser matched`, with the log path in tool details. An unsuccessful unmatched command returns the last 200 log lines and the log path in the text.
 4. The agent receives the structured result in context — signal only, no noise.
 
-Full logs remain on disk for the agent and humans to inspect. Run `/sr-parsers` in a pi session to see all registered parsers with their match rules. Run `/sr-stats` to see token savings for the current session, cwd lifetime, and lifetime.
+Full logs remain on disk for the agent and humans to inspect. Run `/sr-parsers` in a pi session to see built-in parsers and their auto-detection rules. Run `/sr-stats` to see token savings for the current session, cwd lifetime, and lifetime.
 
 ## Token reduction
 
@@ -171,75 +171,6 @@ Evaluated for structured parsing but raw output is already compact enough that a
 | `vulture`       | 58         | `file:line: message (confidence%)`   | single line per finding                                          |
 | `pydocstyle`    | 48         | `file:line context + CODE: message`  | two lines per issue; structured format would repeat file paths   |
 
-## Extending with project-local parsers
-
-Built-in parsers cover common tools. For everything else — internal CLIs, custom test runners, proprietary lint tools — add a `.pi/structured-return.json` to your project root.
-
-**Why:** keeps token costs low for tools the built-ins don't know about, without forking the package.
-
-**Two options:**
-
-### 1. Re-use a built-in parser
-
-Route a project-specific command to an existing parser. Use this when your tool's output already matches a supported format (e.g. a test runner that emits JUnit XML).
-
-```json
-// .pi/structured-return.json
-{
-  "parsers": [
-    {
-      "id": "acme-tests",
-      "match": { "argvIncludes": ["acme", "test"] },
-      "parseAs": "junit-xml"
-    }
-  ]
-}
-```
-
-### 2. Write a custom parser
-
-Point to a local `.ts` file for tools with unique output formats.
-
-```json
-// .pi/structured-return.json
-{
-  "parsers": [
-    {
-      "id": "foo-json",
-      "match": { "argvIncludes": ["foo-cli", "check"] },
-      "module": "parsers/foo-cli.js"
-    }
-  ]
-}
-```
-
-```ts
-// .pi/parsers/foo-cli.ts
-import fs from "node:fs";
-import type { RunContext } from "@robhowley/pi-structured-return/types";
-
-export default {
-  id: "foo-json",
-  async parse(ctx: RunContext) {
-    const data = JSON.parse(fs.readFileSync(ctx.stdoutPath, "utf8"));
-    return {
-      tool: "foo-cli",
-      status: data.ok ? "pass" : "fail",
-      summary: data.ok ? "passed" : `${data.errors.length} errors`,
-      failures: data.errors.map((e, i) => ({
-        id: e.id ?? `error-${i}`,
-        file: e.file,
-        line: e.line,
-        message: e.message,
-      })),
-      logPath: ctx.logPath,
-    };
-  },
-};
-```
-
-The parser receives a `RunContext` (command, argv, cwd, stdout/stderr paths, artifact paths, log path) and returns a `ParsedResult`. Match rules support `argvIncludes` (array of required tokens) or `regex` (tested against the full argv string).
-
 ## Structured result schema
 
 Every parser returns the same shape. The model always knows where to look.
@@ -257,7 +188,7 @@ Every parser returns the same shape. The model always knows where to look.
 
 ## Native engine
 
-Command capture and built-in parsers run in Rust. Project-local JS/TS parsers are still supported.
+Command capture and built-in parsers run in Rust.
 
 - Prebuilt binaries ship with npm. No Rust toolchain or install-time downloads required.
 - Linux binaries support glibc and musl; Node/Pi requirements still apply.

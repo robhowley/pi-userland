@@ -47,14 +47,6 @@ function tool(cwd: string) {
   return (args: object, signal?: AbortSignal) =>
     execute('recovery', args, signal, undefined, { cwd, sessionManager: {} } as ExtensionContext);
 }
-function configure(cwd: string, module?: string) {
-  fs.mkdirSync(path.join(cwd, '.pi'), { recursive: true });
-  fs.writeFileSync(
-    path.join(cwd, '.pi/structured-return.json'),
-    JSON.stringify({ parsers: [{ id: 'custom', match: { regex: '.' }, module: 'custom.mjs' }] }),
-  );
-  if (module) fs.writeFileSync(path.join(cwd, '.pi/custom.mjs'), module);
-}
 function expectLogs(
   result: { content: { text: string }[]; details: Record<string, unknown> },
   text?: string,
@@ -65,72 +57,85 @@ function expectLogs(
   if (text) expect(fs.readFileSync(String(result.details.logPath), 'utf8')).toContain(text);
 }
 
-it.each(['bad-json', 'missing-module', 'throwing-module'])(
-  'R006 skips %s configuration when capture is cancelled',
+it('R006 preserves partial capture logs when cancelled before parsing', async () => {
+  const cwd = temporary();
+  const controller = new AbortController();
+  const marker = path.join(cwd, 'ready');
+  const running = tool(cwd)(
+    {
+      command: nodeCommand(
+        `process.stdout.write('partial\\n',()=>require('node:fs').writeFileSync(${JSON.stringify(marker)},'ready'));setTimeout(()=>{},2500);`,
+      ),
+      parseAs: 'eslint-json',
+    },
+    controller.signal,
+  );
+  void running.catch(() => {});
+  try {
+    await waitForFile(marker);
+    controller.abort();
+    const result = await running;
+    expect(result.details).toMatchObject({ exitCode: 130, cancelled: true, parser: 'unknown' });
+    expect(result.content[0].text).toContain('command cancelled');
+    expectLogs(result, 'partial');
+  } finally {
+    controller.abort();
+    await running.catch(() => {});
+  }
+}, 6000);
+
+it.each(['cancel', 'error'])(
+  'R007 retains completed capture logs after native parser %s',
   async (kind) => {
     const cwd = temporary();
-    configure(
-      cwd,
-      kind === 'throwing-module'
-        ? `import fs from 'node:fs';fs.writeFileSync(${JSON.stringify(path.join(cwd, 'imported'))},'yes');throw new Error('must not import');`
-        : undefined,
+    const executable = nativeExecutable();
+    const wrapper = path.join(cwd, 'helper');
+    const captured = path.join(cwd, 'captured');
+    const marker = path.join(cwd, 'parsing');
+    const version = JSON.parse(
+      fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    ).version;
+    const parserHelper = path.join(cwd, 'parser.cjs');
+    fs.writeFileSync(
+      parserHelper,
+      `console.log(JSON.stringify({protocol:1,version:${JSON.stringify(version)},event:'ready'}));
+      process.stdin.once('data',()=>{
+        require('node:fs').writeFileSync(${JSON.stringify(marker)},'ready');
+        ${kind === 'cancel' ? 'setInterval(()=>{},1000);' : "process.stderr.write('broken native parser');process.exit(7);"}
+      });`,
     );
-    if (kind === 'bad-json') fs.writeFileSync(path.join(cwd, '.pi/structured-return.json'), '{');
+    fs.writeFileSync(
+      wrapper,
+      `#!/bin/sh
+if [ ! -f ${quote(captured)} ]; then
+  touch ${quote(captured)}
+  exec ${quote(executable)}
+fi
+exec ${quote(process.execPath)} ${quote(parserHelper)}
+`,
+      { mode: 0o755 },
+    );
+    vi.stubEnv('STRUCTURED_RETURN_NATIVE', wrapper);
     const controller = new AbortController();
-    const marker = path.join(cwd, 'ready');
     const running = tool(cwd)(
-      {
-        command: nodeCommand(
-          `process.stdout.write('partial\\n',()=>require('node:fs').writeFileSync(${JSON.stringify(marker)},'ready'));setTimeout(()=>{},2500);`,
-        ),
-      },
+      { command: 'printf "[]"; exit 7', parseAs: 'eslint-json' },
       controller.signal,
     );
     void running.catch(() => {});
     try {
       await waitForFile(marker);
-      controller.abort();
+      if (kind === 'cancel') controller.abort();
       const result = await running;
-      expect(result.details).toMatchObject({ exitCode: 130, cancelled: true, parser: 'unknown' });
-      expect(result.content[0].text).toContain('command cancelled');
-      expectLogs(result, 'partial');
-      expect(fs.existsSync(path.join(cwd, 'imported'))).toBe(false);
-    } finally {
-      controller.abort();
-      await running.catch(() => {});
-    }
-  },
-  6000,
-);
-
-it.each(['ignore', 'native', 'reject'])(
-  'R007 retains a completed capture when cancellation meets a %s parser',
-  async (kind) => {
-    const cwd = temporary();
-    const marker = path.join(cwd, 'parsing');
-    configure(
-      cwd,
-      `import fs from 'node:fs'; export default {id:'delayed', async parse(ctx) {
-    fs.writeFileSync(${JSON.stringify(marker)},'ready');
-    await new Promise(resolve=>setTimeout(resolve,150));
-    ${kind === 'native' ? `const {nativeParser}=await import(${JSON.stringify(new URL('../extensions/structured-return/native.ts', import.meta.url).href)});try{return await nativeParser('eslint-json').parse(ctx);}catch(error){fs.writeFileSync(${JSON.stringify(path.join(cwd, 'native-error'))},error.message);throw error;}` : kind === 'reject' ? "throw new Error('parser cancelled');" : "return {tool:'custom',status:'pass',summary:'custom complete'};"}
-  }};`,
-    );
-    const controller = new AbortController();
-    const running = tool(cwd)({ command: 'printf "[]"' }, controller.signal);
-    void running.catch(() => {});
-    try {
-      await waitForFile(marker);
-      controller.abort();
-      const result = await running;
-      expect(result.details).toMatchObject({ exitCode: 0, cancelled: true, parser: 'delayed' });
-      expect(result.content[0].text).toContain('command cancelled');
-      expect(result.content[0].text).not.toContain('custom complete');
+      expect(result.details).toMatchObject({
+        exitCode: 7,
+        cancelled: kind === 'cancel',
+        parser: 'eslint-json',
+      });
+      expect(result.content[0].text).toContain(
+        kind === 'cancel' ? 'command cancelled' : 'could not parse command output',
+      );
+      if (kind === 'error') expect(result.content[0].text).toContain('broken native parser');
       expectLogs(result, '[]');
-      if (kind === 'native')
-        expect(fs.readFileSync(path.join(cwd, 'native-error'), 'utf8')).toContain(
-          'cancelled before starting',
-        );
     } finally {
       controller.abort();
       await running.catch(() => {});
@@ -138,33 +143,6 @@ it.each(['ignore', 'native', 'reject'])(
   },
   6000,
 );
-
-it.each(['bad-json', 'missing-module', 'parse-error'])(
-  'retains capture after %s errors without cancellation',
-  async (kind) => {
-    const cwd = temporary();
-    configure(
-      cwd,
-      kind === 'parse-error'
-        ? "export default {id:'broken',async parse(){throw new Error('broken parser')}};"
-        : undefined,
-    );
-    if (kind === 'bad-json') fs.writeFileSync(path.join(cwd, '.pi/structured-return.json'), '{');
-    const result = await tool(cwd)({ command: 'printf captured; exit 7' });
-    expect(result.details).toMatchObject({ exitCode: 7, cancelled: false });
-    expect(result.content[0].text).toContain('could not parse command output');
-    expectLogs(result, 'captured');
-  },
-);
-
-it('does not skip a custom parser merely because its ID matches the built-in fallback', async () => {
-  const cwd = temporary();
-  configure(
-    cwd,
-    "export default {id:'tail-fallback',async parse(){return {tool:'custom',status:'pass',summary:'custom ran'}}};",
-  );
-  expect((await tool(cwd)({ command: 'true' })).content[0].text).toContain('custom ran');
-});
 
 it('R008 includes artifacts created before setup/spawn errors, without launching commands', async () => {
   const cwd = temporary();

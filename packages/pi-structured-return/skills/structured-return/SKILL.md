@@ -13,7 +13,7 @@ Inspect the project's scripts/config first. Preserve its working directory, loca
 
 Prefer a focused check unless the task requires broader coverage. Change output formatting, not the work requested: do not turn builds into type checks, remove required steps, or install a reporter just to shorten output.
 
-Check for matching mappings in `.pi/structured-return.json` at the execution directory. When using one, omit `parseAs`: an explicit built-in hint overrides it. Otherwise use the built-in ID below.
+Use the built-in `parseAs` ID below for the command's output format.
 
 Preserve existing arguments in every recipe. Use only known flags. For an unsupported format, prefer concise plain/no-color output; requesting JSON alone does not make the tail fallback parse it.
 

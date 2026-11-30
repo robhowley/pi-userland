@@ -41,17 +41,3 @@ export type ParserModule = {
   id: string;
   parse: (ctx: RunContext) => Promise<Omit<ParsedResult, 'exitCode'>>;
 };
-
-export type ParserRegistration = {
-  id: string;
-  match?: {
-    argvIncludes?: string[];
-    regex?: string;
-  };
-  parseAs?: string;
-  module?: string;
-};
-
-export type ParserConfigFile = {
-  parsers: ParserRegistration[];
-};
