@@ -57,7 +57,7 @@ Print, mode, and session-selection flags are managed by pi-proc; don't pass them
 
 ## Agent files are just configuration
 
-Yes, `agent: "reviewer"` works and loads `<cwd>/.pi/agents/reviewer.md`, falling back to `~/.pi/agent/agents/reviewer.md` only if absent. An agent is just named Pi process configuration. Nothing more.
+Yes, `agent: "reviewer"` works and loads `<cwd>/.pi/agents/reviewer.md`, falling back to `<agentDir>/agents/reviewer.md` only if absent. An agent is just named Pi process configuration. Nothing more.
 
 ```md
 ---
@@ -73,8 +73,9 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 
 ## Under the hood
 
-- Everything is saved, nothing is pruned. Recover any run at `~/.pi/agent/pi-proc/runs/<runId>/`
-- Override the root with `PI_PROC_HOME`; choose another executable with `PI_PROC_BIN`.
+- Everything is saved, nothing is pruned. Recover any run at `<agentDir>/pi-proc/runs/<runId>/`
+- `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile. Old runs stay where they are, with no migration or cross-profile lookup.
+- Override run storage only with `PI_PROC_HOME`; agent lookup still uses `<agentDir>`. Choose another executable with `PI_PROC_BIN`.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
 - Parent-exit cleanup is best-effort SIGTERM. SIGKILL, ignored SIGTERM, or separately detached descendants can leave children running.

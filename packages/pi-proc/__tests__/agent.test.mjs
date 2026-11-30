@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { afterAll as after, test } from 'vitest';
+import { afterAll as after, test, vi } from 'vitest';
 import { parseArgs } from '../node_modules/@earendil-works/pi-coding-agent/dist/cli/args.js';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-agent-'));
@@ -13,8 +13,9 @@ const project = join(cwd, '.pi', 'agents');
 const user = join(root, 'home', '.pi', 'agent', 'agents');
 mkdirSync(project, { recursive: true });
 mkdirSync(user, { recursive: true });
-process.env.HOME = join(root, 'home');
-process.env.PI_PROC_HOME = join(root, 'state');
+vi.stubEnv('HOME', join(root, 'home'));
+vi.stubEnv('PI_CODING_AGENT_DIR', undefined);
+vi.stubEnv('PI_PROC_HOME', join(root, 'state'));
 const binary = join(root, 'fake-pi.cjs');
 writeFileSync(
   binary,
@@ -32,7 +33,7 @@ if(stdin.includes('FAIL'))process.exit(31);
 `,
   { mode: 0o755 },
 );
-process.env.PI_PROC_BIN = binary;
+vi.stubEnv('PI_PROC_BIN', binary);
 const { default: piProc } = await import('../extensions/proc/index.ts');
 let runner, status;
 const ctx = {
@@ -74,7 +75,10 @@ const expectError = async (params, pattern) => {
 const writeAgent = (where, body) => writeFileSync(join(where, 'worker.md'), body);
 const instructions = 'Read the subsystem and address review findings.';
 const agent = `---\nmodel: file/model\ntools: [read, grep]\nthinking: high\n---\n${instructions}`;
-after(() => rmSync(root, { recursive: true, force: true }));
+after(() => {
+  vi.unstubAllEnvs();
+  rmSync(root, { recursive: true, force: true });
+});
 
 test('wait rejects agent: it is run-only', async () => {
   await assert.rejects(

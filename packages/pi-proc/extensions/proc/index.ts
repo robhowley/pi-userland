@@ -16,17 +16,17 @@ import {
   watch,
   type FSWatcher,
 } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { Type } from '@sinclair/typebox';
 import {
+  getAgentDir,
   parseFrontmatter,
   type ExtensionAPI,
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
 
-const home = process.env['PI_PROC_HOME'] || join(homedir(), '.pi', 'agent', 'pi-proc');
+const home = process.env['PI_PROC_HOME'] || join(getAgentDir(), 'pi-proc');
 const runsDir = join(home, 'runs');
 const locksDir = join(home, 'locks');
 // Execute through POSIX sh: almost no overhead, and a detached process can record its exit after Pi exits.
@@ -111,7 +111,7 @@ function loadAgent(name: string, cwd: string): AgentConfig {
     throw new Error(`Invalid agent name: ${JSON.stringify(name)} (use letters, numbers, _ or -)`);
   }
   const project = join(cwd, '.pi', 'agents', `${name}.md`);
-  const user = join(homedir(), '.pi', 'agent', 'agents', `${name}.md`);
+  const user = join(getAgentDir(), 'agents', `${name}.md`);
   for (const path of [project, user]) {
     let file;
     try {
