@@ -47,7 +47,11 @@ export function verifyArtifacts(keys = Object.keys(targets)) {
     if (!targets[key]) throw new Error(`Unsupported native target: ${key}`);
     const directory = path.join(root, 'native/bin', key);
     const metadata = JSON.parse(readFileSync(path.join(directory, 'build.json')));
-    const binary = readFileSync(path.join(directory, 'structured-return-native'));
+    const binaryPath = path.join(directory, 'structured-return-native');
+    if ((statSync(binaryPath).mode & 0o111) === 0) {
+      throw new Error(`Native artifact is not executable: ${key}`);
+    }
+    const binary = readFileSync(binaryPath);
     if (
       metadata.target !== targets[key] ||
       metadata.version !== version ||

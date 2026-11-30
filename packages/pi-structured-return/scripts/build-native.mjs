@@ -19,6 +19,7 @@ if (
     "Cargo.toml/Cargo.lock must match package.json before building. Preserve the native package version's x-release-please-version marker in Cargo.lock after dependency updates.",
   );
 }
+const expectedSource = sourceHash();
 const build = spawnSync(
   'cargo',
   ['+1.88.0', 'build', '--release', '--locked', '--target', target, '--manifest-path', manifest],
@@ -44,6 +45,9 @@ if (build.error || build.status !== 0) {
     `Native build failed. Use Rust 1.88.0 with target ${target}. ${build.error?.message ?? ''}`,
   );
 }
+if (sourceHash() !== expectedSource) {
+  throw new Error('Native sources changed during build. Retry with unchanged sources.');
+}
 const directory = path.join(root, 'native/bin', key);
 mkdirSync(directory, { recursive: true });
 const destination = path.join(directory, 'structured-return-native');
@@ -58,7 +62,7 @@ writeFileSync(
     {
       target,
       version,
-      sourceHash: sourceHash(),
+      sourceHash: expectedSource,
       sha256: sha256(readFileSync(destination)),
       rust: '1.88.0',
     },
