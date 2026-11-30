@@ -519,21 +519,55 @@ export default function piProc(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'pi_process',
     label: 'Pi Process',
-    description:
-      'Run or resume a Pi process (sync, async, detached), optionally using a named agent Markdown file; or wait for runs. No orchestration policy.',
+    description: [
+      'Run an isolated Pi process or wait for existing runs.',
+      'Use for delegation, parallel work, and background execution.',
+      'sync blocks until completion.',
+      'async returns immediately and notifies the caller when finished.',
+      'detached survives caller exit without notification.',
+      'Resume prior context with sessionId.',
+      'Use wait to synchronize runs; timeout never kills processes.',
+      'You own orchestration decisions.',
+    ].join(' '),
     parameters: Type.Object({
-      action: Type.Union([Type.Literal('run'), Type.Literal('wait')]),
+      action: Type.Union([Type.Literal('run'), Type.Literal('wait')], {
+        description: 'run starts or resumes a process; wait synchronizes existing runs.',
+      }),
       prompt: Type.Optional(Type.String()),
       mode: Type.Optional(
-        Type.Union([Type.Literal('sync'), Type.Literal('async'), Type.Literal('detached')]),
+        Type.Union([Type.Literal('sync'), Type.Literal('async'), Type.Literal('detached')], {
+          description:
+            'Default: sync. async notifies on completion; detached survives parent exit.',
+        }),
       ),
-      sessionId: Type.Optional(Type.String()),
+      sessionId: Type.Optional(
+        Type.String({ description: 'Resume saved context; distinct from a run ID.' }),
+      ),
       cwd: Type.Optional(Type.String()),
-      agent: Type.Optional(Type.String({ description: 'Named agent file for run only' })),
-      model: Type.Optional(Type.String()),
-      args: Type.Optional(Type.Array(Type.String())),
-      runIds: Type.Optional(Type.Array(Type.String())),
-      timeoutMs: Type.Optional(Type.Number({ minimum: 0 })),
+      agent: Type.Optional(
+        Type.String({
+          description: 'Named Markdown configuration for run; project first, then user.',
+        }),
+      ),
+      model: Type.Optional(
+        Type.String({ description: 'Pi model identifier, optionally with :thinking.' }),
+      ),
+      args: Type.Optional(
+        Type.Array(Type.String(), {
+          description: 'Native Pi CLI flags; wrapper-owned flags are excluded.',
+        }),
+      ),
+      runIds: Type.Optional(
+        Type.Array(Type.String(), {
+          description: 'Execution IDs returned by run, not session IDs.',
+        }),
+      ),
+      timeoutMs: Type.Optional(
+        Type.Number({
+          minimum: 0,
+          description: 'Wait timeout: 0 polls; omitted waits indefinitely; never kills processes.',
+        }),
+      ),
     }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const origin = session;
