@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ModelRuntime } from '@earendil-works/pi-coding-agent';
+import { estimateTokens, ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { expect, it, vi } from 'vitest';
 import { CaptureReview } from '../extensions/remembrancer/capture-review.js';
 import { reviewPreparedCapture, CAPTURE_BUDGET_MS } from '../extensions/remembrancer/capture.js';
@@ -196,7 +196,12 @@ async function measure(
         submitCalls++;
       }
       lastCall = call;
-      outputs.push(estimateReviewerTokens(captureToolCalls([call], requests.length)));
+      outputs.push(
+        estimateTokens({
+          role: 'assistant',
+          content: [{ type: 'toolCall', name: call.name, id: 'fixture', arguments: call.args }],
+        } as Parameters<typeof estimateTokens>[0]),
+      );
       writeCompletion(response, captureToolCalls([call], requests.length), 'tool_calls');
     } catch (error) {
       fixtureError = error;
@@ -330,7 +335,8 @@ it.each([512, 4096, 32_768])(
     const texts = Array.from({ length: 24 }, (_, i) => `accepted:t${i}|Do ${i};`);
     const result = await measure(texts, output);
     expect(result.submitCalls).toBe(1);
-    if (output < 32_768) {
+    if (output === 512) {
+      expect(result.outputs.at(-1)).toBeGreaterThan(output);
       expect(result.error).toBeInstanceOf(ReviewerBudgetError);
       expect(result.submissions).toBeUndefined();
     } else {
@@ -360,9 +366,12 @@ it.each([512, 4096, 32_768])(
     expect(result.evidence.map((entry) => entry.text).join('')).toBe(source);
     expect(result.submitCalls).toBe(1);
     expect(result.requests).toHaveLength(3);
-    if (output < 32_768) expect(result.error).toBeInstanceOf(ReviewerBudgetError);
-    else {
+    if (output === 512) {
+      expect(result.outputs.at(-1)).toBeGreaterThan(output);
+      expect(result.error).toBeInstanceOf(ReviewerBudgetError);
+    } else {
       expect(result.error).toBeUndefined();
+      expect(result.outputs.at(-1)).toBeLessThanOrEqual(output);
       expect(result.submissions).toHaveLength(24);
       expect(result.submissions!.map((item) => item.references[0]!.quote).join('')).toBe(source);
     }
@@ -400,11 +409,9 @@ it.each([512, 4096])(
     expect(JSON.parse(result.taskRead)).toEqual(task);
     expect(result.requests.length).toBeGreaterThan(4);
     expect(readTaskCatalog).toHaveBeenCalledOnce();
-    if (output === 512) expect(result.error).toBeInstanceOf(ReviewerBudgetError);
-    else {
-      expect(result.error).toBeUndefined();
-      expect(result.submissions![0]!.expected).toEqual(snapshot(task));
-    }
+    expect(result.outputs.at(-1)).toBeLessThanOrEqual(output);
+    expect(result.error).toBeUndefined();
+    expect(result.submissions![0]!.expected).toEqual(snapshot(task));
   },
 );
 
@@ -430,7 +437,7 @@ it('retains escaped earlier context in the SDK history without making it eligibl
 });
 
 it('fails when retained evidence exceeds context, without compaction, restart or partial result', async () => {
-  const result = await measure(['😀'.repeat(40_000)], 4096, { contextWindow: 90_000 });
+  const result = await measure(['😀'.repeat(40_000)], 4096, { contextWindow: 24_000 });
   expect(result.error).toBeInstanceOf(ReviewerBudgetError);
   expect(result.submissions).toBeUndefined();
   expect(result.submitCalls).toBe(0);

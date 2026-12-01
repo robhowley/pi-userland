@@ -87,7 +87,7 @@ async function withProvider(
                 reasoning: false,
                 input: ['text'],
                 cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-                contextWindow: options.contextWindow ?? 12_000,
+                contextWindow: options.contextWindow ?? 6000,
                 maxTokens: 512,
               },
             ],
@@ -199,7 +199,7 @@ it('fails on an indivisible oversized lookup without a follow-up request', async
           {
             ...tool,
             async execute() {
-              return { content: [{ type: 'text', text: '😀'.repeat(12_000) }], details: {} };
+              return { content: [{ type: 'text', text: '😀'.repeat(32_000) }], details: {} };
             },
           },
         ],
@@ -230,7 +230,7 @@ it('rejects an unknown tool by name without executing a current handler or reque
 
 it('passes preflight but rejects the complete SDK-framed provider request before HTTP', async () => {
   await withProvider({ contextWindow: 4096 }, async ({ input, requests, toolCalls }) => {
-    await expect(runReviewer({ ...input, instruction: 'x'.repeat(1800) })).rejects.toMatchObject({
+    await expect(runReviewer({ ...input, instruction: 'x'.repeat(9500) })).rejects.toMatchObject({
       name: 'ReviewerBudgetError',
       message: expect.stringMatching(/^Reviewer complete provider request exceeds context budget/),
     });
@@ -248,7 +248,7 @@ it('rejects prose-only completion rather than treating it as a submission', asyn
 });
 
 it('rejects oversized assistant output even when the provider ignores max_tokens', async () => {
-  await withProvider({ reply: 'x'.repeat(2000) }, async ({ input, requests }) => {
+  await withProvider({ reply: 'x'.repeat(8000) }, async ({ input, requests }) => {
     await expect(runReviewer(input)).rejects.toBeInstanceOf(ReviewerBudgetError);
     expect(requests).toHaveLength(1);
   });
@@ -257,7 +257,7 @@ it('rejects oversized assistant output even when the provider ignores max_tokens
 it('does not dispatch indivisible input that cannot fit the model', async () => {
   await withProvider({}, async ({ input, requests }) => {
     await expect(
-      runReviewer({ ...input, instruction: '😀'.repeat(12_000) }),
+      runReviewer({ ...input, instruction: '😀'.repeat(32_000) }),
     ).rejects.toBeInstanceOf(ReviewerBudgetError);
     expect(requests).toEqual([]);
   });

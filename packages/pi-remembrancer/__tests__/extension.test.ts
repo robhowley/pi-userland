@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   appendFileSync,
   existsSync,
@@ -492,6 +493,42 @@ it('registers the remembrancer lifecycle and review tool after enabled startup',
   }
 });
 
+// Keep one independent process, rather than reloading the TypeScript store for every probe.
+function reviewProbe(path: string) {
+  const child = spawn(
+    process.execPath,
+    [
+      '--experimental-strip-types',
+      fileURLToPath(new URL('./fixtures/review-lock-child.mjs', import.meta.url)),
+      path,
+      'probe',
+    ],
+    { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] },
+  );
+  let stderr = '';
+  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
+  const exited = once(child, 'exit');
+  const response = () =>
+    Promise.race([
+      once(child, 'message').then(([value]) => value as string),
+      exited.then(([code, signal]) => {
+        throw Error(`Review probe exited: ${code}/${signal}: ${stderr}`);
+      }),
+    ]);
+  return {
+    ready: response(),
+    async run(action = 'claim', ...args: string[]) {
+      const result = response();
+      child.send([action, ...args]);
+      return result;
+    },
+    async close() {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await exited;
+    },
+  };
+}
+
 it.each(
   [undefined, false, true].flatMap((autoCapture) =>
     [false, true].map((partial) => ({ autoCapture, partial })),
@@ -531,16 +568,7 @@ it.each(
         .join('\n') + '\n',
     );
     const checkpointPath = join(state, 'pi-remembrancer', 'checkpoints.sqlite3');
-    const child = fileURLToPath(new URL('./fixtures/review-lock-child.mjs', import.meta.url));
-    const probe = (action = 'claim', ...args: string[]) => {
-      const result = spawnSync(
-        process.execPath,
-        ['--experimental-strip-types', child, checkpointPath, action, ...args],
-        { encoding: 'utf8', timeout: 5_000 },
-      );
-      expect(result.status, result.stderr).toBe(0);
-      return result.stdout;
-    };
+    let probe: ReturnType<typeof reviewProbe> | undefined;
     const missing = { sessionId: 'unavailable', file: join(dir, 'missing.jsonl'), entryId: 'old' };
     const extension = fakeExtension();
     remembrancer(extension.api);
@@ -551,6 +579,8 @@ it.each(
     try {
       await start({}, context);
       inspector = new CheckpointStore(checkpointPath);
+      probe = reviewProbe(checkpointPath);
+      expect(await probe.ready).toBe('ready');
       if (partial) {
         inspector.enroll(missing.sessionId, missing.file);
         inspector.finish([missing]);
@@ -606,17 +636,19 @@ it.each(
           .map((entry) => entry.text)
           .join(''),
       ).toBe(text);
-      expect(probe()).toBe('busy');
+      expect(await probe.run()).toBe('busy');
       await vi.advanceTimersByTimeAsync(6 * 60_000);
       expect(inspector.reviewed()).toEqual(before);
       // Capture will use this same process lock, not a timed successor lease.
-      expect(probe()).toBe('busy');
-      expect(JSON.parse(probe('enroll', 'new-session', join(dir, 'new-session.jsonl')))).toEqual(
+      expect(await probe.run()).toBe('busy');
+      expect(
+        JSON.parse(await probe.run('enroll', 'new-session', join(dir, 'new-session.jsonl'))),
+      ).toEqual(
         expect.arrayContaining([
           { sessionId: 'new-session', file: join(dir, 'new-session.jsonl'), seedSince: null },
         ]),
       );
-      expect(probe()).toBe('busy');
+      expect(await probe.run()).toBe('busy');
       const response = await tool.execute(
         'finish',
         { action: 'finish', batch: first.batch },
@@ -648,11 +680,12 @@ it.each(
         ...before,
         { sessionId: 'session', file, entryId: 'commitment', since: null },
       ]);
-      expect(probe()).toBe('acquired');
+      expect(await probe.run()).toBe('acquired');
       // The competing enrollment was not part of the frozen manual plan.
       expect(inspector.reviewed().some((tip) => tip.sessionId === 'new-session')).toBe(false);
     } finally {
       vi.useRealTimers();
+      await probe?.close();
       inspector?.close();
       await shutdown({ reason: 'quit' }, context);
       if (previousAgent === undefined) delete process.env['PI_CODING_AGENT_DIR'];
@@ -689,20 +722,7 @@ it.each(['cancel', 'quit', 'reload', 'new', 'resume', 'fork'] as const)(
         .join('\n') + '\n',
     );
     const path = join(dir, 'state', 'pi-remembrancer', 'checkpoints.sqlite3');
-    const probe = () => {
-      const result = spawnSync(
-        process.execPath,
-        [
-          '--experimental-strip-types',
-          fileURLToPath(new URL('./fixtures/review-lock-child.mjs', import.meta.url)),
-          path,
-          'claim',
-        ],
-        { encoding: 'utf8', timeout: 5_000 },
-      );
-      expect(result.status, result.stderr).toBe(0);
-      return result.stdout;
-    };
+    let probe: ReturnType<typeof reviewProbe> | undefined;
     const extension = fakeExtension();
     remembrancer(extension.api);
     const context = contextFor(dir, file);
@@ -710,11 +730,13 @@ it.each(['cancel', 'quit', 'reload', 'new', 'resume', 'fork'] as const)(
     const shutdown = extension.handlers.get('session_shutdown')!;
     try {
       await start({}, context);
+      probe = reviewProbe(path);
+      expect(await probe.ready).toBe('ready');
       const tool = extension.tools.find((tool) => tool.name === 'remembrancer_review')!;
       const first = decode(
         await tool.execute('begin', { action: 'begin' }, undefined, undefined, context),
       );
-      expect(probe()).toBe('busy');
+      expect(await probe.run()).toBe('busy');
       if (action === 'cancel') {
         expect(
           decode(
@@ -731,7 +753,7 @@ it.each(['cancel', 'quit', 'reload', 'new', 'resume', 'fork'] as const)(
         await shutdown({ reason: action }, context);
         await start({ reason: action }, context);
       }
-      expect(probe()).toBe('acquired');
+      expect(await probe.run()).toBe('acquired');
       const inspector = new CheckpointStore(path);
       try {
         expect(inspector.reviewed()).toEqual([]);
@@ -751,6 +773,7 @@ it.each(['cancel', 'quit', 'reload', 'new', 'resume', 'fork'] as const)(
         context,
       );
     } finally {
+      await probe?.close();
       await shutdown({ reason: 'quit' }, context);
       if (previousAgent === undefined) delete process.env['PI_CODING_AGENT_DIR'];
       else process.env['PI_CODING_AGENT_DIR'] = previousAgent;

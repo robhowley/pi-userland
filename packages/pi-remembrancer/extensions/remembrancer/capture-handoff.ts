@@ -20,6 +20,7 @@ import {
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { CreateAgentSessionOptions } from '@earendil-works/pi-coding-agent';
 import type { CheckpointStore } from './checkpoints.js';
+import { captureErrorDetail } from './capture-diagnostics.js';
 
 // Headers/auth remain in the originating Pi configuration, never in handoffs.
 export type CaptureModel = Omit<NonNullable<CreateAgentSessionOptions['model']>, 'headers'>;
@@ -119,7 +120,10 @@ export class CaptureHandoffError extends Error {
             14: 'SQLITE_CANTOPEN',
           } as Record<number, string>
         )[raw?.errcode ?? -1];
-    super(`Capture ${phase}: ${category}${code ? ` (${code})` : ''} [${artifactId}]`);
+    super(
+      `Capture ${phase}: ${category}${code ? ` (${code})` : ''} [${artifactId}]` +
+        (error === undefined ? '' : `; ${captureErrorDetail(error)}`),
+    );
     this.code = code;
   }
 }

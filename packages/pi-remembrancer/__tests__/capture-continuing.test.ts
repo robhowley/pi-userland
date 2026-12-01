@@ -423,6 +423,7 @@ async function withSdk(
   const requests: Record<string, unknown>[] = [];
   const server = createServer(async (request, response) => {
     let body = '';
+    request.setEncoding('utf8');
     for await (const chunk of request) body += chunk;
     const parsed = JSON.parse(body);
     requests.push(parsed);
@@ -883,7 +884,7 @@ it('does not acknowledge an oversized complete evidence result', async () => {
       await expect(run).rejects.toThrow(/budget/);
       expect(() => current.completion([])).toThrow('Read all evidence');
     },
-    { text: 'x'.repeat(45_000), contextWindow: 35_000 },
+    { text: 'x'.repeat(45_000), contextWindow: 16_000 },
   );
 });
 

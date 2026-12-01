@@ -487,6 +487,8 @@ it('waits asynchronously for an independent healthy publisher and acknowledges b
     secondStopped = true;
   });
   try {
+    // Measure the same heartbeat window after B has loaded its code, not after spawn.
+    await Promise.race([second.started, second.stopped]);
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(secondStopped).toBe(false);
     // This is B's foreground thread, not this test process. Synchronous SQLite
@@ -876,14 +878,20 @@ async function publisherAt(
       resolve({ code, signal });
     });
   });
+  let markStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
   let ticks = 0;
   child.on('message', (message) => {
+    if ((message as { started?: boolean }).started) markStarted();
     if ((message as { tick?: boolean }).tick) ticks++;
   });
   const stopped = new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => reject(Error(`Child timed out at ${stopAt}: ${stderr}`)), 8000);
     const onMessage = (message: unknown) => {
-      if ((message as { tick?: boolean }).tick) return;
+      if ((message as { tick?: boolean }).tick || (message as { started?: boolean }).started)
+        return;
       child.off('message', onMessage);
       clearTimeout(timer);
       if ((message as { step: string }).step === stopAt) resolve();
@@ -901,6 +909,7 @@ async function publisherAt(
   });
   return {
     child,
+    started,
     stopped,
     exited,
     get ticks() {

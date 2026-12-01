@@ -18,7 +18,20 @@ function claim() {
   }
 }
 
-if (action === 'hold') {
+if (action === 'probe') {
+  process.on('message', ([command, sessionId, file]) => {
+    if (command === 'claim') {
+      const result = claim();
+      if (result === 'acquired') store.releaseReview();
+      process.send(result);
+    } else if (command === 'enroll') {
+      store.enroll(sessionId, file);
+      process.send(JSON.stringify(store.sources()));
+    } else throw new Error('Unknown checkpoint probe action');
+  });
+  process.on('disconnect', () => store.close());
+  process.send('ready');
+} else if (action === 'hold') {
   if (claim() !== 'acquired') throw new Error('Child could not own the review');
   process.on('message', (message) => {
     if (message !== 'release') throw new Error('Unknown lock-owner command');

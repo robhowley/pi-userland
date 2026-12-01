@@ -41,6 +41,8 @@ beforeAll(() => {
       '--rootDir',
       join(packageRoot, 'extensions'),
       '--skipLibCheck',
+      // Package typecheck runs separately. This only emits the relocated memory fixture.
+      '--noCheck',
       '--declaration',
       'false',
       '--sourceMap',

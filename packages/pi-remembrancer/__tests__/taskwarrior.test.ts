@@ -2106,7 +2106,11 @@ it.each([
         const end = screen.text();
         await screen.press(keys.pageDown);
         expect(screen.text()).toBe(end);
-        for (let n = 0; n < 100; n++) await screen.press(keys.pageUp);
+        for (let n = 0; n < 100; n++) {
+          const before = screen.text();
+          await screen.press(keys.pageUp, false);
+          if (screen.text() === before) break;
+        }
         expect(screen.text()).toBe(frames[0]!.join('\n'));
         await screen.press(keys.pageUp);
         expect(screen.text()).toBe(frames[0]!.join('\n'));
@@ -2206,7 +2210,7 @@ it('Source navigates references and huge quote pages with pinned controls, lazy 
     await screen.press(keys.up);
     expect(screen.text()).toContain('quote page 4/4');
     for (let index = 1; index < 120; index++) {
-      await screen.press(keys.down);
+      await screen.press(keys.down, false);
       expect(screen.text()).toContain(`Evidence ${index + 1}/120`);
     }
     const last = screen.text();

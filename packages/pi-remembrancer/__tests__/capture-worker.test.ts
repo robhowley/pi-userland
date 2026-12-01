@@ -48,9 +48,6 @@ function trackCommand<T extends Promise<unknown> & { child: ChildProcess }>(
   resources.children.add(command.child);
   return command;
 }
-// Bound overlap even when a caller supplies a higher CLI concurrency setting.
-vi.setConfig({ maxConcurrency: 5 });
-
 type Resources = {
   dirs: string[];
   children: Set<ChildProcess>;
@@ -403,6 +400,7 @@ async function provider(
   let failure: string | undefined;
   const blocked = new Set<() => void>();
   const server = createServer(async (req, res) => {
+    req.setEncoding('utf8');
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
@@ -1136,7 +1134,10 @@ describe.sequential('in-process drains', () => {
       ...f,
       review: async () => {
         try {
-          throw Object.assign(Error(sentinel), { name: sentinel, cause: Error(sentinel) });
+          throw Object.assign(Error(`No API key found for ${sentinel}`), {
+            name: sentinel,
+            cause: Error(sentinel),
+          });
         } finally {
           await new Promise((resolve) => setTimeout(resolve, 1));
           cleanupCwds.push(process.cwd());
@@ -1146,10 +1147,14 @@ describe.sequential('in-process drains', () => {
     expect(process.cwd()).toBe(original);
     expect(cleanupCwds).toEqual([realpathSync(f.dir)]);
     const diagnostic = job(f)!.diagnostic!;
-    expect(diagnostic).toContain('reviewer-setup-prompt-cleanup');
+    expect(diagnostic).toContain('reviewer-execution');
+    expect(diagnostic).toContain('Authentication unavailable or rejected');
     expect(diagnostic).toContain('first');
     expect(diagnostic).not.toContain(sentinel);
-    expect(readFileSync(f.database + '.capture.log', 'utf8')).not.toContain(sentinel);
+    const log = readFileSync(f.database + '.capture.log', 'utf8');
+    expect(log).toContain(diagnostic);
+    expect(log).not.toContain(sentinel);
+    expect(job(f)).toMatchObject({ attemptCount: 1, retryEligible: false, nextAttemptAt: null });
   });
 
   it('drains one physical inbox through symlink and real paths without changing accepted bodies', async ({
@@ -1439,9 +1444,9 @@ describe.sequential('in-process drains', () => {
   }, 30_000);
 });
 
-// At most five tests overlap. No runCaptureWorker,
-// global mocks, fake clocks, cwd or environment changes in this group.
-describe.concurrent('child-only proofs', () => {
+// Each proof creates competing processes itself. Avoid overlapping unrelated
+// worker startups on the smaller native CI runners.
+describe.sequential('child-only proofs', () => {
   it('runs relocated lifecycle admission through real detached review, capture-off crash recovery and committed TUI notice', async ({
     resources,
   }) => {
@@ -1641,15 +1646,21 @@ describe.concurrent('child-only proofs', () => {
       errorMessage:
         'Provider returned error: PermissionDenied; 503 service is temporarily unavailable',
       retryable: false,
+      diagnostic: 'Permission denied',
     },
-    { errorMessage: 'Provider returned error: 503 service unavailable', retryable: true },
+    {
+      errorMessage: 'Provider returned error: 503 service unavailable',
+      retryable: true,
+      diagnostic: 'HTTP 503',
+    },
   ])(
     'persists local provider retry classification across wakes ($errorMessage, retryable=$retryable)',
     { timeout: 30_000 },
-    async ({ errorMessage, retryable }, { resources }) => {
+    async ({ errorMessage, retryable, diagnostic }, { resources }) => {
       const f = await fixture(resources);
       const p = await provider(f);
-      p.fail(errorMessage);
+      const secret = 'credential-provider-body-secret';
+      p.fail(`${errorMessage}: ${secret}`);
       const saved = await preserveHandoff(f.input);
       const first = launch(f);
       expect((await once(first, 'exit'))[0]).toBe(0);
@@ -1658,7 +1669,17 @@ describe.concurrent('child-only proofs', () => {
         attemptCount: 1,
         activeAttemptId: null,
         retryEligible: retryable,
+        diagnostic: expect.stringContaining(diagnostic),
       });
+      const status = f.resources.readers.get(f.database)!.captureStatus();
+      expect(status.jobs[0]!.diagnostic).toContain('reviewer-execution');
+      expect(status.jobs[0]!.diagnostic).toContain(diagnostic);
+      expect(status.jobs[0]!.diagnostic).toMatch(/reviewer\.ts:\d+:\d+/);
+      expect(status.jobs[0]!.diagnostic).not.toContain(secret);
+      const log = readFileSync(f.database + '.capture.log', 'utf8');
+      expect(log).toContain(diagnostic);
+      expect(log).not.toContain(secret);
+      expect(readFileSync(f.database).includes(Buffer.from(secret))).toBe(false);
       expect(p.requests).toHaveLength(1);
       if (retryable) {
         const delayed = job(f);
