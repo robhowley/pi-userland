@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.1](https://github.com/robhowley/pi-userland/compare/pi-structured-return-v2.0.0...pi-structured-return-v2.0.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **pi-structured-return:** move parser discovery to documentation ([#259](https://github.com/robhowley/pi-userland/issues/259)) ([c52d2e1](https://github.com/robhowley/pi-userland/commit/c52d2e1cb81cc665fa66eba9c92282f52e4268e3))
+
 ## [2.0.0](https://github.com/robhowley/pi-userland/compare/pi-structured-return-v1.10.1...pi-structured-return-v2.0.0) (2026-12-01)
 
 

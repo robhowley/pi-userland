@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.6.0...pi-remembrancer-v0.6.1) (2026-12-01)
+
+
+### Performance Improvements
+
+* **pi-remembrancer:** reduce capture and inbox overhead ([#257](https://github.com/robhowley/pi-userland/issues/257)) ([c751337](https://github.com/robhowley/pi-userland/commit/c7513371265d05025a0fb3dc9e532bcd48e1a08d))
+
 ## [0.6.0](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.5.1...pi-remembrancer-v0.6.0) (2026-11-26)
 
 
