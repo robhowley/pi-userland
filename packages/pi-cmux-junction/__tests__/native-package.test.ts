@@ -95,12 +95,16 @@ it('rejects non-executable binaries', async () => {
   await expect(artifacts.verifyTarget(target, digest)).rejects.toThrow('not executable');
 });
 
-it('invalidates binaries after a source or build-script change', async () => {
-  await writeFile(join(root, 'scripts/build-native.mjs'), '// changed build\n');
-  await expect(artifacts.verifyTarget(target, await artifacts.sourceDigest())).rejects.toThrow(
-    'stale',
-  );
-});
+it.each(['scripts/build-native.mjs', 'native/src/main.rs'])(
+  'invalidates binaries after %s changes',
+  async (name) => {
+    const path = join(root, name);
+    await writeFile(path, `${await readFile(path, 'utf8')}\n// changed input\n`);
+    const changedDigest = await artifacts.sourceDigest();
+    expect(changedDigest).not.toBe(digest);
+    await expect(artifacts.verifyTarget(target, changedDigest)).rejects.toThrow('stale');
+  },
+);
 
 it('rejects incoherent release-please npm/Cargo versions', async () => {
   await writeFile(

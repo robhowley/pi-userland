@@ -202,6 +202,48 @@ fn idle_startup_and_periodic_maintenance_do_not_exit_without_an_owner_lifetime()
 }
 
 #[test]
+fn description_preflight_accepts_the_pinned_cmux_workspace_list_shape() {
+    let mut h = Harness::new(true);
+    h.accepted(
+        Protocol::Presentation,
+        &presentation("snapshot", false),
+        "presentation",
+    );
+    let read = h.next(CommandKind::Description, "list");
+    let fixture = serde_json::from_str(include_str!(
+        "../../extensions/cmux-junction/wire-fixtures/cmux-workspace-list-0.64.22.json"
+    ))
+    .unwrap();
+    h.finish(read, true, fixture);
+    let write = h.next(CommandKind::Description, "set-description");
+    let bytes = h.state.presentation.projection()["j1"].clone();
+    assert_eq!(
+        write.args,
+        vec![
+            "--socket",
+            "/tmp/cmux.sock",
+            "--json",
+            "--id-format",
+            "both",
+            "workspace-action",
+            "--window",
+            WINDOW,
+            "--action",
+            "set-description",
+            "--workspace",
+            WORKSPACE,
+            "--description",
+            bytes.as_str().unwrap(),
+        ]
+    );
+    h.finish(write, true, Value::Null);
+    h.read(bytes);
+    assert_eq!(h.state.description.diagnostics()["reservation"], "held");
+    assert_eq!(h.state.description.diagnostics()["applied"], "set");
+    h.no_command();
+}
+
+#[test]
 fn lifecycle_ack_follows_durable_commit_and_publication_does_not_delay_it() {
     let mut h = Harness::new(false);
     h.fail_persistence = true;
@@ -476,6 +518,7 @@ fn shutdown_commits_the_running_status_result_and_cancels_queued_effects() {
     h.finish(active, true, Value::Null);
     assert_eq!(h.state.lifecycle.ledger()["applied"]["state"], "idle");
     assert_eq!(h.committed.last().unwrap()["applied"]["state"], "idle");
+    assert!(h.state.description.is_idle());
     assert!(h
         .message(
             Protocol::Presentation,
@@ -504,23 +547,6 @@ fn shutdown_during_description_preflight_finishes_without_mutating_cmux() {
     h.no_command();
     assert!(h.state.description.is_idle());
     assert_eq!(h.state.description.diagnostics()["applied"], "unknown");
-}
-
-#[test]
-fn shutdown_settles_a_description_command_that_never_started() {
-    let mut h = Harness::new(true);
-    h.accepted(Protocol::Lifecycle, &lifecycle("snapshot"), "lifecycle");
-    let active = h.next(CommandKind::Status, "set-status");
-    h.accepted(
-        Protocol::Presentation,
-        &presentation("snapshot", false),
-        "presentation",
-    );
-    h.collect();
-    h.shutdown();
-    h.finish(active, true, Value::Null);
-    h.no_command();
-    assert!(h.state.description.is_idle());
 }
 
 #[test]

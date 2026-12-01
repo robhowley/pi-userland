@@ -9,19 +9,14 @@ import {
   nativeTargets,
   packageRoot,
   releaseTargets,
-  sourceDigest,
-  verifyTarget,
 } from './native-package.mjs';
 
 const hostOnly = process.argv.includes('--host');
 const targets = hostOnly ? [hostTarget()] : releaseTargets;
-const digest = await sourceDigest();
-for (const target of targets) await verifyTarget(target, digest);
-if (!hostOnly)
-  execFileSync(process.execPath, ['scripts/verify-native.mjs', '--release'], {
-    cwd: packageRoot,
-    stdio: 'inherit',
-  });
+execFileSync(process.execPath, ['scripts/verify-native.mjs', ...(hostOnly ? [] : ['--release'])], {
+  cwd: packageRoot,
+  stdio: 'inherit',
+});
 const temporary = mkdtempSync(join(tmpdir(), 'junction-pack-'));
 try {
   // Verification above replaces prepack only for an explicitly host-only developer smoke.

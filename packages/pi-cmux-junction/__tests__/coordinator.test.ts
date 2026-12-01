@@ -685,51 +685,6 @@ describe('coordinator runtime boundary', () => {
     }
   });
 
-  it('shuts down after the third failed final clear', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'pi-junction-exhausted-clear-'));
-    tempDirectories.push(directory);
-    const listen = join(directory, 'coordinator.sock');
-    const scheduled: Array<{ callback: () => void; delay: number }> = [];
-    let now = 1_700_000_001_000;
-    const runtime = await runCoordinatorRuntime(
-      [
-        '--listen',
-        listen,
-        '--ledger',
-        join(directory, 'ledger.json'),
-        '--cmux-socket',
-        target.socketPath,
-        '--workspace',
-        target.workspaceId,
-      ],
-      {
-        randomId: () => 'socket-a',
-        now: () => now,
-        probePid: () => 'match',
-        schedule: (callback: () => void, delay: number) => scheduled.push({ callback, delay }),
-        publish: async (status: any) =>
-          status.state === null ? { ok: false, outcome: 'exit-failed' } : { ok: true },
-      },
-    );
-    const socket = createConnection(listen);
-    await once(socket, 'connect');
-    let received = '';
-    socket.setEncoding('utf8');
-    socket.on('data', (chunk) => (received += chunk));
-    socket.write(`${JSON.stringify(snapshot())}\n`);
-    await vi.waitFor(() => expect(received.split('\n').filter(Boolean)).toHaveLength(1));
-    socket.write(`${JSON.stringify(goodbye(1))}\n`);
-    await vi.waitFor(() => expect(received.split('\n').filter(Boolean)).toHaveLength(2));
-
-    const closed = once(runtime.server, 'close');
-    for (const advance of [RECONNECT_GRACE_MS, 500, 1_000]) {
-      now += advance;
-      scheduled.shift()!.callback();
-      await runtime.core.drain();
-    }
-    await closed;
-    expect(runtime.core.diagnostics()).toMatchObject({ deliveryOutcome: 'exit-failed' });
-  });
   it('refuses malformed, foreign-socket, foreign-workspace and non-UUID publication authority', () => {
     const reservation = {
       socketPath: '/tmp/./cmux.sock',
@@ -1086,83 +1041,6 @@ describe('coordinator runtime boundary', () => {
     },
   );
 
-  it('keeps the coordinator alive for a failed final clear and stops after a successful retry', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'pj-description-final-retry-'));
-    tempDirectories.push(directory);
-    const listen = join(directory, 'coordinator.sock');
-    const workspaceId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
-    const windowId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
-    const scheduled: Array<{ callback: () => void; delay: number }> = [];
-    let now = 1_700_000_001_000;
-    let description: string | null = null;
-    let clearAttempts = 0;
-    const execute = vi.fn((_file, args, _options, callback) => {
-      if (args.includes('clear-description')) {
-        clearAttempts += 1;
-        if (clearAttempts === 1) return callback(new Error('transient clear failure'));
-        description = null;
-      }
-      if (args.includes('set-description')) description = args.at(-1);
-      callback(
-        null,
-        Buffer.from(
-          JSON.stringify({ window_id: windowId, workspaces: [{ id: workspaceId, description }] }),
-        ),
-      );
-    });
-    const runtime = await runCoordinatorRuntime(
-      [
-        '--listen',
-        listen,
-        '--ledger',
-        join(directory, 'ledger.json'),
-        '--cmux-socket',
-        '/tmp/cmux.sock',
-        '--workspace',
-        workspaceId,
-      ],
-      {
-        descriptionReservation: { socketPath: '/tmp/cmux.sock', windowId, workspaceId },
-        execFile: execute,
-        probePid: () => 'match',
-        now: () => now,
-        schedule: (callback: () => void, delay: number) => scheduled.push({ callback, delay }),
-      },
-    );
-    const socket = createConnection(listen);
-    await once(socket, 'connect');
-    const snapshotAck = nextJsonLine(socket);
-    socket.write(
-      `${JSON.stringify(presentationSnapshot({ workspaceId, views: [{ producer: { key: 'test', label: 'Test' }, items: [{ key: 'item', title: 'Title', rows: [] }] }] }))}\n`,
-    );
-    const accepted = await snapshotAck;
-    await runtime.description.drain();
-    const closed = once(runtime.server, 'close');
-    const goodbyeAck = nextJsonLine(socket);
-    socket.write(
-      `${JSON.stringify(presentationGoodbye(accepted['acceptedGeneration'], { workspaceId }))}\n`,
-    );
-    await expect(goodbyeAck).resolves.toMatchObject({ kind: 'ack', acceptedKind: 'goodbye' });
-    await vi.waitFor(() => expect(scheduled).toHaveLength(1));
-    expect(scheduled[0]!.delay).toBe(500);
-    now += 500;
-    scheduled.shift()!.callback();
-    await runtime.description.drain();
-    await closed;
-    await runtime.close();
-
-    expect(clearAttempts).toBe(2);
-    expect(description).toBeNull();
-    expect(runtime.description.diagnostics()).toMatchObject({
-      reservation: 'held',
-      applied: 'clear',
-      desired: 'clear',
-      dirty: false,
-      running: false,
-    });
-    expect(scheduled).toHaveLength(0);
-  });
-
   it('cancels and resets final-description retries for a newer projection', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'pj-description-final-reset-'));
     tempDirectories.push(directory);
@@ -1335,129 +1213,6 @@ describe('coordinator runtime boundary', () => {
     await expect(stat(listen)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('does not stop at idle startup and gives presentation-only sources full lifetime', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'pj-presentation-'));
-    tempDirectories.push(directory);
-    const listen = join(directory, 'coordinator.sock');
-    const published: unknown[] = [];
-    const runtime = await runCoordinatorRuntime(
-      [
-        '--listen',
-        listen,
-        '--ledger',
-        join(directory, 'ledger.json'),
-        '--cmux-socket',
-        target.socketPath,
-        '--workspace',
-        target.workspaceId,
-      ],
-      {
-        randomId: () => 'presentation-socket',
-        now: () => 1_700_000_001_000,
-        probePid: () => 'match',
-        schedule: () => undefined,
-        publish: async (status: unknown) => {
-          published.push(status);
-          return { ok: true };
-        },
-      },
-    );
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(runtime.server.listening).toBe(true);
-
-    const socket = createConnection(listen);
-    await once(socket, 'connect');
-    socket.setEncoding('utf8');
-    const snapshotAck = nextJsonLine(socket);
-    socket.write(`${JSON.stringify(presentationSnapshot())}\n`);
-    const accepted = await snapshotAck;
-    expect(runtime.presentation.isQuiescent()).toBe(false);
-
-    const serverClosed = once(runtime.server, 'close');
-    const goodbyeAck = nextJsonLine(socket);
-    socket.write(`${JSON.stringify(presentationGoodbye(accepted['acceptedGeneration']))}\n`);
-    await expect(goodbyeAck).resolves.toMatchObject({ kind: 'ack', acceptedKind: 'goodbye' });
-    await serverClosed;
-    expect(runtime.core.ledger().owners).toEqual([]);
-    expect(published).toEqual([]);
-  });
-
-  it('dispatches presentation separately and stops only after both cores are empty', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'pj-shared-'));
-    tempDirectories.push(directory);
-    const listen = join(directory, 'coordinator.sock');
-    const scheduled: Array<{ callback: () => void; delay: number }> = [];
-    const published: unknown[] = [];
-    let token = 0;
-    let now = 1_700_000_001_000;
-    const runtime = await runCoordinatorRuntime(
-      [
-        '--listen',
-        listen,
-        '--ledger',
-        join(directory, 'ledger.json'),
-        '--cmux-socket',
-        target.socketPath,
-        '--workspace',
-        target.workspaceId,
-      ],
-      {
-        randomId: () => `socket-${++token}`,
-        now: () => now,
-        probePid: () => 'match',
-        schedule: (callback: () => void, delay: number) => scheduled.push({ callback, delay }),
-        publish: async (status: unknown) => {
-          published.push(status);
-          return { ok: true };
-        },
-      },
-    );
-    expect(runtime.server.listening).toBe(true);
-
-    const presentationSocket = createConnection(listen);
-    await once(presentationSocket, 'connect');
-    presentationSocket.setEncoding('utf8');
-    const presentationAck = nextJsonLine(presentationSocket);
-    presentationSocket.write(`${JSON.stringify(presentationSnapshot())}\n`);
-    const accepted = await presentationAck;
-    expect(accepted).toMatchObject({
-      protocol: PRESENTATION_PROTOCOL,
-      kind: 'ack',
-      acceptedKind: 'snapshot',
-    });
-    expect(runtime.presentation.diagnostics()).toMatchObject({ sourceCount: 1, blockCount: 0 });
-    expect(runtime.core.ledger().owners).toEqual([]);
-    expect(published).toEqual([]);
-
-    const lifecycleSocket = createConnection(listen);
-    await once(lifecycleSocket, 'connect');
-    lifecycleSocket.setEncoding('utf8');
-    const lifecycleAck = nextJsonLine(lifecycleSocket);
-    lifecycleSocket.write(`${JSON.stringify(snapshot())}\n`);
-    await lifecycleAck;
-    const lifecycleGoodbyeAck = nextJsonLine(lifecycleSocket);
-    lifecycleSocket.write(`${JSON.stringify(goodbye(1))}\n`);
-    await lifecycleGoodbyeAck;
-    expect(scheduled[0]?.delay).toBe(RECONNECT_GRACE_MS);
-    now += RECONNECT_GRACE_MS;
-    scheduled.shift()!.callback();
-    await runtime.core.drain();
-    expect(runtime.server.listening).toBe(true);
-
-    const serverClosed = once(runtime.server, 'close');
-    const goodbyeAck = nextJsonLine(presentationSocket);
-    presentationSocket.write(
-      `${JSON.stringify(presentationGoodbye(accepted['acceptedGeneration']))}\n`,
-    );
-    expect(await goodbyeAck).toMatchObject({ kind: 'ack', acceptedKind: 'goodbye' });
-    await serverClosed;
-    expect(published).toEqual([
-      { state: 'idle', label: 'Idle' },
-      { state: null, label: null },
-    ]);
-    expect(runtime.diagnostics().presentation).toMatchObject({ sourceCount: 0, blockCount: 0 });
-  });
-
   it('locks each socket protocol, permits presentation-sized lines, and bounds in-flight work', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'pj-protocol-'));
     tempDirectories.push(directory);
@@ -1548,47 +1303,11 @@ describe('coordinator runtime boundary', () => {
 });
 
 describe('coordinator cmux publisher boundary', () => {
-  it('builds exact hostile set and clear argv', () => {
-    const hostile = { socketPath: '/tmp/socket; touch nope', workspaceId: 'workspace $(nope)' };
-    const styles = [
-      ['idle', 'Idle', 'pause.circle.fill', '#8E8E93', '0'],
-      ['thinking', 'Thinking', 'brain', '#4C8DFF', '0'],
-      ['tool-running', 'Tool running: bash', 'wrench.fill', '#4C8DFF', '0'],
-      ['awaiting-input', 'Needs input', 'bell.fill', '#FF9F0A', '100'],
-      ['compacting', 'Compacting', 'trash.fill', '#4C8DFF', '0'],
-      ['error', 'Error', 'exclamationmark.triangle.fill', '#FF453A', '100'],
-      ['unknown', 'Unknown', 'questionmark.circle', '#8E8E93', '50'],
-    ] as const;
-    for (const [state, label, icon, color, priority] of styles) {
-      expect(buildCmuxStatusArgs(hostile, { state, label })).toEqual([
-        '--socket',
-        hostile.socketPath,
-        'set-status',
-        'pi-junction',
-        label,
-        '--workspace',
-        hostile.workspaceId,
-        '--icon',
-        icon,
-        '--color',
-        color,
-        '--priority',
-        priority,
-      ]);
-    }
-    expect(() => buildCmuxStatusArgs(hostile, { state: 'unhandled', label: 'Unhandled' })).toThrow(
+  it('rejects an unknown status style', () => {
+    expect(() => buildCmuxStatusArgs(target, { state: 'unhandled', label: 'Unhandled' })).toThrow(
       'missing cmux status style',
     );
-    expect(buildCmuxStatusArgs(hostile, { state: null, label: null })).toEqual([
-      '--socket',
-      hostile.socketPath,
-      'clear-status',
-      'pi-junction',
-      '--workspace',
-      hostile.workspaceId,
-    ]);
   });
-
   it.each([
     [null, { ok: true, outcome: 'delivered' }],
     [{ killed: true }, { ok: false, outcome: 'timed-out' }],

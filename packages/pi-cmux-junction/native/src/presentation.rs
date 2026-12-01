@@ -1,4 +1,5 @@
 //! Per-workspace presentation leases and physical-connection fencing.
+use crate::lifecycle_protocol::same_value;
 use crate::presentation_protocol::{decode, safe_integer};
 use crate::process::Probe;
 use crate::projection::{js_json, lowercase_hash, normalize_path, project, sha256};
@@ -91,13 +92,10 @@ fn same_tuple(left: &Value, right: &Value) -> bool {
         return false;
     };
     left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            if left.is_number() && right.is_number() {
-                left.as_f64() == right.as_f64()
-            } else {
-                left == right
-            }
-        })
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| same_value(left, right))
 }
 
 impl PresentationCore {

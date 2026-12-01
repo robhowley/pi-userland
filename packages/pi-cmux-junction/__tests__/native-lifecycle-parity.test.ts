@@ -393,7 +393,8 @@ trace(
   })),
 );
 
-for (let seed = 0; seed < 36; seed += 1) {
+// Surface and state choices repeat every lcm(3, 7) = 21 seeds.
+for (let seed = 0; seed < 21; seed += 1) {
   const actions: Json[] = [];
   for (let index = 0; index < 12; index += 1) {
     const surface = (seed + index) % 3;

@@ -289,7 +289,54 @@ fn arguments_preserve_paths_and_reject_duplicate_unknown_or_missing_keys() {
 
 #[test]
 fn command_arguments_keep_status_labels_and_paths_as_single_values() {
-    let target = json!({"socketPath":"/tmp/cmux socket","workspaceId":"workspace-a"});
+    let target = json!({"socketPath":"/tmp/socket; touch nope","workspaceId":"workspace $(nope)"});
+    for (state, label, icon, color, priority) in [
+        ("idle", "Idle", "pause.circle.fill", "#8E8E93", "0"),
+        ("thinking", "Thinking", "brain", "#4C8DFF", "0"),
+        (
+            "tool-running",
+            "Tool running: bash",
+            "wrench.fill",
+            "#4C8DFF",
+            "0",
+        ),
+        (
+            "awaiting-input",
+            "Needs input",
+            "bell.fill",
+            "#FF9F0A",
+            "100",
+        ),
+        ("compacting", "Compacting", "trash.fill", "#4C8DFF", "0"),
+        (
+            "error",
+            "Error",
+            "exclamationmark.triangle.fill",
+            "#FF453A",
+            "100",
+        ),
+        ("unknown", "Unknown", "questionmark.circle", "#8E8E93", "50"),
+    ] {
+        assert_eq!(
+            commands::status_args(&target, &json!({"state":state,"label":label})),
+            vec![
+                "--socket",
+                "/tmp/socket; touch nope",
+                "set-status",
+                "pi-junction",
+                label,
+                "--workspace",
+                "workspace $(nope)",
+                "--icon",
+                icon,
+                "--color",
+                color,
+                "--priority",
+                priority
+            ],
+            "{state}"
+        );
+    }
     assert_eq!(
         commands::status_args(
             &target,
@@ -297,12 +344,12 @@ fn command_arguments_keep_status_labels_and_paths_as_single_values() {
         ),
         vec![
             "--socket",
-            "/tmp/cmux socket",
+            "/tmp/socket; touch nope",
             "set-status",
             "pi-junction",
             "Needs input; $(false)",
             "--workspace",
-            "workspace-a",
+            "workspace $(nope)",
             "--icon",
             "bell.fill",
             "--color",
@@ -315,11 +362,11 @@ fn command_arguments_keep_status_labels_and_paths_as_single_values() {
         commands::status_args(&target, &json!({"state":null,"label":null})),
         vec![
             "--socket",
-            "/tmp/cmux socket",
+            "/tmp/socket; touch nope",
             "clear-status",
             "pi-junction",
             "--workspace",
-            "workspace-a"
+            "workspace $(nope)"
         ]
     );
 }
@@ -355,28 +402,18 @@ async fn runner_enforces_distinct_status_and_description_output_limits() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn description_timeout_kills_a_process_that_ignores_sigterm() {
+async fn runner_timeouts_kill_a_process_that_ignores_sigterm_in_both_modes() {
     let args = ["-c".into(), "trap '' TERM; exec /bin/sleep 30".into()];
-    let result = tokio::time::timeout(
-        Duration::from_secs(4),
-        commands::run("/bin/sh", &args, true),
-    )
-    .await
-    .expect("description timeout must be bounded");
-    assert_eq!(result.outcome, "timed-out");
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn status_timeout_kills_a_process_that_ignores_sigterm() {
-    let args = ["-c".into(), "trap '' TERM; exec /bin/sleep 30".into()];
-    let result = tokio::time::timeout(
-        Duration::from_secs(4),
-        commands::run("/bin/sh", &args, false),
-    )
-    .await
-    .expect("status timeout must be bounded even when SIGTERM is ignored");
-    assert_eq!(result.outcome, "timed-out");
-    assert!(!result.ok);
+    for description in [true, false] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            commands::run("/bin/sh", &args, description),
+        )
+        .await
+        .expect("timeout must be bounded even when SIGTERM is ignored");
+        assert_eq!(result.outcome, "timed-out", "description={description}");
+        assert!(!result.ok, "description={description}");
+    }
 }
 
 fn unix_socket_permission(directory: &TestDirectory) -> bool {

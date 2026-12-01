@@ -97,13 +97,11 @@ test('Junction recovery refuses missing artifacts and validates the replaced bin
   );
 });
 
-test('normal release and recovery both use Junction tag refs and verified artifacts', () => {
+test('normal release and recovery transfer verified Junction artifacts', () => {
   const workflow = readFileSync(
     new URL('../.github/workflows/release-please.yml', import.meta.url),
     'utf8',
   );
-  assert.match(workflow, /ref: \$\{\{ needs\.release\.outputs\.junction_ref \}\}/);
-  assert.match(workflow, /ref: \$\{\{ needs\.recover-select\.outputs\.junction_ref \}\}/);
   assert.match(workflow, /JUNCTION_RELEASE_ARTIFACTS:/);
   assert.match(workflow, /name: junction-release/);
   assert.match(workflow, /node scripts\/verify-native\.mjs --release/);

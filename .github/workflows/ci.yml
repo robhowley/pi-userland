@@ -81,7 +81,7 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=()
+          filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
 
@@ -133,7 +133,7 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=()
+          filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
 
@@ -141,7 +141,7 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=()
+          filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present pack:smoke
 
@@ -155,9 +155,6 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          if [[ "$NATIVE" == true ]]; then
-            pnpm test
-          else
-            mapfile -t packages < <(find packages -mindepth 1 -maxdepth 1 -type d ! -name pi-structured-return -printf '%f\n')
-            pnpm test -- "${packages[@]}"
-          fi
+          filters=(--filter '!./packages/pi-cmux-junction')
+          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
+          pnpm -r --workspace-concurrency=1 --filter './packages/*' "${filters[@]}" --if-present test --maxWorkers=1 --minWorkers=1

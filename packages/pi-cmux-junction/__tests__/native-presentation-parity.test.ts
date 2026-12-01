@@ -1,9 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createPresentationCore } from './oracle/presentation-core.mjs';
 import { createDescriptionPublisher } from './oracle/description-publisher.mjs';
-import { projectPresentationJ1 } from './oracle/presentation-j1.mjs';
+import { MAX_PRESENTATION_J1_BYTES, projectPresentationJ1 } from './oracle/presentation-j1.mjs';
 import { decodePresentationRequestLine } from '../extensions/cmux-junction/presentation-protocol.mjs';
 import { nativeParityDriver } from './native-helpers/native-parity-driver.js';
 
@@ -40,6 +39,18 @@ function view(key = 'p'): Json {
     producer: { key, label: `Producer ${key}` },
     items: [{ key: 'i', title: 'Item', rows: [{ value: 'Passed' }] }],
   };
+}
+
+function heavyViews(count: number): Json[] {
+  return Array.from({ length: count }, (_, blockIndex) => ({
+    producer: { key: `heavy-${String(blockIndex).padStart(2, '0')}`, label: 'Heavy' },
+    items: Array.from({ length: 8 }, (_, itemIndex) => ({
+      key: `item-${itemIndex}`,
+      title: 'Item',
+      summary: '%'.repeat(512),
+      rows: [],
+    })),
+  }));
 }
 
 function snapshot(overrides: Json = {}): Json {
@@ -186,18 +197,9 @@ async function legacyDescription(scenario: Json): Promise<Json> {
 }
 
 describe('native presentation differential parity', () => {
-  it('matches every existing producer golden and projection rejection boundaries', () => {
-    const manifest = JSON.parse(
-      readFileSync(
-        new URL('../extensions/cmux-junction/sidebar/fixtures/manifest.json', import.meta.url),
-        'utf8',
-      ),
-    );
-    const blocks: Json[] = manifest.cases
-      .filter((entry: Json) => entry.blocks)
-      .map((entry: Json) => entry.blocks);
+  it('matches projection rejection boundaries and URL handling', () => {
     const block = { sourceId: 'a'.repeat(64), ...view() };
-    blocks.push(
+    const blocks: Json[] = [
       [],
       null,
       {},
@@ -206,7 +208,7 @@ describe('native presentation differential parity', () => {
       [{ ...block, extra: true }],
       [{ ...block, sourceId: 'A'.repeat(64) }],
       [block, block],
-    );
+    ];
     blocks.push(Array.from({ length: 65 }, () => block));
     blocks.push(
       Array.from({ length: 17 }, (_, i) => ({
@@ -233,6 +235,56 @@ describe('native presentation differential parity', () => {
     results.forEach((value, index) =>
       expect(value, `projection case ${index}`).toEqual(projectPresentationJ1(blocks[index])),
     );
+  });
+
+  it('accepts the exact aggregate byte ceiling and rejects one byte over', () => {
+    const blocks: Json[] = Array.from({ length: 64 }, (_, blockIndex) => ({
+      sourceId: 'a'.repeat(64),
+      producer: {
+        key: `p-${String(blockIndex).padStart(2, '0')}`,
+        label: `Producer p-${String(blockIndex).padStart(2, '0')}`,
+      },
+      items: Array.from({ length: 8 }, (_, itemIndex) => ({
+        key: `i-${itemIndex}`,
+        title: `Title i-${itemIndex}`,
+        rows: [],
+      })),
+    }));
+    const base = projectPresentationJ1(blocks);
+    expect(base.kind).toBe('set');
+    let remaining = MAX_PRESENTATION_J1_BYTES - base.metrics.byteCount;
+    expect(remaining).toBeGreaterThan(0);
+    const items = blocks.flatMap((block) => block.items);
+    for (const item of items) {
+      if (remaining === 0) break;
+      const length = Math.min(512, remaining + 1);
+      item.summary = 'x'.repeat(length);
+      remaining -= length - 1;
+    }
+    expect(remaining).toBe(0);
+    const exact = structuredClone(blocks);
+    const extensible = items.find(
+      (item) => typeof item.summary === 'string' && item.summary.length < 512,
+    );
+    if (extensible) extensible.summary += 'x';
+    else items.find((item) => !item.summary)!.summary = 'xxxx';
+    const results = native([exact, blocks].map((blocks) => ({ domain: 'projection', blocks })));
+    expect(results[0]).toEqual(projectPresentationJ1(exact));
+    expect(results[0]).toMatchObject({
+      kind: 'set',
+      metrics: { byteCount: MAX_PRESENTATION_J1_BYTES },
+    });
+    expect(results[1]).toEqual(projectPresentationJ1(blocks));
+    expect(results[1]).toMatchObject({
+      kind: 'reject',
+      code: 'capacity',
+      limit: 'bytes',
+      maximum: MAX_PRESENTATION_J1_BYTES,
+      saturatedActual: MAX_PRESENTATION_J1_BYTES + 1,
+      metrics: { byteCount: MAX_PRESENTATION_J1_BYTES + 1 },
+    });
+    expect(results[1]).not.toHaveProperty('j1');
+    expect(results[1]).not.toHaveProperty('digest');
   });
 
   it('matches exact protocol acceptance, normalized values, and rejection reasons', () => {
@@ -270,6 +322,16 @@ describe('native presentation differential parity', () => {
       v.items[0].href = url;
       messages.push(snapshot({ views: [v] }));
     }
+    for (const progress of [
+      null,
+      {},
+      { label: 'Done', value: -0, max: 1 },
+      { label: 'Done', value: 2, max: 1 },
+    ]) {
+      const v = view();
+      v.items[0].progress = progress;
+      messages.push(snapshot({ views: [v] }));
+    }
     const fullViews = Array.from({ length: 64 }, (_, index) => ({
       producer: { key: `p${String(index).padStart(2, '0')}`, label: 'P' },
       items: Array.from({ length: 8 }, (_, item) => ({
@@ -295,6 +357,51 @@ describe('native presentation differential parity', () => {
     results.forEach((value, index) =>
       expect(value, `protocol case ${index}`).toEqual(decodePresentationRequestLine(lines[index])),
     );
+  });
+
+  it('rejects real aggregate overflow and accepts smaller same-revision retries', () => {
+    const second = snapshot({
+      surfaceId: 'surface-b',
+      sessionId: 'session-b',
+      runtimeId: 'runtime-b',
+      pid: 4322,
+      connectionId: 'connection-b',
+      views: heavyViews(8),
+    });
+    const scenarios = [
+      {
+        target,
+        actions: [
+          action(snapshot({ views: heavyViews(64) })),
+          action(snapshot({ views: [view('small')] })),
+        ],
+      },
+      {
+        target,
+        actions: [
+          action(snapshot({ views: heavyViews(48) })),
+          action(second, { socket: 'socket-b' }),
+          action(snapshot({ sourceGeneration: 1, revision: 1, views: heavyViews(56) })),
+          action(snapshot({ sourceGeneration: 1, revision: 1, views: [view('small')] })),
+        ],
+      },
+    ];
+    const results = native(scenarios.map((scenario) => ({ domain: 'presentation', ...scenario })));
+    results.forEach((result, index) =>
+      expect(result).toEqual(legacyPresentation(scenarios[index])),
+    );
+    expect(results[0][0]).toMatchObject({
+      result: { ok: false, reason: 'capacity' },
+      projection: { kind: 'clear' },
+      diagnostics: { sourceCount: 0, nextGeneration: 0 },
+      projectionRevision: 0,
+    });
+    expect(results[0][1].result).toEqual({ ok: true, acceptedGeneration: 1, acceptedRevision: 0 });
+    expect(results[1][0].result.ok).toBe(true);
+    expect(results[1][1].result.ok).toBe(true);
+    expect(results[1][2]).toEqual({ ...results[1][1], result: { ok: false, reason: 'capacity' } });
+    expect(results[1][3].result).toEqual({ ok: true, acceptedGeneration: 1, acceptedRevision: 1 });
+    expect(results[1][3].projection).not.toEqual(results[1][1].projection);
   });
 
   it('matches source ownership, leases, capacities, and deterministic event sequences', () => {

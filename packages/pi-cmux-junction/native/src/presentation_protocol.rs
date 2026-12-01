@@ -1,4 +1,5 @@
 //! The presentation wire contract. All limits are UTF-8 byte limits.
+pub use crate::lifecycle_protocol::{exact_fields, has_control};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
@@ -21,18 +22,8 @@ const COMMON: &[&str] = &[
     "revision",
 ];
 
-pub fn has_control(s: &str) -> bool {
-    s.chars()
-        .any(|c| c <= '\u{1f}' || ('\u{7f}'..='\u{9f}').contains(&c))
-}
-
 pub fn js_whitespace(c: char) -> bool {
     matches!(c, '\u{9}'..='\u{d}' | '\u{20}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-}
-
-pub fn exact_fields(v: &Value, fields: &[&str]) -> bool {
-    v.as_object()
-        .is_some_and(|o| o.len() == fields.len() && fields.iter().all(|k| o.contains_key(*k)))
 }
 
 fn optional_fields(v: &Value, allowed: &[&str], required: &[&str]) -> bool {
@@ -145,10 +136,10 @@ fn normalize_item(v: &Value) -> Option<Value> {
         return None;
     }
     let rows = rows.iter().map(normalize_row).collect::<Option<Vec<_>>>()?;
-    let progress = v
-        .get("progress")
-        .map(normalize_progress)
-        .transpose_option()?;
+    let progress = match v.get("progress") {
+        None => None,
+        Some(value) => Some(normalize_progress(value)?),
+    };
     let mut out = Map::new();
     out.insert("key".into(), v["key"].clone());
     out.insert("title".into(), v["title"].clone());
@@ -160,19 +151,6 @@ fn normalize_item(v: &Value) -> Option<Value> {
     out.insert("rows".into(), Value::Array(rows));
     add_optional(&mut out, v, "href");
     Some(Value::Object(out))
-}
-
-trait TransposeOption<T> {
-    fn transpose_option(self) -> Option<Option<T>>;
-}
-impl<T> TransposeOption<T> for Option<Option<T>> {
-    fn transpose_option(self) -> Option<Option<T>> {
-        match self {
-            None => Some(None),
-            Some(Some(v)) => Some(Some(v)),
-            Some(None) => None,
-        }
-    }
 }
 
 pub fn normalize_view(v: &Value) -> Result<Value, String> {
