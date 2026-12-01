@@ -58,6 +58,12 @@ jobs:
       ref: ${{ github.sha }}
       artifact-prefix: structured-return-ci
 
+  remembrancer-native:
+    uses: ./.github/workflows/remembrancer-native.yml
+    with:
+      ref: ${{ github.sha }}
+      artifact-prefix: remembrancer-ci
+
   package-checks:
     needs: changes
     runs-on: ubuntu-latest
@@ -106,12 +112,12 @@ jobs:
         run: pnpm typecheck
 
   package-tests:
-    needs: [changes, structured-return-native, junction-native]
+    needs: [changes, structured-return-native, junction-native, remembrancer-native]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require native target checks
-        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success') || (needs.changes.outputs.junction == 'true' && needs.junction-native.result != 'success')
+        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success') || (needs.changes.outputs.junction == 'true' && needs.junction-native.result != 'success') || needs.remembrancer-native.result != 'success'
         run: exit 1
 
       - name: Checkout
@@ -147,6 +153,11 @@ jobs:
           filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: remembrancer-ci
+          path: packages/pi-remembrancer/native
 
       - name: Run package pack smokes
         env:

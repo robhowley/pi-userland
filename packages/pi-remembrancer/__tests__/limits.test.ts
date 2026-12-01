@@ -11,10 +11,6 @@ import {
   ReviewLimitError,
 } from '../extensions/remembrancer/evidence.js';
 
-vi.mock('node:fs', async (original) => {
-  const fs = await original<typeof import('node:fs')>();
-  return { ...fs, readSync: vi.fn(fs.readSync) };
-});
 const dirs: string[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
@@ -117,33 +113,9 @@ it('propagates aggregate fanout exhaustion with discovery snapshots', () => {
   ).toThrow(ReviewLimitError);
 });
 
-it.each(['append', 'truncate', 'rewrite', 'replace'] as const)(
-  'checks fixed extent during %s',
-  async (mutation) => {
-    const source = fixture();
-    const original = fs.readFileSync(source.file, 'utf8');
-    const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
-    let changed = false;
-    vi.mocked(fs.readSync).mockImplementation((...args: Parameters<typeof fs.readSync>) => {
-      const count = actual.readSync(...args);
-      if (!changed) {
-        changed = true;
-        if (mutation === 'append') fs.appendFileSync(source.file, lines(message('later', 'new')));
-        if (mutation === 'truncate') fs.truncateSync(source.file, 1);
-        if (mutation === 'rewrite') fs.writeFileSync(source.file, original.replace('2026', '2025'));
-        if (mutation === 'replace') {
-          fs.renameSync(source.file, source.file + '.old');
-          fs.writeFileSync(source.file, original);
-        }
-      }
-      return count;
-    });
-    if (mutation === 'append')
-      expect([...readSession(source.file).entries.keys()]).toEqual(['old', 'new']);
-    else expect(() => readSession(source.file)).toThrow(/changed|truncated/);
-    vi.mocked(fs.readSync).mockImplementation(actual.readSync);
-  },
-);
+// The reader now owns file descriptors in Rust. Deterministic append, truncate,
+// rewrite, replace and prefix-mutation cases live in native/session-reader's
+// filesystem tests, using Rust-only hooks around the same production read loop.
 
 it('reserves unique ordinary fallback paths instead of repeating failed reads', () => {
   const dir = fs.mkdtempSync(join(tmpdir(), 'remembrancer-ordinary-paths-'));
@@ -243,7 +215,12 @@ it('rejects selected text before joining or serializing projected data', () => {
     /text\/metadata limit exceeded/,
   );
   expect(join).not.toHaveBeenCalled();
-  expect(stringify).not.toHaveBeenCalled();
+  expect(stringify).toHaveBeenCalledOnce();
+  expect(stringify.mock.calls[0]?.[0]).toEqual({
+    file: source.file,
+    resolvedFile: source.file,
+    limits: { ...REVIEW_LIMITS, sourceTextBytes: 64 },
+  });
 });
 
 it('computes compact data cost without serializing selected text', () => {
@@ -256,7 +233,12 @@ it('computes compact data cost without serializing selected text', () => {
   expect(() => readSession(source.file, { ...REVIEW_LIMITS, sourceBytes: 64 })).toThrow(
     /text\/metadata limit exceeded/,
   );
-  expect(stringify).not.toHaveBeenCalled();
+  expect(stringify).toHaveBeenCalledOnce();
+  expect(stringify.mock.calls[0]?.[0]).toEqual({
+    file: source.file,
+    resolvedFile: source.file,
+    limits: { ...REVIEW_LIMITS, sourceBytes: 64 },
+  });
 });
 
 it('rejects an oversized raw record before decoding or accumulating it', () => {
@@ -268,7 +250,12 @@ it('rejects an oversized raw record before decoding or accumulating it', () => {
     /raw record limit/,
   );
   expect(concat).not.toHaveBeenCalled();
-  expect(parse).not.toHaveBeenCalled();
+  // Only the small native error crosses into V8, never the oversized raw record.
+  expect(parse).toHaveBeenCalledOnce();
+  expect(parse.mock.results[0]?.value).toEqual({
+    ok: false,
+    error: { category: 'retained-limit', message: 'Session raw record limit exceeded' },
+  });
 });
 
 it.each([

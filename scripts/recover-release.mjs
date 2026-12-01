@@ -132,6 +132,19 @@ export function assembleNativeArtifacts(packageDirectory, artifacts, run = comma
   }
 }
 
+export function assembleRemembrancerArtifacts(packageDirectory, artifacts, run = command) {
+  if (!existsSync(path.join(packageDirectory, 'scripts/verify-native.mjs'))) return;
+  if (!artifacts)
+    throw new Error('Recovery requires tested Remembrancer artifacts from the selected commit.');
+  for (const key of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
+    const destination = path.join(packageDirectory, 'native', key);
+    rmSync(destination, { recursive: true, force: true });
+    cpSync(path.join(artifacts, key), destination, { recursive: true });
+  }
+  run('node', ['scripts/verify-native.mjs', '--all'], packageDirectory);
+  run('node', ['scripts/pack-smoke.mjs'], packageDirectory);
+}
+
 function recoveryStatus({ name, version }, root, run) {
   // A successful versions response proves absence without treating auth/network errors
   // (including ambiguous package-level E404s) as permission to publish.
@@ -164,6 +177,28 @@ function recoveryStatus({ name, version }, root, run) {
 
 export function planRecovery(input, root, run = command, log = console.log) {
   const releases = selectReleases(input, root, run);
+  const remembrancer = releases.find((r) => r.packagePath === 'packages/pi-remembrancer');
+  let remembrancer_ref = '';
+  if (remembrancer) {
+    try {
+      if (
+        !recoveryStatus(remembrancer, root, run) &&
+        run(
+          'git',
+          [
+            'ls-tree',
+            '--name-only',
+            remembrancer.commit,
+            `${remembrancer.packagePath}/scripts/verify-native.mjs`,
+          ],
+          root,
+        )
+      )
+        remembrancer_ref = remembrancer.commit;
+    } catch (error) {
+      log(`${remembrancer.tag}: FAILED (${error.message})`);
+    }
+  }
   const refs = { native_ref: '', junction_ref: '' };
   for (const [component, output, script] of [
     ['pi-structured-return', 'native_ref', 'native-artifacts.mjs'],
@@ -190,7 +225,7 @@ export function planRecovery(input, root, run = command, log = console.log) {
       refs[output] = native.commit;
     }
   }
-  return { releases, ...refs };
+  return { releases, ...refs, ...(remembrancer ? { remembrancer_ref } : {}) };
 }
 
 export function recover(input, root, run = command, log = console.log) {
@@ -227,6 +262,8 @@ export function recover(input, root, run = command, log = console.log) {
           '!./packages/pi-structured-return',
           '--filter',
           '!./packages/pi-cmux-junction',
+          '--filter',
+          '!./packages/pi-remembrancer',
           '--if-present',
           'build',
         ],
@@ -243,6 +280,13 @@ export function recover(input, root, run = command, log = console.log) {
         assembleNativeArtifacts(
           path.join(checkout, packagePath),
           process.env.JUNCTION_RELEASE_ARTIFACTS,
+          run,
+        );
+      }
+      if (packagePath === 'packages/pi-remembrancer') {
+        assembleRemembrancerArtifacts(
+          path.join(checkout, packagePath),
+          process.env.REMEMBRANCER_RELEASE_ARTIFACTS,
           run,
         );
       }

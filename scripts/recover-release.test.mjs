@@ -15,6 +15,7 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   assembleNativeArtifacts,
+  assembleRemembrancerArtifacts,
   command,
   recover,
   planRecovery,
@@ -330,6 +331,8 @@ test('publication failure does not prevent later selections; uses exact resolved
         '!./packages/pi-structured-return',
         '--filter',
         '!./packages/pi-cmux-junction',
+        '--filter',
+        '!./packages/pi-remembrancer',
         '--if-present',
         'build',
       ],
@@ -342,6 +345,8 @@ test('publication failure does not prevent later selections; uses exact resolved
         '!./packages/pi-structured-return',
         '--filter',
         '!./packages/pi-cmux-junction',
+        '--filter',
+        '!./packages/pi-remembrancer',
         '--if-present',
         'build',
       ],
@@ -757,5 +762,56 @@ test('historical recovery omits native work, but probe failures fail selection',
         () => {},
       ),
     /git probe failed/,
+  );
+});
+
+test('Remembrancer recovery assembles all four tested assets and verifies before smoke', (t) => {
+  const { root, write } = fixture(t);
+  const directory = path.join(root, 'packages/pi-remembrancer');
+  const artifacts = path.join(root, 'artifacts');
+  write('packages/pi-remembrancer/scripts/verify-native.mjs', {});
+  assert.throws(() => assembleRemembrancerArtifacts(directory, ''), /requires tested Remembrancer/);
+  for (const key of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
+    write(`artifacts/${key}/build.json`, { key });
+    write(`artifacts/${key}/session-reader.node`, key);
+  }
+  const calls = [];
+  assembleRemembrancerArtifacts(directory, artifacts, (file, args, cwd) =>
+    calls.push({ file, args, cwd }),
+  );
+  assert.deepEqual(
+    calls.map((c) => c.args),
+    [['scripts/verify-native.mjs', '--all'], ['scripts/pack-smoke.mjs']],
+  );
+  assert.ok(calls.every((c) => c.file === 'node' && c.cwd === directory));
+  for (const key of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
+    assert.equal(
+      JSON.parse(readFileSync(path.join(directory, 'native', key, 'build.json'))).key,
+      key,
+    );
+  }
+});
+
+test('Remembrancer recovery selects immutable source and skips already published versions', (t) => {
+  const { root, write, git } = fixture(t);
+  write('.github/release-please-config.json', { packages: { 'packages/pi-remembrancer': {} } });
+  write('packages/pi-remembrancer/package.json', {
+    name: '@robhowley/pi-remembrancer',
+    version: '1.0.0',
+  });
+  write('packages/pi-remembrancer/scripts/verify-native.mjs', {});
+  git('add', '.');
+  git('commit', '-qm', 'native remembrancer');
+  const commit = git('rev-parse', 'HEAD');
+  const tag = 'pi-remembrancer-v1.0.0';
+  git('tag', tag);
+  const mock = mockCommands(root);
+  assert.equal(planRecovery(tag, root, mock.run, () => {}).remembrancer_ref, commit);
+  const published = mockCommands(root, { view: () => '["1.0.0"]' });
+  assert.equal(planRecovery(tag, root, published.run, () => {}).remembrancer_ref, '');
+  assert.match(workflowJob('remembrancer-native'), /needs.release.outputs.remembrancer_ref/);
+  assert.match(
+    workflowJob('recover-remembrancer-native'),
+    /needs.recover-select.outputs.remembrancer_ref/,
   );
 });

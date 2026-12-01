@@ -1,0 +1,142 @@
+name: Remembrancer native artifacts
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      artifact-prefix:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            key: darwin-x64
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            key: darwin-arm64
+            target: aarch64-apple-darwin
+          - runner: ubuntu-24.04
+            key: linux-x64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            key: linux-arm64
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - run: pnpm install --frozen-lockfile
+      - name: Install pinned Linux cross-linker
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.15.2
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --version 0.24.1 --locked
+      - name: Build locked source on target host
+        working-directory: packages/pi-remembrancer
+        env:
+          NATIVE_KEY: ${{ matrix.key }}
+        run: |
+          node --input-type=module -e "if(process.platform+'-'+process.arch!==process.env.NATIVE_KEY) throw Error('wrong target host')"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            node scripts/build-native.mjs --target ${{ matrix.target }}.2.28 --zigbuild
+          else
+            node scripts/build-native.mjs --target ${{ matrix.target }}
+          fi
+          node scripts/verify-native.mjs
+      - name: Check Linux runtime symbol floor
+        if: runner.os == 'Linux'
+        working-directory: packages/pi-remembrancer
+        env:
+          NATIVE_KEY: ${{ matrix.key }}
+        run: |
+          readelf --version-info "native/$NATIVE_KEY/session-reader.node" > "$RUNNER_TEMP/reader-symbols.txt"
+          python3 - "$RUNNER_TEMP/reader-symbols.txt" <<'PY'
+          import re, sys
+          versions = [tuple(map(int, v.split('.'))) for v in re.findall(r'GLIBC_([0-9.]+)', open(sys.argv[1]).read())]
+          assert versions and max(versions) <= (2, 28), versions
+          PY
+      - name: Rust tests including filesystem mutation proofs
+        working-directory: packages/pi-remembrancer
+        run: |
+          cargo fmt --manifest-path native/session-reader/Cargo.toml -- --check
+          cargo test --locked --no-default-features --manifest-path native/session-reader/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path native/session-reader/Cargo.toml -- -D warnings
+      - name: TypeScript differential and regression tests
+        working-directory: packages/pi-remembrancer
+        run: pnpm test --maxWorkers=1 --minWorkers=1
+      - name: Packed relocated consumer
+        working-directory: packages/pi-remembrancer
+        run: node scripts/pack-smoke.mjs --host
+      - name: Packed runtime on glibc 2.28 (native architecture)
+        if: runner.os == 'Linux'
+        working-directory: packages/pi-remembrancer
+        run: node scripts/pack-smoke.mjs --host --glibc-228
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}-${{ matrix.key }}
+          path: |
+            packages/pi-remembrancer/native/${{ matrix.key }}/session-reader.node
+            packages/pi-remembrancer/native/${{ matrix.key }}/build.json
+          if-no-files-found: error
+
+  assemble:
+    needs: native
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.artifact-prefix }}-*
+          path: native-downloads
+      - name: Assemble and verify all targets
+        run: |
+          for key in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
+            mkdir -p packages/pi-remembrancer/native/$key
+            cp native-downloads/${{ inputs.artifact-prefix }}-$key/* packages/pi-remembrancer/native/$key/
+          done
+          cd packages/pi-remembrancer
+          node scripts/verify-native.mjs --all
+          node scripts/pack-smoke.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}
+          path: |
+            packages/pi-remembrancer/native/*/session-reader.node
+            packages/pi-remembrancer/native/*/build.json
+          if-no-files-found: error
