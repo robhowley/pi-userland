@@ -25,18 +25,25 @@ are cached under `$XDG_CACHE_HOME/pi-junction-notices` (default `~/.cache`). Del
 that directory to repeat the download. No extracted cached source is trusted.
 Network access is needed on a cold cache, not during package installation.
 
-`--check` regenerates in memory and fails on any difference, including package
-versions, manifest/lock hashes, compiler commit, source notices and notice hashes.
-CI runs it with the same compiler as the native build. Each notice-file mapping
-records its original SHA-256. Repeated texts share a body only when their words
+`--check` regenerates in memory and fails on any difference, including third-party
+versions, sources, checksums, inventory, compiler commit, source notices and notice
+hashes. The locked third-party inventory fingerprint hashes sorted lines of
+`name`, `version`, `source` and `checksum`, separated by tabs and ending in a newline.
+It excludes the coordinator's own version, so Release Please can bump npm and
+Cargo versions without regenerating third-party attribution. CI checks existing
+notices with the same compiler as the native build; it does not rewrite them.
+Each notice-file mapping records its original SHA-256. Repeated texts share a body only when their words
 and punctuation match, ignoring whitespace. Explicit Apache and MIT boundaries
 allow copyrights, appendices and exceptions to remain separately mapped in source
 order. Every split is checked against the original non-whitespace text.
 
 Build metadata records the actual `rustc --version` and notice-file digest.
-Package verification rejects changed manifests/locks, changed notices and compiler
-mismatches without requiring Rust on the consumer's PATH. A source build with a
-different compiler remains possible, but its attribution must be regenerated
+Notice validation checks the locked external inventory without requiring Rust on
+the consumer's PATH. Separately, binary verification still rejects any changed
+manifest/lock or native source, changed notices, own-version changes and compiler
+mismatches. A version-only release therefore requires rebuilt binaries, not new
+attribution. A source build with a different compiler remains possible, but its
+attribution must be regenerated
 before package verification succeeds. Packed-consumer smoke checks require both
 the notices and these regeneration instructions in the npm archive.
 

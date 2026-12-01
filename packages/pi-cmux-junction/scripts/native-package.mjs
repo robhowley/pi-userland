@@ -54,16 +54,51 @@ export function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+export function inventoryDigest(lock) {
+  // Cargo-generated lockfiles use one-line strings for these identity fields.
+  // Reject unsupported forms rather than silently dropping an external component.
+  const packages = lock.split(/^\[\[package\]\]\s*$/m).slice(1);
+  if (!packages.length) throw new Error('Cargo.lock has no package inventory.');
+  const entries = packages.flatMap((block) => {
+    const field = (key) => {
+      const lines = block.split('\n').filter((line) => line.startsWith(`${key} =`));
+      if (!lines.length) return undefined;
+      const match = lines[0].match(new RegExp(`^${key} = ("[^"\\\\]*")(?:\\s+#.*)?$`));
+      if (lines.length !== 1 || !match) {
+        throw new Error(`Unsupported Cargo.lock ${key} field.`);
+      }
+      return JSON.parse(match[1]);
+    };
+    const name = field('name');
+    const version = field('version');
+    const source = field('source');
+    if (!name || !version) throw new Error('Cargo.lock package has no identity.');
+    if (!source) {
+      if (name !== binaryName) throw new Error(`Unreviewed local dependency: ${name}`);
+      return [];
+    }
+    const checksum = field('checksum');
+    if (
+      source !== 'registry+https://github.com/rust-lang/crates.io-index' ||
+      !/^[a-f0-9]{64}$/.test(checksum ?? '')
+    ) {
+      throw new Error(`Unreviewed dependency source or checksum: ${name}`);
+    }
+    return [`${name}\t${version}\t${source}\t${checksum}\n`];
+  });
+  return sha256(entries.sort().join(''));
+}
+
 export async function noticeMetadata() {
   const bytes = await readFile(join(packageRoot, 'THIRD_PARTY_LICENSES.txt'));
   const text = bytes.toString('utf8');
   const rustc = text.match(/^Rust release: (.+)$/m)?.[1];
   if (!rustc) throw new Error('Native notices have no Rust compiler provenance.');
-  for (const name of ['Cargo.lock', 'Cargo.toml']) {
-    const digest = sha256(await readFile(join(packageRoot, 'native', name)));
-    if (!text.includes(`${name} SHA-256: ${digest}\n`)) {
-      throw new Error(`Native notices are stale for ${name}. Regenerate attribution.`);
-    }
+  const digest = inventoryDigest(await readFile(join(packageRoot, 'native/Cargo.lock'), 'utf8'));
+  if (!text.includes(`Locked third-party inventory SHA-256: ${digest}\n`)) {
+    throw new Error(
+      'Native notices are stale for locked third-party inventory. Regenerate attribution.',
+    );
   }
   return { rustc, noticesSha256: sha256(bytes) };
 }

@@ -11,6 +11,12 @@ let digest: string;
 const target = 'aarch64-apple-darwin';
 let binary: string;
 let metadata: string;
+const external = `[[package]]
+name = "example"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "${'a'.repeat(64)}"
+`;
 
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'junction-package-contract-'));
@@ -27,21 +33,14 @@ beforeEach(async () => {
   );
   await writeFile(
     join(root, 'native/Cargo.lock'),
-    'name = "pi-junction-coordinator"\nversion = "1.2.3"\n',
+    `[[package]]\nname = "pi-junction-coordinator"\nversion = "1.2.3" # x-release-please-version\n\n${external}`,
   );
   await writeFile(join(root, 'native/src/main.rs'), 'fn main() {}\n');
   artifacts = await import(pathToFileURL(join(root, 'scripts/native-package.mjs')).href);
   digest = await artifacts.sourceDigest();
   await writeFile(
     join(root, 'THIRD_PARTY_LICENSES.txt'),
-    `Rust release: 1.88.0 (6b00bc388 2025-06-23)\n${(
-      await Promise.all(
-        ['Cargo.lock', 'Cargo.toml'].map(
-          async (name) =>
-            `${name} SHA-256: ${artifacts.sha256(await readFile(join(root, 'native', name)))}\n`,
-        ),
-      )
-    ).join('')}`,
+    `Rust release: 1.88.0 (6b00bc388 2025-06-23)\nLocked third-party inventory SHA-256: ${artifacts.inventoryDigest(await readFile(join(root, 'native/Cargo.lock'), 'utf8'))}\n`,
   );
   // Synthetic headers exercise verifier predicates, never run as an executable.
   const bytes = Buffer.alloc(32);
@@ -91,13 +90,50 @@ it('rejects changed notices even when source and binary digests still match', as
   await expect(artifacts.verifyTarget(target, digest)).rejects.toThrow('stale');
 });
 
-it.each(['Cargo.lock', 'Cargo.toml'])('rejects notices for stale %s inputs', async (name) => {
-  await writeFile(
-    join(root, 'native', name),
-    `${await readFile(join(root, 'native', name), 'utf8')}\n`,
-  );
+it.each([
+  ['version', external.replace('1.0.0', '1.0.1')],
+  ['checksum', external.replace('a'.repeat(64), 'b'.repeat(64))],
+  ['removed component', ''],
+  ['added component', external + external.replace('example', 'another')],
+])('rejects notices for changed third-party %s', async (_label, replacement) => {
+  const path = join(root, 'native/Cargo.lock');
+  await writeFile(path, (await readFile(path, 'utf8')).replace(external, replacement));
+  await expect(artifacts.noticeMetadata()).rejects.toThrow('stale');
+});
+
+it.each([
+  external.replace(
+    'registry+https://github.com/rust-lang/crates.io-index',
+    'git+https://example.com',
+  ),
+  external.replace(/^source = .+\n/m, ''),
+  external.replace(/^checksum = .+\n/m, ''),
+])('rejects unreviewed dependency sources or missing checksums', (entry) => {
+  expect(() => artifacts.inventoryDigest(entry)).toThrow('Unreviewed');
+});
+
+it.each(['Cargo.lock', 'Cargo.toml'])(
+  'still invalidates binary metadata after %s changes',
+  async (name) => {
+    const path = join(root, 'native', name);
+    await writeFile(path, `${await readFile(path, 'utf8')}\n`);
+    await expect(artifacts.noticeMetadata()).resolves.toBeDefined();
+    await expect(artifacts.verifyTarget(target, await artifacts.sourceDigest())).rejects.toThrow(
+      'stale',
+    );
+  },
+);
+
+it('preserves notices across a release-please version bump but requires rebuilt binaries', async () => {
+  const notices = await artifacts.noticeMetadata();
+  for (const name of ['package.json', 'native/Cargo.toml', 'native/Cargo.lock']) {
+    const path = join(root, name);
+    await writeFile(path, (await readFile(path, 'utf8')).replace('1.2.3', '1.3.0'));
+  }
+  await expect(artifacts.packageVersion()).resolves.toBe('1.3.0');
+  await expect(artifacts.noticeMetadata()).resolves.toEqual(notices);
   await expect(artifacts.verifyTarget(target, await artifacts.sourceDigest())).rejects.toThrow(
-    `notices are stale for ${name}`,
+    'stale',
   );
 });
 
