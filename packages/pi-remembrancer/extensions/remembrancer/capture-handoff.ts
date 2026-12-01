@@ -128,7 +128,8 @@ async function claimPublication(inbox: string, id: string) {
   const worker = new Worker(new URL('./capture-publication-lock.mjs', import.meta.url), {
     workerData: join(inbox, '.publication-lock.sqlite'),
     // Do not inherit a foreground loader or command-line evaluation.
-    execArgv: [],
+    // Keep node:sqlite's experimental warning out of the TUI, only in this worker.
+    execArgv: ['--disable-warning=ExperimentalWarning'],
   });
   let failure: CaptureHandoffError | undefined;
   let acquired = false;
