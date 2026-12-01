@@ -77,7 +77,7 @@ TypeScript improvements have separate backlog tickets.
 ## Build and verify from source
 
 From `packages/pi-remembrancer`, with Rust/Cargo 1.94.0 and the platform's native
-linker installed (`rustup component add rust-docs` is also required):
+linker installed:
 
 ```shell
 npm run build:native
@@ -109,14 +109,13 @@ Release Please and recovery build artifacts from each release tag's immutable
 commit, then assemble all four tested targets before publishing. Binaries and
 build manifests are generated and gitignored. Archive binaries are not used.
 
-License reports are also generated and gitignored. Builds copy the pinned Rust
-1.94.0 standard-library report and accompanying license texts from that toolchain,
-and collect every locked crate's notices (including assembly source headers).
-The five napi crates omit their repository license from their archives; its exact
-upstream text is retained under `native/licenses/`, with version and VCS-commit
-checks in the generator. Reports and lockfile coverage travel with the native
-artifacts, so release and recovery verification need no Rust installation or
-crate cache. Each binary manifest binds the transported reports' provenance hash.
+Third-party notices are checked in and bundled as `native/THIRD_PARTY_LICENSES.txt`
+and `native/RUST_LIBRARY_LICENSES.html`. They cover the locked crates (including
+napi's upstream license and assembly source attributions) and the Rust 1.94.0
+standard-library report with accompanying license texts. Review and update these
+documents when dependencies or the Rust toolchain change. Builds do not regenerate
+them; release and recovery use the notices from the selected release commit.
+
 Linux CI uses cargo-zigbuild 0.24.1 and Zig 0.15.2 with the `.2.28` target
 suffix, checks required GLIBC symbols are at most 2.28, and runs the relocated
 packed consumer in AlmaLinux 8 (asserting glibc 2.28) on both native Linux

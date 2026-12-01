@@ -141,9 +141,6 @@ export function assembleRemembrancerArtifacts(packageDirectory, artifacts, run =
     rmSync(destination, { recursive: true, force: true });
     cpSync(path.join(artifacts, key), destination, { recursive: true });
   }
-  for (const file of ['THIRD_PARTY_LICENSES.txt', 'RUST_LIBRARY_LICENSES.html', 'licenses.json']) {
-    cpSync(path.join(artifacts, file), path.join(packageDirectory, 'native', file));
-  }
   // The smoke runs npm pack (including prepack) and verifies the extracted package.
   run('node', ['scripts/pack-smoke.mjs'], packageDirectory);
 }

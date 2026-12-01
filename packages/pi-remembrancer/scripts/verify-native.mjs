@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { verifyNotices } from './native-licenses.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -15,10 +14,8 @@ export function sourceDigest(directory = packageDirectory) {
     'native/session-reader/Cargo.toml',
     'native/session-reader/Cargo.lock',
     'native/session-reader/build.rs',
-    'native/licenses/napi-rs-LICENSE',
     'scripts/build-native.mjs',
     'scripts/verify-native.mjs',
-    'scripts/native-licenses.mjs',
   ];
   function visit(relative) {
     for (const entry of readdirSync(path.join(directory, relative), { withFileTypes: true })) {
@@ -39,7 +36,6 @@ export function sourceDigest(directory = packageDirectory) {
 }
 
 export function verifyNative(platforms, directory = packageDirectory) {
-  const licensesSha256 = verifyNotices(directory);
   const source = sourceDigest(directory);
   for (const platform of platforms) {
     const manifest = JSON.parse(
@@ -50,7 +46,6 @@ export function verifyNative(platforms, directory = packageDirectory) {
     const entry = manifest.builds[platform];
     assert.ok(entry, `Missing ${platform} native build; run npm run build:native`);
     assert.equal(entry.file, `native/${platform}/session-reader.node`);
-    assert.equal(entry.licensesSha256, licensesSha256, `${platform} license provenance mismatch`);
     assert.equal(
       entry.sourceSha256,
       source,

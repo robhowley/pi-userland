@@ -2,6 +2,3 @@
 /native/*/session-reader.node
 /native/*/build.json
 /native/manifest.json
-/native/RUST_LIBRARY_LICENSES.html
-/native/THIRD_PARTY_LICENSES.txt
-/native/licenses.json

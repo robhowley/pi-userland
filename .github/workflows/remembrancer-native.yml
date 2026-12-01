@@ -47,7 +47,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.94.0
         with:
           targets: ${{ matrix.target }}
-          components: rustfmt, clippy, rust-docs
+          components: rustfmt, clippy
       - run: pnpm install --frozen-lockfile
       - name: Install pinned Linux cross-linker
         if: runner.os == 'Linux'
@@ -88,7 +88,7 @@ jobs:
       - name: TypeScript differential and regression tests
         working-directory: packages/pi-remembrancer
         run: |
-          node --test scripts/native-licenses.test.mjs
+          node --test scripts/native-build.test.mjs
           pnpm test --maxWorkers=1 --minWorkers=1
       - name: Packed relocated consumer
         working-directory: packages/pi-remembrancer
@@ -103,9 +103,6 @@ jobs:
           path: |
             packages/pi-remembrancer/native/${{ matrix.key }}/session-reader.node
             packages/pi-remembrancer/native/${{ matrix.key }}/build.json
-            packages/pi-remembrancer/native/THIRD_PARTY_LICENSES.txt
-            packages/pi-remembrancer/native/RUST_LIBRARY_LICENSES.html
-            packages/pi-remembrancer/native/licenses.json
           if-no-files-found: error
 
   assemble:
@@ -132,10 +129,7 @@ jobs:
         run: |
           for key in darwin-arm64 darwin-x64 linux-arm64 linux-x64; do
             mkdir -p packages/pi-remembrancer/native/$key
-            cp native-downloads/${{ inputs.artifact-prefix }}-$key/$key/* packages/pi-remembrancer/native/$key/
-            cp native-downloads/${{ inputs.artifact-prefix }}-$key/THIRD_PARTY_LICENSES.txt packages/pi-remembrancer/native/
-            cp native-downloads/${{ inputs.artifact-prefix }}-$key/RUST_LIBRARY_LICENSES.html packages/pi-remembrancer/native/
-            cp native-downloads/${{ inputs.artifact-prefix }}-$key/licenses.json packages/pi-remembrancer/native/
+            cp native-downloads/${{ inputs.artifact-prefix }}-$key/* packages/pi-remembrancer/native/$key/
           done
           cd packages/pi-remembrancer
           node scripts/pack-smoke.mjs
@@ -145,7 +139,4 @@ jobs:
           path: |
             packages/pi-remembrancer/native/*/session-reader.node
             packages/pi-remembrancer/native/*/build.json
-            packages/pi-remembrancer/native/THIRD_PARTY_LICENSES.txt
-            packages/pi-remembrancer/native/RUST_LIBRARY_LICENSES.html
-            packages/pi-remembrancer/native/licenses.json
           if-no-files-found: error

@@ -97,9 +97,6 @@ try {
     ...platforms.map((platform) => `native/${platform}/build.json`),
     'native/THIRD_PARTY_LICENSES.txt',
     'native/RUST_LIBRARY_LICENSES.html',
-    'native/licenses.json',
-    'native/licenses/napi-rs-LICENSE',
-    'scripts/native-licenses.mjs',
     'native/session-reader/Cargo.toml',
     'native/session-reader/Cargo.lock',
     'native/session-reader/build.rs',
@@ -125,6 +122,13 @@ try {
   execFileSync('tar', ['-xzf', tarball, '-C', temporary]);
   const installed = path.join(temporary, 'package');
   assert.deepEqual(new Set(filesIn(installed)), packedFiles);
+  for (const file of ['native/THIRD_PARTY_LICENSES.txt', 'native/RUST_LIBRARY_LICENSES.html']) {
+    assert.deepEqual(
+      readFileSync(path.join(installed, file)),
+      readFileSync(path.join(packageRoot, file)),
+      `Packed notices differ from checked-in source: ${file}`,
+    );
+  }
   const developmentPaths = [packageRoot, path.resolve(packageRoot, '../..')].flatMap((file) => [
     file,
     file.replaceAll('\\', '/'),

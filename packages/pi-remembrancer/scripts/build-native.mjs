@@ -1,9 +1,9 @@
+import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
-import { checkToolchain, generateNotices } from './native-licenses.mjs';
 import { packageDirectory, sourceDigest, verifyNative } from './verify-native.mjs';
 
 function run(command, args, capture = false, env = process.env) {
@@ -30,7 +30,16 @@ try {
     else throw new Error('Usage: npm run build:native -- [--target <Rust target>] [--zigbuild]');
   }
   const version = run(process.env.RUSTC || 'rustc', ['-vV'], true);
-  checkToolchain(version);
+  assert.equal(
+    /^release: (.+)$/m.exec(version)?.[1],
+    '1.94.0',
+    'Native builds require Rust 1.94.0',
+  );
+  assert.equal(
+    /^commit-hash: (.+)$/m.exec(version)?.[1],
+    '4a4ef493e3a1488c6e321570238084b38948f6db',
+    'Unexpected Rust toolchain commit',
+  );
   if (!target) {
     target = /^host: (.+)$/m.exec(version)?.[1];
     if (!target) throw new Error('Cannot determine the Rust host target');
@@ -55,12 +64,6 @@ try {
       ['metadata', '--locked', '--format-version', '1', '--manifest-path', manifestPath],
       true,
     ),
-  );
-  const licensesSha256 = generateNotices(
-    packageDirectory,
-    metadata,
-    run(process.env.RUSTC || 'rustc', ['--print', 'sysroot'], true).trim(),
-    version,
   );
   const crate = metadata.packages.find((item) => item.manifest_path === manifestPath);
   const library = crate?.targets.find((item) => item.kind.includes('cdylib'));
@@ -119,7 +122,6 @@ try {
     target,
     sha256: createHash('sha256').update(readFileSync(destination)).digest('hex'),
     sourceSha256: expectedSource,
-    licensesSha256,
   };
   manifest.builds = Object.fromEntries(
     Object.entries(manifest.builds).sort(([a], [b]) => a.localeCompare(b)),

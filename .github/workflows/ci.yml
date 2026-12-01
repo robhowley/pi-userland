@@ -89,8 +89,6 @@ jobs:
 
       # Structured Return explicitly uses +1.88.0; Remembrancer needs the default below.
       - uses: dtolnay/rust-toolchain@1.94.0
-        with:
-          components: rust-docs
 
       - name: Install static Linux linker
         if: needs.changes.outputs.native == 'true'
