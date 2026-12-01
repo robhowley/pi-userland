@@ -1,7 +1,7 @@
 {
   "name": "@robhowley/pi-structured-return",
   "version": "2.0.0",
-  "description": "Turn noisy CLI output into compact structured results (fewer tokens), full logs preserved.",
+  "description": "Turn noisy CLI output into compact structured results (up to 95% fewer tokens), preserving diagnostics and full logs.",
   "type": "module",
   "files": [
     "extensions",

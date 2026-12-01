@@ -1,6 +1,6 @@
 # pi-structured-return
 
-A Rust-powered [Pi](https://pi.dev/) extension that cuts token costs with compact command results and preserves full logs. Adds the `structured_return` tool.
+A Rust-powered [Pi](https://pi.dev/) extension that cuts command-output tokens by up to 95% while preserving diagnostics and full logs. Adds the `structured_return` tool.
 
 A failing test run, before and after:
 
