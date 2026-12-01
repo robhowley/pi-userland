@@ -546,8 +546,12 @@ async function wait(ids: string[], timeoutMs?: number, signal?: AbortSignal) {
 function activeCount(conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => boolean): number {
   let active = 0;
   for (const file of readdirSync(locksDir)) {
-    const state = lockedRun(join(locksDir, file));
-    if (!state || !ownsSession(state)) continue;
+    const path = join(locksDir, file);
+    const state = lockedRun(path);
+    if (!state || !ownsSession(state)) {
+      rmSync(path, { force: true });
+      continue;
+    }
     if (conflicts?.(state))
       throw new Error(`Session ${state.sessionId} is already running (${state.runId})`);
     active++;
