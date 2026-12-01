@@ -73,8 +73,6 @@ Full logs remain on disk for the agent and humans to inspect. Run `/sr-stats` to
 
 See the shipped skill's [command recipes](skills/structured-return/SKILL.md#command-recipes) for supported output formats and built-in `parseAs` IDs, and [JUnit reports](skills/structured-return/SKILL.md#junit-reports) for report-file commands and `artifactPaths`.
 
-An explicit built-in `parseAs` takes precedence. Otherwise, the first matching command/flag detection rule selects a parser; if none matches, `tail-fallback` applies. Detection does not rewrite commands or enable machine-readable output. Use the recipes' explicit IDs when in doubt; Minitest requires `parseAs: "minitest-text"`.
-
 ## Token reduction
 
 Measured with `cl100k_base` (tiktoken). All benchmarks use tiny fixtures — reduction grows with real-world output.
