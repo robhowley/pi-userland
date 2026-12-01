@@ -61,11 +61,34 @@ export function readNativeSession(
       typeof value === 'number' && !Number.isFinite(value) ? String(value) : value,
     ]),
   );
-  const request = JSON.stringify({
-    file,
-    resolvedFile: resolve(file),
-    ...(prefix === undefined ? {} : { prefix }),
-    limits: encodedLimits,
-  });
-  return JSON.parse(reader().readSession(request)) as NativeSessionResult;
+  // Coerce the JSON snapshot, not caller objects: the existing transport runs
+  // getters/toJSON once, ignores valueOf, and rejects BigInt before native code.
+  const request = JSON.parse(
+    JSON.stringify({
+      file,
+      resolvedFile: resolve(file),
+      ...(prefix === undefined ? {} : { prefix }),
+      limits: encodedLimits,
+    }),
+  );
+  const transported = request.limits;
+  if (transported && typeof transported === 'object' && !Array.isArray(transported)) {
+    for (const name of [
+      'recordBytes',
+      'sourceEntries',
+      'sourceBytes',
+      'sourceTextBytes',
+      'sourceBranches',
+      'sourceBranchEntries',
+    ]) {
+      let value = Number.NaN;
+      try {
+        value = Number(transported[name]);
+      } catch {
+        // JSON objects with non-callable toString/valueOf still disable limits.
+      }
+      transported[name] = Number.isFinite(value) ? value : String(value);
+    }
+  }
+  return JSON.parse(reader().readSession(JSON.stringify(request))) as NativeSessionResult;
 }

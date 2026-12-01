@@ -1,5 +1,17 @@
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { sourceDigest, verifyNative } from './verify-native.mjs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, URL } from 'node:url';
@@ -21,33 +33,94 @@ function fixture(t) {
   return directory;
 }
 
-test('toolchain release and commit must both match, including explicit-target builds', () => {
+test('toolchain release and commit must both match', () => {
   const version = `release: 1.94.0\ncommit-hash: ${rustCommit}\n`;
   checkToolchain(version);
   assert.throws(() => checkToolchain(version.replace('1.94.0', '1.100.1')), /require Rust/);
   assert.throws(() => checkToolchain(version.replace(rustCommit, 'wrong')), /commit/);
-  const build = readFileSync(new URL('./build-native.mjs', import.meta.url), 'utf8');
-  assert.ok(build.indexOf('checkToolchain(version)') < build.indexOf('if (!target)'));
 });
 
-test('shared CI builds retain both native compiler pins with Remembrancer as default', () => {
-  const workflow = readFileSync(
-    new URL('../../../.github/workflows/ci.yml', import.meta.url),
-    'utf8',
+test('explicit-target builds reject a wrong toolchain before invoking cargo', (t) => {
+  const directory = fixture(t);
+  const rustc = path.join(directory, 'rustc');
+  const cargo = path.join(directory, 'cargo');
+  const marker = path.join(directory, 'cargo-called');
+  writeFileSync(
+    cargo,
+    `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'called');\nprocess.exit(1);\n`,
   );
-  for (const name of ['package-checks', 'package-tests']) {
-    const job = workflow.match(
-      new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z-]+:|$(?![\\s\\S]))`, 'm'),
-    )?.[1];
-    assert.ok(job, `Missing job ${name}`);
-    assert.match(job, /rust-toolchain@1\.88\.0\n\s+with:\n\s+targets: x86_64-unknown-linux-musl/);
-    assert.match(job, /rust-toolchain@1\.94\.0\n\s+with:\n\s+components: rust-docs/);
-    assert.ok(job.indexOf('rust-toolchain@1.94.0') > job.indexOf('rust-toolchain@1.88.0'));
-    assert.ok(
-      job.indexOf('rust-toolchain@1.94.0') <
-        job.indexOf("pnpm -r --filter './packages/*' --if-present build"),
+  chmodSync(cargo, 0o755);
+  for (const version of [
+    `release: 1.100.1\ncommit-hash: ${rustCommit}\n`,
+    'release: 1.94.0\ncommit-hash: wrong\n',
+  ]) {
+    writeFileSync(
+      rustc,
+      `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(version)});\n`,
     );
+    chmodSync(rustc, 0o755);
+    const result = spawnSync(
+      process.execPath,
+      [path.join(root, 'scripts/build-native.mjs'), '--target', 'x86_64-unknown-linux-gnu'],
+      {
+        encoding: 'utf8',
+        env: { ...process.env, RUSTC: rustc, CARGO: cargo },
+      },
+    );
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /require Rust|commit/);
+    assert.equal(existsSync(marker), false, 'cargo ran before the toolchain guard');
   }
+});
+
+test('recipe edits invalidate an otherwise verified native artifact', (t) => {
+  const directory = fixture(t);
+  cpSync(path.join(root, 'native/session-reader'), path.join(directory, 'native/session-reader'), {
+    recursive: true,
+    filter: (file) => path.basename(file) !== 'target',
+  });
+  cpSync(path.join(root, 'native/licenses'), path.join(directory, 'native/licenses'), {
+    recursive: true,
+  });
+  mkdirSync(path.join(directory, 'scripts'));
+  for (const name of ['build-native.mjs', 'verify-native.mjs', 'native-licenses.mjs'])
+    cpSync(path.join(root, 'scripts', name), path.join(directory, 'scripts', name));
+  for (const file of noticeFiles)
+    cpSync(path.join(root, 'native', file), path.join(directory, 'native', file));
+  // Use a non-host target so this fixture verifies provenance without loading fake bytes.
+  const platform = process.platform === 'darwin' ? 'linux-x64' : 'darwin-arm64';
+  mkdirSync(path.join(directory, 'native', platform), { recursive: true });
+  const binary = Buffer.from('fixture addon');
+  writeFileSync(path.join(directory, 'native', platform, 'session-reader.node'), binary);
+  writeFileSync(
+    path.join(directory, 'native', platform, 'build.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      napiVersion: 9,
+      builds: {
+        [platform]: {
+          file: `native/${platform}/session-reader.node`,
+          sha256: createHash('sha256').update(binary).digest('hex'),
+          sourceSha256: sourceDigest(directory),
+          licensesSha256: verifyNotices(directory),
+        },
+      },
+    }),
+  );
+  verifyNative([platform], directory);
+  for (const name of [
+    'scripts/build-native.mjs',
+    'scripts/verify-native.mjs',
+    'scripts/native-licenses.mjs',
+    'native/licenses/napi-rs-LICENSE',
+  ]) {
+    const file = path.join(directory, name);
+    const original = readFileSync(file);
+    writeFileSync(file, Buffer.concat([original, Buffer.from('\n// recipe edit\n')]));
+    assert.throws(() => verifyNative([platform], directory), /binary is stale/, name);
+    writeFileSync(file, original);
+  }
+  verifyNative([platform], directory);
 });
 
 test('notice mapping retains recursive, extra Unicode, copyright and custom license files', (t) => {

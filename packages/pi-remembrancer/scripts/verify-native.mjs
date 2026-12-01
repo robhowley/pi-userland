@@ -11,20 +11,27 @@ export const packageDirectory = path.resolve(path.dirname(fileURLToPath(import.m
 export const bundledPlatforms = ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64'];
 
 export function sourceDigest(directory = packageDirectory) {
-  const source = path.join(directory, 'native', 'session-reader');
-  const files = ['Cargo.toml', 'Cargo.lock', 'build.rs'];
+  const files = [
+    'native/session-reader/Cargo.toml',
+    'native/session-reader/Cargo.lock',
+    'native/session-reader/build.rs',
+    'native/licenses/napi-rs-LICENSE',
+    'scripts/build-native.mjs',
+    'scripts/verify-native.mjs',
+    'scripts/native-licenses.mjs',
+  ];
   function visit(relative) {
-    for (const entry of readdirSync(path.join(source, relative), { withFileTypes: true })) {
+    for (const entry of readdirSync(path.join(directory, relative), { withFileTypes: true })) {
       const name = `${relative}/${entry.name}`;
       if (entry.isDirectory()) visit(name);
       else if (entry.isFile()) files.push(name);
       else throw new Error(`Unexpected non-regular native source: ${name}`);
     }
   }
-  visit('src');
+  visit('native/session-reader/src');
   const hash = createHash('sha256');
   for (const name of files.sort()) {
-    const bytes = readFileSync(path.join(source, name));
+    const bytes = readFileSync(path.join(directory, name));
     hash.update(`${name}\0${bytes.length}\0`);
     hash.update(bytes);
   }
@@ -47,7 +54,7 @@ export function verifyNative(platforms, directory = packageDirectory) {
     assert.equal(
       entry.sourceSha256,
       source,
-      `${platform} binary is stale; rebuild after source edits`,
+      `${platform} binary is stale; rebuild after source or recipe edits`,
     );
     const binary = readFileSync(path.join(directory, entry.file));
     assert.equal(

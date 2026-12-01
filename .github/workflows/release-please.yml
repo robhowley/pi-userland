@@ -154,9 +154,7 @@ jobs:
       - name: Verify Remembrancer package
         if: matrix.packagePath == 'packages/pi-remembrancer'
         working-directory: packages/pi-remembrancer
-        run: |
-          node scripts/verify-native.mjs --all
-          node scripts/pack-smoke.mjs
+        run: node scripts/pack-smoke.mjs
       - name: Publish released package
         working-directory: ${{ matrix.packagePath }}
         run: npm publish

@@ -63,6 +63,7 @@ function mockCommands(root, behavior = {}) {
     if (file === 'npm' && args[0] === 'view') return behavior.view?.(args[1]) ?? '["0.9.0"]';
     if (file === 'npm' && args[0] === 'publish') return behavior.publish?.(cwd) ?? '';
     if (file === 'pnpm') return '';
+    if (file === 'node' && behavior.node) return behavior.node(args, cwd);
     assert.fail(`Unexpected command: ${file} ${args}`);
   };
   const logs = [];
@@ -765,8 +766,15 @@ test('historical recovery omits native work, but probe failures fail selection',
   );
 });
 
-test('Remembrancer recovery assembles all four tested assets and verifies before smoke', (t) => {
-  const { root, write } = fixture(t);
+test('Remembrancer recovery assembles tagged assets before smoke and publication', (t) => {
+  const { root, write, git } = fixture(t);
+  const packagePath = 'packages/pi-remembrancer';
+  write('.github/release-please-config.json', { packages: { [packagePath]: {} } });
+  write(`${packagePath}/package.json`, {
+    name: '@robhowley/pi-remembrancer',
+    version: '1.0.0',
+  });
+  write(`${packagePath}/source.json`, 'A');
   const directory = path.join(root, 'packages/pi-remembrancer');
   const artifacts = path.join(root, 'artifacts');
   write('packages/pi-remembrancer/scripts/verify-native.mjs', {});
@@ -778,49 +786,93 @@ test('Remembrancer recovery assembles all four tested assets and verifies before
   for (const file of ['THIRD_PARTY_LICENSES.txt', 'RUST_LIBRARY_LICENSES.html', 'licenses.json']) {
     write(`artifacts/${file}`, { notice: file });
   }
-  const calls = [];
-  assembleRemembrancerArtifacts(directory, artifacts, (file, args, cwd) =>
-    calls.push({ file, args, cwd }),
-  );
-  assert.deepEqual(
-    calls.map((c) => c.args),
-    [['scripts/verify-native.mjs', '--all'], ['scripts/pack-smoke.mjs']],
-  );
-  assert.ok(calls.every((c) => c.file === 'node' && c.cwd === directory));
-  for (const file of ['THIRD_PARTY_LICENSES.txt', 'RUST_LIBRARY_LICENSES.html', 'licenses.json']) {
-    assert.deepEqual(
-      readFileSync(path.join(directory, 'native', file)),
-      readFileSync(path.join(artifacts, file)),
-    );
-  }
-  for (const key of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
-    assert.equal(
-      JSON.parse(readFileSync(path.join(directory, 'native', key, 'build.json'))).key,
-      key,
-    );
-  }
-});
-
-test('Remembrancer recovery selects immutable source and skips already published versions', (t) => {
-  const { root, write, git } = fixture(t);
-  write('.github/release-please-config.json', { packages: { 'packages/pi-remembrancer': {} } });
-  write('packages/pi-remembrancer/package.json', {
-    name: '@robhowley/pi-remembrancer',
-    version: '1.0.0',
-  });
-  write('packages/pi-remembrancer/scripts/verify-native.mjs', {});
-  git('add', '.');
-  git('commit', '-qm', 'native remembrancer');
+  git('add', '.github', 'packages');
+  git('commit', '-qm', 'native remembrancer A');
   const commit = git('rev-parse', 'HEAD');
   const tag = 'pi-remembrancer-v1.0.0';
   git('tag', tag);
+  write(`${packagePath}/source.json`, 'B');
+  git('add', 'packages');
+  git('commit', '-qm', 'later source B');
+  assert.notEqual(git('rev-parse', 'HEAD'), commit);
+
   const mock = mockCommands(root);
-  assert.equal(planRecovery(tag, root, mock.run, () => {}).remembrancer_ref, commit);
+  const plan = planRecovery(tag, root, mock.run, () => {});
+  assert.equal(plan.remembrancer_ref, commit);
+  assert.equal(plan.releases[0].commit, commit);
+  // Selection has finished, so even a moved tag must not change checkout or artifact refs.
+  git('tag', '-f', tag);
+  const assertAssets = (cwd) => {
+    assert.equal(command('git', ['rev-parse', 'HEAD'], cwd), commit);
+    assert.equal(JSON.parse(readFileSync(path.join(cwd, 'source.json'))), 'A');
+    for (const file of [
+      'THIRD_PARTY_LICENSES.txt',
+      'RUST_LIBRARY_LICENSES.html',
+      'licenses.json',
+    ]) {
+      assert.deepEqual(
+        readFileSync(path.join(cwd, 'native', file)),
+        readFileSync(path.join(artifacts, file)),
+      );
+    }
+    for (const key of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
+      for (const file of ['build.json', 'session-reader.node']) {
+        assert.deepEqual(
+          readFileSync(path.join(cwd, 'native', key, file)),
+          readFileSync(path.join(artifacts, key, file)),
+        );
+      }
+    }
+  };
+  const previousArtifacts = process.env.REMEMBRANCER_RELEASE_ARTIFACTS;
+  t.after(() => {
+    if (previousArtifacts === undefined) delete process.env.REMEMBRANCER_RELEASE_ARTIFACTS;
+    else process.env.REMEMBRANCER_RELEASE_ARTIFACTS = previousArtifacts;
+  });
+  process.env.REMEMBRANCER_RELEASE_ARTIFACTS = artifacts;
+  const events = [];
+  const publisher = mockCommands(root, {
+    node: (args, cwd) => {
+      assert.deepEqual(args, ['scripts/pack-smoke.mjs']);
+      assertAssets(cwd);
+      events.push('smoke');
+    },
+    publish: (cwd) => {
+      assertAssets(cwd);
+      events.push('publish');
+    },
+  });
+  assert.equal(publisher.recover(plan.releases), 0, publisher.logs.join('\n'));
+  assert.deepEqual(events, ['smoke', 'publish']);
+  const checkout = publisher.calls.find(
+    (call) => call.file === 'git' && call.args[0] === 'worktree' && call.args[1] === 'add',
+  );
+  assert.equal(checkout.args.at(-1), commit);
+  assert.ok(
+    publisher.calls
+      .filter((call) => call.file === 'node' || call.args[0] === 'publish')
+      .every((call) => call.cwd === path.join(checkout.args[3], packagePath)),
+  );
+  const broken = mockCommands(root, {
+    node: () => {
+      throw Error('package smoke failed');
+    },
+  });
+  assert.equal(broken.recover(plan.releases), 1);
+  assert.match(broken.logs.at(-1), /package smoke failed/);
+  assert.ok(!broken.calls.some((call) => call.args[0] === 'publish'));
+  assert.equal(git('worktree', 'list', '--porcelain').split('worktree ').length, 2);
+
   const published = mockCommands(root, { view: () => '["1.0.0"]' });
   assert.equal(planRecovery(tag, root, published.run, () => {}).remembrancer_ref, '');
-  assert.match(workflowJob('remembrancer-native'), /needs.release.outputs.remembrancer_ref/);
+  assert.equal(published.recover(plan.releases), 0);
+  assert.ok(published.calls.every((call) => call.file === 'git' || call.args[0] === 'view'));
+  assert.match(
+    workflowJob('remembrancer-native'),
+    /ref: \$\{\{ needs.release.outputs.remembrancer_ref \}\}/,
+  );
   assert.match(
     workflowJob('recover-remembrancer-native'),
-    /needs.recover-select.outputs.remembrancer_ref/,
+    /ref: \$\{\{ needs.recover-select.outputs.remembrancer_ref \}\}/,
   );
 });

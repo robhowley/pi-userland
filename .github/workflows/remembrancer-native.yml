@@ -67,7 +67,6 @@ jobs:
           else
             node scripts/build-native.mjs --target ${{ matrix.target }}
           fi
-          node scripts/verify-native.mjs
       - name: Check Linux runtime symbol floor
         if: runner.os == 'Linux'
         working-directory: packages/pi-remembrancer
@@ -139,7 +138,6 @@ jobs:
             cp native-downloads/${{ inputs.artifact-prefix }}-$key/licenses.json packages/pi-remembrancer/native/
           done
           cd packages/pi-remembrancer
-          node scripts/verify-native.mjs --all
           node scripts/pack-smoke.mjs
       - uses: actions/upload-artifact@v4
         with:

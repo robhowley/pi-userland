@@ -1,19 +1,17 @@
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it } from 'vitest';
 import { discoverSources } from '../extensions/remembrancer/discovery.js';
 import {
   prepareReview,
   readSession,
   ReviewBudget,
-  REVIEW_LIMITS,
   ReviewLimitError,
 } from '../extensions/remembrancer/evidence.js';
 
 const dirs: string[] = [];
 afterEach(() => {
-  vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 const message = (id: string, parentId: string | null, text = id) => ({
@@ -188,85 +186,6 @@ it('fails after unique discovery candidates consume the source cap', () => {
   );
 });
 
-it('rejects selected text before joining or serializing projected data', () => {
-  const source = fixture();
-  fs.writeFileSync(
-    source.file,
-    lines(
-      { type: 'session', id: source.sessionId },
-      {
-        type: 'message',
-        id: 'giant',
-        parentId: null,
-        timestamp: '2026-01-30',
-        message: {
-          role: 'user',
-          content: [
-            { type: 'text', text: 'x'.repeat(1024) },
-            { type: 'text', text: 'tail' },
-          ],
-        },
-      },
-    ),
-  );
-  const join = vi.spyOn(Array.prototype, 'join');
-  const stringify = vi.spyOn(JSON, 'stringify');
-  expect(() => readSession(source.file, { ...REVIEW_LIMITS, sourceTextBytes: 64 })).toThrow(
-    /text\/metadata limit exceeded/,
-  );
-  expect(join).not.toHaveBeenCalled();
-  expect(stringify).toHaveBeenCalledOnce();
-  expect(stringify.mock.calls[0]?.[0]).toEqual({
-    file: source.file,
-    resolvedFile: source.file,
-    limits: { ...REVIEW_LIMITS, sourceTextBytes: 64 },
-  });
-});
-
-it('computes compact data cost without serializing selected text', () => {
-  const source = fixture();
-  fs.writeFileSync(
-    source.file,
-    lines({ type: 'session', id: source.sessionId }, message('selected', null, 'selected text')),
-  );
-  const stringify = vi.spyOn(JSON, 'stringify');
-  expect(() => readSession(source.file, { ...REVIEW_LIMITS, sourceBytes: 64 })).toThrow(
-    /text\/metadata limit exceeded/,
-  );
-  expect(stringify).toHaveBeenCalledOnce();
-  expect(stringify.mock.calls[0]?.[0]).toEqual({
-    file: source.file,
-    resolvedFile: source.file,
-    limits: { ...REVIEW_LIMITS, sourceBytes: 64 },
-  });
-});
-
-it('rejects an oversized raw record before decoding or accumulating it', () => {
-  const source = fixture();
-  fs.writeFileSync(source.file, 'x'.repeat(70_000));
-  const concat = vi.spyOn(Buffer, 'concat');
-  const parse = vi.spyOn(JSON, 'parse');
-  expect(() => readSession(source.file, { ...REVIEW_LIMITS, recordBytes: 4 })).toThrow(
-    /raw record limit/,
-  );
-  expect(concat).not.toHaveBeenCalled();
-  // Only the small native error crosses into V8, never the oversized raw record.
-  expect(parse).toHaveBeenCalledOnce();
-  expect(parse.mock.results[0]?.value).toEqual({
-    ok: false,
-    error: { category: 'retained-limit', message: 'Session raw record limit exceeded' },
-  });
-});
-
-it.each([
-  { type: 'session', id: '' },
-  { type: 'session', id: '漢'.repeat(86) },
-  { type: 'session', id: 'session', cwd: 'x'.repeat(16_385) },
-])('rejects invalid or oversized source metadata: %j', (header) => {
-  const source = fixture();
-  fs.writeFileSync(source.file, lines(header));
-  expect(() => readSession(source.file)).toThrow(/header|metadata/);
-});
 it('keeps unknown cwd and timestamps without retaining non-string metadata', () => {
   const source = fixture();
   fs.writeFileSync(

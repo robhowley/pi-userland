@@ -205,27 +205,13 @@ export class ReviewBudget {
   }
 }
 
-function visibleText(content: unknown, maxBytes = Number.POSITIVE_INFINITY): string {
-  if (typeof content === 'string') {
-    if (Buffer.byteLength(content) > maxBytes)
-      throw new InvalidSessionError(
-        'retained-limit',
-        'Session retained text/metadata limit exceeded',
-      );
-    return content;
-  }
+function visibleText(content: unknown): string {
+  if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
 
   const texts: string[] = [];
-  let bytes = 0;
   for (const block of content) {
     if (block?.type !== 'text' || typeof block.text !== 'string') continue;
-    bytes += Buffer.byteLength(block.text) + (texts.length > 0 ? 1 : 0);
-    if (bytes > maxBytes)
-      throw new InvalidSessionError(
-        'retained-limit',
-        'Session retained text/metadata limit exceeded',
-      );
     texts.push(block.text);
   }
   return texts.join('\n');

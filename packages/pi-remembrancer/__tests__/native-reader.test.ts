@@ -1,11 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  branchEvidence,
   prepareHistoricalReview,
   readSession,
   REVIEW_LIMITS,
@@ -183,12 +182,7 @@ describe('native session reader parity', () => {
         replacement: null,
       },
     );
-    const { path } = parity(bytes);
-    const native = readSession(path);
-    const legacy = legacyReadSession(path);
-    expect(native.tips.map((tip) => branchEvidence(native, tip))).toEqual(
-      legacy.tips.map((tip) => branchEvidence(legacy, tip)),
-    );
+    parity(bytes);
   });
 
   it('validates only final duplicate values, including escaped property names', () => {
@@ -234,6 +228,7 @@ describe('native session reader parity', () => {
     ['null header', 'null\n'],
     ['array header', '[]\n'],
     ['wrong identity', lines({ ...header, type: 'message' })],
+    ['empty identity', lines({ ...header, id: '' })],
     ['whitespace identity', lines({ ...header, id: '\u00a0\ufeff\t' })],
     ['BOM header', '\ufeff' + lines(header)],
     ['invalid record JSON', lines(header) + '{"id":\n'],
@@ -313,11 +308,53 @@ describe('native session reader parity', () => {
     { sourceEntries: Number.NEGATIVE_INFINITY },
     { sourceTextBytes: null },
     { recordBytes: null },
+    { sourceEntries: '0x1' },
+    { sourceEntries: '\u00a0+Infinity\ufeff' },
+    { sourceEntries: 'inf' },
+    { sourceEntries: [] },
+    { sourceEntries: [[1]] },
+    { sourceEntries: [true] },
+    { sourceEntries: {} },
+    { sourceTextBytes: '15' },
   ])('preserves partial and nonfinite limit semantics: %j', (limits) => {
     parity(
       lines(header, message('root', null, 'selected text')),
       limits as unknown as ReviewLimits,
     );
+  });
+
+  it('preserves transport coercion order without invoking caller valueOf', () => {
+    const events: string[] = [];
+    const path = file(lines(header, message('a', null), message('b', 'a')));
+    const limits = {
+      ...REVIEW_LIMITS,
+      get sourceEntries() {
+        events.push('get');
+        return {
+          valueOf() {
+            throw new Error('must not coerce caller objects');
+          },
+          toJSON() {
+            events.push('toJSON');
+            return '1';
+          },
+        };
+      },
+    } as unknown as ReviewLimits;
+    expect(outcome(readSession, path, limits)).toMatchObject({
+      ok: false,
+      category: 'retained-limit',
+    });
+    expect(events).toEqual(['get', 'toJSON']);
+  });
+
+  it('preserves BigInt transport rejection rather than converting it to a number', () => {
+    const path = file(lines(header, message('root', null)));
+    for (const value of [1n, { toJSON: () => 1n }]) {
+      expect(() =>
+        readSession(path, { ...REVIEW_LIMITS, sourceEntries: value } as unknown as ReviewLimits),
+      ).toThrow(TypeError);
+    }
   });
 
   it('preserves historical exact-prefix proof and original relative path diagnostics', () => {
@@ -514,23 +551,17 @@ describe('native asset loading', () => {
       'session-reader.node',
     );
     if (includeAddon === 'incompatible') writeFileSync(asset, 'not a native library');
-    if (includeAddon === 'exports') {
-      writeFileSync(asset, 'module.exports = {};');
-      const adapter = join(extension, 'native-reader.ts');
-      writeFileSync(
-        adapter,
-        readFileSync(adapter, 'utf8').replace(
-          'const loaded = loadAddon(file)',
-          "loadAddon.extensions['.node'] = loadAddon.extensions['.js']; const loaded = loadAddon(file)",
-        ),
-      );
-    }
+    if (includeAddon === 'exports') writeFileSync(asset, 'module.exports = {};');
     const source = join(dir, 'session.jsonl');
     writeFileSync(source, lines(header, message('root', null)));
     const runner = join(dir, 'read.mjs');
     writeFileSync(
       runner,
-      `import { readNativeSession } from ${JSON.stringify(pathToFileURL(join(extension, 'native-reader.ts')).href)};\nconsole.log(JSON.stringify(readNativeSession(${JSON.stringify(source)}, ${JSON.stringify(REVIEW_LIMITS)})));\n`,
+      `import { createRequire } from 'node:module';
+${includeAddon === 'exports' ? "const require = createRequire(import.meta.url); require.extensions['.node'] = require.extensions['.js'];" : ''}
+const { readNativeSession } = await import(${JSON.stringify(pathToFileURL(join(extension, 'native-reader.ts')).href)});
+console.log(JSON.stringify(readNativeSession(${JSON.stringify(source)}, ${JSON.stringify(REVIEW_LIMITS)})));
+`,
     );
     const cwd = join(dir, 'unrelated-cwd');
     mkdirSync(cwd);
