@@ -128,12 +128,12 @@ locked source, then runs a real packed native coordinator without Cargo on PATH.
 Release Please owns npm/Cargo versions. Release and recovery assemble binaries
 from each package's immutable release-tag commit. `prepack` verifies both macOS
 executables, architecture, permissions, checksums, source/build-script digest,
-minimum macOS target, compiler/notice provenance and matching npm/Cargo versions;
-it never compiles. See [native attribution](native/NOTICES.md) for reproducible
-notice generation/checking with the release compiler. Generated
+minimum macOS target and matching npm/Cargo versions; it never compiles. Generated
 `native/bin` and `native/target` stay untracked. Host-only pack smokes are developer
 checks, not proof of complete release artifacts. No live cmux session is needed
 for these tests; the CLI boundary uses a disposable fake cmux executable.
+
+Third-party notices are bundled in `THIRD_PARTY_LICENSES.txt`; review when dependencies/toolchain change.
 
 ## Worktrees
 

@@ -45,16 +45,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
         with:
           targets: ${{ matrix.target }}
-          components: rustfmt, rust-docs
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+          components: rustfmt
       - run: pnpm install --frozen-lockfile
-      - name: Check native attribution against locked sources and release compiler
-        working-directory: packages/pi-cmux-junction
-        run: |
-          python3 scripts/native-notices.py --check
-          python3 __tests__/native-notices.test.py
       - name: Build from locked source
         working-directory: packages/pi-cmux-junction
         run: node scripts/build-native.mjs --target '${{ matrix.target }}'

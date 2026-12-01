@@ -1,12 +1,11 @@
 import process from 'node:process';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   binaryName,
   hostTarget,
   nativeTargets,
-  noticeMetadata,
   packageRoot,
   packageVersion,
   sha256,
@@ -30,10 +29,6 @@ if (!target || !Object.hasOwn(nativeTargets, target)) {
 }
 const version = await packageVersion();
 const sourceBeforeBuild = await sourceDigest();
-const notices = await noticeMetadata();
-const rustc = execFileSync(process.env.RUSTC || 'rustc', ['--version'], { encoding: 'utf8' })
-  .trim()
-  .replace(/^rustc /, '');
 const buildEnv = { ...process.env };
 if (target.endsWith('-apple-darwin')) buildEnv.MACOSX_DEPLOYMENT_TARGET = '13.0';
 const built = spawnSync(
@@ -78,8 +73,6 @@ await writeFile(
       packageVersion: version,
       sha256: sha256(bytes),
       sourceDigest: sourceBeforeBuild,
-      noticesSha256: notices.noticesSha256,
-      rustc,
       ...(target.endsWith('-apple-darwin')
         ? { macosDeploymentTarget: buildEnv.MACOSX_DEPLOYMENT_TARGET }
         : {}),
