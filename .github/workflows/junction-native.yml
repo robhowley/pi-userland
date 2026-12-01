@@ -1,0 +1,98 @@
+name: Junction native artifacts
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+      artifact-prefix:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            key: darwin-x64
+            target: x86_64-apple-darwin
+          - runner: macos-15
+            key: darwin-arm64
+            target: aarch64-apple-darwin
+          # Linux is a source-built development/test target, not an installed runtime promise.
+          - runner: ubuntu-24.04
+            key: linux-x64
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt
+      - run: pnpm install --frozen-lockfile
+      - name: Build from locked source
+        working-directory: packages/pi-cmux-junction
+        run: node scripts/build-native.mjs --target '${{ matrix.target }}'
+      - name: Rust formatting and behavior tests
+        working-directory: packages/pi-cmux-junction
+        run: |
+          cargo fmt --manifest-path native/Cargo.toml -- --check
+          cargo test --manifest-path native/Cargo.toml --locked --all-targets
+      - name: Clients, native transport and differential tests
+        working-directory: packages/pi-cmux-junction
+        run: pnpm exec vitest run __tests__ --maxWorkers=1 --minWorkers=1
+      - name: Packed consumer without Cargo
+        working-directory: packages/pi-cmux-junction
+        run: node scripts/pack-smoke.mjs --host
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: ${{ inputs.artifact-prefix }}-${{ matrix.key }}
+          path: packages/pi-cmux-junction/native/bin/
+          if-no-files-found: error
+
+  assemble:
+    needs: native
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ inputs.artifact-prefix }}-*
+          path: packages/pi-cmux-junction/native/bin
+          merge-multiple: true
+      - name: Verify complete macOS package and packed consumer
+        working-directory: packages/pi-cmux-junction
+        run: |
+          find native/bin -name pi-junction-coordinator -exec chmod +x {} +
+          node scripts/verify-native.mjs --release
+          npm pack --dry-run --json
+          node scripts/pack-smoke.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-prefix }}
+          path: packages/pi-cmux-junction/native/bin/
+          if-no-files-found: error

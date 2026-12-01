@@ -106,19 +106,30 @@ export function selectCreatedReleases(outputs, root, run = command) {
 }
 
 export function assembleNativeArtifacts(packageDirectory, artifacts, run = command) {
-  if (!existsSync(path.join(packageDirectory, 'scripts/native-artifacts.mjs'))) return;
+  const junction = existsSync(path.join(packageDirectory, 'scripts/verify-native.mjs'));
+  if (!junction && !existsSync(path.join(packageDirectory, 'scripts/native-artifacts.mjs'))) return;
   if (!artifacts)
-    throw new Error(
-      'Recovery requires tested Structured Return artifacts from the selected commit.',
-    );
+    throw new Error('Recovery requires tested native artifacts from the selected commit.');
   const destination = path.join(packageDirectory, 'native/bin');
   rmSync(destination, { recursive: true, force: true });
   cpSync(artifacts, destination, { recursive: true });
   for (const key of readdirSync(destination)) {
-    chmodSync(path.join(destination, key, 'structured-return-native'), 0o755);
+    chmodSync(
+      path.join(
+        destination,
+        key,
+        junction ? 'pi-junction-coordinator' : 'structured-return-native',
+      ),
+      0o755,
+    );
   }
-  run('node', ['scripts/native-artifacts.mjs'], packageDirectory);
-  run('node', ['scripts/pack-smoke.mjs'], packageDirectory);
+  if (junction) {
+    // The reusable macOS workflow already ran the packed consumer on both targets.
+    run('node', ['scripts/verify-native.mjs', '--release'], packageDirectory);
+  } else {
+    run('node', ['scripts/native-artifacts.mjs'], packageDirectory);
+    run('node', ['scripts/pack-smoke.mjs'], packageDirectory);
+  }
 }
 
 function recoveryStatus({ name, version }, root, run) {
@@ -153,37 +164,33 @@ function recoveryStatus({ name, version }, root, run) {
 
 export function planRecovery(input, root, run = command, log = console.log) {
   const releases = selectReleases(input, root, run);
-  const native = releases.find(
-    (release) => release.packagePath === 'packages/pi-structured-return',
-  );
-  let native_ref = '';
-  if (native) {
+  const refs = { native_ref: '', junction_ref: '' };
+  for (const [component, output, script] of [
+    ['pi-structured-return', 'native_ref', 'native-artifacts.mjs'],
+    ['pi-cmux-junction', 'junction_ref', 'verify-native.mjs'],
+  ]) {
+    const native = releases.find((release) => release.packagePath === `packages/${component}`);
+    if (!native) continue;
     let status;
     try {
       status = recoveryStatus(native, root, run);
     } catch (error) {
-      // Recovery rechecks the registry and reports per-package failures before publishing.
+      // Recovery rechecks the registry and reports failures before publishing.
       log(`${native.tag}: FAILED (${error.message})`);
-      return { releases, native_ref };
+      continue;
     }
-    if (status) {
-      log(`${native.tag}: ${status.message}`);
-    } else if (
+    if (status) log(`${native.tag}: ${status.message}`);
+    else if (
       run(
         'git',
-        [
-          'ls-tree',
-          '--name-only',
-          native.commit,
-          `${native.packagePath}/scripts/native-artifacts.mjs`,
-        ],
+        ['ls-tree', '--name-only', native.commit, `${native.packagePath}/scripts/${script}`],
         root,
       )
     ) {
-      native_ref = native.commit;
+      refs[output] = native.commit;
     }
   }
-  return { releases, native_ref };
+  return { releases, ...refs };
 }
 
 export function recover(input, root, run = command, log = console.log) {
@@ -218,6 +225,8 @@ export function recover(input, root, run = command, log = console.log) {
           './packages/*',
           '--filter',
           '!./packages/pi-structured-return',
+          '--filter',
+          '!./packages/pi-cmux-junction',
           '--if-present',
           'build',
         ],
@@ -227,6 +236,13 @@ export function recover(input, root, run = command, log = console.log) {
         assembleNativeArtifacts(
           path.join(checkout, packagePath),
           process.env.STRUCTURED_RETURN_RELEASE_ARTIFACTS,
+          run,
+        );
+      }
+      if (packagePath === 'packages/pi-cmux-junction') {
+        assembleNativeArtifacts(
+          path.join(checkout, packagePath),
+          process.env.JUNCTION_RELEASE_ARTIFACTS,
           run,
         );
       }

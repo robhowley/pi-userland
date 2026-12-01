@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { LifecycleSnapshot } from '../extensions/cmux-junction/activity.js';
-import { runCoordinatorRuntime } from '../extensions/cmux-junction/coordinator.mjs';
+import { runCoordinatorRuntime } from './oracle/coordinator.mjs';
 import { LifecycleClient } from '../extensions/cmux-junction/lifecycle-client.js';
 
 const temporaryDirectories: string[] = [];

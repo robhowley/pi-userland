@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -28,6 +27,10 @@ import type { ProcessRunner } from './process.js';
 import { loadJunctionConfig, matchDescriptionReservation } from './config.js';
 import { attachPresentationClient, type PresentationClient } from './presentation-client.js';
 import type { ProducerViewStore } from './producer-view.js';
+import {
+  resolveNativeCoordinator,
+  type NativeCoordinatorResolution,
+} from './native-coordinator.js';
 
 export const LIFECYCLE_HEARTBEAT_MS = 10_000;
 
@@ -66,6 +69,7 @@ export interface LifecycleDependencies {
   setInterval?: (callback: () => void, delay: number) => IntervalHandle;
   clearInterval?: (handle: IntervalHandle) => void;
   coordinatorPath?: string;
+  resolveCoordinator?: () => NativeCoordinatorResolution;
   loadConfig?: typeof loadJunctionConfig;
 }
 
@@ -141,12 +145,12 @@ export function registerJunctionLifecycle(
   };
   const scheduleInterval = dependencies.setInterval ?? globalThis.setInterval;
   const cancelInterval = dependencies.clearInterval ?? globalThis.clearInterval;
-  const coordinatorPath =
-    dependencies.coordinatorPath ?? fileURLToPath(new URL('./coordinator.mjs', import.meta.url));
+  const resolveCoordinator = dependencies.resolveCoordinator ?? resolveNativeCoordinator;
   const loadConfig = dependencies.loadConfig ?? loadJunctionConfig;
 
   let runtime: LifecycleRuntime | null = null;
   let shutdownInFlight: Promise<void> | null = null;
+  let missingCoordinatorNotified = false;
 
   const shutdownRuntime = (): Promise<void> => {
     if (shutdownInFlight) return shutdownInFlight;
@@ -177,6 +181,25 @@ export function registerJunctionLifecycle(
       const presentationEnabled =
         config.enablePresentation && descriptionReservation && dependencies.producerViews;
       if (config.disableStatus && !presentationEnabled) return;
+      const coordinator = dependencies.coordinatorPath
+        ? { ok: true as const, path: dependencies.coordinatorPath }
+        : resolveCoordinator();
+      if (!coordinator.ok) {
+        if (!missingCoordinatorNotified) {
+          missingCoordinatorNotified = true;
+          ctx.ui.notify(coordinator.message, 'warning');
+        }
+        return;
+      }
+      const coordinatorPath = coordinator.path;
+      const onCoordinatorError = () => {
+        if (missingCoordinatorNotified) return;
+        missingCoordinatorNotified = true;
+        ctx.ui.notify(
+          'Junction status is unavailable: the native coordinator could not start. Reinstall @robhowley/pi-cmux-junction, or rebuild it with pnpm build:native in a source checkout.',
+          'warning',
+        );
+      };
       const processStartedAt = await observeStart(pid);
       if (processStartedAt === null) return;
       const owner: LifecycleOwnerIdentity = {
@@ -191,6 +214,7 @@ export function registerJunctionLifecycle(
             target,
             owner,
             coordinatorPath,
+            onCoordinatorError,
             env,
             now,
             ...(descriptionReservation ? { descriptionReservation } : {}),
@@ -202,6 +226,7 @@ export function registerJunctionLifecycle(
               target,
               source: owner,
               coordinatorPath,
+              onCoordinatorError,
               env,
               descriptionReservation,
             },

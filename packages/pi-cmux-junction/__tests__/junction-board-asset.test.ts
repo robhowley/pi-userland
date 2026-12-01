@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { projectPresentationJ1 } from '../extensions/cmux-junction/presentation-j1.mjs';
+import { projectPresentationJ1 } from './oracle/presentation-j1.mjs';
 
 const asset = fileURLToPath(
   new URL('../extensions/cmux-junction/sidebar/junction-board.swift', import.meta.url),

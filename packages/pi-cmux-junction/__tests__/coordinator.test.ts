@@ -26,7 +26,7 @@ import {
   probePidStart,
   runCmux,
   runCoordinatorRuntime,
-} from '../extensions/cmux-junction/coordinator.mjs';
+} from './oracle/coordinator.mjs';
 import {
   LIFECYCLE_PROTOCOL,
   MAX_LIFECYCLE_FRAME_BYTES,
@@ -799,7 +799,7 @@ describe('coordinator runtime boundary', () => {
       );
     });
     const runtime = await runCoordinatorRuntime(
-      coordinatorLaunchArgs(paths, target, '/coordinator.mjs', reservation).slice(5),
+      coordinatorLaunchArgs(paths, target, reservation).slice(2),
       {
         execFile: execute,
         now: () => now,
@@ -836,6 +836,7 @@ describe('coordinator runtime boundary', () => {
     observeSession = registerJunctionLifecycle(
       { on: (name: string, handler: Function) => handlers.set(name, handler) } as any,
       {
+        coordinatorPath: '/package/native/bin/darwin-arm64/pi-junction-coordinator',
         producerViews: store,
         env: {
           CMUX_SOCKET_PATH: target.socketPath,

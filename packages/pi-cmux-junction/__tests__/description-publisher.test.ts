@@ -7,8 +7,8 @@ import {
   createDescriptionPublisher,
   DESCRIPTION_OUTPUT_BOUND,
   runDescriptionCommand,
-} from '../extensions/cmux-junction/description-publisher.mjs';
-import { projectPresentationJ1 } from '../extensions/cmux-junction/presentation-j1.mjs';
+} from './oracle/description-publisher.mjs';
+import { projectPresentationJ1 } from './oracle/presentation-j1.mjs';
 
 const reservation = {
   socketPath: '/tmp/a/../cmux.sock',

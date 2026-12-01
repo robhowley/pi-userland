@@ -11,7 +11,7 @@ import {
   measurePresentationJ1,
   presentationJ1Capacity,
   projectPresentationJ1,
-} from '../extensions/cmux-junction/presentation-j1.mjs';
+} from './oracle/presentation-j1.mjs';
 
 const sourceA = 'a'.repeat(64);
 const sourceB = 'b'.repeat(64);

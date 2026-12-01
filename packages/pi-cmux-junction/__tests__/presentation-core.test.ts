@@ -8,7 +8,7 @@ import {
   PRESENTATION_MAINTENANCE_MS,
   PRESENTATION_RECEIPT_EXPIRY_MS,
   presentationSourceId,
-} from '../extensions/cmux-junction/presentation-core.mjs';
+} from './oracle/presentation-core.mjs';
 import { PRESENTATION_PROTOCOL } from '../extensions/cmux-junction/presentation-protocol.mjs';
 
 const target = { socketPath: '/tmp/a/../cmux.sock', workspaceId: 'workspace-a' };

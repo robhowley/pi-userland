@@ -1,7 +1,8 @@
 import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { isAbsolute, normalize } from 'node:path';
+import { validateReservation } from '../../extensions/cmux-junction/reservation.mjs';
+export { validateReservation };
 import { TextDecoder } from 'node:util';
 import { MAX_PRESENTATION_J1_BYTES } from './presentation-j1.mjs';
 
@@ -29,42 +30,6 @@ function dataRecord(value, fields) {
       return fields.includes(key) && descriptor.enumerable && Object.hasOwn(descriptor, 'value');
     })
   );
-}
-
-export function validateReservation(value, target) {
-  try {
-    if (!dataRecord(value, ['socketPath', 'windowId', 'workspaceId'])) return null;
-    const { socketPath, windowId, workspaceId } = value;
-    if (
-      typeof socketPath !== 'string' ||
-      !socketPath.trim() ||
-      !isAbsolute(socketPath) ||
-      [...socketPath].some((character) => {
-        const code = character.codePointAt(0);
-        return code <= 31 || (code >= 127 && code <= 159);
-      })
-    )
-      return null;
-    if (
-      typeof windowId !== 'string' ||
-      !uuid.test(windowId) ||
-      typeof workspaceId !== 'string' ||
-      !uuid.test(workspaceId)
-    )
-      return null;
-    if (
-      target !== undefined &&
-      (typeof target !== 'string' || workspaceId.toLowerCase() !== target.toLowerCase())
-    )
-      return null;
-    return Object.freeze({
-      socketPath: normalize(socketPath),
-      windowId: windowId.toLowerCase(),
-      workspaceId: workspaceId.toLowerCase(),
-    });
-  } catch {
-    return null;
-  }
 }
 
 function validProjection(value) {

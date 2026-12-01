@@ -115,7 +115,7 @@ function client(
   return attachPresentationClient(store, {
     target,
     source,
-    coordinatorPath: '/package/coordinator.mjs',
+    coordinatorPath: '/package/native/bin/darwin-arm64/pi-junction-coordinator',
     home: '/isolated/home',
     randomId: () => 'connection-a',
     preparePaths: async () => undefined,
@@ -381,7 +381,7 @@ describe('presentation sessions and transport lifetime', () => {
       connect: attempts,
       connectAttempts: 2,
       connectRetryMs: PRESENTATION_CONNECT_RETRY_MS,
-      spawn: () => ({ unref: () => undefined }),
+      spawn: () => Object.assign(new EventEmitter(), { unref: () => undefined }),
     });
     await vi.advanceTimersByTimeAsync(PRESENTATION_CONNECT_RETRY_MS * 2);
     expect(attempts).toHaveBeenCalledTimes(3);
@@ -393,15 +393,43 @@ describe('presentation sessions and transport lifetime', () => {
 });
 
 describe('presentation coordinator election and private paths', () => {
-  it('launches lockf with exact shell-free argv', async () => {
+  it('contains an asynchronous spawn error and retries on the next producer update', async () => {
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    const spawn = vi.fn(() => child);
+    const onCoordinatorError = vi.fn();
     const store = createProducerViewStore();
     const socket = new MockSocket();
-    const spawned = vi.fn(() => ({ unref: vi.fn() }));
+    let available = false;
+    const value = client(
+      store,
+      () => {
+        if (!available) throw new Error('absent');
+        return socket;
+      },
+      {
+        spawn,
+        onCoordinatorError,
+        connectAttempts: 1,
+      },
+    );
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+    expect(() => child.emit('error', new Error('spawn ENOENT'))).not.toThrow();
+    expect(onCoordinatorError).toHaveBeenCalledOnce();
+    available = true;
+    store.accept(update('ready after coordinator recovery'));
+    await waitForMessages(socket, 1);
+    expect(socket.messages[0]).toMatchObject({ kind: 'snapshot', sourceGeneration: null });
+    await value.goodbye();
+  });
+  it('launches the native coordinator with exact shell-free argv', async () => {
+    const store = createProducerViewStore();
+    const socket = new MockSocket();
+    const spawned = vi.fn(() => Object.assign(new EventEmitter(), { unref: vi.fn() }));
     let attempt = 0;
     const value = attachPresentationClient(store, {
       target,
       source,
-      coordinatorPath: '/package/coordinator.mjs',
+      coordinatorPath: '/package/native/bin/darwin-arm64/pi-junction-coordinator',
       home: '/isolated/home',
       randomId: () => 'connection-a',
       preparePaths: async () => undefined,
@@ -415,8 +443,8 @@ describe('presentation coordinator election and private paths', () => {
     await waitForMessages(socket, 1);
     const paths = presentationClientPaths(target, '/isolated/home');
     expect(spawned).toHaveBeenCalledWith(
-      '/usr/bin/lockf',
-      presentationCoordinatorLaunchArgs(paths, target, '/package/coordinator.mjs'),
+      '/package/native/bin/darwin-arm64/pi-junction-coordinator',
+      presentationCoordinatorLaunchArgs(paths, target),
       expect.objectContaining({ shell: false, detached: true, stdio: 'ignore' }),
     );
     await value.goodbye();

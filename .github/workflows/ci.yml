@@ -33,6 +33,12 @@ jobs:
             native:
               - 'packages/pi-structured-return/**'
 
+  junction-native:
+    uses: ./.github/workflows/junction-native.yml
+    with:
+      ref: ${{ github.sha }}
+      artifact-prefix: junction-ci
+
   structured-return-native:
     needs: changes
     if: needs.changes.outputs.native == 'true'
@@ -89,12 +95,12 @@ jobs:
         run: pnpm typecheck
 
   package-tests:
-    needs: [changes, structured-return-native]
+    needs: [changes, structured-return-native, junction-native]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require native target checks
-        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success')
+        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success') || needs.junction-native.result != 'success'
         run: exit 1
 
       - name: Checkout
@@ -143,7 +149,7 @@ jobs:
         run: node --test scripts/changelog-policy.test.mjs
 
       - name: Test release recovery
-        run: node --test scripts/recover-release.test.mjs
+        run: node --test scripts/recover-release.test.mjs scripts/junction-release.test.mjs
 
       - name: Run package tests
         env:
