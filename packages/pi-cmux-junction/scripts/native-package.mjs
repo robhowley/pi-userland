@@ -54,6 +54,20 @@ export function sha256(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+export async function noticeMetadata() {
+  const bytes = await readFile(join(packageRoot, 'THIRD_PARTY_LICENSES.txt'));
+  const text = bytes.toString('utf8');
+  const rustc = text.match(/^Rust release: (.+)$/m)?.[1];
+  if (!rustc) throw new Error('Native notices have no Rust compiler provenance.');
+  for (const name of ['Cargo.lock', 'Cargo.toml']) {
+    const digest = sha256(await readFile(join(packageRoot, 'native', name)));
+    if (!text.includes(`${name} SHA-256: ${digest}\n`)) {
+      throw new Error(`Native notices are stale for ${name}. Regenerate attribution.`);
+    }
+  }
+  return { rustc, noticesSha256: sha256(bytes) };
+}
+
 export async function sourceDigest() {
   const paths = ['Cargo.toml', 'Cargo.lock'];
   const walk = async (directory) => {
@@ -84,11 +98,12 @@ export async function verifyTarget(target, expectedSourceDigest) {
   if (!selected) throw new Error(`Unsupported Rust target: ${target}`);
   const directory = join(packageRoot, 'native', 'bin', selected.directory);
   const file = join(directory, binaryName);
-  const [bytes, info, metadataText, version] = await Promise.all([
+  const version = await packageVersion();
+  const [bytes, info, metadataText, notices] = await Promise.all([
     readFile(file),
     stat(file),
     readFile(join(directory, 'metadata.json'), 'utf8'),
-    packageVersion(),
+    noticeMetadata(),
   ]);
   validateBinary(bytes, target);
   if ((info.mode & 0o111) === 0) throw new Error(`Binary is not executable: ${file}`);
@@ -98,6 +113,8 @@ export async function verifyTarget(target, expectedSourceDigest) {
     metadata.sha256 !== sha256(bytes) ||
     metadata.sourceDigest !== expectedSourceDigest ||
     metadata.packageVersion !== version ||
+    metadata.rustc !== notices.rustc ||
+    metadata.noticesSha256 !== notices.noticesSha256 ||
     (target.endsWith('-apple-darwin') && metadata.macosDeploymentTarget !== '13.0')
   ) {
     throw new Error(`Native binary is stale or has an invalid checksum: ${selected.directory}`);

@@ -41,6 +41,8 @@ try {
   for (const name of [
     'native/Cargo.toml',
     'native/Cargo.lock',
+    'native/NOTICES.md',
+    'scripts/native-notices.py',
     'native/src/main.rs',
     'LICENSE',
     'THIRD_PARTY_LICENSES.txt',
@@ -71,6 +73,10 @@ try {
     { cwd: temporary, stdio: 'pipe' },
   );
   const consumer = join(temporary, 'node_modules/@robhowley/pi-cmux-junction');
+  assert.deepEqual(
+    readFileSync(join(consumer, 'THIRD_PARTY_LICENSES.txt')),
+    readFileSync(join(packageRoot, 'THIRD_PARTY_LICENSES.txt')),
+  );
   const metadata = JSON.parse(readFileSync(join(consumer, 'package.json')));
   assert.ok(
     !metadata.scripts.install && !metadata.scripts.postinstall && !metadata.scripts.preinstall,

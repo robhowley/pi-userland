@@ -32,6 +32,17 @@ beforeEach(async () => {
   await writeFile(join(root, 'native/src/main.rs'), 'fn main() {}\n');
   artifacts = await import(pathToFileURL(join(root, 'scripts/native-package.mjs')).href);
   digest = await artifacts.sourceDigest();
+  await writeFile(
+    join(root, 'THIRD_PARTY_LICENSES.txt'),
+    `Rust release: 1.88.0 (6b00bc388 2025-06-23)\n${(
+      await Promise.all(
+        ['Cargo.lock', 'Cargo.toml'].map(
+          async (name) =>
+            `${name} SHA-256: ${artifacts.sha256(await readFile(join(root, 'native', name)))}\n`,
+        ),
+      )
+    ).join('')}`,
+  );
   // Synthetic headers exercise verifier predicates, never run as an executable.
   const bytes = Buffer.alloc(32);
   bytes.writeUInt32LE(0xfeedfacf, 0);
@@ -45,6 +56,7 @@ beforeEach(async () => {
       target,
       packageVersion: '1.2.3',
       sourceDigest: digest,
+      ...(await artifacts.noticeMetadata()),
       sha256: artifacts.sha256(bytes),
       macosDeploymentTarget: '13.0',
     }),
@@ -58,15 +70,36 @@ it('verifies matching architecture, executable permission, package version and s
   await expect(artifacts.verifyTarget(target, digest)).resolves.toBe('darwin-arm64');
 });
 
-it.each(['sha256', 'sourceDigest', 'packageVersion', 'target', 'macosDeploymentTarget'])(
-  'rejects mismatched %s metadata',
-  async (field) => {
-    const value = JSON.parse(await readFile(metadata, 'utf8'));
-    value[field] = 'mismatched';
-    await writeFile(metadata, JSON.stringify(value));
-    await expect(artifacts.verifyTarget(target, digest)).rejects.toThrow('stale');
-  },
-);
+it.each([
+  'sha256',
+  'sourceDigest',
+  'packageVersion',
+  'target',
+  'macosDeploymentTarget',
+  'rustc',
+  'noticesSha256',
+])('rejects mismatched %s metadata', async (field) => {
+  const value = JSON.parse(await readFile(metadata, 'utf8'));
+  value[field] = 'mismatched';
+  await writeFile(metadata, JSON.stringify(value));
+  await expect(artifacts.verifyTarget(target, digest)).rejects.toThrow('stale');
+});
+
+it('rejects changed notices even when source and binary digests still match', async () => {
+  const path = join(root, 'THIRD_PARTY_LICENSES.txt');
+  await writeFile(path, `${await readFile(path, 'utf8')}Changed license terms\n`);
+  await expect(artifacts.verifyTarget(target, digest)).rejects.toThrow('stale');
+});
+
+it.each(['Cargo.lock', 'Cargo.toml'])('rejects notices for stale %s inputs', async (name) => {
+  await writeFile(
+    join(root, 'native', name),
+    `${await readFile(join(root, 'native', name), 'utf8')}\n`,
+  );
+  await expect(artifacts.verifyTarget(target, await artifacts.sourceDigest())).rejects.toThrow(
+    `notices are stale for ${name}`,
+  );
+});
 
 it('rejects non-executable binaries', async () => {
   await chmod(binary, 0o644);
