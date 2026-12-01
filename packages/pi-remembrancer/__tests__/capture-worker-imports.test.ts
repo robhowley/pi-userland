@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import { preserveHandoff, type HandoffInput } from '../extensions/remembrancer/capture-handoff.js';
 import { CaptureWorkerOwnership } from '../extensions/remembrancer/capture-jobs.js';
+import { runtime } from './fixtures/capture-job.js';
 
 const loaded = vi.hoisted(() => ({ sdk: 0, capture: 0, database: '' }));
 vi.mock('@earendil-works/pi-coding-agent', async (importOriginal) => {
@@ -54,22 +55,7 @@ it('loads SDK and capture only after evidence, under singleton ownership', async
       cwd: dir,
       agentDir,
       authorization: { autoCapture: true, disabled: false },
-      runtime: {
-        projectTrusted: false,
-        thinkingLevel: 'off',
-        model: {
-          provider: 'offline',
-          id: 'fixture',
-          name: 'Fixture',
-          api: 'openai-completions',
-          baseUrl: 'http://127.0.0.1:1/v1',
-          reasoning: false,
-          input: ['text'],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 65536,
-          maxTokens: 1024,
-        },
-      },
+      runtime: { ...runtime, projectTrusted: false },
     },
   };
   const { runCaptureWorker } = await import('../extensions/remembrancer/capture-worker.js');
