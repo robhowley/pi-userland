@@ -30,6 +30,26 @@ test('toolchain release and commit must both match, including explicit-target bu
   assert.ok(build.indexOf('checkToolchain(version)') < build.indexOf('if (!target)'));
 });
 
+test('shared CI builds retain both native compiler pins with Remembrancer as default', () => {
+  const workflow = readFileSync(
+    new URL('../../../.github/workflows/ci.yml', import.meta.url),
+    'utf8',
+  );
+  for (const name of ['package-checks', 'package-tests']) {
+    const job = workflow.match(
+      new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z-]+:|$(?![\\s\\S]))`, 'm'),
+    )?.[1];
+    assert.ok(job, `Missing job ${name}`);
+    assert.match(job, /rust-toolchain@1\.88\.0\n\s+with:\n\s+targets: x86_64-unknown-linux-musl/);
+    assert.match(job, /rust-toolchain@1\.94\.0\n\s+with:\n\s+components: rust-docs/);
+    assert.ok(job.indexOf('rust-toolchain@1.94.0') > job.indexOf('rust-toolchain@1.88.0'));
+    assert.ok(
+      job.indexOf('rust-toolchain@1.94.0') <
+        job.indexOf("pnpm -r --filter './packages/*' --if-present build"),
+    );
+  }
+});
+
 test('notice mapping retains recursive, extra Unicode, copyright and custom license files', (t) => {
   const directory = fixture(t);
   mkdirSync(path.join(directory, 'nested'));

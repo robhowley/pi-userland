@@ -87,6 +87,11 @@ jobs:
         with:
           targets: x86_64-unknown-linux-musl
 
+      # Structured Return explicitly uses +1.88.0; Remembrancer needs the default below.
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          components: rust-docs
+
       - name: Install static Linux linker
         if: needs.changes.outputs.native == 'true'
         run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
@@ -138,6 +143,11 @@ jobs:
         if: needs.changes.outputs.native == 'true'
         with:
           targets: x86_64-unknown-linux-musl
+
+      # Structured Return explicitly uses +1.88.0; Remembrancer needs the default below.
+      - uses: dtolnay/rust-toolchain@1.94.0
+        with:
+          components: rust-docs
 
       - name: Install static Linux linker
         if: needs.changes.outputs.native == 'true'
