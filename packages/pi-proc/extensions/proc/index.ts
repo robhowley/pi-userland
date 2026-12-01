@@ -40,50 +40,7 @@ const home = resolve(process.env['PI_PROC_HOME'] || join(getAgentDir(), 'pi-proc
 const runsDir = join(home, 'runs');
 const locksDir = join(home, 'locks');
 // Execute through POSIX sh: almost no overhead, and a detached process can record its exit after Pi exits.
-const shellScript = [
-  'dir=$1; shift',
-  'terminated=0',
-  'trap \'terminated=1; trap "" TERM\' TERM',
-  // Keep the shell alive until its caller persists the identity, even for a fast child.
-  'printf ready >&3; exec 3>&-',
-  'attempt=0',
-  'while [ ! -f "$dir/start" ] && [ "$terminated" = 0 ]; do',
-  '  attempt=$((attempt + 1)); [ "$attempt" -lt 100 ] || exit 125',
-  '  sleep 0.05 & wait $!',
-  'done',
-  '[ "$terminated" = 0 ] || exit 143',
-  '"$@" <"$dir/prompt.txt" >"$dir/stdout.log" 2>"$dir/stderr.log" &',
-  'child=$!',
-  // A trapped TERM interrupts wait, but does not mean the child has exited.
-  'wait "$child"; code=$?',
-  // Retain the identifiable leader for escalation if an ordinary descendant survives.
-  // ps is waited/reaped before scanning, so its own PID can be excluded exactly.
-  'if [ "$terminated" = 1 ]; then',
-  '  attempt=0; child_live=1',
-  '  while [ "$attempt" -lt 100 ]; do',
-  '    /bin/ps -axo pid=,pgid=,stat= >"$dir/group.tmp" & probe=$!',
-  '    wait "$probe" || break',
-  '    work=0; child_live=0',
-  '    while read -r pid pgid stat; do',
-  '      [ "$pgid" = "$$" ] || continue',
-  '      [ "$pid" = "$$" ] || [ "$pid" = "$probe" ] && continue',
-  '      case "$stat" in Z*|X*) continue ;; esac',
-  '      work=1',
-  '      [ "$pid" != "$child" ] || child_live=1',
-  '    done <"$dir/group.tmp"',
-  '    [ "$work" = 1 ] || break',
-  '    attempt=$((attempt + 1)); sleep 0.05 & wait $!',
-  '  done',
-  // Only wait again once ps proves the child cannot still run. A live child must
-  // not turn best-effort parent-exit TERM cleanup into an indefinite leader hold.
-  '  if [ "$child_live" = 0 ]; then',
-  '    wait "$child"; final=$?',
-  '    [ "$final" = 127 ] || code=$final',
-  '  fi',
-  'fi',
-  'printf "%s" "$code" >"$dir/exit.tmp" && mv "$dir/exit.tmp" "$dir/exit"',
-  'exit "$code"',
-].join('\n');
+const shellScript = readFileSync(new URL('./runner.sh', import.meta.url), 'utf8');
 const terminal = new Set(['completed', 'failed']);
 const children = new Map<string, ChildProcess>();
 // Normal runs belong to this Pi process; detached runs do not.
