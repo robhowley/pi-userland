@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
+import { checkToolchain, generateNotices } from './native-licenses.mjs';
 import { packageDirectory, sourceDigest, verifyNative } from './verify-native.mjs';
 
 function run(command, args, capture = false, env = process.env) {
@@ -28,8 +29,9 @@ try {
     else if (args[i] === '--zigbuild') zigbuild = true;
     else throw new Error('Usage: npm run build:native -- [--target <Rust target>] [--zigbuild]');
   }
+  const version = run(process.env.RUSTC || 'rustc', ['-vV'], true);
+  checkToolchain(version);
   if (!target) {
-    const version = run(process.env.RUSTC || 'rustc', ['-vV'], true);
     target = /^host: (.+)$/m.exec(version)?.[1];
     if (!target) throw new Error('Cannot determine the Rust host target');
   }
@@ -50,17 +52,15 @@ try {
   const metadata = JSON.parse(
     run(
       cargo,
-      [
-        'metadata',
-        '--locked',
-        '--no-deps',
-        '--format-version',
-        '1',
-        '--manifest-path',
-        manifestPath,
-      ],
+      ['metadata', '--locked', '--format-version', '1', '--manifest-path', manifestPath],
       true,
     ),
+  );
+  const licensesSha256 = generateNotices(
+    packageDirectory,
+    metadata,
+    run(process.env.RUSTC || 'rustc', ['--print', 'sysroot'], true).trim(),
+    version,
   );
   const crate = metadata.packages.find((item) => item.manifest_path === manifestPath);
   const library = crate?.targets.find((item) => item.kind.includes('cdylib'));
@@ -119,6 +119,7 @@ try {
     target,
     sha256: createHash('sha256').update(readFileSync(destination)).digest('hex'),
     sourceSha256: expectedSource,
+    licensesSha256,
   };
   manifest.builds = Object.fromEntries(
     Object.entries(manifest.builds).sort(([a], [b]) => a.localeCompare(b)),

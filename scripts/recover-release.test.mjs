@@ -775,6 +775,9 @@ test('Remembrancer recovery assembles all four tested assets and verifies before
     write(`artifacts/${key}/build.json`, { key });
     write(`artifacts/${key}/session-reader.node`, key);
   }
+  for (const file of ['THIRD_PARTY_LICENSES.txt', 'RUST_LIBRARY_LICENSES.html', 'licenses.json']) {
+    write(`artifacts/${file}`, { notice: file });
+  }
   const calls = [];
   assembleRemembrancerArtifacts(directory, artifacts, (file, args, cwd) =>
     calls.push({ file, args, cwd }),
@@ -784,6 +787,12 @@ test('Remembrancer recovery assembles all four tested assets and verifies before
     [['scripts/verify-native.mjs', '--all'], ['scripts/pack-smoke.mjs']],
   );
   assert.ok(calls.every((c) => c.file === 'node' && c.cwd === directory));
+  for (const file of ['THIRD_PARTY_LICENSES.txt', 'RUST_LIBRARY_LICENSES.html', 'licenses.json']) {
+    assert.deepEqual(
+      readFileSync(path.join(directory, 'native', file)),
+      readFileSync(path.join(artifacts, file)),
+    );
+  }
   for (const key of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
     assert.equal(
       JSON.parse(readFileSync(path.join(directory, 'native', key, 'build.json'))).key,

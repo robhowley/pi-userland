@@ -141,6 +141,9 @@ export function assembleRemembrancerArtifacts(packageDirectory, artifacts, run =
     rmSync(destination, { recursive: true, force: true });
     cpSync(path.join(artifacts, key), destination, { recursive: true });
   }
+  for (const file of ['THIRD_PARTY_LICENSES.txt', 'RUST_LIBRARY_LICENSES.html', 'licenses.json']) {
+    cpSync(path.join(artifacts, file), path.join(packageDirectory, 'native', file));
+  }
   run('node', ['scripts/verify-native.mjs', '--all'], packageDirectory);
   run('node', ['scripts/pack-smoke.mjs'], packageDirectory);
 }
