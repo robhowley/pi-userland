@@ -783,15 +783,15 @@ test('Remembrancer recovery assembles tagged assets before smoke and publication
     write(`artifacts/${key}/build.json`, { key });
     write(`artifacts/${key}/session-reader.node`, key);
   }
-  const notices = ['THIRD_PARTY_LICENSES.txt', 'RUST_LIBRARY_LICENSES.html'];
-  for (const file of notices) write(`${packagePath}/native/${file}`, { notice: file, source: 'A' });
+  const notices = 'native/THIRD_PARTY_LICENSES.txt';
+  write(`${packagePath}/${notices}`, { source: 'A' });
   git('add', '.github', 'packages');
   git('commit', '-qm', 'native remembrancer A');
   const commit = git('rev-parse', 'HEAD');
   const tag = 'pi-remembrancer-v1.0.0';
   git('tag', tag);
   write(`${packagePath}/source.json`, 'B');
-  for (const file of notices) write(`${packagePath}/native/${file}`, { notice: file, source: 'B' });
+  write(`${packagePath}/${notices}`, { source: 'B' });
   git('add', 'packages');
   git('commit', '-qm', 'later source B');
   assert.notEqual(git('rev-parse', 'HEAD'), commit);
@@ -805,12 +805,7 @@ test('Remembrancer recovery assembles tagged assets before smoke and publication
   const assertAssets = (cwd) => {
     assert.equal(command('git', ['rev-parse', 'HEAD'], cwd), commit);
     assert.equal(JSON.parse(readFileSync(path.join(cwd, 'source.json'))), 'A');
-    for (const file of notices) {
-      assert.deepEqual(JSON.parse(readFileSync(path.join(cwd, 'native', file))), {
-        notice: file,
-        source: 'A',
-      });
-    }
+    assert.deepEqual(JSON.parse(readFileSync(path.join(cwd, notices))), { source: 'A' });
     for (const key of ['darwin-arm64', 'darwin-x64', 'linux-arm64', 'linux-x64']) {
       for (const file of ['build.json', 'session-reader.node']) {
         assert.deepEqual(
