@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.0.0](https://github.com/robhowley/pi-userland/compare/pi-structured-return-v1.10.1...pi-structured-return-v2.0.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **pi-structured-return:** use built-in parsers exclusively ([#256](https://github.com/robhowley/pi-userland/issues/256))
+* **pi-structured-return:** replace runtime with Rust ([#253](https://github.com/robhowley/pi-userland/issues/253))
+
+### Features
+
+* **pi-structured-return:** replace runtime with Rust ([#253](https://github.com/robhowley/pi-userland/issues/253)) ([9064ae9](https://github.com/robhowley/pi-userland/commit/9064ae9d2c611f50647eab1a43aa96e2a2b1a2c0))
+
+
+### Code Refactoring
+
+* **pi-structured-return:** use built-in parsers exclusively ([#256](https://github.com/robhowley/pi-userland/issues/256)) ([c107d07](https://github.com/robhowley/pi-userland/commit/c107d07c87049c03acbd16ad9500e2576ca2ddb5))
+
 ## [1.10.1](https://github.com/robhowley/pi-userland/compare/pi-structured-return-v1.10.0...pi-structured-return-v1.10.1) (2026-06-09)
 
 
