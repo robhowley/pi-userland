@@ -1,15 +1,23 @@
 import { describe, it, expect } from "vitest";
-import { listParsers, resolveParser } from "../../extensions/structured-return/config/registry";
+import { resolveParser } from "../../extensions/structured-return/config/registry";
 
 function detect(argv: string[]) {
   return resolveParser({ argv }).id;
 }
 
 describe("resolveParser priority", () => {
-  const ids = [...listParsers().map(({ id }) => id), "tail-fallback"];
+  const ids = [
+    "ruff-json", "eslint-json", "vitest-json", "rspec-json", "minitest-text",
+    "junit-xml", "cargo-build", "cargo-test", "dbt-json", "mypy-json",
+    "tsc-text", "pylint-json", "shellcheck-json", "rubocop-json", "swiftc-text",
+    "hadolint-json", "stylelint-json", "mocha-json", "unittest-text", "go-test-json",
+    "ava-text", "pyright-json", "bandit-json", "javac-text", "dotnet-build-text",
+    "clang-text", "node-test-text", "black-text", "markdownlint-json", "prettier-text",
+    "vale-json", "tidy-text", "jsonlint-text", "npm-audit-json", "isort-text",
+    "htmlhint-json", "checkstyle-xml", "tail-fallback",
+  ];
 
-  it("lists 37 built-ins and accepts 38 explicit IDs", () => {
-    expect(listParsers()).toHaveLength(37);
+  it("covers 38 committed explicit IDs", () => {
     expect(new Set(ids).size).toBe(38);
   });
 

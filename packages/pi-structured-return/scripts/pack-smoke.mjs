@@ -86,7 +86,7 @@ const jiti = createJiti(import.meta.url, { interopDefault: true });
 const { default: extension } = await jiti.import(${JSON.stringify(path.join(consumer, 'extensions/structured-return/index.ts'))});
 let tool; const commands = new Map();
 extension({ registerTool(t) { tool = t; }, registerCommand(id, command) { commands.set(id, command); } });
-assert.deepEqual([...commands.keys()], ['sr-parsers', 'sr-stats']);
+assert.deepEqual([...commands.keys()], ['sr-stats']);
 assert.equal(tool.name, 'structured_return');
 const ctx = {cwd: ${JSON.stringify(temp)}, sessionManager: {}, ui: {}};
 const result = await tool.execute('pack', {command: 'printf "[]"', parseAs: 'eslint-json'}, undefined, undefined, ctx);
@@ -99,10 +99,9 @@ fs.writeFileSync('.pi/structured-return.json', JSON.stringify({parsers:[
   {id:'eslint-json',match:{regex:'.'},module:'custom.mjs'},
   {id:'remap',match:{regex:'.'},parseAs:'ruff-json'}
 ]}));
-let listing;
-await commands.get('sr-parsers').handler('', {...ctx,ui:{notify(text){listing=text;}}});
-assert.equal(listing.split('\\n').filter(line=>line.startsWith('  ')).length, 37);
-assert.ok(!listing.includes('custom.mjs'));
+let statsText;
+await commands.get('sr-stats').handler('', {...ctx,ui:{notify(text){statsText=text;}}});
+assert.match(statsText, /structured-return stats/);
 const unmatched = await tool.execute('unmatched', {command:'printf custom-output'}, undefined, undefined, ctx);
 assert.equal(unmatched.details.parser, 'tail-fallback');
 assert.equal(unmatched.details.exitCode, 0);

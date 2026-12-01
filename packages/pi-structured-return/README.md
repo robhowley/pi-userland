@@ -1,6 +1,6 @@
 # pi-structured-return
 
-A Rust-powered [Pi](https://pi.dev/) extension that cuts token costs with compact command results and preserves full logs. Adds the `structured_return` tool.
+A Rust-powered [Pi](https://pi.dev/) extension that cuts command-output tokens by up to 95% while preserving diagnostics and full logs. Adds the `structured_return` tool.
 
 A failing test run, before and after:
 
@@ -67,7 +67,11 @@ Supports macOS 11+ and Linux on x64/arm64. Windows is not supported.
 3. A parser converts noisy CLI output into a compact structured result. If no parser matches, a successful command returns only `command completed; no parser matched`, with the log path in tool details. An unsuccessful unmatched command returns the last 200 log lines and the log path in the text.
 4. The agent receives the structured result in context — signal only, no noise.
 
-Full logs remain on disk for the agent and humans to inspect. Run `/sr-parsers` in a pi session to see built-in parsers and their auto-detection rules. Run `/sr-stats` to see token savings for the current session, cwd lifetime, and lifetime.
+Full logs remain on disk for the agent and humans to inspect. Run `/sr-stats` to see token savings for the current session, cwd lifetime, and lifetime.
+
+## Supported parsers
+
+See the shipped skill's [command recipes](skills/structured-return/SKILL.md#command-recipes) for supported output formats and built-in `parseAs` IDs, and [JUnit reports](skills/structured-return/SKILL.md#junit-reports) for report-file commands and `artifactPaths`.
 
 ## Token reduction
 
