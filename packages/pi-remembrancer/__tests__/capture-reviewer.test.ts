@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, it, vi } from 'vitest';
 import { CaptureReview } from '../extensions/remembrancer/capture-review.js';
 import { reviewPreparedCapture } from '../extensions/remembrancer/capture.js';
@@ -23,7 +24,8 @@ vi.mock('../extensions/remembrancer/taskwarrior.js', async (original) => ({
 
 it('uses the continuing fixture for an explicit pending revision, exact citations and declared unrelated task match', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'capture-reviewer-fixture-'));
-  const db = new CheckpointStore(':memory:');
+  const path = join(dir, 'index.sqlite');
+  const db = new CheckpointStore(path);
   const file = join(dir, 'session.jsonl');
   const change = {
     operation: 'add' as const,
@@ -51,8 +53,14 @@ it('uses the continuing fixture for an explicit pending revision, exact citation
     description: 'Unrelated maintenance',
   };
   vi.mocked(readTaskCatalog).mockResolvedValue([unrelated]);
-  vi.spyOn(db, 'proposals').mockImplementation((_state, offset = 0) => (offset ? [] : [saved]));
-  vi.spyOn(db, 'proposal').mockImplementation((id) => (id === saved.id ? saved : undefined));
+  const sql = new DatabaseSync(path);
+  try {
+    sql
+      .prepare('INSERT INTO proposals (id, revision, state, body) VALUES (?, ?, ?, ?)')
+      .run(saved.id, saved.revision, saved.state, JSON.stringify(saved));
+  } finally {
+    sql.close();
+  }
   // Two evidence pages, so fixture delivery cannot accidentally be a single-page shortcut.
   writeFileSync(
     file,

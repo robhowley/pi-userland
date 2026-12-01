@@ -12,15 +12,19 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { readFile, unlink } from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import * as notices from '../extensions/remembrancer/capture-notices.js';
 import { captureJob, runtime } from './fixtures/capture-job.js';
-import { CapturePreparationError } from '../extensions/remembrancer/capture-jobs.js';
+import {
+  CAPTURE_MAX_ATTEMPTS,
+  CapturePreparationError,
+} from '../extensions/remembrancer/capture-jobs.js';
 import {
   cleanupCompletedSnapshot,
   importReadyHandoff,
@@ -152,6 +156,84 @@ it('imports once, retains completed IDs, and safely repeats a post-commit manife
   expect(f.store.proposalNotice()).toEqual({ generation: 0, pending: 0 });
 });
 
+it('migrates version 4 completed identities to owed cleanup without changing capture effects', async () => {
+  const f = await prepared();
+  f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
+  const before = effects(f.store);
+  const job = f.store.captureJob('first');
+  f.owner.release();
+  stores.splice(stores.indexOf(f.store), 1);
+  f.store.close();
+  const sql = new DatabaseSync(f.path);
+  sql.exec(`DROP INDEX capture_jobs_snapshot_cleanup;
+    ALTER TABLE capture_jobs DROP COLUMN snapshot_cleanup_pending;
+    PRAGMA user_version = 4;`);
+  sql.close();
+  const migrated = new CheckpointStore(f.path);
+  stores.push(migrated);
+  const owner = own(migrated);
+  expect(migrated.captureJob('first')).toEqual(job);
+  expect(effects(migrated)).toEqual(before);
+  expect(migrated.pendingSnapshotCleanupIds(owner)).toEqual(['first']);
+  expect(await cleanupCompletedSnapshot(migrated, owner, 'first')).toBe(true);
+  expect(migrated.pendingSnapshotCleanupIds(owner)).toEqual([]);
+});
+
+it.each(['directory-sync', 'acknowledgement'] as const)(
+  'retries absent snapshots after %s failure without repeating completed work',
+  async (phase) => {
+    const f = await prepared();
+    f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
+    const before = effects(f.store);
+    const directory = await fsPromises.open(f.input.inbox, 'r');
+    const fault =
+      phase === 'directory-sync'
+        ? vi
+            .spyOn(Object.getPrototypeOf(directory), 'sync')
+            .mockRejectedValue(Error('injected sync failure'))
+        : vi.spyOn(f.store, 'acknowledgeSnapshotCleanup').mockImplementation(() => {
+            throw Error('crash before database acknowledgement');
+          });
+    try {
+      await expect(cleanupCompletedSnapshot(f.store, f.owner, 'first')).rejects.toThrow();
+      expect(existsSync(f.handoff.manifest.snapshot)).toBe(false);
+      expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual(['first']);
+    } finally {
+      fault.mockRestore();
+      await directory.close();
+    }
+    f.owner.release();
+    stores.splice(stores.indexOf(f.store), 1);
+    f.store.close();
+    await runCaptureWorker({ database: f.path, inbox: f.input.inbox });
+    const reopened = new CheckpointStore(f.path);
+    stores.push(reopened);
+    const owner = own(reopened);
+    expect(reopened.pendingSnapshotCleanupIds(owner)).toEqual([]);
+    expect(effects(reopened)).toEqual(before);
+    expect(reopened.captureJob('first')?.state).toBe('completed');
+  },
+);
+
+it('restores cleanup debt on completed replay, including a restored snapshot, without model replay', async () => {
+  const f = await prepared();
+  f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
+  const before = effects(f.store);
+  const bytes = readFileSync(f.handoff.manifest.snapshot);
+  expect(await cleanupCompletedSnapshot(f.store, f.owner, 'first')).toBe(true);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual([]);
+  writeFileSync(f.handoff.manifest.snapshot, bytes);
+  writeFileSync(f.handoff.ready, record(f.handoff.manifest));
+  const job = f.store.captureJob('first');
+  await importReadyHandoff(f.store, f.owner, f.handoff.ready);
+  expect(f.store.captureJob('first')).toEqual(job);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual(['first']);
+  expect(await cleanupCompletedSnapshot(f.store, f.owner, 'first')).toBe(true);
+  expect(existsSync(f.handoff.manifest.snapshot)).toBe(false);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual([]);
+  expect(effects(f.store)).toEqual(before);
+});
+
 it('uses relocated enrollment for live coverage without restoring the accepted path', async () => {
   const f = await fixture(
     'first',
@@ -205,13 +287,13 @@ it('imports physical inbox aliases without rewriting old manifest bodies', async
 
 it('enumerates completed cleanup authority only for the current owner', async () => {
   const f = await prepared();
-  expect(f.store.completedCaptureJobIds(f.owner)).toEqual([]);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual([]);
   f.store.finishCaptureJob(f.owner, f.attempt, []);
-  expect(f.store.completedCaptureJobIds(f.owner)).toEqual(['first']);
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual(['first']);
   f.owner.release();
-  expect(() => f.store.completedCaptureJobIds(f.owner)).toThrow('ownership');
+  expect(() => f.store.pendingSnapshotCleanupIds(f.owner)).toThrow('ownership');
   const next = own(f.store);
-  expect(f.store.completedCaptureJobIds(next)).toEqual(['first']);
+  expect(f.store.pendingSnapshotCleanupIds(next)).toEqual(['first']);
 });
 
 it('persists classified immutable preparation failure and abandons its attempt once', async () => {
@@ -628,6 +710,7 @@ it('conservatively retains completed snapshots through ambiguous manifests and c
   mkdirSync(f.handoff.manifest.snapshot);
   await expect(cleanupCompletedSnapshot(f.store, f.owner, 'first')).rejects.toThrow();
   expect(f.store.captureJob('first')?.state).toBe('completed');
+  expect(f.store.pendingSnapshotCleanupIds(f.owner)).toEqual(['first']);
   rmSync(f.handoff.manifest.snapshot, { recursive: true });
   writeFileSync(f.handoff.manifest.snapshot, bytes);
   expect(await cleanupCompletedSnapshot(f.store, f.owner, 'first')).toBe(true);
@@ -676,6 +759,8 @@ it('preserves publication FIFO across processes and clock rollback, independent 
   expect(later.acceptedAt < f.handoff.manifest.acceptedAt).toBe(true);
   expect(later.admissionOrder > f.handoff.manifest.admissionOrder).toBe(true);
   expect(f.store.runnableCaptureJobs(owner)).toEqual([]);
+  expect(f.store.nextRunnableCaptureJob(owner)).toBeUndefined();
+  expect(f.store.captureRecoveryPending()).toBe(false);
   await importReadyHandoff(f.store, owner, f.handoff.ready);
   expect(f.store.runnableCaptureJobs(owner).map((job) => job.manifest.id)).toEqual(['first']);
   const attempt = f.store.claimCaptureAttempt(owner, 'first')!;
@@ -738,6 +823,8 @@ it.each([1, 2, 99, null])(
     const later = await preserveHandoff({ ...f.input, id: 'later' });
     f.store.importCaptureJob(owner, later.manifest);
     expect(f.store.runnableCaptureJobs(owner)).toEqual([]);
+    expect(f.store.nextRunnableCaptureJob(owner)).toBeUndefined();
+    expect(f.store.captureRecoveryPending()).toBe(false);
     expect(f.store.claimCaptureAttempt(owner, 'first')).toBeUndefined();
     const other = await preserveHandoff({
       ...f.input,
@@ -746,10 +833,124 @@ it.each([1, 2, 99, null])(
     });
     f.store.importCaptureJob(owner, other.manifest);
     expect(f.store.runnableCaptureJobs(owner).map((job) => job.manifest.id)).toEqual(['other']);
+    expect(f.store.nextRunnableCaptureJob(owner)?.manifest.id).toBe('other');
+    expect(f.store.captureRecoveryPending()).toBe(true);
     expect(f.store.captureJob('first')?.state).toBe('queued');
     expect(await cleanupCompletedSnapshot(f.store, owner, 'first')).toBe(false);
   },
 );
+
+it('selects only the next job through ordered indexes and revalidates targeted claims', async () => {
+  const f = await fixture();
+  const owner = own(f.store);
+  await importReadyHandoff(f.store, owner, f.handoff.ready);
+  const sql = new DatabaseSync(f.path);
+  try {
+    const insert = sql.prepare(`INSERT INTO capture_jobs
+      (id, session_id, snapshot, accepted_at, admission_order, body, state, retry_eligible)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    sql.exec('BEGIN');
+    for (let i = 2; i <= 1030; i++) {
+      const id = `job-${i}`;
+      const completed = i > 30;
+      const manifest = {
+        ...f.handoff.manifest,
+        id,
+        source: { ...f.handoff.manifest.source, sessionId: id },
+        admissionOrder: String(i).padStart(32, '0'),
+      };
+      insert.run(
+        manifest.id,
+        manifest.source.sessionId,
+        manifest.snapshot,
+        manifest.acceptedAt,
+        manifest.admissionOrder,
+        JSON.stringify(manifest),
+        completed ? 'completed' : 'queued',
+        completed ? 0 : 1,
+      );
+    }
+    sql.exec('COMMIT');
+    // Import removes the signal. Restore it to exercise already-imported discovery.
+    writeFileSync(f.handoff.ready, JSON.stringify(f.handoff.manifest));
+    const execute = vi.spyOn(StatementSync.prototype, 'all');
+    const read = vi.spyOn(f.store, 'captureJob');
+    const runnableQueries = () =>
+      execute.mock.calls
+        .map((bindings, index) => ({
+          query: (execute.mock.contexts[index] as StatementSync).sourceSQL,
+          bindings,
+        }))
+        .filter(({ query }) => query.startsWith('SELECT job.id FROM capture_jobs AS job'));
+    try {
+      expect(f.store.nextRunnableCaptureJob(owner, 0)?.manifest.id).toBe('first');
+      expect(read.mock.calls).toEqual([['first']]);
+      const selection = runnableQueries()[0]!.query;
+      expect(selection).toContain('LIMIT ?');
+      expect(selection).not.toContain('AND job.id = ?');
+      expect(runnableQueries()).toEqual([
+        { query: selection, bindings: [CAPTURE_MAX_ATTEMPTS, 0, 1] },
+      ]);
+      execute.mockClear();
+      read.mockClear();
+      expect(f.store.captureRecoveryPending(0)).toBe(true);
+      expect(read).not.toHaveBeenCalled();
+      expect(runnableQueries()).toEqual([
+        { query: selection, bindings: [CAPTURE_MAX_ATTEMPTS, 0, 1] },
+      ]);
+      const plan = sql
+        .prepare(`EXPLAIN QUERY PLAN ${selection}`)
+        .all(CAPTURE_MAX_ATTEMPTS, Date.now(), 1)
+        .map((row) => row['detail']);
+      expect(plan).toContain('SCAN job USING INDEX capture_jobs_runnable_order');
+      expect(plan).toContain(
+        'SEARCH earlier USING INDEX capture_jobs_unresolved_session_order (session_id=?)',
+      );
+      expect(plan.some((detail) => String(detail).includes('TEMP B-TREE'))).toBe(false);
+      for (const update of [
+        "state = 'failed', retry_eligible = 0, diagnostic = 'Stopped'",
+        'next_attempt_at = 1000',
+        `attempt_count = ${CAPTURE_MAX_ATTEMPTS}`,
+        "active_attempt_id = 'already-active'",
+      ]) {
+        sql.exec(`UPDATE capture_jobs SET ${update} WHERE id = 'first'`);
+        expect(f.store.nextRunnableCaptureJob(owner, 0)?.manifest.id).toBe('job-2');
+        execute.mockClear();
+        expect(f.store.claimCaptureAttempt(owner, 'first', 0)).toBeUndefined();
+        expect(runnableQueries()).toEqual([
+          {
+            query: expect.stringContaining('AND job.id = ?'),
+            bindings: [CAPTURE_MAX_ATTEMPTS, 0, 'first', 1],
+          },
+        ]);
+        sql.exec(`UPDATE capture_jobs SET state = 'queued', retry_eligible = 1,
+        diagnostic = NULL, next_attempt_at = NULL, attempt_count = 0,
+        active_attempt_id = NULL WHERE id = 'first'`);
+      }
+      // Claims may target a different session, not just the globally earliest job.
+      execute.mockClear();
+      expect(f.store.claimCaptureAttempt(owner, 'job-30', 0)).toBeDefined();
+      expect(runnableQueries()).toEqual([
+        {
+          query: expect.stringContaining('AND job.id = ?'),
+          bindings: [CAPTURE_MAX_ATTEMPTS, 0, 'job-30', 1],
+        },
+      ]);
+      // A previously selected job is not authority after pause or a version change.
+      f.store.setCapturePaused(true);
+      expect(f.store.claimCaptureAttempt(owner, 'first')).toBeUndefined();
+      f.store.setCapturePaused(false);
+      sql.exec("UPDATE capture_jobs SET body = json_set(body, '$.version', 99) WHERE id = 'first'");
+      expect(f.store.claimCaptureAttempt(owner, 'first')).toBeUndefined();
+      expect(f.store.nextRunnableCaptureJob(owner)?.manifest.id).toBe('job-2');
+    } finally {
+      read.mockRestore();
+      execute.mockRestore();
+    }
+  } finally {
+    sql.close();
+  }
+});
 
 function probe(path: string) {
   const result = spawnSync(
@@ -837,6 +1038,40 @@ it('surfaces an early child failure without waiting forever in teardown', async 
   );
 });
 
+it('skips all durable writes for an unchanged validated notice', async () => {
+  const f = await fixture();
+  await publishProposalNotice(f.store);
+  const before = await fsPromises.stat(f.path + '.notice.json');
+  const open = vi.spyOn(fsPromises, 'open');
+  try {
+    await publishProposalNotice(f.store);
+    expect(open).not.toHaveBeenCalled();
+    const after = await fsPromises.stat(f.path + '.notice.json');
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeMs).toBe(before.mtimeMs);
+  } finally {
+    open.mockRestore();
+  }
+});
+
+it.each([
+  undefined,
+  '{',
+  'null',
+  '{}',
+  '{"generation":-1,"pending":0}',
+  '{"generation":0,"pending":"0"}',
+  '{"generation":1,"pending":0}',
+  '{"generation":0,"pending":1}',
+])('repairs a notice changed or removed after publication: %s', async (body) => {
+  const f = await fixture();
+  await publishProposalNotice(f.store);
+  if (body === undefined) await unlink(f.path + '.notice.json');
+  else writeFileSync(f.path + '.notice.json', body);
+  await publishProposalNotice(f.store);
+  expect(await readProposalNotice(f.path)).toEqual({ generation: 0, pending: 0 });
+});
+
 it('delays notices across commit-before-replacement SIGKILL, then repairs from SQLite on recovery', async () => {
   const f = await fixture();
   await publishProposalNotice(f.store);
@@ -886,38 +1121,42 @@ it('repairs same-count proposal edits after a failed notice-publication wake wit
   expect(await readProposalNotice(f.path)).toEqual({ generation: 2, pending: 1 });
 });
 
-it('repairs a committed change arriving during startup replacement before clean worker exit', async () => {
-  const f = await prepared();
-  const [proposal] = f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
-  f.owner.release();
-  const read = CheckpointStore.prototype.proposalNotice;
-  let changed = false;
-  vi.spyOn(CheckpointStore.prototype, 'proposalNotice').mockImplementation(function (
-    this: CheckpointStore,
-  ) {
-    const snapshot = read.call(this);
-    if (!changed) {
-      changed = true;
-      f.store.editProposal(proposal!.id, proposal!.revision, {
-        change: proposal!.change,
-        expected: null,
-        question: 'Changed during sidecar write',
-      });
-    }
-    return snapshot;
-  });
-  try {
-    await runCaptureWorker({
-      database: f.path,
-      inbox: f.input.inbox,
-      afterRelease: async () => {
-        expect(await readProposalNotice(f.path)).toEqual({ generation: 2, pending: 1 });
-      },
+it.each([false, true])(
+  'repairs a committed change before clean worker exit (existing notice: %s)',
+  async (existing) => {
+    const f = await prepared();
+    const [proposal] = f.store.finishCaptureJob(f.owner, f.attempt, [submission()]);
+    f.owner.release();
+    if (existing) await publishProposalNotice(f.store);
+    const read = CheckpointStore.prototype.proposalNotice;
+    let changed = false;
+    vi.spyOn(CheckpointStore.prototype, 'proposalNotice').mockImplementation(function (
+      this: CheckpointStore,
+    ) {
+      const snapshot = read.call(this);
+      if (!changed) {
+        changed = true;
+        f.store.editProposal(proposal!.id, proposal!.revision, {
+          change: proposal!.change,
+          expected: null,
+          question: 'Changed during sidecar write',
+        });
+      }
+      return snapshot;
     });
-  } finally {
-    vi.restoreAllMocks();
-  }
-});
+    try {
+      await runCaptureWorker({
+        database: f.path,
+        inbox: f.input.inbox,
+        afterRelease: async () => {
+          expect(await readProposalNotice(f.path)).toEqual({ generation: 2, pending: 1 });
+        },
+      });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  },
+);
 
 it.each([
   'import-insert',

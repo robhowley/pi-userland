@@ -7,6 +7,7 @@ import {
   CaptureWorkerOwnership,
   CapturePreparationError,
   CaptureRetryableError,
+  CAPTURE_BUDGET_MS,
   type CaptureAttempt,
 } from './capture-jobs.js';
 import {
@@ -15,8 +16,7 @@ import {
   importReadyHandoff,
   type HandoffInput,
 } from './capture-handoff.js';
-import { CAPTURE_BUDGET_MS, reviewPreparedCapture } from './capture.js';
-import { getPackageDir, ModelRuntime, SettingsManager } from '@earendil-works/pi-coding-agent';
+import type { reviewPreparedCapture } from './capture.js';
 import type { ProposalSubmission } from './proposals.js';
 import { publishProposalNotice } from './capture-notices.js';
 
@@ -78,7 +78,7 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
   let store: CheckpointStore | undefined;
   const seenSignals = new Set<string>();
   const blockedSignals = new Set<string>();
-  const cleaned = new Set<string>();
+  const attemptedCleanup = new Set<string>();
   const diagnose = async (message: string) => {
     try {
       await appendFile(database + '.capture.log', `${new Date().toISOString()} ${message}\n`, {
@@ -96,11 +96,11 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
     } catch (error) {
       await localFailure('notice-publication', 'store', error);
     }
-    for (const id of store!.completedCaptureJobIds(owner!)) {
-      if (cleaned.has(id)) continue;
-      cleaned.add(id);
+    for (const id of store!.pendingSnapshotCleanupIds(owner!)) {
+      if (attemptedCleanup.has(id)) continue;
+      attemptedCleanup.add(id);
       try {
-        await cleanupCompletedSnapshot(store!, owner!, id);
+        if (await cleanupCompletedSnapshot(store!, owner!, id)) attemptedCleanup.delete(id);
       } catch (error) {
         await localFailure('snapshot-cleanup', id, error);
       }
@@ -146,7 +146,7 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
       }
       // Completed rows, not ready files or model replay, authorize repair on every wake.
       await repairCompleted();
-      const job = store.runnableCaptureJobs(owner)[0];
+      const job = store.nextRunnableCaptureJob(owner);
       if (!job) {
         // Repair commits arriving during the preceding asynchronous sidecar write.
         await repairCompleted();
@@ -242,6 +242,9 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
           const { execution, source } = job.manifest;
           const { runtime } = execution;
           phase = 'reviewer-setup-prompt-cleanup';
+          const { getPackageDir, ModelRuntime, SettingsManager } =
+            await import('@earendil-works/pi-coding-agent');
+          check();
           // The SDK caches stored-auth command output process-wide. Clear the
           // selected host's own cache before resolving another project's auth.
           const { clearApiKeyCache } = await import(
@@ -272,7 +275,9 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
               throw Error('Originating model headers are unavailable from Pi configuration');
           }
           check();
-          submissions = await (options.review ?? reviewPreparedCapture)(
+          const review = options.review ?? (await import('./capture.js')).reviewPreparedCapture;
+          check();
+          submissions = await review(
             current,
             store,
             {

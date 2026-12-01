@@ -708,5 +708,7 @@ export async function cleanupCompletedSnapshot(
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   await synchronize(inbox);
+  // A crash before this write leaves retryable debt, including an absent file.
+  store.acknowledgeSnapshotCleanup(owner, id);
   return true;
 }

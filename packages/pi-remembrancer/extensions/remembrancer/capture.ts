@@ -23,7 +23,7 @@ import {
 import { buildOpeningPrompt, runReviewer, type ReviewerInput } from './reviewer.js';
 import { readTaskCatalog, type TaskRecord } from './taskwarrior.js';
 
-export const CAPTURE_BUDGET_MS = 300_000;
+export { CAPTURE_BUDGET_MS } from './capture-jobs.js';
 const cursor = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 
 /** One continuing reviewer stages results. Disposal and artifact cleanup precede publication. */
@@ -246,7 +246,8 @@ export async function reviewPreparedCapture(
         artifacts.assertDelivered();
         submitted = true;
         if (view)
-          for (const proposal of view.proposals) readProposal(db, proposal.id, proposal.revision);
+          for (const proposal of view.proposals)
+            db.assertProposalRevision(proposal.id, proposal.revision);
         staged = validateCaptureSubmission(args, current, view?.tasks ?? [], view?.proposals ?? []);
         assertFresh();
         return { ...reply({ accepted: true }), terminate: true };
@@ -267,7 +268,8 @@ export async function reviewPreparedCapture(
     artifacts.assertDelivered();
     if (!submitted || staged === undefined) throw new Error('Reviewer did not submit a result');
     if (view)
-      for (const proposal of view.proposals) readProposal(db, proposal.id, proposal.revision);
+      for (const proposal of view.proposals)
+        db.assertProposalRevision(proposal.id, proposal.revision);
   } finally {
     // runReviewer has already awaited disposal, including cancellation cleanup.
     artifacts.dispose();

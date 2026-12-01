@@ -1,4 +1,5 @@
 import process from 'node:process';
+import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
 import { fileURLToPath, URL } from 'node:url';
 const [piEntry, database, inbox] = process.argv.slice(2);
@@ -19,6 +20,28 @@ const { CaptureWorkerOwnership } = await jiti.import(
 );
 const owner = CaptureWorkerOwnership.claim(database);
 const { runCaptureWorker } = await jiti.import('../../extensions/remembrancer/capture-worker.ts');
+if (process.env.CAPTURE_HANG_STAGE === 'prompt') {
+  // Hold only the attempt clock until the parent has observed the hung prompt.
+  // SDK setup and the cleanup grace still use real timers.
+  const now = performance.now.bind(performance);
+  let started;
+  performance.now = () => (started === undefined ? 0 : now() - started);
+  const schedule = globalThis.setTimeout;
+  let deadline;
+  globalThis.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 1500 || deadline) return schedule(callback, delay, ...args);
+    deadline = schedule(() => {
+      if (started !== undefined) callback(...args);
+    }, delay);
+    return deadline;
+  };
+  process.once('message', (message) => {
+    if (message !== 'start-deadline' || !deadline) throw Error('Unexpected deadline signal');
+    started = now();
+    globalThis.setTimeout = schedule;
+    deadline.refresh();
+  });
+}
 await runCaptureWorker({
   database,
   inbox,

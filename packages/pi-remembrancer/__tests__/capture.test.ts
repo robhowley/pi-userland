@@ -285,6 +285,65 @@ it.each(['catalogue', 'cached candidate'])(
     expect(db.reviewed().map((row) => row.entryId)).toEqual(['promise', 'later']);
   },
 );
+it.each(['no edit', 'before submission', 'after submission'])(
+  'uses scalar freshness checks with %s',
+  async (editAt) => {
+    await capture();
+    const original = db.proposals()[0]!;
+    appendFileSync(file, message('later', 'promise', 'An unrelated update.'));
+    // Isolate revision checks from the independent context-generation guard.
+    const generation = vi
+      .spyOn(CheckpointStore.prototype, 'contextGeneration')
+      .mockReturnValue(db.contextGeneration());
+    const scalar = vi.spyOn(CheckpointStore.prototype, 'assertProposalRevision');
+    const hydrate = vi.spyOn(CheckpointStore.prototype, 'proposal');
+    const edit = () => {
+      expect(hydrate).not.toHaveBeenCalled();
+      db.editProposal(original.id, original.revision, {
+        change: original.change,
+        expected: original.expected,
+        question: 'Concurrent edit',
+      });
+      hydrate.mockClear();
+    };
+    const answer: CaptureScenario = async ({ lookup }) => {
+      await lookup('remembrancer_proposals', {});
+      if (editAt === 'before submission') edit();
+      return { records: [], dispositions: [] };
+    };
+    scenario(answer);
+    if (editAt === 'after submission')
+      runner.mockImplementation(async (input) => {
+        await answerCaptureReview(input, answer);
+        // Submission has returned, but the mocked reviewer has not resolved.
+        edit();
+      });
+    try {
+      const id = await capture();
+      expect(scalar).toHaveBeenCalledTimes(editAt === 'before submission' ? 1 : 2);
+      expect(scalar).toHaveBeenCalledWith(original.id, original.revision);
+      expect(hydrate).not.toHaveBeenCalled();
+      if (editAt !== 'no edit')
+        expect(scalar.mock.results.at(-1)).toMatchObject({
+          type: 'throw',
+          value: expect.objectContaining({ message: expect.stringContaining('Stale proposal') }),
+        });
+      expect(db.captureJob(id)).toMatchObject(
+        editAt !== 'no edit'
+          ? {
+              state: 'failed',
+              retryEligible: true,
+            }
+          : { state: 'completed' },
+      );
+    } finally {
+      scalar.mockRestore();
+      hydrate.mockRestore();
+      generation.mockRestore();
+    }
+  },
+);
+
 it('revises a differently labelled saved proposal from its exact edited draft without duplicating it', async () => {
   await capture();
   const first = db.proposals()[0]!;

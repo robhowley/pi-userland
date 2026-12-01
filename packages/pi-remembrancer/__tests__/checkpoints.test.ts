@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import type {
   Proposal,
@@ -66,6 +66,28 @@ function legacyProposal(id: string, state: ProposalState): Proposal {
     updatedAt: '2026-02-01T00:00:00.000Z',
   };
 }
+
+it('checks scalar revisions without parsing bodies and observes concurrent edits and deletion', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'remembrancer-revision-'));
+  const store = new CheckpointStore(join(dir, 'index.sqlite'));
+  const sql = new DatabaseSync(store.file);
+  try {
+    sql
+      .prepare('INSERT INTO proposals VALUES (?, ?, ?, ?)')
+      .run('candidate', 7, 'pending', 'invalid JSON');
+    expect(() => store.assertProposalRevision('candidate', 7)).not.toThrow();
+    expect(() => store.assertProposalRevision('candidate', 6)).toThrow('Stale proposal');
+    sql.prepare('UPDATE proposals SET revision = 8 WHERE id = ?').run('candidate');
+    expect(() => store.assertProposalRevision('candidate', 7)).toThrow('Stale proposal');
+    expect(() => store.assertProposalRevision('candidate', 8)).not.toThrow();
+    sql.prepare('DELETE FROM proposals WHERE id = ?').run('candidate');
+    expect(() => store.assertProposalRevision('candidate', 8)).toThrow('Missing proposal');
+  } finally {
+    sql.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 function restoreLegacyCaptureSchema(sql: DatabaseSync) {
   sql.exec(`DROP TABLE capture_jobs; DROP TABLE capture_control;
@@ -159,7 +181,7 @@ it('repairs only changed legacy proposals once in every state, preserving all ot
     });
     expect(store.contextGeneration()).toBe(100 + changed);
     expect(store.proposalNotice()).toEqual({ generation: 200 + changed, pending: 4 });
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(2);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
     const repaired = sql.prepare('SELECT * FROM proposals ORDER BY rowid').all();
     store.close();
     store = new CheckpointStore(path);
@@ -167,7 +189,7 @@ it('repairs only changed legacy proposals once in every state, preserving all ot
     expect(store.contextGeneration()).toBe(100 + changed);
     expect(store.proposalNotice()).toEqual({ generation: 200 + changed, pending: 4 });
     expect(untouched()).toEqual(before);
-    // Recreated triggers continue to invalidate previews and prepared captures.
+    // Migrated triggers continue to invalidate previews and prepared captures.
     const clean = store.proposal('pending-none')!;
     store.dismissProposal(clean.id, clean.revision);
     expect(store.contextGeneration()).toBe(101 + changed);
@@ -219,7 +241,7 @@ it('rolls back repairs, generations, trigger replacement and migration marker on
     const repaired = new CheckpointStore(path);
     expect(repaired.proposals().map((value) => value.revision)).toEqual([8, 8]);
     expect(repaired.contextGeneration()).toBe(Number(context[0]!['generation']) + 2);
-    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(2);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
     const finalRows = sql.prepare('SELECT * FROM proposals ORDER BY rowid').all();
     repaired.close();
     const reopened = new CheckpointStore(path);
@@ -230,6 +252,197 @@ it('rolls back repairs, generations, trigger replacement and migration marker on
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('opens a current database without schema statements or a write lock, still repairing permissions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'remembrancer-current-schema-'));
+  const path = join(dir, 'index.sqlite');
+  const first = new CheckpointStore(path);
+  first.finish({ sources: [{ ...a, seedSince: '2026-01-01' }], checkpoints: [a] });
+  first.close();
+  const sql = new DatabaseSync(path);
+  const schema = sql.prepare('PRAGMA schema_version').get();
+  const context = sql.prepare('SELECT * FROM review_context').all();
+  chmodSync(path, 0o644);
+  sql.exec('BEGIN IMMEDIATE');
+  const exec = vi.spyOn(DatabaseSync.prototype, 'exec');
+  const prepare = vi.spyOn(DatabaseSync.prototype, 'prepare');
+  let reopened: CheckpointStore | undefined;
+  try {
+    reopened = new CheckpointStore(path);
+    expect(exec.mock.calls).toEqual([['PRAGMA busy_timeout = 5000']]);
+    expect(prepare.mock.calls).toEqual([['PRAGMA user_version']]);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  } finally {
+    exec.mockRestore();
+    prepare.mockRestore();
+    sql.exec('ROLLBACK');
+    reopened?.close();
+  }
+  try {
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
+    expect(sql.prepare('PRAGMA schema_version').get()).toEqual(schema);
+    expect(sql.prepare('SELECT * FROM review_context').all()).toEqual(context);
+    const store = new CheckpointStore(path);
+    try {
+      expect(store.reviewed()).toEqual([{ ...a, since: null }]);
+    } finally {
+      store.close();
+    }
+  } finally {
+    sql.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('upgrades version 3 with queue indexes and cleanup debt, preserving rows, triggers and generations', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'remembrancer-queue-migration-'));
+  const path = join(dir, 'index.sqlite');
+  const original = new CheckpointStore(path);
+  original.finish({ sources: [{ ...a, seedSince: '2026-01-01' }], checkpoints: [a] });
+  original.close();
+  let sql = new DatabaseSync(path);
+  sql.exec(`DROP INDEX capture_jobs_runnable_order;
+    DROP INDEX capture_jobs_unresolved_session_order;
+    DROP INDEX capture_jobs_snapshot_cleanup;
+    ALTER TABLE capture_jobs DROP COLUMN snapshot_cleanup_pending;
+    PRAGMA user_version = 3;`);
+  sql.exec(`INSERT INTO capture_jobs
+    (id, session_id, snapshot, accepted_at, admission_order, body, state, retry_eligible,
+     attempt_count, next_attempt_at)
+    VALUES ('retained', 'session', '/snapshot', 'accepted', 'order', '{"version":99}',
+      'queued', 1, 2, 1000);`);
+  const jobs = sql.prepare('SELECT * FROM capture_jobs').all();
+  const schema = Number(sql.prepare('PRAGMA schema_version').get()!['schema_version']);
+  const context = sql.prepare('SELECT * FROM review_context').all();
+  const triggers = sql.prepare("SELECT * FROM sqlite_master WHERE type = 'trigger'").all();
+  let upgraded: CheckpointStore | undefined;
+  try {
+    upgraded = new CheckpointStore(path);
+    // Node 22 can retain stale SELECT * columns after another connection's ALTER TABLE.
+    sql.close();
+    sql = new DatabaseSync(path);
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(5);
+    expect(sql.prepare('PRAGMA schema_version').get()!['schema_version']).toBe(schema + 4);
+    expect(sql.prepare('SELECT * FROM capture_jobs').all()).toEqual(
+      jobs.map((job) => ({ ...job, snapshot_cleanup_pending: 1 })),
+    );
+    expect(sql.prepare('SELECT * FROM review_context').all()).toEqual(context);
+    expect(sql.prepare("SELECT * FROM sqlite_master WHERE type = 'trigger'").all()).toEqual(
+      triggers,
+    );
+    expect(upgraded.reviewed()).toEqual([{ ...a, since: null }]);
+    expect(
+      sql
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'capture_jobs_%' ORDER BY name",
+        )
+        .all(),
+    ).toEqual([
+      { name: 'capture_jobs_runnable_order' },
+      { name: 'capture_jobs_snapshot_cleanup' },
+      { name: 'capture_jobs_unresolved_session_order' },
+    ]);
+  } finally {
+    upgraded?.close();
+    sql.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('rejects a newer schema without changing its schema or data and still repairs permissions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'remembrancer-newer-schema-'));
+  const path = join(dir, 'index.sqlite');
+  const sql = new DatabaseSync(path);
+  sql.exec(`CREATE TABLE future_data (body TEXT);
+    INSERT INTO future_data VALUES ('preserved'); PRAGMA user_version = 99;`);
+  const schema = sql.prepare('PRAGMA schema_version').get();
+  chmodSync(path, 0o644);
+  try {
+    expect(() => new CheckpointStore(path)).toThrow('Unsupported remembrancer schema version 99');
+    expect(sql.prepare('PRAGMA user_version').get()!['user_version']).toBe(99);
+    expect(sql.prepare('PRAGMA schema_version').get()).toEqual(schema);
+    expect(sql.prepare('SELECT * FROM future_data').all()).toEqual([{ body: 'preserved' }]);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    sql.exec('BEGIN IMMEDIATE; ROLLBACK');
+  } finally {
+    sql.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(['fresh', 'legacy'] as const)(
+  'migrates concurrent %s openers exactly once',
+  async (kind) => {
+    const dir = mkdtempSync(join(tmpdir(), 'remembrancer-concurrent-migration-'));
+    const path = join(dir, 'index.sqlite');
+    const sql = new DatabaseSync(path);
+    if (kind === 'legacy') {
+      sql.exec(`CREATE TABLE sources (session_id TEXT PRIMARY KEY, session_file TEXT NOT NULL);
+      CREATE TABLE reviewed_boundaries (session_id TEXT NOT NULL, tip_id TEXT NOT NULL,
+        PRIMARY KEY (session_id, tip_id));`);
+      sql.prepare('INSERT INTO sources VALUES (?, ?)').run(a.sessionId, a.file);
+      sql.prepare('INSERT INTO reviewed_boundaries VALUES (?, ?)').run(a.sessionId, a.entryId);
+    }
+    sql.exec('BEGIN IMMEDIATE');
+    const children = Array.from({ length: 2 }, () => {
+      const child = fork(
+        fileURLToPath(new URL('./fixtures/checkpoint-migration-child.mjs', import.meta.url)),
+        [path],
+        { execArgv: ['--experimental-strip-types'], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] },
+      );
+      let stderr = '';
+      child.stderr!.on('data', (chunk) => {
+        stderr += String(chunk);
+      });
+      const exited = once(child, 'exit');
+      const waiting = once(child, 'message').then(([message]) => expect(message).toBe('waiting'));
+      const result = new Promise<unknown>((resolve, reject) => {
+        child.on('message', (message) => {
+          if (message !== 'waiting') resolve(message);
+        });
+        exited.then(([code]) => {
+          if (code !== 0) reject(new Error(stderr));
+        });
+      });
+      return { child, exited, waiting, result };
+    });
+    try {
+      await Promise.all(
+        children.map(({ waiting, exited }) =>
+          Promise.race([
+            waiting,
+            exited.then(() => {
+              throw new Error('Migration child exited before waiting');
+            }),
+          ]),
+        ),
+      );
+      sql.exec('COMMIT');
+      const results = await Promise.all(children.map(({ result }) => result));
+      expect(results[0]).toEqual(results[1]);
+      expect(results[0]).toEqual({
+        version: 5,
+        schema: sql.prepare('PRAGMA schema_version').get()!['schema_version'],
+        sources: kind === 'legacy' ? [{ sessionId: 'a', file: a.file, seedSince: null }] : [],
+        reviewed: kind === 'legacy' ? [{ ...a, since: null }] : [],
+      });
+      expect(
+        sql.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type = 'trigger'").get()![
+          'count'
+        ],
+      ).toBe(9);
+      for (const { exited } of children) expect(await exited).toEqual([0, null]);
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    } finally {
+      for (const { child } of children) {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+      await Promise.all(children.map(({ exited }) => exited));
+      sql.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
 
 it('persists enrollment separately from finished boundaries and updates source paths', () => {
   const dir = mkdtempSync(join(tmpdir(), 'remembrancer-store-'));
@@ -267,7 +480,10 @@ it('replaces persisted enrollment triggers without resetting rows or generation'
         UPDATE review_context SET generation = generation + 1 WHERE singleton = 1;
       END`);
   }
-  old.exec('UPDATE review_context SET generation = 42 WHERE singleton = 1');
+  old.exec(`DROP INDEX capture_jobs_snapshot_cleanup;
+    ALTER TABLE capture_jobs DROP COLUMN snapshot_cleanup_pending;
+    UPDATE review_context SET generation = 42 WHERE singleton = 1;
+    PRAGMA user_version = 2;`);
   old.close();
   store = new CheckpointStore(path);
   try {
