@@ -8,7 +8,7 @@ import { Text } from '@mariozechner/pi-tui';
 import type { ObservedRunArgs, ParsedResult, RunContext } from './types';
 import { ensureRunDir } from './storage/log-store';
 import { runNative } from './native';
-import { resolveParser, listParsers } from './config/registry';
+import { resolveParser } from './config/registry';
 import { readTail } from './parsers/utils';
 import tailFallback from './parsers/tail-fallback';
 import {
@@ -19,20 +19,6 @@ import {
 } from './storage/session-stats';
 
 export default function structuredReturn(pi: ExtensionAPI) {
-  pi.registerCommand('sr-parsers', {
-    description: 'List built-in structured-return parsers',
-    handler: async (_args, ctx) => {
-      const lines: string[] = ['structured-return parsers', ''];
-
-      lines.push('built-in:');
-      for (const { id, autoDetect } of listParsers()) {
-        lines.push(`  ${id}${autoDetect ? '  (auto-detect)' : ''}`);
-      }
-
-      ctx.ui.notify(lines.join('\n'), 'info');
-    },
-  });
-
   pi.registerCommand('sr-stats', {
     description:
       'Show token savings from structured-return (current session + cwd lifetime + lifetime)',

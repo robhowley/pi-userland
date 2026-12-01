@@ -150,7 +150,7 @@ it.each([0, 7])(
 );
 
 it.each(['module', 'built-in-id', 'remap', 'bad-json', 'invalid-regex', 'missing-module'])(
-  'ignores %s configuration during listing and execution in either cwd',
+  'ignores %s configuration during registration and execution in either cwd',
   async (kind) => {
     const cwd = temporary();
     const other = temporary();
@@ -171,21 +171,11 @@ it.each(['module', 'built-in-id', 'remap', 'bad-json', 'invalid-regex', 'missing
       path.join(cwd, '.pi/structured-return.json'),
       kind === 'bad-json' ? '{' : JSON.stringify({ parsers: [registration] }),
     );
-    const notify = vi.fn();
-    let parsers!: (args: string, ctx: ExtensionContext) => Promise<void>;
-    const registered = tool((id, value) => {
-      if (id === 'sr-parsers') parsers = value.handler;
-    });
+    const commands: string[] = [];
+    const registered = tool((id) => commands.push(id));
+    expect(commands).toEqual(['sr-stats']);
+    expect(fs.existsSync(marker)).toBe(false);
     for (const executionCwd of [cwd, other]) {
-      await parsers('', {
-        ...context(executionCwd),
-        ui: { notify },
-      } as unknown as ExtensionContext);
-      const listing = notify.mock.calls.at(-1)![0];
-      expect(listing.split('\n').filter((line: string) => line.startsWith('  '))).toHaveLength(37);
-      expect(listing).not.toContain('fixture');
-      expect(listing).not.toContain('custom.mjs');
-      expect(listing).not.toContain('project-local');
       const result = await registered.execute(
         'inert-config',
         {
