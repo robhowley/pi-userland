@@ -349,6 +349,110 @@ test('polling wait rejects I/O errors and clears timers and abort listeners', as
   }
 });
 
+test('admission reclaims historical pointers but preserves history and skips it on later sweeps', async () => {
+  const session = savedSession();
+  const transcript = session.getSessionFile();
+  const source = readFileSync(transcript, 'utf8');
+  const history = [
+    syntheticRun({ exit: true, sessionId: session.getSessionId() }),
+    syntheticRun({ exit: true }),
+    syntheticRun(),
+  ];
+  const completed = join(history[0].dir, 'status.json');
+  writeFileSync(
+    completed,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(completed, 'utf8')),
+      status: 'completed',
+      exitCode: 0,
+      finishedAt: new Date().toISOString(),
+    }),
+  );
+  writeFileSync(join(history[1].dir, 'exit'), '31');
+  const dead = join(history[2].dir, 'status.json');
+  writeFileSync(
+    dead,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(dead, 'utf8')),
+      status: 'starting',
+      pid: undefined,
+      startedAt: '2000-01-01T00:00:00.000Z',
+    }),
+  );
+  const absent = lockPath(randomUUID());
+  writeFileSync(absent, randomUUID());
+  const missing = join(locks, 'missing.lock');
+  symlinkSync(join(root, 'absent-pointer-target'), missing);
+  for (const state of history) {
+    writeFileSync(lockPath(state.sessionId), state.runId);
+    for (const file of ['prompt.txt', 'stdout.log', 'stderr.log', 'final.json'])
+      writeFileSync(join(state.dir, file), `${state.runId}:${file}`);
+  }
+  try {
+    await run();
+    for (const state of history) {
+      assert.ok(!existsSync(lockPath(state.sessionId)), 'historical pointer was reclaimed');
+      for (const file of ['prompt.txt', 'stdout.log', 'stderr.log', 'final.json'])
+        assert.equal(readFileSync(join(state.dir, file), 'utf8'), `${state.runId}:${file}`);
+    }
+    assert.ok(!readdirSync(locks).includes('missing.lock'));
+    assert.ok(!existsSync(absent));
+    const waited = await call({ action: 'wait', runIds: history.map((state) => state.runId) });
+    assert.deepEqual(
+      waited.runs.map((state) => state.status),
+      ['completed', 'failed', 'failed'],
+    );
+    assert.deepEqual(
+      waited.runs.map((state) => state.exitCode),
+      [0, 31, null],
+    );
+    const statuses = history.map((state) => readFileSync(join(state.dir, 'status.json'), 'utf8'));
+    try {
+      // Any historical status read would now fail admission, not merely cost more time.
+      for (const state of history) writeFileSync(join(state.dir, 'status.json'), '{');
+      await run();
+    } finally {
+      history.forEach((state, index) =>
+        writeFileSync(join(state.dir, 'status.json'), statuses[index]),
+      );
+    }
+    const resumed = await run({ sessionId: session.getSessionId() });
+    assert.equal(resumed.status, 'completed');
+    assert.ok(JSON.parse(resumed.result).argv.includes(session.getSessionId()));
+    assert.equal(readFileSync(transcript, 'utf8'), source);
+  } finally {
+    rmSync(absent, { force: true });
+    rmSync(missing, { force: true });
+    for (const state of history) rmSync(lockPath(state.sessionId), { force: true });
+  }
+});
+
+test('admission retains startup-grace and live pointers', async () => {
+  const live = syntheticRun();
+  const starting = syntheticRun();
+  const status = join(starting.dir, 'status.json');
+  writeFileSync(
+    status,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(status, 'utf8')),
+      status: 'starting',
+      pid: undefined,
+    }),
+  );
+  for (const state of [live, starting]) writeFileSync(lockPath(state.sessionId), state.runId);
+  try {
+    await run();
+    for (const state of [live, starting])
+      assert.equal(readFileSync(lockPath(state.sessionId), 'utf8'), state.runId);
+    assert.equal(JSON.parse(readFileSync(status, 'utf8')).status, 'starting');
+  } finally {
+    for (const state of [live, starting]) {
+      rmSync(lockPath(state.sessionId), { force: true });
+      rmSync(state.dir, { recursive: true });
+    }
+  }
+});
+
 test('concurrent processes replace a terminal session pointer once, then wait and resume', async () => {
   const sessionId = randomUUID();
   const first = await run({ sessionId });
@@ -367,6 +471,9 @@ test('concurrent processes replace a terminal session pointer once, then wait an
   for (const response of responses.filter((response) => response.isError))
     assert.match(response.content[0].text, /already running/);
   const active = decode(accepted[0]);
+  assert.equal(readFileSync(pointer, 'utf8'), active.runId);
+  const historical = await call({ action: 'wait', runIds: [first.runId], timeoutMs: 0 });
+  assert.equal(historical.runs[0].status, 'completed');
   assert.equal(readFileSync(pointer, 'utf8'), active.runId);
   const timed = await call({ action: 'wait', runIds: [active.runId], timeoutMs: 30 });
   assert.equal(timed.timedOut, true);
@@ -660,6 +767,33 @@ test('admission retains an unreadable or invalid active pointer and rejects a se
   }
 });
 
+test.each(['unreadable', 'directory', 'invalid ID'])(
+  'admission fails closed and keeps an %s pointer',
+  async (variant) => {
+    const pointer = lockPath(randomUUID());
+    writeFileSync(pointer, 'not-a-run-id');
+    if (variant === 'unreadable') chmodSync(pointer, 0);
+    if (variant === 'directory') {
+      rmSync(pointer);
+      mkdirSync(pointer);
+    }
+    try {
+      const response = await execute({ action: 'run', prompt: 'TASK' });
+      assert.equal(response.isError, true);
+      assert.match(
+        response.content[0].text,
+        { unreadable: /EACCES|EPERM/, directory: /EISDIR/, 'invalid ID': /Invalid run ID/ }[
+          variant
+        ],
+      );
+      assert.ok(existsSync(pointer));
+    } finally {
+      chmodSync(pointer, 0o700);
+      rmSync(pointer, { recursive: variant === 'directory' });
+    }
+  },
+);
+
 test.each([0, 31])(
   'recorded completion with exit %s releases the session despite a live background descendant',
   async (code) => {
@@ -673,6 +807,8 @@ test.each([0, 31])(
       process.kill(pid, 0);
       const state = JSON.parse(readFileSync(join(runs, first.runId, 'status.json'), 'utf8'));
       process.kill(-state.pid, 0);
+      await run();
+      assert.ok(!existsSync(lockPath(first.sessionId)));
       const resumed = await run({ sessionId: first.sessionId });
       assert.equal(resumed.status, 'completed');
       assert.equal(readFileSync(lockPath(first.sessionId), 'utf8'), resumed.runId);
@@ -721,6 +857,16 @@ test('parent exit keeps ownership until a cooperatively terminating process grou
     await until(() => existsSync(`${release}.term`));
     assert.ok(alive());
     const pointer = lockPath(first.sessionId);
+    const status = join(runs, first.runId, 'status.json');
+    const state = JSON.parse(readFileSync(status, 'utf8'));
+    assert.equal(state.exitCode, undefined);
+    assert.ok(!existsSync(join(runs, first.runId, 'exit')));
+    writeFileSync(
+      status,
+      JSON.stringify({ ...state, status: 'failed', finishedAt: new Date().toISOString() }),
+    );
+    await run();
+    assert.equal(readFileSync(pointer, 'utf8'), first.runId);
     const contender = await worker();
     const rejected = await contender({ action: 'run', prompt: 'TASK', sessionId: first.sessionId });
     assert.equal(rejected.isError, true);
@@ -745,10 +891,22 @@ test('an absent run directory is a stale pointer, not an unreadable run', async 
 });
 
 test('concurrent processes enforce the global 64-run admission limit', async () => {
-  const live = Array.from({ length: 63 }, () => syntheticRun());
+  const stale = lockPath(randomUUID());
+  writeFileSync(stale, randomUUID());
+  const live = Array.from({ length: 64 }, () => syntheticRun());
   for (const state of live) writeFileSync(lockPath(state.sessionId), state.runId);
   const release = gate();
   try {
+    const rejected = await execute({ action: 'run', prompt: 'TASK' });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.content[0].text, /limit reached/);
+    assert.ok(!existsSync(stale), 'safe cleanup survives a later admission error');
+    for (const state of live)
+      assert.equal(readFileSync(lockPath(state.sessionId), 'utf8'), state.runId);
+    const slot = live.pop();
+    rmSync(lockPath(slot.sessionId));
+    rmSync(slot.dir, { recursive: true });
+    writeFileSync(stale, randomUUID());
     const workers = await Promise.all(Array.from({ length: 4 }, () => worker()));
     const responses = await Promise.all(
       workers.map((send) => send({ action: 'run', prompt: `GATE:${release}`, mode: 'detached' })),
@@ -758,6 +916,10 @@ test('concurrent processes enforce the global 64-run admission limit', async () 
     for (const response of responses.filter((response) => response.isError))
       assert.match(response.content[0].text, /limit reached/);
     const active = decode(accepted[0]);
+    assert.ok(
+      !existsSync(stale),
+      'stale pointers stay removed even when later contenders hit capacity',
+    );
     writeFileSync(release, 'release');
     const done = await call({ action: 'wait', runIds: [active.runId], timeoutMs: 3000 });
     assert.equal(done.runs[0].status, 'completed');
