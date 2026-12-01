@@ -1,19 +1,21 @@
 import assert from 'node:assert/strict';
-import { execFileSync, fork } from 'node:child_process';
+import childProcess, { execFileSync, fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import {
+import fs, {
   chmodSync,
   copyFileSync,
   existsSync,
   mkdtempSync,
+  mkdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, test } from 'vitest';
+import { afterAll, afterEach, test, vi } from 'vitest';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-stop-'));
 process.env.PI_PROC_HOME = join(root, 'state');
@@ -253,12 +255,119 @@ test('concurrent cross-process stops are idempotent and detached work survives i
     stoppers.map((send) => send({ action: 'stop', runIds: [fixture.runId] })),
   );
   for (const response of responses) {
-    assert.ok(['stopped', 'already_exited'].includes(response.runs[0].outcome));
+    assert.ok(
+      ['stopped', 'already_exited'].includes(response.runs[0].outcome),
+      JSON.stringify(response),
+    );
     assertStopped(response, fixture, response.runs[0].outcome);
   }
   assert.ok(responses.some((response) => response.runs[0].outcome === 'stopped'));
   assertStopped(await stop(fixture.runId), fixture, 'already_exited');
 }, 20000);
+
+test.each([
+  ['identity', 'exits'],
+  ['identity', 'survives'],
+  ['signal', 'exits'],
+  ['signal', 'survives'],
+])(
+  'a concurrent Linux kill causes an escalation %s error while group work %s',
+  async (fault, ending) => {
+    const runId = randomUUID();
+    const pid = 1073741824;
+    mkdirSync(join(process.env.PI_PROC_HOME, 'runs', runId), { recursive: true });
+    save(runId, {
+      runId,
+      sessionId: randomUUID(),
+      cwd: root,
+      mode: 'detached',
+      status: 'running',
+      startedAt: new Date().toISOString(),
+      pid,
+      processIdentity: 'linux:123',
+    });
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const read = fs.readFileSync;
+    const exec = childProcess.execFileSync;
+    const kill = process.kill;
+    const signals = [];
+    let identities = 0;
+    let terminating = false;
+    let probes = 0;
+    let gone = false;
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    vi.useFakeTimers();
+    const reads = vi.spyOn(fs, 'readFileSync').mockImplementation((path, ...args) => {
+      if (path === `/proc/${pid}/stat`) {
+        const fields = Array(20).fill('0');
+        fields[0] = 'S';
+        fields[2] = String(pid);
+        fields[19] = '123';
+        return `${pid} (sh) ${fields.join(' ')}`;
+      }
+      if (path === `/proc/${pid}/cmdline`) {
+        // The other stopper kills the group between our stat and argv reads.
+        if (++identities === 2 && fault === 'identity') terminating = true;
+        return terminating ? '' : `/bin/sh\0-c\0script\0pi-proc:${runId}\0`;
+      }
+      return read(path, ...args);
+    });
+    const processes = vi
+      .spyOn(childProcess, 'execFileSync')
+      .mockImplementation((file, args, ...rest) => {
+        if (file === '/bin/ps' && args.join(' ') === '-axo pid=,pgid=,stat=') {
+          // A killed child can still appear live while the leader is already gone.
+          if (terminating && ++probes > 1 && ending === 'exits') gone = true;
+          return gone ? '1 1 S\n' : `${terminating ? pid + 1 : pid} ${pid} S\n`;
+        }
+        return exec(file, args, ...rest);
+      });
+    const signaling = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
+      if (Math.abs(target) !== pid) return kill(target, signal);
+      if (signal !== 0) signals.push(signal);
+      if (signal === 'SIGKILL') {
+        terminating = true;
+        throw Object.assign(new Error('kill EPERM'), { code: 'EPERM' });
+      }
+      if (gone) throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+      return true;
+    });
+    syncBuiltinESMExports();
+    try {
+      const started = Date.now();
+      const pending = stop(runId);
+      await vi.runAllTimersAsync();
+      const response = await pending;
+      assert.ok(Date.now() - started <= 2000, 'original grace and confirmation bound');
+      assert.deepEqual(
+        signals,
+        fault === 'identity' ? ['SIGTERM'] : ['SIGTERM', 'SIGKILL'],
+        'no unverified or retried signals',
+      );
+      assert.equal(identities, 2, 'escalation rechecks identity');
+      assert.equal(
+        response.runs[0].outcome,
+        ending === 'exits' ? 'stopped' : 'failed',
+        JSON.stringify(response),
+      );
+      if (ending === 'survives') {
+        assert.equal(response.runs[0].status, 'running');
+        assert.match(
+          response.runs[0].error,
+          fault === 'identity' ? /Cannot verify process group leader/ : /kill EPERM/,
+        );
+      }
+    } finally {
+      reads.mockRestore();
+      processes.mockRestore();
+      signaling.mockRestore();
+      syncBuiltinESMExports();
+      Object.defineProperty(process, 'platform', platform);
+      vi.useRealTimers();
+      rmSync(join(process.env.PI_PROC_HOME, 'runs', runId), { recursive: true, force: true });
+    }
+  },
+);
 
 test('stop validates every ID and record before signaling any group', async () => {
   const fixture = await launch();

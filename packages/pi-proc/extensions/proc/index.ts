@@ -358,7 +358,14 @@ async function stopRun(initial: State) {
       signalGroup('SIGTERM');
       // Cancellation cannot abandon cleanup once signaling has begun.
       if (!(await waitForExit(1000))) {
-        signalGroup('SIGKILL');
+        try {
+          signalGroup('SIGKILL');
+        } catch (cause) {
+          // Another stopper may kill the leader before the rest of the group exits.
+          // Use the same KILL confirmation budget, but send no unverified signal.
+          await waitForExit(1000);
+          throw cause;
+        }
         if (!(await waitForExit(1000)))
           throw new Error('Process group survived SIGKILL confirmation');
       }
