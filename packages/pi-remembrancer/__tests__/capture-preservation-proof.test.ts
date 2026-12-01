@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -21,6 +21,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import { CaptureWorkerOwnership } from '../extensions/remembrancer/capture-jobs.js';
@@ -273,6 +274,38 @@ it.each(['EACCES', 'ENOSPC'])(
     expect(failure).not.toHaveProperty('cause');
   },
 );
+
+it('preserves and releases repeated handoffs without SQLite warnings, retaining foreground warnings', async () => {
+  const input = await fixture();
+  const { stderr } = await promisify(execFile)(
+    process.execPath,
+    [
+      '--loader',
+      fileURLToPath(new URL('./fixtures/typescript-loader.mjs', import.meta.url)),
+      '--input-type=module',
+      '--eval',
+      `
+        import assert from 'node:assert/strict';
+        import { preserveHandoff } from ${JSON.stringify(new URL('../extensions/remembrancer/capture-handoff.ts', import.meta.url).href)};
+        const input = JSON.parse(process.argv[1]);
+        process.emitWarning('foreground-warning-probe', 'ExperimentalWarning');
+        for (const id of ['first', 'second']) {
+          const result = await preserveHandoff({ ...input, id });
+          assert.equal(result.manifest.id, id);
+          assert.equal(result.cleanupDiagnostic, undefined);
+        }
+        await assert.rejects(preserveHandoff({ ...input, id: 'first' }), { code: 'EEXIST' });
+      `,
+      JSON.stringify(input),
+    ],
+    // Do not inherit warning suppression or loaders from the test runner.
+    { env: {}, timeout: 8000 },
+  );
+  expect(stderr).not.toContain('SQLite is an experimental feature');
+  expect(stderr).toContain('ExperimentalWarning: foreground-warning-probe');
+  expect(await readyNames(input)).toEqual(['first.ready.json', 'second.ready.json']);
+  expect(await readFile(join(input.inbox, 'second.snapshot.jsonl'), 'utf8')).toBe(original);
+});
 
 it('reports a lock-holder startup failure as local I/O, not live contention', async () => {
   const input = await fixture();
