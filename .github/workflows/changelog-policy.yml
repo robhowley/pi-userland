@@ -1,0 +1,102 @@
+name: Changelog Policy
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  pull-requests: read
+
+jobs:
+  changelog-policy:
+    name: changelog-policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            try {
+              const request = { ...context.repo, pull_number: context.issue.number };
+              const snapshot = (pr) => {
+                if (
+                  !pr ||
+                  typeof pr.head?.sha !== 'string' || !/^[0-9a-f]{40}$/.test(pr.head.sha) ||
+                  typeof pr.base?.sha !== 'string' || !/^[0-9a-f]{40}$/.test(pr.base.sha) ||
+                  !Number.isInteger(pr.changed_files) || pr.changed_files < 0 ||
+                  pr.changed_files >= 3000 ||
+                  !Number.isSafeInteger(pr.user?.id) || pr.user.id <= 0 ||
+                  typeof pr.user.login !== 'string' || !pr.user.login ||
+                  !['User', 'Bot', 'Organization'].includes(pr.user.type) ||
+                  [pr.head, pr.base].some((side) =>
+                    typeof side.ref !== 'string' || !side.ref ||
+                    !Number.isSafeInteger(side.repo?.id) || side.repo.id <= 0)
+                ) {
+                  throw new Error('Invalid PR metadata or file count at the 3000-file API cap.');
+                }
+                return JSON.stringify([
+                  pr.head.sha, pr.base.sha, pr.changed_files,
+                  pr.head.ref, pr.base.ref, pr.head.repo.id, pr.base.repo.id,
+                  pr.user.login, pr.user.id, pr.user.type,
+                ]);
+              };
+              const { data: pr } = await github.rest.pulls.get(request);
+              const before = snapshot(pr);
+              if (pr.head.sha !== context.payload.pull_request?.head?.sha) {
+                throw new Error('PR head changed since this run was scheduled. Run the check on the current head.');
+              }
+
+              const files = new Set();
+              const protectedPaths = new Set();
+              for (let page = 1; ; page++) {
+                const { data } = await github.rest.pulls.listFiles({
+                  ...request, per_page: 100, page,
+                });
+                if (!Array.isArray(data) || data.length > 100) {
+                  throw new Error('Invalid changed-files response.');
+                }
+                for (const file of data) {
+                  if (
+                    !file || typeof file.filename !== 'string' || !file.filename ||
+                    files.has(file.filename) ||
+                    !['added', 'removed', 'modified', 'renamed', 'copied', 'changed', 'unchanged'].includes(file.status) ||
+                    (file.previous_filename !== undefined &&
+                      (typeof file.previous_filename !== 'string' || !file.previous_filename)) ||
+                    (file.status === 'renamed' && !file.previous_filename)
+                  ) {
+                    throw new Error('Invalid or duplicate changed-file metadata.');
+                  }
+                  files.add(file.filename);
+                  for (const path of [file.filename, file.previous_filename]) {
+                    if (typeof path === 'string' && /^packages\/[^/]+\/CHANGELOG\.md$/.test(path)) {
+                      protectedPaths.add(path);
+                    }
+                  }
+                }
+                if (files.size >= 3000) throw new Error('Changed-files API reached its 3000-file cap.');
+                if (data.length < 100) break;
+              }
+              if (files.size !== pr.changed_files) {
+                throw new Error('Incomplete changed-files collection: count differs from PR metadata.');
+              }
+              const { data: current } = await github.rest.pulls.get(request);
+              if (snapshot(current) !== before) {
+                throw new Error('PR metadata changed during file collection. Rerun the check.');
+              }
+
+              const releasePlease =
+                pr.user.login === 'github-actions[bot]' &&
+                pr.user.id === 41898282 && pr.user.type === 'Bot' &&
+                pr.head.repo.id === 1224703157 && pr.base.repo.id === 1224703157 &&
+                pr.base.ref === 'main' && pr.head.ref === 'release-please--branches--main';
+              if (protectedPaths.size && !releasePlease) {
+                core.setFailed(
+                  `Package changelogs are maintained by Release Please. Remove these edits: ${
+                    [...protectedPaths].map((path) => JSON.stringify(path)).join(', ')
+                  }`,
+                );
+                return;
+              }
+              core.info('Changelog policy passed.');
+            } catch (error) {
+              core.setFailed(`Unable to verify changelog policy: ${error.message}`);
+            }
