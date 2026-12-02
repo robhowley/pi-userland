@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { afterAll as after, test, vi } from 'vitest';
@@ -300,19 +300,96 @@ test('invalid names and missing files report useful errors', async () => {
   }
 });
 
-test('invalid project file never falls back; symlinks rejected', async () => {
+test('invalid project file never falls back', async () => {
   writeAgent(project, '---\nmodel: 42\n---\nBad');
   await expectError({ agent: 'worker' }, /Invalid agent file.*model must be/);
   writeAgent(project, '---\nmodel: [bad\n---\nBad');
   await expectError({ agent: 'worker' }, /Invalid agent file/);
   writeAgent(project, 'missing YAML');
   await expectError({ agent: 'worker' }, /frontmatter/);
-  rmSync(join(project, 'worker.md'));
-  symlinkSync(join(user, 'worker.md'), join(project, 'worker.md'));
-  await expectError({ agent: 'worker' }, /expected a regular file/);
-  rmSync(join(project, 'worker.md'));
   writeAgent(project, agent);
 });
+
+test.each([
+  ['project', 'relative'],
+  ['project', 'absolute'],
+  ['user', 'relative'],
+  ['user', 'absolute'],
+])(
+  'agent Markdown symlinks load %s %s targets outside the agents directory',
+  async (scope, kind) => {
+    const name = `linked-${scope}-${kind}`;
+    const directory = scope === 'project' ? project : user;
+    const target = join(root, `${name}.md`);
+    writeFileSync(target, agent);
+    if (scope === 'project') {
+      writeFileSync(join(user, `${name}.md`), agent.replace('file/model', 'user/model'));
+    }
+    symlinkSync(
+      kind === 'relative' ? relative(directory, target) : target,
+      join(directory, `${name}.md`),
+    );
+    const result = await output({ agent: name });
+    assert.equal(option(result, '--model'), 'file/model');
+    assert.equal(option(result, '--tools'), 'read,grep');
+    assert.equal(option(result, '--thinking'), 'high');
+    assert.equal(result.instructions, instructions);
+    assert.equal(result.stdin, 'TASK');
+  },
+);
+
+test.each([
+  ['broken', /ENOENT/],
+  ['directory', /expected a regular file/],
+  ['malformed', /frontmatter/],
+])('invalid project agent symlink never falls back: %s', async (kind, pattern) => {
+  const name = `invalid-${kind}`;
+  const target = join(root, `${name}.md`);
+  if (kind === 'directory') mkdirSync(target);
+  if (kind === 'malformed') writeFileSync(target, 'missing YAML');
+  writeFileSync(join(user, `${name}.md`), agent.replace('file/model', 'user/model'));
+  symlinkSync(target, join(project, `${name}.md`));
+  await expectError(
+    { agent: name },
+    new RegExp(`Invalid agent file.*${name}\\.md.*${pattern.source}`),
+  );
+});
+
+test.each(['project', 'user', 'broken project'])(
+  'symlinked agents directory behavior is unchanged: %s',
+  async (scope) => {
+    const taskCwd = join(root, `directory-${scope}`);
+    const profile = join(root, `profile-${scope}`);
+    const shared = join(root, `shared-${scope}`);
+    mkdirSync(join(taskCwd, '.pi'), { recursive: true });
+    mkdirSync(profile);
+    mkdirSync(shared);
+    writeAgent(shared, agent);
+    if (scope === 'user') {
+      symlinkSync(shared, join(profile, 'agents'));
+    } else {
+      symlinkSync(
+        scope === 'project' ? shared : join(root, 'missing-directory'),
+        join(taskCwd, '.pi', 'agents'),
+      );
+      mkdirSync(join(profile, 'agents'));
+      writeAgent(join(profile, 'agents'), agent.replace('file/model', 'user/model'));
+    }
+    vi.stubEnv('PI_CODING_AGENT_DIR', profile);
+    try {
+      const result = await output({ agent: 'worker', cwd: taskCwd });
+      assert.equal(
+        option(result, '--model'),
+        scope === 'broken project' ? 'user/model' : 'file/model',
+      );
+      assert.equal(option(result, '--tools'), 'read,grep');
+      assert.equal(option(result, '--thinking'), 'high');
+      assert.equal(result.instructions, instructions);
+    } finally {
+      vi.stubEnv('PI_CODING_AGENT_DIR', undefined);
+    }
+  },
+);
 
 test('native arguments override file defaults, explicit model conflict rejected', async () => {
   writeAgent(project, agent);
