@@ -103,8 +103,7 @@ async function runIsolatedReviewer(
     instruction,
     tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
   );
-  let retainedTokens = accounting.tokens;
-  assertReviewerFits(budget, retainedTokens, 'opening instruction and tool schemas');
+  assertReviewerFits(budget, accounting.tokens, 'opening instruction and tool schemas');
   let lastAssistant: AssistantMessage | undefined;
   const restrictions = {
     compaction: { enabled: false },
@@ -165,8 +164,7 @@ async function runIsolatedReviewer(
               if (result.content.some((item) => item.type !== 'text'))
                 throw new Error('Reviewer tools must return text-only results');
               const estimate = accounting.toolResult(id, tool.name, result);
-              const tokens = estimate.tokens - retainedTokens;
-              assertReviewerFits(budget, retainedTokens + tokens, `tool result (${tool.name})`);
+              assertReviewerFits(budget, estimate.tokens, `tool result (${tool.name})`);
               return estimate;
             };
             const result = await tool.execute(
@@ -192,7 +190,7 @@ async function runIsolatedReviewer(
             if ('isError' in result && result.isError)
               throw new Error(`Reviewer tool failed (${tool.name})`);
             signal?.throwIfAborted();
-            retainedTokens = accounting.commitToolResult(estimate);
+            accounting.commitToolResult(estimate);
             acceptToolResult?.(result);
             return result;
           } catch (error) {
@@ -212,8 +210,8 @@ async function runIsolatedReviewer(
         const beforeHook = onPayload ? (JSON.parse(JSON.stringify(payload)) as unknown) : payload;
         const replacement = await onPayload?.(payload, requestModel);
         budget = getReviewerBudget(requestModel);
-        retainedTokens = accounting.preflight(replacement ?? payload, requestModel, beforeHook);
-        assertReviewerFits(budget, retainedTokens, 'complete provider request');
+        const tokens = accounting.preflight(replacement ?? payload, requestModel, beforeHook);
+        assertReviewerFits(budget, tokens, 'complete provider request');
         return replacement;
       } catch (error) {
         runError ??= error instanceof Error ? error : new Error(String(error));
@@ -254,9 +252,8 @@ async function runIsolatedReviewer(
               throw new ReviewerBudgetError('Reviewer reply exceeds output allowance');
             // Retain every tool-calling response for the continuing session.
             if (calls.length > 0) {
-              const totalTokens = accounting.assistant(message);
-              retainedTokens = totalTokens;
-              assertReviewerFits(budget, retainedTokens, 'assistant and retained turn history');
+              const tokens = accounting.assistant(message);
+              assertReviewerFits(budget, tokens, 'assistant and retained turn history');
             }
             lastAssistant = message;
           } catch (error) {

@@ -881,7 +881,9 @@ it('selects only the next job through ordered indexes and revalidates targeted c
           query: (execute.mock.contexts[index] as StatementSync).sourceSQL,
           bindings,
         }))
-        .filter(({ query }) => query.startsWith('SELECT job.id FROM capture_jobs AS job'));
+        .filter(({ query }) =>
+          query.startsWith('SELECT job.id, job.snapshot FROM capture_jobs AS job'),
+        );
     try {
       expect(f.store.nextRunnableCaptureJob(owner, 0)?.manifest.id).toBe('first');
       expect(read.mock.calls).toEqual([['first']]);

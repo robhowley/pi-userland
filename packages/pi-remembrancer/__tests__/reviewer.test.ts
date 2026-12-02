@@ -899,7 +899,13 @@ describe('runReviewer', () => {
             model: small,
             tools:
               kind === 'schema'
-                ? [makeTool('lookup', { parameters: { description: 'x'.repeat(32_768) } })]
+                ? [
+                    makeTool('lookup', {
+                      parameters: {
+                        examples: [{ type: 'thinking', thinkingSignature: 'x'.repeat(32_768) }],
+                      },
+                    }),
+                  ]
                 : [],
           }),
           instruction: kind === 'instruction' ? '😀'.repeat(16_000) : 'Read this piece',
@@ -962,7 +968,9 @@ describe('runReviewer', () => {
       const original = vi.fn(async (value: unknown) => {
         if (++turn === 1) return undefined;
         const payload = value as Record<string, unknown>;
-        const additions = { developer: 'x'.repeat(600000) };
+        const additions = {
+          developer: { type: 'thinking', thinkingSignature: 'x'.repeat(600000) },
+        };
         if (kind === 'replacement') return { ...payload, ...additions };
         Object.assign(payload, additions);
         return undefined;
@@ -1210,7 +1218,12 @@ describe('runReviewer', () => {
 
   it('delivers the 2493-byte final task page after 26518 measured input tokens despite large replay JSON', async () => {
     const preflight = vi.spyOn(ReviewerTokenAccounting.prototype, 'preflight');
-    const measuredModel = { ...model, contextWindow: 272000, maxTokens: 128000 };
+    const measuredModel = {
+      ...model,
+      api: 'openai-responses',
+      contextWindow: 272000,
+      maxTokens: 128000,
+    };
     const payload = {
       instructions: 'Synthetic review',
       tools: [],
@@ -1231,7 +1244,7 @@ describe('runReviewer', () => {
         role: 'assistant',
         provider: model.provider,
         model: model.id,
-        api: model.api,
+        api: measuredModel.api,
         stopReason: 'toolUse',
         usage: {
           input: 1174,
@@ -1256,7 +1269,20 @@ describe('runReviewer', () => {
         {} as Parameters<ToolDefinition['execute']>[4],
       );
       expect(delivered).toBe(complete);
-      const next = { ...payload, input: [...payload.input, reply.content, complete] };
+      const next = {
+        ...payload,
+        input: [
+          ...payload.input,
+          payload.input[1],
+          {
+            type: 'function_call',
+            name: tasks.name,
+            call_id: 'last-page',
+            arguments: '{"offset":160}',
+          },
+          { type: 'function_call_output', call_id: 'last-page', output: complete.content[0]!.text },
+        ],
+      };
       expect(Buffer.byteLength(JSON.stringify(next))).toBeGreaterThan(130400);
       await session.agent.onPayload!(next, measuredModel);
       listener({

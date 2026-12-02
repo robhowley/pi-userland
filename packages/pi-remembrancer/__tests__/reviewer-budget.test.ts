@@ -47,6 +47,97 @@ function accounting() {
 }
 
 describe('reviewer token accounting with real SDK primitives', () => {
+  const ordinaryData = [
+    { type: 'reasoning', encrypted_content: 'x'.repeat(8000) },
+    { type: 'thinking', thinkingSignature: 'x'.repeat(8000) },
+    { type: 'text', textSignature: 'x'.repeat(8000) },
+    { type: 'toolCall', thoughtSignature: 'x'.repeat(8000) },
+  ];
+
+  it.each(ordinaryData)(
+    'counts signature-shaped $type data without recursive omissions',
+    (data) => {
+      const value = { tools: [{ examples: [data] }], arguments: data, hookData: data };
+      const expected = estimateTokens({
+        role: 'user',
+        content: JSON.stringify(value),
+        timestamp: 0,
+      });
+      expect(estimateReviewerTokens(value)).toBe(expected);
+      expect(accounting().preflight(value, model)).toBe(expected);
+      expect(new ReviewerTokenAccounting(model, '', '', value).tokens).toBe(
+        estimateReviewerTokens({ system: '', tools: value }),
+      );
+    },
+  );
+
+  it.each(['openai-responses', 'azure-openai-responses', 'openai-codex-responses'])(
+    'discounts only direct %s reasoning replay, not nested ordinary data',
+    (api) => {
+      const reasoning = {
+        type: 'reasoning',
+        encrypted_content: 'r'.repeat(8000),
+        summary: ordinaryData,
+      };
+      const payload = {
+        input: [reasoning, { type: 'function_call', arguments: JSON.stringify(ordinaryData) }],
+        tools: [{ examples: ordinaryData }],
+        hookData: reasoning,
+      };
+      const projected = {
+        ...payload,
+        input: [{ ...reasoning, encrypted_content: undefined }, payload.input[1]],
+      };
+      const serialized = JSON.stringify(payload);
+      expect(accounting().preflight(payload, { ...model, api })).toBe(
+        estimateReviewerTokens(projected),
+      );
+      expect(accounting().preflight(payload, { ...model, api: 'openai-completions' })).toBe(
+        estimateReviewerTokens(payload),
+      );
+      expect(JSON.stringify(payload)).toBe(serialized);
+    },
+  );
+
+  it('discounts SDK replay only on direct assistant blocks, including pi-messages context', () => {
+    const content: AssistantMessage['content'] = [
+      { type: 'thinking', thinking: 'visible', thinkingSignature: 's'.repeat(8000) },
+      { type: 'text', text: 'visible', textSignature: 's'.repeat(8000) },
+      {
+        type: 'toolCall',
+        id: 'read',
+        name: 'lookup',
+        arguments: { examples: ordinaryData },
+        thoughtSignature: 's'.repeat(8000),
+      },
+    ];
+    const unsigned = content.map((block) => {
+      const copy = { ...block };
+      if ('thinkingSignature' in copy) delete copy.thinkingSignature;
+      if ('textSignature' in copy) delete copy.textSignature;
+      if ('thoughtSignature' in copy) delete copy.thoughtSignature;
+      return copy;
+    });
+    const message = assistant({ content });
+    const payload = {
+      context: { messages: [message, { role: 'user', content: ordinaryData }] },
+      hookData: ordinaryData,
+    };
+    const projected = {
+      ...payload,
+      context: { messages: [{ ...message, content: unsigned }, payload.context.messages[1]] },
+    };
+    expect(accounting().preflight(payload, { ...model, api: 'pi-messages' })).toBe(
+      estimateReviewerTokens(projected),
+    );
+    const signedCounter = accounting();
+    const unsignedCounter = accounting();
+    expect(signedCounter.assistant(message)).toBe(
+      unsignedCounter.assistant(assistant({ content: unsigned })),
+    );
+    expect(signedCounter.tokens).toBeGreaterThan(estimateReviewerTokens(ordinaryData));
+  });
+
   it('leaves measured history unchanged until an accepted estimate is committed', () => {
     const counter = accounting();
     counter.preflight({ instructions: 'system', tools: [{ name: 'lookup' }] }, model);
@@ -86,7 +177,24 @@ describe('reviewer token accounting with real SDK primitives', () => {
     expect(total).toBe(estimate.tokens);
     expect(total).toBeLessThan(28000);
     expect(() => assertReviewerFits(getReviewerBudget(model), total, 'last page')).not.toThrow();
-    const next = { ...payload, input: [...payload.input, reply.content, finalResult] };
+    const next = {
+      ...payload,
+      input: [
+        ...payload.input,
+        opaque,
+        {
+          type: 'function_call',
+          name: 'lookup',
+          call_id: 'last-page',
+          arguments: '{"offset":160}',
+        },
+        {
+          type: 'function_call_output',
+          call_id: 'last-page',
+          output: finalResult.content[0]!.text,
+        },
+      ],
+    };
     expect(Buffer.byteLength(JSON.stringify(next))).toBeGreaterThan(130400);
     expect(counter.preflight(next, model)).toBeLessThan(28000);
   });

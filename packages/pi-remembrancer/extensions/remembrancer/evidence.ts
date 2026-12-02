@@ -35,21 +35,18 @@ export type PreparedReview = {
   incomplete: boolean;
   coverageChanged: boolean;
 };
+/** Compact entry projected by the native session reader, not a raw session record. */
 export type Entry = {
   id: string;
   parentId: string | null;
   type: string;
-  timestamp?: unknown;
-  message?: { role?: string; content?: unknown };
+  timestamp: string;
+  message?: { role: 'user' | 'assistant'; content: string };
   targetId?: string;
-  replacement?: { content?: unknown } | null;
+  replacement?: { content: string } | null;
 };
 
 const DAY_MS = 86_400_000;
-
-function timestampText(value: unknown): string {
-  return typeof value === 'string' ? value : '';
-}
 
 function timestampMillis(value: string): number | null {
   if (!value) return null;
@@ -209,18 +206,6 @@ export class ReviewBudget {
   }
 }
 
-function visibleText(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-
-  const texts: string[] = [];
-  for (const block of content) {
-    if (block?.type !== 'text' || typeof block.text !== 'string') continue;
-    texts.push(block.text);
-  }
-  return texts.join('\n');
-}
-
 /** Native projection retains the same compact tree consumed by review planning. */
 export function readSession(
   file: string,
@@ -268,18 +253,16 @@ export function branchEvidence(
     if (e.type === 'context_edit' && e.targetId && !edits.has(e.targetId)) edits.set(e.targetId, e);
     const edit = edits.get(e.id);
     edits.delete(e.id);
-    const role = e.message?.role;
-    if (e.type !== 'message' || (role !== 'user' && role !== 'assistant')) continue;
-    const content = edit ? edit.replacement?.content : e.message?.content;
-    const text = visibleText(content);
+    if (e.type !== 'message' || !e.message) continue;
+    const text = edit ? edit.replacement?.content : e.message.content;
     if (!text) continue;
     evidence.push({
       ...tip,
       entryId: e.id,
-      role,
+      role: e.message.role,
       text,
       cwd: tree.cwd,
-      timestamp: timestampText(edit ? edit.timestamp : e.timestamp),
+      timestamp: edit ? edit.timestamp : e.timestamp,
       branchId: tip.entryId,
       reviewedThrough,
       editId: edit?.id ?? null,

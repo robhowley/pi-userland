@@ -19,24 +19,81 @@ export class ReviewerBudgetError extends Error {
 
 /** SDK text estimate for schemas and provider envelopes, not a byte count. */
 export function estimateReviewerTokens(value: unknown): number {
-  const json = JSON.stringify(value, function (key, value: unknown) {
-    // Match the SDK's message estimator: signatures are opaque replay data, not
-    // plaintext. Successful provider usage below includes the measured context.
-    if (
-      (this.type === 'reasoning' && key === 'encrypted_content') ||
-      (this.type === 'thinking' && key === 'thinkingSignature') ||
-      (this.type === 'text' && key === 'textSignature') ||
-      (this.type === 'toolCall' && key === 'thoughtSignature')
-    )
-      return undefined;
-    return value;
-  });
+  const json = JSON.stringify(value);
   if (json === undefined) throw new ReviewerBudgetError('Reviewer input is not serializable');
   return estimateTokens({ role: 'user', content: json, timestamp: 0 });
 }
 
 type ReviewerModel = NonNullable<CreateAgentSessionOptions['model']>;
 type ToolResult = Awaited<ReturnType<ToolDefinition['execute']>>;
+
+/** Only direct SDK assistant blocks own replay signatures, never their arguments. */
+function assistantContentForEstimate(content: unknown[]): unknown {
+  return content.map((block) => {
+    if (block === null || typeof block !== 'object' || !('type' in block)) return block;
+    const copy: Record<string, unknown> = { ...block };
+    if (block.type === 'thinking') delete copy['thinkingSignature'];
+    if (block.type === 'text') delete copy['textSignature'];
+    if (block.type === 'toolCall') delete copy['thoughtSignature'];
+    return copy;
+  });
+}
+
+/** Project only replay locations emitted by the SDK; keep the actual request intact. */
+function requestForEstimate(request: unknown, api: ReviewerModel['api']): unknown {
+  if (request === null || typeof request !== 'object') return request;
+  const copy = { ...request } as Record<string, unknown>;
+  if (
+    (api === 'openai-responses' ||
+      api === 'azure-openai-responses' ||
+      api === 'openai-codex-responses') &&
+    'input' in request &&
+    Array.isArray(request.input)
+  ) {
+    // convertResponsesMessages replays reasoning items directly in input[].
+    copy['input'] = request.input.map((item: unknown) => {
+      if (
+        item === null ||
+        typeof item !== 'object' ||
+        !('type' in item) ||
+        item.type !== 'reasoning'
+      )
+        return item;
+      const reasoning = { ...item } as Record<string, unknown>;
+      delete reasoning['encrypted_content'];
+      return reasoning;
+    });
+    return copy;
+  }
+  if (api === 'pi-messages' && 'context' in request) {
+    const context = request.context;
+    if (
+      context !== null &&
+      typeof context === 'object' &&
+      'messages' in context &&
+      Array.isArray(context.messages)
+    ) {
+      // pi-messages sends Context unchanged, including SDK assistant content.
+      copy['context'] = {
+        ...context,
+        messages: context.messages.map((message: unknown) => {
+          if (
+            message === null ||
+            typeof message !== 'object' ||
+            !('role' in message) ||
+            message.role !== 'assistant' ||
+            !('content' in message) ||
+            !Array.isArray(message.content)
+          )
+            return message;
+          return { ...message, content: assistantContentForEstimate(message.content) };
+        }),
+      };
+      return copy;
+    }
+  }
+  return request;
+}
 
 interface ToolResultEstimate {
   tokens: number;
@@ -95,9 +152,9 @@ export class ReviewerTokenAccounting {
   }
 
   preflight(payload: unknown, model: ReviewerModel, beforeHook: unknown = payload): number {
-    const payloadTokens = estimateReviewerTokens(payload);
     // Snapshot actual JSON, since hooks can mutate and reuse their payload objects.
     const request = JSON.parse(JSON.stringify(payload)) as unknown;
+    const payloadTokens = estimateReviewerTokens(requestForEstimate(request, model.api));
     if (
       model.provider !== this.model.provider ||
       model.id !== this.model.id ||
@@ -147,7 +204,10 @@ export class ReviewerTokenAccounting {
     }
     this.requestOverhead = undefined;
     this.messageTokens += textTokens;
-    this.overhead += Math.max(0, estimateReviewerTokens(message.content) - textTokens);
+    this.overhead += Math.max(
+      0,
+      estimateReviewerTokens(assistantContentForEstimate(message.content)) - textTokens,
+    );
     return this.tokens;
   }
 

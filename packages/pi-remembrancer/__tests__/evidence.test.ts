@@ -326,6 +326,7 @@ it('keeps alternatives separate and applies the latest branch-local edit', () =>
     reviewedThrough: 'a',
     entryId: 'root',
     editId: 'edit2',
+    timestamp: '',
   });
   const whole = prepareReview([source], []);
   expect(whole.evidence.filter((item) => item.branchId === 'b').map((item) => item.text)).toEqual([
@@ -560,6 +561,10 @@ it('projects compact review fields while preserving topology and branch-visible 
       item.text,
       item.editId,
     ]);
+  expect(branchEvidence(tree, { ...source, entryId: 'a-child' })[0]).toMatchObject({
+    editId: 'edit-a-latest',
+    timestamp: '2026-01-08T00:00:00.000Z',
+  });
   expect(branchShape('a-child')).toEqual([
     ['root', 'user', 'edited root 🛠️\ntail', 'edit-a-latest'],
     ['assistant', 'assistant', 'visible ✅\nsecond', null],

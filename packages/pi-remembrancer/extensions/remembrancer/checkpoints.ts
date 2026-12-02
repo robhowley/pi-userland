@@ -687,7 +687,7 @@ export class CheckpointStore {
   private runnableCaptureJobIds(nowMs: number, limit = -1, jobId?: string): string[] {
     const jobs = this.db
       .prepare(
-        `SELECT job.id FROM capture_jobs AS job
+        `SELECT job.id, job.snapshot FROM capture_jobs AS job
         WHERE (SELECT paused FROM capture_control WHERE singleton = 1) = 0
         AND json_extract(job.body, '$.version') = 3
         AND (job.state = 'queued' OR (job.state = 'failed' AND job.retry_eligible = 1))
@@ -700,11 +700,7 @@ export class CheckpointStore {
       .all(CAPTURE_MAX_ATTEMPTS, nowMs, ...(jobId === undefined ? [] : [jobId]), limit);
     // Completed history is not an inbox locator. Fence candidates using their inbox,
     // draining every visible ready signal before selection, regardless of discovery order.
-    const first =
-      jobs[0] &&
-      this.db
-        .prepare('SELECT snapshot FROM capture_jobs WHERE id = ?')
-        .get(jobs[0]['id'] as string);
+    const first = jobs[0];
     if (
       first &&
       readdirSync(dirname(first['snapshot'] as string)).some(

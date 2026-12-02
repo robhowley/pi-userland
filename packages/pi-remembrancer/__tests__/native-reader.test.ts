@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it } from 'vitest';
 import {
   prepareHistoricalReview,
   readSession,
@@ -11,7 +11,10 @@ import {
   type ReviewLimits,
 } from '../extensions/remembrancer/evidence.js';
 import { readSession as legacyReadSession } from './fixtures/legacy-session-reader.js';
-import { NATIVE_READER_UNAVAILABLE_DIAGNOSTIC } from '../extensions/remembrancer/native-reader.js';
+import {
+  NATIVE_READER_UNAVAILABLE_DIAGNOSTIC,
+  readNativeSession,
+} from '../extensions/remembrancer/native-reader.js';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const dirs: string[] = [];
@@ -41,7 +44,7 @@ const lines = (...records: unknown[]) =>
   records.map((record) => JSON.stringify(record)).join('\n') + '\n';
 
 function outcome(
-  reader: typeof readSession,
+  reader: typeof legacyReadSession,
   path: string,
   limits = REVIEW_LIMITS,
   prefix?: string,
@@ -67,6 +70,53 @@ function parity(bytes: string | Buffer, limits = REVIEW_LIMITS) {
 }
 
 describe('native session reader parity', () => {
+  it('exposes compact strings and preserves absent fields and null replacements', () => {
+    const { path } = parity(
+      lines(
+        header,
+        { type: 'custom', id: 'custom', parentId: null, timestamp: 42 },
+        { type: 'message', id: 'empty', parentId: 'custom', message: { role: 'user' } },
+        { type: 'context_edit', id: 'delete', parentId: 'empty' },
+        { type: 'context_edit', id: 'replace', parentId: 'delete', replacement: false },
+      ),
+    );
+    const result = readNativeSession(path, REVIEW_LIMITS);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw Error(result.error.message);
+    const entries = result.tree.entries.map(([, entry]) => entry);
+    expect(entries).toEqual([
+      { type: 'custom', id: 'custom', parentId: null, timestamp: '' },
+      {
+        type: 'message',
+        id: 'empty',
+        parentId: 'custom',
+        timestamp: '',
+        message: { role: 'user', content: '' },
+      },
+      {
+        type: 'context_edit',
+        id: 'delete',
+        parentId: 'empty',
+        timestamp: '',
+        replacement: null,
+      },
+      {
+        type: 'context_edit',
+        id: 'replace',
+        parentId: 'delete',
+        timestamp: '',
+        replacement: { content: '' },
+      },
+    ]);
+    for (const entry of entries) {
+      expectTypeOf(entry.timestamp).toEqualTypeOf<string>();
+      expectTypeOf(entry.message).toEqualTypeOf<
+        { role: 'user' | 'assistant'; content: string } | undefined
+      >();
+      expectTypeOf(entry.replacement).toEqualTypeOf<{ content: string } | null | undefined>();
+    }
+  });
+
   it.each([
     ['plain text', lines(header, message('root', null, 'I will follow up'))],
     ['header only', lines(header)],
