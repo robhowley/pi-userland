@@ -14,8 +14,10 @@ wait "$child"; code=$?
 if [ "$terminated" = 1 ]; then
   attempt=0; child_live=1
   while [ "$attempt" -lt 100 ]; do
+    attempt=$((attempt + 1))
     /bin/ps -axo pid=,pgid=,stat= >"$dir/group.tmp" & probe=$!
-    wait "$probe" || break
+    # A concurrent TERM can interrupt ps, not just the original child.
+    wait "$probe" || { sleep 0.05 & wait $!; continue; }
     work=0; child_live=0
     while read -r pid pgid stat; do
       [ "$pgid" = "$$" ] || continue
@@ -25,7 +27,7 @@ if [ "$terminated" = 1 ]; then
       [ "$pid" != "$child" ] || child_live=1
     done <"$dir/group.tmp"
     [ "$work" = 1 ] || break
-    attempt=$((attempt + 1)); sleep 0.05 & wait $!
+    sleep 0.05 & wait $!
   done
   if [ "$child_live" = 0 ]; then
     wait "$child"; final=$?
