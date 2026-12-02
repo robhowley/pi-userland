@@ -29,9 +29,13 @@ function metadata(changedFiles) {
     changed_files: changedFiles,
   };
 }
-function releaseMetadata(changedFiles) {
+const trustedAuthors = [
+  { login: 'github-actions[bot]', id: 41898282, type: 'Bot' },
+  { login: 'robhowley', id: 5652308, type: 'User' },
+];
+function releaseMetadata(changedFiles, author = trustedAuthors[0]) {
   const pr = metadata(changedFiles);
-  pr.user = { login: 'github-actions[bot]', id: 41898282, type: 'Bot' };
+  pr.user = { ...author };
   pr.head.ref = 'release-please--branches--main';
   return pr;
 }
@@ -147,15 +151,20 @@ test('ordinary files, empty diffs, and changelogs outside packages pass', async 
   );
 });
 
-test('exact bot-owned release PR passes, including deletions', async () => {
-  passed(await run([changelog], { pr: releaseMetadata(1) }));
-  passed(await run([{ ...changelog, status: 'removed' }], { pr: releaseMetadata(1) }));
-});
+for (const author of trustedAuthors) {
+  test(`${author.login}-owned release PR passes in the same repository, including deletions`, async () => {
+    for (const repoId of [1224703157, 99]) {
+      const pr = releaseMetadata(1, author);
+      pr.head.repo.id = pr.base.repo.id = repoId;
+      passed(await run([changelog], { pr }));
+      passed(await run([{ ...changelog, status: 'removed' }], { pr }));
+    }
+  });
+}
 
 for (const [field, value] of [
-  ['user.login', 'app/github-actions'],
   ['user.id', 123],
-  ['user.type', 'User'],
+  ['user.id', 5652309],
   ['head.repo.id', 99],
   ['base.repo.id', 99],
   ['head.ref', 'release-please--branches--other'],

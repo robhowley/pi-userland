@@ -19,6 +19,7 @@
     },
     "packages/pi-yolo-seatbelt": {}
   },
+  "always-update": true,
   "separate-pull-requests": false,
   "release-type": "node",
   "changelog-sections": [

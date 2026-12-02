@@ -84,9 +84,8 @@ jobs:
               }
 
               const releasePlease =
-                pr.user.login === 'github-actions[bot]' &&
-                pr.user.id === 41898282 && pr.user.type === 'Bot' &&
-                pr.head.repo.id === 1224703157 && pr.base.repo.id === 1224703157 &&
+                (pr.user.id === 41898282 || pr.user.id === 5652308) &&
+                pr.head.repo.id === pr.base.repo.id &&
                 pr.base.ref === 'main' && pr.head.ref === 'release-please--branches--main';
               if (protectedPaths.size && !releasePlease) {
                 core.setFailed(
