@@ -328,6 +328,8 @@ test('publication failure does not prevent later selections; uses exact resolved
         './packages/*',
         '--filter',
         '!./packages/pi-structured-return',
+        '--filter',
+        '!./packages/pi-cmux-junction',
         '--if-present',
         'build',
       ],
@@ -338,6 +340,8 @@ test('publication failure does not prevent later selections; uses exact resolved
         './packages/*',
         '--filter',
         '!./packages/pi-structured-return',
+        '--filter',
+        '!./packages/pi-cmux-junction',
         '--if-present',
         'build',
       ],
@@ -420,9 +424,20 @@ async function nativeFixture(t) {
   const value = fixture(t);
   const { root, write, git } = value;
   const packagePath = 'packages/pi-structured-return';
+  const junctionPath = 'packages/pi-cmux-junction';
   write('.github/release-please-config.json', {
-    packages: { 'packages/pi-one': {}, [packagePath]: {} },
+    packages: { 'packages/pi-one': {}, [packagePath]: {}, [junctionPath]: {} },
   });
+  write(`${junctionPath}/package.json`, {
+    name: '@robhowley/pi-cmux-junction',
+    version: '1.0.0',
+  });
+  write(`${junctionPath}/scripts/verify-native.mjs`, 'native release marker');
+  git('add', '.');
+  git('commit', '-qm', 'Junction release');
+  const junctionCommit = git('rev-parse', 'HEAD');
+  const junctionTag = 'pi-cmux-junction-v1.0.0';
+  git('tag', junctionTag);
   write(`${packagePath}/package.json`, {
     name: '@robhowley/pi-structured-return',
     version: '1.0.0',
@@ -464,7 +479,7 @@ async function nativeFixture(t) {
     });
     writeFileSync(path.join(root, 'artifacts', key, 'structured-return-native'), binary);
   }
-  return { ...value, commit, tag, packagePath };
+  return { ...value, commit, tag, packagePath, junctionPath, junctionTag, junctionCommit };
 }
 
 test('normal and recovery publishers exclude native builds and have no Rust setup', (t) => {
@@ -501,7 +516,7 @@ test('normal and recovery publishers exclude native builds and have no Rust setu
 });
 
 test('recovery workflow checks registry eligibility before selecting native work', async (t) => {
-  const { root, tag, commit } = await nativeFixture(t);
+  const { root, tag, commit, junctionTag, junctionCommit } = await nativeFixture(t);
   for (const [versions, expected] of [
     ['["0.9.0"]', commit],
     ['["1.0.0"]', ''],
@@ -511,10 +526,11 @@ test('recovery workflow checks registry eligibility before selecting native work
     ['E401', ''],
   ]) {
     const output = workflowSelection(root, 'recover-select', {
-      RECOVERY_TAGS: tag,
+      RECOVERY_TAGS: `${tag} ${junctionTag}`,
       MOCK_VERSIONS: versions,
     });
     assert.equal(output.native_ref, expected, versions);
+    assert.equal(output.junction_ref, expected ? junctionCommit : '', versions);
     assert.equal(JSON.parse(output.releases)[0].commit, commit);
   }
   assert.match(
@@ -529,20 +545,49 @@ test('recovery workflow checks registry eligibility before selecting native work
     workflowJob('recover-native'),
     /ref: \$\{\{ needs\.recover-select\.outputs\.native_ref \}\}/,
   );
+  assert.match(
+    workflowJob('recover-junction'),
+    /if: needs\.recover-select\.outputs\.junction_ref != ''/,
+  );
+  assert.match(
+    workflowJob('recover-junction'),
+    /ref: \$\{\{ needs\.recover-select\.outputs\.junction_ref \}\}/,
+  );
+  assert.match(
+    workflowJob('recover-select'),
+    /junction_ref: \$\{\{ steps\.select\.outputs\.junction_ref \}\}/,
+  );
 });
 
 test('normal workflow passes selected immutable commits to native and publish jobs', async (t) => {
-  const { root, tag, commit, packagePath } = await nativeFixture(t);
-  const output = workflowSelection(root, 'release', {
-    RELEASE_OUTPUTS: JSON.stringify({
-      paths_released: JSON.stringify([packagePath]),
-      [`${packagePath}--tag_name`]: tag,
-      [`${packagePath}--sha`]: commit,
-    }),
-  });
-  assert.equal(output.native_ref, commit);
-  assert.equal(JSON.parse(output.releases)[0].commit, commit);
+  const { root, tag, commit, packagePath, junctionPath, junctionTag, junctionCommit } =
+    await nativeFixture(t);
+  for (const paths of [[packagePath], [junctionPath], [packagePath, junctionPath]]) {
+    const output = workflowSelection(root, 'release', {
+      RELEASE_OUTPUTS: JSON.stringify({
+        paths_released: JSON.stringify(paths),
+        [`${packagePath}--tag_name`]: tag,
+        [`${packagePath}--sha`]: commit,
+        [`${junctionPath}--tag_name`]: junctionTag,
+        [`${junctionPath}--sha`]: junctionCommit,
+      }),
+    });
+    assert.equal(output.native_ref, paths.includes(packagePath) ? commit : '');
+    assert.equal(output.junction_ref, paths.includes(junctionPath) ? junctionCommit : '');
+    assert.deepEqual(
+      JSON.parse(output.releases).map((release) => release.commit),
+      paths.map((selected) => (selected === junctionPath ? junctionCommit : commit)),
+    );
+  }
   assert.match(workflowJob('native'), /ref: \$\{\{ needs\.release\.outputs\.native_ref \}\}/);
+  assert.match(
+    workflowJob('junction-native'),
+    /ref: \$\{\{ needs\.release\.outputs\.junction_ref \}\}/,
+  );
+  assert.match(
+    workflowJob('release'),
+    /junction_ref: \$\{\{ steps\.select\.outputs\.junction_ref \}\}/,
+  );
   assert.match(workflowJob('publish'), /ref: \$\{\{ matrix\.commit \}\}/);
 });
 
@@ -552,6 +597,7 @@ test('cross-job recovery retains A source and A artifacts after the tag moves to
     RECOVERY_TAGS: tag,
     MOCK_VERSIONS: '["0.9.0"]',
   });
+  assert.equal(output.junction_ref, '');
   write(`${packagePath}/source.json`, 'B');
   git('add', `${packagePath}/source.json`);
   git('commit', '-qm', 'JS-only change B');

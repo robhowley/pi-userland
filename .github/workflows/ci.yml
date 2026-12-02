@@ -21,10 +21,11 @@ jobs:
       pull-requests: read
     outputs:
       native: ${{ steps.paths.outputs.native }}
+      junction: ${{ steps.paths.outputs.junction }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'push'
-      - name: Detect Structured Return changes
+      - name: Detect native package changes
         uses: dorny/paths-filter@v4
         id: paths
         with:
@@ -32,6 +33,22 @@ jobs:
           filters: |
             native:
               - 'packages/pi-structured-return/**'
+            junction:
+              - 'packages/pi-cmux-junction/**'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/junction-native.yml'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'tsconfig.base.json'
+
+  junction-native:
+    needs: changes
+    if: needs.changes.outputs.junction == 'true'
+    uses: ./.github/workflows/junction-native.yml
+    with:
+      ref: ${{ github.sha }}
+      artifact-prefix: junction-ci
 
   structured-return-native:
     needs: changes
@@ -75,7 +92,7 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=()
+          filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
 
@@ -89,12 +106,12 @@ jobs:
         run: pnpm typecheck
 
   package-tests:
-    needs: [changes, structured-return-native]
+    needs: [changes, structured-return-native, junction-native]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require native target checks
-        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success')
+        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success') || (needs.changes.outputs.junction == 'true' && needs.junction-native.result != 'success')
         run: exit 1
 
       - name: Checkout
@@ -127,7 +144,7 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=()
+          filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
 
@@ -135,7 +152,7 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=()
+          filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present pack:smoke
 
@@ -143,15 +160,12 @@ jobs:
         run: node --test scripts/changelog-policy.test.mjs
 
       - name: Test release recovery
-        run: node --test scripts/recover-release.test.mjs
+        run: node --test scripts/recover-release.test.mjs scripts/junction-release.test.mjs
 
       - name: Run package tests
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          if [[ "$NATIVE" == true ]]; then
-            pnpm test
-          else
-            mapfile -t packages < <(find packages -mindepth 1 -maxdepth 1 -type d ! -name pi-structured-return -printf '%f\n')
-            pnpm test -- "${packages[@]}"
-          fi
+          filters=(--filter '!./packages/pi-cmux-junction')
+          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
+          pnpm -r --workspace-concurrency=1 --filter './packages/*' "${filters[@]}" --if-present test --maxWorkers=1 --minWorkers=1

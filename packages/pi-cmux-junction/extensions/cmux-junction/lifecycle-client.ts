@@ -98,7 +98,10 @@ type SpawnProcess = (
     stdio: 'ignore';
     env: NodeJS.ProcessEnv;
   },
-) => Pick<ChildProcess, 'unref'>;
+) => Pick<ChildProcess, 'unref'> & {
+  once(event: 'error', listener: (error: Error) => void): unknown;
+  once(event: 'exit', listener: (code: number | null) => void): unknown;
+};
 
 type ConnectSocket = (path: string) => Socket;
 
@@ -107,6 +110,7 @@ export interface LifecycleClientOptions {
   target: LifecycleTarget;
   owner: LifecycleOwnerIdentity;
   coordinatorPath: string;
+  onCoordinatorError?: () => void;
   env?: NodeJS.ProcessEnv;
   home?: string;
   now?: () => number;
@@ -157,15 +161,11 @@ export async function prepareLifecycleTarget(paths: LifecycleClientPaths): Promi
 export function coordinatorLaunchArgs(
   paths: LifecycleClientPaths,
   target: Pick<LifecycleTarget, 'socketPath' | 'workspaceId'>,
-  coordinatorPath: string,
   descriptionReservation?: import('./config.js').DescriptionReservation,
 ): string[] {
   return [
-    '-k',
-    '-t',
-    '0',
+    '--lock',
     paths.lockPath,
-    coordinatorPath,
     '--listen',
     paths.socketPath,
     '--ledger',
@@ -455,13 +455,8 @@ export class LifecycleClient {
   private launchCoordinator(): void {
     try {
       const child = this.options.spawn(
-        '/usr/bin/lockf',
-        coordinatorLaunchArgs(
-          this.paths,
-          this.options.target,
-          this.options.coordinatorPath,
-          this.options.descriptionReservation,
-        ),
+        this.options.coordinatorPath,
+        coordinatorLaunchArgs(this.paths, this.options.target, this.options.descriptionReservation),
         {
           shell: false,
           detached: true,
@@ -469,8 +464,14 @@ export class LifecycleClient {
           env: { ...(this.options.env ?? process.env) },
         },
       );
+      // Spawn failures are emitted asynchronously, outside the surrounding catch.
+      child.once('error', () => this.options.onCoordinatorError?.());
+      child.once('exit', (code) => {
+        if (code !== 0) this.options.onCoordinatorError?.();
+      });
       child.unref();
     } catch {
+      this.options.onCoordinatorError?.();
       // Delivery remains fail-open; a later client heartbeat retries the socket.
     }
   }

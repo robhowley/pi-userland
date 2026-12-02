@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { projectPresentationJ1 } from '../extensions/cmux-junction/presentation-j1.mjs';
+import { projectPresentationJ1 } from './oracle/presentation-j1.mjs';
 
 const directory = new URL('../extensions/cmux-junction/sidebar/fixtures/', import.meta.url);
 const manifest = JSON.parse(readFileSync(new URL('manifest.json', directory), 'utf8')) as {

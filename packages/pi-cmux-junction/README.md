@@ -8,6 +8,16 @@ Branch into parallel Pi sessions: open Git worktrees in new cmux workspaces, for
 pi install npm:@robhowley/pi-cmux-junction
 ```
 
+Requires macOS 13+ on Apple Silicon or Intel. The npm package includes the native
+Rust coordinator; consumers need no Rust toolchain. Missing or unusable binaries
+warn and disable background status/publication, not `/junction` commands. There
+is no JavaScript coordinator fallback, runtime download or runtime build.
+
+After upgrading, restart Pi sessions in each workspace. A shared coordinator from
+the previous version exits after its last source leaves; `/reload` alone does not
+replace a coordinator still serving other sessions. Do not run duplicate Junction
+installations.
+
 ## Use
 
 From Pi running inside cmux in a Git repository:
@@ -89,6 +99,42 @@ Settings are read at session startup. `/reload` reapplies the local opt-in, but 
 
 Producer views belong to the extension instance. Pi replaces that instance on new/resume/fork/reload, so a producer may announce before Junction's `session_start` without its fresh data being cleared. If session identity changes in place, Junction pauses presentation and clears the previous views before accepting the first new event (or during maintenance); shutdown releases the source.
 
+## Native development and releases
+
+From this package directory, with Rust 1.88+ and repository dependencies installed:
+
+```sh
+pnpm build:native
+pnpm test:native
+pnpm test
+pnpm verify:native
+pnpm pack:smoke
+```
+
+Source checkouts must build before starting Junction. macOS arm64/x64 are the
+installed runtime targets. Linux GNU x64/arm64 builds are for development/testing
+only, not supported cmux deployments; the npm release ships only macOS binaries.
+`build:native --target <Rust-target>` selects a cross-build target when its Rust
+standard library and linker are available.
+
+The coordinator owns workspace locking, socket transport, lifecycle/presentation
+state, process checks, durable ledgers and cmux publication. TypeScript retains Pi
+registration, clients and `/junction` commands. The old coordinator and projector
+live only in `__tests__/oracle`, excluded from npm, for differential proof. The
+port intentionally fixes five inherited failures documented in `native/BUGS.md`.
+
+CI builds and tests both macOS architectures and a Linux development host from
+locked source, then runs a real packed native coordinator without Cargo on PATH.
+Release Please owns npm/Cargo versions. Release and recovery assemble binaries
+from each package's immutable release-tag commit. `prepack` verifies both macOS
+executables, architecture, permissions, checksums, source/build-script digest,
+minimum macOS target and matching npm/Cargo versions; it never compiles. Generated
+`native/bin` and `native/target` stay untracked. Host-only pack smokes are developer
+checks, not proof of complete release artifacts. No live cmux session is needed
+for these tests; the CLI boundary uses a disposable fake cmux executable.
+
+Third-party notices are bundled in `THIRD_PARTY_LICENSES.txt`; review when dependencies/toolchain change.
+
 ## Worktrees
 
 Worktrees live under:
@@ -113,7 +159,7 @@ Junction leaves worktrees in place. It reuses one only when the expected path an
 asset for **cmux 0.64.22 (102), commit `ddd4a01bc5d8ebac19643930f5fd7d40e85f1534`**.
 Installing this package does not install/select the sidebar or publish descriptions.
 Do not use this prototype on workspaces containing descriptions you need to keep.
-J2 preserves combining marks and display text without changing cmux. The Node
+J2 preserves combining marks and display text without changing cmux. The native
 projector normalizes only accepted href fields once, at publication.
 **Phase 6 remains incomplete:** foreign-input UTF-8 byte limits, shared renderer
 capacity and installed UI gates remain unresolved.
@@ -125,8 +171,8 @@ capacity and installed UI gates remain unresolved.
 - Header: `J2 US sha256(body UTF-8) RS body`, with 64 lowercase ASCII hex digits.
   Existing ordered S/P/C/R records form the exact body; no trailing separator.
   Empty projection still means clear/null, never a header-only board.
-- Display fields are unchanged text: no escaping or trimming. The Node projector
-  serializes accepted hrefs with `new URL(href).toString()` once; it does not
+- Display fields are unchanged text: no escaping or trimming. The native projector
+  matches `new URL(href).toString()` serialization for accepted hrefs once; it does not
   normalize labels, titles, summaries or row text. `%`, `%25`, `␞`, `␟` and literal
   `∅` remain ordinary text. Existing Unicode, C0/C1 exclusions, field restrictions
   and input byte limits are unchanged.
@@ -317,7 +363,7 @@ replace(b, None, bad)
   from 0 through 65535 except normalized default port 443, and a path/query/fragment
   with no URL whitespace or backslash. IPv6, userinfo, escaped or non-ASCII hosts,
   other schemes, and malformed/unsupported values stay visible as text with no
-  action. The projector's Node URL normalization makes accepted producer inputs
+  action. The projector's Node-compatible URL normalization makes accepted producer inputs
   deterministic; foreign descriptions still use this renderer allowlist.
 - No renderer admission, truncation, per-workspace ceiling or retries exist. The
   host shares a 3,000-RenderNode budget across the whole sidebar; deliberately

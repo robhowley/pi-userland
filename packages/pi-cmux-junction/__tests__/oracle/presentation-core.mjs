@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { normalize } from 'node:path';
 import { projectPresentationJ1 } from './presentation-j1.mjs';
-import { decodePresentationRequest } from './presentation-protocol.mjs';
+import { decodePresentationRequest } from '../../extensions/cmux-junction/presentation-protocol.mjs';
 
 export const MAX_PRESENTATION_SOURCES = 16;
 export const PRESENTATION_DISCONNECT_GRACE_MS = 5_000;

@@ -5,8 +5,14 @@
   "description": "Fork and run parallel Pi sessions in isolated Git worktrees and cmux workspaces, with fast session jumping and safe teardown.",
   "files": [
     "extensions",
+    "native/bin",
+    "native/src",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "scripts",
     "README.md",
-    "../LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.txt"
   ],
   "publishConfig": {
     "access": "public"
@@ -31,10 +37,16 @@
   "homepage": "https://github.com/robhowley/pi-userland/blob/main/packages/pi-cmux-junction/README.md",
   "scripts": {
     "lint": "eslint extensions/ __tests__/",
-    "format:check": "prettier --check extensions/ __tests__/",
-    "format:write": "prettier --write extensions/ __tests__/",
+    "format:check": "prettier --check extensions/ __tests__/ scripts/ native/*.md",
+    "format:write": "prettier --write extensions/ __tests__/ scripts/ native/*.md",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run __tests__"
+    "test": "vitest run __tests__",
+    "build": "node scripts/build-native.mjs",
+    "build:native": "node scripts/build-native.mjs",
+    "test:native": "cargo test --manifest-path native/Cargo.toml --locked --all-targets",
+    "verify:native": "node scripts/verify-native.mjs",
+    "pack:smoke": "node scripts/pack-smoke.mjs --host",
+    "prepack": "node scripts/verify-native.mjs --release"
   },
   "license": "MIT",
   "peerDependencies": {

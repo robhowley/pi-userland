@@ -123,7 +123,7 @@ function client(overrides: Record<string, unknown> = {}) {
   return new LifecycleClient({
     target,
     owner,
-    coordinatorPath: '/package/coordinator.mjs',
+    coordinatorPath: '/package/native/bin/darwin-arm64/pi-junction-coordinator',
     home: '/isolated/home',
     now: () => 1_700_000_001_000,
     randomId: () => 'connection-a',
@@ -403,8 +403,30 @@ describe('lifecycle client wire contract', () => {
 });
 
 describe('coordinator election and target paths', () => {
-  it('launches lockf with exact argv and detached shell-free options', async () => {
-    const spawned = vi.fn(() => ({ unref: vi.fn() }));
+  it('contains an asynchronous spawn error and retries on the next snapshot', async () => {
+    const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    const socket = new MockSocket();
+    const onCoordinatorError = vi.fn();
+    let available = false;
+    const value = client({
+      onCoordinatorError,
+      spawn: () => child,
+      connect: () => {
+        if (!available) throw new Error('absent');
+        return socket as any;
+      },
+      connectAttempts: 1,
+    });
+    await expect(value.start(snapshot)).resolves.toBe(false);
+    expect(() => child.emit('error', new Error('spawn ENOENT'))).not.toThrow();
+    expect(onCoordinatorError).toHaveBeenCalledOnce();
+    available = true;
+    await expect(value.snapshot(snapshot)).resolves.toBe(true);
+    expect(socket.messages[0]).toMatchObject({ kind: 'snapshot', ownerGeneration: null });
+    await expect(value.goodbye()).resolves.toBe(true);
+  });
+  it('launches the native coordinator with exact argv and detached shell-free options', async () => {
+    const spawned = vi.fn(() => Object.assign(new EventEmitter(), { unref: vi.fn() }));
     let attempts = 0;
     const socket = new MockSocket();
     const value = client({
@@ -418,8 +440,8 @@ describe('coordinator election and target paths', () => {
     await value.start(snapshot);
     const paths = lifecycleClientPaths(target, '/isolated/home');
     expect(spawned).toHaveBeenCalledWith(
-      '/usr/bin/lockf',
-      coordinatorLaunchArgs(paths, target, '/package/coordinator.mjs'),
+      '/package/native/bin/darwin-arm64/pi-junction-coordinator',
+      coordinatorLaunchArgs(paths, target),
       expect.objectContaining({ shell: false, detached: true, stdio: 'ignore' }),
     );
     expect(spawned.mock.results[0]!.value.unref).toHaveBeenCalled();
@@ -429,7 +451,7 @@ describe('coordinator election and target paths', () => {
     const failed = new MockSocket(false, undefined, 'error');
     const connected = new MockSocket();
     const sockets = [failed, connected];
-    const spawned = vi.fn(() => ({ unref: vi.fn() }));
+    const spawned = vi.fn(() => Object.assign(new EventEmitter(), { unref: vi.fn() }));
     const value = client({
       spawn: spawned,
       connect: () => sockets.shift() as any,
@@ -485,7 +507,7 @@ describe('coordinator election and target paths', () => {
   it('rejects closed operations before preparing, connecting, or launching', async () => {
     const preparePaths = vi.fn(async () => undefined);
     const connect = vi.fn(() => new MockSocket() as any);
-    const spawn = vi.fn(() => ({ unref: vi.fn() }));
+    const spawn = vi.fn(() => Object.assign(new EventEmitter(), { unref: vi.fn() }));
     const value = client({ preparePaths, connect, spawn });
 
     await expect(value.goodbye()).resolves.toBe(true);
@@ -513,7 +535,7 @@ describe('coordinator election and target paths', () => {
         throw new Error('socket unavailable');
       },
       spawn: () => {
-        throw new Error('lockf unavailable');
+        throw new Error('coordinator unavailable');
       },
       connectAttempts: 1,
     });

@@ -20,6 +20,8 @@ import {
 } from '../extensions/cmux-junction/activity.js';
 import { resolveCmuxTarget } from '../extensions/cmux-junction/cmux.js';
 import type { ProcessRunner } from '../extensions/cmux-junction/process.js';
+import type { NativeCoordinatorResolution } from '../extensions/cmux-junction/native-coordinator.js';
+import type { LifecycleClientOptions } from '../extensions/cmux-junction/lifecycle-client.js';
 
 function context(overrides: Record<string, unknown> = {}) {
   let sessionId = 'session-a';
@@ -65,6 +67,7 @@ function harness(
     ) => Pick<JunctionConfig, 'disableStatus'> & Partial<JunctionConfig>;
     contextOverrides?: Record<string, unknown>;
     runner?: ProcessRunner;
+    resolveCoordinator?: () => NativeCoordinatorResolution;
     resolveTarget?: (cwd: string, target: any, options: any) => Promise<any>;
   } = {},
 ) {
@@ -98,7 +101,7 @@ function harness(
   const intervals: Array<{ callback: () => void; delay: number }> = [];
   const ctx = context(options.contextOverrides);
   const loadConfig = options.loadConfig ?? vi.fn(() => ({ disableStatus: false }));
-  const createClient = vi.fn(() => client);
+  const createClient = vi.fn((_options: LifecycleClientOptions) => client);
   const resolveTarget = vi.fn(
     options.resolveTarget ??
       (async (_cwd: string, target: any) => ({
@@ -112,6 +115,9 @@ function harness(
   const clearInterval = vi.fn();
   let now = 1_700_000_000_000;
   registerJunctionLifecycle(pi, {
+    resolveCoordinator:
+      options.resolveCoordinator ??
+      (() => ({ ok: true, path: '/package/native/bin/darwin-arm64/pi-junction-coordinator' })),
     env: env(),
     loadConfig: (cwd, trusted) => ({ ...DEFAULT_JUNCTION_CONFIG, ...loadConfig(cwd, trusted) }),
     now: () => now,
@@ -148,6 +154,52 @@ function harness(
 }
 
 describe('lifecycle eligibility', () => {
+  it('warns once when the resolved coordinator cannot be launched', async () => {
+    const h = harness();
+    await h.emit('session_start');
+    const options = h.createClient.mock.calls[0]![0];
+    options.onCoordinatorError?.();
+    options.onCoordinatorError?.();
+    expect(h.ctx.ui.notify).toHaveBeenCalledTimes(1);
+    expect(h.ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining('native coordinator could not start'),
+      'warning',
+    );
+    await h.emit('session_shutdown');
+  });
+  it('uses the same resolved native executable for the lifecycle client', async () => {
+    const resolveCoordinator = vi.fn(() => ({ ok: true as const, path: '/native/coordinator' }));
+    const h = harness({ resolveCoordinator });
+    await h.emit('session_start');
+    expect(resolveCoordinator).toHaveBeenCalledOnce();
+    expect(h.createClient).toHaveBeenCalledWith(
+      expect.objectContaining({ coordinatorPath: '/native/coordinator' }),
+    );
+    await h.emit('session_shutdown');
+  });
+
+  it('warns once and stays inert when the native executable is unavailable', async () => {
+    const h = harness({
+      resolveCoordinator: () => ({ ok: false, message: 'Build the native coordinator.' }),
+    });
+    await h.emit('session_start');
+    await h.emit('session_start');
+    expect(h.ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(
+      'Build the native coordinator.',
+      'warning',
+    );
+    expect(h.createClient).not.toHaveBeenCalled();
+    expect(h.observeProcessStart).not.toHaveBeenCalled();
+    expect(h.intervals).toEqual([]);
+  });
+
+  it('does not inspect native installation outside an eligible TUI session', async () => {
+    const resolveCoordinator = vi.fn(() => ({ ok: false as const, message: 'unavailable' }));
+    const h = harness({ contextOverrides: { mode: 'rpc' }, resolveCoordinator });
+    await h.emit('session_start');
+    expect(resolveCoordinator).not.toHaveBeenCalled();
+    expect(h.ctx.ui.notify).not.toHaveBeenCalled();
+  });
   it('passes global authority to a lifecycle-first launch even with presentation disabled', async () => {
     const reservation = {
       socketPath: '/tmp/cmux.sock',
@@ -345,6 +397,7 @@ describe('Pi lifecycle adapter', () => {
     };
     let selectedTarget: unknown;
     registerJunctionLifecycle(pi, {
+      coordinatorPath: '/package/native/bin/darwin-arm64/pi-junction-coordinator',
       env: env({
         CMUX_SOCKET_PATH: '  /tmp/cmux.sock  ',
         CMUX_WORKSPACE_ID: 'workspace-stale',
@@ -421,6 +474,7 @@ describe('Pi lifecycle adapter', () => {
       exitCode: 1,
     });
     registerJunctionLifecycle(pi, {
+      coordinatorPath: '/package/native/bin/darwin-arm64/pi-junction-coordinator',
       env: env(),
       loadConfig: () => DEFAULT_JUNCTION_CONFIG,
       runner,
@@ -714,6 +768,7 @@ describe('Pi lifecycle adapter', () => {
     const handlers = new Map<string, Function>();
     const pi = { on: (name: string, handler: Function) => handlers.set(name, handler) } as any;
     registerJunctionLifecycle(pi, {
+      coordinatorPath: '/package/native/bin/darwin-arm64/pi-junction-coordinator',
       env: env(),
       loadConfig: () => DEFAULT_JUNCTION_CONFIG,
       resolveTarget: async (_cwd, target) => ({

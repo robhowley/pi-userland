@@ -9,7 +9,10 @@ import { dirname, normalize } from 'node:path';
 import process from 'node:process';
 import { clearInterval, setInterval, setTimeout } from 'node:timers';
 import { fileURLToPath } from 'node:url';
-import { classifyExecFileFailure, resolveCmuxExecutable } from './cmux-runtime.mjs';
+import {
+  classifyExecFileFailure,
+  resolveCmuxExecutable,
+} from '../../extensions/cmux-junction/cmux-runtime.mjs';
 import {
   createDescriptionPublisher,
   runDescriptionCommand,
@@ -26,7 +29,7 @@ import {
   decodePresentationRequestLine,
   MAX_PRESENTATION_REQUEST_LINE_BYTES,
   PRESENTATION_PROTOCOL,
-} from './presentation-protocol.mjs';
+} from '../../extensions/cmux-junction/presentation-protocol.mjs';
 import {
   LIFECYCLE_ACK_KIND,
   LIFECYCLE_COMMON_FIELDS,
@@ -37,7 +40,7 @@ import {
   LIFECYCLE_STATES,
   LIFECYCLE_TOOL_NAME_PATTERN,
   MAX_LIFECYCLE_FRAME_BYTES,
-} from './lifecycle-protocol.mjs';
+} from '../../extensions/cmux-junction/lifecycle-protocol.mjs';
 
 export const STATUS_KEY = 'pi-junction';
 export const RECONNECT_GRACE_MS = 5_000;

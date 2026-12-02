@@ -5,7 +5,7 @@ import {
   decodePresentationRequest,
   MAX_HREF_BYTES,
   PRESENTATION_PROTOCOL,
-} from './presentation-protocol.mjs';
+} from '../../extensions/cmux-junction/presentation-protocol.mjs';
 
 // Historical J1 API names remain internal to avoid caller churn; output is J2 only.
 export const MAX_PRESENTATION_J1_SOURCES = 16;

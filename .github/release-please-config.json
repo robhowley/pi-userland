@@ -1,7 +1,19 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "packages": {
-    "packages/pi-cmux-junction": {},
+    "packages/pi-cmux-junction": {
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "native/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "generic",
+          "path": "native/Cargo.lock"
+        }
+      ]
+    },
     "packages/pi-merge-ready": {},
     "packages/pi-proc": {},
     "packages/pi-remembrancer": {},

@@ -1,6 +1,6 @@
 import { normalize } from 'node:path';
 import { SettingsManager, getAgentDir } from '@earendil-works/pi-coding-agent';
-import { validateReservation } from './description-publisher.mjs';
+import { validateReservation } from './reservation.mjs';
 
 export interface DescriptionReservation {
   socketPath: string;

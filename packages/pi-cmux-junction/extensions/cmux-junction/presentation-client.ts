@@ -83,7 +83,10 @@ type SpawnProcess = (
     stdio: 'ignore';
     env: NodeJS.ProcessEnv;
   },
-) => Pick<ChildProcess, 'unref'>;
+) => Pick<ChildProcess, 'unref'> & {
+  once(event: 'error', listener: (error: Error) => void): unknown;
+  once(event: 'exit', listener: (code: number | null) => void): unknown;
+};
 
 type ConnectSocket = (path: string) => Socket;
 
@@ -92,6 +95,7 @@ export interface PresentationClientOptions {
   target: PresentationTarget;
   source: PresentationSourceIdentity;
   coordinatorPath: string;
+  onCoordinatorError?: () => void;
   env?: NodeJS.ProcessEnv;
   home?: string;
   randomId?: () => string;
@@ -439,11 +443,10 @@ class AttachedPresentationClient implements PresentationClient {
   private launchCoordinator(): void {
     try {
       const child = this.options.spawn(
-        '/usr/bin/lockf',
+        this.options.coordinatorPath,
         presentationCoordinatorLaunchArgs(
           this.paths,
           this.options.target,
-          this.options.coordinatorPath,
           this.options.descriptionReservation,
         ),
         {
@@ -453,8 +456,14 @@ class AttachedPresentationClient implements PresentationClient {
           env: { ...(this.options.env ?? process.env) },
         },
       );
+      // Spawn failures are emitted asynchronously, outside the surrounding catch.
+      child.once('error', () => this.options.onCoordinatorError?.());
+      child.once('exit', (code) => {
+        if (code !== 0) this.options.onCoordinatorError?.();
+      });
       child.unref();
     } catch {
+      this.options.onCoordinatorError?.();
       // A later update or heartbeat retries without interrupting Pi.
     }
   }
