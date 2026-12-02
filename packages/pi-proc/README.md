@@ -57,6 +57,8 @@ On macOS/Linux, it requests graceful shutdown, then forcibly stops the original 
 
 A `wait` timeout or cancellation never stops children. Use `stop` for that. Only async runs notify the originating session.
 
+During parent tool work, terminal `wait`/`stop` results suppress pending completion notices before final settlement. Idle completions still wake the parent, including after interrupted turns. This reduces redundant turns, not exactly-once delivery: a notice queued during parent preparation, before its agent loop starts, cannot be retracted.
+
 Resume with `sessionId`, keeping `cwd` and session-storage flags unchanged. Parallel runs do not isolate files.
 
 `args` tokens are forwarded unchanged, in order. Use separate option/value tokens for built-ins, for example `['--model', 'provider/model']`, not `['--model=provider/model']`. Extension assignments such as `--custom=@note` are not rewritten. Pi's native `--` ends option parsing. Print mode and session selection belong to `pi_process`; use `sessionId` to resume.
