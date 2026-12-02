@@ -20,6 +20,7 @@ let archive: MemoryArchive;
 let evidenceModule: string;
 let discoveryModule: string;
 
+// Archive creation plus compilation can exceed Vitest's 10-second hook default on CI.
 beforeAll(() => {
   archive = createMemoryArchive(join(workRoot, 'archive'));
   expect(archive.diskBytes).toBeLessThanOrEqual(MAX_ARCHIVE_BYTES);
@@ -69,7 +70,7 @@ beforeAll(() => {
 
   evidenceModule = join(output, 'remembrancer/evidence.js');
   discoveryModule = join(output, 'remembrancer/discovery.js');
-});
+}, 120_000);
 
 afterAll(() => rmSync(workRoot, { recursive: true, force: true }));
 
