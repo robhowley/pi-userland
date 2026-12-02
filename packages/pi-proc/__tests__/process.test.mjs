@@ -1017,7 +1017,7 @@ test('concurrent processes enforce the global 64-run admission limit', async () 
   }
 }, 20000);
 
-test('completion recorded during a group liveness probe is not persisted as a failed run', async () => {
+test('completion recorded during a liveness probe is not persisted as a failed run', async () => {
   const release = gate();
   const first = await run({ mode: 'detached', prompt: `GATE:${release}` });
   const state = JSON.parse(readFileSync(join(runs, first.runId, 'status.json'), 'utf8'));
@@ -1026,7 +1026,7 @@ test('completion recorded during a group liveness probe is not persisted as a fa
   let released = false;
   const probe = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
     const result = kill(pid, signal);
-    if (pid === -state.pid && signal === 0 && !released) {
+    if (pid === state.pid && signal === 0 && !released) {
       // Pause this probe after kill(0), letting the real wrapper finish before ps.
       released = true;
       writeFileSync(release, 'release');

@@ -242,9 +242,18 @@ function alive(pid?: number): boolean {
   }
 }
 
-// OS evidence is read again immediately before each signal. POSIX offers no atomic
-// verify-and-signal operation, so a small PID-reuse race still exists.
-function processIdentity(state: State): string {
+function validProcessIdentity(identity: string): boolean {
+  if (process.platform === 'linux') return /^linux:\d+$/.test(identity);
+  return (
+    process.platform === 'darwin' &&
+    /^darwin:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/.test(
+      identity,
+    ) &&
+    Number.isFinite(Date.parse(identity.slice('darwin:'.length)))
+  );
+}
+
+function processEvidence(state: State): { identity: string; matches: boolean } {
   const pid = state.pid;
   if (!pid) throw new Error('No process group leader PID recorded');
   const marker = `pi-proc:${state.runId}`;
@@ -255,15 +264,13 @@ function processIdentity(state: State): string {
       .trim()
       .split(/\s+/);
     const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
-    if (
-      Number(fields[2]) !== pid ||
-      argv[0] !== '/bin/sh' ||
-      argv[1] !== '-c' ||
-      argv[3] !== marker ||
-      !fields[19]
-    )
-      throw new Error('Process is not the recorded private shell group leader');
-    return `linux:${fields[19]}`;
+    const identity = `linux:${fields[19]}`;
+    if (Number(fields[2]) !== pid || !validProcessIdentity(identity))
+      throw new Error('Cannot read process group leader start identity');
+    return {
+      identity,
+      matches: argv[0] === '/bin/sh' && argv[1] === '-c' && argv[3] === marker,
+    };
   }
   if (process.platform === 'darwin') {
     const evidence = execFileSync(
@@ -277,17 +284,24 @@ function processIdentity(state: State): string {
       },
     ).trim();
     const match = /^(\d+)\s+(.{24})\s+([\s\S]+)$/.exec(evidence);
+    const identity = `darwin:${match?.[2]}`;
+    if (!match || Number(match[1]) !== pid || !validProcessIdentity(identity))
+      throw new Error('Cannot read process group leader start identity');
     // The marker is sh's $0, not a substring in the script or a child argument.
-    if (
-      !match ||
-      Number(match[1]) !== pid ||
-      !match[3]!.startsWith('/bin/sh -c ') ||
-      !match[3]!.includes(` ${marker} `)
-    )
-      throw new Error('Process is not the recorded private shell group leader');
-    return `darwin:${match[2]}`;
+    return {
+      identity,
+      matches: match[3]!.startsWith('/bin/sh -c ') && match[3]!.includes(` ${marker} `),
+    };
   }
   throw new Error(`Process identity is unsupported on ${process.platform}`);
+}
+
+// OS evidence is read again immediately before each signal. POSIX offers no atomic
+// verify-and-signal operation, so a small PID-reuse race still exists.
+function processIdentity(state: State): string {
+  const evidence = processEvidence(state);
+  if (!evidence.matches) throw new Error('Process is not the recorded private shell group leader');
+  return evidence.identity;
 }
 
 function processAlive(pid?: number): boolean {
@@ -427,7 +441,12 @@ function inspect(id: string): State {
     if (exit === undefined) {
       const starting =
         state.status === 'starting' && Date.now() - Date.parse(state.startedAt) < 10000;
-      gone = !starting && !groupAlive(state.pid) && !processAlive(state.pid);
+      try {
+        gone = !starting && !processAlive(state.pid) && !groupAlive(state.pid);
+      } catch {
+        // Unavailable liveness evidence is not proof of exit. Keep observation
+        // pending without weakening the strict probes used before signaling.
+      }
       // Completion may have been recorded while the OS liveness probes ran.
       // Once the group is gone, its wrapper cannot still publish a later exit.
       if (gone) exit = readExit();
@@ -570,7 +589,15 @@ async function resumeReferences(cwd: string, sessionId: string, sessionDirArg?: 
 function ownsSession(state: State): boolean {
   if (!terminal.has(state.status)) return true;
   // Completion of the direct child does not release a surviving process group.
-  return groupAlive(state.pid);
+  try {
+    if (!groupAlive(state.pid)) return false;
+    if (!state.processIdentity || !validProcessIdentity(state.processIdentity)) return true;
+    // Only a different leader start proves reuse. Marker mismatch alone does not.
+    return processEvidence(state).identity === state.processIdentity;
+  } catch {
+    // Unavailable group or leader evidence is uncertain. Keep the lock.
+    return true;
+  }
 }
 function lockedRun(path: string): State | undefined {
   let runId: string;
