@@ -436,7 +436,7 @@ describe('worktree planning and apply', () => {
     expect(mock.calls.some((call) => call.args[0] === 'worktree')).toBe(false);
   });
 
-  it('matches bounded Session Deck path cleaning', () => {
+  it('cleans path labels with a bounded length', () => {
     expect(slugPathLabel('  Feature: Ship Worktree + Pi!  ', 48)).toBe('feature-ship-worktree-pi');
     expect(slugPathLabel('x'.repeat(80), 48)).toHaveLength(48);
     expect(slugPathLabel(' +++ ', 48)).toBeNull();
@@ -2038,11 +2038,11 @@ describe('worktree planning and apply', () => {
     });
   });
 
-  it('uses the absolute common Git dir as the lock key', async () => {
+  it('uses the absolute common Git dir as the lock key in the Junction state directory', async () => {
     const root = await tempDir();
     const topLevel = join(root, 'project');
     const commonGitDir = join(topLevel, '.git');
-    const lockRoot = join(root, 'locks');
+    const lockRoot = join(root, '.pi', 'cmux-junction', 'worktree-locks');
     await mkdir(topLevel);
     const mock = mockGit({ topLevel, commonGitDir, validRefs: { main: 'abc123' } });
     const plan = await planWorktree(topLevel, 'feature/test', {
@@ -2055,7 +2055,7 @@ describe('worktree planning and apply', () => {
     const hash = createHash('sha256').update(commonGitDir).digest('hex').slice(0, 32);
     await mkdir(join(lockRoot, `${hash}.lock`), { recursive: true });
     await expect(
-      applyWorktreePlan(plan, { runner: mock.runner, env: {}, homeDir: root, lockRoot }),
+      applyWorktreePlan(plan, { runner: mock.runner, env: {}, homeDir: root }),
     ).resolves.toMatchObject({ ok: false, reason: 'lock-busy' });
   });
 

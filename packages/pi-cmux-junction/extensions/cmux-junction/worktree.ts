@@ -985,7 +985,7 @@ async function acquireWorktreeLock(
 > {
   const lockRoot =
     options.lockRoot ??
-    join(resolve(options.homeDir ?? homedir()), '.pi', 'session-deck', 'worktree-locks');
+    join(resolve(options.homeDir ?? homedir()), '.pi', 'cmux-junction', 'worktree-locks');
   await mkdir(lockRoot, { recursive: true });
   const hash = createHash('sha256').update(commonGitDir).digest('hex').slice(0, 32);
   const path = join(lockRoot, `${hash}.lock`);
