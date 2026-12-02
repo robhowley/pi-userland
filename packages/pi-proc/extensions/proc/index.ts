@@ -940,9 +940,18 @@ export default function piProc(pi: ExtensionAPI) {
   });
 
   // A lifecycle token also distinguishes reloads or replacements with the same session ID.
-  let session: { id: string; manager: ExtensionContext['sessionManager'] } | undefined;
+  let session:
+    | {
+        id: string;
+        manager: ExtensionContext['sessionManager'];
+        isIdle: ExtensionContext['isIdle'];
+      }
+    | undefined;
   const unreportedRuns = new Set<string>();
   const activeWaits = new Set<Set<string>>();
+  const attemptedCompletions = new Set<string>();
+  let observedActivity = false;
+  let stagedCompletion: { content: string; runIds: string[] } | undefined;
   const completions = new Map<
     string,
     {
@@ -962,17 +971,49 @@ export default function piProc(pi: ExtensionAPI) {
     completions.clear();
     unreportedRuns.clear();
     activeWaits.clear();
+    attemptedCompletions.clear();
+    stagedCompletion = undefined;
+    observedActivity = false;
+  };
+  const pendingCompletions = () =>
+    [...completions.values()].filter(
+      (run) =>
+        !attemptedCompletions.has(run.runId) && ![...activeWaits].some((ids) => ids.has(run.runId)),
+    );
+  const completionMessage = (runs: ReturnType<typeof pendingCompletions>) => ({
+    customType: 'pi-proc-completion',
+    content: `Pi process completion:\n${JSON.stringify({ runs })}\nUse pi_process wait for full results.`,
+    display: true,
+    details: { runs },
+  });
+  const reconcileCompletion = () => {
+    const batch = stagedCompletion;
+    if (!batch || !session || !isCurrent(session)) return;
+    // Later boundary handlers can replace or invalidate our proposal before it is committed.
+    if (
+      session.manager
+        .getBranch()
+        .some(
+          (entry) =>
+            entry.type === 'custom_message' &&
+            entry.customType === 'pi-proc-completion' &&
+            entry.content === batch.content,
+        )
+    ) {
+      for (const runId of batch.runIds) {
+        completions.delete(runId);
+        unreportedRuns.delete(runId);
+      }
+    }
+    stagedCompletion = undefined;
   };
   const scheduleCompletions = (origin: typeof session) => {
-    if (completionTimer || !completions.size || !isCurrent(origin)) return;
-    // Batch nearby exits and let wait continuations consume their terminal results first.
+    if (!origin || completionTimer || !isCurrent(origin) || !pendingCompletions().length) return;
+    // One-shot batching only. Busy results remain suppressible until the final boundary.
     completionTimer = setTimeout(() => {
       completionTimer = undefined;
-      if (!isCurrent(origin)) return;
-      // A multi-run wait may still return this result. Its finally block releases the batch.
-      const runs = [...completions.values()].filter(
-        (run) => ![...activeWaits].some((ids) => ids.has(run.runId)),
-      );
+      if (!isCurrent(origin) || (observedActivity && !origin.isIdle())) return;
+      const runs = pendingCompletions();
       if (!runs.length) return;
       // Claim before sending: even a reentrant or failed send must not send twice.
       for (const run of runs) {
@@ -980,15 +1021,7 @@ export default function piProc(pi: ExtensionAPI) {
         unreportedRuns.delete(run.runId);
       }
       try {
-        pi.sendMessage(
-          {
-            customType: 'pi-proc-completion',
-            content: `Pi process completion:\n${JSON.stringify({ runs })}\nUse pi_process wait for full results.`,
-            display: true,
-            details: { runs },
-          },
-          { deliverAs: 'followUp', triggerTurn: true },
-        );
+        pi.sendMessage(completionMessage(runs), { deliverAs: 'followUp', triggerTurn: true });
       } catch (error) {
         console.error('pi-proc: Could not send completion notification:', error);
       }
@@ -1012,7 +1045,11 @@ export default function piProc(pi: ExtensionAPI) {
 
   pi.on('session_start', async (_event, ctx) => {
     clearCompletions();
-    session = { id: ctx.sessionManager.getSessionId(), manager: ctx.sessionManager };
+    session = {
+      id: ctx.sessionManager.getSessionId(),
+      manager: ctx.sessionManager,
+      isIdle: ctx.isIdle,
+    };
     currentSessionId = session.id;
     statusUi = ctx.hasUI ? ctx.ui : undefined;
     updateStatus();
@@ -1023,6 +1060,37 @@ export default function piProc(pi: ExtensionAPI) {
     if (ctx.hasUI) ctx.ui.setStatus('pi-proc', undefined);
     statusUi = undefined;
     currentSessionId = undefined;
+  });
+
+  pi.on('before_agent_start', () => {
+    if (!isCurrent(session)) return;
+    reconcileCompletion();
+    attemptedCompletions.clear();
+  });
+  pi.on('agent_start', () => {
+    // Preparation can fail without settlement. Hold only after the agent loop starts.
+    if (isCurrent(session)) observedActivity = true;
+  });
+  pi.on('turn_start', reconcileCompletion);
+  pi.on('agent_before_settle', (event) => {
+    if (!isCurrent(session) || event.outcome !== 'completed') return;
+    const runs = pendingCompletions();
+    if (!runs.length) return;
+    const message = completionMessage(runs);
+    const runIds = runs.map((run) => run.runId);
+    for (const runId of runIds) attemptedCompletions.add(runId);
+    stagedCompletion = { content: message.content, runIds };
+    return {
+      entries: [...event.entries, { type: 'custom_message', ...message }],
+      continue: true,
+    };
+  });
+  pi.on('agent_settled', () => {
+    reconcileCompletion();
+    observedActivity = false;
+    if (completionTimer) clearTimeout(completionTimer);
+    completionTimer = undefined;
+    scheduleCompletions(session);
   });
 
   pi.registerTool({

@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, test, vi } from 'vitest';
-import { AgentSession } from '@earendil-works/pi-coding-agent';
+import { AgentSession, ExtensionRunner, SessionManager } from '@earendil-works/pi-coding-agent';
 
 vi.mock('node:child_process', async (original) => ({
   ...(await original()),
@@ -65,10 +65,15 @@ function parent(id = 'origin') {
   const handlers = new Map();
   let tool;
   let sessionId = id;
+  let idle = true;
+  let liveHost;
+  const manager = SessionManager.inMemory(root);
+  manager.getSessionId = () => sessionId;
   const ctx = {
     cwd: root,
     hasUI: false,
-    sessionManager: { getSessionId: () => sessionId },
+    isIdle: () => liveHost?.isIdle ?? idle,
+    sessionManager: manager,
   };
   const send = vi.fn((message) => {
     // Assert at the delivery boundary, not just after the timer has run.
@@ -87,7 +92,100 @@ function parent(id = 'origin') {
     send,
     ctx,
     setSessionId: (id) => (sessionId = id),
-    event: (name) => handlers.get(name)?.({}, ctx),
+    setIdle: (value) => (idle = value),
+    event(name, event = {}) {
+      if (name === 'before_agent_start') idle = false;
+      if (name === 'agent_settled') idle = true;
+      return handlers.get(name)?.(event, ctx);
+    },
+    async start() {
+      await this.event('before_agent_start');
+      await this.event('agent_start');
+    },
+    async failPreparation() {
+      const events = [];
+      const errors = [];
+      const host = Object.assign(Object.create(AgentSession.prototype), {
+        agent: { state: { messages: [], tools: [] }, prompt: vi.fn() },
+        _baseSystemPromptOptions: { cwd: root, selectedTools: [], sections: {} },
+        _pendingNextTurnMessages: [],
+        _pendingBashMessages: [],
+        _pendingCustomMessages: [],
+        _hiddenDeclarations: new Set(),
+        _applyToolLoadout: () => [],
+      });
+      host._extensionRunner = Object.assign(Object.create(ExtensionRunner.prototype), {
+        extensions: [
+          {
+            path: 'notifications-test',
+            handlers: new Map(
+              ['before_agent_start', 'agent_start', 'agent_settled'].map((name) => [
+                name,
+                [
+                  (event, context) => {
+                    events.push(name);
+                    handlers.get(name)?.(event, context);
+                    if (name === 'before_agent_start') {
+                      // Accepted handler mutation, rejected later by prompt preparation.
+                      event.systemPromptOptions.sections.preamble = 'reserved';
+                    }
+                  },
+                ],
+              ]),
+            ),
+          },
+        ],
+        createContext: () => ctx,
+        emitError: (error) => errors.push(error),
+      });
+      liveHost = host;
+      await assert.rejects(
+        host._startRun({ messageType: 'user', prompt: 'Prepare a run' }),
+        /Invalid system prompt section name: preamble/,
+      );
+      assert.equal(host.agent.prompt.mock.calls.length, 0);
+      assert.deepEqual(events, ['before_agent_start']);
+      assert.deepEqual(errors, [], 'the handler succeeded; the host rejected its prompt later');
+      assert.equal(host.isStreaming, false);
+      assert.equal(host.isIdle, true);
+      return host;
+    },
+    async boundary({ outcome = 'completed', before, later } = {}) {
+      // Exercise the real proposal chaining, validation, commitment, and abort decision.
+      const errors = [];
+      const host = Object.assign(Object.create(AgentSession.prototype), {
+        sessionManager: manager,
+        agent: {
+          state: { messages: [] },
+          peekQueuedMessages: () => [],
+          hasQueuedMessages: () => false,
+          abort() {},
+        },
+        _isAgentRunActive: true,
+        _lastActivityOutcome: outcome,
+        _pendingCustomMessages: [],
+        _entryIdsByMessage: new WeakMap(),
+        _eventListeners: [],
+        waitForIdle: async () => {},
+      });
+      const runner = Object.assign(Object.create(ExtensionRunner.prototype), {
+        extensions: [
+          {
+            path: 'notifications-test',
+            handlers: new Map([
+              [
+                'agent_before_settle',
+                [before, handlers.get('agent_before_settle'), later].filter(Boolean),
+              ],
+            ]),
+          },
+        ],
+        createContext: () => ({ ...ctx, abort: () => host.abort() }),
+        emitError: (error) => errors.push(error),
+      });
+      host._extensionRunner = runner;
+      return { continued: await host._runBeforeSettleBoundary(), errors };
+    },
     async call(params, signal) {
       const response = await tool.execute('test', params, signal, () => {}, ctx);
       assert.notEqual(response.isError, true, response.content[0].text);
@@ -106,9 +204,23 @@ function parent(id = 'origin') {
   return instance;
 }
 const flush = () => vi.advanceTimersByTimeAsync(25);
+const notices = (p) =>
+  p.ctx.sessionManager
+    .getBranch()
+    .filter(
+      (entry) => entry.type === 'custom_message' && entry.customType === 'pi-proc-completion',
+    );
+async function launch(p, count = 1) {
+  const runs = [];
+  for (let i = 0; i < count; i++) {
+    const { pending, child } = await p.run();
+    runs.push({ ...(await pending), child });
+  }
+  return runs;
+}
 
 for (const busy of [false, true]) {
-  test(`${busy ? 'busy' : 'idle'} parent receives followUp/triggerTurn using the host delivery branch`, async () => {
+  test(`${busy ? 'pre-start busy' : 'idle'} parent retains followUp/triggerTurn host delivery`, async () => {
     const p = parent();
     const started = vi.fn();
     const followUp = vi.fn();
@@ -372,6 +484,237 @@ for (const mode of ['sync', 'detached']) {
     assert.equal(child.unref.mock.calls.length, mode === 'sync' ? 0 : 1);
   });
 }
+
+test('busy mixed batch preserves other drafts and reports only the unconsumed failed run', async () => {
+  const p = parent();
+  await p.start();
+  const [a, b] = await launch(p, 2);
+  complete(a.child);
+  complete(b.child, { code: 31, stderr: 'Broken worker' });
+  await flush();
+  assert.equal(p.send.mock.calls.length, 0);
+  assert.equal(vi.getTimerCount(), 0, 'busy completion does not poll');
+  await p.call({ action: 'wait', runIds: [a.runId] });
+  const other = {
+    type: 'custom_message',
+    customType: 'other',
+    content: 'Other work',
+    display: false,
+  };
+  assert.deepEqual(await p.boundary({ before: () => ({ entries: [other] }) }), {
+    continued: true,
+    errors: [],
+  });
+  assert.equal(p.ctx.sessionManager.getBranch()[0].customType, 'other');
+  assert.deepEqual(
+    notices(p)[0].details.runs.map((run) => run.runId),
+    [b.runId],
+  );
+  assert.equal(notices(p)[0].details.runs[0].status, 'failed');
+  assert.equal(notices(p)[0].details.runs[0].summary, 'Broken worker');
+  await p.event('turn_start');
+  assert.deepEqual(await p.boundary(), { continued: false, errors: [] });
+  await p.event('agent_settled');
+  b.child.emit('close', 31, null);
+  await flush();
+  assert.equal(p.send.mock.calls.length, 0, 'committed batch is not also sent from idle');
+});
+
+for (const outcome of ['error', 'aborted']) {
+  test(`${outcome} before settlement preserves ordinary later notifications`, async () => {
+    const p = parent();
+    await p.start();
+    const [run] = await launch(p);
+    complete(run.child);
+    await flush();
+    // A parent abort skips the boundary entirely; an error reaches it without a proposal.
+    if (outcome === 'error') {
+      assert.deepEqual(await p.boundary({ outcome }), { continued: false, errors: [] });
+    }
+    assert.deepEqual(notices(p), []);
+    await p.event('agent_settled', { aborted: outcome === 'aborted' });
+    await flush();
+    assert.equal(p.send.mock.calls.length, 1);
+    assert.equal(p.send.mock.calls[0][0].details.runs[0].runId, run.runId);
+  });
+}
+
+for (const end of ['abort', 'override continuation']) {
+  test(`${end} after draft commitment never resends it, but a late arrival still wakes`, async () => {
+    const p = parent();
+    await p.start();
+    const [a, b] = await launch(p, 2);
+    complete(a.child);
+    const boundary = await p.boundary({
+      later: async (_event, ctx) => {
+        complete(b.child);
+        if (end === 'abort') await ctx.abort();
+        return { continue: false };
+      },
+    });
+    assert.deepEqual(boundary, { continued: false, errors: [] });
+    assert.deepEqual(
+      notices(p)[0].details.runs.map((run) => run.runId),
+      [a.runId],
+    );
+    await p.event('agent_settled', { aborted: end === 'abort' });
+    await flush();
+    assert.equal(p.send.mock.calls.length, 1);
+    assert.deepEqual(
+      p.send.mock.calls[0][0].details.runs.map((run) => run.runId),
+      [b.runId],
+    );
+    a.child.emit('close', 0, null);
+    b.child.emit('close', 0, null);
+    await flush();
+    assert.equal(p.send.mock.calls.length, 1);
+    assert.equal(vi.getTimerCount(), 0);
+  });
+}
+
+for (const replacement of ['replaced', 'invalid']) {
+  test(`${replacement} boundary draft stays recoverable without reoffer or idle retry spin`, async () => {
+    const p = parent();
+    await p.start();
+    const [run] = await launch(p);
+    complete(run.child);
+    const boundary = await p.boundary({
+      later: () => ({
+        entries:
+          replacement === 'invalid'
+            ? [{ type: 'context_edit', targetId: 'missing', replacement: null }]
+            : [
+                {
+                  type: 'custom_message',
+                  customType: 'other',
+                  content: 'Other work',
+                  display: false,
+                },
+              ],
+      }),
+    });
+    assert.equal(boundary.continued, replacement === 'replaced');
+    assert.equal(boundary.errors.length > 0, replacement === 'invalid');
+    assert.deepEqual(notices(p), []);
+    if (boundary.continued) {
+      await p.event('agent_start');
+      await p.event('turn_start');
+      assert.deepEqual(await p.boundary(), { continued: false, errors: [] });
+    }
+    await p.event('agent_settled');
+    await vi.advanceTimersByTimeAsync(1000);
+    assert.equal(p.send.mock.calls.length, 0);
+    assert.equal(vi.getTimerCount(), 0);
+    assert.equal(state(run.runId).status, 'completed');
+    await p.start();
+    assert.deepEqual(await p.boundary(), { continued: true, errors: [] });
+    assert.equal(
+      notices(p).length,
+      1,
+      'a later admitted activity can report the uncommitted result',
+    );
+    await p.event('turn_start');
+    await p.event('agent_settled');
+    await flush();
+    assert.equal(p.send.mock.calls.length, 0);
+    assert.equal(
+      (await p.call({ action: 'wait', runIds: [run.runId] })).runs[0].result,
+      'Finished work',
+    );
+  });
+}
+
+for (const when of ['before settled', 'after our settled handler']) {
+  test(`completion ${when} receives one ordinary idle notice`, async () => {
+    const p = parent();
+    await p.start();
+    const [run] = await launch(p);
+    assert.deepEqual(await p.boundary(), { continued: false, errors: [] });
+    if (when === 'before settled') {
+      complete(run.child);
+      await flush();
+      assert.equal(p.send.mock.calls.length, 0);
+    }
+    await p.event('agent_settled');
+    if (when !== 'before settled') complete(run.child);
+    await flush();
+    assert.equal(p.send.mock.calls.length, 1);
+  });
+}
+
+for (const maintenance of ['manual compaction', 'tree summary']) {
+  test(`failed preparation followed by ${maintenance} does not strand a completion`, async () => {
+    const p = parent();
+    const [run] = await launch(p);
+    const host = await p.failPreparation();
+    // These are the actual busy-state fields set by compact/navigateTree, not an agent run.
+    host[
+      maintenance === 'manual compaction'
+        ? '_compactionAbortController'
+        : '_branchSummaryAbortController'
+    ] = new AbortController();
+    assert.equal(p.ctx.isIdle(), false);
+    assert.equal(host.isStreaming, false);
+    const record = p.send.getMockImplementation();
+    host._startRun = vi.fn();
+    p.send.mockImplementation((message, options) => {
+      record(message);
+      return host.sendCustomMessage(message, options);
+    });
+    complete(run.child);
+    await flush();
+    assert.equal(p.send.mock.calls.length, 1);
+    assert.equal(
+      host._startRun.mock.calls.length,
+      1,
+      'host retains its ordinary custom-run branch',
+    );
+    assert.equal(vi.getTimerCount(), 0);
+  });
+}
+
+test('overlapping multi-run waits retain their holds and a terminal cancellation consumes them', async () => {
+  const p = parent();
+  const [a, b, c] = await launch(p, 3);
+  const first = new AbortController();
+  const second = new AbortController();
+  const ab = p.call({ action: 'wait', runIds: [a.runId, b.runId] }, first.signal);
+  const bc = p.call({ action: 'wait', runIds: [b.runId, c.runId] }, second.signal);
+  complete(a.child);
+  await flush();
+  assert.equal(p.send.mock.calls.length, 0);
+  first.abort();
+  assert.equal((await ab).timedOut, true);
+  complete(b.child);
+  await flush();
+  assert.equal(p.send.mock.calls.length, 0, 'B remains held by the overlapping wait');
+  second.abort();
+  complete(c.child);
+  assert.equal((await bc).timedOut, false);
+  await flush();
+  assert.equal(p.send.mock.calls.length, 0);
+});
+
+test('same-ID replacement clears a staged proposal and activity hold without acquiring late exits', async () => {
+  const p = parent();
+  await p.start();
+  const [a, b] = await launch(p, 2);
+  complete(a.child);
+  await p.boundary();
+  await p.event('session_shutdown');
+  await p.event('session_start');
+  complete(b.child);
+  await flush();
+  assert.equal(p.send.mock.calls.length, 0);
+  const [fresh] = await launch(p);
+  complete(fresh.child);
+  await flush();
+  assert.equal(p.send.mock.calls.length, 1);
+  assert.deepEqual(
+    p.send.mock.calls[0][0].details.runs.map((run) => run.runId),
+    [fresh.runId],
+  );
+});
 
 test('notification failure is reported but never retried or allowed to lose persisted results', async () => {
   const p = parent();
