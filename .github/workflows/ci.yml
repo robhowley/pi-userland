@@ -14,13 +14,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      native: ${{ steps.paths.outputs.native }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+      - name: Detect Structured Return changes
+        uses: dorny/paths-filter@v4
+        id: paths
+        with:
+          base: ${{ github.ref }}
+          filters: |
+            native:
+              - 'packages/pi-structured-return/**'
+
   structured-return-native:
+    needs: changes
+    if: needs.changes.outputs.native == 'true'
     uses: ./.github/workflows/structured-return-native.yml
     with:
       ref: ${{ github.sha }}
       artifact-prefix: structured-return-ci
 
   package-checks:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -38,17 +60,24 @@ jobs:
           cache: 'pnpm'
 
       - uses: dtolnay/rust-toolchain@1.88.0
+        if: needs.changes.outputs.native == 'true'
         with:
           targets: x86_64-unknown-linux-musl
 
       - name: Install static Linux linker
+        if: needs.changes.outputs.native == 'true'
         run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build publishable packages
-        run: pnpm -r --filter './packages/*' --if-present build
+        env:
+          NATIVE: ${{ needs.changes.outputs.native }}
+        run: |
+          filters=()
+          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
+          pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
 
       - name: Run package lint
         run: pnpm lint
@@ -60,12 +89,12 @@ jobs:
         run: pnpm typecheck
 
   package-tests:
-    needs: structured-return-native
+    needs: [changes, structured-return-native]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require native target checks
-        if: needs.structured-return-native.result != 'success'
+        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success')
         run: exit 1
 
       - name: Checkout
@@ -83,23 +112,43 @@ jobs:
           cache: 'pnpm'
 
       - uses: dtolnay/rust-toolchain@1.88.0
+        if: needs.changes.outputs.native == 'true'
         with:
           targets: x86_64-unknown-linux-musl
 
       - name: Install static Linux linker
+        if: needs.changes.outputs.native == 'true'
         run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build publishable packages
-        run: pnpm -r --filter './packages/*' --if-present build
+        env:
+          NATIVE: ${{ needs.changes.outputs.native }}
+        run: |
+          filters=()
+          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
+          pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
 
       - name: Run package pack smokes
-        run: pnpm -r --filter './packages/*' --if-present pack:smoke
+        env:
+          NATIVE: ${{ needs.changes.outputs.native }}
+        run: |
+          filters=()
+          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
+          pnpm -r --filter './packages/*' "${filters[@]}" --if-present pack:smoke
 
       - name: Test release recovery
         run: node --test scripts/recover-release.test.mjs
 
       - name: Run package tests
-        run: pnpm test
+        env:
+          NATIVE: ${{ needs.changes.outputs.native }}
+        run: |
+          if [[ "$NATIVE" == true ]]; then
+            pnpm test
+          else
+            mapfile -t packages < <(find packages -mindepth 1 -maxdepth 1 -type d ! -name pi-structured-return -printf '%f\n')
+            pnpm test -- "${packages[@]}"
+          fi
