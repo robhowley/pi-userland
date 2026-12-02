@@ -685,20 +685,7 @@ export class CheckpointStore {
   }
 
   private runnableCaptureJobIds(nowMs: number, limit = -1, jobId?: string): string[] {
-    // Drain every visible ready signal before selection, regardless of discovery order.
-    const first = this.db.prepare('SELECT snapshot FROM capture_jobs LIMIT 1').get();
-    if (
-      first &&
-      readdirSync(dirname(first['snapshot'] as string)).some(
-        (name) =>
-          name.endsWith('.ready.json') &&
-          !this.db
-            .prepare('SELECT 1 FROM capture_jobs WHERE id = ?')
-            .get(name.slice(0, -'.ready.json'.length)),
-      )
-    )
-      return [];
-    return this.db
+    const jobs = this.db
       .prepare(
         `SELECT job.id FROM capture_jobs AS job
         WHERE (SELECT paused FROM capture_control WHERE singleton = 1) = 0
@@ -710,8 +697,26 @@ export class CheckpointStore {
         ${jobId === undefined ? '' : 'AND job.id = ?'}
         ORDER BY job.admission_order LIMIT ?`,
       )
-      .all(CAPTURE_MAX_ATTEMPTS, nowMs, ...(jobId === undefined ? [] : [jobId]), limit)
-      .map((row) => row['id'] as string);
+      .all(CAPTURE_MAX_ATTEMPTS, nowMs, ...(jobId === undefined ? [] : [jobId]), limit);
+    // Completed history is not an inbox locator. Fence candidates using their inbox,
+    // draining every visible ready signal before selection, regardless of discovery order.
+    const first =
+      jobs[0] &&
+      this.db
+        .prepare('SELECT snapshot FROM capture_jobs WHERE id = ?')
+        .get(jobs[0]['id'] as string);
+    if (
+      first &&
+      readdirSync(dirname(first['snapshot'] as string)).some(
+        (name) =>
+          name.endsWith('.ready.json') &&
+          !this.db
+            .prepare('SELECT 1 FROM capture_jobs WHERE id = ?')
+            .get(name.slice(0, -'.ready.json'.length)),
+      )
+    )
+      return [];
+    return jobs.map((row) => row['id'] as string);
   }
 
   claimCaptureAttempt(
