@@ -37,6 +37,11 @@ try {
     'native/Cargo.toml',
     'native/Cargo.lock',
     'native/src/main.rs',
+    'native/src/presentation.rs',
+    'native/src/presentation_protocol.rs',
+    'extensions/cmux-junction/producer-view.ts',
+    'extensions/cmux-junction/presentation-client.ts',
+    'extensions/cmux-junction/presentation-protocol.mjs',
     'LICENSE',
     'THIRD_PARTY_LICENSES.txt',
   ]) {

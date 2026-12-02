@@ -3,7 +3,7 @@
 use junction_coordinator::{
     args::Args,
     commands,
-    framing::Decoder,
+    framing::{Decoder, Protocol},
     lifecycle_protocol,
     process::process_start_ms,
     runtime::now_ms,
@@ -59,6 +59,15 @@ fn target() -> Value {
 fn lifecycle_snapshot() -> Value {
     fixtures()["valid"][0]["message"].clone()
 }
+fn presentation_snapshot() -> Value {
+    json!({
+        "protocol":"pi-junction.presentation.v1","kind":"snapshot",
+        "workspaceId":target()["workspaceId"],"surfaceId":"surface-a",
+        "sessionId":"session-a","runtimeId":"runtime-a","pid":1234,
+        "processStartedAt":1_700_000_000_000_u64,"connectionId":"connection-a",
+        "sourceGeneration":null,"revision":0,"views":[]
+    })
+}
 fn line(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(value).unwrap();
     bytes.push(b'\n');
@@ -75,7 +84,8 @@ fn framing_handles_split_utf8_and_multiple_lifecycle_frames() {
     assert!(decoder.feed(&bytes[..split]).is_empty());
     let frames = decoder.feed(&bytes[split..]);
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0], message);
+    assert_eq!(frames[0].message, message);
+    assert_eq!(frames[0].protocol, Protocol::Lifecycle);
     let doubled = [bytes.as_slice(), bytes.as_slice()].concat();
     assert_eq!(decoder.feed(&doubled).len(), 2);
     assert!(!decoder.closed());
@@ -96,25 +106,36 @@ fn framing_preserves_a_burst_of_twenty_four_lifecycle_revisions() {
     let frames = decoder.feed(&bytes);
     assert_eq!(frames.len(), 24);
     for (revision, frame) in frames.iter().enumerate() {
-        assert_eq!(frame["revision"], revision);
+        assert_eq!(frame.message["revision"], revision);
     }
     assert!(!decoder.closed());
 }
 
 #[test]
-fn framing_rejects_unknown_protocols_and_counts_malformed_messages() {
+fn framing_pins_protocol_and_counts_malformed_messages() {
     let mut decoder = Decoder::new(target());
     assert_eq!(decoder.feed(&line(&lifecycle_snapshot())).len(), 1);
-    let mut unknown = lifecycle_snapshot();
-    unknown["protocol"] = json!("unknown");
     for index in 0..3 {
-        assert!(decoder.feed(&line(&unknown)).is_empty());
+        assert!(decoder.feed(&line(&presentation_snapshot())).is_empty());
         assert_eq!(decoder.closed(), index == 2);
     }
+    assert_eq!(decoder.protocol(), Some(Protocol::Lifecycle));
 }
 
 #[test]
-fn incomplete_frame_limits_apply_before_and_after_the_first_message() {
+fn presentation_allows_one_unacknowledged_message_per_socket() {
+    let bytes = line(&presentation_snapshot());
+    let mut decoder = Decoder::new(target());
+    assert_eq!(decoder.feed(&bytes).len(), 1);
+    decoder.acknowledged();
+    assert_eq!(decoder.feed(&bytes).len(), 1);
+    assert!(!decoder.closed());
+    assert!(decoder.feed(&bytes).is_empty());
+    assert!(decoder.closed());
+}
+
+#[test]
+fn incomplete_frame_limits_match_the_selected_protocol() {
     let mut lifecycle = Decoder::new(target());
     assert_eq!(lifecycle.feed(&line(&lifecycle_snapshot())).len(), 1);
     assert!(lifecycle.feed(&vec![b' '; 16 * 1024]).is_empty());
@@ -122,9 +143,16 @@ fn incomplete_frame_limits_apply_before_and_after_the_first_message() {
     lifecycle.feed(b" ");
     assert!(lifecycle.closed());
 
+    let mut producer = Decoder::new(target());
+    assert_eq!(producer.feed(&line(&presentation_snapshot())).len(), 1);
+    producer.feed(&vec![b' '; 528 * 1024]);
+    assert!(!producer.closed());
+    producer.feed(b" ");
+    assert!(producer.closed());
+
     let mut unknown = Decoder::new(target());
     unknown.feed(b"{");
-    unknown.feed(&vec![b' '; 16 * 1024 - 1]);
+    unknown.feed(&vec![b' '; 528 * 1024 - 1]);
     assert!(!unknown.closed());
     unknown.feed(b" ");
     assert!(unknown.closed());
@@ -132,6 +160,32 @@ fn incomplete_frame_limits_apply_before_and_after_the_first_message() {
     let mut garbage = Decoder::new(target());
     garbage.feed(&vec![b'x'; 16 * 1024 + 1]);
     assert!(garbage.closed());
+}
+
+#[test]
+fn complete_frames_use_their_protocols_byte_limit() {
+    let mut producer = line(&presentation_snapshot());
+    producer.pop();
+    producer.resize(
+        junction_coordinator::presentation_protocol::MAX_REQUEST_BYTES,
+        b' ',
+    );
+    producer.push(b'\n');
+    let mut decoder = Decoder::new(target());
+    assert_eq!(decoder.feed(&producer).len(), 1);
+    assert!(!decoder.closed());
+    decoder.acknowledged();
+    producer.insert(producer.len() - 1, b' ');
+    assert!(decoder.feed(&producer).is_empty());
+
+    let mut lifecycle = line(&lifecycle_snapshot());
+    lifecycle.pop();
+    lifecycle.resize(lifecycle_protocol::MAX_LIFECYCLE_FRAME_BYTES, b' ');
+    lifecycle.push(b'\n');
+    let mut decoder = Decoder::new(target());
+    assert_eq!(decoder.feed(&lifecycle).len(), 1);
+    lifecycle.insert(lifecycle.len() - 1, b' ');
+    assert!(decoder.feed(&lifecycle).is_empty());
 }
 
 #[test]
@@ -258,9 +312,9 @@ fn arguments_preserve_paths_and_reject_duplicate_unknown_or_missing_keys() {
     let mut unknown = values.clone();
     unknown[8] = "--unknown".into();
     assert!(Args::parse(&unknown).is_err());
-    let mut extra = values;
-    extra.extend(["--removed-option".into(), "value".into()]);
-    assert!(Args::parse(&extra).is_err());
+    let mut malformed_reservation = values;
+    malformed_reservation.extend(["--description-reservation".into(), "not-json".into()]);
+    assert!(Args::parse(&malformed_reservation).is_err());
 }
 
 #[test]
@@ -469,6 +523,90 @@ fn current_snapshot() -> Value {
     message["sentAt"] = json!(now);
     message["transitionAt"] = json!(now);
     message
+}
+
+fn current_producer_snapshot() -> Value {
+    let mut message = presentation_snapshot();
+    let pid = std::process::id() as i32;
+    message["pid"] = json!(pid);
+    message["processStartedAt"] = json!(process_start_ms(pid).unwrap());
+    message["views"] = json!([{"producer":{"key":"check","label":"Checks"},"items":[{"key":"test","title":"Unit tests","status":"Passed","rows":[]}]}]);
+    message
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_runtime_producer_reconnect_and_disconnect_retire_without_cmux_output() {
+    let directory = TestDirectory::new();
+    if !unix_socket_permission(&directory) {
+        return;
+    }
+    let mut child = spawn_runtime(&directory, false);
+    let mut first = BufReader::new(connect_runtime(&directory, &mut child).await);
+    let mut message = current_producer_snapshot();
+    assert_eq!(
+        response(&mut first, &message).await,
+        junction_coordinator::presentation_protocol::ack(&message, 1)
+    );
+
+    let mut second = BufReader::new(connect_runtime(&directory, &mut child).await);
+    message["sourceGeneration"] = json!(1);
+    message["revision"] = json!(1);
+    assert_eq!(
+        response(&mut second, &message).await["acceptedGeneration"],
+        1
+    );
+    message["revision"] = json!(2);
+    let rejected = response(&mut first, &message).await;
+    assert_eq!(rejected["kind"], "rejection");
+    assert_eq!(rejected["reason"], "fenced");
+    drop(first);
+    assert_eq!(response(&mut second, &message).await["acceptedRevision"], 2);
+    assert!(child.try_wait().unwrap().is_none());
+    drop(second);
+    let status = tokio::time::timeout(Duration::from_secs(9), child.wait())
+        .await
+        .expect("producer disconnect must retire after grace")
+        .unwrap();
+    assert!(status.success());
+    assert!(!directory.join("commands.log").exists());
+    assert!(!directory.join("coordinator.sock").exists());
+    assert!(WorkspaceLock::acquire(&directory.join("coordinator.lock"))
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_runtime_producer_withdrawal_keeps_owner_until_goodbye_ack_is_written() {
+    let directory = TestDirectory::new();
+    if !unix_socket_permission(&directory) {
+        return;
+    }
+    let mut child = spawn_runtime(&directory, false);
+    let mut stream = BufReader::new(connect_runtime(&directory, &mut child).await);
+    let mut message = current_producer_snapshot();
+    assert_eq!(
+        response(&mut stream, &message).await["acceptedGeneration"],
+        1
+    );
+    message["sourceGeneration"] = json!(1);
+    message["revision"] = json!(1);
+    message["views"] = json!([]);
+    assert_eq!(response(&mut stream, &message).await["acceptedRevision"], 1);
+    assert!(child.try_wait().unwrap().is_none());
+    message["kind"] = json!("goodbye");
+    message["revision"] = json!(2);
+    message.as_object_mut().unwrap().remove("views");
+    assert_eq!(
+        response(&mut stream, &message).await["acceptedKind"],
+        "goodbye"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("producer goodbye must flush its ack before exit")
+        .unwrap();
+    assert!(status.success());
+    assert!(!directory.join("commands.log").exists());
+    assert!(!directory.join("coordinator.sock").exists());
 }
 
 async fn response(stream: &mut BufReader<UnixStream>, message: &Value) -> Value {

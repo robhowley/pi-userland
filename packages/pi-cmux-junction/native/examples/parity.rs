@@ -1,5 +1,5 @@
 //! Test-only NDJSON adapter. Not shipped as the coordinator executable.
-use junction_coordinator::lifecycle;
+use junction_coordinator::{lifecycle, presentation, presentation_protocol};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
@@ -23,6 +23,17 @@ fn main() {
 fn dispatch(input: &Value) -> Value {
     match input["domain"].as_str() {
         Some("lifecycle") => lifecycle::replay(input),
+        Some("presentation") => presentation::replay(input),
+        Some("presentation-protocol") => {
+            let result = match input["line"].as_str() {
+                Some(line) => presentation_protocol::decode_line(line),
+                None => presentation_protocol::decode(&input["message"]),
+            };
+            match result {
+                Ok(value) => json!({"ok":true,"value":value}),
+                Err(reason) => json!({"ok":false,"reason":reason}),
+            }
+        }
         _ => json!({"error":"unknown domain"}),
     }
 }

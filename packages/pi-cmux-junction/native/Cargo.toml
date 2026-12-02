@@ -19,6 +19,8 @@ path = "src/main.rs"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 libc = "0.2"
+url = "2"
+ryu-js = "1"
 icu_collator = "2"
 icu_locale = "2"
 tokio = { version = "1", features = ["rt", "net", "process", "io-util", "sync", "time", "macros", "signal"] }

@@ -1,6 +1,7 @@
 //! Runtime-level behavior without sockets: the same actor drives the Unix server.
 use junction_coordinator::{
-    args::Args, commands::CommandResult, process::Probe, runtime_state::RuntimeState,
+    args::Args, commands::CommandResult, framing::Protocol, process::Probe,
+    runtime_state::RuntimeState,
 };
 use serde_json::{json, Value};
 
@@ -10,6 +11,27 @@ const WORKSPACE: &str = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
 fn matching(_: i32, _: f64) -> Probe {
     Probe::Match
 }
+fn presentation(kind: &str, empty: bool) -> Value {
+    let mut message = json!({
+        "protocol":"pi-junction.presentation.v1", "kind":kind,
+        "workspaceId":WORKSPACE, "surfaceId":"presentation-surface",
+        "sessionId":"session-a", "runtimeId":"runtime-a", "pid":1234,
+        "processStartedAt":1_700_000_000_000_u64, "connectionId":"presentation-connection",
+        "sourceGeneration":null, "revision":0
+    });
+    if kind == "snapshot" {
+        message["views"] = if empty {
+            json!([])
+        } else {
+            json!([{"producer":{"key":"p","label":"Producer"},"items":[{"key":"i","title":"Item","status":"Passed","rows":[]}]}])
+        };
+    } else {
+        message["sourceGeneration"] = json!(1);
+        message["revision"] = json!(1);
+    }
+    message
+}
+
 fn lifecycle(kind: &str) -> Value {
     let fixtures: Value = serde_json::from_str(include_str!(
         "../../extensions/cmux-junction/wire-fixtures/v1.json"
@@ -45,15 +67,25 @@ impl Harness {
     fn message(&mut self, message: &Value, socket: &str) -> Option<Value> {
         let committed = &mut self.committed;
         let fail = self.fail_persistence;
-        self.state
-            .message(message, socket, self.now, &matching, &mut |ledger| {
+        self.state.message(
+            if message["protocol"] == "pi-junction.presentation.v1" {
+                Protocol::Presentation
+            } else {
+                Protocol::Lifecycle
+            },
+            message,
+            socket,
+            self.now,
+            &matching,
+            &mut |ledger| {
                 if fail {
                     Err("disk full".into())
                 } else {
                     committed.push(ledger.clone());
                     Ok(())
                 }
-            })
+            },
+        )
     }
     fn accepted(&mut self, message: &Value, socket: &str) -> Value {
         let result = self
@@ -108,6 +140,19 @@ impl Harness {
     }
     fn can_stop(&self) -> bool {
         self.state.should_stop()
+    }
+    fn close_presentation(&mut self) {
+        let committed = &mut self.committed;
+        self.state.closed(
+            "presentation",
+            Some(Protocol::Presentation),
+            self.now,
+            &matching,
+            &mut |ledger| {
+                committed.push(ledger.clone());
+                Ok(())
+            },
+        );
     }
     fn shutdown(&mut self) {
         let committed = &mut self.committed;
@@ -255,4 +300,100 @@ fn shutdown_settles_queued_status_without_recording_an_unexecuted_write() {
     assert!(h.state.lifecycle.ledger()["applied"]["state"].is_null());
     assert_eq!(h.state.lifecycle.diagnostics()["deliveryOutcome"], "failed");
     h.no_command();
+}
+
+#[test]
+fn producer_input_is_stored_and_acknowledged_without_cmux_commands_or_ledger_writes() {
+    let mut h = Harness::new();
+    h.fail_persistence = true;
+    let ack = h.accepted(&presentation("snapshot", false), "presentation");
+    assert_eq!(ack["acceptedGeneration"], 1);
+    h.state.acknowledged("presentation");
+    assert_eq!(
+        h.state.presentation.blocks()[0]["items"][0]["status"],
+        "Passed"
+    );
+    assert!(h.committed.is_empty());
+    assert!(!h.can_stop());
+    h.no_command();
+    assert!(h.committed.is_empty());
+}
+
+#[test]
+fn producer_goodbye_waits_for_ack_before_idle_exit() {
+    let mut h = Harness::new();
+    h.accepted(&presentation("snapshot", true), "presentation");
+    h.state.acknowledged("presentation");
+    assert!(!h.can_stop());
+    h.accepted(&presentation("goodbye", true), "presentation");
+    h.no_command();
+    assert!(h.state.presentation.is_quiescent());
+    assert!(!h.can_stop());
+    h.state.acknowledged("presentation");
+    assert!(h.can_stop());
+}
+
+#[test]
+fn producer_owner_keeps_coordinator_alive_after_lifecycle_clear() {
+    for empty in [false, true] {
+        let mut h = Harness::new();
+        h.accepted(&presentation("snapshot", empty), "presentation");
+        h.state.acknowledged("presentation");
+        h.accepted(&lifecycle("snapshot"), "lifecycle");
+        h.status("set-status", true);
+        h.accepted(&lifecycle("goodbye"), "lifecycle");
+        h.tick(5_000.0);
+        h.status("clear-status", true);
+        assert!(h.state.lifecycle.is_quiescent());
+        assert!(!h.can_stop());
+        h.accepted(&presentation("goodbye", empty), "presentation");
+        h.state.acknowledged("presentation");
+        h.no_command();
+        assert!(h.can_stop());
+    }
+}
+
+#[test]
+fn producer_disconnect_retires_at_grace_without_output_or_source_leaks() {
+    let mut h = Harness::new();
+    h.accepted(&presentation("snapshot", false), "presentation");
+    h.close_presentation();
+    h.tick(4_999.0);
+    assert!(!h.can_stop());
+    h.tick(1.0);
+    assert!(h.state.presentation.is_quiescent());
+    h.no_command();
+    assert!(h.can_stop());
+    assert!(h.committed.is_empty());
+}
+
+#[test]
+fn connected_producer_expiry_releases_the_coordinator() {
+    let mut h = Harness::new();
+    h.accepted(&presentation("snapshot", false), "presentation");
+    h.state.acknowledged("presentation");
+    h.tick(30_000.0);
+    assert!(!h.can_stop());
+    h.tick(30_000.0);
+    h.no_command();
+    assert!(h.can_stop());
+    assert!(h.state.lifecycle.ledger()["owners"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(h.state.lifecycle.ledger()["applied"]["state"].is_null());
+}
+
+#[test]
+fn shutdown_retires_producer_state_and_pending_ack_without_output() {
+    let mut h = Harness::new();
+    h.accepted(&presentation("snapshot", false), "presentation");
+    h.shutdown();
+    assert!(h.state.presentation.is_quiescent());
+    assert_eq!(h.state.presentation.blocks(), json!([]));
+    assert!(h.message(&presentation("snapshot", false), "new").is_none());
+    h.close_presentation();
+    h.no_command();
+    assert!(h.committed.is_empty());
+    assert!(!h.can_stop());
 }

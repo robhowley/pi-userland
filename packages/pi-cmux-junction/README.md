@@ -74,6 +74,46 @@ Status pills are enabled by default, but can be disabled in either the global or
 
 A project setting overrides the global setting. After editing a settings file directly, run `/reload`; settings from untrusted projects do not apply. Disabling status only hides the pill; `/junction` commands remain available. Junction does not manage cmux session restore.
 
+## Producer events
+
+Other Pi extensions can publish a producer view through the existing event API:
+
+```ts
+pi.events.emit('pi-cmux-junction:update', {
+  producer: { key: 'checks', label: 'Checks' },
+  items: [
+    {
+      key: 'tests',
+      title: 'Package tests',
+      status: 'Running',
+      summary: 'Checking the current worktree',
+      progress: { label: 'Tests', value: 3, max: 10 },
+      rows: [{ label: 'Suite', value: 'Unit tests', detail: 'In progress' }],
+    },
+  ],
+});
+```
+
+The payload is `{ producer: { key, label }, items }`. Each item requires `key` and
+`title`; `status`, `summary`, `progress`, `rows` and `href` are optional. Progress
+requires `label`, `value` and `max`. Each row requires `value`; `label`, `detail`
+and `href` are optional. Links must be absolute HTTPS URLs without credentials.
+
+Each valid event replaces the entire view for that producer key in the current
+extension instance, rather than merging items. Send the same producer with
+`items: []` to withdraw it. Invalid updates leave the previous view unchanged.
+Producer views belong to the extension instance; producers should announce again
+when Pi creates a new instance on new/resume/fork/reload. A session identity change
+in place clears the previous views; shutdown releases the source.
+
+Events reach the native coordinator through `pi-junction.presentation.v1`, with
+source generations, revisions and acknowledgements. The coordinator accepts and
+retains producer updates in memory, but does not yet display them. Accepting an
+event does not display producer status or change workspace descriptions. The
+lifecycle status pill above remains available; no producer opt-in setting is
+required. `disableStatus` disables lifecycle status and UI wrappers, not producer
+transport.
+
 ## Native development and releases
 
 From this package directory, with Rust 1.88+ and repository dependencies installed:
@@ -92,12 +132,12 @@ only, not supported cmux deployments; the npm release ships only macOS binaries.
 `build:native --target <Rust-target>` selects a cross-build target when its Rust
 standard library and linker are available.
 
-The coordinator owns workspace locking, socket transport, lifecycle state,
-process checks, durable ledgers and cmux status publication. TypeScript retains Pi
-registration, the lifecycle client and `/junction` commands. The old lifecycle
-coordinator lives only in `__tests__/oracle`, excluded from npm, for differential
-proof. The port intentionally fixes five inherited failures documented in
-`native/BUGS.md`.
+The coordinator owns workspace locking, socket transport, lifecycle and producer
+state, process checks, durable lifecycle ledgers and cmux lifecycle status
+publication. TypeScript retains Pi registration, the lifecycle and producer
+clients, and `/junction` commands. The old coordinator lives only in
+`__tests__/oracle`, excluded from npm, for differential proof. The port intentionally
+fixes five inherited failures documented in `native/BUGS.md`.
 
 CI builds and tests both macOS architectures and a Linux development host from
 locked source, then runs a real packed native coordinator without Cargo on PATH.

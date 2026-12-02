@@ -3,14 +3,16 @@ import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   LifecycleClient,
   type LifecycleClientOptions,
 } from '../extensions/cmux-junction/lifecycle-client.js';
+import { attachPresentationClient } from '../extensions/cmux-junction/presentation-client.js';
+import { createProducerViewStore } from '../extensions/cmux-junction/producer-view.js';
 import { resolveNativeCoordinator } from '../extensions/cmux-junction/native-coordinator.js';
 
-it('publishes lifecycle status and exits after the final owner leaves', async () => {
+it('both Pi clients share the native socket and presentation retains its lifetime after status leaves', async () => {
   const coordinator = resolveNativeCoordinator();
   if (!coordinator.ok) throw new Error(coordinator.message);
   const directory = await mkdtemp('/tmp/junction-clients-');
@@ -57,14 +59,27 @@ it('publishes lifecycle status and exits after the final owner leaves', async ()
     lastEventAt: now,
     compaction: null,
   };
+  let presentation: ReturnType<typeof attachPresentationClient> | undefined;
   try {
     expect(await lifecycle.start(snapshot)).toBe(true);
+    const store = createProducerViewStore();
+    store.accept({
+      producer: { key: 'native-test', label: 'Native test' },
+      items: [{ key: 'item', title: 'Shared transport' }],
+    });
+    presentation = attachPresentationClient(store, { ...shared, source: owner });
+    await vi.waitFor(() => expect(presentation!.diagnostics().generation).toBe(1));
     expect(children).toHaveLength(1);
     expect(JSON.parse(await readFile(paths.ledgerPath, 'utf8')).owners).toHaveLength(1);
     expect(await lifecycle.goodbye()).toBe(true);
+    // Wait beyond lifecycle's final-clear grace. Presentation still owns a source.
+    await delay(5500);
+    expect(children[0]!.exitCode).toBeNull();
+    expect(presentation.diagnostics().connected).toBe(true);
+    expect(await presentation.goodbye()).toBe(true);
     await Promise.race([
       Promise.all(exits),
-      delay(10000).then(() => {
+      delay(4000).then(() => {
         throw new Error('native shutdown timeout');
       }),
     ]);
@@ -74,8 +89,13 @@ it('publishes lifecycle status and exits after the final owner leaves', async ()
     expect(commands).toContain('set-status');
     expect(commands).toContain('Thinking');
     expect(commands).toContain('clear-status');
+    expect(commands).not.toContain('native-test');
+    expect(commands).not.toContain('Shared transport');
+    expect(commands).not.toContain('Native test');
+    expect(commands).not.toContain('description');
   } finally {
     await lifecycle.goodbye();
+    await presentation?.goodbye();
     for (const child of children)
       if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     await Promise.all(exits);

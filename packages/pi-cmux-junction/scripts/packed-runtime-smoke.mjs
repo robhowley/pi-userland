@@ -37,6 +37,10 @@ export async function runtimeSmoke() {
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(commandLog)}, JSON.stringify(args)+'\\n');
+const command = args[2];
+if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junction') {
+  throw new Error('Only lifecycle status commands are allowed: ' + JSON.stringify(args));
+}
 `,
     { mode: 0o755 },
   );
@@ -129,6 +133,47 @@ fs.appendFileSync(${JSON.stringify(commandLog)}, JSON.stringify(args)+'\\n');
     );
     assert.equal(JSON.parse(readFileSync(ledgerPath)).owners.length, 1);
     assert.equal(statSync(ledgerPath).mode & 0o777, 0o600);
+    const lifecycleCommands = readFileSync(commandLog, 'utf8');
+    const presentation = channel();
+    const producer = { key: 'pack', label: 'Packed consumer' };
+    const producerMessage = {
+      ...common,
+      protocol: 'pi-junction.presentation.v1',
+      kind: 'snapshot',
+      sourceGeneration: null,
+      revision: 0,
+      views: [
+        {
+          producer,
+          items: [{ key: 'item', title: 'Native runtime', rows: [{ value: 'Running' }] }],
+        },
+      ],
+    };
+    assert.deepEqual(await presentation(producerMessage), {
+      ...common,
+      protocol: producerMessage.protocol,
+      kind: 'ack',
+      acceptedGeneration: 1,
+      acceptedRevision: 0,
+      acceptedKind: 'snapshot',
+    });
+    const replacement = await presentation({
+      ...producerMessage,
+      sourceGeneration: 1,
+      revision: 1,
+      views: [
+        { producer, items: [{ key: 'replacement', title: 'Replacement snapshot', rows: [] }] },
+      ],
+    });
+    assert.equal(replacement.acceptedGeneration, 1);
+    assert.equal(replacement.acceptedRevision, 1);
+    assert.equal(replacement.acceptedKind, 'snapshot');
+    await delay(100);
+    assert.equal(
+      readFileSync(commandLog, 'utf8'),
+      lifecycleCommands,
+      'Producer updates must not emit cmux commands',
+    );
     const goodbye = {
       ...common,
       protocol: 'pi-junction.lifecycle.v1',
@@ -138,6 +183,26 @@ fs.appendFileSync(${JSON.stringify(commandLog)}, JSON.stringify(args)+'\\n');
       sentAt: Date.now(),
     };
     assert.equal((await lifecycle(goodbye)).acceptedKind, 'goodbye');
+    // The producer source keeps the coordinator alive after lifecycle departure.
+    const withdrawal = await presentation({
+      ...producerMessage,
+      sourceGeneration: 1,
+      revision: 2,
+      views: [],
+    });
+    assert.equal(withdrawal.acceptedGeneration, 1);
+    assert.equal(withdrawal.acceptedRevision, 2);
+    assert.equal(withdrawal.acceptedKind, 'snapshot');
+    const { views: _views, ...producerGoodbye } = producerMessage;
+    const producerGoodbyeAck = await presentation({
+      ...producerGoodbye,
+      kind: 'goodbye',
+      sourceGeneration: 1,
+      revision: 3,
+    });
+    assert.equal(producerGoodbyeAck.acceptedGeneration, 1);
+    assert.equal(producerGoodbyeAck.acceptedRevision, 3);
+    assert.equal(producerGoodbyeAck.acceptedKind, 'goodbye');
     const [code, signal] = await Promise.race([
       exited,
       delay(12000).then(() => {
@@ -150,9 +215,16 @@ fs.appendFileSync(${JSON.stringify(commandLog)}, JSON.stringify(args)+'\\n');
     const ledger = JSON.parse(readFileSync(ledgerPath));
     assert.equal(ledger.owners.length, 0);
     assert.equal(ledger.applied.state, null);
-    assert.ok(readFileSync(commandLog, 'utf8').includes('clear-status'));
+    const commands = readFileSync(commandLog, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(commands.some((args) => args[2] === 'clear-status'));
+    assert.ok(
+      commands.every(
+        (args) => ['set-status', 'clear-status'].includes(args[2]) && args[3] === 'pi-junction',
+      ),
+      `Unexpected cmux commands: ${JSON.stringify(commands)}`,
+    );
     console.log(
-      `Native ${await packageVersion()} socket, lifecycle, status, persistence and cleanup passed.`,
+      `Native ${await packageVersion()} socket, lifecycle, producer ACKs, persistence and cleanup passed.`,
     );
   } finally {
     sockets.forEach((socket) => socket.destroy());

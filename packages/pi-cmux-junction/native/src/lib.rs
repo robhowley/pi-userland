@@ -3,6 +3,8 @@ pub mod commands;
 pub mod compat;
 pub mod lifecycle;
 pub mod lifecycle_protocol;
+pub mod presentation;
+pub mod presentation_protocol;
 pub mod process;
 pub mod runtime;
 pub mod runtime_state;
