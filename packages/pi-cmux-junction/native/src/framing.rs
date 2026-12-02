@@ -1,23 +1,11 @@
 //! Incremental newline framing shared by real sockets and transport-free tests.
+use crate::lifecycle_protocol::{decode_line, MAX_LIFECYCLE_FRAME_BYTES};
 use serde_json::Value;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Protocol {
-    Lifecycle,
-    Presentation,
-}
-#[derive(Debug)]
-pub struct Frame {
-    pub protocol: Protocol,
-    pub message: Value,
-}
 
 pub struct Decoder {
     buffer: Vec<u8>,
     target: Value,
-    protocol: Option<Protocol>,
     malformed: usize,
-    presentation_in_flight: bool,
     closed: bool,
 }
 impl Decoder {
@@ -25,20 +13,12 @@ impl Decoder {
         Self {
             buffer: Vec::new(),
             target,
-            protocol: None,
             malformed: 0,
-            presentation_in_flight: false,
             closed: false,
         }
     }
-    pub fn protocol(&self) -> Option<Protocol> {
-        self.protocol
-    }
     pub fn closed(&self) -> bool {
         self.closed
-    }
-    pub fn acknowledged(&mut self) {
-        self.presentation_in_flight = false;
     }
     fn malformed(&mut self) {
         self.malformed += 1;
@@ -46,7 +26,7 @@ impl Decoder {
             self.closed = true;
         }
     }
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Frame> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Value> {
         let mut frames = Vec::new();
         if self.closed {
             return frames;
@@ -59,45 +39,15 @@ impl Decoder {
                 break;
             };
             let end = consumed + length;
-            let line = String::from_utf8_lossy(&self.buffer[consumed..end]).into_owned();
+            let line = String::from_utf8_lossy(&self.buffer[consumed..end]);
             consumed = end + 1;
-            let detected = self.protocol.or_else(|| {
-                let value: Value = serde_json::from_str(&line).ok()?;
-                match value["protocol"].as_str()? {
-                    "pi-junction.lifecycle.v1" => Some(Protocol::Lifecycle),
-                    "pi-junction.presentation.v1" => Some(Protocol::Presentation),
-                    _ => None,
-                }
-            });
-            let Some(protocol) = detected else {
-                self.malformed();
-                continue;
-            };
-            self.protocol = Some(protocol);
-            let decoded = match protocol {
-                Protocol::Lifecycle => crate::lifecycle_protocol::decode_line(&line, &self.target),
-                Protocol::Presentation => crate::presentation_protocol::decode_line(&line),
-            };
-            let Ok(message) = decoded else {
-                self.malformed();
-                continue;
-            };
-            if protocol == Protocol::Presentation {
-                if self.presentation_in_flight {
-                    self.closed = true;
-                    break;
-                }
-                self.presentation_in_flight = true;
+            match decode_line(&line, &self.target) {
+                Ok(message) => frames.push(message),
+                Err(_) => self.malformed(),
             }
-            frames.push(Frame { protocol, message });
         }
         self.buffer.drain(..consumed);
-        let maximum = match self.protocol {
-            Some(Protocol::Lifecycle) => 16 * 1024,
-            None if !self.buffer.starts_with(b"{") => 16 * 1024,
-            _ => 528 * 1024,
-        };
-        if decoded_buffer_length(&self.buffer) > maximum {
+        if decoded_buffer_length(&self.buffer) > MAX_LIFECYCLE_FRAME_BYTES {
             self.closed = true;
         }
         frames

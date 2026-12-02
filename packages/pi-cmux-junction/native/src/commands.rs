@@ -100,8 +100,8 @@ async fn read_bounded(reader: impl AsyncRead + Unpin, maximum: usize) -> std::io
 
 /// Execute one bounded, shell-free CLI command. A timed-out or oversized command
 /// is killed before it is reaped, including children that ignore SIGTERM.
-pub async fn run(file: &str, args: &[String], description: bool) -> CommandResult {
-    let maximum = if description { 1024 * 1024 } else { 64 * 1024 };
+pub async fn run(file: &str, args: &[String]) -> CommandResult {
+    let maximum = 64 * 1024;
     let mut child = match Command::new(file)
         .args(args)
         .stdin(Stdio::null())

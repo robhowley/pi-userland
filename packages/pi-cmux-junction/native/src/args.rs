@@ -8,12 +8,11 @@ pub struct Args {
     pub ledger: PathBuf,
     pub cmux_socket: String,
     pub workspace: String,
-    pub description_reservation: Option<Value>,
 }
 
 impl Args {
     pub fn parse(args: &[String]) -> Result<Self, String> {
-        if args.len() != 10 && args.len() != 12 {
+        if args.len() != 10 {
             return Err("invalid coordinator arguments".into());
         }
         let allowed = [
@@ -22,7 +21,6 @@ impl Args {
             "--ledger",
             "--cmux-socket",
             "--workspace",
-            "--description-reservation",
         ];
         let mut values = HashMap::new();
         for pair in args.chunks_exact(2) {
@@ -44,21 +42,12 @@ impl Args {
             return Err("invalid coordinator target".into());
         }
         let cmux_socket = required("--cmux-socket")?.to_string();
-        let description_reservation = values
-            .get("--description-reservation")
-            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-            .and_then(|value| crate::description::validate_reservation(&value, Some(&workspace)))
-            .filter(|value| {
-                value["socketPath"].as_str()
-                    == Some(crate::projection::normalize_path(&cmux_socket).as_str())
-            });
         Ok(Self {
             lock: required("--lock")?.into(),
             listen: required("--listen")?.into(),
             ledger: required("--ledger")?.into(),
             cmux_socket,
             workspace,
-            description_reservation,
         })
     }
     pub fn target(&self) -> Value {

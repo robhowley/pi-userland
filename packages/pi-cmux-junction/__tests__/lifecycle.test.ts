@@ -61,10 +61,7 @@ function env(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 
 function harness(
   options: {
-    loadConfig?: (
-      cwd: string,
-      projectTrusted: boolean,
-    ) => Pick<JunctionConfig, 'disableStatus'> & Partial<JunctionConfig>;
+    loadConfig?: (cwd: string, projectTrusted: boolean) => JunctionConfig;
     contextOverrides?: Record<string, unknown>;
     runner?: ProcessRunner;
     resolveCoordinator?: () => NativeCoordinatorResolution;
@@ -119,7 +116,7 @@ function harness(
       options.resolveCoordinator ??
       (() => ({ ok: true, path: '/package/native/bin/darwin-arm64/pi-junction-coordinator' })),
     env: env(),
-    loadConfig: (cwd, trusted) => ({ ...DEFAULT_JUNCTION_CONFIG, ...loadConfig(cwd, trusted) }),
+    loadConfig,
     now: () => now,
     runtimeId: () => 'runtime-a',
     pid: 4321,
@@ -199,26 +196,6 @@ describe('lifecycle eligibility', () => {
     await h.emit('session_start');
     expect(resolveCoordinator).not.toHaveBeenCalled();
     expect(h.ctx.ui.notify).not.toHaveBeenCalled();
-  });
-  it('passes global authority to a lifecycle-first launch even with presentation disabled', async () => {
-    const reservation = {
-      socketPath: '/tmp/cmux.sock',
-      workspaceId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
-      windowId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
-    };
-    const h = harness({
-      loadConfig: () => ({ ...DEFAULT_JUNCTION_CONFIG, descriptionReservations: [reservation] }),
-      resolveTarget: async (_cwd, target) => ({
-        ok: true,
-        ...target,
-        workspaceId: reservation.workspaceId,
-      }),
-    });
-    await h.emit('session_start');
-    expect(h.createClient).toHaveBeenCalledWith(
-      expect.objectContaining({ descriptionReservation: reservation }),
-    );
-    await h.emit('session_shutdown');
   });
   it('requires exact public TUI and inherited identity inputs', () => {
     const ctx = context().value;

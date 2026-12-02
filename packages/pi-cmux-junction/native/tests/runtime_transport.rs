@@ -3,7 +3,7 @@
 use junction_coordinator::{
     args::Args,
     commands,
-    framing::{Decoder, Protocol},
+    framing::Decoder,
     lifecycle_protocol,
     process::process_start_ms,
     runtime::now_ms,
@@ -59,15 +59,6 @@ fn target() -> Value {
 fn lifecycle_snapshot() -> Value {
     fixtures()["valid"][0]["message"].clone()
 }
-fn presentation_snapshot() -> Value {
-    json!({
-        "protocol":"pi-junction.presentation.v1","kind":"snapshot",
-        "workspaceId":target()["workspaceId"],"surfaceId":"surface-a",
-        "sessionId":"session-a","runtimeId":"runtime-a","pid":1234,
-        "processStartedAt":1_700_000_000_000_u64,"connectionId":"connection-a",
-        "sourceGeneration":null,"revision":0,"views":[]
-    })
-}
 fn line(value: &Value) -> Vec<u8> {
     let mut bytes = serde_json::to_vec(value).unwrap();
     bytes.push(b'\n');
@@ -84,8 +75,7 @@ fn framing_handles_split_utf8_and_multiple_lifecycle_frames() {
     assert!(decoder.feed(&bytes[..split]).is_empty());
     let frames = decoder.feed(&bytes[split..]);
     assert_eq!(frames.len(), 1);
-    assert_eq!(frames[0].message, message);
-    assert_eq!(frames[0].protocol, Protocol::Lifecycle);
+    assert_eq!(frames[0], message);
     let doubled = [bytes.as_slice(), bytes.as_slice()].concat();
     assert_eq!(decoder.feed(&doubled).len(), 2);
     assert!(!decoder.closed());
@@ -106,36 +96,25 @@ fn framing_preserves_a_burst_of_twenty_four_lifecycle_revisions() {
     let frames = decoder.feed(&bytes);
     assert_eq!(frames.len(), 24);
     for (revision, frame) in frames.iter().enumerate() {
-        assert_eq!(frame.message["revision"], revision);
+        assert_eq!(frame["revision"], revision);
     }
     assert!(!decoder.closed());
 }
 
 #[test]
-fn framing_pins_protocol_and_counts_malformed_messages() {
+fn framing_rejects_unknown_protocols_and_counts_malformed_messages() {
     let mut decoder = Decoder::new(target());
     assert_eq!(decoder.feed(&line(&lifecycle_snapshot())).len(), 1);
+    let mut unknown = lifecycle_snapshot();
+    unknown["protocol"] = json!("unknown");
     for index in 0..3 {
-        assert!(decoder.feed(&line(&presentation_snapshot())).is_empty());
+        assert!(decoder.feed(&line(&unknown)).is_empty());
         assert_eq!(decoder.closed(), index == 2);
     }
-    assert_eq!(decoder.protocol(), Some(Protocol::Lifecycle));
 }
 
 #[test]
-fn presentation_allows_one_unacknowledged_message_per_socket() {
-    let bytes = line(&presentation_snapshot());
-    let mut decoder = Decoder::new(target());
-    assert_eq!(decoder.feed(&bytes).len(), 1);
-    decoder.acknowledged();
-    assert_eq!(decoder.feed(&bytes).len(), 1);
-    assert!(!decoder.closed());
-    assert!(decoder.feed(&bytes).is_empty());
-    assert!(decoder.closed());
-}
-
-#[test]
-fn incomplete_frame_limits_match_the_selected_protocol() {
+fn incomplete_frame_limits_apply_before_and_after_the_first_message() {
     let mut lifecycle = Decoder::new(target());
     assert_eq!(lifecycle.feed(&line(&lifecycle_snapshot())).len(), 1);
     assert!(lifecycle.feed(&vec![b' '; 16 * 1024]).is_empty());
@@ -145,7 +124,7 @@ fn incomplete_frame_limits_match_the_selected_protocol() {
 
     let mut unknown = Decoder::new(target());
     unknown.feed(b"{");
-    unknown.feed(&vec![b' '; 528 * 1024 - 1]);
+    unknown.feed(&vec![b' '; 16 * 1024 - 1]);
     assert!(!unknown.closed());
     unknown.feed(b" ");
     assert!(unknown.closed());
@@ -279,12 +258,9 @@ fn arguments_preserve_paths_and_reject_duplicate_unknown_or_missing_keys() {
     let mut unknown = values.clone();
     unknown[8] = "--unknown".into();
     assert!(Args::parse(&unknown).is_err());
-    let mut malformed_reservation = values;
-    malformed_reservation.extend(["--description-reservation".into(), "not-json".into()]);
-    assert!(Args::parse(&malformed_reservation)
-        .unwrap()
-        .description_reservation
-        .is_none());
+    let mut extra = values;
+    extra.extend(["--removed-option".into(), "value".into()]);
+    assert!(Args::parse(&extra).is_err());
 }
 
 #[test]
@@ -374,46 +350,38 @@ fn command_arguments_keep_status_labels_and_paths_as_single_values() {
 #[tokio::test(flavor = "current_thread")]
 async fn runner_preserves_arguments_and_reports_real_exit_outcomes() {
     let payload = "spaces; literal $(false) 'quotes'";
-    let delivered = commands::run("/bin/echo", &[payload.into()], false).await;
+    let delivered = commands::run("/bin/echo", &[payload.into()]).await;
     assert!(delivered.ok);
     assert_eq!(delivered.outcome, "delivered");
     assert_eq!(delivered.stdout, format!("{payload}\n").as_bytes());
-    let failed = commands::run("/bin/sh", &["-c".into(), "exit 23".into()], false).await;
+    let failed = commands::run("/bin/sh", &["-c".into(), "exit 23".into()]).await;
     assert_eq!(failed.outcome, "exit-failed");
     assert!(!failed.ok);
-    let signaled = commands::run("/bin/sh", &["-c".into(), "kill -TERM $$".into()], false).await;
+    let signaled = commands::run("/bin/sh", &["-c".into(), "kill -TERM $$".into()]).await;
     assert_eq!(signaled.outcome, "signaled");
-    let missing = commands::run("/no/such/junction-test-binary", &[], false).await;
+    let missing = commands::run("/no/such/junction-test-binary", &[]).await;
     assert_eq!(missing.outcome, "spawn-failed");
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn runner_enforces_distinct_status_and_description_output_limits() {
+async fn runner_enforces_status_output_limit() {
     let args = [
         "-c".into(),
         "i=0; while [ \"$i\" -lt 17 ]; do printf '%04096d' 0; i=$((i+1)); done".into(),
     ];
-    let status = commands::run("/bin/sh", &args, false).await;
+    let status = commands::run("/bin/sh", &args).await;
     assert!(!status.ok);
     assert_eq!(status.outcome, "spawn-failed");
-    let description = commands::run("/bin/sh", &args, true).await;
-    assert!(description.ok);
-    assert_eq!(description.stdout.len(), 17 * 4096);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn runner_timeouts_kill_a_process_that_ignores_sigterm_in_both_modes() {
+async fn runner_timeouts_kill_a_process_that_ignores_sigterm() {
     let args = ["-c".into(), "trap '' TERM; exec /bin/sleep 30".into()];
-    for description in [true, false] {
-        let result = tokio::time::timeout(
-            Duration::from_secs(4),
-            commands::run("/bin/sh", &args, description),
-        )
+    let result = tokio::time::timeout(Duration::from_secs(4), commands::run("/bin/sh", &args))
         .await
         .expect("timeout must be bounded even when SIGTERM is ignored");
-        assert_eq!(result.outcome, "timed-out", "description={description}");
-        assert!(!result.ok, "description={description}");
-    }
+    assert_eq!(result.outcome, "timed-out");
+    assert!(!result.ok);
 }
 
 fn unix_socket_permission(directory: &TestDirectory) -> bool {

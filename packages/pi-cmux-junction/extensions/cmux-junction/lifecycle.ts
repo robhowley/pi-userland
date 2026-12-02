@@ -24,9 +24,7 @@ import {
   type LifecycleTarget,
 } from './lifecycle-client.js';
 import type { ProcessRunner } from './process.js';
-import { loadJunctionConfig, matchDescriptionReservation } from './config.js';
-import { attachPresentationClient, type PresentationClient } from './presentation-client.js';
-import type { ProducerViewStore } from './producer-view.js';
+import { loadJunctionConfig } from './config.js';
 import {
   resolveNativeCoordinator,
   type NativeCoordinatorResolution,
@@ -55,8 +53,6 @@ export interface LifecycleDeliveryClient {
 }
 
 export interface LifecycleDependencies {
-  producerViews?: ProducerViewStore;
-  attachPresentation?: typeof attachPresentationClient;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   runtimeId?: () => string;
@@ -130,7 +126,7 @@ export function processRuntimeId(create = randomUUID): string {
 export function registerJunctionLifecycle(
   pi: ExtensionAPI,
   dependencies: LifecycleDependencies = {},
-): () => void {
+): void {
   const env = dependencies.env ?? process.env;
   const now = dependencies.now ?? Date.now;
   const runtimeId = dependencies.runtimeId ?? processRuntimeId;
@@ -167,20 +163,12 @@ export function registerJunctionLifecycle(
     try {
       await shutdownRuntime();
       const config = loadConfig(ctx.cwd, ctx.isProjectTrusted());
-      if (config.disableStatus && !config.enablePresentation) return;
-      const eligibility = lifecycleEligibility(ctx, env);
+      const eligibility = lifecycleEligibility(ctx, env, config.disableStatus);
       if (!eligibility.eligible || !eligibility.target || !eligibility.sessionId) return;
       const resolved = await resolveTarget(ctx.cwd, eligibility.target, cmuxOptions);
       if (!resolved.ok) return;
       const { socketPath, workspaceId, surfaceId } = resolved;
       const target: LifecycleTarget = { socketPath, workspaceId, surfaceId };
-      const descriptionReservation = matchDescriptionReservation(
-        config.descriptionReservations,
-        target,
-      );
-      const presentationEnabled =
-        config.enablePresentation && descriptionReservation && dependencies.producerViews;
-      if (config.disableStatus && !presentationEnabled) return;
       const coordinator = dependencies.coordinatorPath
         ? { ok: true as const, path: dependencies.coordinatorPath }
         : resolveCoordinator();
@@ -208,36 +196,18 @@ export function registerJunctionLifecycle(
         pid,
         processStartedAt,
       };
-      const client = config.disableStatus
-        ? null
-        : createClient({
-            target,
-            owner,
-            coordinatorPath,
-            onCoordinatorError,
-            env,
-            now,
-            ...(descriptionReservation ? { descriptionReservation } : {}),
-          });
-      const presentation = presentationEnabled
-        ? (dependencies.attachPresentation ?? attachPresentationClient)(
-            dependencies.producerViews!,
-            {
-              target,
-              source: owner,
-              coordinatorPath,
-              onCoordinatorError,
-              env,
-              descriptionReservation,
-            },
-          )
-        : null;
+      const client = createClient({
+        target,
+        owner,
+        coordinatorPath,
+        onCoordinatorError,
+        env,
+        now,
+      });
       runtime = new LifecycleRuntime({
         ctx,
         owner,
         client,
-        presentation,
-        producerViews: dependencies.producerViews,
         now,
         scheduleInterval,
         cancelInterval,
@@ -321,19 +291,13 @@ export function registerJunctionLifecycle(
     runtime?.deliver({ type: 'agent_settled', isIdle: ctx.isIdle() }),
   );
   pi.on('session_shutdown', shutdownRuntime);
-  // Observe before accepting a producer event, not after a producer has announced
-  // fresh data. Pi 0.85 replaces extension instances for normal session switches.
-  return () => runtime?.observePresentationSession();
 }
 
 class LifecycleRuntime {
   private state: LifecycleReducerState;
   private readonly owner: LifecycleOwnerIdentity;
   private readonly ctx: LifecycleContext;
-  private readonly client: LifecycleDeliveryClient | null;
-  private readonly presentation: PresentationClient | null;
-  private readonly producerViews: ProducerViewStore | undefined;
-  private presentationSessionId: string;
+  private readonly client: LifecycleDeliveryClient;
   private readonly now: () => number;
   private readonly scheduleInterval: LifecycleDependencies['setInterval'];
   private readonly cancelInterval: LifecycleDependencies['clearInterval'];
@@ -346,9 +310,7 @@ class LifecycleRuntime {
   constructor(options: {
     ctx: LifecycleContext;
     owner: LifecycleOwnerIdentity;
-    client: LifecycleDeliveryClient | null;
-    presentation: PresentationClient | null;
-    producerViews: ProducerViewStore | undefined;
+    client: LifecycleDeliveryClient;
     now: () => number;
     scheduleInterval: NonNullable<LifecycleDependencies['setInterval']>;
     cancelInterval: NonNullable<LifecycleDependencies['clearInterval']>;
@@ -356,9 +318,6 @@ class LifecycleRuntime {
     this.ctx = options.ctx;
     this.owner = options.owner;
     this.client = options.client;
-    this.presentation = options.presentation;
-    this.producerViews = options.producerViews;
-    this.presentationSessionId = options.owner.sessionId;
     this.now = options.now;
     this.scheduleInterval = options.scheduleInterval;
     this.cancelInterval = options.cancelInterval;
@@ -366,8 +325,7 @@ class LifecycleRuntime {
   }
 
   async start(): Promise<void> {
-    if (this.client)
-      this.uiInstallation = installUiWrappers(this.ctx.ui, (event) => this.deliver(event));
+    this.uiInstallation = installUiWrappers(this.ctx.ui, (event) => this.deliver(event));
     await this.enqueue(
       {
         type: 'session_start',
@@ -385,26 +343,10 @@ class LifecycleRuntime {
           void this.maintain(sessionId);
         }
       }, LIFECYCLE_TIMINGS.maintenanceIntervalMs) ?? null;
-    if (this.client)
-      this.heartbeat =
-        this.scheduleInterval?.(() => {
-          void this.heartbeatNow();
-        }, LIFECYCLE_HEARTBEAT_MS) ?? null;
-  }
-
-  observePresentationSession(): void {
-    if (!this.intakeOpen) return;
-    const sessionId = inheritedIdentity(this.ctx.sessionManager.getSessionId());
-    if (sessionId === null) {
-      void this.shutdown();
-      return;
-    }
-    if (sessionId === this.presentationSessionId) return;
-    this.presentationSessionId = sessionId;
-    // changeSession pauses delivery synchronously; clear before accepting the
-    // first event for the new identity so it cannot replay the previous views.
-    void this.presentation?.changeSession(sessionId).catch(() => undefined);
-    this.producerViews?.clear();
+    this.heartbeat =
+      this.scheduleInterval?.(() => {
+        void this.heartbeatNow();
+      }, LIFECYCLE_HEARTBEAT_MS) ?? null;
   }
 
   deliver(event: LifecycleEvent): Promise<void> {
@@ -433,11 +375,9 @@ class LifecycleRuntime {
     this.heartbeat = null;
     restoreUiWrappers(this.ctx.ui, this.uiInstallation);
     this.uiInstallation = null;
-    const presentationGoodbye = this.presentation?.goodbye();
-    this.producerViews?.clear();
     await this.tail;
     try {
-      await Promise.all([this.client?.goodbye(), presentationGoodbye]);
+      await this.client.goodbye();
     } catch {
       // Shutdown remains bounded and fail-open at the client boundary.
     }
@@ -445,7 +385,6 @@ class LifecycleRuntime {
 
   private maintain(sessionId: string | null): Promise<void> {
     if (!this.intakeOpen) return Promise.resolve();
-    this.observePresentationSession();
     return this.append(async () => {
       const changedSession = sessionId !== null && sessionId !== this.state.sessionId;
       const transition = reduceLifecycle(
@@ -454,7 +393,7 @@ class LifecycleRuntime {
         this.now(),
       );
       this.state = transition.state;
-      if (changedSession && sessionId !== null) void this.client?.changeSession(sessionId);
+      if (changedSession && sessionId !== null) void this.client.changeSession(sessionId);
       if (transition.shouldPublish) this.safelySnapshot(transition.snapshot);
     });
   }
@@ -472,7 +411,7 @@ class LifecycleRuntime {
       const transition = reduceLifecycle(this.state, event, this.now());
       this.state = transition.state;
       if (initial) {
-        void this.client?.start(transition.snapshot).catch(() => undefined);
+        void this.client.start(transition.snapshot).catch(() => undefined);
       } else if (transition.shouldPublish) {
         this.safelySnapshot(transition.snapshot);
       }
@@ -486,7 +425,7 @@ class LifecycleRuntime {
   }
 
   private safelySnapshot(snapshot: LifecycleSnapshot): void {
-    void this.client?.snapshot(snapshot).catch(() => undefined);
+    void this.client.snapshot(snapshot).catch(() => undefined);
   }
 }
 

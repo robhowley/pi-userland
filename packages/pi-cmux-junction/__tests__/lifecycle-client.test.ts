@@ -7,7 +7,6 @@ import type { LifecycleSnapshot } from '../extensions/cmux-junction/activity.js'
 import {
   LIFECYCLE_ACK_TIMEOUT_MS,
   LifecycleClient,
-  coordinatorLaunchArgs,
   decodeLifecycleAckLine,
   lifecycleClientPaths,
   prepareLifecycleTarget,
@@ -441,7 +440,18 @@ describe('coordinator election and target paths', () => {
     const paths = lifecycleClientPaths(target, '/isolated/home');
     expect(spawned).toHaveBeenCalledWith(
       '/package/native/bin/darwin-arm64/pi-junction-coordinator',
-      coordinatorLaunchArgs(paths, target),
+      [
+        '--lock',
+        paths.lockPath,
+        '--listen',
+        paths.socketPath,
+        '--ledger',
+        paths.ledgerPath,
+        '--cmux-socket',
+        target.socketPath,
+        '--workspace',
+        target.workspaceId,
+      ],
       expect.objectContaining({ shell: false, detached: true, stdio: 'ignore' }),
     );
     expect(spawned.mock.results[0]!.value.unref).toHaveBeenCalled();

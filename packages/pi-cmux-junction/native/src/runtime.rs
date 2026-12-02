@@ -3,9 +3,9 @@
 use crate::{
     args::Args,
     commands,
-    framing::{Decoder, Protocol},
+    framing::Decoder,
     process::probe_pid,
-    runtime_state::{CommandKind, RuntimeState},
+    runtime_state::RuntimeState,
     storage::{private_directory, LedgerStore, WorkspaceLock},
 };
 use serde_json::Value;
@@ -32,16 +32,11 @@ pub fn now_ms() -> f64 {
 }
 
 enum Event {
-    Message(String, Protocol, Value),
-    Acknowledged(String),
-    Closed(String, Option<Protocol>),
-}
-struct Outgoing {
-    bytes: Vec<u8>,
-    presentation: bool,
+    Message(String, Value),
+    Closed(String),
 }
 struct Client {
-    output: mpsc::UnboundedSender<Outgoing>,
+    output: mpsc::UnboundedSender<Vec<u8>>,
     task: JoinHandle<()>,
 }
 // Keep cleanup and the lock inseparable, including while a blocking write owns
@@ -61,7 +56,7 @@ async fn connection(
     token: String,
     target: Value,
     events: mpsc::Sender<Event>,
-    output: mpsc::UnboundedReceiver<Outgoing>,
+    output: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     let (reader, writer) = stream.into_split();
     connection_io(reader, writer, token, target, events, output).await;
@@ -75,7 +70,7 @@ async fn connection_io<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     token: String,
     target: Value,
     events: mpsc::Sender<Event>,
-    mut output: mpsc::UnboundedReceiver<Outgoing>,
+    mut output: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     let mut decoder = Decoder::new(target);
     let mut buffer = [0u8; 8_192];
@@ -86,23 +81,19 @@ async fn connection_io<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             biased;
             outgoing = output.recv() => {
                 let Some(outgoing) = outgoing else { break; };
-                if writer.write_all(&outgoing.bytes).await.is_err() { break; }
-                if outgoing.presentation {
-                    decoder.acknowledged();
-                    if events.send(Event::Acknowledged(token.clone())).await.is_err() { break; }
-                }
+                if writer.write_all(&outgoing).await.is_err() { break; }
             }
             read = reader.read(&mut buffer) => {
                 let Ok(count) = read else { break; };
                 if count == 0 { break; }
                 for frame in decoder.feed(&buffer[..count]) {
-                    if events.send(Event::Message(token.clone(),frame.protocol,frame.message)).await.is_err() { return; }
+                    if events.send(Event::Message(token.clone(),frame)).await.is_err() { return; }
                 }
                 if decoder.closed() { break; }
             }
         }
     }
-    let _ = events.send(Event::Closed(token, decoder.protocol())).await;
+    let _ = events.send(Event::Closed(token)).await;
 }
 
 // Move state, writer and socket ownership together. Await every operation before
@@ -214,17 +205,12 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
                 let file = executable.clone();
                 let completed = completed.clone();
                 active = Some(tokio::spawn(async move {
-                    let result = commands::run(
-                        &file,
-                        &command.args,
-                        command.kind == CommandKind::Description,
-                    )
-                    .await;
-                    let _ = completed.send((command.kind, result)).await;
+                    let result = commands::run(&file, &command).await;
+                    let _ = completed.send(result).await;
                 }));
             }
         }
-        if active.is_none() && state.state().should_stop(now) {
+        if active.is_none() && state.state().should_stop() {
             break;
         }
         let wait =
@@ -245,38 +231,37 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
                 clients.insert(token,Client {output,task});
             }
             Some(event) = incoming.recv() => match event {
-                Event::Message(token,protocol,message) => {
+                Event::Message(token,message) => {
                     if !clients.contains_key(&token) { continue; }
                     let socket = token.clone();
                     let response = state.apply(move |state, persist| {
-                        state.message(protocol,&message,&socket,now_ms(),&probe_pid,persist)
+                        state.message(&message,&socket,now_ms(),&probe_pid,persist)
                     }).await;
                     if let Some(response) = response {
                         let mut bytes = serde_json::to_vec(&response).expect("serializable acknowledgement");
                         bytes.push(b'\n');
                         if let Some(client) = clients.get(&token) {
-                            if client.output.send(Outgoing {bytes,presentation:protocol==Protocol::Presentation}).is_err() {
+                            if client.output.send(bytes).is_err() {
                                 client.task.abort();
                                 clients.remove(&token);
                                 state.apply(move |state, persist| {
-                                    state.closed(&token,Some(protocol),now_ms(),&probe_pid,persist);
+                                    state.closed(&token,now_ms(),&probe_pid,persist);
                                 }).await;
                             }
                         }
                     }
                 }
-                Event::Acknowledged(token) => state.state().acknowledged(&token),
-                Event::Closed(token,protocol) => {
+                Event::Closed(token) => {
                     if clients.remove(&token).is_some() {
                         state.apply(move |state, persist| {
-                            state.closed(&token,protocol,now_ms(),&probe_pid,persist);
+                            state.closed(&token,now_ms(),&probe_pid,persist);
                         }).await;
                     }
                 }
             },
-            Some((kind,result)) = completion.recv() => {
+            Some(result) = completion.recv() => {
                 if let Some(task) = active.take() { let _ = task.await; }
-                state.apply(move |state, persist| state.completed(kind,result,now_ms(),persist)).await;
+                state.apply(move |state, persist| state.completed(result,now_ms(),persist)).await;
             }
         }
     }
@@ -290,9 +275,9 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
     // Join the command already running; queued work receives no new OS effects.
     if let Some(task) = active {
         let _ = task.await;
-        if let Ok((kind, result)) = completion.try_recv() {
+        if let Ok(result) = completion.try_recv() {
             state
-                .apply(move |state, persist| state.completed(kind, result, now_ms(), persist))
+                .apply(move |state, persist| state.completed(result, now_ms(), persist))
                 .await;
         }
     }
@@ -323,7 +308,6 @@ mod tests {
             ledger: "/unused/ledger".into(),
             cmux_socket: target["socketPath"].as_str().unwrap().into(),
             workspace: target["workspaceId"].as_str().unwrap().into(),
-            description_reservation: None,
         }
     }
 
@@ -378,7 +362,7 @@ mod tests {
         };
 
         let command_args = vec!["30".into()];
-        let command = commands::run("/bin/sleep", &command_args, false);
+        let command = commands::run("/bin/sleep", &command_args);
         tokio::pin!(command);
         // Poll the real runner through spawn and into its timed wait before
         // allowing persistence to start. No timing sleep or fake command timer.
@@ -402,13 +386,12 @@ mod tests {
         ));
         let actor = tokio::spawn(async move {
             for _ in 0..2 {
-                let Some(Event::Message(token, protocol, message)) = incoming.recv().await else {
+                let Some(Event::Message(token, message)) = incoming.recv().await else {
                     panic!("expected lifecycle message");
                 };
                 let ack = owner
                     .apply(move |state, persist| {
                         state.message(
-                            protocol,
                             &message,
                             &token,
                             now,
@@ -418,12 +401,7 @@ mod tests {
                     })
                     .await
                     .expect("durable acceptance");
-                output
-                    .send(Outgoing {
-                        bytes: wire_line(&ack),
-                        presentation: false,
-                    })
-                    .unwrap();
+                output.send(wire_line(&ack)).unwrap();
             }
             owner.state().lifecycle.ledger().clone()
         });
@@ -455,14 +433,9 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(1), incoming2.recv())
                 .await
                 .unwrap(),
-            Some(Event::Message(_, Protocol::Lifecycle, _))
+            Some(Event::Message(_, _))
         ));
-        output2
-            .send(Outgoing {
-                bytes: b"progress\n".to_vec(),
-                presentation: false,
-            })
-            .unwrap();
+        output2.send(b"progress\n".to_vec()).unwrap();
         let mut progress = [0; 9];
         tokio::time::timeout(Duration::from_secs(1), peer.read_exact(&mut progress))
             .await
@@ -531,7 +504,6 @@ mod tests {
             let ack = owner
                 .apply(move |state, persist| {
                     state.message(
-                        Protocol::Lifecycle,
                         &message,
                         "owner",
                         now,
@@ -790,7 +762,7 @@ mod tests {
                 let mut revisions = Vec::new();
                 while let Some(event) = incoming.recv().await {
                     match event {
-                        Event::Message(_, Protocol::Lifecycle, message) => {
+                        Event::Message(_, message) => {
                             revisions.push(message["revision"].as_u64().unwrap());
                             let ack = crate::lifecycle_protocol::create_ack(
                                 &message,
@@ -799,15 +771,9 @@ mod tests {
                             );
                             let mut bytes = serde_json::to_vec(&ack).unwrap();
                             bytes.push(b'\n');
-                            assert!(output
-                                .send(Outgoing {
-                                    bytes,
-                                    presentation: false
-                                })
-                                .is_ok());
+                            assert!(output.send(bytes).is_ok());
                         }
-                        Event::Closed(_, Some(Protocol::Lifecycle)) => break,
-                        _ => panic!("unexpected connection event"),
+                        Event::Closed(_) => break,
                     }
                 }
                 revisions
@@ -857,10 +823,7 @@ mod tests {
             burst.extend(serde_json::to_vec(&fixtures["valid"][0]["message"]).unwrap());
             burst.push(b'\n');
             client.write_all(&burst).await.unwrap();
-            assert!(matches!(
-                incoming.recv().await,
-                Some(Event::Closed(_, None))
-            ));
+            assert!(matches!(incoming.recv().await, Some(Event::Closed(_))));
             assert!(incoming.recv().await.is_none());
             assert_eq!(client.read(&mut [0u8; 1]).await.unwrap(), 0);
             task.await.unwrap();

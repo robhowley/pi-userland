@@ -47,9 +47,7 @@ try {
   }
   assert.ok(
     !pack.files.some((file) =>
-      /__tests__|native\/target|\/coordinator\.mjs|presentation-core\.mjs|description-publisher\.mjs/.test(
-        file.path,
-      ),
+      /__tests__|native\/target|\/coordinator\.mjs|\/sidebar\/|\.swift$|\.j2$/.test(file.path),
     ),
   );
   writeFileSync(join(temporary, 'package.json'), '{"private":true,"type":"module"}');
