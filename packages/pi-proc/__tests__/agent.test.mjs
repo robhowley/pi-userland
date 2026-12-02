@@ -432,7 +432,7 @@ test('parent exit stops async but not detached jobs', async () => {
   while (alive(pid) && Date.now() < stopped)
     await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(alive(pid), false);
-  const asyncState = (await call({ action: 'wait', runIds: [asyncRun.runId], timeoutMs: 0 }))
+  const asyncState = (await call({ action: 'wait', runIds: [asyncRun.runId], timeoutMs: 3000 }))
     .runs[0];
   assert.equal(asyncState.status, 'failed');
   assert.match(asyncState.error, /Parent Pi process exited/);

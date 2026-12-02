@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -40,13 +40,7 @@ const home = resolve(process.env['PI_PROC_HOME'] || join(getAgentDir(), 'pi-proc
 const runsDir = join(home, 'runs');
 const locksDir = join(home, 'locks');
 // Execute through POSIX sh: almost no overhead, and a detached process can record its exit after Pi exits.
-const shellScript = [
-  'dir=$1; shift',
-  '"$@" <"$dir/prompt.txt" >"$dir/stdout.log" 2>"$dir/stderr.log"',
-  'code=$?',
-  'printf "%s" "$code" >"$dir/exit.tmp" && mv "$dir/exit.tmp" "$dir/exit"',
-  'exit "$code"',
-].join('\n');
+const shellScript = readFileSync(new URL('./runner.sh', import.meta.url), 'utf8');
 const terminal = new Set(['completed', 'failed']);
 const children = new Map<string, ChildProcess>();
 // Normal runs belong to this Pi process; detached runs do not.
@@ -196,6 +190,7 @@ interface State {
   status: 'starting' | 'running' | 'completed' | 'failed';
   startedAt: string;
   pid?: number;
+  processIdentity?: string;
   finishedAt?: string;
   exitCode?: number | null;
   error?: string;
@@ -215,6 +210,8 @@ function readState(id: string): State {
     !['starting', 'running', 'completed', 'failed'].includes(state.status) ||
     !Number.isFinite(Date.parse(state.startedAt)) ||
     (state.pid !== undefined && (!Number.isSafeInteger(state.pid) || state.pid <= 0)) ||
+    (state.processIdentity !== undefined &&
+      (typeof state.processIdentity !== 'string' || !state.processIdentity)) ||
     (state.status === 'running' && state.pid === undefined)
   )
     throw new Error(`Invalid run state: ${id}`);
@@ -245,15 +242,214 @@ function alive(pid?: number): boolean {
   }
 }
 
+function validProcessIdentity(identity: string): boolean {
+  if (process.platform === 'linux') return /^linux:\d+$/.test(identity);
+  return (
+    process.platform === 'darwin' &&
+    /^darwin:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/.test(
+      identity,
+    ) &&
+    Number.isFinite(Date.parse(identity.slice('darwin:'.length)))
+  );
+}
+
+function processEvidence(state: State): { identity: string; matches: boolean } {
+  const pid = state.pid;
+  if (!pid) throw new Error('No process group leader PID recorded');
+  const marker = `pi-proc:${state.runId}`;
+  if (process.platform === 'linux') {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat
+      .slice(stat.lastIndexOf(')') + 2)
+      .trim()
+      .split(/\s+/);
+    const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
+    const identity = `linux:${fields[19]}`;
+    if (Number(fields[2]) !== pid || !validProcessIdentity(identity))
+      throw new Error('Cannot read process group leader start identity');
+    return {
+      identity,
+      matches: argv[0] === '/bin/sh' && argv[1] === '-c' && argv[3] === marker,
+    };
+  }
+  if (process.platform === 'darwin') {
+    const evidence = execFileSync(
+      '/bin/ps',
+      ['-ww', '-p', String(pid), '-o', 'pgid=', '-o', 'lstart=', '-o', 'command='],
+      {
+        encoding: 'utf8',
+        timeout: 250,
+        env: { ...process.env, LC_ALL: 'C' },
+        stdio: ['ignore', 'pipe', 'ignore'],
+      },
+    ).trim();
+    const match = /^(\d+)\s+(.{24})\s+([\s\S]+)$/.exec(evidence);
+    const identity = `darwin:${match?.[2]}`;
+    if (!match || Number(match[1]) !== pid || !validProcessIdentity(identity))
+      throw new Error('Cannot read process group leader start identity');
+    // The marker is sh's $0, not a substring in the script or a child argument.
+    return {
+      identity,
+      matches: match[3]!.startsWith('/bin/sh -c ') && match[3]!.includes(` ${marker} `),
+    };
+  }
+  throw new Error(`Process identity is unsupported on ${process.platform}`);
+}
+
+// OS evidence is read again immediately before each signal. POSIX offers no atomic
+// verify-and-signal operation, so a small PID-reuse race still exists.
+function processIdentity(state: State): string {
+  const evidence = processEvidence(state);
+  if (!evidence.matches) throw new Error('Process is not the recorded private shell group leader');
+  return evidence.identity;
+}
+
+function processAlive(pid?: number): boolean {
+  if (!pid || !alive(pid)) return false;
+  try {
+    const stat = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'stat='], {
+      encoding: 'utf8',
+      timeout: 250,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!stat) throw new Error('Cannot read process status');
+    return !/^[ZX]/.test(stat);
+  } catch (error) {
+    if (!alive(pid)) return false;
+    throw error;
+  }
+}
+
+function groupAlive(pid?: number): boolean {
+  if (!pid || !alive(-pid)) return false;
+  // Zombies cannot do work and cannot be killed. kill(0) alone counts them as live.
+  const rows = execFileSync('/bin/ps', ['-axo', 'pid=,pgid=,stat='], {
+    encoding: 'utf8',
+    timeout: 250,
+    maxBuffer: 8 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (!rows.trim()) throw new Error('Cannot read process group status');
+  return rows.split('\n').some((row) => {
+    const fields = row.trim().split(/\s+/);
+    return Number(fields[1]) === pid && !!fields[2] && !/^[ZX]/.test(fields[2]);
+  });
+}
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+type StopOutcome = 'stopped' | 'already_exited' | 'refused' | 'failed';
+
+async function stopRun(initial: State) {
+  let outcome: StopOutcome = 'already_exited';
+  let error: string | undefined;
+  let signaled = false;
+  const verify = () => {
+    if (!initial.processIdentity) throw new Error('No process identity recorded for this run');
+    try {
+      if (processIdentity(initial) !== initial.processIdentity)
+        throw new Error('Process start identity does not match the recorded run');
+    } catch (cause) {
+      throw new Error(`Cannot verify process group leader: ${String(cause)}`);
+    }
+  };
+  const signalGroup = (signal: 'SIGTERM' | 'SIGKILL') => {
+    verify();
+    process.kill(-initial.pid!, signal);
+    signaled = true;
+  };
+  const waitForExit = async (ms: number) => {
+    const deadline = Date.now() + ms;
+    while (groupAlive(initial.pid)) {
+      if (Date.now() >= deadline) return false;
+      await pause(Math.min(25, deadline - Date.now()));
+    }
+    return true;
+  };
+  try {
+    if (!initial.pid && !terminal.has(initial.status))
+      throw new Error('Run has not recorded a process group leader yet');
+    if (groupAlive(initial.pid)) {
+      signalGroup('SIGTERM');
+      // Cancellation cannot abandon cleanup once signaling has begun.
+      if (!(await waitForExit(1000))) {
+        try {
+          signalGroup('SIGKILL');
+        } catch (cause) {
+          // Another stopper may kill the leader before the rest of the group exits.
+          // Use the same KILL confirmation budget, but send no unverified signal.
+          await waitForExit(1000);
+          throw cause;
+        }
+        if (!(await waitForExit(1000)))
+          throw new Error('Process group survived SIGKILL confirmation');
+      }
+      outcome = 'stopped';
+    } else if (processAlive(initial.pid)) {
+      // A live PID outside this group is not evidence that the original run exited.
+      verify();
+    }
+  } catch (cause) {
+    // A concurrent stop or normal exit may remove the group between verification
+    // and signaling. Only a fully gone group is an idempotent success.
+    try {
+      if (initial.pid && !groupAlive(initial.pid) && !processAlive(initial.pid)) {
+        outcome = signaled ? 'stopped' : 'already_exited';
+      } else {
+        outcome = signaled ? 'failed' : 'refused';
+        error = cause instanceof Error ? cause.message : String(cause);
+      }
+    } catch (confirmation) {
+      outcome = signaled ? 'failed' : 'refused';
+      error = `Cannot verify process group: ${String(confirmation)}`;
+    }
+  }
+  // inspect reads the latest state. Never write an awaited/stale launch snapshot.
+  try {
+    return { ...result(inspect(initial.runId)), outcome, ...(error ? { error } : {}) };
+  } catch (cause) {
+    // A broken snapshot must not discard the other runs' stop results.
+    return {
+      runId: initial.runId,
+      sessionId: initial.sessionId,
+      status: initial.status,
+      ...(terminal.has(initial.status)
+        ? {
+            exitCode: initial.exitCode ?? null,
+            result: '',
+            logPath: join(runsDir, initial.runId, 'stdout.log'),
+          }
+        : {}),
+      outcome: 'failed' as const,
+      error: `Cannot read run snapshot after stop: ${String(cause)}`,
+    };
+  }
+}
+
 function inspect(id: string): State {
   const state = readState(id);
   if (!terminal.has(state.status)) {
-    const exitPath = join(runsDir, id, 'exit');
-    let exit: string | undefined;
-    try {
-      exit = readFileSync(exitPath, 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const readExit = () => {
+      try {
+        return readFileSync(join(runsDir, id, 'exit'), 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        return undefined;
+      }
+    };
+    let exit = readExit();
+    let gone = false;
+    if (exit === undefined) {
+      const starting =
+        state.status === 'starting' && Date.now() - Date.parse(state.startedAt) < 10000;
+      try {
+        gone = !starting && !processAlive(state.pid) && !groupAlive(state.pid);
+      } catch {
+        // Unavailable liveness evidence is not proof of exit. Keep observation
+        // pending without weakening the strict probes used before signaling.
+      }
+      // Completion may have been recorded while the OS liveness probes ran.
+      // Once the group is gone, its wrapper cannot still publish a later exit.
+      if (gone) exit = readExit();
     }
     if (exit !== undefined) {
       const code = Number(exit);
@@ -263,9 +459,7 @@ function inspect(id: string): State {
       saveState(state);
       return state;
     }
-    const starting =
-      state.status === 'starting' && Date.now() - Date.parse(state.startedAt) < 10000;
-    if (!starting && !alive(state.pid) && !(state.pid && alive(-state.pid))) {
+    if (gone) {
       state.status = 'failed';
       state.error ||= 'Pi process exited without reporting completion';
       state.finishedAt = new Date().toISOString();
@@ -394,11 +588,16 @@ async function resumeReferences(cwd: string, sessionId: string, sessionDirArg?: 
 }
 function ownsSession(state: State): boolean {
   if (!terminal.has(state.status)) return true;
-  // A recorded exit means Pi stopped, even if an unrelated background tool remains.
-  // Failed launches/shutdowns without completion still own any surviving group.
-  return (
-    state.status === 'failed' && state.exitCode === undefined && !!(state.pid && alive(-state.pid))
-  );
+  // Completion of the direct child does not release a surviving process group.
+  try {
+    if (!groupAlive(state.pid)) return false;
+    if (!state.processIdentity || !validProcessIdentity(state.processIdentity)) return true;
+    // Only a different leader start proves reuse. Marker mismatch alone does not.
+    return processEvidence(state).identity === state.processIdentity;
+  } catch {
+    // Unavailable group or leader evidence is uncertain. Keep the lock.
+    return true;
+  }
 }
 function lockedRun(path: string): State | undefined {
   let runId: string;
@@ -622,6 +821,7 @@ function expandedRun(run: RunResult): string {
     `Run: ${run.runId}`,
     `Session: ${run.sessionId}`,
     `Status: ${run.status}`,
+    ...('outcome' in run ? [`Stop: ${String(run.outcome)}`] : []),
     ...(typeof run.exitCode === 'number' ? [`Exit code: ${run.exitCode}`] : []),
     ...(run.result !== undefined ? [`Output:\n${run.result || 'No output'}`] : []),
     ...(run.error !== undefined ? [`Error:\n${run.error}`] : []),
@@ -828,18 +1028,20 @@ export default function piProc(pi: ExtensionAPI) {
     name: 'pi_process',
     label: 'Pi Process',
     description: [
-      'Run an isolated Pi process or wait for existing runs.',
+      'Run an isolated Pi process, wait for existing runs, or stop their process groups.',
       'Use for delegation, parallel work, and background execution.',
       'sync blocks until completion.',
       'async returns immediately and notifies the caller when finished.',
       'detached survives caller exit without notification.',
       'Resume prior context with sessionId.',
-      'Use wait to synchronize runs; timeout never kills processes.',
+      'Use wait to synchronize runs; timeout and abort only stop waiting.',
+      'Use stop with runIds to send TERM, then KILL after a fixed 1 second grace if needed.',
+      'Stop refuses live groups whose recorded shell identity cannot be verified.',
       'You own orchestration decisions.',
     ].join(' '),
     parameters: Type.Object({
-      action: Type.Union([Type.Literal('run'), Type.Literal('wait')], {
-        description: 'run starts or resumes a process; wait synchronizes existing runs.',
+      action: Type.Union([Type.Literal('run'), Type.Literal('wait'), Type.Literal('stop')], {
+        description: 'run starts or resumes; wait synchronizes; stop terminates existing groups.',
       }),
       prompt: Type.Optional(Type.String()),
       mode: Type.Optional(
@@ -881,14 +1083,17 @@ export default function piProc(pi: ExtensionAPI) {
     renderCall(args, theme, context) {
       const input = args ?? {};
       let header = 'pi_process';
-      if (input.action === 'wait') {
-        header += ' · wait';
+      if (input.action === 'wait' || input.action === 'stop') {
+        header += ` · ${input.action}`;
         if (Array.isArray(input.runIds)) {
           header += ` · ${input.runIds.length} run${input.runIds.length === 1 ? '' : 's'}`;
         }
-        if (input.timeoutMs === 0) header += ' · poll';
-        else if (typeof input.timeoutMs === 'number') header += ` · timeout ${input.timeoutMs} ms`;
-        else if (context.argsComplete) header += ' · indefinite wait';
+        if (input.action === 'wait') {
+          if (input.timeoutMs === 0) header += ' · poll';
+          else if (typeof input.timeoutMs === 'number')
+            header += ` · timeout ${input.timeoutMs} ms`;
+          else if (context.argsComplete) header += ' · indefinite wait';
+        }
       } else if (input.action === 'run') {
         header += ' · run';
         if (typeof input.mode === 'string') header += ` ${excerpt(input.mode)}`;
@@ -898,7 +1103,12 @@ export default function piProc(pi: ExtensionAPI) {
       }
       if (!context.argsComplete) header += ' · Preparing…';
       else if (context.executionStarted && context.isPartial) {
-        header += input.action === 'wait' ? ' · Waiting…' : ' · Running…';
+        header +=
+          input.action === 'stop'
+            ? ' · Stopping…'
+            : input.action === 'wait'
+              ? ' · Waiting…'
+              : ' · Running…';
       }
       const prompt = typeof input.prompt === 'string' ? excerpt(input.prompt, 80) : '';
       const call = new Container();
@@ -930,8 +1140,12 @@ export default function piProc(pi: ExtensionAPI) {
         Array.isArray(data?.['runs']) &&
         data['runs'].length > 0 &&
         data['runs'].every(isRunResult) &&
-        typeof data['timedOut'] === 'boolean'
-          ? (data['runs'] as RunResult[])
+        (typeof data['timedOut'] === 'boolean' ||
+          (data['action'] === 'stop' &&
+            data['runs'].every((item: Record<string, unknown>) =>
+              ['stopped', 'already_exited', 'refused', 'failed'].includes(String(item['outcome'])),
+            )))
+          ? (data['runs'] as (RunResult & { outcome?: StopOutcome })[])
           : undefined;
       let summary: string;
       let color: 'error' | 'success' | 'muted' = 'muted';
@@ -945,6 +1159,13 @@ export default function piProc(pi: ExtensionAPI) {
         color = 'error';
       } else if (isPartial) {
         summary = `Partial result${raw ? `\n${excerpt(raw)}` : ''}`;
+      } else if (runs && data?.['action'] === 'stop') {
+        const counts = (outcome: StopOutcome) =>
+          runs.filter((item) => item.outcome === outcome).length;
+        const failed = runs.find((item) => item.outcome === 'refused' || item.outcome === 'failed');
+        summary = `${counts('stopped')} stopped · ${counts('already_exited')} already exited · ${counts('refused')} refused · ${counts('failed')} failed`;
+        color = failed ? 'error' : 'success';
+        if (failed) summary += `\n${excerpt(failed.error || 'Could not stop process group')}`;
       } else if (runs) {
         const completed = runs.filter((item) => item.status === 'completed').length;
         const failed = runs.filter((item) => item.status === 'failed').length;
@@ -985,6 +1206,32 @@ export default function piProc(pi: ExtensionAPI) {
       const origin = session;
       let retainedRun: State | undefined;
       try {
+        if (params.action === 'stop') {
+          if (params.agent !== undefined) throw new Error('agent is only supported for run');
+          if (!params.runIds?.length) throw new Error('stop requires runIds');
+          // Validate the whole request before any signals, including nonexistent records.
+          const states = [...new Set(params.runIds)].map(readState);
+          if (signal?.aborted) throw new Error('Stop aborted before signaling');
+          const stopping = new Set(states.map((state) => state.runId));
+          activeWaits.add(stopping);
+          try {
+            const runs = await Promise.all(states.map(stopRun));
+            if (isCurrent(origin)) {
+              for (const run of runs) {
+                if (!terminal.has(run.status)) continue;
+                unreportedRuns.delete(run.runId);
+                completions.delete(run.runId);
+              }
+            }
+            return {
+              content: [{ type: 'text', text: JSON.stringify({ action: 'stop', runs }) }],
+              details: undefined,
+            };
+          } finally {
+            activeWaits.delete(stopping);
+            scheduleCompletions(origin);
+          }
+        }
         if (params.action === 'wait') {
           if (params.agent !== undefined) throw new Error('agent is only supported for run');
           if (!params.runIds?.length) throw new Error('wait requires runIds');
@@ -1097,8 +1344,15 @@ export default function piProc(pi: ExtensionAPI) {
           ];
           const child = spawn(
             '/bin/sh',
-            ['-c', shellScript, 'pi-proc', dir, process.env['PI_PROC_BIN'] || 'pi', ...cli],
-            { cwd, detached: true, stdio: 'ignore' },
+            [
+              '-c',
+              shellScript,
+              `pi-proc:${runId}`,
+              dir,
+              process.env['PI_PROC_BIN'] || 'pi',
+              ...cli,
+            ],
+            { cwd, detached: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe'] },
           );
           spawned = child;
           // A private process group lets a parent's exit stop Pi and its tool children.
@@ -1125,8 +1379,37 @@ export default function piProc(pi: ExtensionAPI) {
           });
           if (child.pid === undefined) throw new Error('Pi process started without a PID');
           state.pid = child.pid;
+          saveState(state);
+          const ready = child.stdio?.[3];
+          if (ready && 'on' in ready) {
+            await new Promise<void>((resolve, reject) => {
+              const finish = (error?: Error) => {
+                clearTimeout(timer);
+                ready.off('data', onReady);
+                ready.off('end', onEnd);
+                ready.off('error', onError);
+                child.off('close', onEnd);
+                if (error) reject(error);
+                else resolve();
+              };
+              const onReady = () => finish();
+              const onEnd = () => finish(new Error('Pi wrapper exited before ready'));
+              const onError = (error: Error) => finish(error);
+              const timer = setTimeout(() => finish(new Error('Pi wrapper ready timeout')), 1000);
+              ready.once('data', onReady);
+              ready.once('end', onEnd);
+              ready.once('error', onError);
+              child.once('close', onEnd);
+            });
+            try {
+              state.processIdentity = processIdentity(state);
+            } catch {
+              // Runs remain usable where OS identity evidence is unavailable. Stop refuses them.
+            }
+          }
           state.status = 'running';
           saveState(state);
+          writeFileSync(join(dir, 'start'), '', { mode: 0o600 });
           if (mode === 'async' && isCurrent(origin)) unreportedRuns.add(runId);
           if (mode !== 'sync' && ctx.hasUI && isCurrent(origin)) {
             currentSessionId = ctx.sessionManager.getSessionId();
@@ -1138,11 +1421,18 @@ export default function piProc(pi: ExtensionAPI) {
           children.delete(runId);
           if (spawned) {
             releaseOwnedChild(spawned);
-            if (spawned.pid) {
+            if (spawned.pid && spawned.exitCode === null && spawned.signalCode === null) {
               try {
-                process.kill(-spawned.pid, 'SIGTERM');
+                const cleanup = { ...state, pid: spawned.pid };
+                cleanup.processIdentity = processIdentity(cleanup);
+                await stopRun(cleanup);
               } catch {
-                /* Already exited. */
+                // If identity evidence is unavailable, only touch the child we spawned.
+                try {
+                  spawned.kill('SIGTERM');
+                } catch {
+                  /* Already exited. */
+                }
               }
             }
           }

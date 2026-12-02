@@ -4,9 +4,9 @@
 
 LLMs don't need orchestration frameworks. Give them a process primitive, let them organize their own work, and get out of the way.
 
-Run Pi. Resume Pi. Wait for Pi. Fan-out? Review loops? Write a skill. Pi is built on primitives, not bloat. **The workflow belongs to the model, not the runtime.**
+Run Pi. Resume Pi. Wait for Pi. Stop Pi. Fan-out? Review loops? Write a skill. Pi is built on primitives, not bloat. **The workflow belongs to the model, not the runtime.**
 
-**One tool. Two actions. No framework.**
+**One tool. Three actions. No framework.**
 
 ## Install
 
@@ -36,6 +36,10 @@ type PiProcessInput =
       action: 'wait';
       runIds: string[];
       timeoutMs?: number; // 0 = poll; omit = wait indefinitely
+    }
+  | {
+      action: 'stop';
+      runIds: string[]; // nonempty; duplicates are attempted once
     };
 ```
 
@@ -47,7 +51,11 @@ type PiProcessInput =
 
 `run` returns `runId`, `sessionId`, and `status`. `wait` returns `{ runs, timedOut }`; `timedOut` means some runs remain pending.
 
-Only async runs notify the originating session. `wait` suppresses notifications for finished runs it returns. Timeout or cancellation stops waiting, **not the child**.
+`stop` reports each run as stopped, already exited, refused, or failed. Refusals and failures include errors. Repeating it is harmless.
+
+On macOS/Linux, it requests graceful shutdown, then forcibly stops the original process group if needed. Separately detached descendants are unaffected. It refuses to signal when process identity cannot be verified.
+
+A `wait` timeout or cancellation never stops children. Use `stop` for that. Only async runs notify the originating session.
 
 Resume with `sessionId`, keeping `cwd` and session-storage flags unchanged. Parallel runs do not isolate files.
 
@@ -76,6 +84,7 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 - Override run storage only with `PI_PROC_HOME`; agent lookup still uses `<agentDir>`. Choose another executable with `PI_PROC_BIN`.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
+- You cannot resume a session while its previous process group is still running.
 - Parent-exit cleanup is best-effort SIGTERM. SIGKILL, ignored SIGTERM, or separately detached descendants can leave children running.
 
 ## License

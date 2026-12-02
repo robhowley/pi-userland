@@ -324,23 +324,88 @@ test.each([
   assert.doesNotMatch(text, /"runIds"/);
 });
 
-test.each([{}, { action: 'run' }, { action: 'wait' }, { action: 'run', prompt: 'partial' }])(
-  'streaming partial arguments are safe: %j',
-  (args) => {
-    const text = call(args, { argsComplete: false, executionStarted: false });
-    assert.ok(text.trim());
-    noSuccess(text);
-    assert.doesNotMatch(text, /undefined|null|NaN/);
-  },
-);
+test.each([
+  {},
+  { action: 'run' },
+  { action: 'wait' },
+  { action: 'stop' },
+  { action: 'run', prompt: 'partial' },
+])('streaming partial arguments are safe: %j', (args) => {
+  const text = call(args, { argsComplete: false, executionStarted: false });
+  assert.ok(text.trim());
+  noSuccess(text);
+  assert.doesNotMatch(text, /undefined|null|NaN/);
+});
 
 test.each([
   [runArgs, /running/i],
   [{ action: 'wait', runIds: [runId] }, /waiting/i],
+  [{ action: 'stop', runIds: [runId] }, /stopping/i],
 ])('call activity uses native execution context: %j', (args, marker) => {
   assert.match(call(args, { executionStarted: true, isPartial: true }), marker);
   assert.doesNotMatch(call(args, { executionStarted: false, isPartial: true }), marker);
   assert.doesNotMatch(call(args, { executionStarted: true, isPartial: false }), marker);
+});
+
+test('stop call describes its action and run count without wait-timeout language', () => {
+  const text = call({ action: 'stop', runIds: [runId, 'second-run'] });
+  assert.match(text, /stop/i);
+  assert.match(text, /2\s+runs?/i);
+  assert.doesNotMatch(text, /wait|timeout|poll|"runIds"/i);
+});
+
+test.each([
+  ['stopped', 'failed', /stopped/i],
+  ['already_exited', 'completed', /already[ _-]exited/i],
+  ['refused', 'running', /refused/i],
+  ['failed', 'running', /failed/i],
+])('stop result distinguishes %s from run status %s', (outcome, status, marker) => {
+  const error = ['refused', 'failed'].includes(outcome)
+    ? 'Cannot verify the live leader'
+    : status === 'failed'
+      ? 'Pi process terminated'
+      : undefined;
+  const snapshot = entry({ outcome, status, exitCode: status === 'failed' ? null : 0, error });
+  const value = response({ action: 'stop', runs: [snapshot] });
+  const args = { action: 'stop', runIds: [runId] };
+  const collapsed = result(value, { args });
+  assert.match(collapsed, marker);
+  assert.doesNotMatch(collapsed, /✓ Completed|↗ Launched|↗ Detached|"action"|wait ended/i);
+  if (['refused', 'failed'].includes(outcome)) {
+    noSuccess(collapsed);
+    assert.ok(collapsed.includes(error));
+  }
+  const expanded = result(value, { args, expanded: true });
+  assert.ok(expanded.includes(runId));
+  assert.ok(expanded.includes(sessionId));
+  assert.match(expanded, marker);
+});
+
+test('mixed stop results retain refusals instead of claiming every run stopped', () => {
+  const args = { action: 'stop', runIds: [runId, 'refused-run'] };
+  const value = response({
+    action: 'stop',
+    runs: [
+      entry({
+        outcome: 'stopped',
+        status: 'failed',
+        exitCode: null,
+        error: 'Pi process terminated',
+      }),
+      entry({
+        runId: 'refused-run',
+        outcome: 'refused',
+        status: 'running',
+        error: 'Missing start identity',
+      }),
+    ],
+  });
+  const text = result(value, { args });
+  noSuccess(text);
+  assert.match(text, /1\s+stopped/i);
+  assert.match(text, /1\s+refused/i);
+  assert.match(text, /Missing start identity/);
+  assert.doesNotMatch(text, /"action"|wait ended/i);
 });
 
 test.each(['Inspection complete', ''])(
