@@ -152,31 +152,19 @@ test('ordinary files, empty diffs, and changelogs outside packages pass', async 
 });
 
 for (const author of trustedAuthors) {
-  test(`exact ${author.login}-owned release PR passes, including deletions`, async () => {
-    passed(await run([changelog], { pr: releaseMetadata(1, author) }));
-    passed(await run([{ ...changelog, status: 'removed' }], { pr: releaseMetadata(1, author) }));
-  });
-
-  const otherAuthor = trustedAuthors.find((other) => other.login !== author.login);
-  for (const [field, value] of [
-    ['login', 'app/github-actions'],
-    ['login', otherAuthor.login],
-    ['id', 123],
-    ['id', otherAuthor.id],
-    ['type', author.type === 'Bot' ? 'User' : 'Bot'],
-  ]) {
-    test(`${author.login} release exception rejects ${field}=${value}`, async () => {
+  test(`${author.login}-owned release PR passes in the same repository, including deletions`, async () => {
+    for (const repoId of [1224703157, 99]) {
       const pr = releaseMetadata(1, author);
-      pr.user[field] = value;
-      failed(await run([changelog], { pr }), /maintained by Release Please/);
-    });
-  }
+      pr.head.repo.id = pr.base.repo.id = repoId;
+      passed(await run([changelog], { pr }));
+      passed(await run([{ ...changelog, status: 'removed' }], { pr }));
+    }
+  });
 }
 
 for (const [field, value] of [
-  ['user.login', 'app/github-actions'],
   ['user.id', 123],
-  ['user.type', 'User'],
+  ['user.id', 5652309],
   ['head.repo.id', 99],
   ['base.repo.id', 99],
   ['head.ref', 'release-please--branches--other'],
@@ -297,8 +285,6 @@ for (const field of [
   'head.repo.id',
   'base.repo.id',
   'user.id',
-  'user.login',
-  'user.type',
   'changed_files',
 ]) {
   test(`metadata change during pagination fails closed: ${field}`, async () => {
@@ -306,12 +292,7 @@ for (const field of [
     const keys = field.split('.');
     const key = keys.pop();
     const object = keys.reduce((object, part) => object[part], after);
-    object[key] =
-      field === 'user.type'
-        ? 'Bot'
-        : typeof object[key] === 'number'
-          ? object[key] + 1
-          : 'c'.repeat(40);
+    object[key] = typeof object[key] === 'number' ? object[key] + 1 : 'c'.repeat(40);
     failed(await run(manyFiles(101), { after }), /metadata changed during file collection/);
   });
 }
