@@ -139,8 +139,8 @@ jobs:
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present pack:smoke
 
-      - name: Test changelog policy
-        run: node --test scripts/changelog-policy.test.mjs
+      - name: Test changelog policy and release workflows
+        run: node --test scripts/changelog-policy.test.mjs scripts/release-please-workflows.test.mjs
 
       - name: Test release recovery
         run: node --test scripts/recover-release.test.mjs

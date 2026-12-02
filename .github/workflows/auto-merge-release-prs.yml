@@ -10,10 +10,16 @@ permissions:
 
 jobs:
   auto-merge:
-    # Only auto-merge PRs from github-actions[bot] with release-please title
+    # Only auto-merge the same-repository release branch from a trusted author.
     if: |
-      (github.event.pull_request.user.login == 'github-actions[bot]' ||
-      github.event.pull_request.user.login == 'app/github-actions') &&
+      ((github.event.pull_request.user.login == 'github-actions[bot]' &&
+        github.event.pull_request.user.id == 41898282 &&
+        github.event.pull_request.user.type == 'Bot') ||
+       (github.event.pull_request.user.login == 'robhowley' &&
+        github.event.pull_request.user.id == 5652308 &&
+        github.event.pull_request.user.type == 'User')) &&
+      github.event.pull_request.head.repo.id == 1224703157 &&
+      github.event.pull_request.base.repo.id == 1224703157 &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       startsWith(github.event.pull_request.title, 'chore: release')
     runs-on: ubuntu-latest
@@ -21,6 +27,11 @@ jobs:
       - uses: actions/github-script@v7
         with:
           script: |
+            const pr = context.payload.pull_request;
+            if (pr.head.ref !== 'release-please--branches--main' || pr.base.ref !== 'main') {
+              return;
+            }
+
             const { data: merge } = await github.rest.pulls.merge({
               owner: context.repo.owner,
               repo: context.repo.repo,

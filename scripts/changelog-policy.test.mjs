@@ -29,9 +29,13 @@ function metadata(changedFiles) {
     changed_files: changedFiles,
   };
 }
-function releaseMetadata(changedFiles) {
+const trustedAuthors = [
+  { login: 'github-actions[bot]', id: 41898282, type: 'Bot' },
+  { login: 'robhowley', id: 5652308, type: 'User' },
+];
+function releaseMetadata(changedFiles, author = trustedAuthors[0]) {
   const pr = metadata(changedFiles);
-  pr.user = { login: 'github-actions[bot]', id: 41898282, type: 'Bot' };
+  pr.user = { ...author };
   pr.head.ref = 'release-please--branches--main';
   return pr;
 }
@@ -147,10 +151,27 @@ test('ordinary files, empty diffs, and changelogs outside packages pass', async 
   );
 });
 
-test('exact bot-owned release PR passes, including deletions', async () => {
-  passed(await run([changelog], { pr: releaseMetadata(1) }));
-  passed(await run([{ ...changelog, status: 'removed' }], { pr: releaseMetadata(1) }));
-});
+for (const author of trustedAuthors) {
+  test(`exact ${author.login}-owned release PR passes, including deletions`, async () => {
+    passed(await run([changelog], { pr: releaseMetadata(1, author) }));
+    passed(await run([{ ...changelog, status: 'removed' }], { pr: releaseMetadata(1, author) }));
+  });
+
+  const otherAuthor = trustedAuthors.find((other) => other.login !== author.login);
+  for (const [field, value] of [
+    ['login', 'app/github-actions'],
+    ['login', otherAuthor.login],
+    ['id', 123],
+    ['id', otherAuthor.id],
+    ['type', author.type === 'Bot' ? 'User' : 'Bot'],
+  ]) {
+    test(`${author.login} release exception rejects ${field}=${value}`, async () => {
+      const pr = releaseMetadata(1, author);
+      pr.user[field] = value;
+      failed(await run([changelog], { pr }), /maintained by Release Please/);
+    });
+  }
+}
 
 for (const [field, value] of [
   ['user.login', 'app/github-actions'],
@@ -276,6 +297,8 @@ for (const field of [
   'head.repo.id',
   'base.repo.id',
   'user.id',
+  'user.login',
+  'user.type',
   'changed_files',
 ]) {
   test(`metadata change during pagination fails closed: ${field}`, async () => {
@@ -283,7 +306,12 @@ for (const field of [
     const keys = field.split('.');
     const key = keys.pop();
     const object = keys.reduce((object, part) => object[part], after);
-    object[key] = typeof object[key] === 'number' ? object[key] + 1 : 'c'.repeat(40);
+    object[key] =
+      field === 'user.type'
+        ? 'Bot'
+        : typeof object[key] === 'number'
+          ? object[key] + 1
+          : 'c'.repeat(40);
     failed(await run(manyFiles(101), { after }), /metadata changed during file collection/);
   });
 }

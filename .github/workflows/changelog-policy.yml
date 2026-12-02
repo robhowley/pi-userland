@@ -84,8 +84,10 @@ jobs:
               }
 
               const releasePlease =
-                pr.user.login === 'github-actions[bot]' &&
-                pr.user.id === 41898282 && pr.user.type === 'Bot' &&
+                ((pr.user.login === 'github-actions[bot]' &&
+                  pr.user.id === 41898282 && pr.user.type === 'Bot') ||
+                 (pr.user.login === 'robhowley' &&
+                  pr.user.id === 5652308 && pr.user.type === 'User')) &&
                 pr.head.repo.id === 1224703157 && pr.base.repo.id === 1224703157 &&
                 pr.base.ref === 'main' && pr.head.ref === 'release-please--branches--main';
               if (protectedPaths.size && !releasePlease) {
