@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { packageDirectory, sourceDigest, verifyNative } from './verify-native.mjs';
@@ -114,18 +114,18 @@ try {
   mkdirSync(path.dirname(destination), { recursive: true });
   copyFileSync(built, destination);
   const manifestFile = path.join(packageDirectory, 'native', platform, 'build.json');
-  const manifest = existsSync(manifestFile)
-    ? JSON.parse(readFileSync(manifestFile, 'utf8'))
-    : { schemaVersion: 1, napiVersion: 9, builds: {} };
-  manifest.builds[platform] = {
-    file: relative,
-    target,
-    sha256: createHash('sha256').update(readFileSync(destination)).digest('hex'),
-    sourceSha256: expectedSource,
+  const manifest = {
+    schemaVersion: 1,
+    napiVersion: 9,
+    builds: {
+      [platform]: {
+        file: relative,
+        target,
+        sha256: createHash('sha256').update(readFileSync(destination)).digest('hex'),
+        sourceSha256: expectedSource,
+      },
+    },
   };
-  manifest.builds = Object.fromEntries(
-    Object.entries(manifest.builds).sort(([a], [b]) => a.localeCompare(b)),
-  );
   writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
   verifyNative([platform]);
 } catch (error) {

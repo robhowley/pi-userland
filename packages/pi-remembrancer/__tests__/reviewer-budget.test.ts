@@ -47,10 +47,24 @@ function accounting() {
 }
 
 describe('reviewer token accounting with real SDK primitives', () => {
+  it('leaves measured history unchanged until an accepted estimate is committed', () => {
+    const counter = accounting();
+    counter.preflight({ instructions: 'system', tools: [{ name: 'lookup' }] }, model);
+    counter.assistant(assistant());
+    const before = counter.tokens;
+    const update = counter.toolResult('read', 'lookup', result('partial'.repeat(1000)));
+    expect(update.tokens).toBeGreaterThan(before);
+    expect(counter.tokens).toBe(before);
+    const final = counter.toolResult('read', 'lookup', result('complete'));
+    expect(counter.tokens).toBe(before);
+    expect(counter.commitToolResult(final)).toBe(final.tokens);
+    expect(counter.tokens).toBe(final.tokens);
+  });
+
   it('accepts the measured 26518-input boundary plus a 2493-byte result, not retained JSON bytes', () => {
     const counter = accounting();
     const history = result('Synthetic history. '.repeat(6500));
-    counter.toolResult('history', 'lookup', history, true);
+    counter.commitToolResult(counter.toolResult('history', 'lookup', history));
     const opaque = { type: 'reasoning', encrypted_content: 'r'.repeat(13552), summary: [] };
     const payload = {
       instructions: 'system',
@@ -67,7 +81,9 @@ describe('reviewer token accounting with real SDK primitives', () => {
     counter.assistant(reply);
     expect(counter.tokens).toBeGreaterThanOrEqual(26538);
     const finalResult = result('t'.repeat(2493));
-    const total = counter.toolResult('last-page', 'lookup', finalResult, true);
+    const estimate = counter.toolResult('last-page', 'lookup', finalResult);
+    const total = counter.commitToolResult(estimate);
+    expect(total).toBe(estimate.tokens);
     expect(total).toBeLessThan(28000);
     expect(() => assertReviewerFits(getReviewerBudget(model), total, 'last page')).not.toThrow();
     const next = { ...payload, input: [...payload.input, reply.content, finalResult] };
@@ -108,8 +124,10 @@ describe('reviewer token accounting with real SDK primitives', () => {
       const counter = accounting();
       counter.preflight({}, model);
       counter.assistant(assistant());
-      counter.toolResult('one', 'lookup', result('a'.repeat(4000)), true);
-      const before = counter.toolResult('two', 'lookup', result('b'.repeat(4000)), true);
+      counter.commitToolResult(counter.toolResult('one', 'lookup', result('a'.repeat(4000))));
+      const before = counter.commitToolResult(
+        counter.toolResult('two', 'lookup', result('b'.repeat(4000))),
+      );
       if (kind !== 'no-request') counter.preflight({ input: 'history'.repeat(2000) }, model);
       const reply = assistant({ content: [{ type: 'text', text: 'tail'.repeat(1000) }] });
       if (kind === 'missing') delete (reply as Partial<AssistantMessage>).usage;
@@ -119,9 +137,9 @@ describe('reviewer token accounting with real SDK primitives', () => {
       if (kind === 'stale-model') reply.model = 'old-model';
       if (kind === 'stale-api') reply.api = 'openai-completions';
       expect(counter.assistant(reply)).toBeGreaterThanOrEqual(before + estimateTokens(reply));
-      expect(counter.toolResult('three', 'lookup', result('c'.repeat(4000)), true)).toBeGreaterThan(
-        before + 2000,
-      );
+      expect(
+        counter.commitToolResult(counter.toolResult('three', 'lookup', result('c'.repeat(4000)))),
+      ).toBeGreaterThan(before + 2000);
     },
   );
 
@@ -130,7 +148,7 @@ describe('reviewer token accounting with real SDK primitives', () => {
     (switchModel) => {
       const counter = accounting();
       const history = result('h'.repeat(80000));
-      counter.toolResult('history', 'lookup', history, true);
+      counter.commitToolResult(counter.toolResult('history', 'lookup', history));
       counter.preflight({ input: [history] }, model);
       counter.assistant(assistant());
       const outgoingModel = {
@@ -166,7 +184,7 @@ describe('reviewer token accounting with real SDK primitives', () => {
     const reply = assistant();
     counter.assistant(reply);
     const tail = result('tail'.repeat(1000));
-    counter.toolResult('tail', 'lookup', tail, true);
+    counter.commitToolResult(counter.toolResult('tail', 'lookup', tail));
     const beforeHook = { input: [...payload.input, reply.content, tail] };
     expect(counter.preflight(payload, model, beforeHook)).toBe(estimateReviewerTokens(payload));
     // Missing usage must fall back to this request, not resurrect removed history.

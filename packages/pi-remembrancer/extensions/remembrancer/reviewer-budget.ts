@@ -38,6 +38,12 @@ export function estimateReviewerTokens(value: unknown): number {
 type ReviewerModel = NonNullable<CreateAgentSessionOptions['model']>;
 type ToolResult = Awaited<ReturnType<ToolDefinition['execute']>>;
 
+interface ToolResultEstimate {
+  tokens: number;
+  textTokens: number;
+  overhead: number;
+}
+
 /** A request may append history or add fields without discarding measured input. */
 function retainsPayload(previous: unknown, next: unknown): boolean {
   if (Array.isArray(previous))
@@ -145,7 +151,7 @@ export class ReviewerTokenAccounting {
     return this.tokens;
   }
 
-  toolResult(id: string, name: string, result: ToolResult, commit = false): number {
+  toolResult(id: string, name: string, result: ToolResult): ToolResultEstimate {
     const message = {
       role: 'toolResult' as const,
       toolCallId: id,
@@ -160,12 +166,14 @@ export class ReviewerTokenAccounting {
       this.contextTokens +
       textTokens +
       Math.max(0, this.overhead + overhead - (this.measuredOverhead ?? 0));
-    if (commit) {
-      this.messageTokens += textTokens;
-      this.contextTokens += textTokens;
-      this.overhead += overhead;
-    }
-    return tokens;
+    return { tokens, textTokens, overhead };
+  }
+
+  commitToolResult({ textTokens, overhead }: ToolResultEstimate): number {
+    this.messageTokens += textTokens;
+    this.contextTokens += textTokens;
+    this.overhead += overhead;
+    return this.tokens;
   }
 }
 

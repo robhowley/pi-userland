@@ -800,6 +800,37 @@ test('Remembrancer recovery assembles tagged assets before smoke and publication
   const plan = planRecovery(tag, root, mock.run, () => {});
   assert.equal(plan.remembrancer_ref, commit);
   assert.equal(plan.releases[0].commit, commit);
+  assert.throws(
+    () =>
+      planRecovery(
+        tag,
+        root,
+        (file, args, cwd) => {
+          if (file === 'git' && args[0] === 'ls-tree') throw Error('git probe failed');
+          return mock.run(file, args, cwd);
+        },
+        () => {},
+      ),
+    /git probe failed/,
+  );
+  const unavailable = mockCommands(root, {
+    view: () => {
+      throw Error('registry unavailable');
+    },
+  });
+  const unavailablePlan = planRecovery(tag, root, unavailable.run, (value) =>
+    unavailable.logs.push(value),
+  );
+  assert.equal(unavailablePlan.remembrancer_ref, '');
+  assert.equal(unavailable.recover(unavailablePlan.releases), 1);
+  assert.match(unavailable.logs.join('\n'), /registry unavailable/);
+  assert.ok(
+    unavailable.calls.every(
+      (call) =>
+        (call.file === 'git' && ['rev-parse', 'show'].includes(call.args[0])) ||
+        (call.file === 'npm' && call.args[0] === 'view'),
+    ),
+  );
   // Selection has finished, so even a moved tag must not change checkout or artifact refs.
   git('tag', '-f', tag);
   const assertAssets = (cwd) => {

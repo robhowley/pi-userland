@@ -13,6 +13,16 @@ export type NativeSessionResult =
       error: { message: string; category?: InvalidSessionCategory; code?: string };
     };
 
+export const NATIVE_READER_UNAVAILABLE_DIAGNOSTIC =
+  'Remembrancer native session reader is unavailable. Install the pi-remembrancer package with its native addon, or run npm run build:native in the pi-remembrancer package directory, then restart Pi.';
+
+export class NativeReaderUnavailableError extends Error {
+  constructor(cause: unknown) {
+    super(NATIVE_READER_UNAVAILABLE_DIAGNOSTIC, { cause });
+    this.name = 'NativeReaderUnavailableError';
+  }
+}
+
 const loadAddon = createRequire(import.meta.url);
 let native: NativeReader | undefined;
 
@@ -29,11 +39,7 @@ function reader(): NativeReader {
       throw new Error('Native addon does not expose readSession');
     native = loaded as NativeReader;
   } catch (cause) {
-    throw new Error(
-      `Remembrancer native session reader is unavailable for ${target}. ` +
-        'Run npm run build:native in the pi-remembrancer package directory, then restart Pi.',
-      { cause },
-    );
+    throw new NativeReaderUnavailableError(cause);
   }
   return native;
 }

@@ -1,5 +1,9 @@
 import { resolve } from 'node:path';
-import { readNativeSession } from './native-reader.js';
+import {
+  NativeReaderUnavailableError,
+  NATIVE_READER_UNAVAILABLE_DIAGNOSTIC,
+  readNativeSession,
+} from './native-reader.js';
 import { createWarning, type WarningRecord } from './warnings.js';
 
 export type Tip = { file: string; sessionId: string; entryId: string };
@@ -466,6 +470,7 @@ const version = (item: Evidence) => JSON.stringify([item.entryId, item.editId]);
 type HistoricalFailureCategory =
   | InvalidSessionCategory
   | 'snapshot-unavailable'
+  | 'native-reader-unavailable'
   | 'live-proof-unavailable'
   | 'checkpoint-unavailable'
   | 'invalid-checkpoint-date'
@@ -582,6 +587,14 @@ export function prepareHistoricalReview(
     }
     return { diagnostic: null, review };
   } catch (error) {
+    if (error instanceof NativeReaderUnavailableError) {
+      return {
+        review: null,
+        category: 'native-reader-unavailable',
+        diagnostic: NATIVE_READER_UNAVAILABLE_DIAGNOSTIC,
+        retryEligible: false,
+      };
+    }
     // Invalid input, limits and unknown failures require deliberate retry.
     // Only recognized temporary filesystem interruptions can recover automatically.
     const code = (error as NodeJS.ErrnoException | null)?.code;

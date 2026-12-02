@@ -180,24 +180,26 @@ export function planRecovery(input, root, run = command, log = console.log) {
   const remembrancer = releases.find((r) => r.packagePath === 'packages/pi-remembrancer');
   let remembrancer_ref = '';
   if (remembrancer) {
+    let eligible = false;
     try {
-      if (
-        !recoveryStatus(remembrancer, root, run) &&
-        run(
-          'git',
-          [
-            'ls-tree',
-            '--name-only',
-            remembrancer.commit,
-            `${remembrancer.packagePath}/scripts/verify-native.mjs`,
-          ],
-          root,
-        )
-      )
-        remembrancer_ref = remembrancer.commit;
+      eligible = !recoveryStatus(remembrancer, root, run);
     } catch (error) {
       log(`${remembrancer.tag}: FAILED (${error.message})`);
     }
+    if (
+      eligible &&
+      run(
+        'git',
+        [
+          'ls-tree',
+          '--name-only',
+          remembrancer.commit,
+          `${remembrancer.packagePath}/scripts/verify-native.mjs`,
+        ],
+        root,
+      )
+    )
+      remembrancer_ref = remembrancer.commit;
   }
   const refs = { native_ref: '', junction_ref: '' };
   for (const [component, output, script] of [

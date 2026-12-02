@@ -214,8 +214,8 @@ async function runIsolatedReviewer(
               trace.write(stage, { toolCallId: id, toolName: tool.name, result });
               if (result.content.some((item) => item.type !== 'text'))
                 throw new Error('Reviewer tools must return text-only results');
-              const totalTokens = accounting.toolResult(id, tool.name, result);
-              const tokens = totalTokens - retainedTokens;
+              const estimate = accounting.toolResult(id, tool.name, result);
+              const tokens = estimate.tokens - retainedTokens;
               trace.check(
                 stage,
                 `tool result (${tool.name})`,
@@ -224,7 +224,7 @@ async function runIsolatedReviewer(
                 budget.maxInputTokens,
               );
               assertReviewerFits(budget, retainedTokens + tokens, `tool result (${tool.name})`);
-              return tokens;
+              return estimate;
             };
             const result = await tool.execute(
               id,
@@ -245,11 +245,11 @@ async function runIsolatedReviewer(
               ctx,
             );
             if (runError) throw runError;
-            checkResult(result, 'tool-result');
+            const estimate = checkResult(result, 'tool-result');
             if ('isError' in result && result.isError)
               throw new Error(`Reviewer tool failed (${tool.name})`);
-            retainedTokens = accounting.toolResult(id, tool.name, result, true);
             signal?.throwIfAborted();
+            retainedTokens = accounting.commitToolResult(estimate);
             acceptToolResult?.(result);
             return result;
           } catch (error) {

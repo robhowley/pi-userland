@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -19,7 +20,7 @@ import test from 'node:test';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 function fixture(t) {
-  const directory = mkdtempSync(path.join(tmpdir(), 'remembrancer-native-build-'));
+  const directory = realpathSync(mkdtempSync(path.join(tmpdir(), 'remembrancer-native-build-')));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   return directory;
 }
@@ -57,7 +58,7 @@ test('explicit-target builds reject a wrong toolchain before invoking cargo', (t
   }
 });
 
-test('source, recipe and binary edits invalidate a native artifact', (t) => {
+test('rebuild replaces a malformed manifest and source, recipe and binary edits invalidate it', (t) => {
   const directory = fixture(t);
   cpSync(path.join(root, 'native/session-reader'), path.join(directory, 'native/session-reader'), {
     recursive: true,
@@ -71,21 +72,56 @@ test('source, recipe and binary edits invalidate a native artifact', (t) => {
   mkdirSync(path.join(directory, 'native', platform), { recursive: true });
   const binary = Buffer.from('fixture addon');
   const binaryPath = path.join(directory, 'native', platform, 'session-reader.node');
-  writeFileSync(binaryPath, binary);
+  const manifestFile = path.join(directory, 'native', platform, 'build.json');
+  writeFileSync(manifestFile, '{broken JSON');
+  const target = platform === 'linux-x64' ? 'x86_64-unknown-linux-gnu' : 'aarch64-apple-darwin';
+  const targetDirectory = path.join(directory, 'target');
+  const releaseDirectory = path.join(targetDirectory, target, 'release');
+  mkdirSync(releaseDirectory, { recursive: true });
   writeFileSync(
-    path.join(directory, 'native', platform, 'build.json'),
-    JSON.stringify({
-      schemaVersion: 1,
-      napiVersion: 9,
-      builds: {
-        [platform]: {
-          file: `native/${platform}/session-reader.node`,
-          sha256: createHash('sha256').update(binary).digest('hex'),
-          sourceSha256: sourceDigest(directory),
-        },
-      },
-    }),
+    path.join(releaseDirectory, `libsession_reader.${platform === 'linux-x64' ? 'so' : 'dylib'}`),
+    binary,
   );
+  const rustc = path.join(directory, 'rustc');
+  writeFileSync(
+    rustc,
+    `#!${process.execPath}\nprocess.stdout.write('release: 1.94.0\\ncommit-hash: 4a4ef493e3a1488c6e321570238084b38948f6db\\n');\n`,
+  );
+  chmodSync(rustc, 0o755);
+  const cargo = path.join(directory, 'cargo');
+  const metadata = {
+    target_directory: targetDirectory,
+    packages: [
+      {
+        manifest_path: path.join(directory, 'native/session-reader/Cargo.toml'),
+        targets: [{ name: 'session_reader', kind: ['cdylib'] }],
+      },
+    ],
+  };
+  writeFileSync(
+    cargo,
+    `#!${process.execPath}\nif (process.argv[2] === 'metadata') process.stdout.write(${JSON.stringify(JSON.stringify(metadata))});\n`,
+  );
+  chmodSync(cargo, 0o755);
+  const result = spawnSync(
+    process.execPath,
+    [path.join(directory, 'scripts/build-native.mjs'), '--target', target],
+    { encoding: 'utf8', env: { ...process.env, RUSTC: rustc, CARGO: cargo } },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(readFileSync(manifestFile, 'utf8')), {
+    schemaVersion: 1,
+    napiVersion: 9,
+    builds: {
+      [platform]: {
+        file: `native/${platform}/session-reader.node`,
+        target,
+        sha256: createHash('sha256').update(binary).digest('hex'),
+        sourceSha256: sourceDigest(directory),
+      },
+    },
+  });
+  assert.deepEqual(readFileSync(binaryPath), binary);
   verifyNative([platform], directory);
   for (const name of [
     'scripts/build-native.mjs',

@@ -3,6 +3,7 @@ import { appendFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CheckpointStore } from './checkpoints.js';
+import { NATIVE_READER_UNAVAILABLE_DIAGNOSTIC } from './native-reader.js';
 import {
   CaptureWorkerOwnership,
   CapturePreparationError,
@@ -315,7 +316,10 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
         // Classified preparation failures have already persisted and abandoned.
         const diagnostic =
           error instanceof CapturePreparationError
-            ? new CaptureHandoffError(phase, error.category, id).message
+            ? new CaptureHandoffError(phase, error.category, id).message +
+              (error.category === 'native-reader-unavailable'
+                ? `; ${NATIVE_READER_UNAVAILABLE_DIAGNOSTIC}`
+                : '')
             : new CaptureHandoffError(phase, 'execution-failure', id, error).message;
         if (isActive(currentOwner, attempt)) {
           store.failCaptureJob(

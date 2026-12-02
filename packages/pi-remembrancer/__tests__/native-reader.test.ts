@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,6 +11,7 @@ import {
   type ReviewLimits,
 } from '../extensions/remembrancer/evidence.js';
 import { readSession as legacyReadSession } from './fixtures/legacy-session-reader.js';
+import { NATIVE_READER_UNAVAILABLE_DIAGNOSTIC } from '../extensions/remembrancer/native-reader.js';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const dirs: string[] = [];
@@ -526,15 +527,18 @@ describe('native session reader parity', () => {
 });
 
 describe('native asset loading', () => {
-  function relocated(includeAddon: boolean | 'incompatible' | 'exports') {
+  function relocated(includeAddon: boolean | 'incompatible' | 'exports', historical = false) {
     const dir = directory();
     const installed = join(dir, 'installed');
     const extension = join(installed, 'extensions', 'remembrancer');
     mkdirSync(extension, { recursive: true });
-    copyFileSync(
-      join(packageRoot, 'extensions/remembrancer/native-reader.ts'),
-      join(extension, 'native-reader.ts'),
-    );
+    for (const name of ['native-reader', 'evidence', 'warnings']) {
+      copyFileSync(
+        join(packageRoot, `extensions/remembrancer/${name}.ts`),
+        join(extension, `${name}.ts`),
+      );
+      symlinkSync(`${name}.ts`, join(extension, `${name}.js`));
+    }
     writeFileSync(join(installed, 'package.json'), '{"type":"module"}\n');
     if (includeAddon) {
       const native = join(installed, 'native', `${process.platform}-${process.arch}`);
@@ -560,12 +564,30 @@ describe('native asset loading', () => {
       `import { createRequire } from 'node:module';
 ${includeAddon === 'exports' ? "const require = createRequire(import.meta.url); require.extensions['.node'] = require.extensions['.js'];" : ''}
 const { readNativeSession } = await import(${JSON.stringify(pathToFileURL(join(extension, 'native-reader.ts')).href)});
-console.log(JSON.stringify(readNativeSession(${JSON.stringify(source)}, ${JSON.stringify(REVIEW_LIMITS)})));
+${
+  historical
+    ? `const { NativeReaderUnavailableError } = await import(${JSON.stringify(pathToFileURL(join(extension, 'native-reader.ts')).href)});
+const { prepareHistoricalReview } = await import(${JSON.stringify(pathToFileURL(join(extension, 'evidence.ts')).href)});
+let distinguished = false, hasCause = false;
+try { readNativeSession(${JSON.stringify(source)}, ${JSON.stringify(REVIEW_LIMITS)}); }
+catch (error) { distinguished = error instanceof NativeReaderUnavailableError; hasCause = error.cause instanceof Error; }
+console.log(JSON.stringify({ distinguished, hasCause, result: prepareHistoricalReview({ file: ${JSON.stringify(source)}, sessionId: 'session' }, ${JSON.stringify(source)}, []) }));`
+    : `console.log(JSON.stringify(readNativeSession(${JSON.stringify(source)}, ${JSON.stringify(REVIEW_LIMITS)})));`
+}
 `,
     );
     const cwd = join(dir, 'unrelated-cwd');
     mkdirSync(cwd);
-    return spawnSync(process.execPath, [runner], { cwd, encoding: 'utf8', timeout: 10_000 });
+    return spawnSync(
+      process.execPath,
+      [
+        ...(historical
+          ? ['--experimental-transform-types', '--disable-warning=ExperimentalWarning']
+          : []),
+        runner,
+      ],
+      { cwd, encoding: 'utf8', timeout: 10_000 },
+    );
   }
 
   it('loads the addon from a relocated installed package with an unrelated cwd', () => {
@@ -583,6 +605,25 @@ console.log(JSON.stringify(readNativeSession(${JSON.stringify(source)}, ${JSON.s
     expect(result.stderr).toContain('native session reader is unavailable');
     if (mode === 'exports') expect(result.stderr).toContain('does not expose readSession');
   });
+
+  it.each([false, 'incompatible', 'exports'] as const)(
+    'classifies %s addon failure during historical preparation without exposing its cause',
+    (mode) => {
+      const result = relocated(mode, true);
+      expect(result.status, result.stderr).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({
+        distinguished: true,
+        hasCause: true,
+        result: {
+          review: null,
+          category: 'native-reader-unavailable',
+          retryEligible: false,
+          diagnostic: NATIVE_READER_UNAVAILABLE_DIAGNOSTIC,
+        },
+      });
+      expect(result.stderr).toBe('');
+    },
+  );
 
   it('fails clearly when the installed addon is missing, without searching the checkout', () => {
     const result = relocated(false);

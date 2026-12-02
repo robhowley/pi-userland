@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -28,6 +29,7 @@ import {
 import type { EvidencePageEntry } from '../extensions/remembrancer/review-pages.js';
 import { writeCompletion } from './fixtures/openai-loopback.js';
 import * as reviewer from '../extensions/remembrancer/reviewer.js';
+import * as nativeReader from '../extensions/remembrancer/native-reader.js';
 import * as taskwarrior from '../extensions/remembrancer/taskwarrior.js';
 import * as handoffs from '../extensions/remembrancer/capture-handoff.js';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
@@ -1175,6 +1177,60 @@ describe.sequential('in-process drains', () => {
     expect(review).toHaveBeenCalledTimes(1);
     expect(existsSync(first.manifest.snapshot)).toBe(false);
   });
+
+  it.for(['snapshot', 'coverage'] as const)(
+    'keeps the safe native reader remedy in capture status and log after %s failure',
+    async (phase, { resources }) => {
+      const f = await fixture(resources);
+      const saved = await preserveHandoff(f.input);
+      if (phase === 'coverage') {
+        appendFileSync(
+          f.input.source.file,
+          record({
+            type: 'message',
+            id: 'later',
+            parentId: 'promise',
+            timestamp: '2026-11-16T00:01:00.000Z',
+            message: { role: 'user', content: 'Covered later' },
+          }),
+        );
+        const store = new CheckpointStore(f.database);
+        store.enroll('saved', f.input.source.file);
+        store.finish([{ ...f.input.source, entryId: 'later' }]);
+        store.close();
+      }
+      const original = nativeReader.readNativeSession;
+      const read = vi.spyOn(nativeReader, 'readNativeSession');
+      if (phase === 'coverage') read.mockImplementationOnce(original);
+      read.mockImplementation(() => {
+        const error = new nativeReader.NativeReaderUnavailableError(
+          Object.assign(Error('/private/credential-sentinel/addon.node'), { code: 'EAGAIN' }),
+        );
+        // Even mutated messages and codes must not escape the classification boundary.
+        error.message = 'credential-sentinel';
+        Object.assign(error, { code: 'EAGAIN' });
+        throw error;
+      });
+      const review = vi.fn(emptyReview);
+      await runCaptureWorker({ ...f, review });
+      const failed = job(f)!;
+      expect(failed).toMatchObject({
+        state: 'failed',
+        retryEligible: false,
+        diagnostic: nativeReader.NATIVE_READER_UNAVAILABLE_DIAGNOSTIC,
+      });
+      const log = readFileSync(f.database + '.capture.log', 'utf8');
+      expect(log).toContain('native-reader-unavailable');
+      expect(log).toContain(nativeReader.NATIVE_READER_UNAVAILABLE_DIAGNOSTIC);
+      expect(log).not.toContain('credential-sentinel');
+      expect(log).not.toContain('EAGAIN');
+      expect(read).toHaveBeenCalledTimes(phase === 'coverage' ? 2 : 1);
+      await runCaptureWorker({ ...f, review });
+      expect(job(f)).toEqual(failed);
+      expect(review).not.toHaveBeenCalled();
+      expect(existsSync(saved.manifest.snapshot)).toBe(true);
+    },
+  );
 
   it('persists immutable preparation failure once, retains evidence and blocks its successor', async ({
     resources,

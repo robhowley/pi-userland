@@ -1141,6 +1141,8 @@ describe('runReviewer', () => {
   it.each(['final', 'streamed', 'caught-streamed'])(
     'rejects an oversized %s tool result instead of truncating evidence',
     async (kind) => {
+      const commit = vi.spyOn(ReviewerTokenAccounting.prototype, 'commitToolResult');
+      const acceptToolResult = vi.fn();
       const large = { content: [{ type: 'text', text: '😀'.repeat(16_000) }], details: {} };
       const update = vi.fn();
       const tool = makeTool('lookup', {
@@ -1168,11 +1170,13 @@ describe('runReviewer', () => {
       });
       await expect(
         runReviewer({
-          ...input({ model: { ...model, contextWindow: 8192 }, tools: [tool] }),
+          ...input({ model: { ...model, contextWindow: 8192 }, tools: [tool], acceptToolResult }),
           instruction: 'Lookup this piece',
         }),
       ).rejects.toBeInstanceOf(ReviewerBudgetError);
       expect(update).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      expect(acceptToolResult).not.toHaveBeenCalled();
       expect(session.abort).toHaveBeenCalledOnce();
       expect(session.dispose).toHaveBeenCalledOnce();
       const { records } = debugTraces()[0]!;
@@ -1214,8 +1218,9 @@ describe('runReviewer', () => {
   );
 
   it.each(['error', 'nontext', 'oversized', 'cancelled'])(
-    'never acknowledges a rejected %s read',
+    'never commits or acknowledges a rejected %s read',
     async (kind) => {
+      const commit = vi.spyOn(ReviewerTokenAccounting.prototype, 'commitToolResult');
       const acceptToolResult = vi.fn();
       const controller = new AbortController();
       const result =
@@ -1254,13 +1259,18 @@ describe('runReviewer', () => {
           }),
         ),
       ).rejects.toThrow();
+      expect(commit).not.toHaveBeenCalled();
       expect(acceptToolResult).not.toHaveBeenCalled();
       expect(session.dispose).toHaveBeenCalledOnce();
     },
   );
 
-  it('acknowledges only the final complete read, never streamed preparation', async () => {
-    const acceptToolResult = vi.fn();
+  it('estimates each update and final result once and commits only the accepted final result', async () => {
+    const estimate = vi.spyOn(ReviewerTokenAccounting.prototype, 'toolResult');
+    const commit = vi.spyOn(ReviewerTokenAccounting.prototype, 'commitToolResult');
+    const acceptToolResult = vi.fn(() => {
+      expect(commit).toHaveBeenCalledOnce();
+    });
     const complete = {
       content: [{ type: 'text' as const, text: 'complete evidence' }],
       details: {},
@@ -1269,6 +1279,7 @@ describe('runReviewer', () => {
       execute: vi.fn(async (_id, _args, _signal, update) => {
         update({ content: [{ type: 'text', text: 'partial evidence' }], details: {} });
         expect(acceptToolResult).not.toHaveBeenCalled();
+        expect(commit).not.toHaveBeenCalled();
         return complete;
       }),
     });
@@ -1293,6 +1304,9 @@ describe('runReviewer', () => {
     await runReviewer(input({ tools: [tool], acceptToolResult }));
     expect(acceptToolResult).toHaveBeenCalledOnce();
     expect(acceptToolResult).toHaveBeenCalledWith(complete);
+    expect(estimate).toHaveBeenCalledTimes(2);
+    expect(estimate).toHaveBeenLastCalledWith('read', 'lookup', complete);
+    expect(commit).toHaveBeenCalledExactlyOnceWith(estimate.mock.results[1]!.value);
   });
 
   it('delivers the 2493-byte final task page after 26518 measured input tokens despite large replay JSON', async () => {
