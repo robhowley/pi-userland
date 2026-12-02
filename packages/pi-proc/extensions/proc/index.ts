@@ -121,9 +121,10 @@ function loadAgent(name: string, cwd: string): AgentConfig {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
       throw new Error(`Cannot inspect agent file ${path}: ${String(error)}`);
     }
-    // A found project entry is authoritative, even if invalid. No symlink escapes.
-    if (!file.isFile()) throw new Error(`Invalid agent file ${path}: expected a regular file`);
+    // A found project entry is authoritative, even if its symlink target is invalid.
     try {
+      if (file.isSymbolicLink()) file = statSync(path);
+      if (!file.isFile()) throw new Error('expected a regular file');
       const source = readFileSync(path, 'utf8');
       const normalized = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
       if (!/^---[ \t]*\n/.test(normalized) || !/\n---[ \t]*(?:\n|$)/.test(normalized.slice(4))) {

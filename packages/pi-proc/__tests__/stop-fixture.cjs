@@ -31,7 +31,8 @@ if (process.argv[2] === '--descendant') {
   const ready = setInterval(() => {
     if (child && !fs.existsSync(path + '.descendant.ready')) return;
     clearInterval(ready);
-    fs.writeFileSync(path + '.ready', JSON.stringify({ pid: process.pid, child: child?.pid }));
+    fs.writeFileSync(path + '.ready.tmp', JSON.stringify({ pid: process.pid, child: child?.pid }));
+    fs.renameSync(path + '.ready.tmp', path + '.ready');
   }, 10);
   setInterval(() => {
     if (fs.existsSync(path + '.release')) process.exit(0);
