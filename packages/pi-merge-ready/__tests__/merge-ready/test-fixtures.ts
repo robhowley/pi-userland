@@ -17,12 +17,11 @@ export type ExpectedExecCall = {
 };
 
 export const GH_PR_VIEW_JSON_FIELDS =
-  'number,title,url,state,isDraft,mergeable,mergeStateStatus,headRefName,headRepository,headRepositoryOwner,baseRefName,statusCheckRollup,reviews,reviewDecision,reviewRequests,author';
+  'number,title,url,state,isDraft,mergeable,mergeStateStatus,headRefName,headRepository,headRepositoryOwner,baseRefName,statusCheckRollup,reviews,reviewDecision,reviewRequests,author,headRefOid';
 
 export const PR_62_NO_REQUIRED_CHECKS_RESULT = {
   stdout: '',
-  stderr:
-    "no required checks reported on the 'fix/okf-search-native-integer-stale-epoch' branch\n",
+  stderr: "no required checks reported on the 'fix/okf-search-native-integer-stale-epoch' branch\n",
   exitCode: 1,
 } satisfies MergeReadyExecResult;
 
@@ -461,6 +460,84 @@ export function createConversationsSuccessCall(
   };
 }
 
+export function createNoRequiredCheckPolicyCall(
+  options: {
+    cwd?: string;
+    repositoryOwner?: string;
+    repositoryName?: string;
+    pullRequestNumber?: number;
+    headRefName?: string;
+    reportNames?: string[];
+  } = {},
+): ExpectedExecCall {
+  const nodes = (options.reportNames ?? ['unit']).map((name, index) => ({
+    id: `check-${index}`,
+    __typename: 'CheckRun',
+    name,
+  }));
+  return {
+    command: 'gh',
+    args: [
+      'api',
+      'graphql',
+      '-f',
+      expect.stringContaining('query=query MergeReadyRequiredCheckAbsence('),
+      '-F',
+      `owner=${options.repositoryOwner ?? 'robhowley'}`,
+      '-F',
+      `name=${options.repositoryName ?? 'pi-userland'}`,
+      '-F',
+      `number=${options.pullRequestNumber ?? 42}`,
+    ],
+    cwd: options.cwd ?? '/repo',
+    result: {
+      stdout: JSON.stringify({
+        data: {
+          repository: {
+            pullRequest: {
+              id: 'pr-id',
+              number: options.pullRequestNumber ?? 42,
+              state: 'OPEN',
+              headRefOid: 'a'.repeat(40),
+              headRefName: options.headRefName ?? 'feat/merge-ready',
+              baseRefOid: 'b'.repeat(40),
+              baseRefName: 'main',
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: 'a'.repeat(40),
+                      statusCheckRollup: {
+                        contexts: {
+                          nodes,
+                          totalCount: nodes.length,
+                          pageInfo: { hasNextPage: false, endCursor: null },
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+              potentialMergeCommit: { oid: 'c'.repeat(40), statusCheckRollup: null },
+              baseRef: {
+                id: 'ref-main',
+                name: 'main',
+                target: { oid: 'b'.repeat(40) },
+                branchProtectionRule: null,
+                rules: {
+                  nodes: [],
+                  totalCount: 0,
+                  pageInfo: { hasNextPage: false, endCursor: null },
+                },
+              },
+            },
+          },
+        },
+      }),
+    },
+  };
+}
+
 export function buildPullRequestPayload(overrides: Record<string, unknown> = {}) {
   return {
     number: 42,
@@ -471,6 +548,7 @@ export function buildPullRequestPayload(overrides: Record<string, unknown> = {})
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
     headRefName: 'feat/merge-ready',
+    headRefOid: 'a'.repeat(40),
     headRepository: {
       name: 'pi-userland',
     },

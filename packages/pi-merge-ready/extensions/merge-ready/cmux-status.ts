@@ -140,6 +140,8 @@ export function classifyMergeReadyAttention(status: MergeReadyStatus): MergeRead
     bucket = 'quiet_blocked';
   } else if (ids.has('no_pull_request') || ids.has('status_ambiguous')) {
     return { bucket: 'unknown' };
+  } else if (ids.has('ci_missing') && !ids.has('ci_running')) {
+    bucket = 'quiet_blocked';
   } else if (ids.has('ci_running') || ids.has('review_pending')) {
     bucket = 'waiting';
   } else {

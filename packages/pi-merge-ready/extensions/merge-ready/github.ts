@@ -29,7 +29,7 @@ export type MergeReadyGitHubAuthor = {
 };
 
 export type MergeReadyGitHubCheckSummary = {
-  state: MergeReadyChecksSignal;
+  state: Exclude<MergeReadyChecksSignal, 'missing'>;
   totalCount: number;
   passingCount: number;
   failingCount: number;
@@ -87,10 +87,12 @@ export type MergeReadyGitHubPullRequest = {
   title: string;
   url: string;
   headRefName: string;
+  headRefOid: string | null;
   baseRefName: string;
   headRepository: MergeReadyRepositoryIdentity | null;
   draft: MergeReadyBooleanSignal;
   mergeability: MergeReadyGitHubMergeability;
+  mergeStateStatus: string | null;
   checks: MergeReadyGitHubCheckSummary;
   reviews: MergeReadyGitHubReviewSummary;
   reviewDecision: MergeReadyGitHubReviewDecisionSignal;
@@ -170,6 +172,7 @@ export type MergeReadyGitHubRequiredCheck = {
 };
 
 export type MergeReadyGitHubRequiredChecks =
+  | { kind: 'no_reports'; checks: [] }
   | { kind: 'known'; checks: MergeReadyGitHubRequiredCheck[] }
   | { kind: 'partial'; checks: MergeReadyGitHubRequiredCheck[]; message: string }
   | { kind: 'unknown'; message: string };
@@ -183,7 +186,7 @@ type IssueContext = {
   stderr: string;
 };
 
-type CheckCategory = MergeReadyChecksSignal;
+type CheckCategory = Exclude<MergeReadyChecksSignal, 'missing'>;
 
 type NormalizedCheckEntry = {
   category: CheckCategory;
@@ -216,11 +219,12 @@ const GH_PR_VIEW_JSON_FIELDS = [
   'reviewDecision',
   'reviewRequests',
   'author',
+  'headRefOid',
 ] as const;
 
 const NO_PULL_REQUEST_RE =
   /no pull requests? found|no open pull requests? found|no pull requests? match/i;
-const NO_REQUIRED_CHECKS_RE = /\bno required checks reported\b/i;
+const NO_REQUIRED_CHECKS_RE = /^no (?:required )?checks reported on the '[^\r\n]+' branch$/;
 const TARGETED_PULL_REQUEST_NOT_FOUND_RE =
   /pull request not found|could not resolve to a pullrequest with the number of|no pull requests? found|no pull requests? match/i;
 const TARGETED_PULL_REQUEST_ACCESS_RE =
@@ -350,7 +354,7 @@ export async function fetchMergeReadyGitHubRequiredChecks(
     options.timeout,
   );
   if (isKnownEmptyRequiredChecksResult(result)) {
-    return { kind: 'known', checks: [] };
+    return { kind: 'no_reports', checks: [] };
   }
 
   const rows = parseRequiredChecksJson(result.stdout);
@@ -410,6 +414,7 @@ export async function fetchMergeReadyGitHubRequiredChecks(
     }
   }
 
+  if (result.ok && rows.length === 0) return { kind: 'no_reports', checks: [] };
   return hasIncompleteRow
     ? { kind: 'partial', checks, message: 'GitHub returned incomplete required check facts' }
     : { kind: 'known', checks };
@@ -423,8 +428,7 @@ function isKnownEmptyRequiredChecksResult(
     result.reason === 'non_zero_exit' &&
     result.exitCode === 1 &&
     result.stdout.trim().length === 0 &&
-    NO_REQUIRED_CHECKS_RE.test(result.stderr) &&
-    classifyGitHubCliFailureReason(result.stderr, result.stdout) === 'command'
+    NO_REQUIRED_CHECKS_RE.test(result.stderr.trim())
   );
 }
 
@@ -596,6 +600,7 @@ function normalizePullRequest(
     title,
     url,
     headRefName,
+    headRefOid: readOptionalString(value['headRefOid']),
     baseRefName,
     headRepository,
     draft: normalizeDraft(value['isDraft'], issueContext, issues),
@@ -605,6 +610,7 @@ function normalizePullRequest(
       issueContext,
       issues,
     ),
+    mergeStateStatus: readOptionalString(value['mergeStateStatus']),
     checks: normalizeChecks(value['statusCheckRollup'], issueContext, issues),
     reviews: normalizeReviews(value['reviews'], issueContext, issues),
     reviewDecision: normalizeReviewDecision(value['reviewDecision'], issueContext, issues),
@@ -756,6 +762,7 @@ function normalizeChecks(
     details: {
       failing: [],
       running: [],
+      missing: [],
       unknown: [],
     },
   };

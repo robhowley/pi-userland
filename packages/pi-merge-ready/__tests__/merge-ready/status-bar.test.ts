@@ -426,6 +426,7 @@ describe('merge-ready status bar', () => {
         mergeability: 'mergeable',
         checks: 'running',
         checkDetails: {
+          missing: [],
           failing: [],
           running: [{ label: 'ci / unit', status: 'running' }],
           unknown: [],
@@ -516,6 +517,7 @@ describe('merge-ready status bar', () => {
         mergeability: 'mergeable',
         checks: 'running',
         checkDetails: {
+          missing: [],
           failing: [],
           running: [{ label: 'ci / unit', status: 'running' }],
           unknown: [],

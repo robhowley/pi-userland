@@ -36,6 +36,7 @@ The Pi status bar shows the current branch PR number and its top readiness state
 ✅ #64 Ready
 👀 #64 Review pending
 ❌ #64 Checks failing
+📭 #64 Checks not reported
 🔄 #64 Out of date
 ❌ #64 💬 2 unresolved
 ❔ No PR
@@ -85,6 +86,8 @@ For GitHub PRs, cmux sends a notification when the current-branch PR has an acti
 | Waiting | Action required |
 | Blocked | Ready           |
 
+Missing reports alone are quietly blocked in cmux; missing reports alongside running checks remain waiting. They do not trigger an action-required notification.
+
 Action required means merge conflicts, an out-of-date branch, a generic merge block, failing checks, or changes requested. Each notification body starts with `owner/repo PR #N` so the PR remains identifiable in cmux's Notifications panel.
 
 ### `/merge-ready`
@@ -129,7 +132,17 @@ In the TUI, press `Ctrl-Shift-S` to stop it. In a headless SDK session, abort or
 
 - **Repair once:** queue one bounded agent repair attempt for `branch_out_of_date`, `merge_conflicts`, or `ci_failing`.
 - **Keep polling:** wait on `ci_running`, `review_pending`, or an open PR with no blockers.
-- **Stop and report:** stop for `changes_requested`, `unresolved_conversations`, `merge_blocked`, `draft`, `status_ambiguous`, `no_pull_request`, or a closed or merged PR.
+- **Stop and report:** stop for `ci_missing` alone, `changes_requested`, `unresolved_conversations`, `merge_blocked`, `draft`, `status_ambiguous`, `no_pull_request`, or a closed or merged PR.
+
+Missing required reports are named in `ci_missing.details`. They do not prove work is scheduled and never authorize repairs, reruns, or workflow/rule/token changes. Missing names remain visible when failing or running checks take display priority:
+
+| Check evidence    | State     | Badge                  | Watch behavior                                |
+| ----------------- | --------- | ---------------------- | --------------------------------------------- |
+| Missing only      | `blocked` | 📭 Checks not reported | Stop and report                               |
+| Running + missing | `pending` | ⏳ Checks running      | Continue polling; no missing-triggered repair |
+| Failing + missing | `blocked` | ❌ Checks failing      | Existing failing-check repair only            |
+
+Other blockers keep their existing behavior and priority.
 
 Current-branch repairs use the current checkout. They refuse to start with a dirty worktree.
 
@@ -308,8 +321,9 @@ If you publish the provider as a Pi package, include `@robhowley/pi-merge-ready`
 
 Check behavior differs by provider:
 
-- **Generic contract:** report checks as `passing`, `failing`, `running`, or `unknown`. Each host decides how to obtain that answer.
-- **Built-in GitHub provider:** query required checks. When GitHub reports no required checks, failed or unknown optional rollup checks do not block readiness. Running rollup checks keep the status pending.
+- **Generic contract:** report checks as `passing`, `failing`, `running`, `missing`, or `unknown`, with precedence `failing > running > missing > unknown > passing`. Each host decides how to obtain that answer.
+- **Check details:** when supplied, `checkDetails` must contain all four arrays: `failing`, `running`, `missing`, and `unknown`. Each row needs a nonempty `label` and its bucket's `status`. The `missing` signal requires nonempty named missing details. `passing` with missing details is rejected. Keep missing evidence beside aggregate failing/running signals, not as synthetic observed runs. This contract replaces the previous shape without a compatibility mode.
+- **Built-in GitHub provider:** query required reports and, when needed, applicable requirements and raw report names on the head and test-merge commits. Complete evidence that a required name is absent from both yields `missing`; a present name alone does not prove passing. Inaccessible or incomplete evidence remains uncertain. Empty required CLI reports become no unmet check requirement only with complete evidence of no requirements. Optional failed/unknown checks do not block readiness; running rollup checks remain pending.
 
 #### Result kinds
 
@@ -377,6 +391,7 @@ After a successful launch, it opens a browser when possible and reports a token-
 | `changes_requested`        | A reviewer requested changes.                       |
 | `unresolved_conversations` | Required review conversations remain open.          |
 | `ci_running`               | Checks are still running.                           |
+| `ci_missing`               | Named required checks have not reported.            |
 | `review_pending`           | Required review is still pending.                   |
 
 ## License

@@ -115,6 +115,7 @@ const BADGE_LEVEL_BY_ID = {
   changes_requested: 'error',
   unresolved_conversations: 'error',
   ci_running: 'warning',
+  ci_missing: 'warning',
   review_pending: 'warning',
   ready: 'info',
   merged: 'info',
@@ -578,6 +579,10 @@ function formatOpenItemDetailStatus(
 
   if (status === 'running') {
     return '⏳';
+  }
+
+  if (status === 'missing') {
+    return '📭';
   }
 
   return '❔';

@@ -12,6 +12,10 @@ import {
   type MergeReadyGitHubRequiredChecks,
   type MergeReadyGitHubReviewDecisionSignal,
 } from './github.js';
+import {
+  fetchGitHubRequiredCheckAbsence,
+  type GitHubRequiredCheckAbsence,
+} from './github-required-checks.js';
 import type {
   MergeReadyProviderEvidence,
   MergeReadyProviderReadInput,
@@ -53,6 +57,7 @@ async function readGitHubProvider(
   exec: MergeReadyExec,
   input: MergeReadyProviderReadInput,
 ): Promise<MergeReadyProviderReadResult> {
+  const deadline = Date.now() + input.timeoutMs;
   const pullRequestFacts = await fetchMergeReadyGitHubPullRequestFacts({
     exec,
     ...withOptionalCwd(input.cwd),
@@ -93,15 +98,28 @@ async function readGitHubProvider(
     timeout: input.timeoutMs,
     ...(input.mode === 'url' ? { target: { mode: 'url', ...input.target } } : {}),
   });
-  const checkSignals = normalizeRequiredCheckSignals(
-    requiredChecks,
-    pullRequestFacts.pullRequest.checks,
-  );
+  const repository = input.mode === 'url' ? input.target : input.repository;
+  const githubPr = pullRequestFacts.pullRequest;
+  const absence =
+    requiredChecks.kind === 'no_reports' || githubPr.mergeStateStatus === 'BLOCKED'
+      ? await fetchGitHubRequiredCheckAbsence({
+          exec,
+          owner: repository.owner,
+          repo: repository.repo,
+          number: pullRequest.number,
+          headRefOid: githubPr.headRefOid,
+          headRefName: githubPr.headRefName,
+          baseRefName: githubPr.baseRefName,
+          ...withOptionalCwd(input.cwd),
+          timeout: Math.max(0, deadline - Date.now()),
+        })
+      : undefined;
+  const checkSignals = normalizeRequiredCheckSignals(requiredChecks, githubPr.checks, absence);
   const pullRequestIssues =
-    requiredChecks.kind === 'known' && checkSignals.checks !== 'unknown'
+    (requiredChecks.kind === 'known' || requiredChecks.kind === 'no_reports') &&
+    checkSignals.checks !== 'unknown'
       ? pullRequestFacts.issues.filter((issue) => !issue.field?.startsWith('statusCheckRollup'))
       : pullRequestFacts.issues;
-  const repository = input.mode === 'url' ? input.target : input.repository;
   const conversations = await fetchMergeReadyPullRequestConversations({
     exec,
     repositoryOwner: repository.owner,
@@ -112,7 +130,17 @@ async function readGitHubProvider(
   });
   const issues = [
     ...pullRequestIssues.map((issue) => issue.message),
-    ...(requiredChecks.kind === 'known' ? [] : [requiredChecks.message]),
+    ...(requiredChecks.kind === 'known' || requiredChecks.kind === 'no_reports'
+      ? []
+      : [requiredChecks.message]),
+    ...(absence?.kind === 'unknown' ? [absence.message] : []),
+    ...(requiredChecks.kind === 'no_reports' &&
+    absence?.kind === 'known' &&
+    absence.requirements.length > absence.missing.length
+      ? [
+          'Required check names were reported, but GitHub CLI did not determine their required results',
+        ]
+      : []),
     ...conversationIssueMessages(conversations),
   ];
 
@@ -177,11 +205,20 @@ function createTerminalSignals(pullRequest: MergeReadyGitHubPullRequest): MergeR
 function normalizeRequiredCheckSignals(
   requiredChecks: MergeReadyGitHubRequiredChecks,
   rollupChecks: MergeReadyGitHubPullRequest['checks'],
+  absence: GitHubRequiredCheckAbsence | undefined,
 ): Pick<MergeReadySignals, 'checks' | 'checkDetails'> {
-  if (requiredChecks.kind === 'unknown') return { checks: 'unknown' };
-
-  const checkDetails: MergeReadyCheckDetails = { failing: [], running: [], unknown: [] };
-  for (const check of requiredChecks.checks) {
+  const checkDetails: MergeReadyCheckDetails = {
+    failing: [],
+    running: [],
+    missing: [],
+    unknown: [],
+  };
+  if (absence?.kind === 'known') {
+    for (const name of new Set(absence.missing.map((check) => check.name))) {
+      checkDetails.missing.push({ label: name, status: 'missing' });
+    }
+  }
+  for (const check of requiredChecks.kind === 'unknown' ? [] : requiredChecks.checks) {
     if (check.status === 'passed') continue;
 
     const status = check.status === 'failed' ? 'failing' : check.status;
@@ -194,18 +231,26 @@ function normalizeRequiredCheckSignals(
 
   if (checkDetails.failing.length > 0) return { checks: 'failing', checkDetails };
   if (checkDetails.running.length > 0) return { checks: 'running', checkDetails };
-  if (requiredChecks.kind === 'partial' || checkDetails.unknown.length > 0) {
-    return { checks: 'unknown', checkDetails };
+  // Preserve the existing optional-running fallback, but never use it to hide unreadable policy.
+  if (
+    rollupChecks.runningCount > 0 &&
+    absence?.kind !== 'unknown' &&
+    (requiredChecks.kind === 'known' ||
+      (requiredChecks.kind === 'no_reports' && absence?.kind === 'known'))
+  ) {
+    checkDetails.running = rollupChecks.details.running;
+    return { checks: 'running', checkDetails };
   }
-  if (rollupChecks.runningCount > 0) {
-    return {
-      checks: 'running',
-      checkDetails: {
-        failing: [],
-        running: rollupChecks.details.running,
-        unknown: [],
-      },
-    };
+  if (checkDetails.missing.length > 0) return { checks: 'missing', checkDetails };
+  if (
+    requiredChecks.kind === 'unknown' ||
+    requiredChecks.kind === 'partial' ||
+    checkDetails.unknown.length > 0 ||
+    absence?.kind === 'unknown' ||
+    (requiredChecks.kind === 'no_reports' &&
+      (absence?.kind !== 'known' || absence.requirements.length > 0))
+  ) {
+    return { checks: 'unknown', checkDetails };
   }
   return { checks: 'passing' };
 }

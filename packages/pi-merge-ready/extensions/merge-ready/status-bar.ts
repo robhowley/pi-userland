@@ -143,6 +143,7 @@ const BADGE_TEXT_BY_ID = {
   changes_requested: 'Changes requested',
   unresolved_conversations: 'Conversations open',
   ci_running: 'Checks running',
+  ci_missing: 'Checks not reported',
   review_pending: 'Review pending',
   ready: 'Ready',
   merged: 'Merged',

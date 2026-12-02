@@ -18,6 +18,7 @@ import {
   createConversationsSuccessCall,
   createFakeExec,
   createGitDiscoveryCalls,
+  createNoRequiredCheckPolicyCall,
   createPullRequestViewFailureCall,
   createPullRequestViewSuccessCall,
   createRequiredChecksCall,
@@ -300,6 +301,7 @@ const blockerFixtures: BlockerFixture[] = [
       mergeability: 'mergeable',
       checks: 'failing',
       checkDetails: {
+        missing: [],
         failing: [{ label: 'required / unit', status: 'failing' }],
         running: [],
         unknown: [],
@@ -332,6 +334,7 @@ const blockerFixtures: BlockerFixture[] = [
       mergeability: 'mergeable',
       checks: 'running',
       checkDetails: {
+        missing: [],
         failing: [],
         running: [{ label: 'required / unit', status: 'running' }],
         unknown: [],
@@ -511,6 +514,12 @@ describe('getMergeReadyStatus', () => {
           },
         },
       ),
+      createNoRequiredCheckPolicyCall({
+        repositoryOwner: 'shopify',
+        repositoryName: 'pi',
+        pullRequestNumber: 64,
+        headRefName: 'feat/explicit-pr-url',
+      }),
       createConversationsSuccessCall(buildConversationsPayload(), {
         cwd: '/repo',
         timeout: 5_000,
@@ -671,6 +680,7 @@ describe('getMergeReadyStatus', () => {
         mergeability: 'conflicting',
         checks: 'failing',
         checkDetails: {
+          missing: [],
           failing: [
             {
               label: 'ci / unit',
@@ -1046,6 +1056,9 @@ describe('getMergeReadyStatus', () => {
         createPullRequestViewSuccessCall(buildPullRequestPayload(fixture.prOverrides), {
           requiredChecks: fixture.requiredChecks,
         }),
+        ...(fixture.prOverrides['mergeStateStatus'] === 'BLOCKED'
+          ? [createNoRequiredCheckPolicyCall()]
+          : []),
         createConversationsSuccessCall(buildConversationsPayload()),
       ]);
 
@@ -1082,6 +1095,7 @@ describe('getMergeReadyStatus', () => {
         }),
         { requiredChecksResult: PR_62_NO_REQUIRED_CHECKS_RESULT },
       ),
+      createNoRequiredCheckPolicyCall({ reportNames: ['preview'] }),
       createConversationsSuccessCall(buildConversationsPayload()),
     ]);
 
@@ -1112,6 +1126,11 @@ describe('getMergeReadyStatus', () => {
         }),
         { requiredChecksResult: PR_62_NO_REQUIRED_CHECKS_RESULT },
       ),
+      createNoRequiredCheckPolicyCall({
+        pullRequestNumber: 62,
+        headRefName: branch,
+        reportNames: ['unit', 'lint', 'integration'],
+      }),
       createConversationsSuccessCall(buildConversationsPayload(), {
         pullRequestNumber: 62,
       }),
@@ -1547,6 +1566,7 @@ describe('getMergeReadyStatus', () => {
           mergeStateStatus: 'BLOCKED',
         }),
       ),
+      createNoRequiredCheckPolicyCall(),
       createConversationsSuccessCall(
         buildConversationsPayload({
           reviewThreads: {

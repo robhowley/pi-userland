@@ -54,6 +54,7 @@ export const MERGE_READY_WATCH_WAIT_OPEN_ITEM_IDS = [
 ] as const satisfies ReadonlyArray<MergeReadyOpenItemId>;
 
 export const MERGE_READY_WATCH_STOP_OPEN_ITEM_IDS = [
+  'ci_missing',
   'no_pull_request',
   'status_ambiguous',
   'draft',
@@ -155,6 +156,7 @@ export type MergeReadyWatchShortcutAPI = {
 };
 
 export type MergeReadyWatchStopReason =
+  | 'ci_missing'
   | 'no_pull_request'
   | 'status_ambiguous'
   | 'terminal_pull_request'
@@ -591,8 +593,15 @@ export function parseMergeReadyWatchIntervalSeconds(
 export function classifyMergeReadyWatchStatus(
   status: Pick<MergeReadyStatus, 'openItems' | 'pr' | 'state'>,
 ): MergeReadyWatchClassification {
-  const stopItemsFromStatus = status.openItems.filter((openItem) =>
-    STOP_OPEN_ITEM_ID_SET.has(openItem.id),
+  // Missing reports do not imply scheduled work or authorize repairs. Existing
+  // running checks and repairable items can still proceed alongside them.
+  const canProceedWithMissing = status.openItems.some(
+    (item) => item.id === 'ci_running' || REPAIR_OPEN_ITEM_ID_SET.has(item.id),
+  );
+  const stopItemsFromStatus = status.openItems.filter(
+    (openItem) =>
+      STOP_OPEN_ITEM_ID_SET.has(openItem.id) &&
+      !(openItem.id === 'ci_missing' && canProceedWithMissing),
   );
 
   if (
@@ -683,7 +692,10 @@ export function classifyMergeReadyWatchStatus(
     };
   }
 
-  if (status.openItems.length > 0 && waitItems.length === status.openItems.length) {
+  if (
+    waitItems.length > 0 &&
+    status.openItems.every((item) => WAIT_OPEN_ITEM_ID_SET.has(item.id) || item.id === 'ci_missing')
+  ) {
     return {
       actionability: 'wait',
       reason: 'wait_only_open_items',
@@ -1434,6 +1446,7 @@ export function createMergeReadyWatchRepairPrompt(
       "Use the snapshot's pr.headRepository and pr.headRefName to identify the editable head. If the head repository or branch is missing or cannot be fetched, stop and report the ambiguity.",
       '',
       'Work only from the openItems returned by merge_ready_status. Do not invent additional blockers. Treat openItems[].details[] as supporting provenance only.',
+      'Missing reports (ci_missing) do not authorize repairs, reruns, or workflow/rule/token changes.',
       ...guidanceSection,
       'Current snapshot:',
       snapshot,
@@ -1453,6 +1466,7 @@ export function createMergeReadyWatchRepairPrompt(
     'If your environment supports isolated worker/session/agent contexts, prefer using one for this bounded repair and return only a compact result to this coordinating watch turn. Do not assume any specific subagent framework.',
     '',
     'Work only from the openItems returned by merge_ready_status. Do not invent additional blockers. Treat openItems[].details[] as supporting provenance only.',
+    'Missing reports (ci_missing) do not authorize repairs, reruns, or workflow/rule/token changes.',
     ...guidanceSection,
     'Current snapshot:',
     snapshot,
@@ -1568,6 +1582,10 @@ function resolveMergeReadyWatchStopOutcome(
 function createMergeReadyWatchStopOutcomeFromOpenItem(
   openItem: MergeReadyOpenItem,
 ): MergeReadyResolvedStopOutcome {
+  if (openItem.id === 'ci_missing') {
+    return { reason: 'ci_missing', message: openItem.summary, level: 'warning' };
+  }
+
   if (openItem.id === 'status_ambiguous') {
     return { reason: 'status_ambiguous', message: openItem.summary, level: 'warning' };
   }
