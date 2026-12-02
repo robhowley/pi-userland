@@ -6,6 +6,7 @@ pub mod lifecycle_protocol;
 pub mod presentation;
 pub mod presentation_protocol;
 pub mod process;
+pub mod producer_status;
 pub mod runtime;
 pub mod runtime_state;
 pub mod storage;

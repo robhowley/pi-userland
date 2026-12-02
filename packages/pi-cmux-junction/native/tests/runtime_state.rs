@@ -1,7 +1,10 @@
 //! Runtime-level behavior without sockets: the same actor drives the Unix server.
 use junction_coordinator::{
-    args::Args, commands::CommandResult, framing::Protocol, process::Probe,
-    runtime_state::RuntimeState,
+    args::Args,
+    commands::CommandResult,
+    framing::Protocol,
+    process::Probe,
+    runtime_state::{RuntimeCommand, RuntimeState},
 };
 use serde_json::{json, Value};
 
@@ -47,6 +50,7 @@ struct Harness {
     now: f64,
     committed: Vec<Value>,
     fail_persistence: bool,
+    active: Option<RuntimeCommand>,
 }
 impl Harness {
     fn new() -> Self {
@@ -62,6 +66,7 @@ impl Harness {
             now: NOW,
             committed: Vec::new(),
             fail_persistence: false,
+            active: None,
         }
     }
     fn message(&mut self, message: &Value, socket: &str) -> Option<Value> {
@@ -104,8 +109,14 @@ impl Harness {
     fn next(&mut self, verb: &str) -> Vec<String> {
         self.collect();
         let command = self.state.next_command().expect("expected queued command");
-        assert!(command.iter().any(|arg| arg == verb), "{command:?}");
-        command
+        assert!(
+            command.args.iter().any(|arg| arg == verb),
+            "{:?}",
+            command.args
+        );
+        let args = command.args.clone();
+        self.active = Some(command);
+        args
     }
     fn no_command(&mut self) {
         self.collect();
@@ -114,11 +125,14 @@ impl Harness {
     fn finish(&mut self, ok: bool) {
         let committed = &mut self.committed;
         self.state.completed(
-            CommandResult {
-                ok,
-                outcome: if ok { "delivered" } else { "exit-failed" },
-                stdout: Vec::new(),
-            },
+            self.active
+                .take()
+                .expect("running command")
+                .complete(CommandResult {
+                    ok,
+                    outcome: if ok { "delivered" } else { "exit-failed" },
+                    stdout: b"OK\n".to_vec(),
+                }),
             self.now,
             &mut |ledger| {
                 committed.push(ledger.clone());
@@ -303,7 +317,7 @@ fn shutdown_settles_queued_status_without_recording_an_unexecuted_write() {
 }
 
 #[test]
-fn producer_input_is_stored_and_acknowledged_without_cmux_commands_or_ledger_writes() {
+fn producer_input_is_acknowledged_and_published_without_ledger_writes() {
     let mut h = Harness::new();
     h.fail_persistence = true;
     let ack = h.accepted(&presentation("snapshot", false), "presentation");
@@ -315,8 +329,13 @@ fn producer_input_is_stored_and_acknowledged_without_cmux_commands_or_ledger_wri
     );
     assert!(h.committed.is_empty());
     assert!(!h.can_stop());
-    h.no_command();
+    let command = h.next("set-status");
+    assert_eq!(command[4], "Producer: Item: Passed");
+    assert!(command[3].starts_with("pi-junction-producer-v1-"));
     assert!(h.committed.is_empty());
+    h.finish(false);
+    assert!(h.committed.is_empty());
+    assert_eq!(h.state.next_deadline(), NOW + 500.0);
 }
 
 #[test]
@@ -341,6 +360,9 @@ fn producer_owner_keeps_coordinator_alive_after_lifecycle_clear() {
         h.state.acknowledged("presentation");
         h.accepted(&lifecycle("snapshot"), "lifecycle");
         h.status("set-status", true);
+        if !empty {
+            h.status("set-status", true);
+        }
         h.accepted(&lifecycle("goodbye"), "lifecycle");
         h.tick(5_000.0);
         h.status("clear-status", true);
@@ -348,22 +370,45 @@ fn producer_owner_keeps_coordinator_alive_after_lifecycle_clear() {
         assert!(!h.can_stop());
         h.accepted(&presentation("goodbye", empty), "presentation");
         h.state.acknowledged("presentation");
+        if !empty {
+            h.status("clear-status", true);
+        }
         h.no_command();
         assert!(h.can_stop());
     }
 }
 
 #[test]
-fn producer_disconnect_retires_at_grace_without_output_or_source_leaks() {
+fn producer_disconnect_retires_at_grace_and_clears_output() {
     let mut h = Harness::new();
     h.accepted(&presentation("snapshot", false), "presentation");
+    h.status("set-status", true);
     h.close_presentation();
     h.tick(4_999.0);
     assert!(!h.can_stop());
     h.tick(1.0);
     assert!(h.state.presentation.is_quiescent());
+    h.status("clear-status", true);
     h.no_command();
     assert!(h.can_stop());
+    assert!(h.committed.is_empty());
+}
+
+#[test]
+fn failed_producer_clear_does_not_prevent_ownerless_bounded_cleanup() {
+    let mut h = Harness::new();
+    h.accepted(&presentation("snapshot", false), "presentation");
+    h.state.acknowledged("presentation");
+    let key = h.next("set-status")[3].clone();
+    h.finish(true);
+    h.accepted(&presentation("goodbye", true), "presentation");
+    assert!(!h.can_stop());
+    h.state.acknowledged("presentation");
+    h.next("clear-status");
+    assert!(!h.can_stop());
+    h.finish(false);
+    assert!(h.can_stop());
+    assert_eq!(h.state.cleanup_commands()[0][3], key);
     assert!(h.committed.is_empty());
 }
 
@@ -372,9 +417,11 @@ fn connected_producer_expiry_releases_the_coordinator() {
     let mut h = Harness::new();
     h.accepted(&presentation("snapshot", false), "presentation");
     h.state.acknowledged("presentation");
+    h.status("set-status", true);
     h.tick(30_000.0);
     assert!(!h.can_stop());
     h.tick(30_000.0);
+    h.status("clear-status", true);
     h.no_command();
     assert!(h.can_stop());
     assert!(h.state.lifecycle.ledger()["owners"]
@@ -385,7 +432,7 @@ fn connected_producer_expiry_releases_the_coordinator() {
 }
 
 #[test]
-fn shutdown_retires_producer_state_and_pending_ack_without_output() {
+fn shutdown_retires_unattempted_producer_state_and_pending_ack_without_output() {
     let mut h = Harness::new();
     h.accepted(&presentation("snapshot", false), "presentation");
     h.shutdown();
@@ -396,4 +443,154 @@ fn shutdown_retires_producer_state_and_pending_ack_without_output() {
     h.no_command();
     assert!(h.committed.is_empty());
     assert!(!h.can_stop());
+}
+
+#[test]
+fn lifecycle_completion_keeps_process_success_semantics_without_producer_ok_stdout() {
+    let mut h = Harness::new();
+    h.accepted(&lifecycle("snapshot"), "lifecycle");
+    h.next("set-status");
+    let completion = h.active.take().unwrap().complete(CommandResult {
+        ok: true,
+        outcome: "delivered",
+        stdout: Vec::new(),
+    });
+    h.state.completed(completion, h.now, &mut |_| Ok(()));
+    assert_eq!(h.state.lifecycle.ledger()["applied"]["state"], "idle");
+    h.no_command();
+}
+
+#[test]
+fn producer_retry_deadline_survives_unchanged_updates_without_lifecycle_writes() {
+    let mut h = Harness::new();
+    let mut message = presentation("snapshot", false);
+    h.accepted(&message, "presentation");
+    h.status("set-status", false);
+    assert_eq!(h.state.next_deadline(), NOW + 500.0);
+    for revision in 1..4 {
+        h.tick(100.0);
+        message["sourceGeneration"] = json!(1);
+        message["revision"] = json!(revision);
+        h.accepted(&message, "presentation");
+        h.state.acknowledged("presentation");
+        h.no_command();
+        assert_eq!(h.state.next_deadline(), NOW + 500.0);
+    }
+    h.tick(200.0);
+    h.status("set-status", true);
+    h.no_command();
+    assert!(h.committed.is_empty());
+}
+
+#[test]
+fn lifecycle_and_producer_work_alternate_and_completions_stay_with_their_owner() {
+    let mut h = Harness::new();
+    let mut producer = presentation("snapshot", false);
+    producer["views"][0]["items"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"key":"second","title":"Second","rows":[]}));
+    h.accepted(&producer, "presentation");
+    h.accepted(&lifecycle("snapshot"), "lifecycle");
+    let lifecycle_command = h.next("set-status");
+    assert_eq!(lifecycle_command[3], "pi-junction");
+    h.finish(true);
+    let mut update = lifecycle("snapshot");
+    update["ownerGeneration"] = json!(1);
+    update["revision"] = json!(1);
+    update["state"] = json!("thinking");
+    update["lastEventAt"] = json!(NOW);
+    h.accepted(&update, "lifecycle");
+    let producer_command = h.next("set-status");
+    assert!(producer_command[3].starts_with("pi-junction-producer-v1-"));
+    let committed = h.committed.len();
+    h.finish(true);
+    assert_eq!(h.committed.len(), committed);
+    assert_eq!(h.state.lifecycle.ledger()["applied"]["state"], "idle");
+    assert_eq!(h.next("set-status")[3], "pi-junction");
+    h.finish(true);
+    assert_eq!(h.state.lifecycle.ledger()["applied"]["state"], "thinking");
+    assert_ne!(h.next("set-status")[3], producer_command[3]);
+    h.finish(true);
+    h.no_command();
+}
+
+#[test]
+fn source_replacement_and_goodbye_clear_old_keys_without_changing_other_sources() {
+    let mut h = Harness::new();
+    let mut first = presentation("snapshot", false);
+    let mut second = first.clone();
+    second["sessionId"] = json!("session-b");
+    second["connectionId"] = json!("second-connection");
+    assert_eq!(h.accepted(&first, "presentation")["acceptedGeneration"], 1);
+    assert_eq!(h.accepted(&second, "second")["acceptedGeneration"], 2);
+    let keys = [h.next("set-status")[3].clone(), {
+        h.finish(true);
+        h.next("set-status")[3].clone()
+    }];
+    h.finish(true);
+    first["connectionId"] = json!("replacement");
+    first["views"][0]["items"][0]["key"] = json!("new-item");
+    assert_eq!(h.accepted(&first, "replacement")["acceptedGeneration"], 3);
+    let mut cleared = String::new();
+    let mut added = String::new();
+    for _ in 0..2 {
+        h.collect();
+        let command = h.state.next_command().unwrap();
+        if command.args[2] == "clear-status" {
+            cleared = command.args[3].clone();
+        } else {
+            added = command.args[3].clone();
+        }
+        h.active = Some(command);
+        h.finish(true);
+    }
+    assert!(keys.contains(&cleared));
+    assert!(!keys.contains(&added));
+    h.no_command();
+    let mut goodbye = presentation("goodbye", true);
+    goodbye["connectionId"] = json!("replacement");
+    goodbye["sourceGeneration"] = json!(3);
+    h.accepted(&goodbye, "replacement");
+    assert_eq!(h.next("clear-status")[3], added);
+    h.finish(true);
+    h.no_command();
+    assert_eq!(h.state.presentation.diagnostics()["sourceCount"], 1);
+}
+
+#[test]
+fn dead_and_reused_producer_processes_clear_output_on_existing_maintenance_events() {
+    for probe_result in [Probe::Missing, Probe::Reused] {
+        let mut h = Harness::new();
+        h.accepted(&presentation("snapshot", false), "presentation");
+        h.state.acknowledged("presentation");
+        let key = h.next("set-status")[3].clone();
+        h.finish(true);
+        h.now += 30_000.0;
+        h.state.tick(h.now, &|_, _| probe_result, &mut |_| Ok(()));
+        assert!(h.state.presentation.is_quiescent());
+        assert_eq!(h.next("clear-status")[3], key);
+        assert!(!h.can_stop());
+        h.finish(true);
+        assert!(h.can_stop());
+        assert!(h.committed.is_empty());
+    }
+}
+
+#[test]
+fn shutdown_tracks_active_producer_set_and_does_not_consume_queued_lifecycle_completion() {
+    let mut h = Harness::new();
+    h.accepted(&presentation("snapshot", false), "presentation");
+    let key = h.next("set-status")[3].clone();
+    h.accepted(&lifecycle("snapshot"), "lifecycle");
+    h.collect();
+    assert!(h.state.lifecycle.publication_in_flight());
+    h.shutdown();
+    assert!(!h.state.lifecycle.publication_in_flight());
+    assert_eq!(h.state.lifecycle.diagnostics()["deliveryOutcome"], "failed");
+    assert_eq!(h.state.cleanup_commands()[0][3], key);
+    h.finish(true);
+    assert_eq!(h.state.cleanup_commands()[0][3], key);
+    assert!(h.state.lifecycle.ledger()["applied"]["state"].is_null());
+    h.no_command();
 }

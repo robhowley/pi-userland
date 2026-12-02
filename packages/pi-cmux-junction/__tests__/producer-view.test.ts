@@ -496,6 +496,61 @@ describe('producer view source contract', () => {
       expect(Object.isFrozen(item?.rows)).toBe(true);
     });
 
+    it('normalizes an absent title to the validated status without changing the wire shape', () => {
+      const status = '🟡 ctx watch';
+      const normalized = valid(makeView('p', [{ key: 'health', status }]));
+      expect(normalized.items).toEqual([{ key: 'health', title: status, status, rows: [] }]);
+      expectDeepFrozen(normalized);
+      expect(
+        valid(makeView('p', [{ key: 'health', status: 'é'.repeat(64) }])).items[0]?.title,
+      ).toBe('é'.repeat(64));
+      invalid(
+        makeView('p', [{ key: 'health', status: 'é'.repeat(65) }]),
+        'invalid-string',
+        'items[0].status',
+      );
+    });
+
+    it.each([undefined, null, '', ' ', '\u0000', '\ud800', 'é'.repeat(65)])(
+      'rejects explicit invalid title %j even when status is valid and retains the previous view',
+      (title) => {
+        const store = createProducerViewStore();
+        store.accept(makeView('p', [{ key: 'health', status: 'Ready' }]));
+        const previous = store.snapshot();
+        const listener = vi.fn();
+        store.subscribe(listener);
+        expect(
+          store.accept(makeView('p', [{ key: 'health', title, status: 'Updated' }])),
+        ).toMatchObject({ accepted: false, path: 'items[0].title' });
+        expect(store.snapshot()).toEqual(previous);
+        expect(listener).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([undefined, null, '', ' ', '\u0000', '\ud800'])(
+      'rejects invalid status %j when title is absent',
+      (status) =>
+        invalid(
+          makeView('p', [{ key: 'health', status }]),
+          status === null || status === undefined ? 'invalid-type' : 'invalid-string',
+          'items[0].status',
+        ),
+    );
+
+    it('treats explicit and inferred equal titles as the same stored content', () => {
+      const store = createProducerViewStore();
+      const listener = vi.fn();
+      store.subscribe(listener);
+      expect(store.accept(makeView('p', [{ key: 'health', status: 'Ready' }]))).toEqual({
+        accepted: true,
+        action: 'replaced',
+      });
+      expect(
+        store.accept(makeView('p', [{ key: 'health', title: 'Ready', status: 'Ready' }])),
+      ).toEqual({ accepted: true, action: 'none' });
+      expect(listener).toHaveBeenCalledTimes(1);
+    });
+
     it('accepts every optional field, preserves literals and order, and converts only -0', () => {
       const normalized = valid(fullView());
       expect(normalized).toEqual({

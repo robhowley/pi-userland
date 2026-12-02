@@ -26,10 +26,22 @@ replacement snapshots, withdrawals and goodbye messages. It keeps source
 generations, revisions, ACKs, reconnect fencing and in-memory producer state.
 Producer state is separate from the durable lifecycle ledger.
 
-Producer updates are accepted and retained in memory, but not yet displayed.
-Producer ACKs confirm coordinator acceptance, not visible output. No workspace
-description publication or producer status publication is implemented in this
-release.
+Producer ACKs still confirm in-memory coordinator acceptance, not visible output.
+The native publisher now displays every item with a separate status keyed by
+source, producer key and item key. Text is `producer.label: item.title`, with
+`: item.status` appended only when distinct. There is no cross-source winner,
+aggregation, truncation, inferred styling or workspace description publication.
+The existing JavaScript oracle remains a source-state/transport comparison, not
+an output oracle for this native-only publisher; wire fixtures are unchanged.
+
+The publisher tracks desired, attempted and acknowledged output in memory.
+Failed commands retry on deadlines without changing lifecycle ACK semantics.
+Live replacement, withdrawal, goodbye and expiry clear only keys tracked by this
+process, including possibly-set keys after failed or timed-out commands.
+Ordinary shutdown attempts bounded cleanup. Abrupt process loss can leave
+statuses behind: no producer-key persistence or prior-process startup recovery
+is provided. Foreign keys, including Merge Ready's separate `pi-merge-ready`
+output, remain untouched, so duplicate Merge Ready display is possible.
 
 ## Host limits
 
@@ -61,6 +73,11 @@ pnpm exec vitest run __tests__ --exclude __tests__/interoperability.test.ts \
 Run `pnpm pack:smoke` after building the host native binary to check a packed
 consumer's lifecycle socket, status publication, persistence and shutdown without
 Cargo on PATH. The same smoke checks producer snapshot/replacement/withdrawal and
-goodbye ACKs, and rejects description operations or producer status commands at
-the fake cmux boundary. It does not prove native producer display. A host-only
-smoke does not verify complete release artifacts.
+goodbye ACKs, actual all-item producer status output, exact 388-byte UTF-8 text,
+replacement and withdrawal clearing. The fake cmux boundary accepts only
+lifecycle and hashed producer set/clear operations, never descriptions or
+foreign keys. `__tests__/producer-native.test.ts` additionally sends actual
+Merge Ready and Session Hygiene emitters through Junction's listener, store,
+presentation client and native runtime into fake cmux, with lifecycle status
+both enabled and disabled. These are host checks, not live cmux validation or
+verification of complete release artifacts.

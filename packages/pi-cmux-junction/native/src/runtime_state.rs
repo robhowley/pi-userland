@@ -5,9 +5,35 @@ use crate::{
     framing::Protocol,
     lifecycle::{LifecycleCore, PersistFn, ProbeFn},
     presentation::PresentationCore,
+    producer_status::ProducerStatus,
 };
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommandOwner {
+    Lifecycle,
+    Producer,
+}
+
+pub struct RuntimeCommand {
+    pub args: Vec<String>,
+    owner: CommandOwner,
+}
+
+pub struct CommandCompletion {
+    owner: CommandOwner,
+    result: CommandResult,
+}
+
+impl RuntimeCommand {
+    pub fn complete(self, result: CommandResult) -> CommandCompletion {
+        CommandCompletion {
+            owner: self.owner,
+            result,
+        }
+    }
+}
 
 pub struct RuntimeState {
     pub lifecycle: LifecycleCore,
@@ -17,6 +43,10 @@ pub struct RuntimeState {
     delayed_maintenance: Vec<(f64, Protocol)>,
     pending_acks: HashSet<String>,
     commands: VecDeque<Vec<String>>,
+    producer_status: ProducerStatus,
+    active: Option<CommandOwner>,
+    last_owner: CommandOwner,
+    command_now: f64,
     allow_stop: bool,
     stopping: bool,
 }
@@ -32,6 +62,10 @@ impl RuntimeState {
             delayed_maintenance: Vec::new(),
             pending_acks: HashSet::new(),
             commands: VecDeque::new(),
+            producer_status: ProducerStatus::default(),
+            active: None,
+            last_owner: CommandOwner::Producer,
+            command_now: now,
             allow_stop: false,
             stopping: false,
         }
@@ -77,6 +111,8 @@ impl RuntimeState {
                     self.presentation.goodbye(message, socket)
                 };
                 if result["ok"] == true {
+                    self.producer_status
+                        .reconcile(&self.presentation.blocks(), now);
                     self.allow_stop = true;
                     Some(crate::presentation_protocol::ack(
                         message,
@@ -132,7 +168,10 @@ impl RuntimeState {
         }
         if now >= self.maintenance_at {
             self.maintenance_at = now + 30_000.0;
-            self.presentation.maintain(now, probe);
+            if self.presentation.maintain(now, probe)["changed"] == true {
+                self.producer_status
+                    .reconcile(&self.presentation.blocks(), now);
+            }
             if self.lifecycle.maintain(now, probe, persist).is_ok() {
                 self.lifecycle.request_reconcile();
             }
@@ -148,7 +187,10 @@ impl RuntimeState {
                     let _ = self.lifecycle.maintain(now, probe, persist);
                 }
                 Protocol::Presentation => {
-                    self.presentation.maintain(now, probe);
+                    if self.presentation.maintain(now, probe)["changed"] == true {
+                        self.producer_status
+                            .reconcile(&self.presentation.blocks(), now);
+                    }
                 }
             }
         }
@@ -159,6 +201,7 @@ impl RuntimeState {
         if self.stopping {
             return;
         }
+        self.command_now = now;
         if let Ok(Some(status)) = self.lifecycle.next_publication(now, persist) {
             self.commands
                 .push_back(commands::status_args(&self.target, &status));
@@ -167,29 +210,71 @@ impl RuntimeState {
             self.allow_stop = true;
         }
     }
-    pub fn next_command(&mut self) -> Option<Vec<String>> {
-        self.commands.pop_front()
+    pub fn next_command(&mut self) -> Option<RuntimeCommand> {
+        if self.stopping || self.active.is_some() {
+            return None;
+        }
+        // Producer commands are constructed only at dispatch, never queued with
+        // obsolete content. Alternate owners when both have work ready.
+        if matches!(self.last_owner, CommandOwner::Lifecycle) || self.commands.is_empty() {
+            if let Some(command) = self
+                .producer_status
+                .next_command(&self.target, self.command_now)
+            {
+                self.active = Some(CommandOwner::Producer);
+                self.last_owner = CommandOwner::Producer;
+                return Some(RuntimeCommand {
+                    args: command,
+                    owner: CommandOwner::Producer,
+                });
+            }
+        }
+        let command = self.commands.pop_front()?;
+        self.active = Some(CommandOwner::Lifecycle);
+        self.last_owner = CommandOwner::Lifecycle;
+        Some(RuntimeCommand {
+            args: command,
+            owner: CommandOwner::Lifecycle,
+        })
     }
     pub fn has_queued_commands(&self) -> bool {
         !self.commands.is_empty()
     }
 
-    pub fn completed(&mut self, result: CommandResult, now: f64, persist: &mut PersistFn<'_>) {
-        let _ = self
-            .lifecycle
-            .complete_publication(&result.status(), now, persist);
-        if self.lifecycle.take_final_clear_event() {
-            self.allow_stop = true;
+    pub fn completed(
+        &mut self,
+        completion: CommandCompletion,
+        now: f64,
+        persist: &mut PersistFn<'_>,
+    ) {
+        if self.active != Some(completion.owner) {
+            return;
+        }
+        let result = completion.result;
+        match self.active.take() {
+            Some(CommandOwner::Lifecycle) => {
+                let _ = self
+                    .lifecycle
+                    .complete_publication(&result.status(), now, persist);
+                if self.lifecycle.take_final_clear_event() {
+                    self.allow_stop = true;
+                }
+            }
+            Some(CommandOwner::Producer) => self.producer_status.completed(&result, now),
+            None => {}
         }
     }
 
     pub fn should_stop(&self) -> bool {
+        // Remaining producer keys are cleared by the runtime's bounded cleanup,
+        // not live retries that could prevent ownerless shutdown forever.
         !self.stopping
             && self.allow_stop
             && self.lifecycle.is_quiescent()
             && self.presentation.is_quiescent()
             && self.pending_acks.is_empty()
             && !self.has_queued_commands()
+            && self.active.is_none()
     }
     pub fn next_deadline(&self) -> f64 {
         let mut deadline = self.maintenance_at;
@@ -199,23 +284,31 @@ impl RuntimeState {
         if let Some(time) = self.lifecycle.next_deadline() {
             deadline = deadline.min(time);
         }
+        if self.active.is_none() {
+            if let Some(time) = self.producer_status.next_deadline() {
+                deadline = deadline.min(time);
+            }
+        }
         deadline
     }
     pub fn shutdown(&mut self, now: f64, persist: &mut PersistFn<'_>) {
         self.stopping = true;
         self.pending_acks.clear();
         self.presentation.shutdown();
+        self.producer_status
+            .reconcile(&self.presentation.blocks(), now);
         while self.commands.pop_front().is_some() {
-            self.completed(
-                CommandResult {
-                    ok: false,
-                    outcome: "failed",
-                    stdout: Vec::new(),
-                },
+            // A queued lifecycle write never ran. Do not consume the active
+            // producer's completion or record an unexecuted lifecycle write.
+            let _ = self.lifecycle.complete_publication(
+                &json!({"ok":false,"outcome":"failed"}),
                 now,
                 persist,
             );
         }
+    }
+    pub fn cleanup_commands(&self) -> Vec<Vec<String>> {
+        self.producer_status.cleanup_commands(&self.target)
     }
     pub fn diagnostics(&self) -> Value {
         json!({"lifecycle":self.lifecycle.diagnostics(),"presentation":self.presentation.diagnostics()})

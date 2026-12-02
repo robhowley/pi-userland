@@ -18,7 +18,9 @@ it('both Pi clients share the native socket and presentation retains its lifetim
   const directory = await mkdtemp('/tmp/junction-clients-');
   const cmux = join(directory, 'cmux');
   const log = join(directory, 'commands.log');
-  await writeFile(cmux, `#!/bin/sh\nprintf '%s\\n' "$@" >> '${log}'\n`, { mode: 0o700 });
+  await writeFile(cmux, `#!/bin/sh\nprintf '%s\\n' "$@" >> '${log}'\nprintf 'OK\\n'\n`, {
+    mode: 0o700,
+  });
   const paths = {
     directory: join(directory, 'private'),
     lockPath: join(directory, 'private/coordinator.lock'),
@@ -69,6 +71,9 @@ it('both Pi clients share the native socket and presentation retains its lifetim
     });
     presentation = attachPresentationClient(store, { ...shared, source: owner });
     await vi.waitFor(() => expect(presentation!.diagnostics().generation).toBe(1));
+    await vi.waitFor(async () =>
+      expect(await readFile(log, 'utf8')).toContain('Native test: Shared transport'),
+    );
     expect(children).toHaveLength(1);
     expect(JSON.parse(await readFile(paths.ledgerPath, 'utf8')).owners).toHaveLength(1);
     expect(await lifecycle.goodbye()).toBe(true);
@@ -89,9 +94,8 @@ it('both Pi clients share the native socket and presentation retains its lifetim
     expect(commands).toContain('set-status');
     expect(commands).toContain('Thinking');
     expect(commands).toContain('clear-status');
-    expect(commands).not.toContain('native-test');
-    expect(commands).not.toContain('Shared transport');
-    expect(commands).not.toContain('Native test');
+    expect(commands).toMatch(/pi-junction-producer-v1-[a-f0-9]{64}/);
+    expect(commands).toContain('Native test: Shared transport');
     expect(commands).not.toContain('description');
   } finally {
     await lifecycle.goodbye();
