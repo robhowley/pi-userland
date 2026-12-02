@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, openSync } from 'node:fs';
+import { chmodSync, closeSync, openSync, statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
 /** @param {string} filename */
@@ -10,7 +10,7 @@ export function openPrivateSqlite(filename) {
       closeSync(openSync(filename, 'ax', 0o600));
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      chmodSync(filename, 0o600);
+      if ((statSync(filename).mode & 0o7777) !== 0o600) chmodSync(filename, 0o600);
     }
   }
   return new DatabaseSync(filename);
