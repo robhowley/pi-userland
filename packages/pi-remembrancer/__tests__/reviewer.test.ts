@@ -1,16 +1,4 @@
-import * as debugFs from 'node:fs';
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type {
   CreateAgentSessionOptions,
@@ -34,12 +22,6 @@ vi.mock('@earendil-works/pi-ai', async (importOriginal) => {
   const resolved = realpathSync(entry);
   const { createJiti } = createRequire(resolved)('jiti');
   return import(createJiti(resolved).esmResolve('@earendil-works/pi-ai'));
-});
-
-// Only the trace writer needs fault injection; retain all real filesystem behavior.
-vi.mock('node:fs', async (importOriginal) => {
-  const fs = await importOriginal<typeof import('node:fs')>();
-  return { ...fs, writeFileSync: vi.fn(fs.writeFileSync) };
 });
 
 vi.mock('@earendil-works/pi-coding-agent', async (importOriginal) => {
@@ -73,8 +55,7 @@ import {
 import { readProposals, type ProposalReadArgs } from '../extensions/remembrancer/proposal-read.js';
 import { CaptureReview } from '../extensions/remembrancer/capture-review.js';
 import type { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
-import { prepareReview, type PreparedReview } from '../extensions/remembrancer/evidence.js';
-import { CaptureArtifacts } from '../extensions/remembrancer/capture-artifacts.js';
+import type { PreparedReview } from '../extensions/remembrancer/evidence.js';
 import type { Proposal } from '../extensions/remembrancer/proposals.js';
 
 const cwd = '/workspace/project';
@@ -98,27 +79,6 @@ type MockSession = {
 };
 
 let session: MockSession;
-let stateDirectory: string;
-
-// TEMPORARY trace assertions use the existing reviewer/session fixture, never a real model.
-function debugTraces() {
-  const directory = join(stateDirectory, 'pi-remembrancer', 'reviewer-debug');
-  return readdirSync(directory).map((name) => ({
-    path: join(directory, name),
-    records: readFileSync(join(directory, name), 'utf8')
-      .trim()
-      .split('\n')
-      .map(
-        (line) =>
-          JSON.parse(line) as {
-            runId: string;
-            sequence: number;
-            event: string;
-            data: Record<string, unknown>;
-          },
-      ),
-  }));
-}
 
 function makeTool(name: string, overrides: Record<string, unknown> = {}): ToolDefinition {
   return {
@@ -148,8 +108,6 @@ function input(overrides: Partial<Parameters<typeof runReviewer>[0]> = {}) {
 describe('runReviewer', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    stateDirectory = mkdtempSync(join(tmpdir(), 'reviewer-debug-test-'));
-    vi.stubEnv('XDG_STATE_HOME', stateDirectory);
     session = {
       agent: {},
       prompt: vi.fn(async () => {
@@ -177,7 +135,6 @@ describe('runReviewer', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    rmSync(stateDirectory, { recursive: true, force: true });
   });
 
   it('runs a fresh SDK session with only caller tools and the outgoing session instructions', async () => {
@@ -995,26 +952,6 @@ describe('runReviewer', () => {
       { tiny: true },
       expect.objectContaining({ contextWindow: 8192 }),
     );
-    const { records } = debugTraces()[0]!;
-    expect(records.find((record) => record.event === 'attempted-payload')?.data).toMatchObject({
-      payload: { expandedSystem: 'x'.repeat(32_768) },
-      model: { contextWindow: 8192 },
-    });
-    expect(
-      records.find(
-        (record) =>
-          record.event === 'budget-check' && record.data['stage'] === 'provider-preflight',
-      )?.data,
-    ).toEqual({
-      stage: 'provider-preflight',
-      label: 'complete provider request',
-      unit: 'tokens (provider usage plus SDK estimates for unmeasured content)',
-      retainedEstimate: 0,
-      additionalEstimate: estimateReviewerTokens({ expandedSystem: 'x'.repeat(32_768) }),
-      totalEstimate: estimateReviewerTokens({ expandedSystem: 'x'.repeat(32_768) }),
-      availableLimit: getReviewerBudget({ ...model, contextWindow: 8192 }).maxInputTokens,
-      rejected: true,
-    });
   });
 
   it.each(['replacement', 'mutation'])(
@@ -1064,6 +1001,7 @@ describe('runReviewer', () => {
   )(
     'accepts shorter post-hook $kind input (model switch: $switchModel)',
     async ({ switchModel, kind }) => {
+      const preflight = vi.spyOn(ReviewerTokenAccounting.prototype, 'preflight');
       const measuredModel = { ...model, contextWindow: 272000, maxTokens: 128000 };
       const outgoingModel = {
         ...model,
@@ -1109,12 +1047,8 @@ describe('runReviewer', () => {
       await expect(
         runReviewer(input({ model: measuredModel, instruction: history.content })),
       ).resolves.toBeUndefined();
-      const preflights = debugTraces()[0]!.records.filter(
-        (record) =>
-          record.event === 'budget-check' && record.data['stage'] === 'provider-preflight',
-      );
-      expect(preflights).toHaveLength(2);
-      expect(preflights[1]!.data['totalEstimate']).toBe(
+      expect(preflight).toHaveBeenCalledTimes(2);
+      expect(preflight.mock.results[1]!.value).toBe(
         estimateReviewerTokens(kind === 'removal' ? {} : { input: shortInput }),
       );
       expect(session.abort).not.toHaveBeenCalled();
@@ -1179,41 +1113,6 @@ describe('runReviewer', () => {
       expect(acceptToolResult).not.toHaveBeenCalled();
       expect(session.abort).toHaveBeenCalledOnce();
       expect(session.dispose).toHaveBeenCalledOnce();
-      const { records } = debugTraces()[0]!;
-      const stage = kind === 'final' ? 'tool-result' : 'tool-update';
-      const addition = { toolCallId: 'lookup-id', toolName: 'lookup', result: large };
-      expect(records.find((record) => record.event === stage)?.data).toEqual(addition);
-      const start = records.find((record) => record.event === 'start')!.data;
-      const retainedEstimate = new ReviewerTokenAccounting(
-        model,
-        start['system'] as string,
-        start['instruction'] as string,
-        start['tools'],
-      ).tokens;
-      const additionalEstimate = estimateReviewerTokens({
-        role: 'toolResult',
-        toolCallId: 'lookup-id',
-        toolName: 'lookup',
-        content: large.content,
-        isError: false,
-        timestamp: 0,
-      });
-      expect(
-        records.find((record) => record.event === 'budget-check' && record.data['stage'] === stage)
-          ?.data,
-      ).toMatchObject({
-        stage,
-        label: 'tool result (lookup)',
-        retainedEstimate,
-        additionalEstimate,
-        totalEstimate: retainedEstimate + additionalEstimate,
-        availableLimit: getReviewerBudget({ ...model, contextWindow: 8192 }).maxInputTokens,
-        rejected: true,
-      });
-      expect(records.at(-1)).toMatchObject({
-        event: 'failure',
-        data: { name: 'ReviewerBudgetError' },
-      });
     },
   );
 
@@ -1310,6 +1209,7 @@ describe('runReviewer', () => {
   });
 
   it('delivers the 2493-byte final task page after 26518 measured input tokens despite large replay JSON', async () => {
+    const preflight = vi.spyOn(ReviewerTokenAccounting.prototype, 'preflight');
     const measuredModel = { ...model, contextWindow: 272000, maxTokens: 128000 };
     const payload = {
       instructions: 'Synthetic review',
@@ -1372,12 +1272,8 @@ describe('runReviewer', () => {
       runReviewer(input({ model: measuredModel, tools: [tasks], acceptToolResult })),
     ).resolves.toBeUndefined();
     expect(acceptToolResult).toHaveBeenCalledExactlyOnceWith(complete);
-    const { records } = debugTraces()[0]!;
-    const preflights = records.filter(
-      (r) => r.event === 'budget-check' && r.data['stage'] === 'provider-preflight',
-    );
-    expect(preflights).toHaveLength(2);
-    expect(preflights[1]!.data['totalEstimate']).toBeLessThan(28000);
+    expect(preflight).toHaveBeenCalledTimes(2);
+    expect(preflight.mock.results[1]!.value).toBeLessThan(28000);
     expect(session.abort).not.toHaveBeenCalled();
     expect(session.dispose).toHaveBeenCalledOnce();
   });
@@ -1514,7 +1410,7 @@ describe('runReviewer', () => {
     expect(session.dispose).toHaveBeenCalledOnce();
   });
 
-  it('preserves the exact assistant reply, usage and earlier history rejected by the retained-history check', async () => {
+  it('rejects retained history over budget after accepting an earlier tool result', async () => {
     const small = { ...model, contextWindow: 8192 };
     const limit = getReviewerBudget(small).maxInputTokens;
     const payload = { evidence: 'x'.repeat(4 * (limit - 200)) };
@@ -1547,7 +1443,6 @@ describe('runReviewer', () => {
     };
     const toolResult = { content: [{ type: 'text', text: 'earlier exact evidence' }], details: {} };
     const tool = makeTool('lookup', { execute: vi.fn(async () => toolResult) });
-    const artifacts = new CaptureArtifacts(new CaptureReview(prepareReview([], []), () => {}));
     session.prompt.mockImplementation(async () => {
       const listener = session.subscribe.mock.calls[0]![0];
       listener({ type: 'message_end', message: earlier });
@@ -1562,152 +1457,13 @@ describe('runReviewer', () => {
       await session.agent.onPayload!(payload, small);
       listener({ type: 'message_end', message: rejected });
     });
-    try {
-      await expect(
-        runReviewer(
-          input({
-            model: small,
-            tools: [tool],
-            instruction: buildOpeningPrompt(artifacts.skillPath, artifacts.reviewPath),
-          }),
-        ),
-      ).rejects.toThrow(/^Reviewer assistant and retained turn history exceeds context budget/);
-    } finally {
-      artifacts.dispose();
-    }
-    expect(existsSync(artifacts.reviewPath)).toBe(false);
-    expect(estimateReviewerTokens(rejected.content)).toBeLessThan(small.maxTokens);
-    const { records } = debugTraces()[0]!;
-    expect(
-      records.filter((record) => record.event === 'message-end').map((record) => record.data),
-    ).toEqual([earlier, rejected]);
-    expect(records.find((record) => record.event === 'tool-call')?.data).toEqual({
-      toolCallId: 'earlier',
-      toolName: 'lookup',
-      arguments: { query: 'exact earlier args' },
-    });
-    expect(records.find((record) => record.event === 'tool-result')?.data['result']).toEqual(
-      toolResult,
+    await expect(runReviewer(input({ model: small, tools: [tool] }))).rejects.toThrow(
+      /^Reviewer assistant and retained turn history exceeds context budget/,
     );
-    expect(
-      records
-        .filter(
-          (record) =>
-            record.event === 'budget-check' && record.data['stage'] === 'assistant-history',
-        )
-        .at(-1)?.data,
-    ).toMatchObject({
-      stage: 'assistant-history',
-      label: 'assistant and retained turn history',
-      retainedEstimate: estimateReviewerTokens(payload),
-      additionalEstimate: estimateReviewerTokens(rejected.content),
-      totalEstimate: estimateReviewerTokens(payload) + estimateReviewerTokens(rejected.content),
-      availableLimit: limit,
-      rejected: true,
-    });
-    expect(records.at(-1)).toMatchObject({
-      event: 'failure',
-      data: { name: 'ReviewerBudgetError' },
-    });
+    expect(estimateReviewerTokens(rejected.content)).toBeLessThan(small.maxTokens);
     expect(session.abort).toHaveBeenCalledOnce();
     expect(session.dispose).toHaveBeenCalledOnce();
   });
-
-  it('keeps complete post-hook payloads and usage in unique private traces after SDK and artifact cleanup, without runtime credentials', async () => {
-    const artifacts = new CaptureArtifacts(new CaptureReview(prepareReview([], []), () => {}));
-    const usage = { input: 100, output: 20, cacheRead: 12, cacheWrite: 4, totalTokens: 136 };
-    const message = {
-      role: 'assistant',
-      stopReason: 'toolUse',
-      usage,
-      content: [
-        {
-          type: 'toolCall',
-          name: 'remembrancer_submit',
-          id: 'submit',
-          arguments: { text: 'exact arguments' },
-        },
-      ],
-    };
-    const payload = {
-      system: 'post-hook system',
-      tools: [{ name: 'remembrancer_submit', parameters: { type: 'object' } }],
-      messages: [{ role: 'user', content: '😀\\"\n'.repeat(2000) }],
-    };
-    const privateModel = { ...model, headers: { Authorization: 'RUNTIME-SECRET-MUST-NOT-APPEAR' } };
-    const attempt = { jobId: 'job-123', id: 'attempt-456' };
-    session.agent.onPayload = vi.fn(async () => payload);
-    session.prompt.mockImplementation(async () => {
-      expect(await session.agent.onPayload!({ replaced: true }, privateModel)).toBe(payload);
-      session.subscribe.mock.calls[0]![0]({ type: 'message_end', message });
-    });
-    try {
-      await runReviewer(
-        input({
-          model: privateModel,
-          debugCaptureAttempt: attempt,
-          instruction: buildOpeningPrompt(artifacts.skillPath, artifacts.reviewPath),
-        }),
-      );
-    } finally {
-      artifacts.dispose();
-    }
-    expect(existsSync(artifacts.reviewPath)).toBe(false);
-    const first = debugTraces()[0]!;
-    expect(statSync(first.path).mode & 0o777).toBe(0o600);
-    expect(statSync(join(stateDirectory, 'pi-remembrancer', 'reviewer-debug')).mode & 0o777).toBe(
-      0o700,
-    );
-    expect(first.records.find((record) => record.event === 'start')?.data).toMatchObject({
-      sourceSessionId: sessionId,
-      captureAttempt: attempt,
-      instruction: buildOpeningPrompt(artifacts.skillPath, artifacts.reviewPath),
-      system: expect.stringContaining('isolated Remembrancer reviewer'),
-      tools: input().tools.map(({ name, description, parameters }) => ({
-        name,
-        description,
-        parameters,
-      })),
-    });
-    expect(first.records.find((record) => record.event === 'attempted-payload')?.data).toEqual({
-      payload,
-      model: {
-        provider: model.provider,
-        id: model.id,
-        contextWindow: model.contextWindow,
-        maxTokens: model.maxTokens,
-      },
-    });
-    expect(first.records.find((record) => record.event === 'message-end')?.data).toEqual(message);
-    expect(JSON.stringify(first.records)).not.toContain('RUNTIME-SECRET-MUST-NOT-APPEAR');
-    expect(first.records.map((record) => record.sequence)).toEqual(
-      first.records.map((_, index) => index),
-    );
-    expect(new Set(first.records.map((record) => record.runId)).size).toBe(1);
-    expect(first.records.at(-1)?.event).toBe('success');
-    session.subscribe.mockClear();
-    await runReviewer(input());
-    expect(debugTraces()).toHaveLength(2);
-    expect(new Set(debugTraces().map((trace) => trace.records[0]!.runId)).size).toBe(2);
-    expect(session.dispose).toHaveBeenCalledTimes(2);
-  });
-
-  it.each(['creation', 'write'])(
-    'does not change success or the original failure when trace %s fails',
-    async (kind) => {
-      if (kind === 'creation')
-        writeFileSync(join(stateDirectory, 'pi-remembrancer'), 'block directory creation');
-      else
-        vi.spyOn(debugFs, 'writeFileSync').mockImplementation(() => {
-          throw new Error('trace disk full');
-        });
-      await expect(runReviewer(input())).resolves.toBeUndefined();
-      const original = new ReviewerBudgetError('original budget rejection');
-      session.prompt.mockRejectedValue(original);
-      await expect(runReviewer(input())).rejects.toBe(original);
-      expect(session.dispose).toHaveBeenCalledTimes(2);
-    },
-  );
 
   it('rejects a run with no assistant response', async () => {
     session.prompt.mockResolvedValue(undefined);

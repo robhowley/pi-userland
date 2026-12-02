@@ -236,27 +236,23 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
       let phase = 'evidence-preparation';
       try {
         check();
-        phase = 'working-directory';
         process.chdir(job.manifest.execution.cwd);
-        phase = 'evidence-preparation';
         const current = store.prepareCaptureJob(owner, attempt);
         let submissions: ProposalSubmission[] = [];
         if (current.hasEvidence) {
           const { execution, source } = job.manifest;
           const { runtime } = execution;
-          phase = 'sdk-import';
+          phase = 'reviewer-setup-prompt-cleanup';
           const { getPackageDir, ModelRuntime, SettingsManager } =
             await import('@earendil-works/pi-coding-agent');
           check();
           // The SDK caches stored-auth command output process-wide. Clear the
           // selected host's own cache before resolving another project's auth.
-          phase = 'auth-cache-reset';
           const { clearApiKeyCache } = await import(
             pathToFileURL(join(getPackageDir(), 'dist/core/model-registry.js')).href
           );
           clearApiKeyCache();
           check();
-          phase = 'settings-load';
           const settingsManager = SettingsManager.create(execution.cwd, execution.agentDir, {
             projectTrusted: runtime.projectTrusted,
           });
@@ -264,7 +260,6 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
           // configuration references, without a catalog lookup or storing values.
           let modelRuntime;
           if (runtime.headerNames?.length) {
-            phase = 'model-runtime-setup';
             modelRuntime = await ModelRuntime.create({
               authPath: join(execution.agentDir, 'auth.json'),
               modelsPath: join(execution.agentDir, 'models.json'),
@@ -272,7 +267,6 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
               signal: controller.signal,
             });
             check();
-            phase = 'model-auth';
             const auth = await modelRuntime.getAuth(runtime.model, { signal: controller.signal });
             check();
             const available = new Set(
@@ -282,10 +276,8 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
               throw Error('Originating model headers are unavailable from Pi configuration');
           }
           check();
-          phase = 'reviewer-import';
           const review = options.review ?? (await import('./capture.js')).reviewPreparedCapture;
           check();
-          phase = 'reviewer-execution';
           submissions = await review(
             current,
             store,
@@ -297,8 +289,6 @@ export async function runCaptureWorker(options: WorkerOptions): Promise<void> {
               settingsManager,
               ...(modelRuntime ? { modelRuntime } : {}),
               sessionId: source.sessionId,
-              // TEMPORARY reviewer trace correlation, host-only and never model input.
-              debugCaptureAttempt: attempt,
               signal: controller.signal,
             },
             check,

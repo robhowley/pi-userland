@@ -13,13 +13,7 @@ import {
   type ResourceLoader,
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { CaptureRetryableError, type CaptureAttempt } from './capture-jobs.js';
-// TEMPORARY always-on local tracing, remove after reviewer budget diagnosis.
-import {
-  createReviewerDebugTrace,
-  reviewerDebugModel,
-  type ReviewerDebugTrace,
-} from './reviewer-debug.js';
+import { CaptureRetryableError } from './capture-jobs.js';
 import {
   assertReviewerFits,
   estimateReviewerOutput,
@@ -38,8 +32,6 @@ export interface ReviewerInput {
   cwd: string;
   model: CreateAgentSessionOptions['model'];
   sessionId: string;
-  /** TEMPORARY local debug correlation, never sent to the model. */
-  debugCaptureAttempt?: CaptureAttempt;
   tools: readonly ToolDefinition[];
   signal?: AbortSignal;
   agentDir?: string;
@@ -79,37 +71,10 @@ const FORBIDDEN_TOOL_NAMES = new Set([
 
 /** One continuing session. Only its reviewer-issued terminal submission completes it. */
 export async function runReviewer(input: ContinuingReviewerInput): Promise<void> {
-  const trace = createReviewerDebugTrace();
-  try {
-    trace.write('start', {
-      sourceSessionId: input.sessionId,
-      captureAttempt: input.debugCaptureAttempt,
-      cwd: input.cwd,
-      model: reviewerDebugModel(input.model),
-      thinkingLevel: input.thinkingLevel,
-      system: REVIEWER_SYSTEM_PROMPT,
-      instruction: input.instruction,
-      tools: input.tools.map(({ name, description, parameters }) => ({
-        name,
-        description,
-        parameters,
-      })),
-    });
-    const message = await runIsolatedReviewer(input, input.instruction, trace);
-    const calls = message?.content.filter((item) => item.type === 'toolCall');
-    if (calls?.length !== 1 || calls[0]?.name !== 'remembrancer_submit')
-      throw new Error('Reviewer did not submit a terminal result');
-    trace.write('success', {});
-  } catch (error) {
-    trace.write('failure', {
-      name: error instanceof Error ? error.name : undefined,
-      message: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined,
-    });
-    throw error;
-  } finally {
-    trace.close();
-  }
+  const message = await runIsolatedReviewer(input, input.instruction);
+  const calls = message?.content.filter((item) => item.type === 'toolCall');
+  if (calls?.length !== 1 || calls[0]?.name !== 'remembrancer_submit')
+    throw new Error('Reviewer did not submit a terminal result');
 }
 
 async function runIsolatedReviewer(
@@ -125,7 +90,6 @@ async function runIsolatedReviewer(
     acceptToolResult,
   }: ContinuingReviewerInput,
   instruction: string,
-  trace: ReviewerDebugTrace,
 ): Promise<AssistantMessage | undefined> {
   if (!model) throw new Error('Remembrancer reviewer requires the outgoing model');
 
@@ -140,14 +104,6 @@ async function runIsolatedReviewer(
     tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
   );
   let retainedTokens = accounting.tokens;
-  trace.write('budget', budget);
-  trace.check(
-    'opening',
-    'opening instruction and tool schemas',
-    0,
-    retainedTokens,
-    budget.maxInputTokens,
-  );
   assertReviewerFits(budget, retainedTokens, 'opening instruction and tool schemas');
   let lastAssistant: AssistantMessage | undefined;
   const restrictions = {
@@ -205,24 +161,11 @@ async function runIsolatedReviewer(
           if (runError) throw runError;
           try {
             const [id, params, toolSignal, onUpdate, ctx] = args;
-            trace.write('tool-call', { toolCallId: id, toolName: tool.name, arguments: params });
-            const checkResult = (
-              result: Awaited<ReturnType<ToolDefinition['execute']>>,
-              stage: 'tool-result' | 'tool-update',
-            ) => {
-              // Capture even rejected additions before text/budget acceptance can throw.
-              trace.write(stage, { toolCallId: id, toolName: tool.name, result });
+            const checkResult = (result: Awaited<ReturnType<ToolDefinition['execute']>>) => {
               if (result.content.some((item) => item.type !== 'text'))
                 throw new Error('Reviewer tools must return text-only results');
               const estimate = accounting.toolResult(id, tool.name, result);
               const tokens = estimate.tokens - retainedTokens;
-              trace.check(
-                stage,
-                `tool result (${tool.name})`,
-                retainedTokens,
-                tokens,
-                budget.maxInputTokens,
-              );
               assertReviewerFits(budget, retainedTokens + tokens, `tool result (${tool.name})`);
               return estimate;
             };
@@ -233,7 +176,7 @@ async function runIsolatedReviewer(
               onUpdate
                 ? (update) => {
                     try {
-                      checkResult(update, 'tool-update');
+                      checkResult(update);
                       onUpdate(update);
                     } catch (error) {
                       runError ??= error instanceof Error ? error : new Error(String(error));
@@ -245,7 +188,7 @@ async function runIsolatedReviewer(
               ctx,
             );
             if (runError) throw runError;
-            const estimate = checkResult(result, 'tool-result');
+            const estimate = checkResult(result);
             if ('isError' in result && result.isError)
               throw new Error(`Reviewer tool failed (${tool.name})`);
             signal?.throwIfAborted();
@@ -268,21 +211,8 @@ async function runIsolatedReviewer(
         // Preserve the SDK history before a hook can replace or mutate it.
         const beforeHook = onPayload ? (JSON.parse(JSON.stringify(payload)) as unknown) : payload;
         const replacement = await onPayload?.(payload, requestModel);
-        // Attempted/preflight only: this guard can stop dispatch to the provider.
-        trace.write('attempted-payload', {
-          payload: replacement ?? payload,
-          model: reviewerDebugModel(requestModel),
-        });
         budget = getReviewerBudget(requestModel);
-        trace.write('budget', budget);
         retainedTokens = accounting.preflight(replacement ?? payload, requestModel, beforeHook);
-        trace.check(
-          'provider-preflight',
-          'complete provider request',
-          0,
-          retainedTokens,
-          budget.maxInputTokens,
-        );
         assertReviewerFits(budget, retainedTokens, 'complete provider request');
         return replacement;
       } catch (error) {
@@ -291,16 +221,6 @@ async function runIsolatedReviewer(
       }
     };
     unsubscribe = session.subscribe((event) => {
-      // Complete ordered messages plus the pre-check additions above reconstruct history,
-      // including provider usage, thinking signatures, and rejected tool results.
-      if (event.type === 'message_end') trace.write('message-end', event.message);
-      if (event.type === 'tool_execution_end')
-        trace.write('tool-execution-end', {
-          toolCallId: event.toolCallId,
-          toolName: event.toolName,
-          isError: event.isError,
-          result: event.result,
-        });
       if (event.type === 'message_end' && event.message.role === 'assistant') {
         const message = event.message;
         if (
@@ -330,26 +250,11 @@ async function runIsolatedReviewer(
         if (!runError) {
           try {
             const outputTokens = estimateReviewerOutput(message);
-            trace.check(
-              'assistant-output',
-              'reply output allowance',
-              0,
-              outputTokens,
-              budget.responseReserve,
-            );
             if (outputTokens > budget.responseReserve)
               throw new ReviewerBudgetError('Reviewer reply exceeds output allowance');
             // Retain every tool-calling response for the continuing session.
             if (calls.length > 0) {
               const totalTokens = accounting.assistant(message);
-              const messageTokens = totalTokens - retainedTokens;
-              trace.check(
-                'assistant-history',
-                'assistant and retained turn history',
-                retainedTokens,
-                messageTokens,
-                budget.maxInputTokens,
-              );
               retainedTokens = totalTokens;
               assertReviewerFits(budget, retainedTokens, 'assistant and retained turn history');
             }

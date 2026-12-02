@@ -1149,8 +1149,7 @@ describe.sequential('in-process drains', () => {
     expect(process.cwd()).toBe(original);
     expect(cleanupCwds).toEqual([realpathSync(f.dir)]);
     const diagnostic = job(f)!.diagnostic!;
-    expect(diagnostic).toContain('reviewer-execution');
-    expect(diagnostic).toContain('Authentication unavailable or rejected');
+    expect(diagnostic).toContain('reviewer-setup-prompt-cleanup');
     expect(diagnostic).toContain('first');
     expect(diagnostic).not.toContain(sentinel);
     const log = readFileSync(f.database + '.capture.log', 'utf8');
@@ -1702,17 +1701,15 @@ describe.sequential('child-only proofs', () => {
       errorMessage:
         'Provider returned error: PermissionDenied; 503 service is temporarily unavailable',
       retryable: false,
-      diagnostic: 'Permission denied',
     },
     {
       errorMessage: 'Provider returned error: 503 service unavailable',
       retryable: true,
-      diagnostic: 'HTTP 503',
     },
   ])(
     'persists local provider retry classification across wakes ($errorMessage, retryable=$retryable)',
     { timeout: 30_000 },
-    async ({ errorMessage, retryable, diagnostic }, { resources }) => {
+    async ({ errorMessage, retryable }, { resources }) => {
       const f = await fixture(resources);
       const p = await provider(f);
       const secret = 'credential-provider-body-secret';
@@ -1725,15 +1722,12 @@ describe.sequential('child-only proofs', () => {
         attemptCount: 1,
         activeAttemptId: null,
         retryEligible: retryable,
-        diagnostic: expect.stringContaining(diagnostic),
       });
       const status = f.resources.readers.get(f.database)!.captureStatus();
-      expect(status.jobs[0]!.diagnostic).toContain('reviewer-execution');
-      expect(status.jobs[0]!.diagnostic).toContain(diagnostic);
-      expect(status.jobs[0]!.diagnostic).toMatch(/reviewer\.ts:\d+:\d+/);
+      expect(status.jobs[0]!.diagnostic).toContain('reviewer-setup-prompt-cleanup');
       expect(status.jobs[0]!.diagnostic).not.toContain(secret);
       const log = readFileSync(f.database + '.capture.log', 'utf8');
-      expect(log).toContain(diagnostic);
+      expect(log).toContain(status.jobs[0]!.diagnostic);
       expect(log).not.toContain(secret);
       expect(readFileSync(f.database).includes(Buffer.from(secret))).toBe(false);
       expect(p.requests).toHaveLength(1);

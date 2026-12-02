@@ -93,12 +93,6 @@ Available even when automatic capture or the extension is disabled:
 - Restarting Pi does not reset used attempts.
 - Delayed retries wait until Pi is running.
 
-Failures in status and `checkpoints.sqlite3.capture.log` include the failing phase,
-recognized error reason/code, and available Remembrancer source locations. Unknown
-messages are withheld; raw provider responses, task output, credentials and full
-stacks are never copied into these diagnostics. New details appear on the next
-failed attempt, not retroactively. Diagnostics do not change retry eligibility.
-
 ### What to expect
 
 - **When:** you leave an interactive session.
