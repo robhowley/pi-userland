@@ -9,17 +9,6 @@ pub enum Probe {
     Unverifiable,
 }
 
-impl Probe {
-    pub fn from_name(value: &str) -> Self {
-        match value {
-            "match" => Self::Match,
-            "missing" => Self::Missing,
-            "reused" => Self::Reused,
-            _ => Self::Unverifiable,
-        }
-    }
-}
-
 pub fn probe_pid(pid: i32, expected_started_at: f64) -> Probe {
     // Never pass a nonpositive ID to kill: those denote process groups.
     if pid <= 0 || !expected_started_at.is_finite() || expected_started_at < 0.0 {

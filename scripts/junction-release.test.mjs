@@ -97,11 +97,78 @@ test('Junction recovery refuses missing artifacts and validates the replaced bin
   );
 });
 
+test('CI selects the Junction matrix only for its package, workflows and shared inputs', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const changes = workflow.match(/^  changes:\n[\s\S]*?(?=^  junction-native:)/m)[0];
+  assert.match(changes, /junction: \$\{\{ steps\.paths\.outputs\.junction \}\}/);
+  const filter = changes.match(/^            junction:\n([\s\S]*)/m)[1];
+  const patterns = [...filter.matchAll(/^              - '([^']+)'/gm)].map((match) => match[1]);
+  for (const [file, expected] of [
+    ['packages/pi-cmux-junction/native/src/main.rs', true],
+    ['packages/pi-cmux-junction/native/Cargo.lock', true],
+    ['packages/pi-cmux-junction/extensions/cmux-junction/index.ts', true],
+    ['packages/pi-cmux-junction/__tests__/native-runtime.test.ts', true],
+    ['packages/pi-cmux-junction/scripts/build-native.mjs', true],
+    ['.github/workflows/ci.yml', true],
+    ['.github/workflows/junction-native.yml', true],
+    ['package.json', true],
+    ['pnpm-lock.yaml', true],
+    ['pnpm-workspace.yaml', true],
+    ['tsconfig.base.json', true],
+    ['README.md', false],
+    ['packages/pi-structured-return/native/src/main.rs', false],
+    ['packages/pi-remembrancer/package.json', false],
+    ['.github/workflows/pr-title-check.yml', false],
+  ]) {
+    assert.equal(patterns.some((pattern) => path.matchesGlob(file, pattern)), expected, file);
+  }
+  const junction = workflow.match(/^  junction-native:\n[\s\S]*?(?=^  structured-return-native:)/m)[0];
+  assert.match(junction, /needs: changes\n    if: needs\.changes\.outputs\.junction == 'true'/);
+  assert.match(junction, /uses: \.\/\.github\/workflows\/junction-native\.yml/);
+});
+
+test('CI accepts intentionally skipped matrices but fails any selected matrix without success', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const guard = workflow.match(
+    /- name: Require native target checks\n        if: (.*)\n        run: exit 1/,
+  )[1];
+  const fails = new Function('needs', `return ${guard.replace(/needs\.([\w-]+)/g, 'needs["$1"]')}`);
+  for (const native of [false, true]) {
+    for (const junction of [false, true]) {
+      for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
+        const needs = {
+          changes: {
+            result: 'success',
+            outputs: { native: String(native), junction: String(junction) },
+          },
+          'structured-return-native': { result: native ? 'success' : 'skipped' },
+          'junction-native': { result: junction ? result : 'skipped' },
+        };
+        assert.equal(fails(needs), junction && result !== 'success');
+        needs['structured-return-native'].result = 'failure';
+        assert.equal(fails(needs), native || (junction && result !== 'success'));
+        needs.changes.result = 'failure';
+        assert.equal(fails(needs), true);
+      }
+    }
+  }
+});
+
 test('normal release and recovery transfer verified Junction artifacts', () => {
   const workflow = readFileSync(
     new URL('../.github/workflows/release-please.yml', import.meta.url),
     'utf8',
   );
+  for (const [job, selection, prefix] of [
+    ['junction-native', 'release', 'junction-release'],
+    ['recover-junction', 'recover-select', 'junction-recovery'],
+  ]) {
+    const invocation = workflow.match(new RegExp(`^  ${job}:\\n[\\s\\S]*?(?=^  [a-z-]+:)`, 'm'))[0];
+    assert.equal(invocation.match(/^    if: (.*)$/m)[1], `needs.${selection}.outputs.junction_ref != ''`);
+    assert.match(invocation, /uses: \.\/\.github\/workflows\/junction-native\.yml/);
+    assert.ok(invocation.includes(`ref: \${{ needs.${selection}.outputs.junction_ref }}`));
+    assert.ok(invocation.includes(`artifact-prefix: ${prefix}`));
+  }
   assert.match(workflow, /JUNCTION_RELEASE_ARTIFACTS:/);
   assert.match(workflow, /name: junction-release/);
   assert.match(workflow, /node scripts\/verify-native\.mjs --release/);

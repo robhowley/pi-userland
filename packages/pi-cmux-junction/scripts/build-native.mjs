@@ -29,7 +29,10 @@ if (!target || !Object.hasOwn(nativeTargets, target)) {
 }
 const version = await packageVersion();
 const sourceBeforeBuild = await sourceDigest();
-const buildEnv = { ...process.env };
+const targetDirectory = process.env.CARGO_TARGET_DIR
+  ? resolve(packageRoot, process.env.CARGO_TARGET_DIR)
+  : join(packageRoot, 'native', 'target');
+const buildEnv = { ...process.env, CARGO_TARGET_DIR: targetDirectory };
 if (target.endsWith('-apple-darwin')) buildEnv.MACOSX_DEPLOYMENT_TARGET = '13.0';
 const built = spawnSync(
   'cargo',
@@ -55,9 +58,6 @@ if (built.status !== 0) process.exit(built.status ?? 1);
 if ((await sourceDigest()) !== sourceBeforeBuild) {
   throw new Error('Native sources changed during the build. Rerun pnpm build:native.');
 }
-const targetDirectory = process.env.CARGO_TARGET_DIR
-  ? resolve(packageRoot, process.env.CARGO_TARGET_DIR)
-  : join(packageRoot, 'native', 'target');
 const executable = join(targetDirectory, target, 'release', binaryName);
 const bytes = await readFile(executable);
 validateBinary(bytes, target);

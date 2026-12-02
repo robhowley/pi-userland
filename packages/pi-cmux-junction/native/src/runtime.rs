@@ -44,10 +44,15 @@ struct Client {
     output: mpsc::UnboundedSender<Outgoing>,
     task: JoinHandle<()>,
 }
-struct SocketFile(PathBuf);
+// Keep cleanup and the lock inseparable, including while a blocking write owns
+// them. Drop attempts unlink before its lock field is dropped.
+struct SocketFile {
+    path: PathBuf,
+    _lock: WorkspaceLock,
+}
 impl Drop for SocketFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -100,10 +105,10 @@ async fn connection_io<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     let _ = events.send(Event::Closed(token, decoder.protocol())).await;
 }
 
-// Move state, writer and lock together. Await every operation before issuing
-// another; cancellation cannot release the lock while a blocking write survives.
+// Move state, writer and socket ownership together. Await every operation before
+// issuing another; cancellation cannot unlink or unlock while a write survives.
 struct StateStore<P> {
-    owned: Option<(RuntimeState, P, WorkspaceLock)>,
+    owned: Option<(RuntimeState, P, SocketFile)>,
 }
 impl<P: FnMut(&Value) -> Result<(), String> + Send + 'static> StateStore<P> {
     fn state(&mut self) -> &mut RuntimeState {
@@ -114,11 +119,11 @@ impl<P: FnMut(&Value) -> Result<(), String> + Send + 'static> StateStore<P> {
         &mut self,
         operation: impl FnOnce(&mut RuntimeState, &mut P) -> R + Send + 'static,
     ) -> R {
-        let (mut state, mut persist, lock) =
+        let (mut state, mut persist, socket) =
             self.owned.take().expect("one state operation at a time");
         let (owned, result) = tokio::task::spawn_blocking(move || {
             let result = operation(&mut state, &mut persist);
-            ((state, persist, lock), result)
+            ((state, persist, socket), result)
         })
         .await
         .expect("state operation panicked");
@@ -140,14 +145,17 @@ pub async fn run(args: Args) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     let listener = UnixListener::bind(&args.listen)?;
-    let _socket_file = SocketFile(args.listen.clone());
+    let socket_file = SocketFile {
+        path: args.listen.clone(),
+        _lock: lock,
+    };
     fs::set_permissions(&args.listen, fs::Permissions::from_mode(0o600))?;
     let mut store = LedgerStore::new(&args.ledger);
     let state = StateStore {
         owned: Some((
             RuntimeState::new(&args, store.read(), now_ms()),
             move |ledger: &Value| store.write(ledger),
-            lock,
+            socket_file,
         )),
     };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -319,6 +327,17 @@ mod tests {
         }
     }
 
+    fn fixture_socket(name: &str) -> SocketFile {
+        let directory =
+            std::env::temp_dir().join(format!("junction-{name}-{}", std::process::id()));
+        SocketFile {
+            path: directory.join("socket"),
+            _lock: WorkspaceLock::acquire(&directory.join("lock"))
+                .unwrap()
+                .unwrap(),
+        }
+    }
+
     fn wire_line(value: &Value) -> Vec<u8> {
         let mut bytes = serde_json::to_vec(value).unwrap();
         bytes.push(b'\n');
@@ -354,12 +373,7 @@ mod tests {
                     writes.lock().unwrap().push(ledger.clone());
                     Ok(())
                 },
-                WorkspaceLock::acquire(&std::env::temp_dir().join(format!(
-                    "junction-held-persistence-{}/lock",
-                    std::process::id()
-                )))
-                .unwrap()
-                .unwrap(),
+                fixture_socket("held-persistence"),
             )),
         };
 
@@ -509,12 +523,7 @@ mod tests {
                         Ok(())
                     }
                 },
-                WorkspaceLock::acquire(
-                    &std::env::temp_dir()
-                        .join(format!("junction-write-retry-{}/lock", std::process::id())),
-                )
-                .unwrap()
-                .unwrap(),
+                fixture_socket("write-retry"),
             )),
         };
         for expected in [None, Some(json!(1))] {
@@ -558,7 +567,14 @@ mod tests {
             }
             Err(error) => panic!("bind shutdown test: {error}"),
         };
-        let _socket_file = SocketFile(path.clone());
+        let lock_path = std::env::temp_dir().join(format!(
+            "junction-held-shutdown-{}/lock",
+            std::process::id()
+        ));
+        let socket_file = SocketFile {
+            path: path.clone(),
+            _lock: WorkspaceLock::acquire(&lock_path).unwrap().unwrap(),
+        };
         let args = fixture_args();
         let mut message = fixtures()["valid"][0]["message"].clone();
         let now = now_ms();
@@ -585,12 +601,7 @@ mod tests {
                     committed.lock().unwrap().push(ledger.clone());
                     Ok(())
                 },
-                WorkspaceLock::acquire(&std::env::temp_dir().join(format!(
-                    "junction-held-shutdown-{}/lock",
-                    std::process::id()
-                )))
-                .unwrap()
-                .unwrap(),
+                socket_file,
             )),
         };
         let (shutdown, stopping) = watch::channel(false);
@@ -610,16 +621,54 @@ mod tests {
             "cannot drop an in-flight durable operation"
         );
         assert!(writes.lock().unwrap().is_empty());
+        assert!(WorkspaceLock::acquire(&lock_path).unwrap().is_none());
+        assert!(path.exists());
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(2), coordinator)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        let replacement = WorkspaceLock::acquire(&lock_path).unwrap().unwrap();
+        assert!(
+            !path.exists(),
+            "normal shutdown must unlink before unlocking"
+        );
         let writes = writes.lock().unwrap();
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0]["owners"][0]["acceptedRevision"], 0);
         assert!(writes[0]["applied"]["state"].is_null());
+        drop(replacement);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn panicking_state_operation_cleans_up_its_socket_and_lock() {
+        let args = fixture_args();
+        let socket = fixture_socket("panicking-operation");
+        let path = socket.path.clone();
+        let lock_path = path.parent().unwrap().join("lock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut owner = StateStore {
+            owned: Some((
+                RuntimeState::new(&args, None, now_ms()),
+                |_: &Value| -> Result<(), String> { panic!("persistence panic") },
+                socket,
+            )),
+        };
+        let operation =
+            tokio::spawn(async move { owner.apply(|_, persist| persist(&json!({}))).await });
+        assert!(operation.await.unwrap_err().is_panic());
+        let replacement = WorkspaceLock::acquire(&lock_path).unwrap().unwrap();
+        assert!(
+            !path.exists(),
+            "panic must unlink before releasing the lock"
+        );
+        drop(listener);
+        let replacement_listener = UnixListener::bind(&path).unwrap();
+        drop(replacement_listener);
+        fs::remove_file(&path).unwrap();
+        drop(replacement);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -635,7 +684,10 @@ mod tests {
         args.ledger = directory.join("ledger");
         let lock = WorkspaceLock::acquire(&args.lock).unwrap().unwrap();
         let listener = UnixListener::bind(&args.listen).unwrap();
-        let socket_file = SocketFile(args.listen.clone());
+        let socket_file = SocketFile {
+            path: args.listen.clone(),
+            _lock: lock,
+        };
         let mut message = fixtures()["valid"][0]["message"].clone();
         let now = now_ms();
         message["pid"] = json!(std::process::id());
@@ -659,7 +711,7 @@ mod tests {
                     }
                     ledger.write(value)
                 },
-                lock,
+                socket_file,
             )),
         };
         let (_shutdown, stopping) = watch::channel(false);
@@ -688,6 +740,7 @@ mod tests {
             "cancelled coordinator released lock before its write finished"
         );
         assert!(!args.ledger.exists(), "write must still be held");
+        assert!(args.listen.exists(), "held write must still own its socket");
         release.send(()).unwrap();
         // Acquiring the real lock also synchronizes with completion of the
         // blocking operation, not just the writer returning before lock drop.
@@ -701,12 +754,19 @@ mod tests {
         })
         .await
         .expect("lock must be released after cancelled write completes");
+        assert!(
+            !args.listen.exists(),
+            "socket must already be unlinked when the replacement acquires the lock"
+        );
+        let replacement_listener = UnixListener::bind(&args.listen).unwrap();
         let ledger = LedgerStore::new(&args.ledger).read().unwrap();
         assert_eq!(ledger["owners"][0]["acceptedRevision"], 0);
         assert!(WorkspaceLock::acquire(&args.lock).unwrap().is_none());
-        drop(replacement);
         drop(client);
-        drop(socket_file);
+        assert!(args.listen.exists(), "replacement socket must survive");
+        drop(replacement_listener);
+        fs::remove_file(&args.listen).unwrap();
+        drop(replacement);
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -244,14 +244,6 @@ pub fn normalize_path(path: &str) -> String {
     result
 }
 
-/// Canonicalize numeric values that JSON.stringify represents as integers.
-pub fn json_number(value: &Value) -> Value {
-    match value.as_f64() {
-        Some(n) if n >= 0.0 && n <= 9_007_199_254_740_991.0 && n.fract() == 0.0 => json!(n as u64),
-        _ => value.clone(),
-    }
-}
-
 /// Compact JSON with ECMAScript number formatting, used for stable identities.
 pub fn js_json(value: &Value) -> String {
     match value {
