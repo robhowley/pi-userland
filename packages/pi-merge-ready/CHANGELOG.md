@@ -53,6 +53,13 @@
 
 * **pi-merge-ready:** show repairing status in watch footer ([#164](https://github.com/robhowley/pi-userland/issues/164)) ([bbe9289](https://github.com/robhowley/pi-userland/commit/bbe928991573869a7d6396a77a7452e9411bb84d))
 
+## [0.12.1](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v0.12.0...pi-merge-ready-v0.12.1) (2026-07-29)
+
+
+### Bug Fixes
+
+* **pi-session-deck:** refresh package descriptions and Session Deck README ([#150](https://github.com/robhowley/pi-userland/issues/150)) ([920ee2b](https://github.com/robhowley/pi-userland/commit/920ee2b01bedb6693729731534085ba857dc16e7))
+
 ## [0.12.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v0.11.0...pi-merge-ready-v0.12.0) (2026-07-17)
 
 
@@ -66,6 +73,7 @@
 ### Features
 
 * **pi-merge-ready:** refresh ambient status bar on ttl expiry ([#109](https://github.com/robhowley/pi-userland/issues/109)) ([21e3027](https://github.com/robhowley/pi-userland/commit/21e302731440b0196534f308dd7406af92b94d4d))
+* **pi-session-deck:** persist raw session metadata ([#106](https://github.com/robhowley/pi-userland/issues/106)) ([4fa9956](https://github.com/robhowley/pi-userland/commit/4fa995639e4965dd049b587bb63e58a756a24888))
 
 ## [0.10.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v0.9.0...pi-merge-ready-v0.10.0) (2026-07-08)
 
