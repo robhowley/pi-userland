@@ -91,7 +91,6 @@ type SpawnProcess = (
 type ConnectSocket = (path: string) => Socket;
 
 export interface PresentationClientOptions {
-  descriptionReservation?: import('./config.js').DescriptionReservation;
   target: PresentationTarget;
   source: PresentationSourceIdentity;
   coordinatorPath: string;
@@ -444,11 +443,7 @@ class AttachedPresentationClient implements PresentationClient {
     try {
       const child = this.options.spawn(
         this.options.coordinatorPath,
-        presentationCoordinatorLaunchArgs(
-          this.paths,
-          this.options.target,
-          this.options.descriptionReservation,
-        ),
+        presentationCoordinatorLaunchArgs(this.paths, this.options.target),
         {
           shell: false,
           detached: true,

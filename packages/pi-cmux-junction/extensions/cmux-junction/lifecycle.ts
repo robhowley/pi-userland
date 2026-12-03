@@ -24,7 +24,7 @@ import {
   type LifecycleTarget,
 } from './lifecycle-client.js';
 import type { ProcessRunner } from './process.js';
-import { loadJunctionConfig, matchDescriptionReservation } from './config.js';
+import { loadJunctionConfig } from './config.js';
 import { attachPresentationClient, type PresentationClient } from './presentation-client.js';
 import type { ProducerViewStore } from './producer-view.js';
 import {
@@ -167,20 +167,13 @@ export function registerJunctionLifecycle(
     try {
       await shutdownRuntime();
       const config = loadConfig(ctx.cwd, ctx.isProjectTrusted());
-      if (config.disableStatus && !config.enablePresentation) return;
+      if (config.disableStatus && !dependencies.producerViews) return;
       const eligibility = lifecycleEligibility(ctx, env);
       if (!eligibility.eligible || !eligibility.target || !eligibility.sessionId) return;
       const resolved = await resolveTarget(ctx.cwd, eligibility.target, cmuxOptions);
       if (!resolved.ok) return;
       const { socketPath, workspaceId, surfaceId } = resolved;
       const target: LifecycleTarget = { socketPath, workspaceId, surfaceId };
-      const descriptionReservation = matchDescriptionReservation(
-        config.descriptionReservations,
-        target,
-      );
-      const presentationEnabled =
-        config.enablePresentation && descriptionReservation && dependencies.producerViews;
-      if (config.disableStatus && !presentationEnabled) return;
       const coordinator = dependencies.coordinatorPath
         ? { ok: true as const, path: dependencies.coordinatorPath }
         : resolveCoordinator();
@@ -217,18 +210,16 @@ export function registerJunctionLifecycle(
             onCoordinatorError,
             env,
             now,
-            ...(descriptionReservation ? { descriptionReservation } : {}),
           });
-      const presentation = presentationEnabled
+      const presentation = dependencies.producerViews
         ? (dependencies.attachPresentation ?? attachPresentationClient)(
-            dependencies.producerViews!,
+            dependencies.producerViews,
             {
               target,
               source: owner,
               coordinatorPath,
               onCoordinatorError,
               env,
-              descriptionReservation,
             },
           )
         : null;

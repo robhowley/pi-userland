@@ -37,6 +37,11 @@ try {
     'native/Cargo.toml',
     'native/Cargo.lock',
     'native/src/main.rs',
+    'native/src/presentation.rs',
+    'native/src/presentation_protocol.rs',
+    'extensions/cmux-junction/producer-view.ts',
+    'extensions/cmux-junction/presentation-client.ts',
+    'extensions/cmux-junction/presentation-protocol.mjs',
     'LICENSE',
     'THIRD_PARTY_LICENSES.txt',
   ]) {
@@ -47,9 +52,7 @@ try {
   }
   assert.ok(
     !pack.files.some((file) =>
-      /__tests__|native\/target|\/coordinator\.mjs|presentation-core\.mjs|description-publisher\.mjs/.test(
-        file.path,
-      ),
+      /__tests__|native\/target|\/coordinator\.mjs|\/sidebar\/|\.swift$|\.j2$/.test(file.path),
     ),
   );
   writeFileSync(join(temporary, 'package.json'), '{"private":true,"type":"module"}');

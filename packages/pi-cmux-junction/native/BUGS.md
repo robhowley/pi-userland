@@ -15,11 +15,14 @@ without taking the archive's version bump; Release Please owns the next version.
 | B5  | Three malformed lines followed by a valid lifecycle frame in one chunk | Close after line three; discard the remaining frame                   | Socket is destroyed, but the following valid frame is still accepted | Fixed; decoder and production I/O loop tested  |
 
 - B1/B2: compared directly with the unchanged JavaScript lifecycle oracle.
-- B3: existing clients reproduced the escaping asynchronous error.
+- B3: the lifecycle and producer clients reproduced the escaping asynchronous error.
 - B4: original `runCmux` and Rust both reproduced the unbounded wait; test cleanup killed the child.
 - B5: original socket data loop and Rust parity decoder continue through the current chunk.
 - Final lifecycle differential suite: 580 unchanged comparisons and 5 explicit
   original-bug-to-corrected-output checks; the JavaScript oracle remains unchanged.
-- Porting discrepancies were corrected before the checkpoint: Unicode tie ordering,
-  in-flight shutdown persistence, reply bursts, incomplete UTF-8 length accounting,
-  and cancellation of queued description work.
+- Lifecycle porting discrepancies were corrected before the checkpoint: Unicode
+  tie ordering, in-flight shutdown persistence, reply bursts and incomplete UTF-8
+  length accounting.
+
+Producer updates are accepted and retained in coordinator memory, but not yet
+displayed. These lifecycle fixes do not add producer display output.

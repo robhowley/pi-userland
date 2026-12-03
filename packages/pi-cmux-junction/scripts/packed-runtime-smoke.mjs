@@ -28,21 +28,19 @@ export async function runtimeSmoke() {
   const directory = mkdtempSync('/tmp/junction-native-');
   const socketPath = join(directory, 'runtime.sock');
   const ledgerPath = join(directory, 'ledger.json');
-  const descriptionPath = join(directory, 'description.json');
   const commandLog = join(directory, 'commands.jsonl');
   const cmux = join(directory, 'cmux');
   const workspaceId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
-  const windowId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
-  writeFileSync(descriptionPath, 'null');
   writeFileSync(
     cmux,
     `#!${process.execPath}
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(commandLog)}, JSON.stringify(args)+'\\n');
-if (args.includes('list')) console.log(JSON.stringify({window_id:${JSON.stringify(windowId)},workspaces:[{id:${JSON.stringify(workspaceId)},description:JSON.parse(fs.readFileSync(${JSON.stringify(descriptionPath)},'utf8'))}]}));
-if (args.includes('set-description')) fs.writeFileSync(${JSON.stringify(descriptionPath)},JSON.stringify(args[args.indexOf('--description')+1]));
-if (args.includes('clear-description')) fs.writeFileSync(${JSON.stringify(descriptionPath)},'null');
+const command = args[2];
+if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junction') {
+  throw new Error('Only lifecycle status commands are allowed: ' + JSON.stringify(args));
+}
 `,
     { mode: 0o755 },
   );
@@ -64,12 +62,6 @@ if (args.includes('clear-description')) fs.writeFileSync(${JSON.stringify(descri
       join(directory, 'fake-cmux.sock'),
       '--workspace',
       workspaceId,
-      '--description-reservation',
-      JSON.stringify({
-        socketPath: join(directory, 'fake-cmux.sock'),
-        windowId,
-        workspaceId,
-      }),
     ],
     { env: { ...process.env, CMUX_BUNDLED_CLI_PATH: cmux }, stdio: ['ignore', 'ignore', 'pipe'] },
   );
@@ -141,8 +133,10 @@ if (args.includes('clear-description')) fs.writeFileSync(${JSON.stringify(descri
     );
     assert.equal(JSON.parse(readFileSync(ledgerPath)).owners.length, 1);
     assert.equal(statSync(ledgerPath).mode & 0o777, 0o600);
+    const lifecycleCommands = readFileSync(commandLog, 'utf8');
     const presentation = channel();
-    const presentationAck = await presentation({
+    const producer = { key: 'pack', label: 'Packed consumer' };
+    const producerMessage = {
       ...common,
       protocol: 'pi-junction.presentation.v1',
       kind: 'snapshot',
@@ -150,15 +144,35 @@ if (args.includes('clear-description')) fs.writeFileSync(${JSON.stringify(descri
       revision: 0,
       views: [
         {
-          producer: { key: 'pack', label: 'Packed consumer' },
-          items: [{ key: 'item', title: 'Native runtime', rows: [{ value: 'Passed' }] }],
+          producer,
+          items: [{ key: 'item', title: 'Native runtime', rows: [{ value: 'Running' }] }],
         },
       ],
+    };
+    assert.deepEqual(await presentation(producerMessage), {
+      ...common,
+      protocol: producerMessage.protocol,
+      kind: 'ack',
+      acceptedGeneration: 1,
+      acceptedRevision: 0,
+      acceptedKind: 'snapshot',
     });
-    assert.equal(presentationAck.acceptedGeneration, 1);
-    await waitFor(
-      () => JSON.parse(readFileSync(descriptionPath))?.startsWith('J2\u001f'),
-      'presentation publication',
+    const replacement = await presentation({
+      ...producerMessage,
+      sourceGeneration: 1,
+      revision: 1,
+      views: [
+        { producer, items: [{ key: 'replacement', title: 'Replacement snapshot', rows: [] }] },
+      ],
+    });
+    assert.equal(replacement.acceptedGeneration, 1);
+    assert.equal(replacement.acceptedRevision, 1);
+    assert.equal(replacement.acceptedKind, 'snapshot');
+    await delay(100);
+    assert.equal(
+      readFileSync(commandLog, 'utf8'),
+      lifecycleCommands,
+      'Producer updates must not emit cmux commands',
     );
     const goodbye = {
       ...common,
@@ -169,32 +183,26 @@ if (args.includes('clear-description')) fs.writeFileSync(${JSON.stringify(descri
       sentAt: Date.now(),
     };
     assert.equal((await lifecycle(goodbye)).acceptedKind, 'goodbye');
-    // Presentation alone keeps the shared coordinator alive.
-    assert.equal(
-      (
-        await presentation({
-          ...common,
-          protocol: 'pi-junction.presentation.v1',
-          kind: 'snapshot',
-          sourceGeneration: 1,
-          revision: 1,
-          views: [],
-        })
-      ).acceptedRevision,
-      1,
-    );
-    assert.equal(
-      (
-        await presentation({
-          ...common,
-          protocol: 'pi-junction.presentation.v1',
-          kind: 'goodbye',
-          sourceGeneration: 1,
-          revision: 2,
-        })
-      ).acceptedKind,
-      'goodbye',
-    );
+    // The producer source keeps the coordinator alive after lifecycle departure.
+    const withdrawal = await presentation({
+      ...producerMessage,
+      sourceGeneration: 1,
+      revision: 2,
+      views: [],
+    });
+    assert.equal(withdrawal.acceptedGeneration, 1);
+    assert.equal(withdrawal.acceptedRevision, 2);
+    assert.equal(withdrawal.acceptedKind, 'snapshot');
+    const { views: _views, ...producerGoodbye } = producerMessage;
+    const producerGoodbyeAck = await presentation({
+      ...producerGoodbye,
+      kind: 'goodbye',
+      sourceGeneration: 1,
+      revision: 3,
+    });
+    assert.equal(producerGoodbyeAck.acceptedGeneration, 1);
+    assert.equal(producerGoodbyeAck.acceptedRevision, 3);
+    assert.equal(producerGoodbyeAck.acceptedKind, 'goodbye');
     const [code, signal] = await Promise.race([
       exited,
       delay(12000).then(() => {
@@ -204,13 +212,19 @@ if (args.includes('clear-description')) fs.writeFileSync(${JSON.stringify(descri
     assert.equal(code, 0, stderr);
     assert.equal(signal, null);
     assert.equal(existsSync(socketPath), false);
-    assert.equal(JSON.parse(readFileSync(descriptionPath)), null);
     const ledger = JSON.parse(readFileSync(ledgerPath));
     assert.equal(ledger.owners.length, 0);
     assert.equal(ledger.applied.state, null);
-    assert.ok(readFileSync(commandLog, 'utf8').includes('clear-status'));
+    const commands = readFileSync(commandLog, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(commands.some((args) => args[2] === 'clear-status'));
+    assert.ok(
+      commands.every(
+        (args) => ['set-status', 'clear-status'].includes(args[2]) && args[3] === 'pi-junction',
+      ),
+      `Unexpected cmux commands: ${JSON.stringify(commands)}`,
+    );
     console.log(
-      `Native ${await packageVersion()} socket, lifecycle, presentation, persistence and cleanup passed.`,
+      `Native ${await packageVersion()} socket, lifecycle, producer ACKs, persistence and cleanup passed.`,
     );
   } finally {
     sockets.forEach((socket) => socket.destroy());

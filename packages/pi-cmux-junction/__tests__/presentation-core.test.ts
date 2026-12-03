@@ -25,18 +25,6 @@ function view(producerKey: string, itemKeys = ['item-a']) {
   };
 }
 
-function heavyViews(count: number) {
-  return Array.from({ length: count }, (_, blockIndex) => ({
-    producer: { key: `heavy-${String(blockIndex).padStart(2, '0')}`, label: 'Heavy' },
-    items: Array.from({ length: 8 }, (_, itemIndex) => ({
-      key: `item-${itemIndex}`,
-      title: 'Item',
-      summary: '%'.repeat(512),
-      rows: [],
-    })),
-  }));
-}
-
 function snapshot(overrides: Record<string, unknown> = {}) {
   return {
     protocol: PRESENTATION_PROTOCOL,
@@ -83,100 +71,6 @@ function acceptedGeneration(result: any) {
   expect(result).toMatchObject({ ok: true, acceptedGeneration: expect.any(Number) });
   return result.acceptedGeneration as number;
 }
-
-describe('committed projection callback', () => {
-  it('notifies after accepted heartbeats, empty snapshots, goodbye and actual expiry only', () => {
-    let time = 0;
-    const onProjection = vi.fn();
-    const core = createPresentationCore({ target, now: () => time, onProjection });
-    expect(onProjection).not.toHaveBeenCalled();
-    core.maintain();
-    expect(onProjection).not.toHaveBeenCalled();
-    const generation = acceptedGeneration(core.acceptSnapshot(snapshot(), 'socket-a'));
-    const first = core.projection();
-    core.acceptSnapshot(snapshot({ revision: 1, sourceGeneration: generation }), 'socket-a');
-    expect(core.projection()).toEqual(first);
-    expect(onProjection).toHaveBeenCalledTimes(2);
-    core.acceptSnapshot(
-      snapshot({ revision: 2, views: [], sourceGeneration: generation }),
-      'socket-a',
-    );
-    expect(core.isQuiescent()).toBe(false);
-    expect(onProjection.mock.lastCall?.[0].kind).toBe('clear');
-    expect(core.goodbye(goodbye(generation, { revision: 3 }), 'socket-a').ok).toBe(true);
-    expect(onProjection).toHaveBeenCalledTimes(4);
-    core.acceptSnapshot(snapshot({ connectionId: 'other' }), 'socket-b');
-    time = PRESENTATION_RECEIPT_EXPIRY_MS;
-    expect(core.maintain().changed).toBe(true);
-    expect(onProjection).toHaveBeenCalledTimes(6);
-    core.maintain();
-    expect(onProjection).toHaveBeenCalledTimes(6);
-  });
-
-  it.each([
-    'malformed',
-    'wrong-target',
-    'stale',
-    'fenced',
-    'dead',
-    'capacity',
-    'collision',
-    'source-limit',
-  ])('does not notify or move projection on %s rejection', (reason) => {
-    const onProjection = vi.fn();
-    let dead = false;
-    let capacity = true;
-    const core = createPresentationCore({
-      target,
-      onProjection,
-      probePid: () => (dead ? 'missing' : 'match'),
-      capacity: () => capacity,
-      ...(reason === 'collision' ? { sourceId: () => 'a'.repeat(64) } : {}),
-    });
-    core.acceptSnapshot(snapshot(), 'socket-a');
-    if (reason === 'source-limit') {
-      for (let index = 1; index < MAX_PRESENTATION_SOURCES; index += 1)
-        core.acceptSnapshot(snapshot({ runtimeId: `runtime-${index}` }), `socket-${index}`);
-    }
-    const before = core.projection();
-    onProjection.mockClear();
-    dead = reason === 'dead';
-    capacity = reason !== 'capacity';
-    const input =
-      reason === 'malformed'
-        ? {}
-        : snapshot({
-            revision: reason === 'stale' ? 0 : 1,
-            ...(reason === 'wrong-target' ? { workspaceId: 'other' } : {}),
-            ...(['collision', 'source-limit'].includes(reason) ? { runtimeId: 'new-runtime' } : {}),
-            ...(reason === 'fenced' ? { sourceGeneration: 999 } : {}),
-          });
-    expect(
-      core.acceptSnapshot(
-        input,
-        ['collision', 'source-limit'].includes(reason) ? 'new-socket' : 'socket-a',
-      ).ok,
-    ).toBe(false);
-    expect(core.projection()).toBe(before);
-    expect(onProjection).not.toHaveBeenCalled();
-  });
-
-  it('isolates thrown and asynchronous callback failures from acceptance', async () => {
-    for (const onProjection of [
-      () => {
-        throw new Error('publication');
-      },
-      async () => {
-        throw new Error('publication');
-      },
-    ]) {
-      const core = createPresentationCore({ target, onProjection });
-      expect(core.acceptSnapshot(snapshot(), 'socket-a').ok).toBe(true);
-      await Promise.resolve();
-      expect(core.isQuiescent()).toBe(false);
-    }
-  });
-});
 
 describe('presentation source identity and blocks', () => {
   it('uses the full stable tuple and full lowercase SHA-256', () => {
@@ -265,7 +159,6 @@ describe('presentation source identity and blocks', () => {
       'socket-a',
     );
     expect(core.blocks()).toEqual([]);
-    expect(core.projection()).toMatchObject({ kind: 'clear', metrics: { byteCount: 0 } });
     expect(core.isQuiescent()).toBe(false);
     expect(core.diagnostics()).toMatchObject({ sourceCount: 1, blockCount: 0 });
   });
@@ -299,88 +192,25 @@ describe('presentation source identity and blocks', () => {
 });
 
 describe('presentation candidate transaction', () => {
-  it('starts clear, rejects an oversized first source, and accepts a smaller same-revision retry', () => {
-    const core = createPresentationCore({ target, probePid: () => 'match' });
-    const clear = core.projection();
-    expect(clear).toMatchObject({ kind: 'clear', metrics: { byteCount: 0 } });
-
-    expect(core.acceptSnapshot(snapshot({ views: heavyViews(64) }), 'socket-a')).toEqual({
-      ok: false,
-      reason: 'capacity',
-    });
-    expect(core.projection()).toBe(clear);
-    expect(core.diagnostics()).toMatchObject({ sourceCount: 0, nextGeneration: 0 });
-
-    expect(core.acceptSnapshot(snapshot({ views: [view('small')] }), 'socket-a')).toMatchObject({
-      ok: true,
-      acceptedGeneration: 1,
-      acceptedRevision: 0,
-    });
-    expect(core.projection()).toMatchObject({ kind: 'set', digest: expect.any(String) });
-  });
-
-  it('accepts a replacement that frees aggregate capacity', () => {
-    const core = createPresentationCore({ target, probePid: () => 'match' });
-    const firstGeneration = acceptedGeneration(
-      core.acceptSnapshot(snapshot({ views: heavyViews(48) }), 'socket-a'),
-    );
-    const second = snapshot({
-      surfaceId: 'surface-b',
-      sessionId: 'session-b',
-      runtimeId: 'runtime-b',
-      pid: 4322,
-      connectionId: 'connection-b',
-      views: heavyViews(8),
-    });
-    expect(core.acceptSnapshot(second, 'socket-b')).toMatchObject({ ok: true });
-    const before = core.projection();
-
-    expect(
-      core.acceptSnapshot(
-        snapshot({
-          sourceGeneration: firstGeneration,
-          revision: 1,
-          views: heavyViews(56),
-        }),
-        'socket-a',
-      ),
-    ).toEqual({ ok: false, reason: 'capacity' });
-    expect(core.projection()).toBe(before);
-
-    expect(
-      core.acceptSnapshot(
-        snapshot({ sourceGeneration: firstGeneration, revision: 1, views: [view('small')] }),
-        'socket-a',
-      ),
-    ).toMatchObject({ ok: true });
-    expect(core.projection()).toMatchObject({ kind: 'set' });
-    expect(core.projection()).not.toBe(before);
-  });
-
-  it('preserves state, generation, revision, receipt lease, blocks, and projection on rejection', () => {
+  it('preserves state, generation, revision, receipt lease, and blocks on rejection', () => {
     let now = 10_000;
-    let capacity = true;
     const core = createPresentationCore({
       target,
       now: () => now,
       probePid: () => 'match',
-      capacity: () => capacity,
     });
     const generation = acceptedGeneration(core.acceptSnapshot(snapshot(), 'socket-a'));
     const beforeBlocks = core.blocks();
-    const beforeProjection = core.projection();
     const beforeDiagnostics = core.diagnostics();
 
-    capacity = false;
     now += PRESENTATION_RECEIPT_EXPIRY_MS - 1;
     expect(
       core.acceptSnapshot(
-        snapshot({ sourceGeneration: generation, revision: 1, views: [view('replacement')] }),
+        snapshot({ sourceGeneration: generation + 1, revision: 1, views: [view('replacement')] }),
         'socket-a',
       ),
-    ).toEqual({ ok: false, reason: 'capacity' });
+    ).toEqual({ ok: false, reason: 'fenced' });
     expect(core.blocks()).toBe(beforeBlocks);
-    expect(core.projection()).toBe(beforeProjection);
     expect(core.diagnostics()).toEqual(beforeDiagnostics);
 
     now += 1;
@@ -388,16 +218,11 @@ describe('presentation candidate transaction', () => {
     expect(core.isQuiescent()).toBe(true);
   });
 
-  it('rejects stale revisions, wrong generations, reused PIDs, and thrown capacity checks', () => {
+  it('rejects stale revisions, wrong generations, and reused PIDs', () => {
     let pid = 'match';
-    let throwCapacity = false;
     const core = createPresentationCore({
       target,
       probePid: () => pid,
-      capacity: () => {
-        if (throwCapacity) throw new Error('no projection');
-        return true;
-      },
     });
     const generation = acceptedGeneration(core.acceptSnapshot(snapshot(), 'socket-a'));
     expect(
@@ -410,11 +235,6 @@ describe('presentation candidate transaction', () => {
     expect(
       core.acceptSnapshot(snapshot({ sourceGeneration: generation, revision: 1 }), 'socket-a'),
     ).toEqual({ ok: false, reason: 'dead-source' });
-    pid = 'match';
-    throwCapacity = true;
-    expect(
-      core.acceptSnapshot(snapshot({ sourceGeneration: generation, revision: 1 }), 'socket-a'),
-    ).toEqual({ ok: false, reason: 'capacity' });
     expect(core.blocks()[0].producer.key).toBe('producer-a');
   });
 
@@ -560,7 +380,7 @@ describe('presentation fencing and liveness', () => {
       ok: true,
       removed: true,
     });
-    expect(core.projection()).toMatchObject({ kind: 'clear' });
+    expect(core.blocks()).toEqual([]);
     expect(
       core.acceptSnapshot(snapshot({ sourceGeneration: generation, revision: 2 }), 'socket-a'),
     ).toEqual({ ok: false, reason: 'fenced' });

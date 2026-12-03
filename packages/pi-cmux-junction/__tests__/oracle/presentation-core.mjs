@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto';
 import { normalize } from 'node:path';
-import { projectPresentationJ1 } from './presentation-j1.mjs';
 import { decodePresentationRequest } from '../../extensions/cmux-junction/presentation-protocol.mjs';
 
 export const MAX_PRESENTATION_SOURCES = 16;
@@ -60,21 +59,6 @@ function bindingMatches(binding, source, message) {
   );
 }
 
-function capacityAccepted(capacity, blocks) {
-  if (!capacity) return true;
-  try {
-    const result = capacity(blocks);
-    return result === true || result?.ok === true;
-  } catch {
-    return false;
-  }
-}
-
-function projected(blocks) {
-  const result = projectPresentationJ1(blocks);
-  return result.kind === 'reject' ? null : result;
-}
-
 export function createPresentationCore(options) {
   const now = options.now ?? Date.now;
   const probePid = options.probePid ?? (() => 'unverifiable');
@@ -83,16 +67,6 @@ export function createPresentationCore(options) {
   let bindings = new Map();
   let nextGeneration = 0;
   let blocks = Object.freeze([]);
-  let projection = projectPresentationJ1(blocks);
-
-  const notifyProjection = () => {
-    try {
-      Promise.resolve(options.onProjection?.(projection)).catch(() => undefined);
-    } catch {
-      // Publication cannot change committed source acceptance or delay its ACK.
-    }
-  };
-
   const notifyIfEmptied = (previousSize) => {
     if (previousSize > 0 && sources.size === 0) options.onEmpty?.();
   };
@@ -176,10 +150,6 @@ export function createPresentationCore(options) {
     draftSources.set(identity.sourceId, candidate);
     if (draftSources.size > MAX_PRESENTATION_SOURCES) return reject('source-limit');
     const draftBlocks = orderedBlocks(draftSources);
-    const draftProjection = projected(draftBlocks);
-    if (!draftProjection || !capacityAccepted(options.capacity, draftBlocks)) {
-      return reject('capacity');
-    }
 
     const draftBindings = new Map(bindings);
     draftBindings.set(socketToken, {
@@ -191,8 +161,6 @@ export function createPresentationCore(options) {
     bindings = draftBindings;
     nextGeneration = draftNextGeneration;
     blocks = draftBlocks;
-    projection = draftProjection;
-    notifyProjection();
     return {
       ok: true,
       acceptedGeneration: generation,
@@ -225,12 +193,8 @@ export function createPresentationCore(options) {
     const draftSources = new Map(sources);
     draftSources.delete(identity.sourceId);
     const draftBlocks = orderedBlocks(draftSources);
-    const draftProjection = projected(draftBlocks);
-    if (!draftProjection) return reject('capacity');
     sources = draftSources;
     blocks = draftBlocks;
-    projection = draftProjection;
-    notifyProjection();
     // Retain the physical binding until EOF so traffic after goodbye remains fenced.
     notifyIfEmptied(previousSize);
     return {
@@ -276,13 +240,9 @@ export function createPresentationCore(options) {
       }
     }
     const draftBlocks = orderedBlocks(draftSources);
-    const draftProjection = projected(draftBlocks);
-    if (!draftProjection) return { ok: true, changed: false };
     sources = draftSources;
     bindings = draftBindings;
     blocks = draftBlocks;
-    projection = draftProjection;
-    if (previousSize !== sources.size) notifyProjection();
     notifyIfEmptied(previousSize);
     return { ok: true, changed: previousSize !== sources.size };
   };
@@ -293,7 +253,6 @@ export function createPresentationCore(options) {
     connectionClosed,
     maintain,
     blocks: () => blocks,
-    projection: () => projection,
     isQuiescent: () => sources.size === 0,
     diagnostics: () => ({
       sourceCount: sources.size,

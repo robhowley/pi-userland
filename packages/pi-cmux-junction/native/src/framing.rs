@@ -93,9 +93,11 @@ impl Decoder {
         }
         self.buffer.drain(..consumed);
         let maximum = match self.protocol {
-            Some(Protocol::Lifecycle) => 16 * 1024,
-            None if !self.buffer.starts_with(b"{") => 16 * 1024,
-            _ => 528 * 1024,
+            Some(Protocol::Lifecycle) => crate::lifecycle_protocol::MAX_LIFECYCLE_FRAME_BYTES,
+            None if !self.buffer.starts_with(b"{") => {
+                crate::lifecycle_protocol::MAX_LIFECYCLE_FRAME_BYTES
+            }
+            _ => crate::presentation_protocol::MAX_REQUEST_BYTES,
         };
         if decoded_buffer_length(&self.buffer) > maximum {
             self.closed = true;

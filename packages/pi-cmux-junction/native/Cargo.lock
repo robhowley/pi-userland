@@ -345,7 +345,6 @@ dependencies = [
  "icu_locale",
  "libc",
  "ryu-js",
- "serde",
  "serde_json",
  "sha2",
  "tokio",

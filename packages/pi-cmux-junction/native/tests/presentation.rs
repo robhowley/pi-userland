@@ -1,12 +1,10 @@
-use junction_coordinator::description::{validate_reservation, DescriptionPublisher};
+use junction_coordinator::compat::{js_json, normalize_path, sha256};
 use junction_coordinator::presentation::{source_id, source_tuple, PresentationCore};
 use junction_coordinator::presentation_protocol::{
     ack, decode, decode_line, rejection, MAX_REQUEST_BYTES, PROTOCOL,
 };
 use junction_coordinator::process::Probe;
-use junction_coordinator::projection::{js_json, normalize_path, project, sha256};
 use serde_json::{json, Value};
-use std::path::Path;
 
 fn target() -> Value {
     json!({"socketPath":"/tmp/a/../cmux.sock","workspaceId":"workspace-a"})
@@ -55,49 +53,6 @@ fn source_identity_accepts_equivalent_integer_and_float_wire_numbers() {
     );
     // The final message uses integer spellings again and still owns the source.
     assert_eq!(core.goodbye(&goodbye(1, 2), "a")["removed"], true);
-}
-
-#[test]
-fn all_existing_sidebar_projection_goldens_match_exact_bytes_and_metrics() {
-    let directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../extensions/cmux-junction/sidebar/fixtures");
-    let manifest: Value =
-        serde_json::from_slice(&std::fs::read(directory.join("manifest.json")).unwrap()).unwrap();
-    let mut count = 0;
-    for case in manifest["cases"].as_array().unwrap() {
-        let Some(blocks) = case.get("blocks") else {
-            continue;
-        };
-        let expected =
-            std::fs::read_to_string(directory.join(case["filename"].as_str().unwrap())).unwrap();
-        let result = project(blocks);
-        assert_eq!(result["kind"], "set", "{}: {result}", case["filename"]);
-        assert_eq!(
-            result["j1"].as_str().unwrap(),
-            expected,
-            "{}",
-            case["filename"]
-        );
-        assert_eq!(result["digest"], case["sha256"], "{}", case["filename"]);
-        assert_eq!(result["metrics"], case["metrics"], "{}", case["filename"]);
-        count += 1;
-    }
-    assert_eq!(count, 90);
-}
-
-#[test]
-fn projection_is_sorted_exact_and_uses_literal_unicode_and_absence_markers() {
-    let a = "a".repeat(64);
-    let b = "b".repeat(64);
-    let blocks = json!([{"sourceId":b,"producer":{"key":"p","label":"e\u{301}"},"items":[{"key":"i","title":"%␞␟∅😀","rows":[]}]},{"sourceId":a,"producer":{"key":"p","label":"é"},"items":[{"key":"i","title":"Item","rows":[]}]}]);
-    let first = project(&blocks);
-    let mut reverse = blocks.clone();
-    reverse.as_array_mut().unwrap().reverse();
-    assert_eq!(first, project(&reverse));
-    assert!(first["j1"].as_str().unwrap().contains("%␞␟∅😀"));
-    assert!(first["j1"].as_str().unwrap().ends_with('\u{1d}'));
-    let dup = json!([blocks[0], blocks[0]]);
-    assert_eq!(project(&dup)["code"], "duplicate-block");
 }
 
 #[test]
@@ -186,7 +141,7 @@ fn protocol_enforces_nested_limits_and_aggregate_counts() {
 }
 
 #[test]
-fn hrefs_use_https_without_credentials_and_normalize_at_projection() {
+fn hrefs_use_https_without_credentials_and_preserve_the_wire_value() {
     let mut v = view("p");
     for url in [
         "http://example.com",
@@ -199,19 +154,21 @@ fn hrefs_use_https_without_credentials_and_normalize_at_projection() {
         m["views"] = json!([v]);
         assert!(decode(&m).is_err(), "{url}");
     }
-    v["items"][0]["href"] = json!("HTTPS://EXAMPLE.COM:0443/é");
-    let result =
-        project(&json!([{"sourceId":"a".repeat(64),"producer":v["producer"],"items":v["items"]}]));
-    assert!(result["j1"]
-        .as_str()
-        .unwrap()
-        .contains("https://example.com/%C3%A9"));
+    let href = "HTTPS://EXAMPLE.COM:0443/é";
+    v["items"][0]["href"] = json!(href);
+    let mut message = snapshot();
+    message["views"] = json!([v]);
+    assert_eq!(
+        decode(&message).unwrap()["views"][0]["items"][0]["href"],
+        href
+    );
     let href = format!("https://example.com/{}", "é".repeat(1014));
     assert_eq!(href.len(), 2048);
-    v["items"][0]["href"] = json!(href);
-    let result =
-        project(&json!([{"sourceId":"a".repeat(64),"producer":v["producer"],"items":v["items"]}]));
-    assert!(result["j1"].as_str().unwrap().contains(&href));
+    message["views"][0]["items"][0]["href"] = json!(href);
+    assert_eq!(
+        decode(&message).unwrap()["views"][0]["items"][0]["href"],
+        href
+    );
 }
 
 #[test]
@@ -256,11 +213,10 @@ fn leases_renew_on_receipt_and_expire_at_exact_boundaries() {
     next["sourceGeneration"] = json!(generation);
     next["revision"] = json!(1);
     accepted(&core.accept_snapshot(&next, "a", 10_000.0, &matching));
-    assert_eq!(core.projection_revision(), 2);
     assert_eq!(core.maintain(69_999.0, &matching)["changed"], false);
     assert_eq!(core.maintain(70_000.0, &matching)["changed"], true);
     assert!(core.is_quiescent());
-    assert_eq!(core.projection()["kind"], "clear");
+    assert_eq!(core.blocks(), json!([]));
 }
 
 #[test]
@@ -296,7 +252,7 @@ fn goodbye_retains_binding_until_eof_and_empty_views_keep_lease() {
     m["views"] = json!([]);
     let generation = accepted(&core.accept_snapshot(&m, "a", 0.0, &matching));
     assert!(!core.is_quiescent());
-    assert_eq!(core.projection()["kind"], "clear");
+    assert_eq!(core.blocks(), json!([]));
     assert_eq!(core.goodbye(&goodbye(generation, 1), "a")["removed"], true);
     m["revision"] = json!(2);
     assert_eq!(
@@ -310,26 +266,75 @@ fn goodbye_retains_binding_until_eof_and_empty_views_keep_lease() {
 #[test]
 fn rejected_candidates_do_not_consume_generations_or_renew_receipts() {
     let mut core = PresentationCore::new(target());
-    core.set_reject_capacity(true);
     assert_eq!(
-        core.accept_snapshot(&snapshot(), "a", 0.0, &matching)["reason"],
-        "capacity"
+        core.accept_snapshot(&snapshot(), "a", 0.0, &|_, _| Probe::Missing)["reason"],
+        "dead-source"
     );
     assert_eq!(core.diagnostics()["nextGeneration"], 0);
-    core.set_reject_capacity(false);
     let generation = accepted(&core.accept_snapshot(&snapshot(), "a", 0.0, &matching));
     let before = core.blocks();
     let mut next = snapshot();
-    next["revision"] = json!(1);
     next["sourceGeneration"] = json!(generation);
-    core.set_reject_capacity(true);
     assert_eq!(
         core.accept_snapshot(&next, "a", 59_999.0, &matching)["reason"],
-        "capacity"
+        "stale-revision"
     );
     assert_eq!(core.blocks(), before);
     core.maintain(60_000.0, &matching);
     assert!(core.is_quiescent());
+}
+
+#[test]
+fn replacement_connection_changes_generation_and_fences_old_owner() {
+    let mut core = PresentationCore::new(target());
+    accepted(&core.accept_snapshot(&snapshot(), "old", 0.0, &matching));
+    let mut replacement = snapshot();
+    replacement["connectionId"] = json!("replacement");
+    replacement["sourceGeneration"] = json!(1);
+    assert_eq!(
+        core.accept_snapshot(&replacement, "new", 1.0, &matching)["reason"],
+        "fenced"
+    );
+    replacement["sourceGeneration"] = Value::Null;
+    assert_eq!(
+        accepted(&core.accept_snapshot(&replacement, "new", 2.0, &matching)),
+        2
+    );
+    let mut old = snapshot();
+    old["revision"] = json!(1);
+    assert_eq!(
+        core.accept_snapshot(&old, "old", 3.0, &matching)["reason"],
+        "fenced"
+    );
+    assert_eq!(core.goodbye(&goodbye(1, 1), "old")["reason"], "fenced");
+    assert_eq!(core.connection_closed("old", 4.0)["changed"], false);
+    assert_eq!(core.diagnostics()["sourceCount"], 1);
+    assert_eq!(core.diagnostics()["connectedCount"], 1);
+}
+
+#[test]
+fn snapshots_replace_only_their_source_and_empty_views_withdraw_content_not_owner() {
+    let mut core = PresentationCore::new(target());
+    accepted(&core.accept_snapshot(&snapshot(), "a", 0.0, &matching));
+    let mut sibling = snapshot();
+    sibling["surfaceId"] = json!("surface-b");
+    sibling["views"] = json!([view("producer-b")]);
+    assert_eq!(
+        accepted(&core.accept_snapshot(&sibling, "b", 0.0, &matching)),
+        2
+    );
+    let mut update = snapshot();
+    update["revision"] = json!(1);
+    update["sourceGeneration"] = json!(1);
+    update["views"] = json!([]);
+    accepted(&core.accept_snapshot(&update, "a", 1.0, &matching));
+    let blocks = core.blocks();
+    assert_eq!(blocks.as_array().unwrap().len(), 1);
+    assert_eq!(blocks[0]["producer"]["key"], "producer-b");
+    assert_eq!(core.diagnostics()["sourceCount"], 2);
+    assert_eq!(core.goodbye(&goodbye(1, 2), "a")["removed"], true);
+    assert_eq!(core.blocks(), blocks);
+    assert_eq!(core.diagnostics()["sourceCount"], 1);
 }
 
 #[test]
@@ -362,186 +367,4 @@ fn source_limit_identity_collisions_and_dead_sources_are_fenced() {
     accepted(&core.accept_snapshot(&m, "b", 0.0, &unspecified));
     core.maintain(1.0, &|_, _| Probe::Missing);
     assert!(core.is_quiescent());
-}
-
-fn reservation() -> Value {
-    json!({"socketPath":"/tmp/a/../cmux.sock","windowId":"AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA","workspaceId":"BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"})
-}
-fn publisher() -> DescriptionPublisher {
-    DescriptionPublisher::new(Some(reservation()), "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
-}
-fn projection(label: &str) -> Value {
-    project(
-        &json!([{"sourceId":"a".repeat(64),"producer":{"key":"p","label":label},"items":[{"key":"i","title":"Card","rows":[]}]}]),
-    )
-}
-fn list(description: Value) -> Vec<u8> {
-    serde_json::to_vec(&json!({"window_id":reservation()["windowId"],"workspaces":[{"id":reservation()["workspaceId"],"description":description}]})).unwrap()
-}
-fn complete_read(p: &mut DescriptionPublisher, value: Value) {
-    let args = p.next_command().unwrap();
-    assert!(args.contains(&"list".into()));
-    p.complete(true, &list(value));
-}
-fn publish(p: &mut DescriptionPublisher, projection: &Value, current: Value) {
-    assert!(p.set_desired(projection));
-    p.reconcile();
-    complete_read(p, current);
-    let args = p.next_command().unwrap();
-    assert!(args.contains(&"workspace-action".into()));
-    p.complete(true, &[]);
-    complete_read(p, projection.get("j1").cloned().unwrap_or(Value::Null));
-    assert!(p.is_idle());
-}
-
-#[test]
-fn reservation_is_exact_normalized_and_target_bound() {
-    let v =
-        validate_reservation(&reservation(), Some("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")).unwrap();
-    assert_eq!(v["socketPath"], "/tmp/cmux.sock");
-    assert_eq!(v["windowId"], "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
-    assert!(validate_reservation(&reservation(), Some("different")).is_none());
-    let mut wrong = reservation();
-    wrong["extra"] = Value::Null;
-    assert!(validate_reservation(&wrong, None).is_none());
-    wrong = reservation();
-    wrong["socketPath"] = json!("relative");
-    assert!(validate_reservation(&wrong, None).is_none());
-}
-
-#[test]
-fn publication_claims_replaces_and_clears_with_exact_readback() {
-    let mut p = publisher();
-    let first = projection("é");
-    let second = projection("e\u{301}");
-    assert!(p.next_command().is_none());
-    publish(&mut p, &first, Value::Null);
-    assert_eq!(p.diagnostics()["reservation"], "held");
-    publish(&mut p, &second, first["j1"].clone());
-    publish(&mut p, &project(&json!([])), second["j1"].clone());
-    assert_eq!(p.diagnostics()["applied"], "clear");
-    assert!(!p.needs_clear_retry());
-}
-
-#[test]
-fn publisher_adopts_exact_text_but_preserves_foreign_and_empty_strings() {
-    let intent = projection("label");
-    let mut p = publisher();
-    p.set_desired(&intent);
-    p.reconcile();
-    complete_read(&mut p, intent["j1"].clone());
-    assert!(p.next_command().is_none());
-    assert_eq!(p.diagnostics()["dirty"], false);
-    for foreign in ["", "foreign", "J1 old"] {
-        let mut p = publisher();
-        p.set_desired(&intent);
-        p.reconcile();
-        complete_read(&mut p, json!(foreign));
-        assert!(p.next_command().is_none());
-        assert_eq!(p.diagnostics()["reservation"], "lost");
-    }
-}
-
-#[test]
-fn publisher_retains_uncertain_write_and_resolves_before_new_intent() {
-    let first = projection("first");
-    let second = projection("second");
-    let mut p = publisher();
-    p.set_desired(&first);
-    p.reconcile();
-    complete_read(&mut p, Value::Null);
-    assert!(p
-        .next_command()
-        .unwrap()
-        .contains(&"set-description".into()));
-    p.complete(false, &[]);
-    assert!(p.is_idle());
-    assert_eq!(p.diagnostics()["dirty"], true);
-    p.set_desired(&second);
-    p.reconcile();
-    complete_read(&mut p, first["j1"].clone());
-    let write = p.next_command().unwrap();
-    assert_eq!(write.last().unwrap(), second["j1"].as_str().unwrap());
-    p.complete(true, &[]);
-    complete_read(&mut p, second["j1"].clone());
-    assert_eq!(p.diagnostics()["dirty"], false);
-}
-
-#[test]
-fn publisher_detects_foreign_write_at_readback_without_undo() {
-    let mut p = publisher();
-    p.set_desired(&projection("p"));
-    p.reconcile();
-    complete_read(&mut p, Value::Null);
-    p.next_command().unwrap();
-    p.complete(true, &[]);
-    complete_read(&mut p, json!("foreign"));
-    assert_eq!(p.diagnostics()["reservation"], "lost");
-    assert!(p.next_command().is_none());
-}
-
-#[test]
-fn publisher_bounds_raw_bytes_and_retries_only_on_reconcile() {
-    let mut p = publisher();
-    let intent = project(&json!([]));
-    p.set_desired(&intent);
-    p.reconcile();
-    p.next_command().unwrap();
-    p.complete(true, &[0xff]);
-    assert!(p.is_idle());
-    assert!(p.needs_clear_retry());
-    assert!(p.next_command().is_none());
-    p.reconcile();
-    complete_read(&mut p, Value::Null);
-    assert!(!p.needs_clear_retry());
-    let mut p = publisher();
-    p.set_desired(&projection("p"));
-    p.reconcile();
-    p.next_command().unwrap();
-    p.complete(true, &vec![b'x'; 1024 * 1024 + 1]);
-    assert!(p.is_idle());
-    assert_eq!(p.diagnostics()["reservation"], "unclaimed");
-}
-
-#[test]
-fn queued_updates_coalesce_and_shutdown_stops_intake_without_clear() {
-    let mut p = publisher();
-    let first = projection("first");
-    let second = projection("second");
-    let newest = projection("newest");
-    p.set_desired(&first);
-    p.reconcile();
-    p.next_command().unwrap();
-    p.set_desired(&second);
-    p.reconcile();
-    p.set_desired(&newest);
-    p.reconcile();
-    p.complete(true, &list(Value::Null));
-    let command = p.next_command().unwrap();
-    assert_eq!(command.last().unwrap(), first["j1"].as_str().unwrap());
-    p.complete(true, &[]);
-    complete_read(&mut p, first["j1"].clone());
-    assert!(!p.is_idle());
-    complete_read(&mut p, first["j1"].clone());
-    let command = p.next_command().unwrap();
-    assert_eq!(command.last().unwrap(), newest["j1"].as_str().unwrap());
-    p.complete(true, &[]);
-    complete_read(&mut p, newest["j1"].clone());
-    assert!(p.is_idle());
-    p.shutdown();
-    assert!(!p.set_desired(&project(&json!([]))));
-    assert!(p.next_command().is_none());
-}
-
-#[test]
-fn shutdown_during_preflight_does_not_issue_a_write() {
-    let mut p = publisher();
-    p.set_desired(&projection("p"));
-    p.reconcile();
-    p.next_command().unwrap();
-    p.shutdown();
-    assert!(!p.is_idle());
-    p.complete(true, &list(Value::Null));
-    assert!(p.is_idle());
-    assert!(p.next_command().is_none());
 }

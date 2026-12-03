@@ -85,7 +85,14 @@ it('both Pi clients share the native socket and presentation retains its lifetim
     ]);
     expect(children[0]!.exitCode).toBe(0);
     await expect(readFile(paths.socketPath)).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await readFile(log, 'utf8')).toContain('clear-status');
+    const commands = await readFile(log, 'utf8');
+    expect(commands).toContain('set-status');
+    expect(commands).toContain('Thinking');
+    expect(commands).toContain('clear-status');
+    expect(commands).not.toContain('native-test');
+    expect(commands).not.toContain('Shared transport');
+    expect(commands).not.toContain('Native test');
+    expect(commands).not.toContain('description');
   } finally {
     await lifecycle.goodbye();
     await presentation?.goodbye();

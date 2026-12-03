@@ -5,7 +5,7 @@ use crate::{
     commands,
     framing::{Decoder, Protocol},
     process::probe_pid,
-    runtime_state::{CommandKind, RuntimeState},
+    runtime_state::RuntimeState,
     storage::{private_directory, LedgerStore, WorkspaceLock},
 };
 use serde_json::Value;
@@ -214,17 +214,12 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
                 let file = executable.clone();
                 let completed = completed.clone();
                 active = Some(tokio::spawn(async move {
-                    let result = commands::run(
-                        &file,
-                        &command.args,
-                        command.kind == CommandKind::Description,
-                    )
-                    .await;
-                    let _ = completed.send((command.kind, result)).await;
+                    let result = commands::run(&file, &command).await;
+                    let _ = completed.send(result).await;
                 }));
             }
         }
-        if active.is_none() && state.state().should_stop(now) {
+        if active.is_none() && state.state().should_stop() {
             break;
         }
         let wait =
@@ -274,9 +269,9 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
                     }
                 }
             },
-            Some((kind,result)) = completion.recv() => {
+            Some(result) = completion.recv() => {
                 if let Some(task) = active.take() { let _ = task.await; }
-                state.apply(move |state, persist| state.completed(kind,result,now_ms(),persist)).await;
+                state.apply(move |state, persist| state.completed(result,now_ms(),persist)).await;
             }
         }
     }
@@ -290,9 +285,9 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
     // Join the command already running; queued work receives no new OS effects.
     if let Some(task) = active {
         let _ = task.await;
-        if let Ok((kind, result)) = completion.try_recv() {
+        if let Ok(result) = completion.try_recv() {
             state
-                .apply(move |state, persist| state.completed(kind, result, now_ms(), persist))
+                .apply(move |state, persist| state.completed(result, now_ms(), persist))
                 .await;
         }
     }
@@ -323,7 +318,6 @@ mod tests {
             ledger: "/unused/ledger".into(),
             cmux_socket: target["socketPath"].as_str().unwrap().into(),
             workspace: target["workspaceId"].as_str().unwrap().into(),
-            description_reservation: None,
         }
     }
 
@@ -378,7 +372,7 @@ mod tests {
         };
 
         let command_args = vec!["30".into()];
-        let command = commands::run("/bin/sleep", &command_args, false);
+        let command = commands::run("/bin/sleep", &command_args);
         tokio::pin!(command);
         // Poll the real runner through spawn and into its timed wait before
         // allowing persistence to start. No timing sleep or fake command timer.

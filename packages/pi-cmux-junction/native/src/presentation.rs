@@ -1,8 +1,8 @@
 //! Per-workspace presentation leases and physical-connection fencing.
+use crate::compat::{js_json, lowercase_hash, normalize_path, sha256};
 use crate::lifecycle_protocol::same_value;
 use crate::presentation_protocol::{decode, safe_integer};
 use crate::process::Probe;
-use crate::projection::{js_json, lowercase_hash, normalize_path, project, sha256};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -40,10 +40,7 @@ pub struct PresentationCore {
     bindings: HashMap<String, Binding>,
     next_generation: u64,
     blocks: Value,
-    projection: Value,
-    projection_revision: u64,
     source_id_override: Option<String>,
-    reject_capacity: bool,
 }
 
 fn reject(reason: &str) -> Value {
@@ -106,21 +103,14 @@ impl PresentationCore {
             sources: Vec::new(),
             bindings: HashMap::new(),
             next_generation: 0,
-            projection: project(&blocks),
             blocks,
-            projection_revision: 0,
             source_id_override: None,
-            reject_capacity: false,
         }
     }
 
     /// Test seam matching the JavaScript core's injectable source digest.
     pub fn set_source_id_override(&mut self, id: Option<String>) {
         self.source_id_override = id;
-    }
-    /// Test seam matching a capacity callback that rejects all candidates.
-    pub fn set_reject_capacity(&mut self, rejected: bool) {
-        self.reject_capacity = rejected;
     }
 
     fn identify(&self, message: &Value) -> Option<(Value, String)> {
@@ -213,10 +203,6 @@ impl PresentationCore {
             return reject("source-limit");
         }
         let blocks = ordered_blocks(&draft);
-        let projection = project(&blocks);
-        if projection["kind"] == "reject" || self.reject_capacity {
-            return reject("capacity");
-        }
         self.sources = draft;
         self.bindings.insert(
             socket.into(),
@@ -228,8 +214,6 @@ impl PresentationCore {
         );
         self.next_generation = next_generation;
         self.blocks = blocks;
-        self.projection = projection;
-        self.projection_revision += 1;
         json!({"ok":true,"acceptedGeneration":generation,"acceptedRevision":message["revision"]})
     }
 
@@ -267,15 +251,8 @@ impl PresentationCore {
         }
         let mut draft = self.sources.clone();
         draft.remove(position);
-        let blocks = ordered_blocks(&draft);
-        let projection = project(&blocks);
-        if projection["kind"] == "reject" {
-            return reject("capacity");
-        }
         self.sources = draft;
-        self.blocks = blocks;
-        self.projection = projection;
-        self.projection_revision += 1;
+        self.blocks = ordered_blocks(&self.sources);
         // Keep the physical binding until EOF, including after goodbye.
         json!({"ok":true,"removed":true,"acceptedGeneration":generation,"acceptedRevision":message["revision"]})
     }
@@ -319,28 +296,21 @@ impl PresentationCore {
             }
             false
         });
-        let blocks = ordered_blocks(&self.sources);
-        let projection = project(&blocks);
-        self.blocks = blocks;
-        self.projection = projection;
+        self.blocks = ordered_blocks(&self.sources);
         let changed = previous != self.sources.len();
-        if changed {
-            self.projection_revision += 1;
-        }
         json!({"ok":true,"changed":changed})
     }
 
     pub fn blocks(&self) -> Value {
         self.blocks.clone()
     }
-    pub fn projection(&self) -> Value {
-        self.projection.clone()
-    }
-    pub fn projection_revision(&self) -> u64 {
-        self.projection_revision
-    }
     pub fn is_quiescent(&self) -> bool {
         self.sources.is_empty()
+    }
+    pub fn shutdown(&mut self) {
+        self.sources.clear();
+        self.bindings.clear();
+        self.blocks = json!([]);
     }
     pub fn diagnostics(&self) -> Value {
         json!({"sourceCount":self.sources.len(),"blockCount":self.blocks.as_array().unwrap().len(),"connectedCount":self.sources.iter().filter(|s|s.connected).count(),"nextGeneration":self.next_generation})
@@ -352,7 +322,6 @@ pub fn replay(input: &Value) -> Value {
     if let Some(id) = input["sourceIdOverride"].as_str() {
         core.set_source_id_override(Some(id.into()));
     }
-    core.set_reject_capacity(input["rejectCapacity"].as_bool().unwrap_or(false));
     let mut now = input["now"].as_f64().unwrap_or(0.0);
     let mut results = Vec::new();
     for action in input["actions"].as_array().into_iter().flatten() {
@@ -364,9 +333,6 @@ pub fn replay(input: &Value) -> Value {
             _ => Probe::Unverifiable,
         };
         let socket = action["socket"].as_str().unwrap_or("socket-a");
-        if let Some(reject) = action["rejectCapacity"].as_bool() {
-            core.set_reject_capacity(reject);
-        }
         let result = match action["op"].as_str() {
             Some("snapshot") => core.accept_snapshot(&action["message"], socket, now, &probe),
             Some("goodbye") => core.goodbye(&action["message"], socket),
@@ -374,7 +340,7 @@ pub fn replay(input: &Value) -> Value {
             Some("maintain") => core.maintain(now, &probe),
             _ => Value::Null,
         };
-        results.push(json!({"result":result,"blocks":core.blocks(),"projection":core.projection(),"diagnostics":core.diagnostics(),"projectionRevision":core.projection_revision(),"quiescent":core.is_quiescent()}));
+        results.push(json!({"result":result,"blocks":core.blocks(),"diagnostics":core.diagnostics(),"quiescent":core.is_quiescent()}));
     }
     Value::Array(results)
 }

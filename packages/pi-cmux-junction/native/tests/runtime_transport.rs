@@ -143,6 +143,13 @@ fn incomplete_frame_limits_match_the_selected_protocol() {
     lifecycle.feed(b" ");
     assert!(lifecycle.closed());
 
+    let mut producer = Decoder::new(target());
+    assert_eq!(producer.feed(&line(&presentation_snapshot())).len(), 1);
+    producer.feed(&vec![b' '; 528 * 1024]);
+    assert!(!producer.closed());
+    producer.feed(b" ");
+    assert!(producer.closed());
+
     let mut unknown = Decoder::new(target());
     unknown.feed(b"{");
     unknown.feed(&vec![b' '; 528 * 1024 - 1]);
@@ -153,6 +160,32 @@ fn incomplete_frame_limits_match_the_selected_protocol() {
     let mut garbage = Decoder::new(target());
     garbage.feed(&vec![b'x'; 16 * 1024 + 1]);
     assert!(garbage.closed());
+}
+
+#[test]
+fn complete_frames_use_their_protocols_byte_limit() {
+    let mut producer = line(&presentation_snapshot());
+    producer.pop();
+    producer.resize(
+        junction_coordinator::presentation_protocol::MAX_REQUEST_BYTES,
+        b' ',
+    );
+    producer.push(b'\n');
+    let mut decoder = Decoder::new(target());
+    assert_eq!(decoder.feed(&producer).len(), 1);
+    assert!(!decoder.closed());
+    decoder.acknowledged();
+    producer.insert(producer.len() - 1, b' ');
+    assert!(decoder.feed(&producer).is_empty());
+
+    let mut lifecycle = line(&lifecycle_snapshot());
+    lifecycle.pop();
+    lifecycle.resize(lifecycle_protocol::MAX_LIFECYCLE_FRAME_BYTES, b' ');
+    lifecycle.push(b'\n');
+    let mut decoder = Decoder::new(target());
+    assert_eq!(decoder.feed(&lifecycle).len(), 1);
+    lifecycle.insert(lifecycle.len() - 1, b' ');
+    assert!(decoder.feed(&lifecycle).is_empty());
 }
 
 #[test]
@@ -281,10 +314,7 @@ fn arguments_preserve_paths_and_reject_duplicate_unknown_or_missing_keys() {
     assert!(Args::parse(&unknown).is_err());
     let mut malformed_reservation = values;
     malformed_reservation.extend(["--description-reservation".into(), "not-json".into()]);
-    assert!(Args::parse(&malformed_reservation)
-        .unwrap()
-        .description_reservation
-        .is_none());
+    assert!(Args::parse(&malformed_reservation).is_err());
 }
 
 #[test]
@@ -374,46 +404,38 @@ fn command_arguments_keep_status_labels_and_paths_as_single_values() {
 #[tokio::test(flavor = "current_thread")]
 async fn runner_preserves_arguments_and_reports_real_exit_outcomes() {
     let payload = "spaces; literal $(false) 'quotes'";
-    let delivered = commands::run("/bin/echo", &[payload.into()], false).await;
+    let delivered = commands::run("/bin/echo", &[payload.into()]).await;
     assert!(delivered.ok);
     assert_eq!(delivered.outcome, "delivered");
     assert_eq!(delivered.stdout, format!("{payload}\n").as_bytes());
-    let failed = commands::run("/bin/sh", &["-c".into(), "exit 23".into()], false).await;
+    let failed = commands::run("/bin/sh", &["-c".into(), "exit 23".into()]).await;
     assert_eq!(failed.outcome, "exit-failed");
     assert!(!failed.ok);
-    let signaled = commands::run("/bin/sh", &["-c".into(), "kill -TERM $$".into()], false).await;
+    let signaled = commands::run("/bin/sh", &["-c".into(), "kill -TERM $$".into()]).await;
     assert_eq!(signaled.outcome, "signaled");
-    let missing = commands::run("/no/such/junction-test-binary", &[], false).await;
+    let missing = commands::run("/no/such/junction-test-binary", &[]).await;
     assert_eq!(missing.outcome, "spawn-failed");
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn runner_enforces_distinct_status_and_description_output_limits() {
+async fn runner_enforces_status_output_limit() {
     let args = [
         "-c".into(),
         "i=0; while [ \"$i\" -lt 17 ]; do printf '%04096d' 0; i=$((i+1)); done".into(),
     ];
-    let status = commands::run("/bin/sh", &args, false).await;
+    let status = commands::run("/bin/sh", &args).await;
     assert!(!status.ok);
     assert_eq!(status.outcome, "spawn-failed");
-    let description = commands::run("/bin/sh", &args, true).await;
-    assert!(description.ok);
-    assert_eq!(description.stdout.len(), 17 * 4096);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn runner_timeouts_kill_a_process_that_ignores_sigterm_in_both_modes() {
+async fn runner_timeouts_kill_a_process_that_ignores_sigterm() {
     let args = ["-c".into(), "trap '' TERM; exec /bin/sleep 30".into()];
-    for description in [true, false] {
-        let result = tokio::time::timeout(
-            Duration::from_secs(4),
-            commands::run("/bin/sh", &args, description),
-        )
+    let result = tokio::time::timeout(Duration::from_secs(4), commands::run("/bin/sh", &args))
         .await
         .expect("timeout must be bounded even when SIGTERM is ignored");
-        assert_eq!(result.outcome, "timed-out", "description={description}");
-        assert!(!result.ok, "description={description}");
-    }
+    assert_eq!(result.outcome, "timed-out");
+    assert!(!result.ok);
 }
 
 fn unix_socket_permission(directory: &TestDirectory) -> bool {
@@ -501,6 +523,90 @@ fn current_snapshot() -> Value {
     message["sentAt"] = json!(now);
     message["transitionAt"] = json!(now);
     message
+}
+
+fn current_producer_snapshot() -> Value {
+    let mut message = presentation_snapshot();
+    let pid = std::process::id() as i32;
+    message["pid"] = json!(pid);
+    message["processStartedAt"] = json!(process_start_ms(pid).unwrap());
+    message["views"] = json!([{"producer":{"key":"check","label":"Checks"},"items":[{"key":"test","title":"Unit tests","status":"Passed","rows":[]}]}]);
+    message
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_runtime_producer_reconnect_and_disconnect_retire_without_cmux_output() {
+    let directory = TestDirectory::new();
+    if !unix_socket_permission(&directory) {
+        return;
+    }
+    let mut child = spawn_runtime(&directory, false);
+    let mut first = BufReader::new(connect_runtime(&directory, &mut child).await);
+    let mut message = current_producer_snapshot();
+    assert_eq!(
+        response(&mut first, &message).await,
+        junction_coordinator::presentation_protocol::ack(&message, 1)
+    );
+
+    let mut second = BufReader::new(connect_runtime(&directory, &mut child).await);
+    message["sourceGeneration"] = json!(1);
+    message["revision"] = json!(1);
+    assert_eq!(
+        response(&mut second, &message).await["acceptedGeneration"],
+        1
+    );
+    message["revision"] = json!(2);
+    let rejected = response(&mut first, &message).await;
+    assert_eq!(rejected["kind"], "rejection");
+    assert_eq!(rejected["reason"], "fenced");
+    drop(first);
+    assert_eq!(response(&mut second, &message).await["acceptedRevision"], 2);
+    assert!(child.try_wait().unwrap().is_none());
+    drop(second);
+    let status = tokio::time::timeout(Duration::from_secs(9), child.wait())
+        .await
+        .expect("producer disconnect must retire after grace")
+        .unwrap();
+    assert!(status.success());
+    assert!(!directory.join("commands.log").exists());
+    assert!(!directory.join("coordinator.sock").exists());
+    assert!(WorkspaceLock::acquire(&directory.join("coordinator.lock"))
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_runtime_producer_withdrawal_keeps_owner_until_goodbye_ack_is_written() {
+    let directory = TestDirectory::new();
+    if !unix_socket_permission(&directory) {
+        return;
+    }
+    let mut child = spawn_runtime(&directory, false);
+    let mut stream = BufReader::new(connect_runtime(&directory, &mut child).await);
+    let mut message = current_producer_snapshot();
+    assert_eq!(
+        response(&mut stream, &message).await["acceptedGeneration"],
+        1
+    );
+    message["sourceGeneration"] = json!(1);
+    message["revision"] = json!(1);
+    message["views"] = json!([]);
+    assert_eq!(response(&mut stream, &message).await["acceptedRevision"], 1);
+    assert!(child.try_wait().unwrap().is_none());
+    message["kind"] = json!("goodbye");
+    message["revision"] = json!(2);
+    message.as_object_mut().unwrap().remove("views");
+    assert_eq!(
+        response(&mut stream, &message).await["acceptedKind"],
+        "goodbye"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .expect("producer goodbye must flush its ack before exit")
+        .unwrap();
+    assert!(status.success());
+    assert!(!directory.join("commands.log").exists());
+    assert!(!directory.join("coordinator.sock").exists());
 }
 
 async fn response(stream: &mut BufReader<UnixStream>, message: &Value) -> Value {

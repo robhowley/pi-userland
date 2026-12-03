@@ -106,7 +106,6 @@ type SpawnProcess = (
 type ConnectSocket = (path: string) => Socket;
 
 export interface LifecycleClientOptions {
-  descriptionReservation?: import('./config.js').DescriptionReservation;
   target: LifecycleTarget;
   owner: LifecycleOwnerIdentity;
   coordinatorPath: string;
@@ -161,7 +160,6 @@ export async function prepareLifecycleTarget(paths: LifecycleClientPaths): Promi
 export function coordinatorLaunchArgs(
   paths: LifecycleClientPaths,
   target: Pick<LifecycleTarget, 'socketPath' | 'workspaceId'>,
-  descriptionReservation?: import('./config.js').DescriptionReservation,
 ): string[] {
   return [
     '--lock',
@@ -174,9 +172,6 @@ export function coordinatorLaunchArgs(
     target.socketPath,
     '--workspace',
     target.workspaceId,
-    ...(descriptionReservation
-      ? ['--description-reservation', JSON.stringify(descriptionReservation)]
-      : []),
   ];
 }
 
@@ -456,7 +451,7 @@ export class LifecycleClient {
     try {
       const child = this.options.spawn(
         this.options.coordinatorPath,
-        coordinatorLaunchArgs(this.paths, this.options.target, this.options.descriptionReservation),
+        coordinatorLaunchArgs(this.paths, this.options.target),
         {
           shell: false,
           detached: true,

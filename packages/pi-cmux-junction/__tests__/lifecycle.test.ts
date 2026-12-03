@@ -22,6 +22,11 @@ import { resolveCmuxTarget } from '../extensions/cmux-junction/cmux.js';
 import type { ProcessRunner } from '../extensions/cmux-junction/process.js';
 import type { NativeCoordinatorResolution } from '../extensions/cmux-junction/native-coordinator.js';
 import type { LifecycleClientOptions } from '../extensions/cmux-junction/lifecycle-client.js';
+import {
+  createProducerViewStore,
+  type ProducerViewStore,
+} from '../extensions/cmux-junction/producer-view.js';
+import type { attachPresentationClient } from '../extensions/cmux-junction/presentation-client.js';
 
 function context(overrides: Record<string, unknown> = {}) {
   let sessionId = 'session-a';
@@ -61,10 +66,9 @@ function env(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 
 function harness(
   options: {
-    loadConfig?: (
-      cwd: string,
-      projectTrusted: boolean,
-    ) => Pick<JunctionConfig, 'disableStatus'> & Partial<JunctionConfig>;
+    loadConfig?: (cwd: string, projectTrusted: boolean) => JunctionConfig;
+    producerViews?: ProducerViewStore;
+    attachPresentation?: typeof attachPresentationClient;
     contextOverrides?: Record<string, unknown>;
     runner?: ProcessRunner;
     resolveCoordinator?: () => NativeCoordinatorResolution;
@@ -114,12 +118,14 @@ function harness(
   const observeProcessStart = vi.fn(async () => 1_699_999_000_000);
   const clearInterval = vi.fn();
   let now = 1_700_000_000_000;
-  registerJunctionLifecycle(pi, {
+  const observeSession = registerJunctionLifecycle(pi, {
+    ...(options.producerViews ? { producerViews: options.producerViews } : {}),
+    ...(options.attachPresentation ? { attachPresentation: options.attachPresentation } : {}),
     resolveCoordinator:
       options.resolveCoordinator ??
       (() => ({ ok: true, path: '/package/native/bin/darwin-arm64/pi-junction-coordinator' })),
     env: env(),
-    loadConfig: (cwd, trusted) => ({ ...DEFAULT_JUNCTION_CONFIG, ...loadConfig(cwd, trusted) }),
+    loadConfig,
     now: () => now,
     runtimeId: () => 'runtime-a',
     pid: 4321,
@@ -140,6 +146,7 @@ function harness(
   return {
     handlers,
     snapshots,
+    observeSession,
     client,
     intervals,
     ctx,
@@ -200,26 +207,6 @@ describe('lifecycle eligibility', () => {
     expect(resolveCoordinator).not.toHaveBeenCalled();
     expect(h.ctx.ui.notify).not.toHaveBeenCalled();
   });
-  it('passes global authority to a lifecycle-first launch even with presentation disabled', async () => {
-    const reservation = {
-      socketPath: '/tmp/cmux.sock',
-      workspaceId: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
-      windowId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
-    };
-    const h = harness({
-      loadConfig: () => ({ ...DEFAULT_JUNCTION_CONFIG, descriptionReservations: [reservation] }),
-      resolveTarget: async (_cwd, target) => ({
-        ok: true,
-        ...target,
-        workspaceId: reservation.workspaceId,
-      }),
-    });
-    await h.emit('session_start');
-    expect(h.createClient).toHaveBeenCalledWith(
-      expect.objectContaining({ descriptionReservation: reservation }),
-    );
-    await h.emit('session_shutdown');
-  });
   it('requires exact public TUI and inherited identity inputs', () => {
     const ctx = context().value;
     expect(lifecycleEligibility(ctx, env())).toMatchObject({
@@ -266,6 +253,114 @@ describe('lifecycle eligibility', () => {
     const ctx = context({ sessionManager: { getSessionId: () => ' ' } }).value;
     expect(lifecycleEligibility(ctx, env())).toEqual({ eligible: false, reason: 'session' });
   });
+});
+
+describe('producer transport lifecycle', () => {
+  function producerHarness(disableStatus = false, contextOverrides = {}) {
+    const store = createProducerViewStore();
+    const presentation = {
+      changeSession: vi.fn(async (_sessionId: string) => undefined),
+      goodbye: vi.fn(async () => true),
+      diagnostics: () => ({ generation: null, revision: -1, connected: false, dirty: false }),
+    };
+    const attachPresentation = vi.fn(() => presentation);
+    const h = harness({
+      producerViews: store,
+      attachPresentation,
+      loadConfig: () => ({ disableStatus }),
+      contextOverrides,
+    });
+    const announce = (title: string) => {
+      h.observeSession();
+      return store.accept({
+        producer: { key: 'health', label: 'Health' },
+        items: [{ key: 'session', title }],
+      });
+    };
+    return { ...h, store, presentation, attachPresentation, announce };
+  }
+
+  it.each([false, true])(
+    'attaches without presentation settings or reservations (disableStatus=%s)',
+    async (disabled) => {
+      const h = producerHarness(disabled);
+      h.announce('Announced before startup');
+      const originalSelect = h.ctx.ui.select;
+      await h.emit('session_start');
+      expect(h.attachPresentation).toHaveBeenCalledExactlyOnceWith(h.store, {
+        target: {
+          socketPath: '/tmp/cmux.sock',
+          workspaceId: 'workspace-a',
+          surfaceId: 'surface-a',
+        },
+        source: {
+          sessionId: 'session-a',
+          runtimeId: 'runtime-a',
+          pid: 4321,
+          processStartedAt: 1_699_999_000_000,
+        },
+        coordinatorPath: '/package/native/bin/darwin-arm64/pi-junction-coordinator',
+        onCoordinatorError: expect.any(Function),
+        env: env(),
+      });
+      expect(h.store.snapshot()[0]?.items[0]?.title).toBe('Announced before startup');
+      expect(h.createClient).toHaveBeenCalledTimes(disabled ? 0 : 1);
+      expect(h.intervals.map(({ delay }) => delay)).toEqual(
+        disabled
+          ? [LIFECYCLE_TIMINGS.maintenanceIntervalMs]
+          : [LIFECYCLE_TIMINGS.maintenanceIntervalMs, LIFECYCLE_HEARTBEAT_MS],
+      );
+      if (disabled) expect(h.ctx.ui.select).toBe(originalSelect);
+      await h.emit('session_shutdown');
+      await h.emit('session_shutdown');
+      expect(h.presentation.goodbye).toHaveBeenCalledOnce();
+      expect(h.store.snapshot()).toEqual([]);
+    },
+  );
+
+  it('clears old producer data before the first new-session announcement, not after it', async () => {
+    const h = producerHarness();
+    await h.emit('session_start');
+    h.announce('Old session');
+    h.presentation.changeSession.mockImplementationOnce(async () => {
+      expect(h.store.snapshot()[0]?.items[0]?.title).toBe('Old session');
+    });
+    h.ctx.setSessionId('session-b');
+    h.announce('New session');
+    expect(h.presentation.changeSession).toHaveBeenCalledExactlyOnceWith('session-b');
+    h.intervals[0]!.callback();
+    await Promise.resolve();
+    expect(h.store.snapshot()[0]?.items[0]?.title).toBe('New session');
+    h.ctx.setSessionId('session-c');
+    h.intervals[0]!.callback();
+    await Promise.resolve();
+    expect(h.presentation.changeSession).toHaveBeenLastCalledWith('session-c');
+    expect(h.store.snapshot()).toEqual([]);
+    await h.emit('session_shutdown');
+  });
+
+  it('withdraws transport and local state when the session identity disappears', async () => {
+    const h = producerHarness();
+    await h.emit('session_start');
+    h.announce('Old session');
+    h.ctx.setSessionId('');
+    h.observeSession();
+    await vi.waitFor(() => expect(h.presentation.goodbye).toHaveBeenCalledOnce());
+    expect(h.store.snapshot()).toEqual([]);
+    await h.emit('session_shutdown');
+    expect(h.presentation.goodbye).toHaveBeenCalledOnce();
+  });
+
+  it.each(['rpc', 'json', 'print'])(
+    'does not attach outside an eligible TUI session (%s)',
+    async (mode) => {
+      const h = producerHarness(false, { mode });
+      await h.emit('session_start');
+      expect(h.attachPresentation).not.toHaveBeenCalled();
+      expect(h.createClient).not.toHaveBeenCalled();
+      expect(h.intervals).toEqual([]);
+    },
+  );
 });
 
 describe('meaningful tool update boundary', () => {
