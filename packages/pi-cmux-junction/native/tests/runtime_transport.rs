@@ -29,7 +29,7 @@ struct TestDirectory(PathBuf);
 impl TestDirectory {
     fn new() -> Self {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let path = Path::new("/tmp").join(format!(
+        let path = Path::new("target").join(format!(
             "junction-{}-{}",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -457,12 +457,16 @@ fn unix_socket_permission(directory: &TestDirectory) -> bool {
 }
 
 fn spawn_runtime(directory: &TestDirectory, delay: bool) -> Child {
+    spawn_runtime_with_script(directory, if delay { "/bin/sleep 0.2" } else { ":" })
+}
+
+fn spawn_runtime_with_script(directory: &TestDirectory, script: &str) -> Child {
     let cmux = directory.join("cmux");
     fs::write(
         &cmux,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$JUNCTION_TEST_COMMAND_LOG\"\n{}\nexit 0\n",
-            if delay { "/bin/sleep 0.2" } else { ":" }
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$JUNCTION_TEST_COMMAND_LOG\"\n{}\nprintf 'OK\\n'\nexit 0\n",
+            script
         ),
     )
     .unwrap();
@@ -535,7 +539,7 @@ fn current_producer_snapshot() -> Value {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn real_runtime_producer_reconnect_and_disconnect_retire_without_cmux_output() {
+async fn real_runtime_producer_reconnect_and_disconnect_clear_only_its_output() {
     let directory = TestDirectory::new();
     if !unix_socket_permission(&directory) {
         return;
@@ -568,7 +572,13 @@ async fn real_runtime_producer_reconnect_and_disconnect_retire_without_cmux_outp
         .expect("producer disconnect must retire after grace")
         .unwrap();
     assert!(status.success());
-    assert!(!directory.join("commands.log").exists());
+    let commands = fs::read_to_string(directory.join("commands.log")).unwrap();
+    assert!(commands.contains("Checks: Unit tests: Passed"));
+    assert_eq!(commands.matches("set-status\n").count(), 1);
+    assert_eq!(commands.matches("clear-status\n").count(), 1);
+    assert!(commands.contains("pi-junction-producer-v1-"));
+    assert!(!commands.contains("\npi-junction\n"));
+    assert!(!directory.join("ledger.json").exists());
     assert!(!directory.join("coordinator.sock").exists());
     assert!(WorkspaceLock::acquire(&directory.join("coordinator.lock"))
         .unwrap()
@@ -588,6 +598,7 @@ async fn real_runtime_producer_withdrawal_keeps_owner_until_goodbye_ack_is_writt
         response(&mut stream, &message).await["acceptedGeneration"],
         1
     );
+    wait_for_command(&directory, "Checks: Unit tests: Passed").await;
     message["sourceGeneration"] = json!(1);
     message["revision"] = json!(1);
     message["views"] = json!([]);
@@ -605,8 +616,143 @@ async fn real_runtime_producer_withdrawal_keeps_owner_until_goodbye_ack_is_writt
         .expect("producer goodbye must flush its ack before exit")
         .unwrap();
     assert!(status.success());
-    assert!(!directory.join("commands.log").exists());
+    let commands = fs::read_to_string(directory.join("commands.log")).unwrap();
+    assert_eq!(commands.matches("set-status\n").count(), 1);
+    assert_eq!(commands.matches("clear-status\n").count(), 1);
+    assert!(!directory.join("ledger.json").exists());
     assert!(!directory.join("coordinator.sock").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_runtime_shutdown_joins_active_producer_set_before_clearing_its_key() {
+    let directory = TestDirectory::new();
+    if !unix_socket_permission(&directory) {
+        return;
+    }
+    let mut child = spawn_runtime(&directory, true);
+    let mut stream = BufReader::new(connect_runtime(&directory, &mut child).await);
+    let message = current_producer_snapshot();
+    assert_eq!(response(&mut stream, &message).await["kind"], "ack");
+    wait_for_command(&directory, "set-status").await;
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+        0
+    );
+    let status = tokio::time::timeout(Duration::from_secs(4), child.wait())
+        .await
+        .expect("active set and cleanup are bounded")
+        .unwrap();
+    assert!(status.success());
+    let commands = fs::read_to_string(directory.join("commands.log")).unwrap();
+    assert_eq!(commands.matches("set-status\n").count(), 1);
+    assert_eq!(commands.matches("clear-status\n").count(), 1);
+    let keys: Vec<_> = commands
+        .lines()
+        .filter(|line| line.starts_with("pi-junction-producer-v1-"))
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
+    assert!(!directory.join("ledger.json").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_runtime_shutdown_cleanup_has_a_total_budget_even_when_clears_timeout() {
+    let directory = TestDirectory::new();
+    if !unix_socket_permission(&directory) {
+        return;
+    }
+    let mut child = spawn_runtime_with_script(
+        &directory,
+        "if [ \"$3\" = clear-status ]; then exec /bin/sleep 30; fi",
+    );
+    let mut stream = BufReader::new(connect_runtime(&directory, &mut child).await);
+    let mut message = current_producer_snapshot();
+    for i in 0..3 {
+        message["views"][0]["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"key":format!("item-{i}"),"title":format!("Item {i}"),"rows":[]}));
+    }
+    assert_eq!(response(&mut stream, &message).await["kind"], "ack");
+    let started = Instant::now();
+    loop {
+        let log = fs::read_to_string(directory.join("commands.log")).unwrap_or_default();
+        if log.matches("set-status\n").count() == 4 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let started = Instant::now();
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+        0
+    );
+    let status = tokio::time::timeout(Duration::from_secs(6), child.wait())
+        .await
+        .expect("shutdown must not spend two seconds per tracked key")
+        .unwrap();
+    assert!(status.success());
+    assert!(started.elapsed() < Duration::from_secs(6));
+    let commands = fs::read_to_string(directory.join("commands.log")).unwrap();
+    assert_eq!(commands.matches("set-status\n").count(), 4);
+    assert_eq!(commands.matches("clear-status\n").count(), 2);
+    assert!(!commands.contains("\npi-junction\n"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn real_runtime_automatic_cleanup_is_bounded_when_producer_clears_fail_or_timeout() {
+    for script in [
+        "if [ \"$3\" = clear-status ]; then exit 1; fi",
+        "if [ \"$3\" = clear-status ]; then exec /bin/sleep 30; fi",
+    ] {
+        let directory = TestDirectory::new();
+        if !unix_socket_permission(&directory) {
+            return;
+        }
+        let mut child = spawn_runtime_with_script(&directory, script);
+        let mut stream = BufReader::new(connect_runtime(&directory, &mut child).await);
+        let mut message = current_producer_snapshot();
+        for i in 0..3 {
+            message["views"][0]["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"key":format!("item-{i}"),"title":format!("Item {i}"),"rows":[]}));
+        }
+        assert_eq!(response(&mut stream, &message).await["kind"], "ack");
+        let started = Instant::now();
+        loop {
+            let log = fs::read_to_string(directory.join("commands.log")).unwrap_or_default();
+            if log.matches("set-status\n").count() == 4 {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        message["kind"] = json!("goodbye");
+        message["sourceGeneration"] = json!(1);
+        message["revision"] = json!(1);
+        message.as_object_mut().unwrap().remove("views");
+        assert_eq!(response(&mut stream, &message).await["kind"], "ack");
+        drop(stream);
+        let status = tokio::time::timeout(Duration::from_secs(7), child.wait())
+            .await
+            .expect("automatic cleanup must exit without successful producer clears")
+            .unwrap();
+        assert!(status.success());
+        let commands = fs::read_to_string(directory.join("commands.log")).unwrap();
+        assert_eq!(commands.matches("set-status\n").count(), 4);
+        let clears = commands.matches("clear-status\n").count();
+        // One live clear may start before the goodbye ACK notification arrives,
+        // followed by at most one bounded cleanup attempt per tracked key.
+        assert!((1..=5).contains(&clears), "{clears} clears");
+        assert!(!commands.contains("\npi-junction\n"));
+        assert!(!directory.join("ledger.json").exists());
+        assert!(!directory.join("coordinator.sock").exists());
+        assert!(WorkspaceLock::acquire(&directory.join("coordinator.lock"))
+            .unwrap()
+            .is_some());
+    }
 }
 
 async fn response(stream: &mut BufReader<UnixStream>, message: &Value) -> Value {

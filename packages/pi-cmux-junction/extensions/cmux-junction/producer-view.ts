@@ -24,15 +24,13 @@ export interface ProducerIdentity {
   label: string;
 }
 
-export interface ProducerItem {
+export type ProducerItem = {
   key: string;
-  title: string;
-  status?: string;
   summary?: string;
   progress?: ProducerProgress;
   rows?: ProducerRow[];
   href?: string;
-}
+} & ({ title: string; status?: string } | { title?: never; status: string });
 
 export interface ProducerProgress {
   label: string;
@@ -420,15 +418,17 @@ function parseProducer(value: unknown): Parsed<Readonly<ProducerIdentity>> {
 
 function parseItem(value: unknown, index: number): Parsed<NormalizedProducerItem> {
   const path = `items[${index}]`;
-  const record = inspectRecord(value, path, ITEM_FIELDS, ['key', 'title']);
+  const record = inspectRecord(value, path, ITEM_FIELDS, ['key']);
   if (!record.ok) return record;
 
   const key = parseIdentifier(record.value.get('key'), `${path}.key`, MAX_ITEM_KEY_BYTES);
   if (!key.ok) return key;
-  const title = parseText(record.value.get('title'), `${path}.title`, MAX_LABEL_BYTES);
+  const title = parseOptionalText(record.value, 'title', `${path}.title`, MAX_LABEL_BYTES);
   if (!title.ok) return title;
   const status = parseOptionalText(record.value, 'status', `${path}.status`, MAX_LABEL_BYTES);
   if (!status.ok) return status;
+  const normalizedTitle = title.value ?? status.value;
+  if (normalizedTitle === undefined) return failure('required-field', `${path}.title`);
   const summary = parseOptionalText(record.value, 'summary', `${path}.summary`, MAX_SUMMARY_BYTES);
   if (!summary.ok) return summary;
   const href = parseOptionalUrl(record.value, 'href', `${path}.href`);
@@ -457,7 +457,7 @@ function parseItem(value: unknown, index: number): Parsed<NormalizedProducerItem
     ok: true,
     value: {
       key: key.value,
-      title: title.value,
+      title: normalizedTitle,
       ...(status.value === undefined ? {} : { status: status.value }),
       ...(summary.value === undefined ? {} : { summary: summary.value }),
       ...(progress === undefined ? {} : { progress }),

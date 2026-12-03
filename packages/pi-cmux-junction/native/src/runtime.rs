@@ -14,7 +14,7 @@ use std::{
     fs, io,
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -209,18 +209,18 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
             break;
         }
         let now = now_ms();
+        if active.is_none() && state.state().should_stop() {
+            break;
+        }
         if active.is_none() {
             if let Some(command) = state.state().next_command() {
                 let file = executable.clone();
                 let completed = completed.clone();
                 active = Some(tokio::spawn(async move {
-                    let result = commands::run(&file, &command).await;
-                    let _ = completed.send(result).await;
+                    let result = commands::run(&file, &command.args).await;
+                    let _ = completed.send(command.complete(result)).await;
                 }));
             }
-        }
-        if active.is_none() && state.state().should_stop() {
-            break;
         }
         let wait =
             Duration::from_secs_f64(((state.state().next_deadline() - now).max(1.0)) / 1_000.0);
@@ -275,6 +275,9 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
             }
         }
     }
+    // Five seconds total for joining the active command and best-effort
+    // producer cleanup. Each command keeps the runner's full two-second bound.
+    let cleanup_until = Instant::now() + Duration::from_secs(5);
     drop(listener);
     for (_, client) in clients {
         client.task.abort();
@@ -290,6 +293,12 @@ async fn coordinate<P: FnMut(&Value) -> Result<(), String> + Send + 'static>(
                 .apply(move |state, persist| state.completed(result, now_ms(), persist))
                 .await;
         }
+    }
+    for command in state.state().cleanup_commands() {
+        if cleanup_until.saturating_duration_since(Instant::now()) < Duration::from_millis(2_100) {
+            break;
+        }
+        let _ = commands::run(&executable, &command).await;
     }
     match shutdown_error {
         Some(error) => Err(error),
@@ -549,7 +558,7 @@ mod tests {
     async fn shutdown_waits_for_held_write_then_discards_later_messages() {
         use std::sync::{mpsc as blocking, Arc, Mutex};
         use tokio::sync::oneshot;
-        let path = std::env::temp_dir().join(format!(
+        let path = PathBuf::from("target").join(format!(
             "junction-held-shutdown-{}.sock",
             std::process::id()
         ));
@@ -670,8 +679,8 @@ mod tests {
         use std::sync::mpsc as blocking;
         use tokio::sync::oneshot;
 
-        let directory =
-            std::env::temp_dir().join(format!("junction-cancelled-write-{}", std::process::id()));
+        let directory = PathBuf::from("target")
+            .join(format!("junction-cancelled-write-{}", std::process::id()));
         let mut args = fixture_args();
         args.lock = directory.join("lock");
         args.listen = directory.join("socket");

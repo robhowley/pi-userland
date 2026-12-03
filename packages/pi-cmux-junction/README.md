@@ -72,7 +72,7 @@ Status pills are enabled by default, but can be disabled in either the global or
 { "pi-cmux-junction": { "disableStatus": true } }
 ```
 
-A project setting overrides the global setting. After editing a settings file directly, run `/reload`; settings from untrusted projects do not apply. Disabling status only hides the pill; `/junction` commands remain available. Junction does not manage cmux session restore.
+A project setting overrides the global setting. After editing a settings file directly, run `/reload`; settings from untrusted projects do not apply. `disableStatus` only disables the lifecycle pill and its UI wrappers, not producer output or `/junction` commands. Junction does not manage cmux session restore.
 
 ## Producer events
 
@@ -95,7 +95,9 @@ pi.events.emit('pi-cmux-junction:update', {
 ```
 
 The payload is `{ producer: { key, label }, items }`. Each item requires `key` and
-`title`; `status`, `summary`, `progress`, `rows` and `href` are optional. Progress
+either `title` or a valid `status`. An absent `title` is normalized to `status`;
+an explicitly invalid title (including empty, null or undefined) is rejected even
+when status is valid. `summary`, `progress`, `rows` and `href` are optional. Progress
 requires `label`, `value` and `max`. Each row requires `value`; `label`, `detail`
 and `href` are optional. Links must be absolute HTTPS URLs without credentials.
 
@@ -107,12 +109,27 @@ when Pi creates a new instance on new/resume/fork/reload. A session identity cha
 in place clears the previous views; shutdown releases the source.
 
 Events reach the native coordinator through `pi-junction.presentation.v1`, with
-source generations, revisions and acknowledgements. The coordinator accepts and
-retains producer updates in memory, but does not yet display them. Accepting an
-event does not display producer status or change workspace descriptions. The
-lifecycle status pill above remains available; no producer opt-in setting is
-required. `disableStatus` disables lifecycle status and UI wrappers, not producer
-transport.
+source generations, revisions and acknowledgements. On eligible connections,
+Junction automatically publishes every item as a separate native cmux status,
+including items from different sessions using the same producer and item keys.
+There is no opt-in, cross-source winner or aggregation. Each status reads
+`producer.label: item.title`, followed by `: item.status` only when status differs
+from title. Existing field limits bound this text to 388 UTF-8 bytes; Junction
+does not truncate it. It does not render summary, rows, progress or links, infer
+icons/colors/severity, or change workspace descriptions.
+
+Producer statuses use `pi-junction-producer-v1-<full SHA256>` keys derived from the
+source, producer key and item key. They are separate from the `pi-junction`
+lifecycle key and other extensions' keys. Merge Ready's separate
+`pi-merge-ready` cmux output is untouched, so Merge Ready may appear twice.
+
+Producer ACKs confirm in-memory acceptance, not visible output. Failed cmux
+commands retry with delays of 500ms, 1s, 2s, then at most 5s. Replacement,
+withdrawal, goodbye and source expiry reconcile this process's tracked keys.
+Ordinary shutdown attempts bounded cleanup, including keys whose set may have
+failed or timed out. Ownership and pending output exist only in memory. Abrupt
+process loss can leave statuses behind; there is no persisted producer-key file
+or startup cleanup/recovery of prior-process keys.
 
 ## Native development and releases
 
@@ -133,9 +150,10 @@ only, not supported cmux deployments; the npm release ships only macOS binaries.
 standard library and linker are available.
 
 The coordinator owns workspace locking, socket transport, lifecycle and producer
-state, process checks, durable lifecycle ledgers and cmux lifecycle status
-publication. TypeScript retains Pi registration, the lifecycle and producer
-clients, and `/junction` commands. The old coordinator lives only in
+state, process checks, durable lifecycle ledgers and cmux lifecycle and producer
+status publication. Producer output and key ownership are not persisted.
+TypeScript retains Pi registration, the lifecycle and producer clients, and
+`/junction` commands. The old coordinator lives only in
 `__tests__/oracle`, excluded from npm, for differential proof. The port intentionally
 fixes five inherited failures documented in `native/BUGS.md`.
 

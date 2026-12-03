@@ -38,9 +38,11 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(commandLog)}, JSON.stringify(args)+'\\n');
 const command = args[2];
-if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junction') {
-  throw new Error('Only lifecycle status commands are allowed: ' + JSON.stringify(args));
+if (!['set-status', 'clear-status'].includes(command) ||
+    !(args[3] === 'pi-junction' || /^pi-junction-producer-v1-[a-f0-9]{64}$/.test(args[3]))) {
+  throw new Error('Only owned lifecycle/producer status commands are allowed: ' + JSON.stringify(args));
 }
+process.stdout.write('OK\\n');
 `,
     { mode: 0o755 },
   );
@@ -78,6 +80,17 @@ if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junctio
       await delay(10);
     }
     throw new Error(`Timed out: ${label}, ${stderr}`);
+  }
+  function commands() {
+    return existsSync(commandLog)
+      ? readFileSync(commandLog, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
+      : [];
+  }
+  function producerSets() {
+    return commands().filter((args) => args[2] === 'set-status' && args[3] !== 'pi-junction');
+  }
+  function wasCleared(key) {
+    return commands().some((args) => args[2] === 'clear-status' && args[3] === key);
   }
   function channel() {
     const socket = createConnection(socketPath);
@@ -133,9 +146,15 @@ if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junctio
     );
     assert.equal(JSON.parse(readFileSync(ledgerPath)).owners.length, 1);
     assert.equal(statSync(ledgerPath).mode & 0o777, 0o600);
-    const lifecycleCommands = readFileSync(commandLog, 'utf8');
     const presentation = channel();
     const producer = { key: 'pack', label: 'Packed consumer' };
+    const maximum = {
+      label: 'é'.repeat(64),
+      title: '😀'.repeat(32),
+      status: '界'.repeat(42) + 'ab',
+    };
+    const maximumText = `${maximum.label}: ${maximum.title}: ${maximum.status}`;
+    assert.equal(Buffer.byteLength(maximumText, 'utf8'), 388);
     const producerMessage = {
       ...common,
       protocol: 'pi-junction.presentation.v1',
@@ -144,8 +163,12 @@ if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junctio
       revision: 0,
       views: [
         {
+          producer: { key: 'maximum', label: maximum.label },
+          items: [{ key: 'maximum', title: maximum.title, status: maximum.status, rows: [] }],
+        },
+        {
           producer,
-          items: [{ key: 'item', title: 'Native runtime', rows: [{ value: 'Running' }] }],
+          items: [{ key: 'item', title: 'Native runtime', rows: [{ value: 'Not rendered' }] }],
         },
       ],
     };
@@ -157,6 +180,14 @@ if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junctio
       acceptedRevision: 0,
       acceptedKind: 'snapshot',
     });
+    await waitFor(() => producerSets().length === 2, 'all producer items');
+    const initialSets = producerSets();
+    assert.deepEqual(
+      initialSets.map((args) => args[4]).sort(),
+      ['Packed consumer: Native runtime', maximumText].sort(),
+    );
+    assert.equal(new Set(initialSets.map((args) => args[3])).size, 2);
+    for (const args of initialSets) assert.deepEqual(args.slice(5), ['--workspace', workspaceId]);
     const replacement = await presentation({
       ...producerMessage,
       sourceGeneration: 1,
@@ -168,12 +199,15 @@ if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junctio
     assert.equal(replacement.acceptedGeneration, 1);
     assert.equal(replacement.acceptedRevision, 1);
     assert.equal(replacement.acceptedKind, 'snapshot');
-    await delay(100);
-    assert.equal(
-      readFileSync(commandLog, 'utf8'),
-      lifecycleCommands,
-      'Producer updates must not emit cmux commands',
+    await waitFor(
+      () =>
+        initialSets.every((args) => wasCleared(args[3])) &&
+        producerSets().some((args) => args[4] === 'Packed consumer: Replacement snapshot'),
+      'replacement publication and old-item clearing',
     );
+    const replacementKey = producerSets().find(
+      (args) => args[4] === 'Packed consumer: Replacement snapshot',
+    )[3];
     const goodbye = {
       ...common,
       protocol: 'pi-junction.lifecycle.v1',
@@ -193,6 +227,7 @@ if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junctio
     assert.equal(withdrawal.acceptedGeneration, 1);
     assert.equal(withdrawal.acceptedRevision, 2);
     assert.equal(withdrawal.acceptedKind, 'snapshot');
+    await waitFor(() => wasCleared(replacementKey), 'producer withdrawal');
     const { views: _views, ...producerGoodbye } = producerMessage;
     const producerGoodbyeAck = await presentation({
       ...producerGoodbye,
@@ -215,16 +250,18 @@ if (!['set-status', 'clear-status'].includes(command) || args[3] !== 'pi-junctio
     const ledger = JSON.parse(readFileSync(ledgerPath));
     assert.equal(ledger.owners.length, 0);
     assert.equal(ledger.applied.state, null);
-    const commands = readFileSync(commandLog, 'utf8').trim().split('\n').map(JSON.parse);
-    assert.ok(commands.some((args) => args[2] === 'clear-status'));
+    const allCommands = commands();
+    assert.ok(allCommands.some((args) => args[2] === 'clear-status' && args[3] === 'pi-junction'));
     assert.ok(
-      commands.every(
-        (args) => ['set-status', 'clear-status'].includes(args[2]) && args[3] === 'pi-junction',
+      allCommands.every(
+        (args) =>
+          ['set-status', 'clear-status'].includes(args[2]) &&
+          (args[3] === 'pi-junction' || /^pi-junction-producer-v1-[a-f0-9]{64}$/.test(args[3])),
       ),
-      `Unexpected cmux commands: ${JSON.stringify(commands)}`,
+      `Unexpected cmux commands: ${JSON.stringify(allCommands)}`,
     );
     console.log(
-      `Native ${await packageVersion()} socket, lifecycle, producer ACKs, persistence and cleanup passed.`,
+      `Native ${await packageVersion()} socket, lifecycle, all-item producer output, replacement, withdrawal, persistence and cleanup passed.`,
     );
   } finally {
     sockets.forEach((socket) => socket.destroy());
