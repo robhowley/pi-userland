@@ -6,6 +6,7 @@ import {
   buildPullRequestPayload,
   createConversationsSuccessCall,
   createFakeExec,
+  createNoRequiredCheckPolicyCall,
   createPullRequestViewFailureCall,
   createPullRequestViewSuccessCall,
   createRequiredChecksCall,
@@ -121,6 +122,7 @@ describe('merge-ready GitHub provider', () => {
         }),
         { timeout: 20_000, requiredChecksResult: PR_62_NO_REQUIRED_CHECKS_RESULT },
       ),
+      createNoRequiredCheckPolicyCall({ reportNames: [] }),
       createConversationsSuccessCall(buildConversationsPayload(), { timeout: 20_000 }),
     ]);
 
@@ -151,6 +153,11 @@ describe('merge-ready GitHub provider', () => {
           requiredChecksResult: PR_62_NO_REQUIRED_CHECKS_RESULT,
         },
       ),
+      createNoRequiredCheckPolicyCall({
+        pullRequestNumber: 62,
+        headRefName: 'fix/okf-search-native-integer-stale-epoch',
+        reportNames: [],
+      }),
       createConversationsSuccessCall(buildConversationsPayload(), {
         timeout: 20_000,
         pullRequestNumber: 62,

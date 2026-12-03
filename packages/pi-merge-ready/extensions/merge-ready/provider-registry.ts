@@ -242,7 +242,7 @@ function isSignals(value: unknown): value is MergeReadySignals {
       ['mergeable', 'conflicting', 'behind', 'blocked', 'unknown'],
       value['mergeability'],
     ) ||
-    !includes(['passing', 'failing', 'running', 'unknown'], value['checks']) ||
+    !includes(['passing', 'failing', 'running', 'missing', 'unknown'], value['checks']) ||
     !includes(['approved', 'changes_requested', 'pending', 'unknown'], value['review']) ||
     typeof value['unresolvedConversations'] !== 'boolean' ||
     !includes(['required', 'optional', 'unknown'], value['unresolvedConversationRequirement']) ||
@@ -251,7 +251,12 @@ function isSignals(value: unknown): value is MergeReadySignals {
         (value['unresolvedConversationCount'] as number) < 0))
   )
     return false;
-  return value['checkDetails'] === undefined || isCheckDetails(value['checkDetails']);
+  const details = value['checkDetails'];
+  if (details !== undefined && !isCheckDetails(details)) return false;
+  const hasMissing = details !== undefined && details.missing.length > 0;
+  if (value['checks'] === 'missing' && !hasMissing) return false;
+  if (value['checks'] === 'passing' && hasMissing) return false;
+  return true;
 }
 
 function isCheckDetails(value: unknown): value is MergeReadyCheckDetails {
@@ -259,6 +264,7 @@ function isCheckDetails(value: unknown): value is MergeReadyCheckDetails {
     isRecord(value) &&
     isDetailBucket(value['failing'], 'failing') &&
     isDetailBucket(value['running'], 'running') &&
+    isDetailBucket(value['missing'], 'missing') &&
     isDetailBucket(value['unknown'], 'unknown')
   );
 }

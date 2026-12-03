@@ -349,6 +349,7 @@ describe('merge-ready command', () => {
         mergeability: 'mergeable',
         checks: 'failing',
         checkDetails: {
+          missing: [],
           failing: [
             {
               label: 'linting',

@@ -16,7 +16,7 @@ type ExpectedExecCall = {
 };
 
 const GH_PR_VIEW_JSON_FIELDS =
-  'number,title,url,state,isDraft,mergeable,mergeStateStatus,headRefName,headRepository,headRepositoryOwner,baseRefName,statusCheckRollup,reviews,reviewDecision,reviewRequests,author';
+  'number,title,url,state,isDraft,mergeable,mergeStateStatus,headRefName,headRepository,headRepositoryOwner,baseRefName,statusCheckRollup,reviews,reviewDecision,reviewRequests,author,headRefOid';
 
 function createFakeExec(expectedCalls: ExpectedExecCall[]): {
   exec: MergeReadyExec;
@@ -67,6 +67,7 @@ function buildPullRequestPayload(overrides: Record<string, unknown> = {}) {
     mergeable: 'MERGEABLE',
     mergeStateStatus: 'CLEAN',
     headRefName: 'feat/merge-ready',
+    headRefOid: 'a'.repeat(40),
     headRepository: {
       name: 'pi-userland',
     },
@@ -137,6 +138,7 @@ describe('merge-ready GitHub primitives', () => {
         title: 'Normalize merge-ready GitHub facts',
         url: 'https://github.com/robhowley/pi-userland/pull/42',
         headRefName: 'feat/merge-ready',
+        headRefOid: 'a'.repeat(40),
         baseRefName: 'main',
         headRepository: {
           owner: 'robhowley',
@@ -144,6 +146,7 @@ describe('merge-ready GitHub primitives', () => {
         },
         draft: 'no',
         mergeability: 'mergeable',
+        mergeStateStatus: 'CLEAN',
         checks: {
           state: 'passing',
           totalCount: 2,
@@ -160,6 +163,7 @@ describe('merge-ready GitHub primitives', () => {
           details: {
             failing: [],
             running: [],
+            missing: [],
             unknown: [],
           },
         },
@@ -260,30 +264,32 @@ describe('merge-ready GitHub primitives', () => {
             prNumber: 64,
           },
         }),
-      ).resolves.toEqual({ kind: 'known', checks: [] });
+      ).resolves.toEqual({ kind: 'no_reports', checks: [] });
       assertDone();
     });
 
-    it('recognizes the standard no-required-checks response as a known empty set', async () => {
-      const { exec, assertDone } = createFakeExec([
-        {
-          command: 'gh',
-          args: ['pr', 'checks', '--required', '--json', 'name,state,bucket,link'],
-          result: {
-            stdout: '',
-            stderr:
-              "no required checks reported on the 'fix/okf-search-native-integer-stale-epoch' branch\n",
-            exitCode: 1,
+    it.each(['no required checks reported', 'no checks reported'])(
+      'recognizes %s as observed no reports, not passing',
+      async (diagnostic) => {
+        const { exec, assertDone } = createFakeExec([
+          {
+            command: 'gh',
+            args: ['pr', 'checks', '--required', '--json', 'name,state,bucket,link'],
+            result: {
+              stdout: '',
+              stderr: `${diagnostic} on the 'fix/okf-search-native-integer-stale-epoch' branch\n`,
+              exitCode: 1,
+            },
           },
-        },
-      ]);
+        ]);
 
-      await expect(fetchMergeReadyGitHubRequiredChecks({ exec })).resolves.toEqual({
-        kind: 'known',
-        checks: [],
-      });
-      assertDone();
-    });
+        await expect(fetchMergeReadyGitHubRequiredChecks({ exec })).resolves.toEqual({
+          kind: 'no_reports',
+          checks: [],
+        });
+        assertDone();
+      },
+    );
 
     it.each([
       {
@@ -367,6 +373,22 @@ describe('merge-ready GitHub primitives', () => {
         result: {
           stdout: 'not json',
           stderr: 'no required checks reported on the branch\n',
+          exitCode: 1,
+        },
+      },
+      {
+        name: 'a no-checks diagnostic followed by an access error',
+        result: {
+          stdout: '',
+          stderr: "no checks reported on the 'main' branch\nForbidden\n",
+          exitCode: 1,
+        },
+      },
+      {
+        name: 'a no-checks diagnostic inside unrelated output',
+        result: {
+          stdout: '',
+          stderr: "warning: no checks reported on the 'main' branch\n",
           exitCode: 1,
         },
       },
@@ -745,6 +767,7 @@ describe('merge-ready GitHub primitives', () => {
             url: 'https://github.example/status/lint',
           },
         ],
+        missing: [],
         unknown: [],
       },
     },
@@ -778,6 +801,7 @@ describe('merge-ready GitHub primitives', () => {
             url: 'https://github.example/checks/unit',
           },
         ],
+        missing: [],
         unknown: [],
       },
     },

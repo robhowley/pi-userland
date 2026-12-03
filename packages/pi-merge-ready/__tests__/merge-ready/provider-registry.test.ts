@@ -58,6 +58,75 @@ function setReadResult(value: MergeReadyProvider, result: unknown): void {
 }
 
 describe('merge-ready provider registry', () => {
+  it.each(['missing', 'failing', 'running'] as const)(
+    'accepts named missing evidence beside %s checks',
+    async (checks) => {
+      const value = provider();
+      const missing = [{ label: 'required-unit', status: 'missing' as const }];
+      setReadResult(value, {
+        kind: 'found',
+        pullRequest: PULL_REQUEST,
+        signals: {
+          ...SIGNALS,
+          checks,
+          checkDetails: { failing: [], running: [], missing, unknown: [] },
+        },
+      });
+
+      const status = await getMergeReadyStatus({ exec, url: URL, providers: [value] });
+
+      expect(status.openItems.find(({ id }) => id === 'ci_missing')?.details).toEqual(missing);
+      expect(status.signals.checks).toBe(checks);
+    },
+  );
+
+  it.each([
+    { checks: 'missing' },
+    { checks: 'missing', checkDetails: { failing: [], running: [], missing: [], unknown: [] } },
+    {
+      checks: 'missing',
+      checkDetails: {
+        failing: [],
+        running: [],
+        unknown: [],
+        missing: [{ label: ' ', status: 'missing' }],
+      },
+    },
+    {
+      checks: 'missing',
+      checkDetails: {
+        failing: [],
+        running: [],
+        unknown: [],
+        missing: [{ label: 'unit', status: 'running' }],
+      },
+    },
+    {
+      checks: 'passing',
+      checkDetails: {
+        failing: [],
+        running: [],
+        unknown: [],
+        missing: [{ label: 'unit', status: 'missing' }],
+      },
+    },
+    { checks: 'running', checkDetails: { failing: [], running: [], unknown: [] } },
+  ])('rejects invalid missing contracts: %j', async (signals) => {
+    const value = provider();
+    setReadResult(value, {
+      kind: 'found',
+      pullRequest: PULL_REQUEST,
+      signals: { ...SIGNALS, ...signals },
+    });
+
+    await expect(
+      readMergeReadyProvider(value, {
+        mode: 'url',
+        target: { url: URL, owner: 'shop', repo: 'pi', prNumber: 7 },
+      }),
+    ).rejects.toThrow('malformed read result');
+  });
+
   it('rejects reserved and duplicate IDs', () => {
     expect(() => createMergeReadyProviders(exec, [provider('github')])).toThrow('reserved');
     expect(() => createMergeReadyProviders(exec, [provider('same'), provider('same')])).toThrow(
@@ -302,6 +371,7 @@ describe('merge-ready provider registry', () => {
       mergeability: 'conflicting' as const,
       checks: 'failing' as const,
       checkDetails: {
+        missing: [],
         failing: [{ label: 'unit', status: 'failing' as const }],
         running: [],
         unknown: [],

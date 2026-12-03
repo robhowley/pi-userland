@@ -186,6 +186,7 @@ function createCiFailingStatus(): MergeReadyStatus {
       mergeability: 'mergeable',
       checks: 'failing',
       checkDetails: {
+        missing: [],
         failing: [{ label: 'ci / unit', status: 'failing' }],
         running: [],
         unknown: [],
@@ -223,6 +224,7 @@ function createCiRunningStatus(overrides: Partial<MergeReadyStatus> = {}): Merge
         mergeability: 'mergeable',
         checks: 'running',
         checkDetails: {
+          missing: [],
           failing: [],
           running: [{ label: 'ci / unit', status: 'running' }],
           unknown: [],
@@ -246,6 +248,7 @@ function createUrlCiFailingStatus(target: RuntimeUrlTarget = RUNTIME_URL_TARGET)
       mergeability: 'mergeable',
       checks: 'failing',
       checkDetails: {
+        missing: [],
         failing: [{ label: 'ci / unit', status: 'failing' }],
         running: [],
         unknown: [],
@@ -267,6 +270,7 @@ function createUrlCiRunningStatus(target: RuntimeUrlTarget = RUNTIME_URL_TARGET)
       mergeability: 'mergeable',
       checks: 'running',
       checkDetails: {
+        missing: [],
         failing: [],
         running: [{ label: 'ci / unit', status: 'running' }],
         unknown: [],

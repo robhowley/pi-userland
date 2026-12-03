@@ -25,7 +25,8 @@ const OPEN_ITEM_PRIORITY = {
   unresolved_conversations: 7,
   status_ambiguous: 8,
   ci_running: 9,
-  review_pending: 10,
+  ci_missing: 10,
+  review_pending: 11,
 } as const satisfies Record<MergeReadyOpenItemId, number>;
 
 const OPEN_ITEM_STATE = {
@@ -39,6 +40,7 @@ const OPEN_ITEM_STATE = {
   changes_requested: 'blocked',
   unresolved_conversations: 'blocked',
   ci_running: 'pending',
+  ci_missing: 'blocked',
   review_pending: 'pending',
 } as const satisfies Record<MergeReadyOpenItemId, MergeReadyState>;
 
@@ -53,6 +55,7 @@ const OPEN_ITEM_BADGE = {
   changes_requested: 'changes_requested',
   unresolved_conversations: 'unresolved_conversations',
   ci_running: 'ci_running',
+  ci_missing: 'ci_missing',
   review_pending: 'review_pending',
 } as const satisfies Record<MergeReadyOpenItemId, MergeReadyBadgeId>;
 
@@ -67,6 +70,7 @@ const OPEN_ITEM_SUMMARY = {
   changes_requested: 'Changes requested by reviewers',
   unresolved_conversations: 'Unresolved review conversations remain',
   ci_running: 'Checks are still running',
+  ci_missing: 'Required checks have not reported',
   review_pending: 'Waiting for review',
 } as const satisfies Record<MergeReadyOpenItemId, string>;
 
@@ -149,6 +153,10 @@ export function deriveMergeReadyOpenItems(
 
   if (signals.checks === 'failing') {
     openItems.push(createOpenItem('ci_failing', signals));
+  }
+
+  if (signals.checkDetails?.missing.length) {
+    openItems.push(createOpenItem('ci_missing', signals));
   }
 
   if (signals.review === 'changes_requested') {
@@ -297,6 +305,7 @@ function normalizeCheckDetails(
       checks === 'running'
         ? normalizeCheckDetailList(readCheckDetailBucket(value, 'running'), 'running')
         : [],
+    missing: normalizeCheckDetailList(readCheckDetailBucket(value, 'missing'), 'missing'),
     unknown:
       checks === 'unknown'
         ? normalizeCheckDetailList(readCheckDetailBucket(value, 'unknown'), 'unknown')
@@ -306,6 +315,7 @@ function normalizeCheckDetails(
   if (
     checkDetails.failing.length === 0 &&
     checkDetails.running.length === 0 &&
+    checkDetails.missing.length === 0 &&
     checkDetails.unknown.length === 0
   ) {
     return undefined;
@@ -384,6 +394,10 @@ function getOpenItemDetails(
     return signals.checkDetails.running;
   }
 
+  if (id === 'ci_missing') {
+    return signals.checkDetails.missing;
+  }
+
   if (id === 'status_ambiguous') {
     return signals.checkDetails.unknown;
   }
@@ -417,6 +431,7 @@ function openItemExplainsBlockedMergeability(openItem: MergeReadyOpenItem): bool
   return (
     openItem.id === 'draft' ||
     openItem.id === 'ci_failing' ||
+    openItem.id === 'ci_missing' ||
     openItem.id === 'changes_requested' ||
     openItem.id === 'unresolved_conversations' ||
     openItem.id === 'ci_running' ||

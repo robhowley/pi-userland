@@ -28,6 +28,7 @@ export type MergeReadyBadgeId =
   | 'changes_requested'
   | 'unresolved_conversations'
   | 'ci_running'
+  | 'ci_missing'
   | 'review_pending'
   | 'ready'
   | 'merged'
@@ -51,7 +52,7 @@ export type MergeReadyPullRequest = {
 
 export type MergeReadyBooleanSignal = 'yes' | 'no' | 'unknown';
 
-export type MergeReadyChecksSignal = 'passing' | 'failing' | 'running' | 'unknown';
+export type MergeReadyChecksSignal = 'passing' | 'failing' | 'running' | 'missing' | 'unknown';
 
 export type MergeReadyCheckDetailStatus = Exclude<MergeReadyChecksSignal, 'passing'>;
 
@@ -68,6 +69,7 @@ export type MergeReadyCheckDetail = MergeReadyOpenItemDetail & {
 export type MergeReadyCheckDetails = {
   failing: MergeReadyCheckDetail[];
   running: MergeReadyCheckDetail[];
+  missing: MergeReadyCheckDetail[];
   unknown: MergeReadyCheckDetail[];
 };
 
@@ -129,6 +131,7 @@ export const MERGE_READY_OPEN_ITEM_IDS = [
   'changes_requested',
   'unresolved_conversations',
   'ci_running',
+  'ci_missing',
   'review_pending',
 ] as const;
 

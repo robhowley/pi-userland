@@ -9,6 +9,7 @@ export const BADGE_ICON_BY_ID = {
   changes_requested: '🔁',
   unresolved_conversations: '💬',
   ci_running: '⏳',
+  ci_missing: '📭',
   review_pending: '👀',
   ready: '✅',
   merged: '🎉',

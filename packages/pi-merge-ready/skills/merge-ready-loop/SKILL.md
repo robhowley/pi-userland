@@ -47,7 +47,7 @@ Response fields the loop needs:
   "signals": {
     "draft": false,
     "mergeability": "mergeable | conflicting | behind | blocked | unknown",
-    "checks": "passing | failing | running | unknown",
+    "checks": "passing | failing | running | missing | unknown",
     "review": "approved | changes_requested | pending | unknown",
     "unresolvedConversations": true,
     "unresolvedConversationCount": 2,
@@ -67,6 +67,9 @@ Important:
 - When `target.mode = "url"`, expect `pr.headRepository = { owner, repo }` for checkout verification. Compare that head repo to `target.owner/repo` to distinguish same-repo vs fork/cross-repo PRs.
 - `openItems[].details[]` are supporting provenance rows under an open item. If a detail has a URL, use it only to inspect why the blocker exists; do not treat detail rows or URLs as separate blockers, and do not use `pr.url` as a source link.
 - Check-related open items may include non-green check rows in `details`; do not invent additional check rows.
+- `ci_missing` names required reports that are absent, not scheduled or running jobs. It does not authorize repair, reruns, or workflow/rule/token changes. Missing-only is blocked with 📭 Checks not reported.
+- Check aggregate precedence is `failing > running > missing > unknown > passing`. Missing details remain visible beside failing/running items. Running plus missing stays pending, displays Checks running, and continues watching. Failing plus missing preserves failing-check behavior; repair only the actual failure.
+- When `signals.checkDetails` is present it has `failing`, `running`, `missing`, and `unknown` arrays. Missing rows have `status: "missing"` and named labels; no fabricated run URLs.
 - Only `signals.mergeability = mergeable` with a merge-clear PR yields no mergeability blocker. Treat every other mergeability value as not ready.
 - `review_pending` is requirement-aware. Do **not** infer pending review from raw review history or a lack of approvals.
 - If `review_pending` is absent, do not invent a review blocker.
@@ -115,6 +118,7 @@ Current-branch `/merge-ready watch` runs may invoke this skill with a status sna
 - For watch-triggered URL repair turns, use `status.pr.headRepository` + `status.pr.headRefName` to confirm or create/switch to the isolated worktree. Do not mutate the ambient checkout.
 - Work only from the provided or freshly returned `openItems`. If a configured guidance block is present, treat it as additive instructions for those actionable ids, not as extra blockers. `details` rows and detail URLs are provenance only.
 - Make one bounded repair attempt for the triggered blocker or a tightly related set. Do not start another watch loop from inside the turn.
+- Missing-only stops the watcher and requires an external handoff. Running plus missing continues polling without a missing-triggered repair; missing does not authorize changes to workflows, rules, or tokens or a check rerun.
 - Report the worktree path used for URL watch repairs, which items were addressed locally, which were cleared by fresh remote status, and which are still waiting on CI, review, or GitHub recomputation.
 - Do not wait indefinitely for CI, review, or GitHub state to change; hand back control once the bounded attempt is done or the remaining work is external.
 
@@ -151,6 +155,7 @@ Treat `details` as supporting evidence for an existing open item, not as a secon
 | `changes_requested`        | Reviewers requested changes                                                                                  | Fix only if the requested changes are actually available; otherwise ask for review context                            |
 | `unresolved_conversations` | Required review threads remain unresolved; `signals.unresolvedConversationCount` may include the known count | Agent may address code if context exists, but only GitHub/user can resolve the conversations                          |
 | `ci_running`               | Checks are still running                                                                                     | Wait; do not claim ready                                                                                              |
+| `ci_missing`               | Named required checks have not reported                                                                      | Report missing names; no repair/rerun. Keep polling only alongside actual running checks or existing repairable work  |
 | `review_pending`           | Required review is still pending                                                                             | Wait for review; optional local preflight only if user asks                                                           |
 
 ## Examples

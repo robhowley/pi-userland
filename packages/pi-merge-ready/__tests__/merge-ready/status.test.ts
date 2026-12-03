@@ -463,6 +463,7 @@ describe('merge-ready status', () => {
         mergeability: 'blocked',
         checks: 'failing',
         checkDetails: {
+          missing: [],
           failing: [{ label: 'linting', status: 'failing' }],
           running: [],
           unknown: [],
@@ -496,6 +497,7 @@ describe('merge-ready status', () => {
         mergeability: 'blocked',
         checks: 'passing',
         checkDetails: {
+          missing: [],
           failing: [{ label: 'linting', status: 'failing' }],
           running: [{ label: 'tests', status: 'running' }],
           unknown: [{ label: 'mystery', status: 'unknown' }],
@@ -512,6 +514,7 @@ describe('merge-ready status', () => {
       signals: {
         checks: 'running',
         checkDetails: {
+          missing: [],
           failing: [],
           running: [
             {
@@ -546,6 +549,7 @@ describe('merge-ready status', () => {
       signals: {
         checks: 'unknown',
         checkDetails: {
+          missing: [],
           failing: [],
           running: [],
           unknown: [{ label: 'mystery check', status: 'unknown' }],
@@ -674,6 +678,7 @@ describe('normalizeMergeReadySignals', () => {
         mergeability: 'behind',
         checks: 'failing',
         checkDetails: {
+          missing: [],
           failing: [
             { label: ' linting ', status: 'failing', url: ' https://github.example/lint ' },
           ],
@@ -692,6 +697,7 @@ describe('normalizeMergeReadySignals', () => {
       mergeability: 'behind',
       checks: 'failing',
       checkDetails: {
+        missing: [],
         failing: [{ label: 'linting', status: 'failing', url: 'https://github.example/lint' }],
         running: [],
         unknown: [],
@@ -708,6 +714,7 @@ describe('normalizeMergeReadySignals', () => {
       {
         checks: 'running',
         checkDetails: {
+          missing: [],
           failing: [{ label: 'linting', status: 'failing' }],
           running: [{ label: ' tests ', status: 'running' }],
           unknown: [{ label: 'mystery', status: 'unknown' }],
@@ -717,6 +724,7 @@ describe('normalizeMergeReadySignals', () => {
     );
 
     expect(signals.checkDetails).toEqual({
+      missing: [],
       failing: [],
       running: [{ label: 'tests', status: 'running' }],
       unknown: [],
@@ -735,6 +743,7 @@ describe('normalizeMergeReadySignals', () => {
     );
 
     expect(signals.checkDetails).toEqual({
+      missing: [],
       failing: [],
       running: [
         {
@@ -752,6 +761,7 @@ describe('normalizeMergeReadySignals', () => {
       {
         checks: 'passing',
         checkDetails: {
+          missing: [],
           failing: [{ label: 'linting', status: 'failing' }],
           running: [{ label: 'tests', status: 'running' }],
           unknown: [{ label: 'mystery', status: 'unknown' }],
@@ -781,6 +791,7 @@ describe('normalizeMergeReadySignals', () => {
     );
 
     expect(signals.checkDetails).toEqual({
+      missing: [],
       failing: [
         { label: 'linting', status: 'failing' },
         {
