@@ -347,6 +347,147 @@ test.each([
   assert.doesNotMatch(call(args, { executionStarted: true, isPartial: false }), marker);
 });
 
+const waitArgs = { action: 'wait', runIds: [runId, sessionId, runId] };
+const requestedRows = waitArgs.runIds.map((id, index) => ({
+  runId: id,
+  ...(index === 1 ? {} : { prompt: 'Inspect the code' }),
+  stdout: `/nonexistent/pi-proc/${id}/stdout.log`,
+  stderr: `/nonexistent/pi-proc/${id}/stderr.log`,
+}));
+const waitPreviewResponse = (rows = requestedRows) => ({
+  content: [],
+  details: { waitPreview: rows },
+});
+
+test('in-flight wait stays exactly one header line while collapsed', () => {
+  assert.equal(
+    call(waitArgs, { isPartial: true }),
+    'pi_process · wait · 3 runs · indefinite wait · Waiting…',
+  );
+  assert.equal(result(waitPreviewResponse(), { args: waitArgs, isPartial: true }), '');
+  assert.equal(
+    call(waitArgs, { isPartial: true, expanded: true }),
+    call(waitArgs, { isPartial: true }),
+    'Expansion leaves the header unchanged',
+  );
+});
+
+test('expanded in-flight wait labels complete requested IDs and separate log paths in order', () => {
+  const expanded = result(waitPreviewResponse(), {
+    args: waitArgs,
+    isPartial: true,
+    expanded: true,
+    width: 240,
+  });
+  assert.equal(
+    expanded
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .join('\n'),
+    'Requested runs:\n' +
+      requestedRows
+        .map((row) =>
+          [
+            `  runId   : ${row.runId}`,
+            ...(row.prompt ? [`  prompt  : ${row.prompt}`] : []),
+            `  stdout  : ${row.stdout}`,
+            `  stderr  : ${row.stderr}`,
+          ].join('\n'),
+        )
+        .join('\n\n'),
+  );
+  assert.doesNotMatch(expanded, /Pending runs|Partial result|Status:|completed|running/);
+});
+
+test.each([12, 24, 40, 80])(
+  'requested IDs and paths wrap without truncation at %s columns',
+  (width) => {
+    const expanded = result(waitPreviewResponse(), {
+      args: waitArgs,
+      isPartial: true,
+      expanded: true,
+      width,
+    });
+    const unwrapped = expanded.replace(/\s/g, '');
+    for (const row of requestedRows) {
+      assert.ok(unwrapped.includes(row.runId));
+      assert.ok(unwrapped.includes(row.stdout));
+      assert.ok(unwrapped.includes(row.stderr));
+    }
+  },
+);
+
+test.each([16, 40, 120, 240])(
+  'wait prompt previews cap Unicode/control text and clip to %s columns',
+  (width) => {
+    const prompt = `  Inspect\n\t\x1b[2J界面 👩‍💻 e\u0301\x07 ${'task '.repeat(100)}`;
+    const value = waitPreviewResponse([{ ...requestedRows[0], prompt }]);
+    const expanded = result(value, { args: waitArgs, isPartial: true, expanded: true, width });
+    const preview = expanded.split('\n').find((line) => line.startsWith('  prompt  : '));
+    assert.ok(preview, 'Prompt stays on one clipped line instead of wrapping');
+    assert.ok(visibleWidth(preview.slice('  prompt  : '.length)) <= 80);
+    assert.match(preview, /\.\.\.$/);
+    assert.doesNotMatch(preview, /\ufffd|\x1b|[\x00-\x1f\x7f]/);
+    assert.equal(value.details.waitPreview[0].prompt, prompt, 'Rendering is read-only');
+  },
+);
+
+test.each([
+  undefined,
+  null,
+  {},
+  { waitPreview: [] },
+  { waitPreview: [null] },
+  { waitPreview: [{ runId, prompt: 7 }] },
+])('absent or malformed wait details fall back to available IDs only: %j', (details) => {
+  const value = { content: [], details };
+  assert.equal(result(value, { args: waitArgs, isPartial: true }), '');
+  const expanded = result(value, { args: waitArgs, isPartial: true, expanded: true });
+  assert.equal(
+    expanded
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .join('\n'),
+    `Requested runs:\n  runId   : ${runId}\n\n  runId   : ${sessionId}\n\n  runId   : ${runId}`,
+  );
+  assert.doesNotMatch(expanded, /stdout|stderr|prompt|Partial result/);
+});
+
+test.each([undefined, null, {}, { action: 'wait' }, { action: 'wait', runIds: [null, {}, 7] }])(
+  'empty partial results tolerate incomplete arguments: %j',
+  (args) => {
+    result(
+      { content: [], details: { waitPreview: [null] } },
+      { args, isPartial: true, expanded: true },
+    );
+  },
+);
+
+test('wait preview handling preserves errors and nonempty partial-text fallback', () => {
+  const value = {
+    ...waitPreviewResponse(),
+    content: [{ type: 'text', text: 'AVAILABLE_PARTIAL_TEXT' }],
+  };
+  for (const expanded of [false, true]) {
+    const text = result(value, { args: waitArgs, isPartial: true, expanded });
+    assert.match(text, /AVAILABLE_PARTIAL_TEXT/);
+    assert.doesNotMatch(text, /Requested runs/);
+    const error = result(value, { args: waitArgs, isPartial: true, isError: true, expanded });
+    assert.match(error, /✕ Failed/);
+    assert.match(error, /AVAILABLE_PARTIAL_TEXT/);
+    assert.doesNotMatch(error, /Requested runs/);
+  }
+});
+
+test('final wait results ignore stale preview metadata and show existing diagnostics', () => {
+  const final = { ...waitResponse([entry()]), details: waitPreviewResponse().details };
+  const expanded = result(final, { args: waitArgs, expanded: true });
+  assert.match(expanded, /1 completed/);
+  assert.match(expanded, /Run:/);
+  assert.match(expanded, /Inspection complete/);
+  assert.doesNotMatch(expanded, /Requested runs|prompt  :|stderr  :/);
+});
+
 test('stop call describes its action and run count without wait-timeout language', () => {
   const text = call({ action: 'stop', runIds: [runId, 'second-run'] });
   assert.match(text, /stop/i);
