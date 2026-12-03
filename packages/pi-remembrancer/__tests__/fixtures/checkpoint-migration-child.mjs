@@ -14,6 +14,7 @@ const store = new CheckpointStore(process.argv[2]);
 try {
   const sql = new DatabaseSync(process.argv[2]);
   try {
+    sql.exec('PRAGMA busy_timeout = 5000');
     process.send({
       version: sql.prepare('PRAGMA user_version').get().user_version,
       schema: sql.prepare('PRAGMA schema_version').get().schema_version,

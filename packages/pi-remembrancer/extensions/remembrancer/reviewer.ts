@@ -16,9 +16,10 @@ import {
 import { CaptureRetryableError } from './capture-jobs.js';
 import {
   assertReviewerFits,
-  estimateReviewerTokens,
+  estimateReviewerOutput,
   getReviewerBudget,
   ReviewerBudgetError,
+  ReviewerTokenAccounting,
 } from './reviewer-budget.js';
 
 export {
@@ -96,12 +97,13 @@ async function runIsolatedReviewer(
   let budget = getReviewerBudget(model);
   // Minimum known input is checked before SDK setup. The provider hook below
   // checks the actual complete request, including Pi's generated prompt sections.
-  let retainedTokens = estimateReviewerTokens({
-    system: REVIEWER_SYSTEM_PROMPT,
+  const accounting = new ReviewerTokenAccounting(
+    model,
+    REVIEWER_SYSTEM_PROMPT,
     instruction,
-    tools: tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
-  });
-  assertReviewerFits(budget, retainedTokens, 'opening instruction and tool schemas');
+    tools.map(({ name, description, parameters }) => ({ name, description, parameters })),
+  );
+  assertReviewerFits(budget, accounting.tokens, 'opening instruction and tool schemas');
   let lastAssistant: AssistantMessage | undefined;
   const restrictions = {
     compaction: { enabled: false },
@@ -161,13 +163,9 @@ async function runIsolatedReviewer(
             const checkResult = (result: Awaited<ReturnType<ToolDefinition['execute']>>) => {
               if (result.content.some((item) => item.type !== 'text'))
                 throw new Error('Reviewer tools must return text-only results');
-              const tokens = estimateReviewerTokens({
-                toolCallId: id,
-                toolName: tool.name,
-                result,
-              });
-              assertReviewerFits(budget, retainedTokens + tokens, `tool result (${tool.name})`);
-              return tokens;
+              const estimate = accounting.toolResult(id, tool.name, result);
+              assertReviewerFits(budget, estimate.tokens, `tool result (${tool.name})`);
+              return estimate;
             };
             const result = await tool.execute(
               id,
@@ -188,11 +186,11 @@ async function runIsolatedReviewer(
               ctx,
             );
             if (runError) throw runError;
-            const resultTokens = checkResult(result);
+            const estimate = checkResult(result);
             if ('isError' in result && result.isError)
               throw new Error(`Reviewer tool failed (${tool.name})`);
-            retainedTokens += resultTokens;
             signal?.throwIfAborted();
+            accounting.commitToolResult(estimate);
             acceptToolResult?.(result);
             return result;
           } catch (error) {
@@ -208,10 +206,12 @@ async function runIsolatedReviewer(
     session.agent.onPayload = async (payload, requestModel) => {
       if (runError) throw runError;
       try {
+        // Preserve the SDK history before a hook can replace or mutate it.
+        const beforeHook = onPayload ? (JSON.parse(JSON.stringify(payload)) as unknown) : payload;
         const replacement = await onPayload?.(payload, requestModel);
         budget = getReviewerBudget(requestModel);
-        retainedTokens = estimateReviewerTokens(replacement ?? payload);
-        assertReviewerFits(budget, retainedTokens, 'complete provider request');
+        const tokens = accounting.preflight(replacement ?? payload, requestModel, beforeHook);
+        assertReviewerFits(budget, tokens, 'complete provider request');
         return replacement;
       } catch (error) {
         runError ??= error instanceof Error ? error : new Error(String(error));
@@ -247,12 +247,13 @@ async function runIsolatedReviewer(
         const calls = message.content.filter((item) => item.type === 'toolCall');
         if (!runError) {
           try {
-            if (estimateReviewerTokens(message.content) > model.maxTokens)
+            const outputTokens = estimateReviewerOutput(message);
+            if (outputTokens > budget.responseReserve)
               throw new ReviewerBudgetError('Reviewer reply exceeds output allowance');
             // Retain every tool-calling response for the continuing session.
             if (calls.length > 0) {
-              retainedTokens += estimateReviewerTokens(message);
-              assertReviewerFits(budget, retainedTokens, 'assistant and retained turn history');
+              const tokens = accounting.assistant(message);
+              assertReviewerFits(budget, tokens, 'assistant and retained turn history');
             }
             lastAssistant = message;
           } catch (error) {

@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 
 const [piEntry, database, inbox] = process.argv.slice(2);
 let owner;
+let stage = 'pi-entry';
 try {
   const entry = realpathSync(piEntry);
+  stage = 'host-dependencies';
   const host = createRequire(entry);
   const { createJiti } = host('jiti');
   const jiti = createJiti(import.meta.url, {
@@ -20,7 +22,9 @@ try {
       '@sinclair/typebox': host.resolve('typebox'),
     },
   });
+  stage = 'ownership-import';
   const { CaptureWorkerOwnership } = await jiti.import('./capture-jobs.ts');
+  stage = 'ownership-claim';
   try {
     owner = CaptureWorkerOwnership.claim(database);
   } catch (error) {
@@ -29,13 +33,15 @@ try {
     throw error;
   }
   // Singleton is acquired before loading the SDK or importing handoffs.
+  stage = 'worker-import';
   const { runCaptureWorker } = await jiti.import('./capture-worker.ts');
+  stage = 'worker-run';
   await runCaptureWorker({ database, inbox, owner });
   owner = undefined;
   process.exit(0);
 } catch (error) {
   owner?.release();
-  // Deliberately omit provider responses, which can contain credentials.
+  // Only fixed stages, the parent PID, and allowlisted codes, never paths or provider responses.
   try {
     appendFileSync(
       database + '.capture.log',
@@ -43,7 +49,7 @@ try {
         ['EACCES', 'EPERM', 'ENOSPC', 'EIO', 'ENOENT', 'ENOTDIR', 'EROFS'].includes(error?.code)
           ? ` (${error.code})`
           : ''
-      }\n`,
+      } [stage=${stage}, parent=${process.ppid}]\n`,
       { mode: 0o600 },
     );
   } catch {

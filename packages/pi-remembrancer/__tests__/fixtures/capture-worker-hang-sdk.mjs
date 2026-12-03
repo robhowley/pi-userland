@@ -10,6 +10,8 @@ export const ModelRuntime = sdk.ModelRuntime;
 export const SettingsManager = sdk.SettingsManager;
 export const SessionManager = sdk.SessionManager;
 export const createExtensionRuntime = sdk.createExtensionRuntime;
+export const calculateContextTokens = sdk.calculateContextTokens;
+export const estimateTokens = sdk.estimateTokens;
 const never = () => new Promise(() => {});
 export async function createAgentSession(options) {
   const stage = process.env.CAPTURE_HANG_STAGE;

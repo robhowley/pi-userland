@@ -5,7 +5,7 @@ import type {
   ResourceLoader,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const sdk = vi.hoisted(() => ({
   createAgentSession: vi.fn(),
@@ -24,14 +24,27 @@ vi.mock('@earendil-works/pi-ai', async (importOriginal) => {
   return import(createJiti(resolved).esmResolve('@earendil-works/pi-ai'));
 });
 
-vi.mock('@earendil-works/pi-coding-agent', () => ({
-  createAgentSession: sdk.createAgentSession,
-  createExtensionRuntime: sdk.createExtensionRuntime,
-  SessionManager: { inMemory: sdk.inMemorySession },
-  SettingsManager: { inMemory: sdk.inMemorySettings },
-}));
+vi.mock('@earendil-works/pi-coding-agent', async (importOriginal) => {
+  const entry = process.env['PI_REMEMBRANCER_TEST_PI_ENTRY'];
+  const resolved = entry && realpathSync(entry);
+  const actual = resolved
+    ? await import(
+        createRequire(resolved)('jiti')
+          .createJiti(resolved)
+          .esmResolve('@earendil-works/pi-coding-agent')
+      )
+    : await importOriginal<typeof import('@earendil-works/pi-coding-agent')>();
+  return {
+    ...actual,
+    createAgentSession: sdk.createAgentSession,
+    createExtensionRuntime: sdk.createExtensionRuntime,
+    SessionManager: { inMemory: sdk.inMemorySession },
+    SettingsManager: { inMemory: sdk.inMemorySettings },
+  };
+});
 
 import { CaptureRetryableError } from '../extensions/remembrancer/capture-jobs.js';
+import { ReviewerTokenAccounting } from '../extensions/remembrancer/reviewer-budget.js';
 import {
   estimateReviewerTokens,
   getReviewerBudget,
@@ -117,6 +130,11 @@ describe('runReviewer', () => {
     sdk.createExtensionRuntime.mockReturnValue(extensionRuntime);
     sdk.inMemorySession.mockReturnValue(sessionManager);
     sdk.inMemorySettings.mockReturnValue(settingsManager);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('runs a fresh SDK session with only caller tools and the outgoing session instructions', async () => {
@@ -424,8 +442,8 @@ describe('runReviewer', () => {
                 failure === 'model'
                   ? []
                   : [
-                      { type: 'toolCall', name: 'remembrancer_read_evidence' },
-                      { type: 'toolCall', name: 'remembrancer_submit' },
+                      { type: 'toolCall', name: 'remembrancer_read_evidence', arguments: {} },
+                      { type: 'toolCall', name: 'remembrancer_submit', arguments: {} },
                     ],
             },
           });
@@ -628,8 +646,8 @@ describe('runReviewer', () => {
           role: 'assistant',
           stopReason: 'toolUse',
           content: [
-            { type: 'toolCall', name: evidence.name },
-            { type: 'toolCall', name: submit.name },
+            { type: 'toolCall', name: evidence.name, arguments: {} },
+            { type: 'toolCall', name: submit.name, arguments: {} },
           ],
         },
       });
@@ -881,17 +899,23 @@ describe('runReviewer', () => {
             model: small,
             tools:
               kind === 'schema'
-                ? [makeTool('lookup', { parameters: { description: 'x'.repeat(8192) } })]
+                ? [
+                    makeTool('lookup', {
+                      parameters: {
+                        examples: [{ type: 'thinking', thinkingSignature: 'x'.repeat(32_768) }],
+                      },
+                    }),
+                  ]
                 : [],
           }),
-          instruction: kind === 'instruction' ? '😀'.repeat(3000) : 'Read this piece',
+          instruction: kind === 'instruction' ? '😀'.repeat(16_000) : 'Read this piece',
         }),
       ).rejects.toBeInstanceOf(ReviewerBudgetError);
       expect(sdk.createAgentSession).not.toHaveBeenCalled();
     },
   );
 
-  it('reserves the full model response ceiling, thinking and framing, not bytes divided by four', () => {
+  it('reserves the full model response ceiling, thinking and framing while estimating text with the SDK', () => {
     const budget = getReviewerBudget({ ...model, contextWindow: 8192, maxTokens: 2048 });
     expect(budget).toEqual({
       contextWindow: 8192,
@@ -900,7 +924,8 @@ describe('runReviewer', () => {
       maxInputTokens: 5120,
     });
     const value = { text: '😀\\"\n' };
-    expect(estimateReviewerTokens(value)).toBe(Buffer.byteLength(JSON.stringify(value)));
+    expect(estimateReviewerTokens(value)).toBe(Math.ceil(JSON.stringify(value).length / 4));
+    expect(estimateReviewerTokens(value)).toBeLessThan(Buffer.byteLength(JSON.stringify(value)));
   });
 
   it.each(['system', 'schema', 'assistant', 'tool', 'thinking'])(
@@ -909,7 +934,7 @@ describe('runReviewer', () => {
       session.prompt.mockImplementation(async () => {
         const payload = {
           messages: [{ role: 'user', content: 'short evidence' }],
-          [kind]: '😀'.repeat(2200),
+          [kind]: '😀'.repeat(16_000),
         };
         await session.agent.onPayload!(payload, { ...model, contextWindow: 8192 });
         throw new Error('must not dispatch');
@@ -923,7 +948,7 @@ describe('runReviewer', () => {
   );
 
   it('budgets the final payload after the SDK hook and uses the request model metadata', async () => {
-    const original = vi.fn(async () => ({ expandedSystem: 'x'.repeat(10_000) }));
+    const original = vi.fn(async () => ({ expandedSystem: 'x'.repeat(32_768) }));
     session.agent.onPayload = original;
     session.prompt.mockImplementation(async () => {
       await session.agent.onPayload!({ tiny: true }, { ...model, contextWindow: 8192 });
@@ -935,10 +960,132 @@ describe('runReviewer', () => {
     );
   });
 
+  it.each(['replacement', 'mutation'])(
+    'checks post-hook %s additions after measured usage, not stale session input',
+    async (kind) => {
+      const measuredModel = { ...model, contextWindow: 272000, maxTokens: 128000 };
+      let turn = 0;
+      const original = vi.fn(async (value: unknown) => {
+        if (++turn === 1) return undefined;
+        const payload = value as Record<string, unknown>;
+        const additions = {
+          developer: { type: 'thinking', thinkingSignature: 'x'.repeat(600000) },
+        };
+        if (kind === 'replacement') return { ...payload, ...additions };
+        Object.assign(payload, additions);
+        return undefined;
+      });
+      session.agent.onPayload = original;
+      session.prompt.mockImplementation(async () => {
+        await session.agent.onPayload!({ input: 'short' }, measuredModel);
+        session.subscribe.mock.calls[0]![0]({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            provider: model.provider,
+            model: model.id,
+            api: model.api,
+            stopReason: 'toolUse',
+            usage: { input: 100, cacheRead: 20, cacheWrite: 0, output: 20, totalTokens: 140 },
+            content: [{ type: 'toolCall', name: 'lookup', id: 'lookup', arguments: {} }],
+          },
+        });
+        await session.agent.onPayload!({ input: 'retained' }, measuredModel);
+        throw new Error('must not dispatch');
+      });
+      await expect(runReviewer(input({ model: measuredModel }))).rejects.toThrow(
+        /^Reviewer complete provider request exceeds context budget/,
+      );
+      expect(original).toHaveBeenCalledTimes(2);
+      expect(session.abort).toHaveBeenCalledOnce();
+      expect(session.dispose).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(
+    [false, true].flatMap((switchModel) =>
+      ['replacement', 'mutation', 'removal', 'tail-removal'].map((kind) => ({ switchModel, kind })),
+    ),
+  )(
+    'accepts shorter post-hook $kind input (model switch: $switchModel)',
+    async ({ switchModel, kind }) => {
+      const preflight = vi.spyOn(ReviewerTokenAccounting.prototype, 'preflight');
+      const measuredModel = { ...model, contextWindow: 272000, maxTokens: 128000 };
+      const outgoingModel = {
+        ...model,
+        id: switchModel ? 'different' : model.id,
+        contextWindow: 8192,
+      };
+      const history = { role: 'user', content: 'h'.repeat(kind === 'tail-removal' ? 4000 : 40000) };
+      const shortInput = kind === 'tail-removal' ? [history] : [{ role: 'user', content: 'tiny' }];
+      let turn = 0;
+      session.agent.onPayload = vi.fn(async (value: unknown) => {
+        if (++turn === 1) return undefined;
+        const payload = value as Record<string, unknown>;
+        if (kind === 'replacement') return { input: shortInput };
+        if (kind === 'mutation' || kind === 'tail-removal') payload['input'] = shortInput;
+        else delete payload['input'];
+        return undefined;
+      });
+      session.prompt.mockImplementation(async () => {
+        await session.agent.onPayload!({ input: [history] }, measuredModel);
+        const emit = session.subscribe.mock.calls[0]![0];
+        const reply = {
+          role: 'assistant',
+          provider: model.provider,
+          model: model.id,
+          api: model.api,
+          stopReason: 'toolUse',
+          usage: { input: 25000, cacheRead: 0, cacheWrite: 0, output: 20, totalTokens: 25020 },
+          content: [{ type: 'toolCall', name: 'lookup', id: 'lookup', arguments: {} }],
+        };
+        emit({ type: 'message_end', message: reply });
+        await session.agent.onPayload!({ input: [history, reply.content] }, outgoingModel);
+        emit({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            stopReason: 'toolUse',
+            content: [
+              { type: 'toolCall', name: 'remembrancer_submit', id: 'submit', arguments: {} },
+            ],
+          },
+        });
+      });
+      await expect(
+        runReviewer(input({ model: measuredModel, instruction: history.content })),
+      ).resolves.toBeUndefined();
+      expect(preflight).toHaveBeenCalledTimes(2);
+      expect(preflight.mock.results[1]!.value).toBe(
+        estimateReviewerTokens(kind === 'removal' ? {} : { input: shortInput }),
+      );
+      expect(session.abort).not.toHaveBeenCalled();
+      expect(session.dispose).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('checks output against the dispatched request model, not the opening model', async () => {
+    session.prompt.mockImplementation(async () => {
+      await session.agent.onPayload!({ input: 'short' }, { ...model, maxTokens: 512 });
+      session.subscribe.mock.calls[0]![0]({
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          stopReason: 'stop',
+          content: [{ type: 'text', text: 'x'.repeat(2500) }],
+        },
+      });
+    });
+    await expect(runReviewer(input())).rejects.toThrow('reply exceeds output allowance');
+    expect(session.dispose).toHaveBeenCalledOnce();
+  });
+
   it.each(['final', 'streamed', 'caught-streamed'])(
     'rejects an oversized %s tool result instead of truncating evidence',
     async (kind) => {
-      const large = { content: [{ type: 'text', text: '😀'.repeat(2200) }], details: {} };
+      const commit = vi.spyOn(ReviewerTokenAccounting.prototype, 'commitToolResult');
+      const acceptToolResult = vi.fn();
+      const large = { content: [{ type: 'text', text: '😀'.repeat(16_000) }], details: {} };
       const update = vi.fn();
       const tool = makeTool('lookup', {
         execute: vi.fn(async (_id, _params, _signal, onUpdate) => {
@@ -965,19 +1112,22 @@ describe('runReviewer', () => {
       });
       await expect(
         runReviewer({
-          ...input({ model: { ...model, contextWindow: 8192 }, tools: [tool] }),
+          ...input({ model: { ...model, contextWindow: 8192 }, tools: [tool], acceptToolResult }),
           instruction: 'Lookup this piece',
         }),
       ).rejects.toBeInstanceOf(ReviewerBudgetError);
       expect(update).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      expect(acceptToolResult).not.toHaveBeenCalled();
       expect(session.abort).toHaveBeenCalledOnce();
       expect(session.dispose).toHaveBeenCalledOnce();
     },
   );
 
   it.each(['error', 'nontext', 'oversized', 'cancelled'])(
-    'never acknowledges a rejected %s read',
+    'never commits or acknowledges a rejected %s read',
     async (kind) => {
+      const commit = vi.spyOn(ReviewerTokenAccounting.prototype, 'commitToolResult');
       const acceptToolResult = vi.fn();
       const controller = new AbortController();
       const result =
@@ -985,7 +1135,7 @@ describe('runReviewer', () => {
           ? { content: [{ type: 'image', data: 'fixture', mimeType: 'image/png' }], details: {} }
           : {
               content: [
-                { type: 'text', text: kind === 'oversized' ? 'x'.repeat(10_000) : 'complete text' },
+                { type: 'text', text: kind === 'oversized' ? 'x'.repeat(32_768) : 'complete text' },
               ],
               details: {},
               ...(kind === 'error' ? { isError: true } : {}),
@@ -1016,13 +1166,18 @@ describe('runReviewer', () => {
           }),
         ),
       ).rejects.toThrow();
+      expect(commit).not.toHaveBeenCalled();
       expect(acceptToolResult).not.toHaveBeenCalled();
       expect(session.dispose).toHaveBeenCalledOnce();
     },
   );
 
-  it('acknowledges only the final complete read, never streamed preparation', async () => {
-    const acceptToolResult = vi.fn();
+  it('estimates each update and final result once and commits only the accepted final result', async () => {
+    const estimate = vi.spyOn(ReviewerTokenAccounting.prototype, 'toolResult');
+    const commit = vi.spyOn(ReviewerTokenAccounting.prototype, 'commitToolResult');
+    const acceptToolResult = vi.fn(() => {
+      expect(commit).toHaveBeenCalledOnce();
+    });
     const complete = {
       content: [{ type: 'text' as const, text: 'complete evidence' }],
       details: {},
@@ -1031,6 +1186,7 @@ describe('runReviewer', () => {
       execute: vi.fn(async (_id, _args, _signal, update) => {
         update({ content: [{ type: 'text', text: 'partial evidence' }], details: {} });
         expect(acceptToolResult).not.toHaveBeenCalled();
+        expect(commit).not.toHaveBeenCalled();
         return complete;
       }),
     });
@@ -1048,19 +1204,110 @@ describe('runReviewer', () => {
         message: {
           role: 'assistant',
           stopReason: 'toolUse',
-          content: [{ type: 'toolCall', name: 'remembrancer_submit' }],
+          content: [{ type: 'toolCall', name: 'remembrancer_submit', arguments: {} }],
         },
       });
     });
     await runReviewer(input({ tools: [tool], acceptToolResult }));
     expect(acceptToolResult).toHaveBeenCalledOnce();
     expect(acceptToolResult).toHaveBeenCalledWith(complete);
+    expect(estimate).toHaveBeenCalledTimes(2);
+    expect(estimate).toHaveBeenLastCalledWith('read', 'lookup', complete);
+    expect(commit).toHaveBeenCalledExactlyOnceWith(estimate.mock.results[1]!.value);
+  });
+
+  it('delivers the 2493-byte final task page after 26518 measured input tokens despite large replay JSON', async () => {
+    const preflight = vi.spyOn(ReviewerTokenAccounting.prototype, 'preflight');
+    const measuredModel = {
+      ...model,
+      api: 'openai-responses',
+      contextWindow: 272000,
+      maxTokens: 128000,
+    };
+    const payload = {
+      instructions: 'Synthetic review',
+      tools: [],
+      input: [
+        { role: 'user', content: '' },
+        { type: 'reasoning', encrypted_content: 'r'.repeat(13552), summary: [] },
+      ],
+    };
+    payload.input[0]!.content = 'h'.repeat(129161 - Buffer.byteLength(JSON.stringify(payload)));
+    expect(Buffer.byteLength(JSON.stringify(payload))).toBe(129161);
+    const complete = { content: [{ type: 'text' as const, text: 't'.repeat(2493) }], details: {} };
+    const acceptToolResult = vi.fn();
+    const tasks = makeTool('remembrancer_tasks', { execute: vi.fn(async () => complete) });
+    session.prompt.mockImplementation(async () => {
+      const listener = session.subscribe.mock.calls[0]![0];
+      await session.agent.onPayload!(payload, measuredModel);
+      const reply = {
+        role: 'assistant',
+        provider: model.provider,
+        model: model.id,
+        api: measuredModel.api,
+        stopReason: 'toolUse',
+        usage: {
+          input: 1174,
+          cacheRead: 25344,
+          cacheWrite: 0,
+          output: 20,
+          reasoning: 0,
+          totalTokens: 26538,
+        },
+        content: [
+          { type: 'thinking', thinking: '', thinkingSignature: JSON.stringify(payload.input[1]) },
+          { type: 'toolCall', name: tasks.name, id: 'last-page', arguments: { offset: 160 } },
+        ],
+      };
+      listener({ type: 'message_end', message: reply });
+      const options = sdk.createAgentSession.mock.calls[0]![0] as CreateAgentSessionOptions;
+      const delivered = await options.customTools![0]!.execute(
+        'last-page',
+        { offset: 160 },
+        undefined,
+        undefined,
+        {} as Parameters<ToolDefinition['execute']>[4],
+      );
+      expect(delivered).toBe(complete);
+      const next = {
+        ...payload,
+        input: [
+          ...payload.input,
+          payload.input[1],
+          {
+            type: 'function_call',
+            name: tasks.name,
+            call_id: 'last-page',
+            arguments: '{"offset":160}',
+          },
+          { type: 'function_call_output', call_id: 'last-page', output: complete.content[0]!.text },
+        ],
+      };
+      expect(Buffer.byteLength(JSON.stringify(next))).toBeGreaterThan(130400);
+      await session.agent.onPayload!(next, measuredModel);
+      listener({
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          stopReason: 'toolUse',
+          content: [{ type: 'toolCall', name: 'remembrancer_submit', id: 'submit', arguments: {} }],
+        },
+      });
+    });
+    await expect(
+      runReviewer(input({ model: measuredModel, tools: [tasks], acceptToolResult })),
+    ).resolves.toBeUndefined();
+    expect(acceptToolResult).toHaveBeenCalledExactlyOnceWith(complete);
+    expect(preflight).toHaveBeenCalledTimes(2);
+    expect(preflight.mock.results[1]!.value).toBeLessThan(28000);
+    expect(session.abort).not.toHaveBeenCalled();
+    expect(session.dispose).toHaveBeenCalledOnce();
   });
 
   it('bounds accumulated tool history, including separate calls in one batch', async () => {
     const tool = makeTool('lookup', {
       execute: vi.fn(async () => ({
-        content: [{ type: 'text', text: 'x'.repeat(2000) }],
+        content: [{ type: 'text', text: 'x'.repeat(8000) }],
         details: {},
       })),
     });
@@ -1141,7 +1388,7 @@ describe('runReviewer', () => {
             kind === 'prose'
               ? [{ type: 'text', text: 'Finished reviewing.' }]
               : kind === 'lookup'
-                ? [{ type: 'toolCall', name: 'lookup' }]
+                ? [{ type: 'toolCall', name: 'lookup', arguments: {} }]
                 : [],
         },
       });
@@ -1150,12 +1397,18 @@ describe('runReviewer', () => {
     expect(session.dispose).toHaveBeenCalledOnce();
   });
 
-  it('rejects nonterminal retained thinking signatures before executing the tool batch', async () => {
+  it('rejects measured over-budget history even when the reply contains opaque thinking signatures', async () => {
+    const small = { ...model, contextWindow: 8192 };
     session.prompt.mockImplementation(async () => {
+      await session.agent.onPayload!({ instruction: 'short' }, small);
       session.subscribe.mock.calls[0]![0]({
         type: 'message_end',
         message: {
           role: 'assistant',
+          provider: model.provider,
+          model: model.id,
+          api: model.api,
+          usage: { input: 7000, output: 20, cacheRead: 0, cacheWrite: 0 },
           stopReason: 'toolUse',
           content: [
             { type: 'thinking', thinking: 'small', thinkingSignature: 'x'.repeat(8192) },
@@ -1179,6 +1432,61 @@ describe('runReviewer', () => {
       runReviewer(input({ model: { ...model, contextWindow: 8192 }, tools: [tool] })),
     ).rejects.toBeInstanceOf(ReviewerBudgetError);
     expect(tool.execute).not.toHaveBeenCalled();
+    expect(session.abort).toHaveBeenCalledOnce();
+    expect(session.dispose).toHaveBeenCalledOnce();
+  });
+
+  it('rejects retained history over budget after accepting an earlier tool result', async () => {
+    const small = { ...model, contextWindow: 8192 };
+    const limit = getReviewerBudget(small).maxInputTokens;
+    const payload = { evidence: 'x'.repeat(4 * (limit - 200)) };
+    const usage = { input: 1234, output: 23, cacheRead: 40, cacheWrite: 0, totalTokens: 1297 };
+    const earlier = {
+      role: 'assistant',
+      stopReason: 'toolUse',
+      usage,
+      content: [
+        {
+          type: 'toolCall',
+          name: 'lookup',
+          id: 'earlier',
+          arguments: { query: 'exact earlier args' },
+        },
+      ],
+    };
+    const rejected = {
+      role: 'assistant',
+      stopReason: 'toolUse',
+      usage: { ...usage, input: 2400 },
+      content: [
+        {
+          type: 'toolCall',
+          name: 'lookup',
+          id: 'rejected',
+          arguments: { query: 'triggering reply'.repeat(100) },
+        },
+      ],
+    };
+    const toolResult = { content: [{ type: 'text', text: 'earlier exact evidence' }], details: {} };
+    const tool = makeTool('lookup', { execute: vi.fn(async () => toolResult) });
+    session.prompt.mockImplementation(async () => {
+      const listener = session.subscribe.mock.calls[0]![0];
+      listener({ type: 'message_end', message: earlier });
+      const options = sdk.createAgentSession.mock.calls[0]![0] as CreateAgentSessionOptions;
+      await options.customTools![0]!.execute(
+        'earlier',
+        { query: 'exact earlier args' },
+        undefined,
+        undefined,
+        {} as Parameters<ToolDefinition['execute']>[4],
+      );
+      await session.agent.onPayload!(payload, small);
+      listener({ type: 'message_end', message: rejected });
+    });
+    await expect(runReviewer(input({ model: small, tools: [tool] }))).rejects.toThrow(
+      /^Reviewer assistant and retained turn history exceeds context budget/,
+    );
+    expect(estimateReviewerTokens(rejected.content)).toBeLessThan(small.maxTokens);
     expect(session.abort).toHaveBeenCalledOnce();
     expect(session.dispose).toHaveBeenCalledOnce();
   });

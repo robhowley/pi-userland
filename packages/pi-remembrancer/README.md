@@ -21,6 +21,9 @@ pi install npm:@robhowley/pi-remembrancer
 
 Run `/reload` in Pi or start a new session.
 
+Session parsing uses a bundled native reader for macOS (Apple Silicon/Intel) and
+Linux (ARM64/x64, glibc 2.28+). Supported installs need no Rust compiler.
+
 ## First review
 
 Optionally, build your initial todo list from your recent Pi sessions:

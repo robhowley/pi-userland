@@ -2,6 +2,7 @@ import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -28,6 +29,7 @@ import {
 import type { EvidencePageEntry } from '../extensions/remembrancer/review-pages.js';
 import { writeCompletion } from './fixtures/openai-loopback.js';
 import * as reviewer from '../extensions/remembrancer/reviewer.js';
+import * as nativeReader from '../extensions/remembrancer/native-reader.js';
 import * as taskwarrior from '../extensions/remembrancer/taskwarrior.js';
 import * as handoffs from '../extensions/remembrancer/capture-handoff.js';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
@@ -48,9 +50,6 @@ function trackCommand<T extends Promise<unknown> & { child: ChildProcess }>(
   resources.children.add(command.child);
   return command;
 }
-// Bound overlap even when a caller supplies a higher CLI concurrency setting.
-vi.setConfig({ maxConcurrency: 5 });
-
 type Resources = {
   dirs: string[];
   children: Set<ChildProcess>;
@@ -403,6 +402,7 @@ async function provider(
   let failure: string | undefined;
   const blocked = new Set<() => void>();
   const server = createServer(async (req, res) => {
+    req.setEncoding('utf8');
     let raw = '';
     for await (const chunk of req) raw += chunk;
     const body = JSON.parse(raw);
@@ -1136,7 +1136,10 @@ describe.sequential('in-process drains', () => {
       ...f,
       review: async () => {
         try {
-          throw Object.assign(Error(sentinel), { name: sentinel, cause: Error(sentinel) });
+          throw Object.assign(Error(`No API key found for ${sentinel}`), {
+            name: sentinel,
+            cause: Error(sentinel),
+          });
         } finally {
           await new Promise((resolve) => setTimeout(resolve, 1));
           cleanupCwds.push(process.cwd());
@@ -1149,7 +1152,10 @@ describe.sequential('in-process drains', () => {
     expect(diagnostic).toContain('reviewer-setup-prompt-cleanup');
     expect(diagnostic).toContain('first');
     expect(diagnostic).not.toContain(sentinel);
-    expect(readFileSync(f.database + '.capture.log', 'utf8')).not.toContain(sentinel);
+    const log = readFileSync(f.database + '.capture.log', 'utf8');
+    expect(log).toContain(diagnostic);
+    expect(log).not.toContain(sentinel);
+    expect(job(f)).toMatchObject({ attemptCount: 1, retryEligible: false, nextAttemptAt: null });
   });
 
   it('drains one physical inbox through symlink and real paths without changing accepted bodies', async ({
@@ -1170,6 +1176,60 @@ describe.sequential('in-process drains', () => {
     expect(review).toHaveBeenCalledTimes(1);
     expect(existsSync(first.manifest.snapshot)).toBe(false);
   });
+
+  it.for(['snapshot', 'coverage'] as const)(
+    'keeps the safe native reader remedy in capture status and log after %s failure',
+    async (phase, { resources }) => {
+      const f = await fixture(resources);
+      const saved = await preserveHandoff(f.input);
+      if (phase === 'coverage') {
+        appendFileSync(
+          f.input.source.file,
+          record({
+            type: 'message',
+            id: 'later',
+            parentId: 'promise',
+            timestamp: '2026-11-16T00:01:00.000Z',
+            message: { role: 'user', content: 'Covered later' },
+          }),
+        );
+        const store = new CheckpointStore(f.database);
+        store.enroll('saved', f.input.source.file);
+        store.finish([{ ...f.input.source, entryId: 'later' }]);
+        store.close();
+      }
+      const original = nativeReader.readNativeSession;
+      const read = vi.spyOn(nativeReader, 'readNativeSession');
+      if (phase === 'coverage') read.mockImplementationOnce(original);
+      read.mockImplementation(() => {
+        const error = new nativeReader.NativeReaderUnavailableError(
+          Object.assign(Error('/private/credential-sentinel/addon.node'), { code: 'EAGAIN' }),
+        );
+        // Even mutated messages and codes must not escape the classification boundary.
+        error.message = 'credential-sentinel';
+        Object.assign(error, { code: 'EAGAIN' });
+        throw error;
+      });
+      const review = vi.fn(emptyReview);
+      await runCaptureWorker({ ...f, review });
+      const failed = job(f)!;
+      expect(failed).toMatchObject({
+        state: 'failed',
+        retryEligible: false,
+        diagnostic: nativeReader.NATIVE_READER_UNAVAILABLE_DIAGNOSTIC,
+      });
+      const log = readFileSync(f.database + '.capture.log', 'utf8');
+      expect(log).toContain('native-reader-unavailable');
+      expect(log).toContain(nativeReader.NATIVE_READER_UNAVAILABLE_DIAGNOSTIC);
+      expect(log).not.toContain('credential-sentinel');
+      expect(log).not.toContain('EAGAIN');
+      expect(read).toHaveBeenCalledTimes(phase === 'coverage' ? 2 : 1);
+      await runCaptureWorker({ ...f, review });
+      expect(job(f)).toEqual(failed);
+      expect(review).not.toHaveBeenCalled();
+      expect(existsSync(saved.manifest.snapshot)).toBe(true);
+    },
+  );
 
   it('persists immutable preparation failure once, retains evidence and blocks its successor', async ({
     resources,
@@ -1439,9 +1499,9 @@ describe.sequential('in-process drains', () => {
   }, 30_000);
 });
 
-// At most five tests overlap. No runCaptureWorker,
-// global mocks, fake clocks, cwd or environment changes in this group.
-describe.concurrent('child-only proofs', () => {
+// Each proof creates competing processes itself. Avoid overlapping unrelated
+// worker startups on the smaller native CI runners.
+describe.sequential('child-only proofs', () => {
   it('runs relocated lifecycle admission through real detached review, capture-off crash recovery and committed TUI notice', async ({
     resources,
   }) => {
@@ -1642,14 +1702,18 @@ describe.concurrent('child-only proofs', () => {
         'Provider returned error: PermissionDenied; 503 service is temporarily unavailable',
       retryable: false,
     },
-    { errorMessage: 'Provider returned error: 503 service unavailable', retryable: true },
+    {
+      errorMessage: 'Provider returned error: 503 service unavailable',
+      retryable: true,
+    },
   ])(
     'persists local provider retry classification across wakes ($errorMessage, retryable=$retryable)',
     { timeout: 30_000 },
     async ({ errorMessage, retryable }, { resources }) => {
       const f = await fixture(resources);
       const p = await provider(f);
-      p.fail(errorMessage);
+      const secret = 'credential-provider-body-secret';
+      p.fail(`${errorMessage}: ${secret}`);
       const saved = await preserveHandoff(f.input);
       const first = launch(f);
       expect((await once(first, 'exit'))[0]).toBe(0);
@@ -1659,6 +1723,13 @@ describe.concurrent('child-only proofs', () => {
         activeAttemptId: null,
         retryEligible: retryable,
       });
+      const status = f.resources.readers.get(f.database)!.captureStatus();
+      expect(status.jobs[0]!.diagnostic).toContain('reviewer-setup-prompt-cleanup');
+      expect(status.jobs[0]!.diagnostic).not.toContain(secret);
+      const log = readFileSync(f.database + '.capture.log', 'utf8');
+      expect(log).toContain(status.jobs[0]!.diagnostic);
+      expect(log).not.toContain(secret);
+      expect(readFileSync(f.database).includes(Buffer.from(secret))).toBe(false);
       expect(p.requests).toHaveLength(1);
       if (retryable) {
         const delayed = job(f);

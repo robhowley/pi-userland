@@ -25,8 +25,12 @@ it('fits every complete Unicode detail envelope and joins exact text at safe bou
 });
 
 it('uses the fitting two-unit scalar prefix rather than halving it away', () => {
-  const limit = estimateReviewerTokens({ path: [], offset: 0, text: '😀', end: false });
-  const pages = [...detailPages('😀xx', limit)] as { text: string }[];
+  const path = ['text'];
+  const limit = estimateReviewerTokens({ path, offset: 0, text: '😀', end: false });
+  expect(estimateReviewerTokens({ path, offset: 0, text: '😀x', end: false })).toBeGreaterThan(
+    limit,
+  );
+  const pages = [...detailPages('😀xx', limit, path)] as { text: string }[];
   expect(pages[0]!.text).toBe('😀');
   expect(pages.map((page) => page.text).join('')).toBe('😀xx');
   for (const page of pages) expect(estimateReviewerTokens(page)).toBeLessThanOrEqual(limit);
@@ -40,6 +44,8 @@ it.each([null, 12345, {}, [], '', '😀'])(
 );
 
 it('fails explicitly on oversized field paths and scalar values rather than yielding oversized pages', () => {
-  expect(() => [...detailPages({ ['x'.repeat(100)]: 1 }, 50)]).toThrow(ReviewerBudgetError);
+  const key = 'x'.repeat(100);
+  const limit = estimateReviewerTokens({ path: [key], value: 1 }) - 1;
+  expect(() => [...detailPages({ [key]: 1 }, limit)]).toThrow(ReviewerBudgetError);
   expect(() => [...detailPages(Infinity, 1)]).toThrow(ReviewerBudgetError);
 });

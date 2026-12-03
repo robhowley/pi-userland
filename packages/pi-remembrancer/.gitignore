@@ -1,0 +1,4 @@
+/native/session-reader/target/
+/native/*/session-reader.node
+/native/*/build.json
+/native/manifest.json

@@ -9,6 +9,15 @@
   "files": [
     "extensions",
     "skills/remembrancer",
+    "native/*/session-reader.node",
+    "native/*/build.json",
+    "native/THIRD_PARTY_LICENSES.txt",
+    "native/session-reader/Cargo.toml",
+    "native/session-reader/Cargo.lock",
+    "native/session-reader/build.rs",
+    "native/session-reader/src",
+    "scripts/build-native.mjs",
+    "scripts/verify-native.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -40,7 +49,13 @@
     "format:check": "prettier --check extensions/ __tests__/",
     "format:write": "prettier --write extensions/ __tests__/",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run __tests__"
+    "test": "vitest run __tests__",
+    "build": "node scripts/build-native.mjs",
+    "build:native": "node scripts/build-native.mjs",
+    "test:native": "cargo test --locked --no-default-features --manifest-path native/session-reader/Cargo.toml",
+    "check:native": "node scripts/verify-native.mjs",
+    "pack:smoke": "node scripts/pack-smoke.mjs",
+    "prepack": "node scripts/verify-native.mjs --all"
   },
   "license": "MIT",
   "peerDependencies": {

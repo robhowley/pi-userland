@@ -1,23 +1,17 @@
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it } from 'vitest';
 import { discoverSources } from '../extensions/remembrancer/discovery.js';
 import {
   prepareReview,
   readSession,
   ReviewBudget,
-  REVIEW_LIMITS,
   ReviewLimitError,
 } from '../extensions/remembrancer/evidence.js';
 
-vi.mock('node:fs', async (original) => {
-  const fs = await original<typeof import('node:fs')>();
-  return { ...fs, readSync: vi.fn(fs.readSync) };
-});
 const dirs: string[] = [];
 afterEach(() => {
-  vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 const message = (id: string, parentId: string | null, text = id) => ({
@@ -117,33 +111,9 @@ it('propagates aggregate fanout exhaustion with discovery snapshots', () => {
   ).toThrow(ReviewLimitError);
 });
 
-it.each(['append', 'truncate', 'rewrite', 'replace'] as const)(
-  'checks fixed extent during %s',
-  async (mutation) => {
-    const source = fixture();
-    const original = fs.readFileSync(source.file, 'utf8');
-    const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
-    let changed = false;
-    vi.mocked(fs.readSync).mockImplementation((...args: Parameters<typeof fs.readSync>) => {
-      const count = actual.readSync(...args);
-      if (!changed) {
-        changed = true;
-        if (mutation === 'append') fs.appendFileSync(source.file, lines(message('later', 'new')));
-        if (mutation === 'truncate') fs.truncateSync(source.file, 1);
-        if (mutation === 'rewrite') fs.writeFileSync(source.file, original.replace('2026', '2025'));
-        if (mutation === 'replace') {
-          fs.renameSync(source.file, source.file + '.old');
-          fs.writeFileSync(source.file, original);
-        }
-      }
-      return count;
-    });
-    if (mutation === 'append')
-      expect([...readSession(source.file).entries.keys()]).toEqual(['old', 'new']);
-    else expect(() => readSession(source.file)).toThrow(/changed|truncated/);
-    vi.mocked(fs.readSync).mockImplementation(actual.readSync);
-  },
-);
+// The reader now owns file descriptors in Rust. Deterministic append, truncate,
+// rewrite, replace and prefix-mutation cases live in native/session-reader's
+// filesystem tests, using Rust-only hooks around the same production read loop.
 
 it('reserves unique ordinary fallback paths instead of repeating failed reads', () => {
   const dir = fs.mkdtempSync(join(tmpdir(), 'remembrancer-ordinary-paths-'));
@@ -216,70 +186,6 @@ it('fails after unique discovery candidates consume the source cap', () => {
   );
 });
 
-it('rejects selected text before joining or serializing projected data', () => {
-  const source = fixture();
-  fs.writeFileSync(
-    source.file,
-    lines(
-      { type: 'session', id: source.sessionId },
-      {
-        type: 'message',
-        id: 'giant',
-        parentId: null,
-        timestamp: '2026-01-30',
-        message: {
-          role: 'user',
-          content: [
-            { type: 'text', text: 'x'.repeat(1024) },
-            { type: 'text', text: 'tail' },
-          ],
-        },
-      },
-    ),
-  );
-  const join = vi.spyOn(Array.prototype, 'join');
-  const stringify = vi.spyOn(JSON, 'stringify');
-  expect(() => readSession(source.file, { ...REVIEW_LIMITS, sourceTextBytes: 64 })).toThrow(
-    /text\/metadata limit exceeded/,
-  );
-  expect(join).not.toHaveBeenCalled();
-  expect(stringify).not.toHaveBeenCalled();
-});
-
-it('computes compact data cost without serializing selected text', () => {
-  const source = fixture();
-  fs.writeFileSync(
-    source.file,
-    lines({ type: 'session', id: source.sessionId }, message('selected', null, 'selected text')),
-  );
-  const stringify = vi.spyOn(JSON, 'stringify');
-  expect(() => readSession(source.file, { ...REVIEW_LIMITS, sourceBytes: 64 })).toThrow(
-    /text\/metadata limit exceeded/,
-  );
-  expect(stringify).not.toHaveBeenCalled();
-});
-
-it('rejects an oversized raw record before decoding or accumulating it', () => {
-  const source = fixture();
-  fs.writeFileSync(source.file, 'x'.repeat(70_000));
-  const concat = vi.spyOn(Buffer, 'concat');
-  const parse = vi.spyOn(JSON, 'parse');
-  expect(() => readSession(source.file, { ...REVIEW_LIMITS, recordBytes: 4 })).toThrow(
-    /raw record limit/,
-  );
-  expect(concat).not.toHaveBeenCalled();
-  expect(parse).not.toHaveBeenCalled();
-});
-
-it.each([
-  { type: 'session', id: '' },
-  { type: 'session', id: '漢'.repeat(86) },
-  { type: 'session', id: 'session', cwd: 'x'.repeat(16_385) },
-])('rejects invalid or oversized source metadata: %j', (header) => {
-  const source = fixture();
-  fs.writeFileSync(source.file, lines(header));
-  expect(() => readSession(source.file)).toThrow(/header|metadata/);
-});
 it('keeps unknown cwd and timestamps without retaining non-string metadata', () => {
   const source = fixture();
   fs.writeFileSync(

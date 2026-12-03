@@ -1,0 +1,276 @@
+THIRD-PARTY NOTICES
+pi-remembrancer native session reader
+
+The package's own license is in LICENSE. This document covers the locked Cargo
+crates and Rust 1.94.0 runtime for the distributed macOS/Linux ARM64/x64 binaries.
+MIT is selected wherever offered as an alternative; additional required terms
+are retained below. Identical terms are shared without dropping attribution.
+Build/source dependencies are included; unrelated Rust tools, tests and foreign
+platform runtimes are not. Review when dependencies, targets or Rust change.
+Rust source: https://github.com/rust-lang/rust/tree/4a4ef493e3a1488c6e321570238084b38948f6db
+
+MIT COMPONENTS
+The components below use the shared MIT license, with these copyright notices.
+
+bitflags 2.13.2
+Copyright (c) 2014 The Rust Project Developers
+
+block-buffer 0.10.4
+Copyright (c) 2018-2019 The RustCrypto Project Developers
+
+cc 1.4.6, cfg-if 1.0.5, find-msvc-tools 0.1.12, cfg-if 1.0.4, rustc-demangle 0.1.26,
+Rust library/backtrace
+Copyright (c) 2014 Alex Crichton
+
+convert_case 0.12.0
+Copyright (c) 2025 rutrum
+
+cpufeatures 0.2.17
+Copyright (c) 2020-2025 The RustCrypto Project Developers
+
+crypto-common 0.1.7
+Copyright (c) 2021 RustCrypto Developers
+
+ctor 1.0.14, link-section 0.19.4, pin-project-lite 0.2.18, proc-macro2 1.0.107, quote
+1.0.47, rustc-hash 2.1.3, semver 1.0.28, syn 3.0.10, unicode-ident 1.0.27, adler2 2.0.1
+
+digest 0.10.7
+Copyright (c) 2017 Artyom Pavlov
+
+futures-channel 0.3.34, futures-core 0.3.34, futures-executor 0.3.34, futures-io 0.3.34,
+futures-macro 0.3.34, futures-sink 0.3.34, futures-task 0.3.34, futures-util 0.3.34,
+futures 0.3.34
+Copyright (c) 2016 Alex Crichton
+Copyright (c) 2017 The Tokio Authors
+
+generic-array 0.14.7
+Copyright (c) 2015 Bartłomiej Kamiński
+
+libc 0.2.191
+Copyright (c) The Rust Project Developers
+
+memchr 2.8.3, memchr 2.7.6
+Copyright (c) 2015 Andrew Gallant
+
+napi-build 2.7.0, napi-derive-backend 8.0.0, napi-derive 3.7.2, napi-sys 3.4.1, napi
+3.16.3
+Copyright (c) 2020-present LongYinan
+Copyright (c) 2018 GitHub
+
+nohash-hasher 0.2.0
+Copyright 2018 Parity Technologies (UK) Ltd.
+
+sha2-asm 0.6.4
+Copyright (c) 2020 RustCrypto Developers
+Copyright (c) 2017 Project Nayuki, Artyom Pavlov
+
+sha2 0.10.9
+Copyright (c) 2006-2009 Graydon Hoare
+Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2016 Artyom Pavlov
+
+shlex 2.0.1
+Copyright (c) 2015 Nicholas Allegra (comex).
+
+slab 0.4.12
+Copyright (c) 2019 Carl Lerche
+
+typenum 1.20.1
+Copyright (c) 2014 Paho Lurie-Gregg
+
+unicode-segmentation 1.13.3, gimli 0.32.3
+Copyright (c) 2015 The Rust Project Developers
+
+version_check 0.9.5
+Copyright (c) 2017-2018 Sergio Benitez
+
+windows-link 0.2.1, windows-sys 0.61.2
+Copyright (c) Microsoft Corporation.
+
+addr2line 0.25.1
+Copyright (c) 2016-2018 The gimli Developers
+
+hashbrown 0.16.1
+Copyright (c) 2016 Amanieu d'Antras
+
+libc 0.2.178
+Copyright (c) 2014-2020 The Rust Project Developers
+
+miniz_oxide 0.8.9
+Copyright 2013-2014 RAD Game Tools and Valve Software
+Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
+Copyright (c) 2017 Frommi
+Copyright (c) 2017-2024 oyvindln
+
+object 0.37.3
+Copyright (c) 2015 The Gimli Developers
+
+Rust 1.94.0 standard library
+The Rust Project Developers (see https://thanks.rust-lang.org)
+
+Rust library/std/src/sync/mpmc
+Copyright (c) 2019 The Crossbeam Project Developers
+
+MIT LICENSE
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this
+software and associated documentation files (the "Software"), to deal in the Software
+without restriction, including without limitation the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to the following
+conditions:
+The above copyright notice and this permission notice shall be included in all copies or
+substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT
+OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+libloading 0.9.1: LICENSE
+
+Copyright © 2015, Simonas Kazlauskas
+Permission to use, copy, modify, and/or distribute this software for any purpose with or
+without fee is hereby granted, provided that the above copyright notice and this
+permission notice appear in all copies.
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO
+THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO
+EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER
+IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+sha2-asm 0.6.4: src/sha256_aarch64.S
+
+SHA-256 hash in AArch64 assembly
+Copyright (c) 2020 Emmanuel Gil Peyrot <linkmauve@linkmauve.fr>. (MIT License)
+Permission is hereby granted, free of charge, to any person obtaining a copy of this
+software and associated documentation files (the "Software"), to deal in the Software
+without restriction, including without limitation the rights to use, copy, modify,
+merge, publish, distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to the following
+conditions: - The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software. - The Software is provided "as is",
+without warranty of any kind, express or implied, including but not limited to the
+warranties of merchantability, fitness for a particular purpose and noninfringement. In
+no event shall the authors or copyright holders be liable for any claim, damages or
+other liability, whether in an action of contract, tort or otherwise, arising from, out
+of or in connection with the Software or the use or other dealings in the Software.
+
+sha2-asm 0.6.4: src/sha256_aarch64_apple.S
+
+SHA-256 hash in AArch64 assembly for macos/M1
+Based on the following C intrinsics implementation:
+<https://github.com/noloader/SHA-Intrinsics/blob/master/sha256-arm.c>
+Original C written and placed in public domain by Jeffrey Walton. Based on code from
+ARM, and by Johannes Schneiders, Skip Hovsmith and Barry O'Rourke for the mbedTLS
+project.
+
+unicode-ident 1.0.27: LICENSE-UNICODE (Unicode-3.0)
+
+UNICODE LICENSE V3
+COPYRIGHT AND PERMISSION NOTICE
+Copyright © 1991-2023 Unicode, Inc.
+NOTICE TO USER: Carefully read the following legal agreement. BY DOWNLOADING,
+INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR SOFTWARE, YOU UNEQUIVOCALLY
+ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE TERMS AND CONDITIONS OF THIS AGREEMENT. IF
+YOU DO NOT AGREE, DO NOT DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR
+SOFTWARE.
+Permission is hereby granted, free of charge, to any person obtaining a copy of data
+files and any associated documentation (the "Data Files") or software and any associated
+documentation (the "Software") to deal in the Data Files or Software without
+restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, and/or sell copies of the Data Files or Software, and to permit
+persons to whom the Data Files or Software are furnished to do so, provided that either
+(a) this copyright and permission notice appear with all copies of the Data Files or
+Software, or (b) this copyright and permission notice appear in associated
+Documentation.
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR
+A PARTICULAR PURPOSE AND NONINFRINGEMENT OF THIRD PARTY RIGHTS.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE BE LIABLE FOR
+ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES, OR ANY DAMAGES WHATSOEVER
+RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
+NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THE DATA FILES OR SOFTWARE.
+Except as contained in this notice, the name of a copyright holder shall not be used in
+advertising or otherwise to promote the sale, use or other dealings in these Data Files
+or Software without prior written authorization of the copyright holder.
+
+unicode-segmentation 1.13.3: COPYRIGHT
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+http://opensource.org/licenses/MIT>, at your option. All files in the project carrying
+such notice may not be copied, modified, or distributed except according to those terms.
+
+foldhash 0.2.0: LICENSE
+
+Copyright (c) 2024 Orson Peters
+This software is provided 'as-is', without any express or implied warranty. In no event
+will the authors be held liable for any damages arising from the use of this software.
+Permission is granted to anyone to use this software for any purpose, including
+commercial applications, and to alter it and redistribute it freely, subject to the
+following restrictions:
+1. The origin of this software must not be misrepresented; you must not claim that you
+wrote the original software. If you use this software in a product, an acknowledgment in
+the product documentation would be appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+
+Rust library/core/src/unicode/unicode_data.rs (Unicode-3.0)
+
+Copyright (c) 1991-2024 Unicode, Inc.
+Unicode-3.0 terms: see unicode-ident LICENSE-UNICODE above.
+
+Rust compiler_builtins: embedded object code
+
+Only compiled runtime code is bundled, not compiler_builtins source.
+Its Apache-2.0 WITH LLVM-exception license waives license/NOTICE reproduction
+for this form; the applicable exception reads:
+
+---- LLVM Exceptions to the Apache 2.0 License ----
+As an exception, if, as a result of your compiling your source code, portions of this
+Software are embedded into an Object form of such source code, you may redistribute such
+embedded portions in such Object form without complying with the conditions of Sections
+4(a), 4(b) and 4(d) of the License.
+
+Rust compiler_builtins 0.1.160 (MIT AND Apache-2.0 WITH LLVM-exception)
+
+Portions of this software are derived from third-party works licensed under terms
+compatible with the above Apache-2.0 WITH LLVM-exception AND MIT license:
+* compiler-builtins is derived from LLVM's compiler-rt (https://llvm.org/). Work derived
+from compiler-rt prior to 2019-01-19 is usable under the MIT license, with the following
+copyright:
+Copyright (c) 2009-2016 by the contributors listed in CREDITS.TXT
+The relevant CREDITS.TXT is located at
+https://github.com/llvm/llvm-project/blob/main/compiler-rt/CREDITS.TXT.
+* Work derived from compiler-rt after 2019-01-19 is usable under the Apache-2.0 license
+with the LLVM exception.
+* The bundled `math` module is from the libm crate, usable under the MIT license. For
+further details and copyrights, see see libm/LICENSE.txt at
+https://github.com/rust-lang/compiler-builtins.
+Additionally, some source files may contain comments with specific copyrights or
+licenses.
+
+Rust compiler_builtins bundled libm (MIT)
+
+Copyright (c) 2018 Jorge Aparicio
+Portions of this software are derived from third-party works licensed under terms
+compatible with the above MIT license:
+* musl libc https://www.musl-libc.org/. This library contains the following copyright:
+Copyright © 2005-2020 Rich Felker, et al.
+* The CORE-MATH project https://core-math.gitlabpages.inria.fr/. CORE-MATH routines are
+available under the MIT license on a per-file basis.
+The musl libc COPYRIGHT file also includes the following notice relevant to math
+portions of the library:
+------------------------------------------------------------------------------ Much of
+the math library code (src/math/* and src/complex/*) is Copyright © 1993,2004 Sun
+Microsystems or Copyright © 2003-2011 David Schultz or Copyright © 2003-2009 Steven G.
+Kargl or Copyright © 2003-2009 Bruce D. Evans or Copyright © 2008 Stephen L. Moshier or
+Copyright © 2017-2018 Arm Limited and labelled as such in comments in the individual
+source files. All have been licensed under extremely permissive terms.
+------------------------------------------------------------------------------
+Copyright notices are retained in src/* files where relevant.

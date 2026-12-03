@@ -33,6 +33,7 @@ if (stopAt === 'ancestors-created') {
 }
 const { preserveHandoff: preserveProof } =
   await import('../../extensions/remembrancer/capture-handoff.ts');
+process.send({ started: true });
 const ticker =
   stopAt === 'returned' ? setInterval(() => process.send({ tick: true }), 10) : undefined;
 const result = await preserveProof(input, {

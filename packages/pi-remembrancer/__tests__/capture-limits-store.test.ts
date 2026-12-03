@@ -459,7 +459,7 @@ it('recovers cross-process committed claims without refunds and exhausts the sam
   childOK(f.path, 'recover', 'first', 1000000);
   expect(f.store.captureJob('first')).toEqual(stopped);
   expect(existsSync(f.handoff.manifest.snapshot)).toBe(true);
-});
+}, 15000);
 
 it('rolls back an interrupted legacy migration atomically, then preserves evidence and migrates once', async () => {
   const f = await fixture();

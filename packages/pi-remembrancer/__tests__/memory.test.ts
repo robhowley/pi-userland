@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -20,11 +20,14 @@ let archive: MemoryArchive;
 let evidenceModule: string;
 let discoveryModule: string;
 
+// Archive creation plus compilation can exceed Vitest's 10-second hook default on CI.
 beforeAll(() => {
   archive = createMemoryArchive(join(workRoot, 'archive'));
   expect(archive.diskBytes).toBeLessThanOrEqual(MAX_ARCHIVE_BYTES);
 
-  const output = join(workRoot, 'compiled');
+  // Keep the installed package layout when compiling a relocation fixture.
+  const compiledPackage = join(workRoot, 'package');
+  const output = join(compiledPackage, 'extensions');
   const result = spawnSync(
     tsc,
     [
@@ -39,6 +42,8 @@ beforeAll(() => {
       '--rootDir',
       join(packageRoot, 'extensions'),
       '--skipLibCheck',
+      // Package typecheck runs separately. This only emits the relocated memory fixture.
+      '--noCheck',
       '--declaration',
       'false',
       '--sourceMap',
@@ -56,9 +61,16 @@ beforeAll(() => {
       `TypeScript compilation failed (${result.status ?? result.signal}): ${result.stdout}${result.stderr}`,
     );
 
+  const nativeTarget = `${process.platform}-${process.arch}`;
+  writeFileSync(join(compiledPackage, 'package.json'), '{"type":"module"}\n');
+  mkdirSync(join(compiledPackage, 'native'), { recursive: true });
+  cpSync(join(packageRoot, 'native', nativeTarget), join(compiledPackage, 'native', nativeTarget), {
+    recursive: true,
+  });
+
   evidenceModule = join(output, 'remembrancer/evidence.js');
   discoveryModule = join(output, 'remembrancer/discovery.js');
-});
+}, 120_000);
 
 afterAll(() => rmSync(workRoot, { recursive: true, force: true }));
 

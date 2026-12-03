@@ -685,8 +685,22 @@ export class CheckpointStore {
   }
 
   private runnableCaptureJobIds(nowMs: number, limit = -1, jobId?: string): string[] {
-    // Drain every visible ready signal before selection, regardless of discovery order.
-    const first = this.db.prepare('SELECT snapshot FROM capture_jobs LIMIT 1').get();
+    const jobs = this.db
+      .prepare(
+        `SELECT job.id, job.snapshot FROM capture_jobs AS job
+        WHERE (SELECT paused FROM capture_control WHERE singleton = 1) = 0
+        AND json_extract(job.body, '$.version') = 3
+        AND (job.state = 'queued' OR (job.state = 'failed' AND job.retry_eligible = 1))
+        AND job.active_attempt_id IS NULL AND job.attempt_count < ?
+        AND (job.next_attempt_at IS NULL OR job.next_attempt_at <= ?)
+        AND NOT EXISTS (${predecessor})
+        ${jobId === undefined ? '' : 'AND job.id = ?'}
+        ORDER BY job.admission_order LIMIT ?`,
+      )
+      .all(CAPTURE_MAX_ATTEMPTS, nowMs, ...(jobId === undefined ? [] : [jobId]), limit);
+    // Completed history is not an inbox locator. Fence candidates using their inbox,
+    // draining every visible ready signal before selection, regardless of discovery order.
+    const first = jobs[0];
     if (
       first &&
       readdirSync(dirname(first['snapshot'] as string)).some(
@@ -698,20 +712,7 @@ export class CheckpointStore {
       )
     )
       return [];
-    return this.db
-      .prepare(
-        `SELECT job.id FROM capture_jobs AS job
-        WHERE (SELECT paused FROM capture_control WHERE singleton = 1) = 0
-        AND json_extract(job.body, '$.version') = 3
-        AND (job.state = 'queued' OR (job.state = 'failed' AND job.retry_eligible = 1))
-        AND job.active_attempt_id IS NULL AND job.attempt_count < ?
-        AND (job.next_attempt_at IS NULL OR job.next_attempt_at <= ?)
-        AND NOT EXISTS (${predecessor})
-        ${jobId === undefined ? '' : 'AND job.id = ?'}
-        ORDER BY job.admission_order LIMIT ?`,
-      )
-      .all(CAPTURE_MAX_ATTEMPTS, nowMs, ...(jobId === undefined ? [] : [jobId]), limit)
-      .map((row) => row['id'] as string);
+    return jobs.map((row) => row['id'] as string);
   }
 
   claimCaptureAttempt(

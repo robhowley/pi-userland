@@ -22,6 +22,7 @@ jobs:
     outputs:
       native: ${{ steps.paths.outputs.native }}
       junction: ${{ steps.paths.outputs.junction }}
+      remembrancer: ${{ steps.paths.outputs.remembrancer }}
     steps:
       - uses: actions/checkout@v4
         if: github.event_name == 'push'
@@ -33,6 +34,8 @@ jobs:
           filters: |
             native:
               - 'packages/pi-structured-return/**'
+            remembrancer:
+              - 'packages/pi-remembrancer/**'
             junction:
               - 'packages/pi-cmux-junction/**'
               - '.github/workflows/ci.yml'
@@ -57,6 +60,14 @@ jobs:
     with:
       ref: ${{ github.sha }}
       artifact-prefix: structured-return-ci
+
+  remembrancer-native:
+    needs: changes
+    if: needs.changes.outputs.remembrancer == 'true'
+    uses: ./.github/workflows/remembrancer-native.yml
+    with:
+      ref: ${{ github.sha }}
+      artifact-prefix: remembrancer-ci
 
   package-checks:
     needs: changes
@@ -92,7 +103,7 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=(--filter '!./packages/pi-cmux-junction')
+          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
 
@@ -106,12 +117,12 @@ jobs:
         run: pnpm typecheck
 
   package-tests:
-    needs: [changes, structured-return-native, junction-native]
+    needs: [changes, structured-return-native, junction-native, remembrancer-native]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require native target checks
-        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success') || (needs.changes.outputs.junction == 'true' && needs.junction-native.result != 'success')
+        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success') || (needs.changes.outputs.junction == 'true' && needs.junction-native.result != 'success') || (needs.changes.outputs.remembrancer == 'true' && needs.remembrancer-native.result != 'success')
         run: exit 1
 
       - name: Checkout
@@ -144,16 +155,24 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=(--filter '!./packages/pi-cmux-junction')
+          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
+
+      - uses: actions/download-artifact@v4
+        if: needs.changes.outputs.remembrancer == 'true'
+        with:
+          name: remembrancer-ci
+          path: packages/pi-remembrancer/native
 
       - name: Run package pack smokes
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
+          REMEMBRANCER: ${{ needs.changes.outputs.remembrancer }}
         run: |
           filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
+          if [[ "$REMEMBRANCER" != true ]]; then filters+=(--filter '!./packages/pi-remembrancer'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present pack:smoke
 
       - name: Test changelog policy
@@ -165,7 +184,9 @@ jobs:
       - name: Run package tests
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
+          REMEMBRANCER: ${{ needs.changes.outputs.remembrancer }}
         run: |
           filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
+          if [[ "$REMEMBRANCER" != true ]]; then filters+=(--filter '!./packages/pi-remembrancer'); fi
           pnpm -r --workspace-concurrency=1 --filter './packages/*' "${filters[@]}" --if-present test --maxWorkers=1 --minWorkers=1
