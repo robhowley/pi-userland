@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { normalizeProducerView } from '../../../pi-cmux-junction/extensions/cmux-junction/producer-view.js';
 import {
   createMergeReadyJunctionUnknownUpdate,
   createMergeReadyJunctionUpdate,
@@ -142,12 +141,24 @@ describe('merge-ready Junction producer', () => {
       name: 'closed',
       status: createCurrentBranchStatus({ pr: createPullRequest({ lifecycle: 'closed' }) }),
     },
-  ])('creates a valid complete view for $name status', ({ status }) => {
-    const update = createMergeReadyJunctionUpdate(status, renderMergeReadyStatusBar(status));
+  ])('creates a complete legacy update for $name status', ({ status }) => {
+    const renderedStatus = renderMergeReadyStatusBar(status);
+    const update = createMergeReadyJunctionUpdate(status, renderedStatus);
+    const openItemCount = status.openItems.length;
 
-    expect(update).not.toBeNull();
-    if (update === null) return;
-    expect(normalizeProducerView(update).ok).toBe(true);
+    // Assert this publisher's payload without coupling it to Junction's current event contract.
+    expect(update).toEqual({
+      producer: { key: 'pi-merge-ready', label: 'Merge Ready' },
+      items: [
+        {
+          key: 'current-branch',
+          title: status.pr === null ? 'Current branch' : `Current branch PR #${status.pr.number}`,
+          status: renderedStatus,
+          summary: `${openItemCount} open item${openItemCount === 1 ? '' : 's'}`,
+          ...(status.pr === null ? {} : { href: status.pr.url }),
+        },
+      ],
+    });
   });
 
   it('uses only openItems for the summary count', () => {
@@ -184,7 +195,6 @@ describe('merge-ready Junction producer', () => {
         },
       ],
     });
-    expect(update === null ? null : normalizeProducerView(update).ok).toBe(true);
   });
 
   it('uses the local branch name without a PR suffix', () => {
@@ -244,7 +254,6 @@ describe('merge-ready Junction producer', () => {
       expect(Buffer.byteLength(update?.items[0]?.title ?? '', 'utf8')).toBeLessThanOrEqual(
         MAX_JUNCTION_TITLE_BYTES,
       );
-      expect(normalizeProducerView(update).ok).toBe(true);
     },
   );
 
@@ -256,7 +265,7 @@ describe('merge-ready Junction producer', () => {
     ['C1 control character', 'https://github.com/robhowley/pi-userland/pull/42\u0085'],
     ['lone surrogate', 'https://github.com/robhowley/pi-userland/pull/42\ud800'],
     ['oversized UTF-8 bytes', OVERSIZED_JUNCTION_HREF],
-  ] as const)('omits an href for a %s URL that Junction rejects', (_name, url) => {
+  ] as const)('omits an href for an unsafe %s URL', (_name, url) => {
     const update = createMergeReadyJunctionUpdate(
       createCurrentBranchStatus({ pr: createPullRequest({ url }) }),
       '❌ #42 Checks failing',
@@ -265,7 +274,6 @@ describe('merge-ready Junction producer', () => {
     expect(update).not.toBeNull();
     if (update === null) return;
     expect(update.items[0]).not.toHaveProperty('href');
-    expect(normalizeProducerView(update).ok).toBe(true);
   });
 
   it('keeps an href at the accepted byte boundary', () => {
@@ -277,7 +285,6 @@ describe('merge-ready Junction producer', () => {
     expect(update).not.toBeNull();
     if (update === null) return;
     expect(update.items[0]?.href).toBe(ACCEPTED_JUNCTION_HREF);
-    expect(normalizeProducerView(update).ok).toBe(true);
   });
 
   it('does not publish a URL-targeted status', () => {
@@ -307,7 +314,6 @@ describe('merge-ready Junction producer', () => {
       producer: { key: 'pi-merge-ready', label: 'Merge Ready' },
       items: [],
     });
-    expect(normalizeProducerView(update).ok).toBe(true);
   });
 
   it('treats the optional emitter as best effort', () => {
