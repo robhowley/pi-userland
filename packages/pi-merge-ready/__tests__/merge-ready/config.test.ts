@@ -68,7 +68,7 @@ describe.sequential('loadMergeReadyConfigAsync', () => {
         enableStatusBarDiagnostics: true,
         repairGuidance: {
           ci_failing:
-            'Start with pnpm --filter @robhowley/pi-merge-ready test -- __tests__/merge-ready/watch.test.ts',
+            'Start with pnpm --filter @robhowley/pi-merge-ready test -- __tests__/merge-ready/auto-repair.test.ts',
           merge_conflicts: 'Rebase onto main before touching unrelated files.',
         },
       },
@@ -80,7 +80,7 @@ describe.sequential('loadMergeReadyConfigAsync', () => {
       enableStatusBarDiagnostics: true,
       repairGuidance: {
         ci_failing:
-          'Start with pnpm --filter @robhowley/pi-merge-ready test -- __tests__/merge-ready/watch.test.ts',
+          'Start with pnpm --filter @robhowley/pi-merge-ready test -- __tests__/merge-ready/auto-repair.test.ts',
         branch_out_of_date: 'Merge the latest base branch before rerunning tests.',
         merge_conflicts: 'Rebase onto main before touching unrelated files.',
       },

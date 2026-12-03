@@ -13,10 +13,6 @@ import {
   type MergeReadyStatusBarContext,
 } from '../../extensions/merge-ready/status-bar.js';
 import { createMergeReadyStatus } from '../../extensions/merge-ready/status.js';
-import {
-  runMergeReadyWatchLoop,
-  type MergeReadyWatchLoopDependencies,
-} from '../../extensions/merge-ready/watch.js';
 import type { MergeReadyStatus } from '../../extensions/merge-ready/types.js';
 
 const GENERATED_AT = '2026-08-28T00:00:00.000Z';
@@ -104,28 +100,6 @@ function createDeferred<T>() {
   return { promise, resolve };
 }
 
-function runWatchLoop(
-  api: TestAPI,
-  ctx: MergeReadyStatusBarContext,
-  dependencies: MergeReadyWatchLoopDependencies,
-  signal = new AbortController().signal,
-) {
-  return runMergeReadyWatchLoop({
-    exec: api.exec,
-    api: { sendUserMessage: vi.fn() },
-    ctx: {
-      ...ctx,
-      ui: {
-        ...ctx.ui,
-        notify: vi.fn(),
-      },
-    },
-    intervalSeconds: 1,
-    signal,
-    dependencies,
-  });
-}
-
 function updateCalls(events: { emit: ReturnType<typeof vi.fn> }): MergeReadyJunctionUpdate[] {
   return events.emit.mock.calls
     .filter(([channel]) => channel === MERGE_READY_JUNCTION_UPDATE_EVENT)
@@ -180,12 +154,14 @@ describe('Merge Ready status-bar Junction integration', () => {
     registerMergeReadyStatusBar(api);
 
     const firstRefresh = refreshMergeReadyStatusBar({
+      owner: api,
       exec: api.exec,
       getStatus,
       ctx,
       force: true,
     });
     const latestRefresh = refreshMergeReadyStatusBar({
+      owner: api,
       exec: api.exec,
       getStatus,
       ctx,
@@ -212,6 +188,7 @@ describe('Merge Ready status-bar Junction integration', () => {
     registerMergeReadyStatusBar(api, { getStatus: vi.fn(() => pending.promise) });
 
     const refresh = refreshMergeReadyStatusBar({
+      owner: api,
       exec: api.exec,
       ctx,
       force: true,
@@ -232,13 +209,13 @@ describe('Merge Ready status-bar Junction integration', () => {
     const urlStatus = createUrlStatus();
     const url = urlStatus.target.mode === 'url' ? urlStatus.target.url : '';
     const urlReader = vi.fn(async () => urlStatus);
-    registerMergeReadyStatusBar(api);
-
     const registerCommand = vi.fn();
-    registerMergeReadyCommand(
-      { exec: api.exec, registerCommand },
-      { getStatus: vi.fn(async () => currentStatus), createUrlStatusReader: () => urlReader },
-    );
+    const commandAPI = { ...api, registerCommand };
+    registerMergeReadyStatusBar(commandAPI);
+    registerMergeReadyCommand(commandAPI, {
+      getStatus: vi.fn(async () => currentStatus),
+      createUrlStatusReader: () => urlReader,
+    });
     const command = registerCommand.mock.calls[0]?.[1];
     expect(command).toBeDefined();
     const commandContext = {
@@ -276,57 +253,6 @@ describe('Merge Ready status-bar Junction integration', () => {
     expect(registration).toBeDefined();
     await registration!.execute('tool-call', {}, undefined, undefined, { cwd: '/repo' });
 
-    expect(events.emit).not.toHaveBeenCalled();
-  });
-
-  it('publishes a current-branch watch result but leaves a failed fetch unchanged', async () => {
-    const { api, events } = createAPI();
-    const status = createReadyStatus();
-    const ctx = createContext();
-    registerMergeReadyStatusBar(api);
-
-    await runWatchLoop(api, ctx, {
-      getStatus: vi.fn(async () => status),
-      sleep: vi.fn(async () => undefined),
-      maxIterations: 1,
-    });
-    const updates = updateCalls(events);
-    expect(updates).toHaveLength(1);
-    expect(updates[0]?.items[0]).toMatchObject({
-      key: 'current-branch',
-      href: status.pr!.url,
-    });
-
-    events.emit.mockClear();
-    await expect(
-      runWatchLoop(api, ctx, {
-        getStatus: vi.fn(async () => {
-          throw new Error('provider unavailable');
-        }),
-        maxIterations: 1,
-      }),
-    ).rejects.toThrow('provider unavailable');
-    expect(events.emit).not.toHaveBeenCalled();
-  });
-
-  it('does not publish a watch result that arrives after abort', async () => {
-    const { api, events } = createAPI();
-    const ctx = createContext();
-    registerMergeReadyStatusBar(api);
-    const pending = createDeferred<MergeReadyStatus>();
-    const controller = new AbortController();
-
-    const watch = runWatchLoop(
-      api,
-      ctx,
-      { getStatus: vi.fn(() => pending.promise) },
-      controller.signal,
-    );
-
-    controller.abort();
-    pending.resolve(createReadyStatus());
-
-    await expect(watch).resolves.toEqual({ kind: 'aborted', reason: 'aborted' });
     expect(events.emit).not.toHaveBeenCalled();
   });
 

@@ -1,13 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
-  classifyMergeReadyWatchStatus,
+  classifyMergeReadyAutoStatus,
   createMergeReadyStatus,
-  createMergeReadyWatchRepairPrompt,
+  createMergeReadyAutoRepairPrompt,
   isMergeReadyRepairGuidanceId,
   normalizeMergeReadySignals,
   renderMergeReadyStatus,
   renderMergeReadyStatusBar,
-  runMergeReadyWatchLoop,
   selectMergeReadyBadgeId,
   type MergeReadyChecksSignal,
   type MergeReadySignalsInput,
@@ -76,27 +75,29 @@ describe('missing required reports', () => {
       action: 'repair',
       attention: 'action_required',
     },
-  ] as const)('keeps $checks state, display, details, and watch behavior consistent', (fixture) => {
-    const status = statusWithMissing(fixture.checks);
-    const classification = classifyMergeReadyWatchStatus(status);
+  ] as const)(
+    'keeps $checks state, display, details, and auto-repair eligibility consistent',
+    (fixture) => {
+      const status = statusWithMissing(fixture.checks);
+      const classification = classifyMergeReadyAutoStatus(status);
 
-    expect(status.state).toBe(fixture.state);
-    expect(status.summary).toBe(fixture.summary);
-    expect(selectMergeReadyBadgeId(status)).toBe(fixture.badge);
-    expect(renderMergeReadyStatusBar(status)).toBe(fixture.text);
-    expect(status.openItems.map(({ id }) => id)).toEqual(
-      fixture.checks === 'missing' ? ['ci_missing'] : [fixture.badge, 'ci_missing'],
-    );
-    expect(status.openItems.find(({ id }) => id === 'ci_missing')?.details).toEqual(MISSING);
-    expect(status.signals.checkDetails?.missing).toEqual(MISSING);
-    expect(classification.actionability).toBe(fixture.action);
-    expect(classification.repairItems.map(({ id }) => id)).toEqual(
-      fixture.checks === 'failing' ? ['ci_failing'] : [],
-    );
-    expect(classification.unknownItems).toBeUndefined();
-    expect(classifyMergeReadyAttention(status).bucket).toBe(fixture.attention);
-    expect(renderMergeReadyStatus(status).message).toContain('  - required-unit 📭');
-  });
+      expect(status.state).toBe(fixture.state);
+      expect(status.summary).toBe(fixture.summary);
+      expect(selectMergeReadyBadgeId(status)).toBe(fixture.badge);
+      expect(renderMergeReadyStatusBar(status)).toBe(fixture.text);
+      expect(status.openItems.map(({ id }) => id)).toEqual(
+        fixture.checks === 'missing' ? ['ci_missing'] : [fixture.badge, 'ci_missing'],
+      );
+      expect(status.openItems.find(({ id }) => id === 'ci_missing')?.details).toEqual(MISSING);
+      expect(status.signals.checkDetails?.missing).toEqual(MISSING);
+      expect(classification.actionability).toBe(fixture.action);
+      expect(classification.repairItems.map(({ id }) => id)).toEqual(
+        fixture.checks === 'failing' ? ['ci_failing'] : [],
+      );
+      expect(classifyMergeReadyAttention(status).bucket).toBe(fixture.attention);
+      expect(renderMergeReadyStatus(status).message).toContain('  - required-unit 📭');
+    },
+  );
 
   it('renders missing-only details without a fabricated run URL', () => {
     const rendered = renderMergeReadyStatus(statusWithMissing());
@@ -112,7 +113,7 @@ describe('missing required reports', () => {
     const status = statusWithMissing('missing', { review: 'unknown' });
 
     expect(status.openItems.map(({ id }) => id)).toEqual(['status_ambiguous', 'ci_missing']);
-    expect(classifyMergeReadyWatchStatus(status).actionability).toBe('stop');
+    expect(classifyMergeReadyAutoStatus(status).actionability).toBe('stop');
     expect(status.openItems.some(({ id }) => id === 'merge_blocked')).toBe(false);
   });
 
@@ -123,14 +124,14 @@ describe('missing required reports', () => {
       expect(status.openItems[0]?.id).toBe(
         mergeability === 'behind' ? 'branch_out_of_date' : 'merge_conflicts',
       );
-      expect(classifyMergeReadyWatchStatus(status).actionability).toBe('repair');
+      expect(classifyMergeReadyAutoStatus(status).actionability).toBe('repair');
     },
   );
 
   it('does not treat missing reports plus pending review as running work', () => {
     const status = statusWithMissing('missing', { review: 'pending' });
     expect(status.state).toBe('blocked');
-    expect(classifyMergeReadyWatchStatus(status).actionability).toBe('stop');
+    expect(classifyMergeReadyAutoStatus(status).actionability).toBe('stop');
     expect(classifyMergeReadyAttention(status).bucket).toBe('quiet_blocked');
   });
 
@@ -142,7 +143,7 @@ describe('missing required reports', () => {
     });
     expect(status.openItems).toEqual([]);
     expect(status.state).toBe('unknown');
-    expect(classifyMergeReadyWatchStatus(status).reason).toBe('terminal_pull_request');
+    expect(classifyMergeReadyAutoStatus(status).reason).toBe('terminal_pull_request');
   });
 
   it('normalizes missing names beside the selected observed category', () => {
@@ -168,8 +169,8 @@ describe('missing required reports', () => {
 
   it('keeps missing reports out of the repair handoff authorization', () => {
     const status = statusWithMissing('failing');
-    const classification = classifyMergeReadyWatchStatus(status);
-    const prompt = createMergeReadyWatchRepairPrompt(status, classification.repairItems);
+    const classification = classifyMergeReadyAutoStatus(status);
+    const prompt = createMergeReadyAutoRepairPrompt(status, classification.repairItems);
 
     expect(prompt).toContain(
       'Make one bounded repair attempt for the actionable item(s): ci_failing.',
@@ -179,38 +180,4 @@ describe('missing required reports', () => {
     );
     expect(prompt).toContain('required-unit');
   });
-
-  it.each([false, true])(
-    'stops missing-only without repair, after running=%s',
-    async (wasRunning) => {
-      const missing = statusWithMissing();
-      const getStatus = vi.fn().mockResolvedValue(missing);
-      if (wasRunning) getStatus.mockResolvedValueOnce(statusWithMissing('running'));
-      const sendUserMessage = vi.fn();
-      const sleep = vi.fn(async () => undefined);
-      const dirtyCheck = vi.fn(async () => ({ ok: true as const, dirty: false }));
-      const exec = vi.fn();
-      const result = await runMergeReadyWatchLoop({
-        exec,
-        api: { sendUserMessage },
-        ctx: { cwd: '/repo', ui: { notify: vi.fn(), setStatus: vi.fn() } },
-        intervalSeconds: 30,
-        signal: new AbortController().signal,
-        dependencies: {
-          getStatus,
-          sleep,
-          checkDirtyWorkingTree: dirtyCheck,
-          syncStatusBar: vi.fn(),
-          maxIterations: 3,
-        },
-      });
-
-      expect(result).toEqual({ kind: 'stopped', reason: 'ci_missing', status: missing });
-      expect(getStatus).toHaveBeenCalledTimes(wasRunning ? 2 : 1);
-      expect(sleep).toHaveBeenCalledTimes(wasRunning ? 1 : 0);
-      expect(sendUserMessage).not.toHaveBeenCalled();
-      expect(dirtyCheck).not.toHaveBeenCalled();
-      expect(exec).not.toHaveBeenCalled();
-    },
-  );
 });

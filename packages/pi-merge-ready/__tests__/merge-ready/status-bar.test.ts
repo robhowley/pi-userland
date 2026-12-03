@@ -7,12 +7,10 @@ import {
   MERGE_READY_STATUS_BAR_TIMEOUT_MS,
   MERGE_READY_STATUS_BAR_TTL_MS,
   createMergeReadyStatus,
-  isMergeReadyStatusBarSuspended,
   refreshMergeReadyStatusBar,
   registerMergeReadyStatusBar,
   renderMergeReadyStatusBar,
   resetMergeReadyStatusBarCache,
-  suspendMergeReadyStatusBar,
   syncMergeReadyStatusBar,
   claimMergeReadyStatusBarOwnership,
   type MergeReadyStatusBarAPI,
@@ -218,7 +216,7 @@ describe('merge-ready status bar', () => {
 
     registerMergeReadyStatusBar(api);
 
-    expect(api.on).toHaveBeenCalledTimes(3);
+    expect(api.on).toHaveBeenCalledTimes(6);
     expect(api.on).toHaveBeenCalledWith('session_start', expect.any(Function));
     expect(api.on).toHaveBeenCalledWith('turn_end', expect.any(Function));
     expect(api.on).toHaveBeenCalledWith('session_shutdown', expect.any(Function));
@@ -412,8 +410,8 @@ describe('merge-ready status bar', () => {
     });
 
     assertDone();
-    expect(synced).toEqual({ text: '✅ #42 Ready', cached: false });
-    expect(refreshed).toEqual({ text: '✅ #42 Ready', cached: true });
+    expect(synced).toMatchObject({ text: '✅ #42 Ready', cached: false });
+    expect(refreshed).toMatchObject({ text: '✅ #42 Ready', cached: true });
     expect(ctx.ui?.setStatus).toHaveBeenCalledTimes(2);
   });
 
@@ -484,7 +482,7 @@ describe('merge-ready status bar', () => {
       });
 
       newerRefreshResult.resolve(newerStatus);
-      await expect(newerRefresh).resolves.toEqual({
+      await expect(newerRefresh).resolves.toMatchObject({
         text: statusBarModule.renderMergeReadyStatusBar(newerStatus),
         cached: false,
       });
@@ -641,8 +639,8 @@ describe('merge-ready status bar', () => {
       });
 
       assertDone();
-      expect(cached).toEqual({ text: '✅ #42 Ready', cached: true });
-      expect(expired).toEqual({ text: '✅ #42 Ready', cached: false });
+      expect(cached).toMatchObject({ text: '✅ #42 Ready', cached: true });
+      expect(expired).toMatchObject({ text: '✅ #42 Ready', cached: false });
     } finally {
       sandbox.cleanup();
     }
@@ -707,127 +705,9 @@ describe('merge-ready status bar', () => {
     });
 
     assertDone();
-    expect(targeted).toEqual({ text: '✅ #64 Ready', cached: false });
+    expect(targeted).toMatchObject({ text: '✅ #64 Ready', cached: false });
     expect(targetedCtx.ui?.setStatus).not.toHaveBeenCalled();
-    expect(refreshed).toEqual({ text: '✅ #42 Ready', cached: true });
-  });
-
-  it('suppresses cached ambient refreshes while suspended until resumed', async () => {
-    const ctx = createStatusContext();
-    const setStatus = vi.mocked(ctx.ui!.setStatus);
-    const status = createMergeReadyStatus({
-      generatedAt: '2026-05-27T00:00:00.000Z',
-      pr: buildOpenPr(),
-      signals: {
-        draft: false,
-        mergeability: 'mergeable',
-        checks: 'passing',
-        review: 'approved',
-        unresolvedConversations: false,
-        unresolvedConversationRequirement: 'optional',
-      },
-    });
-
-    syncMergeReadyStatusBar({ ctx, status, now: 1_000 });
-    setStatus.mockClear();
-
-    const resume = suspendMergeReadyStatusBar(ctx);
-    const { exec, assertDone } = createFakeExec([
-      createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-      createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-    ]);
-    expect(isMergeReadyStatusBarSuspended()).toBe(true);
-    expect(setStatus).toHaveBeenCalledWith(MERGE_READY_STATUS_BAR_KEY, undefined);
-
-    setStatus.mockClear();
-    const hiddenRefresh = await refreshMergeReadyStatusBar({
-      exec,
-      ctx,
-      now: 1_000 + MERGE_READY_STATUS_BAR_TTL_MS - 1,
-    });
-
-    expect(hiddenRefresh).toEqual({ text: '✅ #42 Ready', cached: true });
-    expect(setStatus).toHaveBeenCalledWith(MERGE_READY_STATUS_BAR_KEY, undefined);
-    expect(setStatus).not.toHaveBeenCalledWith(MERGE_READY_STATUS_BAR_KEY, '✅ #42 Ready');
-
-    setStatus.mockClear();
-    resume();
-    expect(isMergeReadyStatusBarSuspended()).toBe(false);
-    expect(setStatus).not.toHaveBeenCalled();
-
-    const visibleRefresh = await refreshMergeReadyStatusBar({
-      exec,
-      ctx,
-      now: 1_000 + MERGE_READY_STATUS_BAR_TTL_MS - 1,
-    });
-
-    assertDone();
-    expect(visibleRefresh).toEqual({ text: '✅ #42 Ready', cached: true });
-    expect(setStatus).toHaveBeenCalledWith(MERGE_READY_STATUS_BAR_KEY, '✅ #42 Ready');
-  });
-
-  it('keeps fresh ambient refreshes hidden while suspended', async () => {
-    const { api, assertDone } = createMockAPI([
-      ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-      createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-        timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-      }),
-      createConversationsSuccessCall(
-        buildConversationsPayload({
-          reviewThreads: {
-            nodes: [{ isResolved: true }],
-            pageInfo: { hasNextPage: false },
-          },
-        }),
-        { timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS },
-      ),
-      createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-    ]);
-    const ctx = createStatusContext();
-    const setStatus = vi.mocked(ctx.ui!.setStatus);
-    const resume = suspendMergeReadyStatusBar(ctx);
-
-    setStatus.mockClear();
-    const hiddenRefresh = await refreshMergeReadyStatusBar({
-      exec: api.exec,
-      ctx,
-      force: true,
-      now: 2_000,
-    });
-
-    expect(hiddenRefresh).toEqual({ text: '✅ #42 Ready', cached: false });
-    expect(setStatus).toHaveBeenCalledWith(MERGE_READY_STATUS_BAR_KEY, undefined);
-    expect(setStatus).not.toHaveBeenCalledWith(MERGE_READY_STATUS_BAR_KEY, '✅ #42 Ready');
-
-    setStatus.mockClear();
-    resume();
-    expect(isMergeReadyStatusBarSuspended()).toBe(false);
-    expect(setStatus).not.toHaveBeenCalled();
-
-    const visibleRefresh = await refreshMergeReadyStatusBar({
-      exec: api.exec,
-      ctx,
-      now: 2_000 + MERGE_READY_STATUS_BAR_TTL_MS - 1,
-    });
-
-    assertDone();
-    expect(visibleRefresh).toEqual({ text: '✅ #42 Ready', cached: true });
-    expect(setStatus).toHaveBeenCalledWith(MERGE_READY_STATUS_BAR_KEY, '✅ #42 Ready');
-  });
-
-  it('keeps ambient status suspended until the last cleanup runs', () => {
-    const ctx = createStatusContext();
-    const resumeFirst = suspendMergeReadyStatusBar(ctx);
-    const resumeSecond = suspendMergeReadyStatusBar(ctx);
-
-    expect(isMergeReadyStatusBarSuspended()).toBe(true);
-
-    resumeFirst();
-    expect(isMergeReadyStatusBarSuspended()).toBe(true);
-
-    resumeFirst();
-    resumeSecond();
-    expect(isMergeReadyStatusBarSuspended()).toBe(false);
+    expect(refreshed).toMatchObject({ text: '✅ #42 Ready', cached: true });
   });
 
   it('renders required unresolved conversation count from GitHub conversations', async () => {
@@ -963,8 +843,8 @@ describe('merge-ready status bar', () => {
     });
 
     assertDone();
-    expect(first).toEqual({ text: '✅ #42 Ready', cached: false });
-    expect(second).toEqual({ text: '✅ #42 Ready', cached: true });
+    expect(first).toMatchObject({ text: '✅ #42 Ready', cached: false });
+    expect(second).toMatchObject({ text: '✅ #42 Ready', cached: true });
     expect(ctx.ui?.setStatus).toHaveBeenCalledTimes(2);
   });
 
@@ -1029,8 +909,8 @@ describe('merge-ready status bar', () => {
     });
 
     assertDone();
-    expect(first).toEqual({ text: '✅ #42 Ready', cached: false });
-    expect(second).toEqual({ text: '✅ #64 Ready', cached: false });
+    expect(first).toMatchObject({ text: '✅ #42 Ready', cached: false });
+    expect(second).toMatchObject({ text: '✅ #64 Ready', cached: false });
   });
 
   it('does not treat an unknown current branch as a cache hit', async () => {
@@ -1075,8 +955,8 @@ describe('merge-ready status bar', () => {
     });
 
     assertDone();
-    expect(first).toEqual({ text: '✅ #42 Ready', cached: false });
-    expect(second).toEqual({ text: '❔ No PR', cached: false });
+    expect(first).toMatchObject({ text: '✅ #42 Ready', cached: false });
+    expect(second).toMatchObject({ text: '❔ No PR', cached: false });
   });
 
   it('bypasses the TTL when refresh is forced', async () => {
@@ -1124,8 +1004,8 @@ describe('merge-ready status bar', () => {
     });
 
     assertDone();
-    expect(first).toEqual({ text: '✅ #42 Ready', cached: false });
-    expect(second).toEqual({ text: '✅ #42 Ready', cached: false });
+    expect(first).toMatchObject({ text: '✅ #42 Ready', cached: false });
+    expect(second).toMatchObject({ text: '✅ #42 Ready', cached: false });
   });
 
   describe('background TTL refresh', () => {
@@ -1144,7 +1024,7 @@ describe('merge-ready status bar', () => {
     ])(
       'invalidates stale timers across $reason session transitions',
       async ({ reason, shutdownBeforeRestart }) => {
-        const firstRuntime = createMockAPI([
+        const runtime = createMockAPI([
           ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
           createPullRequestViewSuccessCall(buildPullRequestPayload(), {
             timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
@@ -1152,8 +1032,7 @@ describe('merge-ready status bar', () => {
           createConversationsSuccessCall(buildConversationsPayload(), {
             timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
           }),
-        ]);
-        const secondRuntime = createMockAPI([
+
           ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
           createPullRequestViewSuccessCall(buildPullRequestPayload(), {
             timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
@@ -1172,17 +1051,16 @@ describe('merge-ready status bar', () => {
         const firstCtx = createStatusContext();
         const secondCtx = createStatusContext();
 
-        registerMergeReadyStatusBar(firstRuntime.api);
-        registerMergeReadyStatusBar(secondRuntime.api);
+        registerMergeReadyStatusBar(runtime.api);
 
-        await firstRuntime.getHandler('session_start')?.({ reason: 'startup' }, firstCtx);
+        await runtime.getHandler('session_start')?.({ reason: 'startup' }, firstCtx);
         vi.mocked(firstCtx.ui!.setStatus).mockClear();
 
         await vi.advanceTimersByTimeAsync(10_000);
         if (shutdownBeforeRestart) {
-          await firstRuntime.getHandler('session_shutdown')?.({}, firstCtx);
+          await runtime.getHandler('session_shutdown')?.({}, firstCtx);
         }
-        await secondRuntime.getHandler('session_start')?.({ reason }, secondCtx);
+        await runtime.getHandler('session_start')?.({ reason }, secondCtx);
         vi.mocked(secondCtx.ui!.setStatus).mockClear();
 
         await vi.advanceTimersByTimeAsync(MERGE_READY_STATUS_BAR_TTL_MS - 10_000);
@@ -1195,8 +1073,7 @@ describe('merge-ready status bar', () => {
 
         await vi.advanceTimersByTimeAsync(1);
 
-        firstRuntime.assertDone();
-        secondRuntime.assertDone();
+        runtime.assertDone();
         expect(firstCtx.ui?.setStatus).not.toHaveBeenCalled();
         expect(secondCtx.ui?.setStatus).toHaveBeenCalledWith(
           MERGE_READY_STATUS_BAR_KEY,
@@ -1481,7 +1358,7 @@ describe('merge-ready status bar', () => {
         now: new Date(Date.now()),
       });
 
-      expect(targeted).toEqual({ text: '✅ #64 Ready', cached: false });
+      expect(targeted).toMatchObject({ text: '✅ #64 Ready', cached: false });
       expect(urlSyncCtx.ui?.setStatus).not.toHaveBeenCalled();
 
       await vi.advanceTimersByTimeAsync(MERGE_READY_STATUS_BAR_TTL_MS - 20_000);
@@ -1932,13 +1809,25 @@ describe('merge-ready status bar', () => {
       const branchProbe = createFakeExec([
         createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
       ]);
-      await statusBar.refreshMergeReadyStatusBar({ exec: branchProbe.exec, ctx, now: 1 });
+      await statusBar.refreshMergeReadyStatusBar({
+        owner: runtime.api,
+        exec: branchProbe.exec,
+        ctx,
+        now: 1,
+      });
       branchProbe.assertDone();
 
-      statusBar.syncMergeReadyStatusBar({ ctx, status: urlStatus });
-      const staleOwnership = statusBar.claimMergeReadyStatusBarOwnership({ ctx });
-      const latestOwnership = statusBar.claimMergeReadyStatusBarOwnership({ ctx });
+      statusBar.syncMergeReadyStatusBar({ owner: runtime.api, ctx, status: urlStatus });
+      const staleOwnership = statusBar.claimMergeReadyStatusBarOwnership({
+        owner: runtime.api,
+        ctx,
+      });
+      const latestOwnership = statusBar.claimMergeReadyStatusBarOwnership({
+        owner: runtime.api,
+        ctx,
+      });
       statusBar.syncMergeReadyStatusBar({
+        owner: runtime.api,
         ctx,
         status: runningStatus,
         ownership: staleOwnership,
@@ -1946,6 +1835,7 @@ describe('merge-ready status bar', () => {
       expect(enqueue).toHaveBeenCalledTimes(1);
 
       statusBar.syncMergeReadyStatusBar({
+        owner: runtime.api,
         ctx,
         status: runningStatus,
         ownership: latestOwnership,
@@ -2007,6 +1897,7 @@ describe('merge-ready status bar', () => {
 
       await runtime.getHandler('session_start')?.({ reason: 'startup' }, ctx);
       await statusBar.refreshMergeReadyStatusBar({
+        owner: runtime.api,
         exec: runtime.api.exec,
         ctx,
         force: true,
@@ -2125,19 +2016,28 @@ describe('merge-ready status bar', () => {
       const branchProbe = createFakeExec([
         createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
       ]);
-      await statusBar.refreshMergeReadyStatusBar({ exec: branchProbe.exec, ctx });
+      await statusBar.refreshMergeReadyStatusBar({
+        owner: runtime.api,
+        exec: branchProbe.exec,
+        ctx,
+      });
       branchProbe.assertDone();
 
-      statusBar.syncMergeReadyStatusBar({ ctx, status: urlStatus });
-      const staleOwnership = statusBar.claimMergeReadyStatusBarOwnership({ ctx });
-      statusBar.claimMergeReadyStatusBarOwnership({ ctx });
+      statusBar.syncMergeReadyStatusBar({ owner: runtime.api, ctx, status: urlStatus });
+      const staleOwnership = statusBar.claimMergeReadyStatusBarOwnership({
+        owner: runtime.api,
+        ctx,
+      });
+      statusBar.claimMergeReadyStatusBarOwnership({ owner: runtime.api, ctx });
       statusBar.syncMergeReadyStatusBar({
+        owner: runtime.api,
         ctx,
         status: readyStatus,
         ownership: staleOwnership,
       });
 
       await statusBar.refreshMergeReadyStatusBar({
+        owner: runtime.api,
         exec: runtime.api.exec,
         ctx,
         force: true,
@@ -2192,7 +2092,7 @@ describe('merge-ready status bar', () => {
 
       enqueue.mockClear();
       observeAttention.mockClear();
-      statusBar.syncMergeReadyStatusBar({ ctx, status: readyStatus });
+      statusBar.syncMergeReadyStatusBar({ owner: runtime.api, ctx, status: readyStatus });
 
       expect(enqueue).toHaveBeenCalledOnce();
       expect(enqueue).toHaveBeenCalledWith(
@@ -2302,7 +2202,7 @@ describe('merge-ready status bar', () => {
       statusBar.registerMergeReadyStatusBar(runtime.api);
       await runtime.getHandler('session_start')?.({ reason: 'startup' }, ctx);
       shutdown.mockImplementation(async () => {
-        statusBar.syncMergeReadyStatusBar({ ctx, status: readyStatus });
+        statusBar.syncMergeReadyStatusBar({ owner: runtime.api, ctx, status: readyStatus });
         expect(enqueue).toHaveBeenCalledTimes(1);
       });
 

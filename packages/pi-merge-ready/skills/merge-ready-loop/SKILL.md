@@ -68,7 +68,7 @@ Important:
 - `openItems[].details[]` are supporting provenance rows under an open item. If a detail has a URL, use it only to inspect why the blocker exists; do not treat detail rows or URLs as separate blockers, and do not use `pr.url` as a source link.
 - Check-related open items may include non-green check rows in `details`; do not invent additional check rows.
 - `ci_missing` names required reports that are absent, not scheduled or running jobs. It does not authorize repair, reruns, or workflow/rule/token changes. Missing-only is blocked with 📭 Checks not reported.
-- Check aggregate precedence is `failing > running > missing > unknown > passing`. Missing details remain visible beside failing/running items. Running plus missing stays pending, displays Checks running, and continues watching. Failing plus missing preserves failing-check behavior; repair only the actual failure.
+- Check aggregate precedence is `failing > running > missing > unknown > passing`. Missing details remain visible beside failing/running items. Running plus missing stays pending, displays Checks running, and continues polling. Failing plus missing preserves failing-check behavior; repair only the actual failure.
 - When `signals.checkDetails` is present it has `failing`, `running`, `missing`, and `unknown` arrays. Missing rows have `status: "missing"` and named labels; no fabricated run URLs.
 - Only `signals.mergeability = mergeable` with a merge-clear PR yields no mergeability blocker. Treat every other mergeability value as not ready.
 - `review_pending` is requirement-aware. Do **not** infer pending review from raw review history or a lack of approvals.
@@ -98,7 +98,6 @@ Important:
    - If `status.pr` is null or `status.pr.lifecycle !== "open"`, do not edit code to chase merge readiness.
    - If `status.target.mode` is `"url"`, edit only a checkout/worktree that matches `status.pr.headRepository` and `status.pr.headRefName`.
    - If that head repo/branch is missing or unclear, stop.
-   - If the current turn explicitly says it was triggered by `/merge-ready watch` for an exact PR URL and authorizes isolated-worktree repair, do **not** mutate the ambient checkout; create or switch to an isolated worktree for that head repo/branch instead.
    - If you cannot fetch or check out that head, stop and report the blocker.
 6. **Small fixes**: fix one small item or tightly related set at a time.
 7. **Verify locally**: run the strongest relevant local checks you can reasonably run before claiming an item was addressed.
@@ -109,18 +108,16 @@ Important:
    - Successful local completion: the agent-actionable work is addressed, even if remote CI/review/GitHub has not caught up yet. Summarize the work performed and the acceptance criteria used to determine completion.
    - Blocked or external handoff: the next step requires remote CI, a reviewer, GitHub-only action, external credentials, or ambiguous product judgment.
 
-## Watch-triggered turns
+## Automatic repair turns
 
-Current-branch `/merge-ready watch` runs may invoke this skill with a status snapshot already provided. Watch-triggered turns may also include a `Configured repair guidance for the actionable item(s):` block. Current-branch turns assemble that block additively from global and trusted-project settings for the actionable blocker ids in that turn. URL-targeted `/merge-ready watch --url ...` turns use global guidance only and may also include the exact PR URL plus explicit isolated-worktree instructions for the PR head repo/branch. Use any provided snapshot only when it is clearly fresh and the target is already confirmed.
+Current-branch `/merge-ready auto` may invoke this skill with a fresh accepted status snapshot. A `Configured repair guidance for the actionable item(s):` block combines global and trusted-project settings for those blocker ids. Guidance adds instructions, not blockers.
 
-- If the snapshot is stale, incomplete, or the target still needs confirmation, call `merge_ready_status({})` or `merge_ready_status({ url })`.
-- If your environment supports isolated worker/session/agent contexts, prefer using one for the bounded repair attempt and return only a compact result to the coordinating watch turn. Do not assume any one subagent framework; use whatever isolated-context mechanism is available.
-- For watch-triggered URL repair turns, use `status.pr.headRepository` + `status.pr.headRefName` to confirm or create/switch to the isolated worktree. Do not mutate the ambient checkout.
-- Work only from the provided or freshly returned `openItems`. If a configured guidance block is present, treat it as additive instructions for those actionable ids, not as extra blockers. `details` rows and detail URLs are provenance only.
-- Make one bounded repair attempt for the triggered blocker or a tightly related set. Do not start another watch loop from inside the turn.
-- Missing-only stops the watcher and requires an external handoff. Running plus missing continues polling without a missing-triggered repair; missing does not authorize changes to workflows, rules, or tokens or a check rerun.
-- Report the worktree path used for URL watch repairs, which items were addressed locally, which were cleared by fresh remote status, and which are still waiting on CI, review, or GitHub recomputation.
-- Do not wait indefinitely for CI, review, or GitHub state to change; hand back control once the bounded attempt is done or the remaining work is external.
+- Confirm the current-branch PR target. If the snapshot is stale or incomplete, call `merge_ready_status({})` before acting.
+- Make one bounded attempt for all authorized actionable blockers together. Work only from `openItems`; details and their URLs are supporting provenance, not separate work.
+- If isolated worker/session/agent contexts are available, prefer one for the bounded attempt and return a compact result. Do not assume a particular delegation framework.
+- Missing reports never authorize repair, reruns, or workflow/rule/token changes. Running plus missing continues polling; failing plus missing permits only the actual failure.
+- Run relevant local checks, then report each item as addressed locally, cleared remotely, skipped, or waiting on external confirmation.
+- Do not wait indefinitely for CI/review or enable another automatic repair loop. Return control when the bounded attempt ends; the existing status poller handles later observations.
 
 ## The loop
 
