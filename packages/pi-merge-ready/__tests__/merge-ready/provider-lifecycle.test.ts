@@ -1,11 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import mergeReadyExtension, {
-  getActiveMergeReadyWatch,
   MERGE_READY_COMMAND_NAME,
   MERGE_READY_STATUS_TOOL_NAME,
   registerMergeReadyProvider,
   resetMergeReadyStatusBarCache,
-  resetMergeReadyWatchState,
   type MergeReadyProvider,
 } from '../../extensions/merge-ready/index.js';
 import { createFakeExec, createGitDiscoveryCalls } from './test-fixtures.js';
@@ -53,12 +51,6 @@ function createAmbientCalls(count = 1) {
     if (remoteCall?.result) remoteCall.result.stdout = `${REMOTE_URL}\n`;
     return calls;
   }).flat();
-}
-
-async function flushMicrotasks(count = 4) {
-  for (let index = 0; index < count; index += 1) {
-    await Promise.resolve();
-  }
 }
 
 function createRuntime(expectedSessionStarts = 1) {
@@ -120,7 +112,6 @@ function createRuntime(expectedSessionStarts = 1) {
 }
 
 afterEach(async () => {
-  await resetMergeReadyWatchState();
   resetMergeReadyStatusBarCache();
   vi.useRealTimers();
 });
@@ -179,7 +170,7 @@ describe('merge-ready custom provider lifecycle', () => {
     expect(toolResult.details).toMatchObject({ state: 'ready', pr: { title: 'shared provider' } });
   });
 
-  it('reports URL matcher failures without starting a watch', async () => {
+  it('reports URL matcher failures without changing ambient status', async () => {
     const runtime = createRuntime();
     const provider = createProvider('broken matcher');
     provider.matchUrl = vi.fn(() => {
@@ -194,20 +185,17 @@ describe('merge-ready custom provider lifecycle', () => {
     await runtime.startSession();
     runtime.setStatus.mockClear();
     runtime.notify.mockClear();
-    await expect(
-      runtime.command()?.handler(`watch --url ${URL} --interval 15`, runtime.ctx),
-    ).resolves.toBeUndefined();
+    await expect(runtime.command()?.handler(`--url ${URL}`, runtime.ctx)).resolves.toBeUndefined();
 
     runtime.assertDone();
     expect(provider.read).toHaveBeenCalledTimes(1);
-    expect(getActiveMergeReadyWatch(runtime.api)).toBeNull();
     expect(runtime.setStatus).not.toHaveBeenCalled();
     expect(runtime.notify.mock.calls).toEqual([
       ['Merge-ready provider "gitlab" URL matcher failed: matcher boom', 'error'],
     ]);
   });
 
-  it('reports overlapping URL matches without starting a watch', async () => {
+  it('reports overlapping URL matches without changing ambient status', async () => {
     const runtime = createRuntime();
     const first = createProvider('first matcher');
     const second = createProvider('second matcher', 'gitlab-secondary');
@@ -225,16 +213,13 @@ describe('merge-ready custom provider lifecycle', () => {
     await runtime.startSession();
     runtime.setStatus.mockClear();
     runtime.notify.mockClear();
-    await expect(
-      runtime.command()?.handler(`watch --url ${URL} --interval 15`, runtime.ctx),
-    ).resolves.toBeUndefined();
+    await expect(runtime.command()?.handler(`--url ${URL}`, runtime.ctx)).resolves.toBeUndefined();
 
     runtime.assertDone();
     expect(first.read).toHaveBeenCalledTimes(1);
     expect(second.read).not.toHaveBeenCalled();
     expect(first.matchUrl).toHaveBeenCalledTimes(1);
     expect(second.matchUrl).toHaveBeenCalledTimes(1);
-    expect(getActiveMergeReadyWatch(runtime.api)).toBeNull();
     expect(runtime.setStatus).not.toHaveBeenCalled();
     expect(runtime.notify.mock.calls).toEqual([
       [
@@ -242,33 +227,6 @@ describe('merge-ready custom provider lifecycle', () => {
         'error',
       ],
     ]);
-  });
-
-  it('stops an active watch before clearing providers', async () => {
-    vi.useFakeTimers();
-    const runtime = createRuntime();
-    const provider = createProvider('watch provider');
-    registerMergeReadyProvider(
-      runtime.api as Parameters<typeof registerMergeReadyProvider>[0],
-      provider,
-    );
-    mergeReadyExtension(runtime.api as unknown as Parameters<typeof mergeReadyExtension>[0]);
-
-    await runtime.startSession();
-    const watchContext = {
-      ...runtime.ctx,
-      sessionManager: { getSessionId: () => 'session-a' },
-    };
-    const watch = runtime.command()?.handler(`watch --url ${URL} --interval 15`, watchContext);
-    await flushMicrotasks();
-    expect(provider.matchUrl).toHaveBeenCalledTimes(1);
-    expect(provider.read).toHaveBeenCalledTimes(2);
-
-    await runtime.shutdown(watchContext);
-    await watch;
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(provider.read).toHaveBeenCalledTimes(2);
-    runtime.assertDone();
   });
 
   it('recollects providers for a later session', async () => {

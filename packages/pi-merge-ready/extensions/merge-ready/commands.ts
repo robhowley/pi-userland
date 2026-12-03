@@ -1,9 +1,3 @@
-import { launchMergeReadyWatchUI, stopMergeReadyWatchUI } from './watch-ui/launcher.js';
-import type {
-  WatchUiRuntimeModel,
-  WatchUiRuntimeModelRegistry,
-  WatchUiThinkingLevel,
-} from './watch-ui/runtime-snapshot.js';
 import { BADGE_ICON_BY_ID } from './badge-icon.js';
 import {
   createMergeReadyUrlStatusReader,
@@ -11,20 +5,13 @@ import {
   type MergeReadyStatusReader,
   type MergeReadyUrlStatusReaderFactory,
 } from './merge-ready.js';
-import { claimMergeReadyStatusBarOwnership, syncMergeReadyStatusBar } from './status-bar.js';
+import {
+  claimMergeReadyStatusBarOwnership,
+  syncMergeReadyStatusBar,
+  toggleMergeReadyAutoRepair,
+} from './status-bar.js';
 import { selectMergeReadyBadgeId } from './status.js';
 import { MERGE_READY_PULL_REQUEST_URL_EXAMPLE } from './target.js';
-import {
-  MERGE_READY_WATCH_DEFAULT_INTERVAL_SECONDS,
-  MERGE_READY_WATCH_MAX_INTERVAL_SECONDS,
-  MERGE_READY_WATCH_MIN_INTERVAL_SECONDS,
-  parseMergeReadyWatchIntervalSeconds,
-  registerMergeReadyWatchLifecycle,
-  registerMergeReadyWatchShortcut,
-  startMergeReadyWatch,
-  type MergeReadyWatchContext,
-  type StartMergeReadyWatchResult,
-} from './watch.js';
 import type { MergeReadyExec, MergeReadyExecOptions, MergeReadyExecResult } from './git.js';
 import { getErrorMessage } from './internal.js';
 import type {
@@ -51,8 +38,8 @@ export type MergeReadyCommandContext = {
   mode?: 'tui' | 'rpc' | 'json' | 'print';
   isIdle?: () => boolean;
   isProjectTrusted?: () => boolean;
-  model?: WatchUiRuntimeModel;
-  modelRegistry?: WatchUiRuntimeModelRegistry;
+  hasUI?: boolean;
+  hasPendingMessages?: () => boolean;
   waitForIdle?: () => Promise<void>;
   signal?: AbortSignal;
   sessionManager?: {
@@ -69,9 +56,6 @@ export type MergeReadyCommandContext = {
   };
   // Callback-style compaction from ExtensionContext
   compact?: (options?: MergeReadyCommandCompactOptions) => void;
-  onMergeReadyWatchStart?: (
-    result: Pick<StartMergeReadyWatchResult, 'ok' | 'level' | 'message'>,
-  ) => void;
 };
 
 export type MergeReadyCommandRegistration = {
@@ -94,17 +78,13 @@ export type MergeReadyCommandAPI = {
   ) => Promise<{ stdout: string; stderr: string; code: number; killed: boolean }>;
 };
 
-const WATCH_SUBCOMMAND = 'watch';
-const WATCH_UI_SUBCOMMAND = 'watch-ui';
-const WATCH_UI_STOP_SUBCOMMAND = 'stop';
+const AUTO_SUBCOMMAND = 'auto';
 const JSON_FLAG = '--json';
 const URL_FLAG = '--url';
-const INTERVAL_FLAG = '--interval';
 
 export const MERGE_READY_COMMAND_STATUS_USAGE = `Usage: /${MERGE_READY_COMMAND_NAME} [${URL_FLAG} <${MERGE_READY_PULL_REQUEST_URL_EXAMPLE}>] [${JSON_FLAG}]`;
-export const MERGE_READY_COMMAND_WATCH_USAGE = `Usage: /${MERGE_READY_COMMAND_NAME} ${WATCH_SUBCOMMAND} [${URL_FLAG} <${MERGE_READY_PULL_REQUEST_URL_EXAMPLE}>] [${INTERVAL_FLAG} <seconds>]`;
-export const MERGE_READY_COMMAND_WATCH_UI_USAGE = `Usage: /${MERGE_READY_COMMAND_NAME} ${WATCH_UI_SUBCOMMAND} [${WATCH_UI_STOP_SUBCOMMAND}]`;
-export const MERGE_READY_COMMAND_USAGE = `${MERGE_READY_COMMAND_STATUS_USAGE}\n${MERGE_READY_COMMAND_WATCH_USAGE}\n${MERGE_READY_COMMAND_WATCH_UI_USAGE}`;
+export const MERGE_READY_COMMAND_AUTO_USAGE = `Usage: /${MERGE_READY_COMMAND_NAME} auto`;
+export const MERGE_READY_COMMAND_USAGE = `${MERGE_READY_COMMAND_STATUS_USAGE}\n${MERGE_READY_COMMAND_AUTO_USAGE}`;
 
 const BADGE_LEVEL_BY_ID = {
   draft: 'warning',
@@ -123,33 +103,6 @@ const BADGE_LEVEL_BY_ID = {
   unknown: 'warning',
 } as const satisfies Record<MergeReadyBadgeId, MergeReadyCommandNotificationLevel>;
 
-type MergeReadyCommandWatchRuntimeAPI = MergeReadyCommandAPI & {
-  getThinkingLevel?: () => WatchUiThinkingLevel | undefined;
-  sendUserMessage?: (
-    content: string,
-    options?: { deliverAs?: 'steer' | 'followUp' },
-  ) => Promise<void> | void;
-  appendEntry?: (customType: string, data?: unknown) => void;
-  events?: {
-    emit: (channel: string, data: unknown) => void;
-  };
-  on?: (
-    event: 'session_shutdown' | 'agent_end',
-    handler: (event: unknown, ctx: unknown) => void | Promise<void>,
-  ) => void;
-  registerShortcut?: (
-    shortcut: string,
-    options: {
-      description?: string;
-      handler: (ctx: {
-        isIdle: () => boolean;
-        hasPendingMessages: () => boolean;
-        abort: () => void;
-      }) => Promise<void> | void;
-    },
-  ) => void;
-};
-
 export type MergeReadyCommandDependencies = {
   getStatus?: MergeReadyStatusReader;
   createUrlStatusReader?: MergeReadyUrlStatusReaderFactory;
@@ -159,10 +112,6 @@ export function registerMergeReadyCommand(
   pi: MergeReadyCommandAPI,
   dependencies: MergeReadyCommandDependencies = {},
 ): void {
-  const watchPi = pi as MergeReadyCommandWatchRuntimeAPI;
-  registerMergeReadyWatchLifecycle(watchPi);
-  registerMergeReadyWatchShortcut(watchPi);
-
   pi.registerCommand(MERGE_READY_COMMAND_NAME, {
     description:
       'Show merge readiness for the current pull request or an explicit pull request URL',
@@ -174,24 +123,11 @@ export function registerMergeReadyCommand(
         return;
       }
 
-      if (parsedArgs.mode === 'watch-ui') {
-        const sessionDir = ctx.sessionManager?.getSessionDir?.();
-        const watchUiResult =
-          parsedArgs.action === 'stop'
-            ? await stopMergeReadyWatchUI({
-                ...(sessionDir === undefined ? {} : { sessionDir }),
-              })
-            : await launchMergeReadyWatchUI({
-                exec: pi.exec,
-                cwd: ctx.cwd,
-                ...(watchPi.getThinkingLevel === undefined
-                  ? {}
-                  : { getThinkingLevel: watchPi.getThinkingLevel }),
-                ...(ctx.model === undefined ? {} : { model: ctx.model }),
-                ...(ctx.modelRegistry === undefined ? {} : { modelRegistry: ctx.modelRegistry }),
-                ...(sessionDir === undefined ? {} : { sessionDir }),
-              });
-        ctx.ui.notify(watchUiResult.message, watchUiResult.level);
+      if (parsedArgs.mode === 'auto') {
+        await toggleMergeReadyAutoRepair({
+          ...ctx,
+          ui: { ...ctx.ui, setStatus: ctx.ui.setStatus ?? (() => {}) },
+        });
         return;
       }
 
@@ -213,37 +149,11 @@ export function registerMergeReadyCommand(
         }
       }
 
-      if (parsedArgs.mode === 'watch') {
-        const started = startMergeReadyWatch({
-          api: watchPi,
-          ctx: createMergeReadyWatchContext(ctx),
-          exec,
-          intervalSeconds: parsedArgs.intervalSeconds,
-          ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
-          timeout: MERGE_READY_COMMAND_TIMEOUT_MS,
-          ...(url === undefined ? {} : { url }),
-          dependencies: { getStatus },
-        });
-        ctx.onMergeReadyWatchStart?.({
-          ok: started.ok,
-          level: started.level,
-          message: started.message,
-        });
-        ctx.ui.notify(started.message, started.level);
-        if (started.ok) {
-          await started.promise;
-        }
-        return;
-      }
-
       const ownership =
         url === undefined
           ? claimMergeReadyStatusBarOwnership({
               exec,
-              ctx: {
-                cwd: ctx.cwd,
-                ui: ctx.ui,
-              },
+              ctx,
             })
           : undefined;
       const status = await getStatus({
@@ -254,10 +164,7 @@ export function registerMergeReadyCommand(
       });
 
       syncMergeReadyStatusBar({
-        ctx: {
-          cwd: ctx.cwd,
-          ui: ctx.ui,
-        },
+        ctx,
         status,
         projectTrusted: ctx.isProjectTrusted?.() ?? false,
         ...(ownership === undefined ? {} : { ownership }),
@@ -309,7 +216,7 @@ export function renderMergeReadyStatus(status: MergeReadyStatus): {
 }
 
 function getMergeReadyCommandArgumentCompletions(prefix: string) {
-  return [WATCH_SUBCOMMAND, WATCH_UI_SUBCOMMAND, URL_FLAG, JSON_FLAG, INTERVAL_FLAG]
+  return [AUTO_SUBCOMMAND, URL_FLAG, JSON_FLAG]
     .filter((flag) => flag.startsWith(prefix))
     .map((flag) => ({ value: flag, label: flag }));
 }
@@ -321,17 +228,7 @@ export type MergeReadyParsedCommandArgs =
       json: boolean;
       url?: string;
     }
-  | {
-      ok: true;
-      mode: 'watch';
-      intervalSeconds: number;
-      url?: string;
-    }
-  | {
-      ok: true;
-      mode: 'watch-ui';
-      action: 'launch' | 'stop';
-    }
+  | { ok: true; mode: 'auto' }
   | {
       ok: false;
       message: string;
@@ -343,13 +240,7 @@ export function parseMergeReadyCommandArgs(args: string): MergeReadyParsedComman
     .split(/\s+/)
     .filter((token) => token.length > 0);
 
-  if (tokens[0] === WATCH_SUBCOMMAND) {
-    return parseMergeReadyWatchCommandArgs(tokens.slice(1));
-  }
-
-  if (tokens[0] === WATCH_UI_SUBCOMMAND) {
-    return parseMergeReadyWatchUiCommandArgs(tokens.slice(1));
-  }
+  if (tokens.length === 1 && tokens[0] === AUTO_SUBCOMMAND) return { ok: true, mode: 'auto' };
 
   return parseMergeReadyStatusCommandArgs(tokens);
 }
@@ -399,139 +290,10 @@ function parseMergeReadyStatusCommandArgs(tokens: string[]): MergeReadyParsedCom
   return { ok: true, mode: 'status', json, ...(url === undefined ? {} : { url }) };
 }
 
-function parseMergeReadyWatchCommandArgs(tokens: string[]): MergeReadyParsedCommandArgs {
-  let intervalSeconds = MERGE_READY_WATCH_DEFAULT_INTERVAL_SECONDS;
-  let url: string | undefined;
-  let hasInterval = false;
-  const unsupported: string[] = [];
-
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (token === undefined) {
-      continue;
-    }
-
-    if (token === JSON_FLAG) {
-      return createCommandUsageError(`The ${JSON_FLAG} flag is not supported in watch mode`);
-    }
-
-    if (token === URL_FLAG) {
-      if (url !== undefined) {
-        return createCommandUsageError(`Duplicate ${URL_FLAG}`);
-      }
-
-      const value = tokens[index + 1];
-      if (!value || value.startsWith('--')) {
-        return createCommandUsageError(`Missing value for ${URL_FLAG}`);
-      }
-
-      url = value;
-      index += 1;
-      continue;
-    }
-
-    if (token === INTERVAL_FLAG) {
-      if (hasInterval) {
-        return createCommandUsageError(`Duplicate ${INTERVAL_FLAG}`);
-      }
-
-      const value = tokens[index + 1];
-      if (!value || value.startsWith('--')) {
-        return createCommandUsageError(`Missing value for ${INTERVAL_FLAG}`);
-      }
-
-      const parsedIntervalSeconds = parseMergeReadyWatchIntervalSeconds(value);
-      if (!parsedIntervalSeconds.ok) {
-        if (parsedIntervalSeconds.message === 'Watch interval must be a whole number of seconds.') {
-          return createCommandUsageError(
-            `Invalid value for ${INTERVAL_FLAG}: ${JSON.stringify(value)}. Expected a positive integer number of seconds`,
-          );
-        }
-
-        if (
-          parsedIntervalSeconds.message ===
-          `Watch interval must be at least ${String(MERGE_READY_WATCH_MIN_INTERVAL_SECONDS)} seconds.`
-        ) {
-          return createCommandUsageError(
-            `${INTERVAL_FLAG} must be at least ${String(MERGE_READY_WATCH_MIN_INTERVAL_SECONDS)} seconds`,
-          );
-        }
-
-        if (
-          parsedIntervalSeconds.message ===
-          `Watch interval must be at most ${String(MERGE_READY_WATCH_MAX_INTERVAL_SECONDS)} seconds.`
-        ) {
-          return createCommandUsageError(
-            `${INTERVAL_FLAG} must be at most ${String(MERGE_READY_WATCH_MAX_INTERVAL_SECONDS)} seconds`,
-          );
-        }
-
-        return createCommandUsageError(parsedIntervalSeconds.message);
-      }
-
-      intervalSeconds = parsedIntervalSeconds.value;
-      hasInterval = true;
-      index += 1;
-      continue;
-    }
-
-    unsupported.push(token);
-  }
-
-  if (unsupported.length > 0) {
-    return createCommandUsageError(`Unsupported arguments: ${unsupported.join(' ')}`);
-  }
-
-  return {
-    ok: true,
-    mode: 'watch',
-    intervalSeconds,
-    ...(url === undefined ? {} : { url }),
-  };
-}
-
-function parseMergeReadyWatchUiCommandArgs(tokens: string[]): MergeReadyParsedCommandArgs {
-  if (tokens.length === 0) {
-    return { ok: true, mode: 'watch-ui', action: 'launch' };
-  }
-
-  if (tokens.length === 1 && tokens[0] === WATCH_UI_STOP_SUBCOMMAND) {
-    return { ok: true, mode: 'watch-ui', action: 'stop' };
-  }
-
-  return createCommandUsageError(`Unsupported arguments: ${tokens.join(' ')}`);
-}
-
 function createCommandUsageError(message: string): MergeReadyParsedCommandArgs {
   return {
     ok: false,
     message: `${message}. ${MERGE_READY_COMMAND_USAGE}`,
-  };
-}
-
-function createMergeReadyWatchContext(ctx: MergeReadyCommandContext): MergeReadyWatchContext {
-  return {
-    cwd: ctx.cwd,
-    ...(ctx.mode === undefined ? {} : { mode: ctx.mode }),
-    ...(ctx.isIdle === undefined ? {} : { isIdle: ctx.isIdle }),
-    projectTrusted: ctx.isProjectTrusted?.() ?? false,
-    ...(ctx.waitForIdle === undefined ? {} : { waitForIdle: ctx.waitForIdle }),
-    ...(ctx.sessionManager === undefined ? {} : { sessionManager: ctx.sessionManager }),
-    ui: ctx.ui,
-    ...(ctx.compact === undefined
-      ? {}
-      : {
-          compact: (options) =>
-            new Promise<void>((resolve, reject) => {
-              ctx.compact?.({
-                ...(options?.customInstructions === undefined
-                  ? {}
-                  : { customInstructions: options.customInstructions }),
-                onComplete: () => resolve(),
-                onError: (error) => reject(error),
-              });
-            }),
-        }),
   };
 }
 

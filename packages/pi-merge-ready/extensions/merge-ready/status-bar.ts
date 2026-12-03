@@ -1,4 +1,9 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
+import {
+  createMergeReadyAutoRepair,
+  type MergeReadyAutoContext,
+  type MergeReadyAutoObservation,
+} from './auto-repair.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type MergeReadyCommandAPI } from './commands.js';
@@ -25,14 +30,21 @@ export const MERGE_READY_STATUS_BAR_KEY = 'merge-ready';
 export const MERGE_READY_STATUS_BAR_TIMEOUT_MS = 8_000;
 export const MERGE_READY_STATUS_BAR_TTL_MS = 60_000;
 
-export type MergeReadyStatusBarEventName = 'session_start' | 'turn_end' | 'session_shutdown';
+export type MergeReadyStatusBarEventName =
+  | 'session_start'
+  | 'turn_end'
+  | 'session_shutdown'
+  | 'before_agent_start'
+  | 'agent_start'
+  | 'agent_settled';
 
-export type MergeReadyStatusBarContext = {
+export type MergeReadyStatusBarContext = MergeReadyAutoContext & {
   cwd: string;
   hasUI?: boolean;
   isProjectTrusted?: () => boolean;
   ui?: {
     setStatus: (key: string, status?: string) => void;
+    notify?: (message: string, level?: 'info' | 'warning' | 'error') => void;
     theme?: {
       fg: (color: string, text: string) => string;
     };
@@ -41,6 +53,7 @@ export type MergeReadyStatusBarContext = {
 
 export type MergeReadyStatusBarAPI = Pick<MergeReadyCommandAPI, 'exec'> & {
   events?: MergeReadyJunctionEventEmitter;
+  sendUserMessage?: (content: string) => void;
   on: (
     event: MergeReadyStatusBarEventName,
     handler: (event: unknown, ctx: MergeReadyStatusBarContext) => void | Promise<void>,
@@ -60,9 +73,10 @@ export type MergeReadyStatusBarRefreshOptions = {
 export type MergeReadyStatusBarRefreshResult = {
   text: string;
   cached: boolean;
+  observation?: MergeReadyAutoObservation;
 };
 
-export type MergeReadyStatusBarSyncContext = {
+export type MergeReadyStatusBarSyncContext = MergeReadyAutoContext & {
   cwd: string;
   ui?: {
     setStatus?: (key: string, status?: string) => void;
@@ -88,7 +102,7 @@ type MergeReadyStatusBarCacheEntry = {
   ttlMs: number;
 };
 
-type MergeReadyStatusBarAmbientSnapshot = {
+type MergeReadyStatusBarAmbientSnapshot = MergeReadyStatusBarSyncContext & {
   cwd: string;
   hasUI?: boolean;
   setStatus?: (key: string, status?: string) => void;
@@ -113,6 +127,9 @@ type MergeReadyStatusBarRuntime = {
   ownerSeq: number;
   diagnosticsEnabled: boolean;
   getStatus: MergeReadyStatusReader;
+  auto: ReturnType<typeof createMergeReadyAutoRepair> | null;
+  lastStatus: MergeReadyStatus | null;
+  unknown: boolean;
 };
 
 type MergeReadyStatusBarAttentionObservation =
@@ -156,11 +173,11 @@ const STATUS_BAR_TEXT_OVERRIDE_BY_OPEN_ITEM_ID: Partial<Record<MergeReadyOpenIte
 };
 
 let statusBarCache: MergeReadyStatusBarCacheEntry | null = null;
-let statusBarSuspensionCount = 0;
 let statusBarRuntime: MergeReadyStatusBarRuntime = createMergeReadyStatusBarRuntime();
 
 export type MergeReadyStatusBarDependencies = {
   getStatus?: MergeReadyStatusReader;
+  loadConfig?: Parameters<typeof createMergeReadyAutoRepair>[0]['loadConfig'];
 };
 
 export function registerMergeReadyStatusBar(
@@ -173,6 +190,33 @@ export function registerMergeReadyStatusBar(
     statusBarRuntime.junctionEmitter = undefined;
   }
 
+  statusBarRuntime.auto = createMergeReadyAutoRepair({
+    exec: (command, args, options) => pi.exec(command, args, options),
+    ...(pi.sendUserMessage === undefined
+      ? {}
+      : { sendUserMessage: (content) => pi.sendUserMessage!(content) }),
+    ...(dependencies.loadConfig === undefined ? {} : { loadConfig: dependencies.loadConfig }),
+    refresh: async (ctx) => {
+      const result = await refreshMergeReadyStatusBar({
+        exec: createStatusBarExec(pi, ctx as MergeReadyStatusBarContext),
+        ctx: ctx as MergeReadyStatusBarContext,
+        ...(dependencies.getStatus === undefined ? {} : { getStatus: dependencies.getStatus }),
+        force: true,
+        projectTrusted: ctx.isProjectTrusted?.() ?? false,
+      });
+      return result?.observation ?? null;
+    },
+    repaint: repaintMergeReadyStatusBar,
+  });
+
+  pi.on('before_agent_start', (event) => {
+    statusBarRuntime.auto?.beforeStart(event as { messageType?: string; prompt?: string });
+  });
+  pi.on('agent_start', () => statusBarRuntime.auto?.started());
+  pi.on('agent_settled', async (_event, ctx) => {
+    await statusBarRuntime.auto?.settled(ctx);
+  });
+
   pi.on('session_shutdown', async () => {
     const publisher = invalidateMergeReadyStatusBarRuntime();
     await publisher?.shutdown();
@@ -180,7 +224,9 @@ export function registerMergeReadyStatusBar(
 
   pi.on('session_start', async (_event, ctx) => {
     const publisher = invalidateMergeReadyStatusBarRuntime();
+    const generation = statusBarRuntime.generation;
     await publisher?.shutdown();
+    if (generation !== statusBarRuntime.generation) return;
     const projectTrusted = ctx.isProjectTrusted?.() ?? false;
     const mode = resolveMergeReadyStatusBarMode(ctx);
     statusBarRuntime.cmuxPublisher = createMergeReadyCmuxPublisher({
@@ -275,6 +321,8 @@ export function syncMergeReadyStatusBar(
     };
   }
 
+  statusBarRuntime.lastStatus = options.status;
+  statusBarRuntime.unknown = false;
   applyMergeReadyStatusBarText({
     ctx: options.ctx,
     text,
@@ -308,7 +356,12 @@ export function renderMergeReadyStatusBar(status: MergeReadyStatus): string {
   const caption = specialCase?.caption ?? renderStatusBarText(status, badgeId);
   const prPrefix = status.pr ? `#${String(status.pr.number)} ` : '';
 
-  return `${icon} ${prPrefix}${caption}`;
+  const auto =
+    status.target.mode === 'current_branch'
+      ? statusBarRuntime.auto?.presentation(status)
+      : undefined;
+  if (auto?.repairing) return `🟠 ${prPrefix}Repairing · ${auto.reason}`;
+  return `${icon} ${prPrefix}${caption}${auto?.enabled ? ' · Auto' : ''}`;
 }
 
 function renderStatusBarSpecialCase(
@@ -368,29 +421,56 @@ function formatOptionalUnresolvedConversationText(status: MergeReadyStatus): str
   return 'Comments';
 }
 
-export function suspendMergeReadyStatusBar(ctx: MergeReadyStatusBarSyncContext): () => void {
-  statusBarSuspensionCount += 1;
-  renderMergeReadyStatusBarKey(ctx);
-
-  let resumed = false;
-  return () => {
-    if (resumed) {
-      return;
-    }
-
-    resumed = true;
-    statusBarSuspensionCount = Math.max(0, statusBarSuspensionCount - 1);
-  };
+export async function toggleMergeReadyAutoRepair(ctx: MergeReadyStatusBarContext): Promise<void> {
+  const result = statusBarRuntime.auto?.toggle(ctx);
+  if (!result) return;
+  ctx.ui?.notify?.(ctx.ui.theme?.fg('dim', result.text) ?? result.text, 'info');
+  if (result.enabled) {
+    const exec = statusBarRuntime.exec;
+    if (exec)
+      await refreshMergeReadyStatusBar({
+        exec,
+        ctx,
+        force: true,
+        projectTrusted: ctx.isProjectTrusted?.() ?? false,
+      });
+  }
 }
 
-export function isMergeReadyStatusBarSuspended(): boolean {
-  return statusBarSuspensionCount > 0;
+function renderMergeReadyUnknownStatus(): string {
+  const auto = statusBarRuntime.auto?.presentation();
+  if (auto?.repairing && statusBarRuntime.lastStatus)
+    return renderMergeReadyStatusBar(statusBarRuntime.lastStatus);
+  return `${UNKNOWN_STATUS_BAR_TEXT}${auto?.enabled ? ' · Auto' : ''}`;
+}
+
+function repaintMergeReadyStatusBar(): void {
+  const status = statusBarRuntime.lastStatus;
+  const ctx = statusBarRuntime.ctx;
+  if (!ctx) return;
+  const text =
+    statusBarRuntime.unknown || !status
+      ? renderMergeReadyUnknownStatus()
+      : renderMergeReadyStatusBar(status);
+  if (statusBarCache) statusBarCache.text = text;
+  renderMergeReadyStatusBarKey(createMergeReadyStatusBarContext(ctx), text);
+  statusBarRuntime.cmuxPublisher?.enqueue(
+    statusBarRuntime.unknown || !status
+      ? { kind: 'set', value: text }
+      : createMergeReadyCmuxAction(status, text),
+  );
+  emitMergeReadyJunctionUpdate(
+    statusBarRuntime.junctionEmitter,
+    statusBarRuntime.unknown || !status
+      ? createMergeReadyJunctionUnknownUpdate(text)
+      : createMergeReadyJunctionUpdate(status, text),
+  );
 }
 
 export function resetMergeReadyStatusBarCache(): void {
   clearMergeReadyStatusBarTimer();
   statusBarCache = null;
-  statusBarSuspensionCount = 0;
+  statusBarRuntime.auto?.reset();
   statusBarRuntime = createMergeReadyStatusBarRuntime();
 }
 
@@ -418,11 +498,6 @@ function applyMergeReadyStatusBarText(options: {
 }
 
 function renderMergeReadyStatusBarKey(ctx: MergeReadyStatusBarSyncContext, text?: string): void {
-  if (isMergeReadyStatusBarSuspended()) {
-    ctx.ui?.setStatus?.(MERGE_READY_STATUS_BAR_KEY, undefined);
-    return;
-  }
-
   ctx.ui?.setStatus?.(
     MERGE_READY_STATUS_BAR_KEY,
     text === undefined ? undefined : (ctx.ui?.theme?.fg('dim', text) ?? text),
@@ -477,21 +552,42 @@ async function refreshMergeReadyStatusBarInternal(
     return null;
   }
 
+  if (entry.status) statusBarRuntime.lastStatus = entry.status;
+  statusBarRuntime.unknown = entry.status === null;
+  const text = entry.status
+    ? renderMergeReadyStatusBar(entry.status)
+    : renderMergeReadyUnknownStatus();
   applyMergeReadyStatusBarText({
     ctx: options.ctx,
-    text: entry.text,
+    text,
     branchIdentity: entry.branchIdentity,
     now: nowMs,
     ttlMs,
     diagnosticsEnabled,
   });
-  statusBarRuntime.cmuxPublisher?.enqueue(entry.cmuxAction);
+  statusBarRuntime.cmuxPublisher?.enqueue(
+    entry.status ? createMergeReadyCmuxAction(entry.status, text) : { kind: 'set', value: text },
+  );
   observeMergeReadyStatusBarAttention(entry.observation);
-  emitMergeReadyJunctionUpdate(statusBarRuntime.junctionEmitter, entry.junctionUpdate);
+  emitMergeReadyJunctionUpdate(
+    statusBarRuntime.junctionEmitter,
+    entry.status
+      ? createMergeReadyJunctionUpdate(entry.status, text)
+      : createMergeReadyJunctionUnknownUpdate(text),
+  );
+  const observation =
+    entry.status?.target.mode === 'current_branch'
+      ? {
+          status: entry.status,
+          isCurrent: () => isMergeReadyStatusBarOwnershipCurrent(options.ownership),
+        }
+      : undefined;
+  if (observation) statusBarRuntime.auto?.observe(options.ctx, observation);
 
   return {
-    text: entry.text,
+    text,
     cached: false,
+    ...(observation === undefined ? {} : { observation }),
   };
 }
 
@@ -512,11 +608,9 @@ async function loadMergeReadyStatusBarEntry(options: {
   timeout: number;
   diagnosticsEnabled: boolean;
 }): Promise<{
-  text: string;
   branchIdentity: string | null;
-  cmuxAction: ReturnType<typeof createMergeReadyCmuxAction>;
   observation: MergeReadyStatusBarAttentionObservation;
-  junctionUpdate: ReturnType<typeof createMergeReadyJunctionUpdate>;
+  status: MergeReadyStatus | null;
 }> {
   try {
     const status = await options.getStatus({
@@ -525,13 +619,10 @@ async function loadMergeReadyStatusBarEntry(options: {
       timeout: options.timeout,
     });
 
-    const text = renderMergeReadyStatusBar(status);
     return {
-      text,
+      status,
       branchIdentity: resolveAmbientBranchIdentity(status),
-      cmuxAction: createMergeReadyCmuxAction(status, text),
       observation: status.target.mode === 'current_branch' ? { kind: 'attention', status } : null,
-      junctionUpdate: createMergeReadyJunctionUpdate(status, text),
     };
   } catch (error) {
     logMergeReadyStatusBarCaughtError({
@@ -541,11 +632,9 @@ async function loadMergeReadyStatusBarEntry(options: {
       diagnosticsEnabled: options.diagnosticsEnabled,
     });
     return {
-      text: UNKNOWN_STATUS_BAR_TEXT,
+      status: null,
       branchIdentity: null,
-      cmuxAction: { kind: 'set', value: UNKNOWN_STATUS_BAR_TEXT },
       observation: isMergeReadyStatusBarAbortError(error) ? null : { kind: 'unknown' },
-      junctionUpdate: createMergeReadyJunctionUnknownUpdate(UNKNOWN_STATUS_BAR_TEXT),
     };
   }
 }
@@ -757,11 +846,18 @@ function createMergeReadyStatusBarRuntime(): MergeReadyStatusBarRuntime {
     ownerSeq: 0,
     diagnosticsEnabled: false,
     getStatus: getMergeReadyStatus,
+    auto: null,
+    lastStatus: null,
+    unknown: false,
   };
 }
 
 function invalidateMergeReadyStatusBarRuntime(): ReturnType<typeof createMergeReadyCmuxPublisher> {
   const publisher = statusBarRuntime.cmuxPublisher;
+  statusBarRuntime.auto?.reset();
+  statusBarRuntime.lastStatus = null;
+  statusBarRuntime.unknown = false;
+  statusBarCache = null;
   emitMergeReadyJunctionUpdate(
     statusBarRuntime.junctionEmitter,
     createMergeReadyJunctionWithdrawal(),
@@ -789,6 +885,11 @@ function createMergeReadyStatusBarAmbientSnapshot(
 ): MergeReadyStatusBarAmbientSnapshot {
   return {
     cwd: ctx.cwd,
+    ...(ctx.isIdle === undefined ? {} : { isIdle: ctx.isIdle }),
+    ...(ctx.hasPendingMessages === undefined ? {} : { hasPendingMessages: ctx.hasPendingMessages }),
+    ...(ctx.isProjectTrusted === undefined ? {} : { isProjectTrusted: ctx.isProjectTrusted }),
+    ...(ctx.compact === undefined ? {} : { compact: ctx.compact }),
+    ...(ctx.ui?.notify === undefined ? {} : { ui: { notify: ctx.ui.notify.bind(ctx.ui) } }),
     ...('hasUI' in ctx && ctx.hasUI !== undefined ? { hasUI: ctx.hasUI } : {}),
     ...(ctx.ui?.setStatus === undefined ? {} : { setStatus: ctx.ui.setStatus }),
     ...(ctx.ui?.theme === undefined ? {} : { theme: { fg: ctx.ui.theme.fg.bind(ctx.ui.theme) } }),
@@ -892,13 +993,16 @@ function rearmMergeReadyStatusBarTimer(): void {
 function createMergeReadyStatusBarContext(
   snapshot: MergeReadyStatusBarAmbientSnapshot,
 ): MergeReadyStatusBarContext {
+  const { ui: originalUI, ...context } = snapshot;
   return {
+    ...context,
     cwd: snapshot.cwd,
     ...(snapshot.hasUI === undefined ? {} : { hasUI: snapshot.hasUI }),
     ...(snapshot.setStatus === undefined
       ? {}
       : {
           ui: {
+            ...originalUI,
             setStatus: snapshot.setStatus,
             ...(snapshot.theme === undefined ? {} : { theme: snapshot.theme }),
           },

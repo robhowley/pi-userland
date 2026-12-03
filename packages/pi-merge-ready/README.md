@@ -2,7 +2,7 @@
 
 Know if your GitHub pull request is ready to merge, what’s blocking it, and let Pi fix what it can.
 
-`pi-merge-ready` keeps current-branch status visible and inspects full pull request URLs. It can wait on checks and review, then queue one bounded agent repair attempt for failing CI, merge conflicts, or an out-of-date branch.
+`pi-merge-ready` keeps current-branch status visible and inspects full pull request URLs. Optional auto-repair uses the existing status poller to start one bounded agent repair attempt for failing CI, merge conflicts, or an out-of-date branch.
 
 GitHub works out of the box, and custom providers let you add support for any other source-control host through another Pi extension.
 
@@ -21,8 +21,7 @@ The built-in GitHub provider requires `git` and an authenticated GitHub CLI (`gh
 | Check the current branch PR    | `/merge-ready`                                                    |
 | Check another PR               | `/merge-ready --url https://github.com/OWNER/REPO/pull/64`        |
 | Return machine-readable status | `/merge-ready --url https://github.com/OWNER/REPO/pull/64 --json` |
-| Wait and repair when possible  | `/merge-ready watch`                                              |
-| Watch another PR               | `/merge-ready watch --url https://github.com/OWNER/REPO/pull/64`  |
+| Toggle current-branch auto-repair | `/merge-ready auto` |
 
 The command lists everything that needs action, waiting, or verification. If the package cannot tell whether a PR is blocked, it reports an ambiguous status instead of reporting the PR as ready.
 
@@ -73,7 +72,7 @@ When Pi's event bus is available, Merge Ready publishes current-branch status to
 }
 ```
 
-The item status reuses the status-bar rendering. URL-targeted command/watch results and direct tool calls do not publish a view. Ambient failures replace the view with generic Unknown; command/watch failures retain the latest view. Session reset and shutdown withdraw it with `items: []`. Junction is optional, and emitter failures do not change Merge Ready behavior.
+The item status reuses the status-bar rendering. URL-targeted command results and direct tool calls do not publish a view. Ambient failures replace the view with Unknown; command failures retain the latest view. Auto/Repairing indicators use the same rendering as the footer and cmux pill. Session reset and shutdown withdraw it with `items: []`. Junction is optional, and emitter failures do not change Merge Ready behavior.
 
 ### cmux notifications
 
@@ -120,35 +119,32 @@ Full pull request URLs are accepted. GitHub URLs remain supported by default. De
 
 ## Keep a PR moving
 
-Start a foreground watcher for the current branch or one full PR URL:
+Toggle auto-repair for the current branch PR:
 
 ```bash
-/merge-ready watch
-/merge-ready watch --url https://github.com/OWNER/REPO/pull/64
-/merge-ready watch --url https://github.com/OWNER/REPO/pull/64 --interval 30
+/merge-ready auto
 ```
 
-In the TUI, press `Ctrl-Shift-S` to stop it. In a headless SDK session, abort or dispose the backing session.
+Auto-repair starts off in each session and is not saved in settings. Each toggle shows a dim confirmation. It requires interactive status polling; print/JSON sessions do not enable background repair.
 
-- **Repair once:** queue one bounded agent repair attempt for `branch_out_of_date`, `merge_conflicts`, or `ci_failing`.
-- **Keep polling:** wait on `ci_running`, `review_pending`, or an open PR with no blockers.
-- **Stop and report:** stop for `ci_missing` alone, `changes_requested`, `unresolved_conversations`, `merge_blocked`, `draft`, `status_ambiguous`, `no_pull_request`, or a closed or merged PR.
+- **Repair once:** make one bounded attempt for all eligible `branch_out_of_date`, `merge_conflicts`, and `ci_failing` items together, preserving other blockers' vetoes.
+- **Keep monitoring:** running checks, pending review and ready PRs stay monitored. Unknown, missing or external-only blockers do not authorize repair.
+- **Defer while busy:** repair starts only when Pi is idle with no pending messages. A fresh status check after preparation confirms the target and blockers before dispatch.
+- **Disable automatically:** target changes, merged/closed PRs, dirty or unreadable worktrees, and repeated actionable failures disable auto with a reason.
 
-Missing required reports are named in `ci_missing.details`. They do not prove work is scheduled and never authorize repairs, reruns, or workflow/rule/token changes. Missing names remain visible when failing or running checks take display priority:
+The existing poller continues whether auto is on or off. Enabling forces a fresh check. Footer, cmux and Junction show the same mode:
 
-| Check evidence    | State     | Badge                  | Watch behavior                                |
-| ----------------- | --------- | ---------------------- | --------------------------------------------- |
-| Missing only      | `blocked` | 📭 Checks not reported | Stop and report                               |
-| Running + missing | `pending` | ⏳ Checks running      | Continue polling; no missing-triggered repair |
-| Failing + missing | `blocked` | ❌ Checks failing      | Existing failing-check repair only            |
+```text
+⏳ #64 Checks running · Auto
+🟠 #64 Repairing · CI
+✅ #64 Ready · Auto
+```
 
-Other blockers keep their existing behavior and priority.
+Turning auto off prevents future repair dispatches without interrupting an active turn or stopping polling. Off/on cannot overlap an outstanding repair. Escape keeps its normal interruption behavior.
 
-Current-branch repairs use the current checkout. They refuse to start with a dirty worktree.
+Repairs use the current checkout and refuse dirty worktrees. Matching global and trusted-project `repairGuidance` is included in the handoff. One attempt is allowed per normalized actionable signature; manual off/on does not reset history. A confirmed ready/waiting transition with no actionable blockers permits later recurrence. Unknown status does not reset attempts or authorize success compaction.
 
-The handoff instructs the repair agent to use an isolated worktree for the PR head repository and branch and not mutate the current checkout.
-
-After attempting a blocker, the watcher does not retry it until the status changes or the watcher is restarted. Matching `repairGuidance` from settings is included in the repair handoff.
+Missing required reports are named in `ci_missing.details`. Missing-only does not authorize repairs, reruns, or workflow/rule/token changes. Running plus missing stays pending; failing plus missing authorizes only the actual failure. Exact-URL inspection remains available, but auto-repair never targets an arbitrary URL.
 
 ## Agent integration
 
@@ -232,13 +228,13 @@ Configure the package in Pi's `settings.json`:
 
 | Option                       | Default | Description                                                                       |
 | ---------------------------- | ------- | --------------------------------------------------------------------------------- |
-| `autoCompactRepair`          | `true`  | Compact the conversation after a successful repair turn before polling resumes.   |
+| `autoCompactRepair`          | `true`  | Compact after confirmed repair recovery; status polling continues.   |
 | `cacheTTLSeconds`            | `60`    | Cache the current-branch status bar result for this many seconds.                 |
 | `enableStatusBarDiagnostics` | `false` | Write status refresh diagnostics as JSONL.                                        |
 | `cmux.enabled`               | `true`  | Publish status and notifications when Pi runs in a cmux TUI workspace outside CI. |
 | `repairGuidance`             | `{}`    | Add blocker-specific instructions to repair handoffs.                             |
 
-`repairGuidance` accepts only `branch_out_of_date`, `merge_conflicts`, and `ci_failing`. Current-branch repairs combine global and trusted-project guidance. URL-targeted repairs use global guidance only.
+`repairGuidance` accepts only `branch_out_of_date`, `merge_conflicts`, and `ci_failing`. Automatic current-branch repairs combine global and trusted-project guidance.
 
 When diagnostics are enabled, Pi writes `~/.pi/merge-ready/status-bar-debug.jsonl`. `PI_MERGE_READY_DEBUG_DIR` overrides the directory for the current process.
 
@@ -345,17 +341,6 @@ Issue messages add supporting details to `status_ambiguous`; they do not hide a 
 - Open results require signals. Closed and merged results may omit them.
 - Fields that `pi-merge-ready` consumes are strictly validated: matches, PR identity and lifecycle, signals, evidence, and issues. Unrelated extra fields are ignored.
 - Matcher exceptions, malformed matches or results, read failures, and timeouts fail explicitly.
-
-### Experimental watch UI
-
-The local watch UI can run several exact GitHub pull request URL watches:
-
-```bash
-/merge-ready watch-ui
-/merge-ready watch-ui stop
-```
-
-After a successful launch, it opens a browser when possible and reports a token-gated localhost URL. It supports stop, restart, remove, and read-only transcript inspection. If its supervisor restarts, previously active watches appear as stale rather than ready.
 
 ### Target and lifecycle details
 
