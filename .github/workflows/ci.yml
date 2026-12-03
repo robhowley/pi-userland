@@ -38,12 +38,6 @@ jobs:
               - 'packages/pi-remembrancer/**'
             junction:
               - 'packages/pi-cmux-junction/**'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/junction-native.yml'
-              - 'package.json'
-              - 'pnpm-lock.yaml'
-              - 'pnpm-workspace.yaml'
-              - 'tsconfig.base.json'
 
   junction-native:
     needs: changes
