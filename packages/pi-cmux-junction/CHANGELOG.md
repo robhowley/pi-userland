@@ -1,14 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Features
-
-- Publish every producer item as a separate native cmux status, isolated by source and producer/item keys, without an opt-in. `disableStatus` remains lifecycle-only.
-- Accept status-only producer items by normalizing an absent title to status; explicit invalid titles still leave the previous view unchanged.
-- Retry failed producer output and clear this process's tracked keys on live removal and bounded ordinary shutdown. Ownership is in memory only; abrupt process loss can leave statuses, with no startup recovery.
-- Keep other extensions' keys untouched, including Merge Ready's independent output, which can result in duplicate Merge Ready display.
-
 ## [0.5.0](https://github.com/robhowley/pi-userland/compare/pi-cmux-junction-v0.4.1...pi-cmux-junction-v0.5.0) (2026-10-07)
 
 
