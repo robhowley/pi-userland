@@ -97,34 +97,85 @@ test('Junction recovery refuses missing artifacts and validates the replaced bin
   );
 });
 
-test('CI selects the Junction matrix only for its package, workflows and shared inputs', () => {
+test('CI selects each native matrix only for its own package', () => {
   const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const changes = workflow.match(/^  changes:\n[\s\S]*?(?=^  junction-native:)/m)[0];
-  assert.match(changes, /junction: \$\{\{ steps\.paths\.outputs\.junction \}\}/);
-  const filter = changes.match(/^            junction:\n([\s\S]*)/m)[1];
-  const patterns = [...filter.matchAll(/^              - '([^']+)'/gm)].map((match) => match[1]);
-  for (const [file, expected] of [
-    ['packages/pi-cmux-junction/native/src/main.rs', true],
-    ['packages/pi-cmux-junction/native/Cargo.lock', true],
-    ['packages/pi-cmux-junction/extensions/cmux-junction/index.ts', true],
-    ['packages/pi-cmux-junction/__tests__/native-runtime.test.ts', true],
-    ['packages/pi-cmux-junction/scripts/build-native.mjs', true],
-    ['.github/workflows/ci.yml', true],
-    ['.github/workflows/junction-native.yml', true],
-    ['package.json', true],
-    ['pnpm-lock.yaml', true],
-    ['pnpm-workspace.yaml', true],
-    ['tsconfig.base.json', true],
-    ['README.md', false],
-    ['packages/pi-structured-return/native/src/main.rs', false],
-    ['packages/pi-remembrancer/package.json', false],
-    ['.github/workflows/pr-title-check.yml', false],
-  ]) {
-    assert.equal(patterns.some((pattern) => path.matchesGlob(file, pattern)), expected, file);
+  const filters = [
+    [
+      'native',
+      'pi-structured-return',
+      'structured-return-native',
+      [
+        'native/src/main.rs',
+        'native/Cargo.lock',
+        'extensions/structured-return/index.ts',
+        '__tests__/native-protocol.test.ts',
+      ],
+    ],
+    [
+      'remembrancer',
+      'pi-remembrancer',
+      'remembrancer-native',
+      [
+        'native/session-reader/src/lib.rs',
+        'native/session-reader/Cargo.lock',
+        'extensions/remembrancer/index.ts',
+        '__tests__/native-reader.test.ts',
+      ],
+    ],
+    [
+      'junction',
+      'pi-cmux-junction',
+      'junction-native',
+      [
+        'native/src/main.rs',
+        'native/Cargo.lock',
+        'extensions/cmux-junction/index.ts',
+        '__tests__/native-coordinator.test.ts',
+      ],
+    ],
+  ];
+  for (const [output, component, job, examples] of filters) {
+    assert.ok(changes.includes(`${output}: \${{ steps.paths.outputs.${output} }}`));
+    const filter = changes.match(
+      new RegExp(`^            ${output}:\\n((?:              - '[^']+'\\n)+)`, 'm'),
+    )[1];
+    const patterns = [...filter.matchAll(/^              - '([^']+)'/gm)].map((match) => match[1]);
+    const packagePath = `packages/${component}`;
+    for (const [files, expected] of [
+      ...['package.json', 'scripts/build-native.mjs', ...examples].map((file) => [
+        [`${packagePath}/${file}`],
+        true,
+      ]),
+      ...[
+        'package.json',
+        'pnpm-lock.yaml',
+        'pnpm-workspace.yaml',
+        'tsconfig.base.json',
+        'README.md',
+        '.github/workflows/ci.yml',
+        '.github/workflows/junction-native.yml',
+        '.github/workflows/structured-return-native.yml',
+        '.github/workflows/remembrancer-native.yml',
+        '.github/workflows/pr-title-check.yml',
+        'packages/pi-merge-ready/extensions/merge-ready/index.ts',
+        ...filters
+          .filter(([, other]) => other !== component)
+          .map(([, other]) => `packages/${other}/package.json`),
+      ].map((file) => [[file], false]),
+      [['packages/pi-merge-ready/extensions/merge-ready/index.ts', 'pnpm-lock.yaml'], false],
+    ]) {
+      assert.equal(
+        files.some((file) => patterns.some((pattern) => path.matchesGlob(file, pattern))),
+        expected,
+        `${output}: ${files.join(', ')}`,
+      );
+    }
+    assert.deepEqual(patterns, [`${packagePath}/**`]);
+    const invocation = workflow.match(new RegExp(`^  ${job}:\\n[\\s\\S]*?(?=^  [a-z-]+:)`, 'm'))[0];
+    assert.ok(invocation.includes(`needs: changes\n    if: needs.changes.outputs.${output} == 'true'`));
+    assert.ok(invocation.includes(`uses: ./.github/workflows/${job}.yml`));
   }
-  const junction = workflow.match(/^  junction-native:\n[\s\S]*?(?=^  structured-return-native:)/m)[0];
-  assert.match(junction, /needs: changes\n    if: needs\.changes\.outputs\.junction == 'true'/);
-  assert.match(junction, /uses: \.\/\.github\/workflows\/junction-native\.yml/);
 });
 
 test('CI accepts intentionally skipped matrices but fails any selected matrix without success', () => {
