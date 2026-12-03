@@ -5,91 +5,14 @@ import {
   buildConversationsPayload,
   buildPullRequestPayload,
   createConversationsSuccessCall,
-  createFakeExec as createFixtureExec,
+  createFakeExec,
+  createNoRequiredCheckPolicyCall,
   createPullRequestViewFailureCall,
   createPullRequestViewSuccessCall,
   createRequiredChecksCall,
   PR_62_NO_REQUIRED_CHECKS_RESULT,
   PR_62_RUNNING_ROLLUP,
 } from './test-fixtures.js';
-
-function createFakeExec(calls: Parameters<typeof createFixtureExec>[0], noRequirements = false) {
-  const fake = createFixtureExec(
-    calls.map((call) => {
-      if (call.args[0] !== 'pr' || call.args[1] !== 'view') return call;
-      const args = [...call.args];
-      if (!args.at(-1)?.split(',').includes('headRefOid')) {
-        args[args.length - 1] += ',headRefOid';
-      }
-      const stdout = call.result?.stdout;
-      return {
-        ...call,
-        args,
-        ...(stdout
-          ? {
-              result: {
-                ...call.result,
-                stdout: JSON.stringify({
-                  ...JSON.parse(stdout),
-                  headRefOid: 'a'.repeat(40),
-                }),
-              },
-            }
-          : {}),
-      };
-    }),
-  );
-  let absenceCalls = 0;
-  return {
-    exec: (async (command, args, options) => {
-      if (
-        noRequirements &&
-        args.some((arg) => arg.includes('query=') && arg.includes('MergeReadyRequiredCheckAbsence'))
-      ) {
-        absenceCalls += 1;
-        return {
-          stdout: JSON.stringify({
-            data: {
-              repository: {
-                pullRequest: {
-                  id: 'pr-42',
-                  number: args.includes('number=62') ? 62 : 42,
-                  state: 'OPEN',
-                  headRefOid: 'a'.repeat(40),
-                  baseRefOid: 'b'.repeat(40),
-                  baseRefName: 'main',
-                  headRefName: args.includes('number=62')
-                    ? 'fix/okf-search-native-integer-stale-epoch'
-                    : 'feat/merge-ready',
-                  commits: {
-                    nodes: [{ commit: { oid: 'a'.repeat(40), statusCheckRollup: null } }],
-                  },
-                  potentialMergeCommit: { oid: 'c'.repeat(40), statusCheckRollup: null },
-                  baseRef: {
-                    id: 'ref-main',
-                    name: 'main',
-                    target: { oid: 'b'.repeat(40) },
-                    branchProtectionRule: null,
-                    rules: {
-                      nodes: [],
-                      totalCount: 0,
-                      pageInfo: { hasNextPage: false, endCursor: null },
-                    },
-                  },
-                },
-              },
-            },
-          }),
-        };
-      }
-      return fake.exec(command, args, options);
-    }) satisfies typeof fake.exec,
-    assertDone() {
-      fake.assertDone();
-      expect(absenceCalls).toBe(noRequirements ? 1 : 0);
-    },
-  };
-}
 
 const TARGET = {
   url: 'https://github.com/shopify/pi/pull/64',
@@ -178,32 +101,30 @@ describe('merge-ready GitHub provider', () => {
   });
 
   it('ignores failed and unknown optional rollup checks when no required checks exist', async () => {
-    const { exec, assertDone } = createFakeExec(
-      [
-        createPullRequestViewSuccessCall(
-          buildPullRequestPayload({
-            mergeStateStatus: 'UNSTABLE',
-            statusCheckRollup: [
-              {
-                workflowName: 'optional',
-                name: 'preview',
-                status: 'COMPLETED',
-                conclusion: 'FAILURE',
-              },
-              {
-                workflowName: 'optional',
-                name: 'experimental',
-                status: 'COMPLETED',
-                conclusion: 'FUTURE_CONCLUSION',
-              },
-            ],
-          }),
-          { timeout: 20_000, requiredChecksResult: PR_62_NO_REQUIRED_CHECKS_RESULT },
-        ),
-        createConversationsSuccessCall(buildConversationsPayload(), { timeout: 20_000 }),
-      ],
-      true,
-    );
+    const { exec, assertDone } = createFakeExec([
+      createPullRequestViewSuccessCall(
+        buildPullRequestPayload({
+          mergeStateStatus: 'UNSTABLE',
+          statusCheckRollup: [
+            {
+              workflowName: 'optional',
+              name: 'preview',
+              status: 'COMPLETED',
+              conclusion: 'FAILURE',
+            },
+            {
+              workflowName: 'optional',
+              name: 'experimental',
+              status: 'COMPLETED',
+              conclusion: 'FUTURE_CONCLUSION',
+            },
+          ],
+        }),
+        { timeout: 20_000, requiredChecksResult: PR_62_NO_REQUIRED_CHECKS_RESULT },
+      ),
+      createNoRequiredCheckPolicyCall({ reportNames: [] }),
+      createConversationsSuccessCall(buildConversationsPayload(), { timeout: 20_000 }),
+    ]);
 
     const result = await createGitHubProvider(exec).read(AMBIENT);
     assertDone();
@@ -218,28 +139,30 @@ describe('merge-ready GitHub provider', () => {
   });
 
   it('uses running rollup rows when PR 62 has no required checks', async () => {
-    const { exec, assertDone } = createFakeExec(
-      [
-        createPullRequestViewSuccessCall(
-          buildPullRequestPayload({
-            number: 62,
-            title: 'Fix stale integer epoch handling',
-            url: 'https://github.com/robhowley/pi-userland/pull/62',
-            headRefName: 'fix/okf-search-native-integer-stale-epoch',
-            statusCheckRollup: PR_62_RUNNING_ROLLUP,
-          }),
-          {
-            timeout: 20_000,
-            requiredChecksResult: PR_62_NO_REQUIRED_CHECKS_RESULT,
-          },
-        ),
-        createConversationsSuccessCall(buildConversationsPayload(), {
-          timeout: 20_000,
-          pullRequestNumber: 62,
+    const { exec, assertDone } = createFakeExec([
+      createPullRequestViewSuccessCall(
+        buildPullRequestPayload({
+          number: 62,
+          title: 'Fix stale integer epoch handling',
+          url: 'https://github.com/robhowley/pi-userland/pull/62',
+          headRefName: 'fix/okf-search-native-integer-stale-epoch',
+          statusCheckRollup: PR_62_RUNNING_ROLLUP,
         }),
-      ],
-      true,
-    );
+        {
+          timeout: 20_000,
+          requiredChecksResult: PR_62_NO_REQUIRED_CHECKS_RESULT,
+        },
+      ),
+      createNoRequiredCheckPolicyCall({
+        pullRequestNumber: 62,
+        headRefName: 'fix/okf-search-native-integer-stale-epoch',
+        reportNames: [],
+      }),
+      createConversationsSuccessCall(buildConversationsPayload(), {
+        timeout: 20_000,
+        pullRequestNumber: 62,
+      }),
+    ]);
 
     const result = await createGitHubProvider(exec).read(AMBIENT);
     assertDone();

@@ -6,7 +6,15 @@ import {
   selectMergeReadyBadgeId,
 } from '../../extensions/merge-ready/status.js';
 import type { MergeReadyExec, MergeReadyExecResult } from '../../extensions/merge-ready/git.js';
-import { buildConversationsPayload, buildPullRequestPayload } from './test-fixtures.js';
+import {
+  buildConversationsPayload,
+  buildPullRequestPayload,
+  createConversationsSuccessCall,
+  createFakeExec,
+  createPullRequestViewSuccessCall,
+  createRequiredChecksCall,
+  type ExpectedExecCall,
+} from './test-fixtures.js';
 
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
@@ -200,60 +208,83 @@ describe('GitHub required-check raw-name absence', () => {
     });
   });
 
-  it('finishes rules and both report connections with pinned identities and cursors', async () => {
-    const first = payload();
-    first.data.repository.pullRequest.baseRef.rules = connection(
-      [rule(['package-tests'])],
-      true,
-      2,
-      'rule-cursor',
-    );
-    first.data.repository.pullRequest.commits.nodes = [
-      {
-        commit: {
-          oid: HEAD,
-          statusCheckRollup: {
-            contexts: connection([rawCheck('package-tests')], true, 2, 'head-cursor'),
+  it.each(['head', 'merge'])(
+    'finishes rules and both report connections with a required name only on the later %s page',
+    async (location) => {
+      const first = payload();
+      first.data.repository.pullRequest.baseRef.rules = connection(
+        [rule(['package-tests', 'later-report'])],
+        true,
+        2,
+        'rule-cursor',
+      );
+      first.data.repository.pullRequest.commits.nodes = [
+        {
+          commit: {
+            oid: HEAD,
+            statusCheckRollup: {
+              contexts: connection([rawCheck('package-tests')], true, 2, 'head-cursor'),
+            },
           },
         },
-      },
-    ];
-    first.data.repository.pullRequest.potentialMergeCommit = {
-      oid: MERGE,
-      statusCheckRollup: {
-        contexts: connection([rawStatus('package-tests')], true, 2, 'merge-cursor'),
-      },
-    };
-    const second = payload();
-    second.data.repository.pullRequest.baseRef.rules = connection(
-      [{ ...rule(['missing']), id: 'rule-2' }],
-      false,
-      2,
-      'rule-end',
-    );
-    second.data.repository.pullRequest.commits.nodes = [
-      {
-        commit: {
-          oid: HEAD,
-          statusCheckRollup: { contexts: connection([rawCheck('optional')], false, 2, 'head-end') },
+      ];
+      first.data.repository.pullRequest.potentialMergeCommit = {
+        oid: MERGE,
+        statusCheckRollup: {
+          contexts: connection([rawStatus('package-tests')], true, 2, 'merge-cursor'),
         },
-      },
-    ];
-    second.data.repository.pullRequest.potentialMergeCommit = {
-      oid: MERGE,
-      statusCheckRollup: { contexts: connection([rawStatus('optional')], false, 2, 'merge-end') },
-    };
-    const { result, exec } = await collect([response(first), response(second)]);
-    expect(result).toMatchObject({ kind: 'known', missing: [{ name: 'missing' }] });
-    expect(exec).toHaveBeenCalledTimes(2);
-    expect(exec.mock.calls[1]?.[1]).toEqual(
-      expect.arrayContaining([
-        'headAfter=head-cursor',
-        'mergeAfter=merge-cursor',
-        'rulesAfter=rule-cursor',
-      ]),
-    );
-  });
+      };
+      const second = payload();
+      second.data.repository.pullRequest.baseRef.rules = connection(
+        [{ ...rule(['missing']), id: 'rule-2' }],
+        false,
+        2,
+        'rule-end',
+      );
+      second.data.repository.pullRequest.commits.nodes = [
+        {
+          commit: {
+            oid: HEAD,
+            statusCheckRollup: {
+              contexts: connection(
+                [rawCheck(location === 'head' ? 'later-report' : 'optional')],
+                false,
+                2,
+                'head-end',
+              ),
+            },
+          },
+        },
+      ];
+      second.data.repository.pullRequest.potentialMergeCommit = {
+        oid: MERGE,
+        statusCheckRollup: {
+          contexts: connection(
+            [rawStatus(location === 'merge' ? 'later-report' : 'optional')],
+            false,
+            2,
+            'merge-end',
+          ),
+        },
+      };
+      const { result, exec } = await collect([response(first), response(second)]);
+      expect(result).toMatchObject({
+        kind: 'known',
+        requirements: [{ name: 'package-tests' }, { name: 'later-report' }, { name: 'missing' }],
+        missing: [{ name: 'missing' }],
+      });
+      if (result.kind === 'known')
+        expect(result.missing.map(({ name }) => name)).not.toContain('later-report');
+      expect(exec).toHaveBeenCalledTimes(2);
+      expect(exec.mock.calls[1]?.[1]).toEqual(
+        expect.arrayContaining([
+          'headAfter=head-cursor',
+          'mergeAfter=merge-cursor',
+          'rulesAfter=rule-cursor',
+        ]),
+      );
+    },
+  );
 
   it.each([
     [
@@ -413,39 +444,53 @@ async function providerFixture(
     evidence?: unknown;
     rollup?: unknown[];
     prOverrides?: Record<string, unknown>;
+    expectAbsence?: boolean;
   } = {},
 ) {
-  const exec = vi.fn<MergeReadyExec>().mockImplementation(async (_command, args) => {
-    if (args[0] === 'pr' && args[1] === 'view')
-      return response(
-        buildPullRequestPayload({
-          headRefOid: HEAD,
-          mergeStateStatus: 'BLOCKED',
-          statusCheckRollup: options.rollup ?? [],
-          ...options.prOverrides,
-        }),
-      );
-    if (args[0] === 'pr' && args[1] === 'checks')
-      return (
-        options.requiredResult ?? {
-          stdout: JSON.stringify(options.requiredRows ?? []),
-        }
-      );
-    if (
-      args.some((arg) => arg.includes('query=') && arg.includes('MergeReadyRequiredCheckAbsence'))
-    )
-      return response(options.evidence ?? payload());
-    if (args.some((arg) => arg.includes('query=') && arg.includes('MergeReadyReviewThreads')))
-      return response(buildConversationsPayload());
-    throw new Error(`Unexpected command ${args.join(' ')}`);
-  });
-  const result = await createGitHubProvider(exec).read({
+  const expectedCalls: ExpectedExecCall[] = [
+    createPullRequestViewSuccessCall(
+      buildPullRequestPayload({
+        headRefOid: HEAD,
+        mergeStateStatus: 'BLOCKED',
+        statusCheckRollup: options.rollup ?? [],
+        ...options.prOverrides,
+      }),
+      { timeout: 5_000 },
+    ),
+    createRequiredChecksCall(options.requiredResult ?? response(options.requiredRows ?? []), {
+      timeout: 5_000,
+    }),
+  ];
+  if (options.expectAbsence !== false)
+    expectedCalls.push({
+      command: 'gh',
+      args: [
+        'api',
+        'graphql',
+        '-f',
+        expect.stringContaining('query=query MergeReadyRequiredCheckAbsence('),
+        '-F',
+        'owner=robhowley',
+        '-F',
+        'name=pi-userland',
+        '-F',
+        'number=42',
+      ],
+      cwd: '/repo',
+      result: response(options.evidence ?? payload()),
+    });
+  expectedCalls.push(
+    createConversationsSuccessCall(buildConversationsPayload(), { timeout: 5_000 }),
+  );
+  const fake = createFakeExec(expectedCalls);
+  const result = await createGitHubProvider(fake.exec).read({
     mode: 'ambient',
     remote: { name: 'origin', url: 'git@github.com:robhowley/pi-userland.git' },
     repository: { owner: 'robhowley', repo: 'pi-userland' },
     cwd: '/repo',
     timeoutMs: 5_000,
   });
+  fake.assertDone();
   if (result.kind !== 'found' || result.signals === undefined)
     throw new Error('Expected provider facts');
   const status = createMergeReadyStatus({
@@ -454,7 +499,7 @@ async function providerFixture(
     signals: result.signals,
     forceStatusAmbiguous: Boolean(result.issues?.length),
   });
-  return { result: { ...result, signals: result.signals }, status, exec };
+  return { result: { ...result, signals: result.signals }, status, calls: fake.getCalls() };
 }
 
 describe('GitHub collector to merge-ready status', () => {
@@ -469,7 +514,7 @@ describe('GitHub collector to merge-ready status', () => {
   ])(
     'turns historical zero-report input into four named missing items without CLI ambiguity',
     async (requiredResult) => {
-      const { result, status, exec } = await providerFixture({ requiredResult });
+      const { result, status, calls } = await providerFixture({ requiredResult });
       expect(result.signals.checks).toBe('missing');
       expect(result.issues).toBeUndefined();
       expect(result.signals.checkDetails?.missing).toEqual(
@@ -482,7 +527,7 @@ describe('GitHub collector to merge-ready status', () => {
       expect(status.openItems[0]?.details).toEqual(
         REQUIREMENTS.map((label) => ({ label, status: 'missing' })),
       );
-      expect(exec).toHaveBeenCalledTimes(4);
+      expect(calls).toHaveLength(4);
     },
   );
 
@@ -669,11 +714,12 @@ describe('GitHub collector to merge-ready status', () => {
   });
 
   it('leaves the ordinary healthy path alone', async () => {
-    const { result, exec } = await providerFixture({
+    const { result, calls } = await providerFixture({
       requiredRows: [{ name: 'package-tests', bucket: 'pass' }],
       prOverrides: { mergeStateStatus: 'CLEAN' },
+      expectAbsence: false,
     });
     expect(result.signals.checks).toBe('passing');
-    expect(exec).toHaveBeenCalledTimes(3);
+    expect(calls).toHaveLength(3);
   });
 });
