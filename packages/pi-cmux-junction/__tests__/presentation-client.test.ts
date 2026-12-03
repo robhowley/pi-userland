@@ -18,10 +18,7 @@ import {
   createPresentationRejection,
   PRESENTATION_PROTOCOL,
 } from '../extensions/cmux-junction/presentation-protocol.mjs';
-import {
-  createProducerViewStore,
-  type ProducerViewStore,
-} from '../extensions/cmux-junction/producer-view.js';
+import { createStatusStore, type StatusStore } from '../extensions/cmux-junction/producer-view.js';
 
 const target = {
   socketPath: '/tmp/cmux hostile socket.sock',
@@ -38,10 +35,10 @@ const temporary: string[] = [];
 
 function update(status: string) {
   return {
-    producer: { key: 'pi-session-hygiene', label: 'Session Hygiene' },
-    items: [
-      { key: 'session-hygiene', title: 'Session health', status },
-      { key: 'session-hygiene-cache', title: 'Cache', status: 'cache 80%' },
+    producer: 'health',
+    statuses: [
+      { key: 'health', value: status },
+      { key: 'cache', value: 'cache 80%' },
     ],
   };
 }
@@ -108,7 +105,7 @@ class MockSocket extends EventEmitter {
 }
 
 function client(
-  store: ProducerViewStore,
+  store: StatusStore,
   socket: MockSocket | (() => MockSocket),
   overrides: Record<string, unknown> = {},
 ) {
@@ -136,7 +133,7 @@ afterEach(async () => {
 describe('presentation send pump', () => {
   it('subscribes before reading and sends the meaningful empty initial snapshot', async () => {
     const calls: string[] = [];
-    const store: ProducerViewStore = {
+    const store: StatusStore = {
       clear: () => undefined,
       accept: () => ({ accepted: true, action: 'none' }),
       subscribe: () => {
@@ -165,7 +162,7 @@ describe('presentation send pump', () => {
       connectionId: 'connection-a',
       sourceGeneration: null,
       revision: 0,
-      views: [],
+      snapshots: [],
     });
     expect(socket.messages[0]).not.toHaveProperty('sentAt');
     await value.goodbye();
@@ -176,21 +173,21 @@ describe('presentation send pump', () => {
   });
 
   it('transports producer withdrawal as a complete empty replacement snapshot', async () => {
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     store.accept(update('🟢 ctx ok'));
     const socket = new MockSocket();
     const value = client(store, socket);
     await waitForMessages(socket, 1);
-    expect(socket.messages[0]!['views']).toHaveLength(1);
+    expect(socket.messages[0]!['snapshots']).toHaveLength(1);
 
-    store.accept({ ...update('🟢 ctx ok'), items: [] });
+    store.accept({ ...update('🟢 ctx ok'), statuses: [] });
     await waitForMessages(socket, 2);
-    expect(socket.messages[1]).toMatchObject({ kind: 'snapshot', revision: 1, views: [] });
+    expect(socket.messages[1]).toMatchObject({ kind: 'snapshot', revision: 1, snapshots: [] });
     await value.goodbye();
   });
 
   it('keeps one in-flight send and coalesces delayed-ACK updates to the latest snapshot', async () => {
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     const socket = new MockSocket(false);
     const value = client(store, socket);
     await waitForMessages(socket, 1);
@@ -200,7 +197,7 @@ describe('presentation send pump', () => {
     expect(socket.messages).toHaveLength(1);
     socket.acknowledgeLatest();
     await waitForMessages(socket, 2);
-    expect(socket.messages[1]!['views'][0].items[0].status).toBe('🔴 ctx compact');
+    expect(socket.messages[1]!['snapshots'][0].statuses[0].value).toBe('🔴 ctx compact');
     expect(socket.messages.map((message) => message['revision'])).toEqual([0, 1]);
     socket.acknowledgeLatest();
     const goodbye = value.goodbye();
@@ -211,7 +208,7 @@ describe('presentation send pump', () => {
 
   it('keeps a rejected latest snapshot dirty and retries only on the next heartbeat', async () => {
     vi.useFakeTimers();
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     const socket = new MockSocket(false);
     const value = client(store, socket);
     await vi.advanceTimersByTimeAsync(0);
@@ -237,7 +234,7 @@ describe('presentation send pump', () => {
   });
 
   it('parses split and coalesced replies and disconnects after three malformed replies', async () => {
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     const first = new MockSocket(false);
     const replacement = new MockSocket(false);
     const sockets = [first, replacement];
@@ -261,7 +258,7 @@ describe('presentation send pump', () => {
   });
 
   it('reconnects with the stable connection ID and replays only the latest full snapshot', async () => {
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     store.accept(update('🟡 ctx watch'));
     const first = new MockSocket();
     const replacement = new MockSocket();
@@ -278,7 +275,7 @@ describe('presentation send pump', () => {
       sourceGeneration: 7,
       revision: 2,
     });
-    expect(replacement.messages[0]!['views'][0].items[0].status).toBe('🔴 ctx compact');
+    expect(replacement.messages[0]!['snapshots'][0].statuses[0].value).toBe('🔴 ctx compact');
 
     first.emit('data', `${JSON.stringify(createPresentationAck(first.messages[0], 99))}\n`);
     first.emit('close');
@@ -288,7 +285,7 @@ describe('presentation send pump', () => {
   });
 
   it('sends a dirty snapshot before one fenced goodbye during shutdown', async () => {
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     const socket = new MockSocket(false);
     const value = client(store, socket);
     await waitForMessages(socket, 1);
@@ -305,17 +302,330 @@ describe('presentation send pump', () => {
       sourceGeneration: 7,
       revision: 2,
     });
-    expect(socket.messages[2]).not.toHaveProperty('views');
+    expect(socket.messages[2]).not.toHaveProperty('snapshots');
     socket.acknowledgeLatest();
     await expect(goodbye).resolves.toBe(true);
     expect(socket.destroyed).toBe(true);
   });
 });
 
+describe('notification admission pump', () => {
+  it('discards startup requests when delivery is unavailable instead of carrying them into recovery', async () => {
+    vi.useFakeTimers();
+    let available = false;
+    const store = createStatusStore();
+    const socket = new MockSocket();
+    const value = client(store, socket, {
+      preparePaths: async () => {
+        if (!available) throw new Error('unavailable');
+      },
+    });
+    value.notify({ producer: 'p', title: 'unavailable, never replay' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.messages).toEqual([]);
+    available = true;
+    store.accept(update('recovery'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(socket.messages.map((message) => message['kind'])).toEqual(['snapshot']);
+    const goodbye = value.goodbye();
+    await vi.advanceTimersByTimeAsync(0);
+    await goodbye;
+  });
+  it('holds a transient FIFO during ACKs without coalescing or a per-source capacity limit', async () => {
+    const socket = new MockSocket(false);
+    const value = client(createStatusStore(), socket);
+    await waitForMessages(socket, 1);
+    for (let i = 0; i < 1030; i++) value.notify({ producer: 'p', title: String(i) });
+    expect(socket.messages).toHaveLength(1);
+    socket.acknowledgeLatest();
+    await waitForMessages(socket, 2);
+    expect(socket.messages[1]).toMatchObject({
+      kind: 'notify',
+      sourceGeneration: 7,
+      notification: { title: '0' },
+    });
+    // ACK the burst without timers or one connection per request.
+    for (let i = 0; i < 1030; i++) {
+      socket.acknowledgeLatest();
+      for (let tick = 0; tick < 6; tick++) await Promise.resolve();
+    }
+    expect(socket.messages.slice(1).map((message) => message['notification'].title)).toEqual(
+      Array.from({ length: 1030 }, (_, i) => String(i)),
+    );
+    const goodbye = value.goodbye();
+    await waitForMessages(socket, 1032);
+    socket.acknowledgeLatest();
+    await goodbye;
+  });
+
+  it('reports coordinator capacity locally, consumes rejection, and preserves later FIFO requests', async () => {
+    const socket = new MockSocket(false);
+    const onDiagnostic = vi.fn();
+    const value = client(createStatusStore(), socket, { onDiagnostic });
+    await waitForMessages(socket, 1);
+    value.notify({ producer: 'p', title: 'first' });
+    value.notify({ producer: 'p', title: 'second' });
+    socket.acknowledgeLatest();
+    await waitForMessages(socket, 2);
+    socket.rejectLatest('notification-capacity');
+    await waitForMessages(socket, 3);
+    expect(onDiagnostic).toHaveBeenCalledExactlyOnceWith({
+      event: 'pi-cmux-junction:notify',
+      producer: 'p',
+      field: '$',
+      reason: 'notification-capacity',
+    });
+    expect(socket.messages[2]).toMatchObject({
+      kind: 'notify',
+      revision: 2,
+      notification: { title: 'second' },
+    });
+    socket.acknowledgeLatest();
+    const goodbye = value.goodbye();
+    await waitForMessages(socket, 4);
+    socket.acknowledgeLatest();
+    await goodbye;
+  });
+
+  it('drops unsent requests synchronously on shutdown while the active admission finishes once', async () => {
+    const socket = new MockSocket(false);
+    const value = client(createStatusStore(), socket);
+    await waitForMessages(socket, 1);
+    socket.acknowledgeLatest();
+    value.notify({ producer: 'p', title: 'active' });
+    await waitForMessages(socket, 2);
+    value.notify({ producer: 'p', title: 'unsent' });
+    const goodbye = value.goodbye();
+    value.notify({ producer: 'p', title: 'closed' });
+    socket.acknowledgeLatest();
+    await waitForMessages(socket, 3);
+    expect(socket.messages[2]?.['kind']).toBe('goodbye');
+    socket.acknowledgeLatest();
+    await goodbye;
+    expect(
+      socket.messages.filter((m) => m['kind'] === 'notify').map((m) => m['notification'].title),
+    ).toEqual(['active']);
+  });
+
+  it('drops attempted and unsent requests on disconnect and reconciles statuses only', async () => {
+    const store = createStatusStore();
+    store.accept(update('latest'));
+    const first = new MockSocket(false);
+    const second = new MockSocket();
+    const sockets = [first, second];
+    const value = client(store, () => sockets.shift()!);
+    await waitForMessages(first, 1);
+    first.acknowledgeLatest();
+    value.notify({ producer: 'p', title: 'attempted' });
+    await waitForMessages(first, 2);
+    value.notify({ producer: 'p', title: 'unsent' });
+    first.destroy();
+    await waitForMessages(second, 1);
+    expect(second.messages[0]).toMatchObject({ kind: 'snapshot', snapshots: store.snapshot() });
+    value.notify({ producer: 'p', title: 'genuinely new' });
+    await waitForMessages(second, 2);
+    expect(second.messages[1]).toMatchObject({
+      kind: 'notify',
+      notification: { title: 'genuinely new' },
+    });
+    await value.goodbye();
+    expect(JSON.stringify(second.messages)).not.toContain('unsent');
+    expect(JSON.stringify(second.messages)).not.toContain('attempted');
+  });
+
+  it('never opens a new physical binding directly with notify when close has not fired yet', async () => {
+    const first = new MockSocket();
+    const second = new MockSocket();
+    const sockets = [first, second];
+    const value = client(createStatusStore(), () => sockets.shift()!);
+    await waitForMessages(first, 1);
+    // Drain the initial ACK and pump finalizer before creating the destroyed/close gap.
+    for (let tick = 0; tick < 6; tick++) await Promise.resolve();
+    first.destroyed = true;
+    value.notify({ producer: 'p', title: 'unavailable binding' });
+    await waitForMessages(second, 1);
+    expect(second.messages.map((message) => message['kind'])).toEqual(['snapshot']);
+    await value.goodbye();
+    expect(JSON.stringify(second.messages)).not.toContain('unavailable binding');
+  });
+
+  it('does not replay notifications after lost admission ACK and reconnect', async () => {
+    vi.useFakeTimers();
+    const first = new MockSocket(false);
+    const second = new MockSocket();
+    const sockets = [first, second];
+    const value = client(createStatusStore(), () => sockets.shift()!);
+    await vi.advanceTimersByTimeAsync(0);
+    first.acknowledgeLatest();
+    await vi.advanceTimersByTimeAsync(0);
+    value.notify({ producer: 'p', title: 'lost ACK' });
+    await vi.advanceTimersByTimeAsync(0);
+    value.notify({ producer: 'p', title: 'queued' });
+    await vi.advanceTimersByTimeAsync(PRESENTATION_ACK_TIMEOUT_MS);
+    expect(first.messages.filter((m) => m['kind'] === 'notify')).toHaveLength(1);
+    expect(second.messages.map((m) => m['kind'])).toEqual(['snapshot']);
+    const goodbye = value.goodbye();
+    await vi.advanceTimersByTimeAsync(0);
+    await goodbye;
+  });
+
+  it.each(['snapshot', 'notify'])(
+    'retains new-session notifications until their snapshot ACK while the old %s is active',
+    async (blocked) => {
+      const first = new MockSocket(false);
+      const second = new MockSocket(false);
+      const sockets = [first, second];
+      const value = client(createStatusStore(), () => sockets.shift()!);
+      await waitForMessages(first, 1);
+      if (blocked === 'notify') {
+        first.acknowledgeLatest();
+        value.notify({ producer: 'p', title: 'old active' });
+        await waitForMessages(first, 2);
+      }
+      const oldMessages = first.messages.length;
+      value.notify({ producer: 'p', title: 'old queued' });
+      const changing = value.changeSession('session-b');
+      value.notify({ producer: 'p', title: 'first new' });
+      first.acknowledgeLatest();
+      await waitForMessages(first, oldMessages + 1);
+      expect(first.messages.at(-1)).toMatchObject({ kind: 'goodbye', sessionId: 'session-a' });
+      value.notify({ producer: 'p', title: 'second new' });
+      const unchanged = value.changeSession('session-b'); // Same pending ID must not discard its FIFO.
+      first.acknowledgeLatest();
+      await Promise.all([changing, unchanged]);
+      await waitForMessages(second, 1);
+      expect(second.messages[0]).toMatchObject({
+        kind: 'snapshot',
+        sessionId: 'session-b',
+        sourceGeneration: null,
+        revision: 0,
+      });
+      expect(
+        first.messages.filter((m) => m['kind'] === 'notify').map((m) => m['notification'].title),
+      ).toEqual(blocked === 'notify' ? ['old active'] : []);
+      second.acknowledgeLatest();
+      await waitForMessages(second, 2);
+      expect(second.messages[1]).toMatchObject({
+        kind: 'notify',
+        sessionId: 'session-b',
+        notification: { title: 'first new' },
+      });
+      second.acknowledgeLatest();
+      await waitForMessages(second, 3);
+      expect(second.messages[2]).toMatchObject({
+        kind: 'notify',
+        sessionId: 'session-b',
+        notification: { title: 'second new' },
+      });
+      second.acknowledgeLatest();
+      const goodbye = value.goodbye();
+      await waitForMessages(second, 4);
+      second.acknowledgeLatest();
+      await goodbye;
+    },
+  );
+
+  it.each([
+    ['snapshot', 'session-c'],
+    ['goodbye', 'session-c'],
+    ['snapshot', 'session-a'],
+    ['goodbye', 'session-a'],
+  ])(
+    'discards a superseded session FIFO while its old %s ACK is blocked (latest=%s)',
+    async (blocked, latest) => {
+      const first = new MockSocket(false);
+      const second = new MockSocket();
+      const sockets = [first, second];
+      const value = client(createStatusStore(), () => sockets.shift()!);
+      await waitForMessages(first, 1);
+      const changing = value.changeSession('session-b');
+      value.notify({ producer: 'p', title: 'superseded B' });
+      if (blocked === 'goodbye') {
+        first.acknowledgeLatest();
+        await waitForMessages(first, 2);
+      }
+      const superseding = value.changeSession(latest);
+      value.notify({ producer: 'p', title: 'current session' });
+      if (blocked === 'snapshot') {
+        first.acknowledgeLatest();
+        await waitForMessages(first, 2);
+      }
+      first.acknowledgeLatest();
+      await Promise.all([changing, superseding]);
+      await waitForMessages(second, 2);
+      expect(first.messages.map((m) => m['kind'])).toEqual(['snapshot', 'goodbye']);
+      expect(second.messages).toMatchObject([
+        { kind: 'snapshot', sessionId: latest },
+        { kind: 'notify', sessionId: latest, notification: { title: 'current session' } },
+      ]);
+      await value.goodbye();
+    },
+  );
+
+  it('supersedes a session whose new-source snapshot is still awaiting its ACK', async () => {
+    const first = new MockSocket();
+    const second = new MockSocket(false);
+    const third = new MockSocket();
+    const sockets = [first, second, third];
+    const value = client(createStatusStore(), () => sockets.shift()!);
+    await waitForMessages(first, 1);
+    await value.changeSession('session-b');
+    await waitForMessages(second, 1);
+    value.notify({ producer: 'p', title: 'unsent B' });
+    const changing = value.changeSession('session-c');
+    value.notify({ producer: 'p', title: 'new C' });
+    second.acknowledgeLatest();
+    await waitForMessages(second, 2);
+    expect(second.messages[1]).toMatchObject({ kind: 'goodbye', sessionId: 'session-b' });
+    second.acknowledgeLatest();
+    await changing;
+    await waitForMessages(third, 2);
+    expect(second.messages.map((m) => m['kind'])).toEqual(['snapshot', 'goodbye']);
+    expect(third.messages).toMatchObject([
+      { kind: 'snapshot', sessionId: 'session-c' },
+      { kind: 'notify', sessionId: 'session-c', notification: { title: 'new C' } },
+    ]);
+    await value.goodbye();
+  });
+
+  it.each([
+    ['snapshot', true],
+    ['goodbye', true],
+    ['goodbye', false],
+  ] as const)(
+    'shutdown discards new-session requests while its old %s ACK is blocked (accepted=%s)',
+    async (blocked, accepted) => {
+      const first = new MockSocket(false);
+      const connect = vi.fn(() => first);
+      const value = client(createStatusStore(), connect);
+      await waitForMessages(first, 1);
+      const changing = value.changeSession('session-b');
+      value.notify({ producer: 'p', title: 'new but closing' });
+      if (blocked === 'goodbye') {
+        first.acknowledgeLatest();
+        await waitForMessages(first, 2);
+      }
+      const goodbye = value.goodbye();
+      value.notify({ producer: 'p', title: 'after close' });
+      if (blocked === 'snapshot') {
+        first.acknowledgeLatest();
+        await waitForMessages(first, 2);
+      }
+      if (accepted) first.acknowledgeLatest();
+      else first.rejectLatest();
+      const [, delivered] = await Promise.all([changing, goodbye]);
+      expect(delivered).toBe(accepted);
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(first.messages.map((m) => m['kind'])).toEqual(['snapshot', 'goodbye']);
+      expect(first.messages.every((m) => m['sessionId'] === 'session-a')).toBe(true);
+    },
+  );
+});
+
 describe('presentation sessions and transport lifetime', () => {
   it('heartbeats the complete latest snapshot every 10 seconds', async () => {
     vi.useFakeTimers();
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     store.accept(update('🟢 ctx ok'));
     const socket = new MockSocket();
     const value = client(store, socket);
@@ -325,14 +635,14 @@ describe('presentation sessions and transport lifetime', () => {
     expect(socket.messages).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(socket.messages[1]).toMatchObject({ kind: 'snapshot', revision: 1 });
-    expect(socket.messages[1]!['views']).toEqual(socket.messages[0]!['views']);
+    expect(socket.messages[1]!['snapshots']).toEqual(socket.messages[0]!['snapshots']);
     const goodbye = value.goodbye();
     await vi.advanceTimersByTimeAsync(0);
     await goodbye;
   });
 
   it('best-effort goodbyes the old session then resets connection, generation, and revision', async () => {
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     const oldSocket = new MockSocket();
     const newSocket = new MockSocket();
     const sockets = [oldSocket, newSocket];
@@ -360,7 +670,7 @@ describe('presentation sessions and transport lifetime', () => {
 
   it('times out ACKs at two seconds and bounds coordinator connection attempts', async () => {
     vi.useFakeTimers();
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     const silent = new MockSocket(false);
     const replacement = new MockSocket();
     const sockets = [silent, replacement];
@@ -377,7 +687,7 @@ describe('presentation sessions and transport lifetime', () => {
     const attempts = vi.fn(() => {
       throw new Error('absent');
     });
-    const bounded = client(createProducerViewStore(), attempts as never, {
+    const bounded = client(createStatusStore(), attempts as never, {
       connect: attempts,
       connectAttempts: 2,
       connectRetryMs: PRESENTATION_CONNECT_RETRY_MS,
@@ -397,7 +707,7 @@ describe('presentation coordinator election and private paths', () => {
     const child = Object.assign(new EventEmitter(), { unref: vi.fn() });
     const spawn = vi.fn(() => child);
     const onCoordinatorError = vi.fn();
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     const socket = new MockSocket();
     let available = false;
     const value = client(
@@ -420,9 +730,10 @@ describe('presentation coordinator election and private paths', () => {
     await waitForMessages(socket, 1);
     expect(socket.messages[0]).toMatchObject({ kind: 'snapshot', sourceGeneration: null });
     await value.goodbye();
+    expect(socket.messages.map((message) => message['kind'])).toEqual(['snapshot', 'goodbye']);
   });
   it('launches the native coordinator with exact shell-free argv', async () => {
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     const socket = new MockSocket();
     const spawned = vi.fn(() => Object.assign(new EventEmitter(), { unref: vi.fn() }));
     let attempt = 0;

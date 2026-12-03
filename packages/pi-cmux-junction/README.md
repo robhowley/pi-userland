@@ -8,15 +8,18 @@ Branch into parallel Pi sessions: open Git worktrees in new cmux workspaces, for
 pi install npm:@robhowley/pi-cmux-junction
 ```
 
-Requires macOS 13+ on Apple Silicon or Intel. The npm package includes the native
+Requires macOS 13+ on Apple Silicon or Intel and cmux **0.65.2 (113) or newer**.
+Older cmux versions are not supported. The npm package includes the native
 Rust coordinator; consumers need no Rust toolchain. Missing or unusable binaries
 warn and disable background status, not `/junction` commands. There
 is no JavaScript coordinator fallback, runtime download or runtime build.
 
-After upgrading, restart Pi sessions in each workspace. A shared coordinator from
-the previous version exits after its last source leaves; `/reload` alone does not
-replace a coordinator still serving other sessions. Do not run duplicate Junction
-installations.
+After upgrading, **restart all Pi sessions in every affected workspace**. This is
+a hard event/protocol cutover, not a mixed-version upgrade. A shared coordinator
+from the previous version exits after its last source leaves; `/reload` alone
+does not replace one still serving other sessions. Do not run duplicate Junction
+installations. The old `pi-cmux-junction:update` event is inert, with no aliases.
+Other publisher packages are not migrated by this upgrade.
 
 ## Use
 
@@ -32,11 +35,11 @@ From Pi running inside cmux in a Git repository:
 
 Run `/junction` without arguments or `/junction help` to show this help. Add `--tab` as the final argument to open the new Pi session in the same cmux pane and workspace as the current session; otherwise, Junction opens a new workspace. Both leave your current focus unchanged.
 
-- `/junction --branch <name> [--tab]` — create a new worktree from the default base or reuse a matching worktree; start a fresh Pi session.
-- `/junction --branch <name> --from <commit-ish> [--tab]` — create a new worktree from the specified commit-ish (never reuse); start a fresh Pi session.
-- `/junction fork --branch <name> [--tab]` — wait for the current persisted session to idle, then create a new worktree from the default base or reuse a matching worktree; fork the conversation.
-- `/junction fork --branch <name> --from <commit-ish> [--tab]` — wait for the current persisted session to idle, then create a new worktree from the specified commit-ish (never reuse); fork the conversation.
-- `/junction checkout --branch <local-branch> [--tab]` — open an existing local branch in its worktree; start a fresh Pi session.
+- `/junction --branch <name> [--tab]`: create a new worktree from the default base or reuse a matching worktree; start a fresh Pi session.
+- `/junction --branch <name> --from <commit-ish> [--tab]`: create a new worktree from the specified commit-ish (never reuse); start a fresh Pi session.
+- `/junction fork --branch <name> [--tab]`: wait for the current persisted session to idle, then create a new worktree from the default base or reuse a matching worktree; fork the conversation.
+- `/junction fork --branch <name> --from <commit-ish> [--tab]`: wait for the current persisted session to idle, then create a new worktree from the specified commit-ish (never reuse); fork the conversation.
+- `/junction checkout --branch <local-branch> [--tab]`: open an existing local branch in its worktree; start a fresh Pi session.
 
 New sessions open in the same directory in the new worktree. If that directory is unavailable, Junction opens the worktree root and warns you. It uses the same Pi config directory and does not create missing directories or copy uncommitted files.
 
@@ -76,60 +79,218 @@ A project setting overrides the global setting. After editing a settings file di
 
 ## Producer events
 
-Other Pi extensions can publish a producer view through the existing event API:
+Extensions in the same Pi process can publish final status text and explicit
+notifications. Junction validates, copies and routes them to the current cmux
+workspace and originating surface. Producers supply no routing, native keys,
+registration, schema version or discriminator. Junction being absent is harmless;
+the return from `pi.events.emit` acknowledges neither validation nor delivery.
+
+### Publish status on session start and change
 
 ```ts
-pi.events.emit('pi-cmux-junction:update', {
-  producer: { key: 'checks', label: 'Checks' },
-  items: [
-    {
-      key: 'tests',
-      title: 'Package tests',
-      status: 'Running',
-      summary: 'Checking the current worktree',
-      progress: { label: 'Tests', value: 3, max: 10 },
-      rows: [{ label: 'Suite', value: 'Unit tests', detail: 'In progress' }],
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { StatusSnapshot, NotificationRequest } from '@robhowley/pi-cmux-junction/events';
+
+export default function (pi: ExtensionAPI) {
+  const publish = (value: string) => {
+    const snapshot: StatusSnapshot = {
+      producer: 'checks',
+      statuses: [{ key: 'tests', value }],
+    };
+    pi.events.emit('pi-cmux-junction:status', snapshot);
+  };
+
+  pi.on('session_start', () => publish('Tests not run'));
+  pi.on('agent_start', () => publish('Checking'));
+  // Your own completion callback can publish the result and, if warranted:
+  pi.registerCommand('checks-done', {
+    handler: async () => {
+      publish('✅ Tests passed');
+      const notification: NotificationRequest = {
+        producer: 'checks',
+        title: 'Tests passed',
+        body: 'Unit and integration checks passed.',
+      };
+      pi.events.emit('pi-cmux-junction:notify', notification);
     },
-  ],
-});
+  });
+}
 ```
 
-The payload is `{ producer: { key, label }, items }`. Each item requires `key` and
-either `title` or a valid `status`. An absent `title` is normalized to `status`;
-an explicitly invalid title (including empty, null or undefined) is rejected even
-when status is valid. `summary`, `progress`, `rows` and `href` are optional. Progress
-requires `label`, `value` and `max`. Each row requires `value`; `label`, `detail`
-and `href` are optional. Links must be absolute HTTPS URLs without credentials.
+The optional `/events` import exports **types only**: `StatusSnapshot`,
+`StatusEntry`, `NotificationRequest` and `NotificationEffects`. It has no runtime
+helper. Plain JavaScript producers can emit the same objects without importing it.
 
-Each valid event replaces the entire view for that producer key in the current
-extension instance, rather than merging items. Send the same producer with
-`items: []` to withdraw it. Invalid updates leave the previous view unchanged.
-Producer views belong to the extension instance; producers should announce again
-when Pi creates a new instance on new/resume/fork/reload. A session identity change
-in place clears the previous views; shutdown releases the source.
+`pi-cmux-junction:status` accepts:
 
-Events reach the native coordinator through `pi-junction.presentation.v1`, with
-source generations, revisions and acknowledgements. On eligible connections,
-Junction automatically publishes every item as a separate native cmux status,
-including items from different sessions using the same producer and item keys.
-There is no opt-in, cross-source winner or aggregation. Each status reads
-`producer.label: item.title`, followed by `: item.status` only when status differs
-from title. Existing field limits bound this text to 388 UTF-8 bytes; Junction
-does not truncate it. It does not render summary, rows, progress or links, infer
-icons/colors/severity, or change workspace descriptions.
+```ts
+{
+  producer: 'checks',
+  statuses: [{
+    key: 'tests',
+    value: '✅ [Tests passed](https://example.com/tests)',
+    icon: 'sf:checkmark.circle',
+    color: '#22AA66',
+    priority: 10,
+    format: 'markdown',
+    url: 'https://example.com/build',
+  }],
+}
+```
 
-Producer statuses use `pi-junction-producer-v1-<full SHA256>` keys derived from the
-source, producer key and item key. They are separate from the `pi-junction`
-lifecycle key and other extensions' keys. Merge Ready's separate
-`pi-merge-ready` cmux output is untouched, so Merge Ready may appear twice.
+Only `producer`, `statuses`, entry `key` and `value` are required. Each snapshot
+fully replaces this source's collection for that exact producer. Send
+`{ producer: 'checks', statuses: [] }` to clear it. Omitted entries disappear;
+omitted styling resets previous styling. Invalid snapshots leave all prior state
+unchanged, including capacity accounting. IDs are exact and case-sensitive, not
+trimmed or lowercased. Duplicate entry keys are invalid.
 
-Producer ACKs confirm in-memory acceptance, not visible output. Failed cmux
-commands retry with delays of 500ms, 1s, 2s, then at most 5s. Replacement,
-withdrawal, goodbye and source expiry reconcile this process's tracked keys.
-Ordinary shutdown attempts bounded cleanup, including keys whose set may have
-failed or timed out. Ownership and pending output exist only in memory. Abrupt
-process loss can leave statuses behind; there is no persisted producer-key file
-or startup cleanup/recovery of prior-process keys.
+- `value` is final display text. Junction adds no producer label, title or severity.
+- `format` defaults to `plain`; `markdown` enables native inline Markdown.
+- `priority` defaults to zero, with higher values first. It is ordering, not severity;
+  array order does not promise visible order.
+- `icon` defaults unset. Use a bare SF Symbol name, `sf:name`, `emoji:✅` or
+  `text:CI`. Junction does not maintain an icon-name registry; unknown symbols may
+  show no image.
+- `color` defaults unset and accepts exactly `#RRGGBB` (hex case is immaterial).
+  cmux treats `#4C8DFF` as its configured accent.
+- `url` defaults unset. Use an absolute HTTP or HTTPS URL without credentials;
+  valid strings are preserved, not rewritten. The whole-value URL takes
+  precedence over Markdown's inline links. Native URL policy still applies.
+
+Native keys are `pi-junction-producer-v1-<full SHA256>`, derived from the source,
+producer and entry key. That key prefix is not an old event compatibility API.
+Identical producer/key pairs in different Pi sources stay separate. Junction
+does not write workspace descriptions or clear other extensions' keys.
+
+### Request a notification explicitly
+
+`pi-cmux-junction:notify` accepts `{ producer, title, subtitle?, body?, effects? }`.
+Title-only requests work without publishing any statuses. Status changes never
+infer notifications. Producers own notification timing, text and domain decisions.
+
+Every member of `effects` is an optional boolean:
+
+| Effect             | Native behavior requested                      |
+| ------------------ | ---------------------------------------------- |
+| `desktop`          | Desktop notification                           |
+| `sound`            | Notification sound                             |
+| `record`           | Record in native notification history          |
+| `markUnread`       | Mark target unread                             |
+| `reorderWorkspace` | Reorder the target workspace                   |
+| `paneFlash`        | Flash the originating pane                     |
+| `command`          | Run the user's configured notification command |
+
+Omitted effects inherit cmux policy; explicit `false` is preserved.
+`desktop: false` does **not** mean silent. `command` never contains executable
+text. Preferences, hooks and permissions can alter or suppress requested effects;
+even all-false effects are not a guarantee of no user-visible activity.
+cmux owns notification history and may replace notifications for the same native
+target. Junction adds no cross-session deduplication.
+
+Delivery is best effort, with no durable queue, replay or retry, including after
+timeouts, lost ACKs, disconnects or coordinator restart. Accepted waiting requests
+remain in transient FIFO order while another notification is active; they are
+not coalesced like statuses. The workspace coordinator admits **1,024 pending
+requests shared across all its sources**, plus one active request. At capacity it
+rejects the newest request with a local diagnostic, never evicting an accepted
+one. There is no capacity setting. Source shutdown discards that source's unsent
+requests; an active delivery can finish once. Coordinator shutdown discards all
+pending requests. Native notifications target the originating surface, not the
+coordinator owner's pane; cmux may follow a surface moved to another workspace.
+
+Notifications use one bounded local socket attempt rather than the CLI's retrying
+`rpc` path. Native authorization remains in force. The coordinator preserves its
+inherited capability and automation-origin controls, and uses an inherited
+`CMUX_SOCKET_PASSWORD` or the account-home
+`~/.local/state/cmux/socket-control-password` file when password auth is needed.
+Legacy keychain-only password fallback is not implemented: an unmigrated setup
+can fail closed unless a password is inherited. Authorization denial consumes the
+attempt without retry or a less-restricted fallback. Producers cannot supply
+credentials. Fake-socket tests do not establish installed security-policy or
+permission compatibility.
+
+### Validation and diagnostics
+
+Use plain data records and ordinary dense arrays, with only the documented
+fields. Getters, custom prototypes, sparse arrays, extra fields and duplicate
+keys are not accepted. Accepted values are copied; mutating a published object
+does not change Junction state. Optional `undefined` means omitted, including
+inside effects; `null` is invalid everywhere.
+
+| Limit                                          | Maximum                         |
+| ---------------------------------------------- | ------------------------------- |
+| Statuses in one event                          | 32                              |
+| Compact serialized public event                | 8,192 UTF-8 bytes               |
+| Producer ID, entry key, icon                   | 128 UTF-8 bytes each            |
+| Status value                                   | 1,024 UTF-8 bytes               |
+| URL                                            | 2,048 UTF-8 bytes               |
+| Notification title or subtitle                 | 256 UTF-8 bytes each            |
+| Notification body                              | 4,096 UTF-8 bytes               |
+| Active nonempty status producers per Pi source | 64                              |
+| Status entries per Pi source                   | 512                             |
+| Priority                                       | Integer from -9999 through 9999 |
+
+The event budget counts compact copied JSON **after undefined omission and before
+native defaults**, including JSON escaping. Field limits count UTF-8 text bytes,
+not characters. A valid long URL embedded in Markdown can still exceed the
+status-value limit. Overflow is rejected, never truncated. Replacements subtract
+the old collection before capacity checks; empty snapshots can always clear.
+Notifications do not use active status-producer slots.
+
+IDs and display text must be nonblank and valid Unicode. Single-line fields
+reject controls and Unicode line/paragraph separators (U+2028/U+2029).
+Notification body supports tabs, LF and CRLF; NUL and terminal escapes are
+rejected. All supplied optional fields must also be valid.
+
+A status `value` starting exactly `--` is rejected with reason
+`unsupported-native-value`: cmux 0.65.2 parses it as an option even inside quotes.
+This is a nonfatal validation error that preserves the entire previous snapshot;
+other sources and later valid events continue normally. A single leading hyphen,
+nonleading `--`, ordinary backslashes and notification text are not prohibited by
+this limitation. Junction does not trim or prepend characters to repair a value.
+
+A rejected event reports event name, producer (when safely available), field and
+reason directly in Pi: a dim, nonblocking info notice in the TUI, an info notice
+in other UI modes, or the same unstyled line on stderr without UI. Each identical
+event/producer/field/reason is suppressed for the rest of that Pi session,
+regardless of rejected value. New sessions and reload reset suppression.
+Diagnostics never create cmux notifications, error-log files or dialogs.
+Queue-capacity rejection returns to the originating Pi diagnostic path.
+
+### Startup, reconnect and shutdown
+
+Publish initial status from `session_start`, not extension construction, then
+publish changes. Reannounce for new/resumed/forked sessions and reloads. Junction
+handles startup publication regardless of extension handler load order, including
+while target resolution is still pending. Ineligible/unavailable startup discards
+notifications rather than retaining them for a later session. No background
+resources start merely by constructing the extension.
+
+Background delivery requires an eligible Pi TUI session inside cmux with a
+resolved socket/workspace/surface and an available native coordinator.
+`disableStatus` disables only the lifecycle pill, not producer statuses or
+notifications. Other modes can still receive validation diagnostics without
+background cmux delivery.
+
+Junction sends complete source snapshots through internal
+`pi-junction.presentation.v2`. An empty initial snapshot establishes notification-only
+sources. ACKs confirm source-state acceptance or transient notification admission,
+not visible status or notification delivery. Generation/revision fencing rejects
+stale sources and bindings. A workspace coordinator admits at most 16 source
+leases. Disconnected sources have a 5-second grace; receipts expire after 60
+seconds without renewal (the client normally heartbeats every 10 seconds).
+Latest status reconciles after reconnect/restart;
+notifications never replay. Lifecycle transport remains `pi-junction.lifecycle.v1`.
+
+Status output retries failures after 500ms, 1s, 2s, then at most 5s. Replacement,
+withdrawal, source goodbye and expiry reconcile only this coordinator's tracked
+keys. In-place session identity changes clear old collections and discard unsent
+notifications. Shutdown closes intake and attempts bounded, best-effort status
+cleanup, including possibly-set keys after timeouts. Ownership exists only in
+memory: abrupt process loss can leave statuses behind, with no persisted
+producer-key ownership or prior-process startup recovery. Native-unavailable
+delivery fails open without disabling `/junction` commands.
 
 ## Native development and releases
 
@@ -165,7 +326,9 @@ executables, architecture, permissions, checksums, source/build-script digest,
 minimum macOS target and matching npm/Cargo versions; it never compiles. Generated
 `native/bin` and `native/target` stay untracked. Host-only pack smokes are developer
 checks, not proof of complete release artifacts. No live cmux session is needed
-for these tests; the CLI boundary uses a disposable fake cmux executable.
+for these tests; status output uses a disposable fake cmux executable and
+notification transport uses an isolated fake socket peer. These checks do not
+prove native rendering, authorization, preferences or desktop/sound effects.
 
 Third-party notices are bundled in `THIRD_PARTY_LICENSES.txt`; review when dependencies/toolchain change.
 

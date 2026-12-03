@@ -4,6 +4,7 @@ use crate::{
     commands::{self, CommandResult},
     framing::Protocol,
     lifecycle::{LifecycleCore, PersistFn, ProbeFn},
+    notification::{self, PendingNotification},
     presentation::PresentationCore,
     producer_status::ProducerStatus,
 };
@@ -14,6 +15,7 @@ use std::collections::{HashSet, VecDeque};
 enum CommandOwner {
     Lifecycle,
     Producer,
+    Notification,
 }
 
 pub struct RuntimeCommand {
@@ -44,6 +46,7 @@ pub struct RuntimeState {
     pending_acks: HashSet<String>,
     commands: VecDeque<Vec<String>>,
     producer_status: ProducerStatus,
+    notifications: VecDeque<PendingNotification>,
     active: Option<CommandOwner>,
     last_owner: CommandOwner,
     command_now: f64,
@@ -63,6 +66,7 @@ impl RuntimeState {
             pending_acks: HashSet::new(),
             commands: VecDeque::new(),
             producer_status: ProducerStatus::default(),
+            notifications: VecDeque::new(),
             active: None,
             last_owner: CommandOwner::Producer,
             command_now: now,
@@ -104,12 +108,30 @@ impl RuntimeState {
             }
             Protocol::Presentation => {
                 self.pending_acks.insert(socket.to_string());
-                let result = if message["kind"] == "snapshot" {
-                    self.presentation
-                        .accept_snapshot(message, socket, now, probe)
-                } else {
-                    self.presentation.goodbye(message, socket)
+                self.purge_notifications();
+                let result = match message["kind"].as_str() {
+                    Some("snapshot") => self
+                        .presentation
+                        .accept_snapshot(message, socket, now, probe),
+                    Some("notify") if self.notifications.len() >= notification::MAX_PENDING => {
+                        json!({"ok":false,"reason":"notification-capacity"})
+                    }
+                    Some("notify") => self
+                        .presentation
+                        .accept_notification(message, socket, now, probe),
+                    _ => self.presentation.goodbye(message, socket),
                 };
+                if result["ok"] == true && message["kind"] == "notify" {
+                    let (source_id, generation) =
+                        self.presentation.notification_identity(message).unwrap();
+                    self.notifications.push_back(PendingNotification {
+                        source_id,
+                        generation,
+                        surface: message["surfaceId"].as_str().unwrap().into(),
+                        request: message["notification"].clone(),
+                    });
+                }
+                self.purge_notifications();
                 if result["ok"] == true {
                     self.producer_status
                         .reconcile(&self.presentation.blocks(), now);
@@ -160,12 +182,29 @@ impl RuntimeState {
             }
             None => {}
         }
+        self.purge_notifications();
+    }
+
+    fn purge_notifications(&mut self) {
+        self.notifications.retain(|n| {
+            self.presentation
+                .notification_source_live(&n.source_id, n.generation)
+        });
     }
 
     pub fn tick(&mut self, now: f64, probe: &ProbeFn<'_>, persist: &mut PersistFn<'_>) {
         if self.stopping {
             return;
         }
+        // Check queued source liveness again before the next dispatch, not only
+        // on the thirty-second status maintenance cadence.
+        if !self.notifications.is_empty()
+            && self.presentation.maintain(now, probe)["changed"] == true
+        {
+            self.producer_status
+                .reconcile(&self.presentation.blocks(), now);
+        }
+        self.purge_notifications();
         if now >= self.maintenance_at {
             self.maintenance_at = now + 30_000.0;
             if self.presentation.maintain(now, probe)["changed"] == true {
@@ -214,31 +253,47 @@ impl RuntimeState {
         if self.stopping || self.active.is_some() {
             return None;
         }
-        // Producer commands are constructed only at dispatch, never queued with
-        // obsolete content. Alternate owners when both have work ready.
-        if matches!(self.last_owner, CommandOwner::Lifecycle) || self.commands.is_empty() {
-            if let Some(command) = self
-                .producer_status
-                .next_command(&self.target, self.command_now)
-            {
-                self.active = Some(CommandOwner::Producer);
-                self.last_owner = CommandOwner::Producer;
-                return Some(RuntimeCommand {
-                    args: command,
-                    owner: CommandOwner::Producer,
-                });
+        self.purge_notifications();
+        // Three-owner round robin. Construct latest producer content only at
+        // dispatch; notifications preserve accepted arrival order.
+        let owners = match self.last_owner {
+            CommandOwner::Lifecycle => [
+                CommandOwner::Producer,
+                CommandOwner::Notification,
+                CommandOwner::Lifecycle,
+            ],
+            CommandOwner::Producer => [
+                CommandOwner::Notification,
+                CommandOwner::Lifecycle,
+                CommandOwner::Producer,
+            ],
+            CommandOwner::Notification => [
+                CommandOwner::Lifecycle,
+                CommandOwner::Producer,
+                CommandOwner::Notification,
+            ],
+        };
+        for owner in owners {
+            let command = match owner {
+                CommandOwner::Lifecycle => self.commands.pop_front(),
+                CommandOwner::Producer => self
+                    .producer_status
+                    .next_command(&self.target, self.command_now),
+                CommandOwner::Notification => self
+                    .notifications
+                    .pop_front()
+                    .map(|n| notification::notification_args(&self.target, &n)),
+            };
+            if let Some(args) = command {
+                self.active = Some(owner);
+                self.last_owner = owner;
+                return Some(RuntimeCommand { args, owner });
             }
         }
-        let command = self.commands.pop_front()?;
-        self.active = Some(CommandOwner::Lifecycle);
-        self.last_owner = CommandOwner::Lifecycle;
-        Some(RuntimeCommand {
-            args: command,
-            owner: CommandOwner::Lifecycle,
-        })
+        None
     }
     pub fn has_queued_commands(&self) -> bool {
-        !self.commands.is_empty()
+        !self.commands.is_empty() || !self.notifications.is_empty()
     }
 
     pub fn completed(
@@ -261,6 +316,9 @@ impl RuntimeState {
                 }
             }
             Some(CommandOwner::Producer) => self.producer_status.completed(&result, now),
+            // Delivered, denied, malformed, timeout and ambiguous EOF all consume
+            // this one attempt. Never feed notification failures to status retry.
+            Some(CommandOwner::Notification) => {}
             None => {}
         }
     }
@@ -278,6 +336,9 @@ impl RuntimeState {
     }
     pub fn next_deadline(&self) -> f64 {
         let mut deadline = self.maintenance_at;
+        if self.active.is_none() && !self.notifications.is_empty() {
+            deadline = deadline.min(self.command_now);
+        }
         for (time, _) in &self.delayed_maintenance {
             deadline = deadline.min(*time);
         }
@@ -294,6 +355,7 @@ impl RuntimeState {
     pub fn shutdown(&mut self, now: f64, persist: &mut PersistFn<'_>) {
         self.stopping = true;
         self.pending_acks.clear();
+        self.notifications.clear();
         self.presentation.shutdown();
         self.producer_status
             .reconcile(&self.presentation.blocks(), now);
@@ -311,6 +373,6 @@ impl RuntimeState {
         self.producer_status.cleanup_commands(&self.target)
     }
     pub fn diagnostics(&self) -> Value {
-        json!({"lifecycle":self.lifecycle.diagnostics(),"presentation":self.presentation.diagnostics()})
+        json!({"lifecycle":self.lifecycle.diagnostics(),"presentation":self.presentation.diagnostics(),"pendingNotifications":self.notifications.len(),"activeNotification":self.active == Some(CommandOwner::Notification)})
     }
 }

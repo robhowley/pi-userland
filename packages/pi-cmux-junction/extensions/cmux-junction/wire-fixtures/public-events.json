@@ -1,0 +1,272 @@
+{
+  "protocol": "pi-junction.presentation.v2",
+  "identity": {
+    "workspaceId": "workspace-a",
+    "surfaceId": "surface-a",
+    "sessionId": "session-a",
+    "runtimeId": "runtime-a",
+    "pid": 4321,
+    "processStartedAt": 1700000000000,
+    "connectionId": "connection-a",
+    "sourceGeneration": null,
+    "revision": 0
+  },
+  "status": [
+    {
+      "name": "plain final text, no synthesized defaults",
+      "valid": true,
+      "input": { "producer": "Checks", "statuses": [{ "key": "test", "value": "✅ Tests passed" }] }
+    },
+    {
+      "name": "empty snapshot withdraws",
+      "valid": true,
+      "input": { "producer": "Checks", "statuses": [] }
+    },
+    {
+      "name": "unicode exact IDs and every style field",
+      "valid": true,
+      "input": {
+        "producer": " Vérifications 🔎 ",
+        "statuses": [
+          {
+            "key": "検査",
+            "value": "[Tests](http://example.com/tests)",
+            "icon": "sf:checkmark.circle",
+            "color": "#aBcD09",
+            "priority": -9999,
+            "format": "markdown",
+            "url": "https://example.com/whole"
+          }
+        ]
+      }
+    },
+    {
+      "name": "case-sensitive distinct keys",
+      "valid": true,
+      "input": {
+        "producer": "p",
+        "statuses": [
+          { "key": "A", "value": "One", "priority": 9999, "format": "plain" },
+          { "key": "a", "value": "Two", "icon": "emoji:✅" },
+          { "key": " a ", "value": " Three ", "icon": "text:CI" }
+        ]
+      }
+    },
+    {
+      "name": "literal slash sequences, quotes and nonleading option text remain accepted",
+      "valid": true,
+      "input": {
+        "producer": "p",
+        "statuses": [
+          { "key": "slash", "value": "literal \\n \\r \\t \\ ' \"" },
+          { "key": "option", "value": " --deploy" }
+        ]
+      }
+    },
+    {
+      "name": "native option prefix is a nonfatal validation error",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "option", "value": "--deploy" }] }
+    },
+    {
+      "name": "bare native option prefix is rejected",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "option", "value": "--" }] }
+    },
+    {
+      "name": "old producer view rejected",
+      "valid": false,
+      "input": { "producer": { "key": "p", "label": "P" }, "items": [] }
+    },
+    {
+      "name": "unknown snapshot field",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [], "workspaceId": "foreign" }
+    },
+    { "name": "blank producer", "valid": false, "input": { "producer": " ", "statuses": [] } },
+    {
+      "name": "duplicate key",
+      "valid": false,
+      "input": {
+        "producer": "p",
+        "statuses": [
+          { "key": "i", "value": "One" },
+          { "key": "i", "value": "Two" }
+        ]
+      }
+    },
+    {
+      "name": "null optional",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One", "icon": null }] }
+    },
+    {
+      "name": "single-line LF",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One\nTwo" }] }
+    },
+    {
+      "name": "single-line tab",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One\tTwo" }] }
+    },
+    {
+      "name": "unicode line separator",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One\u2028Two" }] }
+    },
+    {
+      "name": "unicode paragraph separator",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One\u2029Two" }] }
+    },
+    {
+      "name": "terminal escape",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "\u001b[31mRed" }] }
+    },
+    {
+      "name": "unknown entry field",
+      "valid": false,
+      "input": {
+        "producer": "p",
+        "statuses": [{ "key": "i", "value": "One", "title": "No inference" }]
+      }
+    },
+    {
+      "name": "fractional priority",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One", "priority": 0.5 }] }
+    },
+    {
+      "name": "overflow priority",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One", "priority": 10000 }] }
+    },
+    {
+      "name": "native md alias not public",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One", "format": "md" }] }
+    },
+    {
+      "name": "short color",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One", "color": "#abc" }] }
+    },
+    {
+      "name": "credential URL",
+      "valid": false,
+      "input": {
+        "producer": "p",
+        "statuses": [{ "key": "i", "value": "One", "url": "https://user:secret@example.com" }]
+      }
+    },
+    {
+      "name": "relative URL",
+      "valid": false,
+      "input": { "producer": "p", "statuses": [{ "key": "i", "value": "One", "url": "/tests" }] }
+    }
+  ],
+  "notification": [
+    {
+      "name": "title only and native policy defaults",
+      "valid": true,
+      "input": { "producer": "Checks", "title": "Tests passed" }
+    },
+    {
+      "name": "body tabs LF CRLF and all effects",
+      "valid": true,
+      "input": {
+        "producer": "Checks",
+        "title": "Tests passed",
+        "subtitle": "feature",
+        "body": "Suite\tResult\nUnit\tPassed\r\nIntegration\tPassed",
+        "effects": {
+          "desktop": false,
+          "sound": true,
+          "record": false,
+          "markUnread": true,
+          "reorderWorkspace": false,
+          "paneFlash": true,
+          "command": false
+        }
+      }
+    },
+    {
+      "name": "empty effects preserve defaults",
+      "valid": true,
+      "input": { "producer": "Checks", "title": "Passed", "effects": {} }
+    },
+    {
+      "name": "null effects",
+      "valid": false,
+      "input": { "producer": "p", "title": "One", "effects": null }
+    },
+    {
+      "name": "unknown effect",
+      "valid": false,
+      "input": { "producer": "p", "title": "One", "effects": { "silent": true } }
+    },
+    {
+      "name": "command is boolean not executable",
+      "valid": false,
+      "input": { "producer": "p", "title": "One", "effects": { "command": "touch /tmp/never" } }
+    },
+    {
+      "name": "no publisher routing",
+      "valid": false,
+      "input": { "producer": "p", "title": "One", "surfaceId": "foreign" }
+    },
+    { "name": "blank title", "valid": false, "input": { "producer": "p", "title": " " } },
+    {
+      "name": "multiline subtitle",
+      "valid": false,
+      "input": { "producer": "p", "title": "One", "subtitle": "a\nb" }
+    },
+    {
+      "name": "NUL in body",
+      "valid": false,
+      "input": { "producer": "p", "title": "One", "body": "a\u0000b" }
+    },
+    {
+      "name": "terminal escape in body",
+      "valid": false,
+      "input": { "producer": "p", "title": "One", "body": "\u001b]0;bad\u0007" }
+    },
+    {
+      "name": "null subtitle",
+      "valid": false,
+      "input": { "producer": "p", "title": "One", "subtitle": null }
+    }
+  ],
+  "wireRejections": [
+    {
+      "name": "old protocol fails closed",
+      "patch": { "protocol": "pi-junction.presentation.v1" },
+      "reason": "protocol"
+    },
+    { "name": "unknown kind", "patch": { "kind": "update" }, "reason": "kind" },
+    { "name": "old content field", "patch": { "views": [] }, "reason": "fields" },
+    { "name": "routing shape", "patch": { "pid": 0 }, "reason": "identity" },
+    {
+      "name": "duplicate producers",
+      "patch": {
+        "snapshots": [
+          { "producer": "p", "statuses": [{ "key": "i", "value": "One" }] },
+          { "producer": "p", "statuses": [{ "key": "i", "value": "Two" }] }
+        ]
+      },
+      "reason": "producer-order"
+    },
+    {
+      "name": "unsorted producers",
+      "patch": {
+        "snapshots": [
+          { "producer": "z", "statuses": [{ "key": "i", "value": "One" }] },
+          { "producer": "a", "statuses": [{ "key": "i", "value": "Two" }] }
+        ]
+      },
+      "reason": "producer-order"
+    }
+  ]
+}

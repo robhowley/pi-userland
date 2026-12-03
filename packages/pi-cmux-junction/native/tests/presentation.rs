@@ -10,17 +10,17 @@ fn target() -> Value {
     json!({"socketPath":"/tmp/a/../cmux.sock","workspaceId":"workspace-a"})
 }
 fn view(key: &str) -> Value {
-    json!({"producer":{"key":key,"label":format!("Producer {key}")},"items":[{"key":"i","title":"Item","rows":[{"value":"Passed"}]}]})
+    json!({"producer":key,"statuses":[{"key":"i","value":"Passed"}]})
 }
 fn snapshot() -> Value {
-    json!({"protocol":PROTOCOL,"kind":"snapshot","workspaceId":"workspace-a","surfaceId":"surface-a","sessionId":"session-a","runtimeId":"runtime-a","pid":4321,"processStartedAt":1_700_000_000_000_u64,"connectionId":"connection-a","sourceGeneration":null,"revision":0,"views":[view("producer-a")]})
+    json!({"protocol":PROTOCOL,"kind":"snapshot","workspaceId":"workspace-a","surfaceId":"surface-a","sessionId":"session-a","runtimeId":"runtime-a","pid":4321,"processStartedAt":1_700_000_000_000_u64,"connectionId":"connection-a","sourceGeneration":null,"revision":0,"snapshots":[view("producer-a")]})
 }
 fn goodbye(generation: u64, revision: u64) -> Value {
     let mut message = snapshot();
     message["kind"] = json!("goodbye");
     message["sourceGeneration"] = json!(generation);
     message["revision"] = json!(revision);
-    message.as_object_mut().unwrap().remove("views");
+    message.as_object_mut().unwrap().remove("snapshots");
     message
 }
 fn matching(_: i32, _: f64) -> Probe {
@@ -77,10 +77,10 @@ fn protocol_rejects_unsafe_numbers_unknown_fields_and_bad_views() {
     extra["sentAt"] = json!(0);
     assert_eq!(decode(&extra).unwrap_err(), "fields");
     let mut dup = original.clone();
-    dup["views"] = json!([view("p"), view("p")]);
+    dup["snapshots"] = json!([view("p"), view("p")]);
     assert_eq!(decode(&dup).unwrap_err(), "producer-order");
     let mut unsorted = original.clone();
-    unsorted["views"] = json!([view("z"), view("a")]);
+    unsorted["snapshots"] = json!([view("z"), view("a")]);
     assert_eq!(decode(&unsorted).unwrap_err(), "producer-order");
     let mut nullable = goodbye(1, 1);
     nullable["sourceGeneration"] = Value::Null;
@@ -104,15 +104,15 @@ fn protocol_uses_exact_utf8_and_line_boundaries() {
 }
 
 #[test]
-fn protocol_normalizes_progress_negative_zero_and_rejects_blank_text() {
+fn protocol_normalizes_priority_negative_zero_and_rejects_blank_text() {
     let mut value = snapshot();
-    value["views"][0]["items"][0]["progress"] = json!({"label":"Done","value":-0.0,"max":1});
+    value["snapshots"][0]["statuses"][0]["priority"] = json!(-0.0);
     assert_eq!(
-        decode(&value).unwrap()["views"][0]["items"][0]["progress"]["value"],
+        decode(&value).unwrap()["snapshots"][0]["statuses"][0]["priority"],
         0
     );
-    for blank in [" ", "\u{feff}", "\u{a0}"] {
-        value["views"][0]["items"][0]["title"] = json!(blank);
+    for blank in [" ", "\u{85}", "\u{a0}"] {
+        value["snapshots"][0]["statuses"][0]["value"] = json!(blank);
         assert!(decode(&value).is_err());
     }
 }
@@ -121,52 +121,52 @@ fn protocol_normalizes_progress_negative_zero_and_rejects_blank_text() {
 fn protocol_enforces_nested_limits_and_aggregate_counts() {
     let mut value = snapshot();
     let items: Vec<_> = (0..32)
-        .map(|n| json!({"key":format!("i{n}"),"title":"I","rows":[]}))
+        .map(|n| json!({"key":format!("i{n}"),"value":"I"}))
         .collect();
-    value["views"][0]["items"] = json!(items);
+    value["snapshots"][0]["statuses"] = json!(items);
     assert!(decode(&value).is_ok());
-    value["views"][0]["items"]
+    value["snapshots"][0]["statuses"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"key":"extra","title":"I","rows":[]}));
+        .push(json!({"key":"extra","value":"I"}));
     assert!(decode(&value).is_err());
-    let views:Vec<_>=(0..64).map(|n|json!({"producer":{"key":format!("p{n:02}"),"label":"P"},"items":(0..8).map(|i|json!({"key":format!("i{i}"),"title":"I","rows":vec![json!({"value":"V"});8]})).collect::<Vec<_>>()})).collect();
-    value["views"] = json!(views);
+    let views:Vec<_>=(0..64).map(|n|json!({"producer":format!("p{n:02}"),"statuses":(0..8).map(|i|json!({"key":format!("i{i}"),"value":"I"})).collect::<Vec<_>>()})).collect();
+    value["snapshots"] = json!(views);
     assert!(decode(&value).is_ok());
-    value["views"][0]["items"][0]["rows"]
+    value["snapshots"][0]["statuses"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"value":"V"}));
+        .push(json!({"key":"extra","value":"V"}));
     assert_eq!(decode(&value).unwrap_err(), "capacity");
 }
 
 #[test]
-fn hrefs_use_https_without_credentials_and_preserve_the_wire_value() {
+fn urls_use_http_or_https_without_credentials_and_preserve_the_wire_value() {
     let mut v = view("p");
     for url in [
-        "http://example.com",
+        "ftp://example.com",
         "https://user@example.com",
         "https://example.com/a b",
-        "https://example.com/\u{feff}",
+        "https://example.com/\u{85}",
     ] {
-        v["items"][0]["href"] = json!(url);
+        v["statuses"][0]["url"] = json!(url);
         let mut m = snapshot();
-        m["views"] = json!([v]);
+        m["snapshots"] = json!([v]);
         assert!(decode(&m).is_err(), "{url}");
     }
     let href = "HTTPS://EXAMPLE.COM:0443/é";
-    v["items"][0]["href"] = json!(href);
+    v["statuses"][0]["url"] = json!(href);
     let mut message = snapshot();
-    message["views"] = json!([v]);
+    message["snapshots"] = json!([v]);
     assert_eq!(
-        decode(&message).unwrap()["views"][0]["items"][0]["href"],
+        decode(&message).unwrap()["snapshots"][0]["statuses"][0]["url"],
         href
     );
     let href = format!("https://example.com/{}", "é".repeat(1014));
     assert_eq!(href.len(), 2048);
-    message["views"][0]["items"][0]["href"] = json!(href);
+    message["snapshots"][0]["statuses"][0]["url"] = json!(href);
     assert_eq!(
-        decode(&message).unwrap()["views"][0]["items"][0]["href"],
+        decode(&message).unwrap()["snapshots"][0]["statuses"][0]["url"],
         href
     );
 }
@@ -249,7 +249,7 @@ fn reconnect_fences_old_socket_and_late_eof() {
 fn goodbye_retains_binding_until_eof_and_empty_views_keep_lease() {
     let mut core = PresentationCore::new(target());
     let mut m = snapshot();
-    m["views"] = json!([]);
+    m["snapshots"] = json!([]);
     let generation = accepted(&core.accept_snapshot(&m, "a", 0.0, &matching));
     assert!(!core.is_quiescent());
     assert_eq!(core.blocks(), json!([]));
@@ -318,7 +318,7 @@ fn snapshots_replace_only_their_source_and_empty_views_withdraw_content_not_owne
     accepted(&core.accept_snapshot(&snapshot(), "a", 0.0, &matching));
     let mut sibling = snapshot();
     sibling["surfaceId"] = json!("surface-b");
-    sibling["views"] = json!([view("producer-b")]);
+    sibling["snapshots"] = json!([view("producer-b")]);
     assert_eq!(
         accepted(&core.accept_snapshot(&sibling, "b", 0.0, &matching)),
         2
@@ -326,11 +326,11 @@ fn snapshots_replace_only_their_source_and_empty_views_withdraw_content_not_owne
     let mut update = snapshot();
     update["revision"] = json!(1);
     update["sourceGeneration"] = json!(1);
-    update["views"] = json!([]);
+    update["snapshots"] = json!([]);
     accepted(&core.accept_snapshot(&update, "a", 1.0, &matching));
     let blocks = core.blocks();
     assert_eq!(blocks.as_array().unwrap().len(), 1);
-    assert_eq!(blocks[0]["producer"]["key"], "producer-b");
+    assert_eq!(blocks[0]["producer"], "producer-b");
     assert_eq!(core.diagnostics()["sourceCount"], 2);
     assert_eq!(core.goodbye(&goodbye(1, 2), "a")["removed"], true);
     assert_eq!(core.blocks(), blocks);

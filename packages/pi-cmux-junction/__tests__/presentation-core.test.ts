@@ -13,15 +13,10 @@ import { PRESENTATION_PROTOCOL } from '../extensions/cmux-junction/presentation-
 
 const target = { socketPath: '/tmp/a/../cmux.sock', workspaceId: 'workspace-a' };
 
-function view(producerKey: string, itemKeys = ['item-a']) {
+function view(producer: string, keys = ['entry-a']) {
   return {
-    producer: { key: producerKey, label: `Producer ${producerKey}` },
-    items: itemKeys.map((key, index) => ({
-      key,
-      title: `Item ${index}`,
-      status: index === 0 ? 'ready' : undefined,
-      rows: [{ label: 'row', value: String(index) }],
-    })),
+    producer,
+    statuses: keys.map((key, index) => ({ key, value: `Final text ${index}` })),
   };
 }
 
@@ -38,7 +33,7 @@ function snapshot(overrides: Record<string, unknown> = {}) {
     connectionId: 'connection-a',
     sourceGeneration: null,
     revision: 0,
-    views: [view('producer-a')],
+    snapshots: [view('producer-a')],
     ...overrides,
   };
 }
@@ -50,7 +45,19 @@ function goodbye(generation: number, overrides: Record<string, unknown> = {}) {
     revision: 1,
     ...overrides,
   });
-  delete (message as any).views;
+  delete (message as any).snapshots;
+  return message;
+}
+
+function notification(overrides: Record<string, unknown> = {}) {
+  const message = snapshot({
+    kind: 'notify',
+    sourceGeneration: 1,
+    revision: 1,
+    notification: { producer: 'checks', title: 'Done' },
+    ...overrides,
+  });
+  delete (message as any).snapshots;
   return message;
 }
 
@@ -93,7 +100,7 @@ describe('presentation source identity and blocks', () => {
       {
         sourceId: sourceId(message),
         producer: view('producer-a').producer,
-        items: view('producer-a').items,
+        statuses: view('producer-a').statuses,
       },
     ]);
 
@@ -114,48 +121,48 @@ describe('presentation source identity and blocks', () => {
       runtimeId: 'runtime-b',
       pid: 4322,
       connectionId: 'connection-b',
-      views: [view('same', ['duplicate']), view('z-last', ['duplicate'])],
+      snapshots: [view('same', ['duplicate']), view('z-last', ['duplicate'])],
     });
-    const first = snapshot({ views: [view('same', ['duplicate', 'kept-in-order'])] });
+    const first = snapshot({ snapshots: [view('same', ['duplicate', 'kept-in-order'])] });
     core.acceptSnapshot(second, 'socket-b');
     core.acceptSnapshot(first, 'socket-a');
 
     const expected = [
       {
         sourceId: sourceId(first),
-        producer: first.views[0]!.producer,
-        items: first.views[0]!.items,
+        producer: first.snapshots[0]!.producer,
+        statuses: first.snapshots[0]!.statuses,
       },
       {
         sourceId: sourceId(second),
-        producer: second.views[0]!.producer,
-        items: second.views[0]!.items,
+        producer: second.snapshots[0]!.producer,
+        statuses: second.snapshots[0]!.statuses,
       },
     ].sort((left, right) => left.sourceId.localeCompare(right.sourceId));
     expect(core.blocks().slice(0, 2)).toEqual(expected);
     expect(core.blocks()[2]).toEqual({
       sourceId: sourceId(second),
-      producer: second.views[1]!.producer,
-      items: second.views[1]!.items,
+      producer: second.snapshots[1]!.producer,
+      statuses: second.snapshots[1]!.statuses,
     });
-    expect(core.blocks()[0]!.items.map((item: any) => item.key)).toEqual(
-      expected[0]!.items.map((item: any) => item.key),
+    expect(core.blocks()[0]!.statuses.map((item: any) => item.key)).toEqual(
+      expected[0]!.statuses.map((item: any) => item.key),
     );
   });
 
-  it('completely replaces one source while empty views retain its lease', () => {
+  it('completely replaces one source while empty snapshots retain its lease', () => {
     const core = createPresentationCore({ target, probePid: () => 'match' });
     const generation = acceptedGeneration(
-      core.acceptSnapshot(snapshot({ views: [view('a'), view('b')] }), 'socket-a'),
+      core.acceptSnapshot(snapshot({ snapshots: [view('a'), view('b')] }), 'socket-a'),
     );
     core.acceptSnapshot(
-      snapshot({ sourceGeneration: generation, revision: 1, views: [view('c')] }),
+      snapshot({ sourceGeneration: generation, revision: 1, snapshots: [view('c')] }),
       'socket-a',
     );
-    expect(core.blocks().map((block: any) => block.producer.key)).toEqual(['c']);
+    expect(core.blocks().map((block: any) => block.producer)).toEqual(['c']);
 
     core.acceptSnapshot(
-      snapshot({ sourceGeneration: generation, revision: 2, views: [] }),
+      snapshot({ sourceGeneration: generation, revision: 2, snapshots: [] }),
       'socket-a',
     );
     expect(core.blocks()).toEqual([]);
@@ -191,6 +198,88 @@ describe('presentation source identity and blocks', () => {
   });
 });
 
+describe('notification source admission', () => {
+  it('requires a current physical binding, including for notification-only sources', () => {
+    const core = createPresentationCore({ target, probePid: () => 'match' });
+    expect(core.acceptNotification(notification(), 'socket-a')).toEqual({
+      ok: false,
+      reason: 'fenced',
+    });
+    acceptedGeneration(core.acceptSnapshot(snapshot({ snapshots: [] }), 'socket-a'));
+    expect(core.acceptNotification(notification(), 'socket-a')).toEqual({
+      ok: true,
+      acceptedGeneration: 1,
+      acceptedRevision: 1,
+    });
+    expect(core.blocks()).toEqual([]);
+    expect(core.isQuiescent()).toBe(false);
+    expect(core.acceptNotification(notification(), 'socket-a')).toEqual({
+      ok: false,
+      reason: 'stale-revision',
+    });
+    expect(core.acceptNotification(notification({ revision: 2 }), 'socket-old')).toEqual({
+      ok: false,
+      reason: 'fenced',
+    });
+    core.connectionClosed('socket-a');
+    expect(core.acceptNotification(notification({ revision: 2 }), 'socket-a')).toEqual({
+      ok: false,
+      reason: 'fenced',
+    });
+  });
+
+  it('consumes revisions without replacing status collections and rejects dead sources atomically', () => {
+    let pid = 'match';
+    const core = createPresentationCore({ target, probePid: () => pid });
+    core.acceptSnapshot(snapshot(), 'socket-a');
+    const blocks = core.blocks();
+    expect(core.acceptNotification(notification(), 'socket-a')).toMatchObject({ ok: true });
+    expect(core.blocks()).toBe(blocks);
+    expect(core.acceptSnapshot(snapshot({ sourceGeneration: 1, revision: 1 }), 'socket-a')).toEqual(
+      { ok: false, reason: 'stale-revision' },
+    );
+    pid = 'reused';
+    expect(core.acceptNotification(notification({ revision: 2 }), 'socket-a')).toEqual({
+      ok: false,
+      reason: 'dead-source',
+    });
+    pid = 'match';
+    expect(core.acceptNotification(notification({ revision: 2 }), 'socket-a')).toMatchObject({
+      ok: true,
+    });
+    core.goodbye(goodbye(1, { revision: 3 }), 'socket-a');
+    expect(core.acceptNotification(notification({ revision: 4 }), 'socket-a')).toEqual({
+      ok: false,
+      reason: 'fenced',
+    });
+  });
+
+  it('keeps source attribution separate from the coordinator target and other source revisions', () => {
+    const core = createPresentationCore({ target, probePid: () => 'match' });
+    core.acceptSnapshot(snapshot(), 'socket-a');
+    core.acceptSnapshot(
+      snapshot({ surfaceId: 'surface-b', connectionId: 'connection-b' }),
+      'socket-b',
+    );
+    expect(
+      core.acceptNotification(
+        notification({ surfaceId: 'surface-b', connectionId: 'connection-b', sourceGeneration: 2 }),
+        'socket-a',
+      ),
+    ).toEqual({ ok: false, reason: 'fenced' });
+    expect(
+      core.acceptNotification(
+        notification({ surfaceId: 'surface-b', connectionId: 'connection-b', sourceGeneration: 2 }),
+        'socket-b',
+      ),
+    ).toMatchObject({ ok: true, acceptedGeneration: 2 });
+    expect(core.acceptNotification(notification(), 'socket-a')).toMatchObject({
+      ok: true,
+      acceptedGeneration: 1,
+    });
+  });
+});
+
 describe('presentation candidate transaction', () => {
   it('preserves state, generation, revision, receipt lease, and blocks on rejection', () => {
     let now = 10_000;
@@ -206,7 +295,11 @@ describe('presentation candidate transaction', () => {
     now += PRESENTATION_RECEIPT_EXPIRY_MS - 1;
     expect(
       core.acceptSnapshot(
-        snapshot({ sourceGeneration: generation + 1, revision: 1, views: [view('replacement')] }),
+        snapshot({
+          sourceGeneration: generation + 1,
+          revision: 1,
+          snapshots: [view('replacement')],
+        }),
         'socket-a',
       ),
     ).toEqual({ ok: false, reason: 'fenced' });
@@ -235,7 +328,7 @@ describe('presentation candidate transaction', () => {
     expect(
       core.acceptSnapshot(snapshot({ sourceGeneration: generation, revision: 1 }), 'socket-a'),
     ).toEqual({ ok: false, reason: 'dead-source' });
-    expect(core.blocks()[0].producer.key).toBe('producer-a');
+    expect(core.blocks()[0].producer).toBe('producer-a');
   });
 
   it('enforces 16 sources without consuming a generation on rejection', () => {
@@ -249,7 +342,7 @@ describe('presentation candidate transaction', () => {
             runtimeId: `runtime-${index}`,
             pid: 5_000 + index,
             connectionId: `connection-${index}`,
-            views: [],
+            snapshots: [],
           }),
           `socket-${index}`,
         ),
@@ -263,7 +356,7 @@ describe('presentation candidate transaction', () => {
           runtimeId: 'overflow',
           pid: 9_999,
           connectionId: 'overflow',
-          views: [],
+          snapshots: [],
         }),
         'socket-overflow',
       ),
@@ -288,7 +381,7 @@ describe('presentation fencing and liveness', () => {
         snapshot({
           sourceGeneration: generation,
           revision: 2,
-          views: [view('late-old-socket')],
+          snapshots: [view('late-old-socket')],
         }),
         'socket-old',
       ),

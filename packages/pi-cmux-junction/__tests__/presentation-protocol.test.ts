@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   createPresentationAck,
@@ -5,412 +6,220 @@ import {
   decodePresentationRequest,
   decodePresentationRequestLine,
   decodePresentationResponseLine,
-  MAX_PRESENTATION_CONNECTION_ID_BYTES,
-  MAX_PRESENTATION_IDENTITY_BYTES,
-  MAX_PRESENTATION_ITEMS,
-  MAX_PRESENTATION_PRODUCERS,
+  PRESENTATION_PROTOCOL,
   MAX_PRESENTATION_REQUEST_LINE_BYTES,
   MAX_PRESENTATION_RESPONSE_LINE_BYTES,
-  MAX_PRESENTATION_ROWS,
-  PRESENTATION_ACK_FIELDS,
-  PRESENTATION_COMMON_FIELDS,
-  PRESENTATION_PROTOCOL,
-  PRESENTATION_REJECTION_FIELDS,
-  PRESENTATION_REJECTION_REASONS,
-  PRESENTATION_SNAPSHOT_FIELDS,
+  normalizePublicStatusSnapshot,
+  normalizePublicNotificationRequest,
 } from '../extensions/cmux-junction/presentation-protocol.mjs';
-import { normalizeProducerView } from '../extensions/cmux-junction/producer-view.js';
-
-const hygieneView = {
-  producer: { key: 'pi-session-hygiene', label: 'Session Hygiene' },
-  items: [
-    {
-      key: 'session-hygiene',
-      title: 'Session health',
-      status: '🟡 ctx watch',
-      rows: [],
-    },
-    {
-      key: 'session-hygiene-cache',
-      title: 'Cache',
-      status: 'cache 80%',
-      rows: [],
-    },
-  ],
-};
 
 function snapshot(overrides: Record<string, unknown> = {}) {
   return {
     protocol: PRESENTATION_PROTOCOL,
     kind: 'snapshot',
-    workspaceId: 'workspace-a',
-    surfaceId: 'surface-a',
-    sessionId: 'session-a',
-    runtimeId: 'runtime-a',
-    pid: 4321,
-    processStartedAt: 1_700_000_000_000,
-    connectionId: 'connection-a',
+    workspaceId: 'w',
+    surfaceId: 's',
+    sessionId: 'session',
+    runtimeId: 'runtime',
+    pid: 42,
+    processStartedAt: 1000,
+    connectionId: 'connection',
     sourceGeneration: null,
     revision: 0,
-    views: [hygieneView],
+    snapshots: [{ producer: 'p', statuses: [{ key: 'k', value: 'v' }] }],
     ...overrides,
   };
 }
-
-function goodbye(overrides: Record<string, unknown> = {}) {
-  const message = snapshot({
-    kind: 'goodbye',
-    sourceGeneration: 7,
-    revision: 1,
-    ...overrides,
-  });
-  Reflect.deleteProperty(message, 'views');
-  return message;
-}
-
-function fullView(index: number): {
-  producer: { key: string; label: string };
-  items: Array<{
-    key: string;
-    title: string;
-    rows: Array<{ value: string; detail?: string }>;
-  }>;
-} {
+function notify() {
+  const common = snapshot();
+  Reflect.deleteProperty(common, 'snapshots');
   return {
-    producer: { key: `producer-${String(index).padStart(2, '0')}`, label: 'P' },
-    items: Array.from({ length: 8 }, (_, item) => ({
-      key: `item-${item}`,
-      title: 'T',
-      rows: Array.from({ length: 8 }, () => ({ value: 'V' })),
-    })),
+    ...common,
+    kind: 'notify',
+    sourceGeneration: 7,
+    notification: {
+      producer: 'p',
+      title: 'title',
+      body: 'a\tb\r\nc',
+      effects: { desktop: false, command: true },
+    },
   };
 }
-
-function exactSizeView(index: number) {
-  const view = fullView(index);
-  for (const item of view.items) {
-    item.rows = item.rows.map(() => ({ value: 'V', detail: 'x' }));
-  }
-  let remaining = 8_192 - Buffer.byteLength(JSON.stringify(view), 'utf8');
-  for (const item of view.items) {
-    for (const row of item.rows) {
-      const added = Math.min(remaining, 255);
-      row.detail = `${row.detail ?? ''}${'x'.repeat(added)}`;
-      remaining -= added;
-    }
-  }
-  expect(remaining).toBe(0);
-  expect(Buffer.byteLength(JSON.stringify(view), 'utf8')).toBe(8_192);
-  return view;
+function goodbye() {
+  const common = snapshot();
+  Reflect.deleteProperty(common, 'snapshots');
+  return { ...common, kind: 'goodbye', sourceGeneration: 7 };
 }
 
-describe('presentation request protocol', () => {
-  it('freezes separate exact snapshot and goodbye envelopes without sentAt', () => {
-    expect(PRESENTATION_PROTOCOL).toBe('pi-junction.presentation.v1');
-    expect(PRESENTATION_PROTOCOL).not.toBe('pi-junction.lifecycle.v1');
-    expect(PRESENTATION_SNAPSHOT_FIELDS).toEqual([...PRESENTATION_COMMON_FIELDS, 'views']);
-    expect(PRESENTATION_SNAPSHOT_FIELDS).not.toContain('sentAt');
-
-    const decoded = decodePresentationRequest(snapshot());
-    expect(decoded.ok).toBe(true);
-    if (!('value' in decoded)) return;
-    expect(Object.keys(decoded.value).sort()).toEqual([...PRESENTATION_SNAPSHOT_FIELDS].sort());
-    expect(Object.isFrozen(decoded.value)).toBe(true);
-    expect(Object.isFrozen(decoded.value.views)).toBe(true);
-    expect(Object.isFrozen(decoded.value.views[0].items[0].rows)).toBe(true);
-
-    const decodedGoodbye = decodePresentationRequest(goodbye());
-    expect(decodedGoodbye.ok).toBe(true);
-    if ('value' in decodedGoodbye) {
-      expect(Object.keys(decodedGoodbye.value).sort()).toEqual(
-        [...PRESENTATION_COMMON_FIELDS].sort(),
-      );
-      expect(decodedGoodbye.value).not.toHaveProperty('views');
+describe('presentation v2 protocol', () => {
+  it('matches shared public fixtures without requiring the Rust parity driver', () => {
+    const fixture = JSON.parse(
+      readFileSync(
+        new URL('../extensions/cmux-junction/wire-fixtures/public-events.json', import.meta.url),
+        'utf8',
+      ),
+    );
+    expect(fixture.protocol).toBe(PRESENTATION_PROTOCOL);
+    for (const [cases, normalize] of [
+      [fixture.status, normalizePublicStatusSnapshot],
+      [fixture.notification, normalizePublicNotificationRequest],
+    ] as const) {
+      for (const entry of cases) {
+        const result = normalize(entry.input);
+        expect(result.ok, entry.name).toBe(entry.valid);
+        if (entry.valid) expect(result.value, entry.name).toEqual(entry.input);
+      }
     }
+    for (const entry of fixture.wireRejections)
+      expect(decodePresentationRequest(snapshot(entry.patch)), entry.name).toEqual({
+        ok: false,
+        reason: entry.reason,
+      });
   });
 
-  it('copies a complete Session Hygiene-shaped normalized view', () => {
-    const input = structuredClone(snapshot());
-    const expected = structuredClone(input.views);
+  it('hard cuts over exact envelopes, copies data and preserves omitted native fields', () => {
+    expect(PRESENTATION_PROTOCOL).toBe('pi-junction.presentation.v2');
+    for (const input of [snapshot(), snapshot({ snapshots: [] }), notify(), goodbye()]) {
+      const result = decodePresentationRequest(input);
+      expect(result).toEqual({ ok: true, value: input });
+      if ('value' in result) expect(Object.isFrozen(result.value)).toBe(true);
+    }
+    const input = snapshot();
     const decoded = decodePresentationRequest(input);
-    expect(decoded.ok).toBe(true);
-    if (!('value' in decoded)) return;
-    (input.views as (typeof hygieneView)[])[0]!.producer.label = 'mutated';
-    expect(decoded.value.views).toEqual(expected);
-    expect(decoded.value.views[0]).not.toBe((input.views as unknown[])[0]);
+    input.snapshots[0]!.statuses[0]!.value = 'mutated';
+    if ('value' in decoded) {
+      expect(decoded.value.snapshots[0].statuses[0]).toEqual({ key: 'k', value: 'v' });
+      expect(Object.isFrozen(decoded.value.snapshots[0].statuses[0])).toBe(true);
+    }
+    expect(
+      decodePresentationRequest(snapshot({ protocol: 'pi-junction.presentation.v1' })),
+    ).toEqual({ ok: false, reason: 'protocol' });
+    expect(decodePresentationRequest(snapshot({ views: [] }))).toEqual({
+      ok: false,
+      reason: 'fields',
+    });
   });
 
   it.each([
-    ['unknown request field', () => snapshot({ sentAt: 1 })],
-    ['nullable goodbye generation', () => goodbye({ sourceGeneration: null })],
-    ['empty producer items', () => snapshot({ views: [{ ...hygieneView, items: [] }] })],
-    [
-      'missing normalized rows',
-      () => snapshot({ views: [{ ...hygieneView, items: [{ key: 'a', title: 'A' }] }] }),
-    ],
-    [
-      'unknown nested field',
-      () =>
-        snapshot({
-          views: [{ ...hygieneView, items: [{ key: 'a', title: 'A', rows: [], metadata: true }] }],
-        }),
-    ],
-    ['duplicate producer key', () => snapshot({ views: [fullView(0), fullView(0)] })],
-    ['unsorted producer keys', () => snapshot({ views: [fullView(1), fullView(0)] })],
-    [
-      'duplicate item key',
-      () =>
-        snapshot({
-          views: [
-            {
-              producer: { key: 'p', label: 'P' },
-              items: [
-                { key: 'i', title: 'I', rows: [] },
-                { key: 'i', title: 'I', rows: [] },
-              ],
-            },
-          ],
-        }),
-    ],
-    [
-      'invalid nested URL',
-      () =>
-        snapshot({
-          views: [
-            {
-              producer: { key: 'p', label: 'P' },
-              items: [{ key: 'i', title: 'I', rows: [], href: 'http://example.com' }],
-            },
-          ],
-        }),
-    ],
-  ])('rejects %s', (_name, candidate) => {
-    expect(decodePresentationRequest(candidate()).ok).toBe(false);
-  });
+    snapshot({ sentAt: 1 }),
+    snapshot({ kind: 'update' }),
+    snapshot({ sourceGeneration: 0 }),
+    snapshot({ pid: 0 }),
+    snapshot({ revision: -1 }),
+    snapshot({ workspaceId: '\0' }),
+    snapshot({ snapshots: [{ producer: 'p', statuses: [] }] }),
+    snapshot({ snapshots: [{ producer: 'p', statuses: [{ key: 'k', value: 'a\u2028b' }] }] }),
+    snapshot({ snapshots: [{ producer: 'p', statuses: [{ key: 'k', value: '--deploy' }] }] }),
+    snapshot({
+      snapshots: [{ producer: 'p', statuses: [{ key: 'k', value: 'v', priority: 10000 }] }],
+    }),
+    { ...notify(), sourceGeneration: null },
+    { ...notify(), snapshots: [] },
+    { ...notify(), notification: { producer: 'p', title: 'title', effects: { command: 'echo' } } },
+    { ...goodbye(), sourceGeneration: null },
+  ])('rejects invalid shape %#', (input) =>
+    expect(decodePresentationRequest(input).ok).toBe(false),
+  );
 
-  it('tracks producer-view.ts nested grammar and per-view exact limits', () => {
-    const exactItems = {
-      producer: { key: 'producer', label: 'Producer' },
-      items: Array.from({ length: 32 }, (_, index) => ({
-        key: `item-${index}`,
-        title: 'Item',
-        rows: [],
-      })),
-    };
-    const exactRowsPerItem = {
-      producer: { key: 'producer', label: 'Producer' },
-      items: [
-        {
-          key: 'item',
-          title: 'Item',
-          progress: { label: 'Complete', value: 1, max: 2 },
-          rows: Array.from({ length: 16 }, () => ({
-            label: 'Check',
-            value: 'Passed',
-            detail: 'Verified',
-            href: 'https://example.com/check',
-          })),
-          href: 'https://example.com/item',
-        },
-      ],
-    };
-    const exactRowsPerView = {
-      producer: { key: 'producer', label: 'Producer' },
-      items: Array.from({ length: 16 }, (_, index) => ({
-        key: `item-${index}`,
-        title: 'Item',
-        rows: Array.from({ length: 16 }, () => ({ value: 'Passed' })),
-      })),
-    };
-    const cases: Array<[unknown, boolean]> = [
-      [exactItems, true],
-      [
-        { ...exactItems, items: [...exactItems.items, { key: 'over', title: 'Item', rows: [] }] },
-        false,
-      ],
-      [exactRowsPerItem, true],
-      [
-        {
-          ...exactRowsPerItem,
-          items: [
-            {
-              ...exactRowsPerItem.items[0],
-              rows: [...exactRowsPerItem.items[0]!.rows, { value: 'Over' }],
-            },
-          ],
-        },
-        false,
-      ],
-      [exactRowsPerView, true],
-      [
-        {
-          producer: exactRowsPerView.producer,
-          items: [
-            ...exactRowsPerView.items,
-            {
-              key: 'item-over',
-              title: 'Item',
-              rows: Array.from({ length: 16 }, () => ({ value: 'Passed' })),
-            },
-          ],
-        },
-        false,
-      ],
-      [
-        {
-          producer: { key: 'producer', label: 'Producer' },
-          items: [{ key: 'item', title: 'Item', rows: [], unknown: true }],
-        },
-        false,
-      ],
-      [
-        {
-          producer: { key: 'producer', label: 'Producer' },
-          items: [{ key: 'item', title: 'Item', rows: [], href: 'http://example.com' }],
-        },
-        false,
-      ],
-      [
-        {
-          producer: { key: 'producer', label: 'Producer' },
-          items: [
-            {
-              key: 'item',
-              title: 'Item',
-              rows: [],
-              progress: { label: 'Done', value: 2, max: 1 },
-            },
-          ],
-        },
-        false,
-      ],
-    ];
-
-    for (const [candidate, accepted] of cases) {
-      const normalized = normalizeProducerView(candidate);
-      expect(normalized.ok).toBe(accepted);
-      const transportCandidate = normalized.ok ? normalized.value : candidate;
-      expect(decodePresentationRequest(snapshot({ views: [transportCandidate] })).ok).toBe(
-        accepted,
-      );
-    }
-
-    const exactBytes = exactSizeView(0);
-    expect(decodePresentationRequest(snapshot({ views: [exactBytes] })).ok).toBe(true);
-    const oneOver = structuredClone(exactBytes);
-    const extensible = oneOver.items
-      .flatMap((item) => item.rows)
-      .find((row) => (row.detail?.length ?? 0) < 256);
-    expect(extensible).toBeDefined();
-    extensible!.detail = `${extensible!.detail ?? ''}x`;
-    expect(Buffer.byteLength(JSON.stringify(oneOver), 'utf8')).toBe(8_193);
-    expect(decodePresentationRequest(snapshot({ views: [oneOver] })).ok).toBe(false);
-  });
-
-  it('enforces UTF-8 identity and ASCII connection-ID exact boundaries', () => {
-    expect(
-      decodePresentationRequest(
-        snapshot({ workspaceId: 'é'.repeat(MAX_PRESENTATION_IDENTITY_BYTES / 2) }),
-      ).ok,
-    ).toBe(true);
-    expect(
-      decodePresentationRequest(
-        snapshot({ workspaceId: `${'é'.repeat(MAX_PRESENTATION_IDENTITY_BYTES / 2)}x` }),
-      ).ok,
-    ).toBe(false);
-    expect(
-      decodePresentationRequest(
-        snapshot({ connectionId: 'x'.repeat(MAX_PRESENTATION_CONNECTION_ID_BYTES) }),
-      ).ok,
-    ).toBe(true);
-    expect(
-      decodePresentationRequest(
-        snapshot({ connectionId: 'x'.repeat(MAX_PRESENTATION_CONNECTION_ID_BYTES + 1) }),
-      ).ok,
-    ).toBe(false);
-  });
-
-  it('accepts exact Phase-1 aggregate limits and rejects each one-over limit', () => {
-    const views = Array.from({ length: MAX_PRESENTATION_PRODUCERS }, (_, index) => fullView(index));
-    expect(views).toHaveLength(64);
-    expect(views.flatMap((view) => view.items)).toHaveLength(MAX_PRESENTATION_ITEMS);
-    expect(views.flatMap((view) => view.items.flatMap((item) => item.rows))).toHaveLength(
-      MAX_PRESENTATION_ROWS,
+  it('orders unique producers by UTF-8 rather than UTF-16 and enforces aggregate capacities', () => {
+    const make = (producer: string, count = 1) => ({
+      producer,
+      statuses: Array.from({ length: count }, (_, i) => ({ key: String(i), value: 'v' })),
+    });
+    expect(decodePresentationRequest(snapshot({ snapshots: [make('\ue000'), make('𐀀')] })).ok).toBe(
+      true,
     );
-    expect(decodePresentationRequest(snapshot({ views })).ok).toBe(true);
-    expect(decodePresentationRequest(snapshot({ views: [...views, fullView(64)] })).ok).toBe(false);
-
-    const tooManyItems = structuredClone(views);
-    tooManyItems[0]!.items.push({ key: 'item-8', title: 'T', rows: [] });
-    expect(decodePresentationRequest(snapshot({ views: tooManyItems })).ok).toBe(false);
-
-    const tooManyRows = structuredClone(views);
-    tooManyRows[0]!.items[0]!.rows.push({ value: 'V' });
-    expect(decodePresentationRequest(snapshot({ views: tooManyRows })).ok).toBe(false);
+    for (const snapshots of [
+      [make('𐀀'), make('\ue000')],
+      [make('p'), make('p')],
+    ])
+      expect(decodePresentationRequest(snapshot({ snapshots }))).toEqual({
+        ok: false,
+        reason: 'producer-order',
+      });
+    const full = Array.from({ length: 16 }, (_, i) => make(String(i).padStart(2, '0'), 32));
+    expect(decodePresentationRequest(snapshot({ snapshots: full })).ok).toBe(true);
+    expect(decodePresentationRequest(snapshot({ snapshots: [...full, make('z')] }))).toEqual({
+      ok: false,
+      reason: 'capacity',
+    });
+    expect(
+      decodePresentationRequest(
+        snapshot({
+          snapshots: Array.from({ length: 65 }, (_, i) => make(String(i).padStart(2, '0'))),
+        }),
+      ),
+    ).toEqual({ ok: false, reason: 'snapshots' });
   });
 
-  it('executes the maximum 64-view envelope and proves it fits 528 KiB', () => {
-    const views = Array.from({ length: 64 }, (_, index) => exactSizeView(index));
-    const line = JSON.stringify(snapshot({ views }));
-    expect(Buffer.byteLength(JSON.stringify(views), 'utf8')).toBe(64 * 8_192 + 63 + 2);
-    expect(Buffer.byteLength(line, 'utf8')).toBeLessThanOrEqual(
+  it('fits 64 individually maximal 8192-byte events plus worst-case escaped identity into 528 KiB', () => {
+    const snapshots = Array.from({ length: 64 }, (_, i) => {
+      const result = {
+        producer: String(i).padStart(2, '0'),
+        statuses: Array.from({ length: 8 }, (_, j) => ({ key: String(j), value: 'x'.repeat(990) })),
+      };
+      let remaining = 8192 - Buffer.byteLength(JSON.stringify(result));
+      for (const entry of result.statuses) {
+        const added = Math.min(remaining, 1024 - entry.value.length);
+        entry.value += 'x'.repeat(added);
+        remaining -= added;
+      }
+      expect(Buffer.byteLength(JSON.stringify(result))).toBe(8192);
+      return result;
+    });
+    const input = snapshot({
+      workspaceId: '"'.repeat(256),
+      surfaceId: '"'.repeat(256),
+      sessionId: '"'.repeat(256),
+      runtimeId: '"'.repeat(256),
+      snapshots,
+    });
+    expect(Buffer.byteLength(JSON.stringify(input))).toBeLessThan(
       MAX_PRESENTATION_REQUEST_LINE_BYTES,
     );
-    expect(decodePresentationRequestLine(line).ok).toBe(true);
+    expect(decodePresentationRequest(input).ok).toBe(true);
   });
 
-  it('accepts exact request lines and rejects one byte over', () => {
-    const base = JSON.stringify(snapshot({ views: [] }));
-    const exact = base + ' '.repeat(MAX_PRESENTATION_REQUEST_LINE_BYTES - Buffer.byteLength(base));
-    expect(decodePresentationRequestLine(exact).ok).toBe(true);
-    expect(decodePresentationRequestLine(`${exact} `).ok).toBe(false);
+  it('bounds request framing and invalid JSON without accepting multiple lines', () => {
+    for (const line of [
+      'null',
+      '[]',
+      '{',
+      JSON.stringify(snapshot()) + '\n',
+      'x'.repeat(MAX_PRESENTATION_REQUEST_LINE_BYTES + 1),
+    ])
+      expect(decodePresentationRequestLine(line).ok).toBe(false);
   });
-});
 
-describe('presentation response protocol', () => {
-  it('uses exact ACK and rejection fields and all seven rejection reasons', () => {
-    const message = snapshot();
-    const ack = createPresentationAck(message, 7);
-    expect(Object.keys(ack).sort()).toEqual([...PRESENTATION_ACK_FIELDS].sort());
-    expect(decodePresentationResponseLine(JSON.stringify(ack), message)).toEqual(ack);
-    expect(PRESENTATION_REJECTION_REASONS).toEqual([
-      'wrong-target',
-      'fenced',
-      'stale-revision',
-      'dead-source',
-      'source-limit',
-      'identity-collision',
-      'capacity',
-    ]);
-    for (const reason of PRESENTATION_REJECTION_REASONS) {
-      const rejection = createPresentationRejection(message, reason);
-      expect(Object.keys(rejection).sort()).toEqual([...PRESENTATION_REJECTION_FIELDS].sort());
+  it('requires exact response identity, kind, revision and generation for notification admission', () => {
+    for (const message of [snapshot(), notify(), goodbye()]) {
+      const ack = createPresentationAck(message, 7);
+      expect(decodePresentationResponseLine(JSON.stringify(ack), message)).toEqual(ack);
+      const rejection = createPresentationRejection(message, 'notification-capacity');
       expect(decodePresentationResponseLine(JSON.stringify(rejection), message)).toEqual(rejection);
+      for (const overrides of [
+        { surfaceId: 'other' },
+        { acceptedRevision: 99 },
+        { acceptedKind: 'bogus' },
+        { extra: true },
+        { protocol: 'pi-junction.presentation.v1' },
+      ])
+        expect(
+          decodePresentationResponseLine(JSON.stringify({ ...ack, ...overrides }), message),
+        ).toBe(null);
+      if (message.kind !== 'snapshot')
+        expect(
+          decodePresentationResponseLine(
+            JSON.stringify({ ...ack, acceptedGeneration: 8 }),
+            message,
+          ),
+        ).toBe(null);
+      expect(
+        decodePresentationResponseLine(
+          'x'.repeat(MAX_PRESENTATION_RESPONSE_LINE_BYTES + 1),
+          message,
+        ),
+      ).toBe(null);
     }
-  });
-
-  it('requires exact echoed identity, generation, revision, kind, and fields', () => {
-    const message = snapshot({ sourceGeneration: 7, revision: 4 });
-    const ack = createPresentationAck(message, 7);
-    const rejection = createPresentationRejection(message, 'fenced');
-    for (const changed of [
-      { ...ack, workspaceId: 'other' },
-      { ...ack, acceptedRevision: 5 },
-      { ...ack, acceptedKind: 'goodbye' },
-      { ...ack, extra: true },
-      { ...rejection, rejectedGeneration: 8 },
-      { ...rejection, rejectedRevision: 5 },
-      { ...rejection, reason: 'unknown' },
-    ]) {
-      expect(decodePresentationResponseLine(JSON.stringify(changed), message)).toBeNull();
-    }
-  });
-
-  it('accepts exact response lines and rejects one byte over', () => {
-    const message = snapshot();
-    const base = JSON.stringify(createPresentationAck(message, 7));
-    const exact = base + ' '.repeat(MAX_PRESENTATION_RESPONSE_LINE_BYTES - Buffer.byteLength(base));
-    expect(decodePresentationResponseLine(exact, message)).not.toBeNull();
-    expect(decodePresentationResponseLine(`${exact} `, message)).toBeNull();
   });
 });

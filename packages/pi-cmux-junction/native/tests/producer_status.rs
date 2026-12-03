@@ -1,6 +1,6 @@
 use junction_coordinator::{
     commands::{self, CommandResult},
-    producer_status::{status_args, status_key, status_text, ProducerStatus},
+    producer_status::{status_args, status_key, ProducerStatus},
 };
 use serde_json::{json, Value};
 
@@ -8,8 +8,7 @@ fn target() -> Value {
     json!({"socketPath":"socket; not a shell", "workspaceId":"workspace"})
 }
 fn blocks(title: &str) -> Value {
-    json!([{"sourceId":"source-a","producer":{"key":"checks","label":"Checks"},
-        "items":[{"key":"test","title":title,"status":"Passed","rows":[]}]}])
+    json!([{"sourceId":"source-a","producer":"checks", "statuses":[{"key":"test","value":title}]}])
 }
 fn result(ok: bool, stdout: &[u8]) -> CommandResult {
     CommandResult {
@@ -28,21 +27,8 @@ fn next(publisher: &mut ProducerStatus, now: f64, verb: &str) -> Vec<String> {
 
 #[test]
 fn exact_text_keys_and_utf8_maximum_without_presentation_decoration() {
-    assert_eq!(
-        status_text("Checks", "Passed", Some("Passed")),
-        "Checks: Passed"
-    );
-    assert_eq!(
-        status_text("Checks", "Tests", Some("Passed")),
-        "Checks: Tests: Passed"
-    );
-    assert_eq!(status_text("Checks", "Tests", None), "Checks: Tests");
-    let label = "é".repeat(64);
-    let title = "界".repeat(42) + "ab";
-    let status = "🦀".repeat(32);
-    let text = status_text(&label, &title, Some(&status));
-    assert_eq!(text.len(), 388);
-    assert_eq!(text, format!("{label}: {title}: {status}"));
+    let text = "🦀".repeat(256);
+    assert_eq!(text.len(), 1024);
     let key = status_key("source", "producer", "item");
     assert_eq!(key.len(), "pi-junction-producer-v1-".len() + 64);
     assert!(key["pi-junction-producer-v1-".len()..]
@@ -50,7 +36,7 @@ fn exact_text_keys_and_utf8_maximum_without_presentation_decoration() {
         .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
     assert_ne!(status_key("a", "b:c", "d"), status_key("a:b", "c", "d"));
     assert_ne!(key, status_key("other", "producer", "item"));
-    let args = status_args(&target(), &key, Some(&text));
+    let args = status_args(&target(), &key, Some(&json!({"value":text})));
     assert_eq!(
         args,
         [
@@ -60,7 +46,11 @@ fn exact_text_keys_and_utf8_maximum_without_presentation_decoration() {
             &key,
             &text,
             "--workspace",
-            "workspace"
+            "workspace",
+            "--priority",
+            "0",
+            "--format",
+            "plain"
         ]
     );
     assert_eq!(
@@ -80,11 +70,10 @@ fn exact_text_keys_and_utf8_maximum_without_presentation_decoration() {
 fn renders_all_items_and_sources_then_clears_only_attempted_keys() {
     let mut p = ProducerStatus::default();
     let mut views = blocks("Tests");
-    views[0]["items"][0]["summary"] = json!("not rendered");
-    views[0]["items"]
+    views[0]["statuses"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"key":"lint","title":"Lint","rows":[]}));
+        .push(json!({"key":"lint","value":"Lint"}));
     let mut second = views[0].clone();
     second["sourceId"] = json!("source-b");
     views.as_array_mut().unwrap().push(second);
@@ -92,7 +81,7 @@ fn renders_all_items_and_sources_then_clears_only_attempted_keys() {
     let mut keys = Vec::new();
     for _ in 0..4 {
         let args = next(&mut p, 0.0, "set-status");
-        assert!(args[4] == "Checks: Tests: Passed" || args[4] == "Checks: Lint");
+        assert!(args[4] == "Tests" || args[4] == "Lint");
         assert!(!keys.contains(&args[3]));
         keys.push(args[3].clone());
         p.completed(&result(true, b"OK"), 0.0);
@@ -122,13 +111,13 @@ fn every_item_is_published_beyond_preview_and_single_view_limits() {
             let items: Vec<_> = (0..32)
                 .map(|item| {
                     json!({
-                        "key":format!("item-{item}"), "title":format!("Item {item}"), "rows":[]
+                        "key":format!("item-{item}"), "value":format!("Item {item}")
                     })
                 })
                 .collect();
             blocks.push(json!({"sourceId":format!("source-{source}"),
-                "producer":{"key":format!("producer-{producer}"),"label":"Checks"},
-                "items":items}));
+                "producer":format!("producer-{producer}"),
+                "statuses":items}));
         }
     }
     let mut p = ProducerStatus::default();
@@ -137,7 +126,7 @@ fn every_item_is_published_beyond_preview_and_single_view_limits() {
     for _ in 0..192 {
         let args = next(&mut p, 0.0, "set-status");
         assert!(keys.insert(args[3].clone()));
-        assert!(args[4].starts_with("Checks: Item "));
+        assert!(args[4].starts_with("Item "));
         p.completed(&result(true, b"OK"), 0.0);
     }
     assert_eq!(keys.len(), 192);
@@ -181,16 +170,13 @@ fn in_flight_updates_and_desired_during_clear_publish_latest_content() {
     p.reconcile(&blocks("Latest"), 2.0);
     assert!(p.next_command(&target(), 2.0).is_none());
     p.completed(&result(true, b"OK"), 3.0);
-    assert_eq!(next(&mut p, 3.0, "set-status")[4], "Checks: Latest: Passed");
+    assert_eq!(next(&mut p, 3.0, "set-status")[4], "Latest");
     p.completed(&result(true, b"OK"), 3.0);
     p.reconcile(&json!([]), 4.0);
     next(&mut p, 4.0, "clear-status");
     p.reconcile(&blocks("Returned"), 5.0);
     p.completed(&result(true, b"OK"), 6.0);
-    assert_eq!(
-        next(&mut p, 6.0, "set-status")[4],
-        "Checks: Returned: Passed"
-    );
+    assert_eq!(next(&mut p, 6.0, "set-status")[4], "Returned");
 }
 
 #[test]
@@ -203,7 +189,7 @@ fn failures_invalidate_previous_ack_and_track_possibly_set_keys_for_cleanup() {
     next(&mut p, 1.0, "set-status");
     p.completed(&result(false, b""), 1.0);
     p.reconcile(&blocks("Old"), 2.0);
-    assert_eq!(next(&mut p, 2.0, "set-status")[4], "Checks: Old: Passed");
+    assert_eq!(next(&mut p, 2.0, "set-status")[4], "Old");
     p.reconcile(&json!([]), 3.0);
     assert_eq!(p.cleanup_commands(&target())[0][3], key);
     p.completed(&result(false, b""), 3.0);
@@ -221,16 +207,16 @@ fn continuously_changed_first_key_cannot_starve_other_due_keys() {
     let mut p = ProducerStatus::default();
     let mut views = blocks("Tests");
     for i in 0..7 {
-        views[0]["items"]
+        views[0]["statuses"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"key":format!("item-{i}"),"title":"Tests","rows":[]}));
+            .push(json!({"key":format!("item-{i}"),"value":"Tests"}));
     }
     let mut seen = Vec::new();
     for now in 0..8 {
         // Every completion fails and all keys change, making every key due.
-        for item in views[0]["items"].as_array_mut().unwrap() {
-            item["title"] = json!(format!("Tests {now}"));
+        for item in views[0]["statuses"].as_array_mut().unwrap() {
+            item["value"] = json!(format!("Tests {now}"));
         }
         p.reconcile(&views, now as f64);
         let args = next(&mut p, now as f64, "set-status");
@@ -239,6 +225,195 @@ fn continuously_changed_first_key_cannot_starve_other_due_keys() {
         p.completed(&result(false, b""), now as f64);
     }
     assert_eq!(seen.len(), 8);
+}
+
+#[test]
+fn styling_only_changes_reset_and_old_completions_do_not_ack_new_styles() {
+    let mut p = ProducerStatus::default();
+    let mut rich = blocks("final text");
+    for (k, v) in [
+        ("icon", json!("emoji:🦀")),
+        ("color", json!("#Aa00FF")),
+        ("priority", json!(-7)),
+        ("format", json!("markdown")),
+        ("url", json!("http://example.com")),
+    ] {
+        rich[0]["statuses"][0][k] = v;
+    }
+    p.reconcile(&rich, 0.0);
+    let first = next(&mut p, 0.0, "set-status");
+    for flag in ["--icon", "--color", "--priority", "--format", "--url"] {
+        assert!(first.iter().any(|s| s == flag));
+    }
+    let mut newer = rich.clone();
+    newer[0]["statuses"][0]["color"] = json!("#000000");
+    p.reconcile(&newer, 1.0);
+    p.completed(&result(true, b"OK"), 2.0);
+    let second = next(&mut p, 2.0, "set-status");
+    assert!(second.windows(2).any(|w| w == ["--color", "#000000"]));
+    p.completed(&result(true, b"OK"), 2.0);
+    p.reconcile(&blocks("final text"), 3.0);
+    let plain = next(&mut p, 3.0, "set-status");
+    assert_eq!(plain[4], "final text");
+    assert_eq!(plain[3], first[3]);
+    assert!(plain.windows(2).any(|w| w == ["--priority", "0"]));
+    assert!(plain.windows(2).any(|w| w == ["--format", "plain"]));
+    for flag in ["--icon", "--color", "--url"] {
+        assert!(!plain.iter().any(|s| s == flag));
+    }
+    p.completed(&result(true, b"OK"), 3.0);
+    assert!(p.next_command(&target(), 4.0).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn installed_cli_round_trips_native_parser_backslashes_quotes_unicode_and_full_value() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        process::Command,
+    };
+    let cli = "/Applications/cmux.app/Contents/Resources/bin/cmux";
+    if !std::path::Path::new(cli).exists() {
+        return;
+    }
+    // Tokenization and option scanning mirror cmux 12023d89f's
+    // SidebarMetadataArgumentParser, not POSIX shell parsing.
+    fn parse(raw: &str) -> (Vec<String>, std::collections::HashMap<String, String>) {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut quote = None;
+        let mut chars = raw.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            if let Some(q) = quote {
+                if c == q {
+                    quote = None;
+                    continue;
+                }
+                if c == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, 'n' | 'r' | 't' | '\"' | '\'' | '\\') {
+                            current.push(match chars.next().unwrap() {
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                n => n,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                current.push(c);
+                continue;
+            }
+            if c == '\'' || c == '\"' {
+                quote = Some(c);
+                continue;
+            }
+            if c.is_whitespace() {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            } else {
+                current.push(c);
+            }
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+        let mut positional = Vec::new();
+        let mut options = std::collections::HashMap::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            let token = &tokens[i];
+            if token == "--" {
+                i += 1;
+                continue;
+            }
+            if let Some(t) = token.strip_prefix("--") {
+                if let Some((k, v)) = t.split_once('=') {
+                    options.insert(k.into(), v.into());
+                } else {
+                    let value = if i + 1 < tokens.len() && !tokens[i + 1].starts_with("--") {
+                        i += 1;
+                        tokens[i].clone()
+                    } else {
+                        String::new()
+                    };
+                    options.insert(t.into(), value);
+                }
+            } else {
+                positional.push(token.clone());
+            }
+            i += 1;
+        }
+        (positional, options)
+    }
+    let socket = format!("/tmp/junction-status-{}", std::process::id());
+    let listener = UnixListener::bind(&socket).unwrap();
+    let values = vec![
+        "ordinary".into(),
+        r"literal\n\t\r\\end".into(),
+        r#"quotes '\" and slash\"#.into(),
+        " padded 界🦀 ".into(),
+        "🦀".repeat(256),
+    ];
+    let peer = std::thread::spawn(move || {
+        let mut frames = Vec::new();
+        for _ in 0..values.len() {
+            let (mut c, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(c.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line, "auth junction-fixture-password\n");
+            c.write_all(b"OK\n").unwrap();
+            let mut line = String::new();
+            BufReader::new(c.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            c.write_all(b"OK\n").unwrap();
+            frames.push(line);
+        }
+        (values, frames)
+    });
+    let values = vec![
+        "ordinary".into(),
+        r"literal\n\t\r\\end".into(),
+        r#"quotes '\" and slash\"#.into(),
+        " padded 界🦀 ".into(),
+        "🦀".repeat(256),
+    ];
+    let target = json!({"socketPath":socket,"workspaceId":"11111111-1111-4111-8111-111111111111"});
+    for value in values {
+        let entry = json!({"value":value,"icon":"text:go\\next","priority":-7,"format":"markdown","color":"#abcdef","url":"http://example.com"});
+        let output = Command::new(cli)
+            .args(status_args(&target, "junction-fixture", Some(&entry)))
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("CMUX_SOCKET_PASSWORD", "junction-fixture-password")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", output.stderr);
+    }
+    let (values, frames) = peer.join().unwrap();
+    std::fs::remove_file(socket).unwrap();
+    for (value, frame) in values.iter().zip(frames) {
+        let (positional, options) = parse(&frame);
+        assert_eq!(
+            positional,
+            vec![
+                "set_status".to_string(),
+                "junction-fixture".to_string(),
+                value.clone()
+            ]
+        );
+        assert_eq!(options["icon"], r"text:go\next");
+        assert_eq!(options["format"], "markdown");
+        assert_eq!(options["priority"], "-7");
+        assert_eq!(options["color"], "#abcdef");
+        assert_eq!(options["url"], "http://example.com");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -15,7 +15,7 @@ impl CommandResult {
     pub fn status(&self) -> Value {
         serde_json::json!({"ok":self.ok,"outcome":self.outcome})
     }
-    fn failed(outcome: &'static str) -> Self {
+    pub(crate) fn failed(outcome: &'static str) -> Self {
         Self {
             ok: false,
             outcome,
@@ -101,6 +101,15 @@ async fn read_bounded(reader: impl AsyncRead + Unpin, maximum: usize) -> std::io
 /// Execute one bounded, shell-free CLI command. A timed-out or oversized command
 /// is killed before it is reaped, including children that ignore SIGTERM.
 pub async fn run(file: &str, args: &[String]) -> CommandResult {
+    // This exact actor-owned operation must bypass cmux CLI's admission retry
+    // loop, not native authorization. All other commands retain the CLI runner.
+    if args.len() == 5
+        && args[0] == "--socket"
+        && args[2] == "rpc"
+        && args[3] == "notification.create"
+    {
+        return crate::notification::run(&args[1], &args[4]).await;
+    }
     let maximum = 64 * 1024;
     let mut child = match Command::new(file)
         .args(args)
