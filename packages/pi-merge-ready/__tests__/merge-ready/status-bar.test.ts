@@ -1024,7 +1024,7 @@ describe('merge-ready status bar', () => {
     ])(
       'invalidates stale timers across $reason session transitions',
       async ({ reason, shutdownBeforeRestart }) => {
-        const firstRuntime = createMockAPI([
+        const runtime = createMockAPI([
           ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
           createPullRequestViewSuccessCall(buildPullRequestPayload(), {
             timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
@@ -1032,8 +1032,7 @@ describe('merge-ready status bar', () => {
           createConversationsSuccessCall(buildConversationsPayload(), {
             timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
           }),
-        ]);
-        const secondRuntime = createMockAPI([
+
           ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
           createPullRequestViewSuccessCall(buildPullRequestPayload(), {
             timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
@@ -1052,17 +1051,16 @@ describe('merge-ready status bar', () => {
         const firstCtx = createStatusContext();
         const secondCtx = createStatusContext();
 
-        registerMergeReadyStatusBar(firstRuntime.api);
-        registerMergeReadyStatusBar(secondRuntime.api);
+        registerMergeReadyStatusBar(runtime.api);
 
-        await firstRuntime.getHandler('session_start')?.({ reason: 'startup' }, firstCtx);
+        await runtime.getHandler('session_start')?.({ reason: 'startup' }, firstCtx);
         vi.mocked(firstCtx.ui!.setStatus).mockClear();
 
         await vi.advanceTimersByTimeAsync(10_000);
         if (shutdownBeforeRestart) {
-          await firstRuntime.getHandler('session_shutdown')?.({}, firstCtx);
+          await runtime.getHandler('session_shutdown')?.({}, firstCtx);
         }
-        await secondRuntime.getHandler('session_start')?.({ reason }, secondCtx);
+        await runtime.getHandler('session_start')?.({ reason }, secondCtx);
         vi.mocked(secondCtx.ui!.setStatus).mockClear();
 
         await vi.advanceTimersByTimeAsync(MERGE_READY_STATUS_BAR_TTL_MS - 10_000);
@@ -1075,8 +1073,7 @@ describe('merge-ready status bar', () => {
 
         await vi.advanceTimersByTimeAsync(1);
 
-        firstRuntime.assertDone();
-        secondRuntime.assertDone();
+        runtime.assertDone();
         expect(firstCtx.ui?.setStatus).not.toHaveBeenCalled();
         expect(secondCtx.ui?.setStatus).toHaveBeenCalledWith(
           MERGE_READY_STATUS_BAR_KEY,
@@ -1812,13 +1809,25 @@ describe('merge-ready status bar', () => {
       const branchProbe = createFakeExec([
         createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
       ]);
-      await statusBar.refreshMergeReadyStatusBar({ exec: branchProbe.exec, ctx, now: 1 });
+      await statusBar.refreshMergeReadyStatusBar({
+        owner: runtime.api,
+        exec: branchProbe.exec,
+        ctx,
+        now: 1,
+      });
       branchProbe.assertDone();
 
-      statusBar.syncMergeReadyStatusBar({ ctx, status: urlStatus });
-      const staleOwnership = statusBar.claimMergeReadyStatusBarOwnership({ ctx });
-      const latestOwnership = statusBar.claimMergeReadyStatusBarOwnership({ ctx });
+      statusBar.syncMergeReadyStatusBar({ owner: runtime.api, ctx, status: urlStatus });
+      const staleOwnership = statusBar.claimMergeReadyStatusBarOwnership({
+        owner: runtime.api,
+        ctx,
+      });
+      const latestOwnership = statusBar.claimMergeReadyStatusBarOwnership({
+        owner: runtime.api,
+        ctx,
+      });
       statusBar.syncMergeReadyStatusBar({
+        owner: runtime.api,
         ctx,
         status: runningStatus,
         ownership: staleOwnership,
@@ -1826,6 +1835,7 @@ describe('merge-ready status bar', () => {
       expect(enqueue).toHaveBeenCalledTimes(1);
 
       statusBar.syncMergeReadyStatusBar({
+        owner: runtime.api,
         ctx,
         status: runningStatus,
         ownership: latestOwnership,
@@ -1887,6 +1897,7 @@ describe('merge-ready status bar', () => {
 
       await runtime.getHandler('session_start')?.({ reason: 'startup' }, ctx);
       await statusBar.refreshMergeReadyStatusBar({
+        owner: runtime.api,
         exec: runtime.api.exec,
         ctx,
         force: true,
@@ -2005,19 +2016,28 @@ describe('merge-ready status bar', () => {
       const branchProbe = createFakeExec([
         createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
       ]);
-      await statusBar.refreshMergeReadyStatusBar({ exec: branchProbe.exec, ctx });
+      await statusBar.refreshMergeReadyStatusBar({
+        owner: runtime.api,
+        exec: branchProbe.exec,
+        ctx,
+      });
       branchProbe.assertDone();
 
-      statusBar.syncMergeReadyStatusBar({ ctx, status: urlStatus });
-      const staleOwnership = statusBar.claimMergeReadyStatusBarOwnership({ ctx });
-      statusBar.claimMergeReadyStatusBarOwnership({ ctx });
+      statusBar.syncMergeReadyStatusBar({ owner: runtime.api, ctx, status: urlStatus });
+      const staleOwnership = statusBar.claimMergeReadyStatusBarOwnership({
+        owner: runtime.api,
+        ctx,
+      });
+      statusBar.claimMergeReadyStatusBarOwnership({ owner: runtime.api, ctx });
       statusBar.syncMergeReadyStatusBar({
+        owner: runtime.api,
         ctx,
         status: readyStatus,
         ownership: staleOwnership,
       });
 
       await statusBar.refreshMergeReadyStatusBar({
+        owner: runtime.api,
         exec: runtime.api.exec,
         ctx,
         force: true,
@@ -2072,7 +2092,7 @@ describe('merge-ready status bar', () => {
 
       enqueue.mockClear();
       observeAttention.mockClear();
-      statusBar.syncMergeReadyStatusBar({ ctx, status: readyStatus });
+      statusBar.syncMergeReadyStatusBar({ owner: runtime.api, ctx, status: readyStatus });
 
       expect(enqueue).toHaveBeenCalledOnce();
       expect(enqueue).toHaveBeenCalledWith(
@@ -2182,7 +2202,7 @@ describe('merge-ready status bar', () => {
       statusBar.registerMergeReadyStatusBar(runtime.api);
       await runtime.getHandler('session_start')?.({ reason: 'startup' }, ctx);
       shutdown.mockImplementation(async () => {
-        statusBar.syncMergeReadyStatusBar({ ctx, status: readyStatus });
+        statusBar.syncMergeReadyStatusBar({ owner: runtime.api, ctx, status: readyStatus });
         expect(enqueue).toHaveBeenCalledTimes(1);
       });
 

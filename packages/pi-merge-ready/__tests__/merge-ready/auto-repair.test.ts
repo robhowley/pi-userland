@@ -88,7 +88,14 @@ function runtime() {
   let pending = false;
   const getStatus = vi.fn(async () => status);
   const exec = vi.fn(async (_command?: string, args?: string[]) => ({
-    stdout: args?.join(' ') === 'branch --show-current' ? 'feature' : '',
+    stdout:
+      args?.join(' ') === 'branch --show-current'
+        ? 'feature'
+        : args?.join(' ') === 'rev-parse --show-toplevel'
+          ? '/repo'
+          : args?.join(' ') === 'remote -v'
+            ? 'origin\tssh://forge.example/team/repo (fetch)'
+            : '',
     stderr: '',
     code: 0,
     killed: false,
@@ -101,6 +108,22 @@ function runtime() {
   const emit = vi.fn();
   const ctx = {
     cwd: '/repo',
+    model: {
+      id: 'test',
+      name: 'Test',
+      provider: 'test',
+      api: 'openai-completions',
+      baseUrl: 'https://model.example',
+      reasoning: false,
+      input: ['text'] as ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1000,
+      maxTokens: 100,
+    },
+    modelRegistry: {
+      getApiKeyAndHeaders: vi.fn(async () => ({ ok: true as const, apiKey: 'test-key' })),
+      hasConfiguredAuth: vi.fn(() => true),
+    },
     hasUI: true,
     isIdle: () => idle,
     hasPendingMessages: () => pending,
@@ -128,6 +151,7 @@ function runtime() {
       command = registration;
     },
   };
+  runtimeOwners.push(api);
   registerMergeReadyStatusBar(api, { getStatus, loadConfig });
   registerMergeReadyCommand(api, {
     getStatus,
@@ -141,7 +165,7 @@ function runtime() {
     await drain();
   };
   const poll = async () => {
-    await refreshMergeReadyStatusBar({ exec, getStatus, ctx, force: true });
+    await refreshMergeReadyStatusBar({ owner: api, exec, getStatus, ctx, force: true });
     await drain();
   };
   const toggle = async () => {
@@ -187,6 +211,7 @@ function runtime() {
   };
 }
 
+const runtimeOwners: object[] = [];
 let dir: string;
 let oldAgentDir: string | undefined;
 beforeEach(() => {
@@ -198,6 +223,8 @@ beforeEach(() => {
   process.env['PI_CODING_AGENT_DIR'] = dir;
 });
 afterEach(() => {
+  for (const owner of runtimeOwners) resetMergeReadyStatusBarCache(owner);
+  runtimeOwners.length = 0;
   resetMergeReadyStatusBarCache();
   vi.useRealTimers();
   if (oldAgentDir === undefined) delete process.env['PI_CODING_AGENT_DIR'];
@@ -679,10 +706,11 @@ describe('auto repair through the existing poller', () => {
     const r = runtime();
     await r.event('session_start');
     await r.toggle();
-    syncMergeReadyStatusBar({ ctx: r.ctx, status: blocked() });
+    syncMergeReadyStatusBar({ owner: r.api, ctx: r.ctx, status: blocked() });
     await drain();
     expect(r.sendUserMessage).not.toHaveBeenCalled();
     const cached = await refreshMergeReadyStatusBar({
+      owner: r.api,
       exec: r.exec,
       getStatus: r.getStatus,
       ctx: r.ctx,

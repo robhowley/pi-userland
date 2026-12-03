@@ -1,3 +1,4 @@
+import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { getErrorMessage, runNormalizedExecCommand } from './internal.js';
 import {
   DEFAULT_MERGE_READY_CONFIG,
@@ -54,15 +55,13 @@ export type MergeReadyAutoClassificationReason =
   | 'ready'
   | 'wait_only_open_items'
   | 'unknown_open_items_present'
+  | 'unknown_status'
   | 'non_actionable_open_items';
 
 export type MergeReadyAutoClassification = {
   actionability: MergeReadyAutoActionability;
   reason: MergeReadyAutoClassificationReason;
   repairItems: MergeReadyOpenItem[];
-  waitItems: MergeReadyOpenItem[];
-  stopItems: MergeReadyOpenItem[];
-  unknownItems?: MergeReadyOpenItem[];
 };
 const REPAIR_OPEN_ITEM_ID_SET = new Set<string>(MERGE_READY_AUTO_REPAIR_OPEN_ITEM_IDS);
 const WAIT_OPEN_ITEM_ID_SET = new Set<string>(MERGE_READY_AUTO_WAIT_OPEN_ITEM_IDS);
@@ -75,120 +74,51 @@ export function classifyMergeReadyAutoStatus(
   const canProceedWithMissing = status.openItems.some(
     (item) => item.id === 'ci_running' || REPAIR_OPEN_ITEM_ID_SET.has(item.id),
   );
-  const stopItemsFromStatus = status.openItems.filter(
-    (openItem) =>
-      STOP_OPEN_ITEM_ID_SET.has(openItem.id) &&
-      !(openItem.id === 'ci_missing' && canProceedWithMissing),
+  const hasStopItems = status.openItems.some(
+    (item) =>
+      STOP_OPEN_ITEM_ID_SET.has(item.id) && !(item.id === 'ci_missing' && canProceedWithMissing),
   );
 
   if (
-    stopItemsFromStatus.some((openItem) => openItem.id === 'no_pull_request') ||
+    status.openItems.some((item) => item.id === 'no_pull_request') ||
     (status.pr === null && status.openItems.length === 0)
   ) {
-    return {
-      actionability: 'stop',
-      reason: 'no_pull_request',
-      repairItems: [],
-      waitItems: [],
-      stopItems: stopItemsFromStatus,
-    };
+    return { actionability: 'stop', reason: 'no_pull_request', repairItems: [] };
   }
-
   if (status.pr !== null && status.pr.lifecycle !== 'open') {
-    return {
-      actionability: 'stop',
-      reason: 'terminal_pull_request',
-      repairItems: [],
-      waitItems: [],
-      stopItems: stopItemsFromStatus,
-    };
+    return { actionability: 'stop', reason: 'terminal_pull_request', repairItems: [] };
   }
 
-  const repairItems: MergeReadyOpenItem[] = [];
-  const waitItems: MergeReadyOpenItem[] = [];
-  const stopItems = [...stopItemsFromStatus];
-  const unknownItems: MergeReadyOpenItem[] = [];
-
-  for (const openItem of status.openItems) {
-    if (REPAIR_OPEN_ITEM_ID_SET.has(openItem.id)) {
-      repairItems.push(openItem);
-      continue;
-    }
-
-    if (WAIT_OPEN_ITEM_ID_SET.has(openItem.id)) {
-      waitItems.push(openItem);
-      continue;
-    }
-
-    // Items in STOP_OPEN_ITEM_ID_SET are already in stopItemsFromStatus; skip unknown handling
-    if (STOP_OPEN_ITEM_ID_SET.has(openItem.id)) {
-      continue;
-    }
-
-    unknownItems.push(openItem);
+  const repairItems = status.openItems.filter((item) => REPAIR_OPEN_ITEM_ID_SET.has(item.id));
+  const hasUnknownItems = status.openItems.some(
+    (item) =>
+      !REPAIR_OPEN_ITEM_ID_SET.has(item.id) &&
+      !WAIT_OPEN_ITEM_ID_SET.has(item.id) &&
+      !STOP_OPEN_ITEM_ID_SET.has(item.id),
+  );
+  if (hasStopItems) {
+    return { actionability: 'stop', reason: 'non_actionable_open_items', repairItems };
   }
-
-  if (stopItems.length > 0) {
-    return {
-      actionability: 'stop',
-      reason: 'non_actionable_open_items',
-      repairItems,
-      waitItems,
-      stopItems,
-    };
-  }
-
-  if (unknownItems.length > 0) {
+  if (hasUnknownItems || status.state === 'unknown') {
     return {
       actionability: 'wait',
-      reason: 'unknown_open_items_present',
+      reason: hasUnknownItems ? 'unknown_open_items_present' : 'unknown_status',
       repairItems,
-      waitItems,
-      stopItems,
-      unknownItems,
     };
   }
-
   if (repairItems.length > 0) {
-    return {
-      actionability: 'repair',
-      reason: 'repairable_open_items',
-      repairItems,
-      waitItems,
-      stopItems,
-    };
+    return { actionability: 'repair', reason: 'repairable_open_items', repairItems };
   }
-
   if (status.openItems.length === 0 && status.state === 'ready') {
-    return {
-      actionability: 'wait',
-      reason: 'ready',
-      repairItems,
-      waitItems,
-      stopItems,
-    };
+    return { actionability: 'wait', reason: 'ready', repairItems };
   }
-
   if (
-    waitItems.length > 0 &&
+    status.openItems.some((item) => WAIT_OPEN_ITEM_ID_SET.has(item.id)) &&
     status.openItems.every((item) => WAIT_OPEN_ITEM_ID_SET.has(item.id) || item.id === 'ci_missing')
   ) {
-    return {
-      actionability: 'wait',
-      reason: 'wait_only_open_items',
-      repairItems,
-      waitItems,
-      stopItems,
-    };
+    return { actionability: 'wait', reason: 'wait_only_open_items', repairItems };
   }
-
-  return {
-    actionability: 'stop',
-    reason: 'non_actionable_open_items',
-    repairItems,
-    waitItems,
-    stopItems,
-  };
+  return { actionability: 'stop', reason: 'non_actionable_open_items', repairItems };
 }
 export function createMergeReadyAutoBlockerSignature(
   status: Pick<MergeReadyStatus, 'target' | 'pr'>,
@@ -298,7 +228,7 @@ export async function getMergeReadyAutoDirtyWorktreeState(options: {
   const result = await runNormalizedExecCommand(
     options.exec,
     'git',
-    ['status', '--porcelain=v1'],
+    ['status', '--porcelain=v1', '--untracked-files=normal'],
     options.cwd,
     options.timeout,
   );
@@ -313,6 +243,25 @@ export async function getMergeReadyAutoDirtyWorktreeState(options: {
   return {
     ok: true,
     dirty: result.stdout.trim().length > 0,
+  };
+}
+
+async function getMergeReadyAutoCheckout(exec: MergeReadyExec, cwd: string) {
+  const [root, branch, remotes] = await Promise.all(
+    [
+      ['rev-parse', '--show-toplevel'],
+      ['branch', '--show-current'],
+      ['remote', '-v'],
+    ].map((args) => runNormalizedExecCommand(exec, 'git', args, cwd, 8_000)),
+  );
+  if (!root?.ok || !branch?.ok || !remotes?.ok) return null;
+  if (!root.stdout.trim() || !branch.stdout.trim() || !remotes.stdout.trim()) return null;
+  return {
+    branch: branch.stdout.trim(),
+    repository: JSON.stringify({
+      root: root.stdout.trim(),
+      remotes: remotes.stdout.trim().split(/\r?\n/u).sort(),
+    }),
   };
 }
 
@@ -346,7 +295,9 @@ function normalizeMergeReadyAutoSignaturePullRequest(pr: MergeReadyPullRequest |
     url: pr.url,
     headRefName: pr.headRefName,
     baseRefName: pr.baseRefName,
-    ...(pr.headRepository === undefined ? {} : { headRepository: { ...pr.headRepository } }),
+    ...(pr.headRepository === undefined
+      ? {}
+      : { headRepository: normalizeMergeReadyAutoRepository(pr.headRepository) }),
   };
 }
 
@@ -380,8 +331,17 @@ function compareMergeReadyAutoSignatureValues(left: unknown, right: unknown): nu
   return leftText.localeCompare(rightText);
 }
 
+function normalizeMergeReadyAutoRepository(repository: { owner: string; repo: string }) {
+  return { owner: repository.owner, repo: repository.repo };
+}
+
 export type MergeReadyAutoContext = {
   cwd: string;
+  model?: ExtensionContext['model'];
+  modelRegistry?: Pick<
+    ExtensionContext['modelRegistry'],
+    'getApiKeyAndHeaders' | 'hasConfiguredAuth'
+  >;
   hasUI?: boolean;
   isIdle?: () => boolean;
   hasPendingMessages?: () => boolean;
@@ -418,6 +378,7 @@ export function createMergeReadyAutoRepair(options: {
   loadConfig?: typeof loadMergeReadyConfigAsync;
 }) {
   let enabled = false;
+  let bindOnNextObservation = false;
   let generation = 0;
   let token = 0;
   let identity: string | null = null;
@@ -436,6 +397,7 @@ export function createMergeReadyAutoRepair(options: {
   function disable(ctx: MergeReadyAutoContext, reason: string) {
     if (!enabled) return;
     enabled = false;
+    bindOnNextObservation = false;
     token++;
     options.repaint();
     notify(ctx, `Auto-repair disabled: ${reason}`);
@@ -443,26 +405,25 @@ export function createMergeReadyAutoRepair(options: {
 
   function acceptIdentity(ctx: MergeReadyAutoContext, status: MergeReadyStatus): boolean {
     if (status.target.mode !== 'current_branch') return false;
+    const binding = bindOnNextObservation;
+    bindOnNextObservation = false;
     const previous = target;
-    if (
-      previous &&
-      (ctx.cwd !== previous.cwd ||
-        (status.target.branch !== undefined && status.target.branch !== previous.branch) ||
-        (status.target.owner !== undefined && status.target.owner !== previous.owner) ||
-        (status.target.repo !== undefined && status.target.repo !== previous.repo))
-    ) {
-      disable(ctx, 'the current PR target changed.');
-      attempts.clear();
-      identity = getMergeReadyAutoIdentity(ctx.cwd, status);
-      target = { cwd: ctx.cwd, ...status.target };
-      return false;
-    }
     const nextIdentity = getMergeReadyAutoIdentity(ctx.cwd, status);
-    if (nextIdentity !== null && identity !== null && nextIdentity !== identity) {
-      disable(ctx, 'the current PR target changed.');
+    const changed =
+      (previous !== null &&
+        (ctx.cwd !== previous.cwd ||
+          (status.target.branch !== undefined && status.target.branch !== previous.branch) ||
+          (status.target.owner !== undefined && status.target.owner !== previous.owner) ||
+          (status.target.repo !== undefined && status.target.repo !== previous.repo))) ||
+      (nextIdentity !== null && identity !== null && nextIdentity !== identity);
+    if (changed) {
       attempts.clear();
       identity = nextIdentity;
-      return false;
+      target = { cwd: ctx.cwd, ...status.target };
+      if (!binding) {
+        disable(ctx, 'the current PR target changed.');
+        return false;
+      }
     }
     if (status.pr && status.pr.lifecycle !== 'open') {
       disable(ctx, `the PR is ${status.pr.lifecycle}.`);
@@ -478,13 +439,8 @@ export function createMergeReadyAutoRepair(options: {
     if (!observation.isCurrent() || !acceptIdentity(ctx, observation.status)) return;
     if (operation !== null) return;
     const classification = classifyMergeReadyAutoStatus(observation.status);
-    if (isKnownRecovery(observation.status, classification)) attempts.clear();
-    if (
-      !enabled ||
-      classification.actionability !== 'repair' ||
-      observation.status.state === 'unknown'
-    )
-      return;
+    if (isKnownRecovery(classification)) attempts.clear();
+    if (!enabled || classification.actionability !== 'repair') return;
     if (
       attempts.has(
         createMergeReadyAutoBlockerSignature(observation.status, classification.repairItems),
@@ -509,13 +465,16 @@ export function createMergeReadyAutoRepair(options: {
   }
 
   async function prepare(ctx: MergeReadyAutoContext, op: RepairOperation) {
+    let fresh: MergeReadyAutoObservation | null = null;
+    const canContinue = () =>
+      canPrepare(op) && ctx.cwd === op.cwd && idle(ctx) && (fresh === null || fresh.isCurrent());
     try {
       const dirty = await getMergeReadyAutoDirtyWorktreeState({
         exec: options.exec,
         cwd: ctx.cwd,
         timeout: 8_000,
       });
-      if (!canPrepare(op)) return;
+      if (!canContinue()) return;
       if (!dirty.ok || dirty.dirty) {
         disable(ctx, dirty.ok ? 'local git changes are present.' : dirty.message);
         return;
@@ -527,38 +486,77 @@ export function createMergeReadyAutoRepair(options: {
           ctx.isProjectTrusted?.() ?? false,
           { repairGuidanceProjectTrusted: ctx.isProjectTrusted?.() ?? false },
         );
-        if (canPrepare(op)) op.config = config;
+        if (canContinue()) op.config = config;
       } catch {
         // Preserve default dispatch, but never compact without successfully loaded config.
       }
-      if (!canPrepare(op)) return;
-      const fresh = await options.refresh(ctx);
-      if (!canPrepare(op) || !fresh?.isCurrent()) return;
+      if (!canContinue()) return;
+      // Bind the provider read to this local repository, including custom-provider remotes.
+      const checkout = await getMergeReadyAutoCheckout(options.exec, ctx.cwd);
+      if (!canContinue()) return;
+      if (!checkout || checkout.branch !== target?.branch) {
+        disable(ctx, 'the local git checkout changed or could not be inspected.');
+        return;
+      }
+      fresh = await options.refresh(ctx);
+      if (!fresh || !canContinue()) return;
       const status = fresh.status;
-      if (!acceptIdentity(ctx, status)) return;
+      if (!acceptIdentity(ctx, status) || !canContinue()) return;
       const classification = classifyMergeReadyAutoStatus(status);
-      if (status.state === 'unknown' || classification.actionability !== 'repair') return;
+      if (classification.actionability !== 'repair') return;
       const signature = createMergeReadyAutoBlockerSignature(status, classification.repairItems);
       if (attempts.has(signature)) {
         disable(ctx, 'the same actionable blocker is still present after one attempt.');
         return;
       }
+      const model = ctx.model;
+      if (
+        !model ||
+        !ctx.modelRegistry?.getApiKeyAndHeaders ||
+        !ctx.modelRegistry.hasConfiguredAuth
+      ) {
+        disable(ctx, 'a selected model and native model authentication support are required.');
+        return;
+      }
+      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+      if (!canContinue() || ctx.model !== model) return;
+      if (!auth.ok || (!auth.apiKey && !ctx.modelRegistry.hasConfiguredAuth(model))) {
+        disable(
+          ctx,
+          `model authentication failed: ${auth.ok ? 'no credentials are configured.' : auth.error}`,
+        );
+        return;
+      }
+      const currentCheckout = await getMergeReadyAutoCheckout(options.exec, ctx.cwd);
+      if (!canContinue() || ctx.model !== model) return;
+      if (
+        !currentCheckout ||
+        currentCheckout.branch !== target?.branch ||
+        currentCheckout.repository !== checkout.repository
+      ) {
+        disable(ctx, 'the local git checkout changed or could not be inspected.');
+        return;
+      }
+      const finalDirty = await getMergeReadyAutoDirtyWorktreeState({
+        exec: options.exec,
+        cwd: ctx.cwd,
+        timeout: 8_000,
+      });
+      if (!canContinue() || ctx.model !== model) return;
+      if (!finalDirty.ok || finalDirty.dirty) {
+        disable(ctx, finalDirty.ok ? 'local git changes are present.' : finalDirty.message);
+        return;
+      }
       op.items = classification.repairItems;
       op.prompt = createMergeReadyAutoRepairPrompt(status, op.items, config.repairGuidance);
       // No await between the final ownership/target/idle guard and the native void send.
-      if (
-        !canPrepare(op) ||
-        !fresh.isCurrent() ||
-        !idle(ctx) ||
-        getMergeReadyAutoIdentity(ctx.cwd, status) !== op.identity
-      )
-        return;
+      if (!canContinue() || getMergeReadyAutoIdentity(ctx.cwd, status) !== op.identity) return;
       op.phase = 'dispatched';
       attempts.add(signature);
       options.sendUserMessage!(op.prompt);
       options.repaint();
     } catch (error) {
-      if (owns(op)) {
+      if (canContinue()) {
         disable(ctx, `repair dispatch failed: ${getErrorMessage(error)}`);
         operation = null;
         options.repaint();
@@ -587,7 +585,7 @@ export function createMergeReadyAutoRepair(options: {
         getMergeReadyAutoIdentity(ctx.cwd, fresh.status) !== op.identity
       )
         return;
-      if (isKnownRecovery(fresh.status, classification)) {
+      if (isKnownRecovery(classification)) {
         attempts.clear();
         if (op.config?.autoCompactRepair && ctx.compact && idle(ctx)) {
           await new Promise<void>((resolve) => {
@@ -646,6 +644,7 @@ export function createMergeReadyAutoRepair(options: {
         return;
       }
       enabled = !enabled;
+      bindOnNextObservation = enabled;
       token++;
       options.repaint();
       const text = `Auto-repair ${enabled ? 'enabled' : 'disabled'}`;
@@ -668,6 +667,7 @@ export function createMergeReadyAutoRepair(options: {
       generation++;
       token++;
       enabled = false;
+      bindOnNextObservation = false;
       identity = null;
       target = null;
       operation = null;
@@ -676,9 +676,8 @@ export function createMergeReadyAutoRepair(options: {
   };
 }
 
-function isKnownRecovery(status: MergeReadyStatus, classification: MergeReadyAutoClassification) {
+function isKnownRecovery(classification: MergeReadyAutoClassification) {
   return (
-    status.state !== 'unknown' &&
     classification.repairItems.length === 0 &&
     (classification.reason === 'ready' || classification.reason === 'wait_only_open_items')
   );
@@ -704,7 +703,9 @@ function getMergeReadyAutoIdentity(cwd: string, status: MergeReadyStatus): strin
     url: status.pr.url,
     number: status.pr.number,
     head: status.pr.headRefName,
-    headRepository: status.pr.headRepository,
+    headRepository: status.pr.headRepository
+      ? normalizeMergeReadyAutoRepository(status.pr.headRepository)
+      : undefined,
   });
 }
 

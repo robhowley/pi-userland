@@ -154,12 +154,14 @@ describe('Merge Ready status-bar Junction integration', () => {
     registerMergeReadyStatusBar(api);
 
     const firstRefresh = refreshMergeReadyStatusBar({
+      owner: api,
       exec: api.exec,
       getStatus,
       ctx,
       force: true,
     });
     const latestRefresh = refreshMergeReadyStatusBar({
+      owner: api,
       exec: api.exec,
       getStatus,
       ctx,
@@ -186,6 +188,7 @@ describe('Merge Ready status-bar Junction integration', () => {
     registerMergeReadyStatusBar(api, { getStatus: vi.fn(() => pending.promise) });
 
     const refresh = refreshMergeReadyStatusBar({
+      owner: api,
       exec: api.exec,
       ctx,
       force: true,
@@ -206,13 +209,13 @@ describe('Merge Ready status-bar Junction integration', () => {
     const urlStatus = createUrlStatus();
     const url = urlStatus.target.mode === 'url' ? urlStatus.target.url : '';
     const urlReader = vi.fn(async () => urlStatus);
-    registerMergeReadyStatusBar(api);
-
     const registerCommand = vi.fn();
-    registerMergeReadyCommand(
-      { exec: api.exec, registerCommand },
-      { getStatus: vi.fn(async () => currentStatus), createUrlStatusReader: () => urlReader },
-    );
+    const commandAPI = { ...api, registerCommand };
+    registerMergeReadyStatusBar(commandAPI);
+    registerMergeReadyCommand(commandAPI, {
+      getStatus: vi.fn(async () => currentStatus),
+      createUrlStatusReader: () => urlReader,
+    });
     const command = registerCommand.mock.calls[0]?.[1];
     expect(command).toBeDefined();
     const commandContext = {

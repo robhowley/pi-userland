@@ -82,8 +82,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'wait',
           reason: 'ready',
           repairItems: [],
-          waitItems: [],
-          stopItems: [],
         },
       },
       {
@@ -97,8 +95,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'wait',
           reason: 'wait_only_open_items',
           repairItems: [],
-          waitItems: ['ci_running'],
-          stopItems: [],
         },
       },
       {
@@ -112,8 +108,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'wait',
           reason: 'wait_only_open_items',
           repairItems: [],
-          waitItems: ['review_pending'],
-          stopItems: [],
         },
       },
       {
@@ -127,8 +121,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'repair',
           reason: 'repairable_open_items',
           repairItems: ['branch_out_of_date'],
-          waitItems: [],
-          stopItems: [],
         },
       },
       {
@@ -142,8 +134,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'repair',
           reason: 'repairable_open_items',
           repairItems: ['ci_failing'],
-          waitItems: ['ci_running'],
-          stopItems: [],
         },
       },
       {
@@ -157,8 +147,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'stop',
           reason: 'non_actionable_open_items',
           repairItems: [],
-          waitItems: [],
-          stopItems: ['merge_blocked'],
         },
       },
       {
@@ -172,8 +160,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'stop',
           reason: 'non_actionable_open_items',
           repairItems: ['ci_failing'],
-          waitItems: [],
-          stopItems: ['changes_requested'],
         },
       },
       {
@@ -188,8 +174,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'stop',
           reason: 'no_pull_request',
           repairItems: [],
-          waitItems: [],
-          stopItems: ['no_pull_request'],
         },
       },
       {
@@ -204,8 +188,6 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'stop',
           reason: 'non_actionable_open_items',
           repairItems: [],
-          waitItems: [],
-          stopItems: ['status_ambiguous'],
         },
       },
       {
@@ -220,23 +202,19 @@ describe('merge-ready auto repair safety helpers', () => {
           actionability: 'stop',
           reason: 'terminal_pull_request',
           repairItems: [],
-          waitItems: [],
-          stopItems: [],
         },
       },
       {
-        name: 'stops for unknown empty open states',
+        name: 'waits without authorizing recovery for unknown empty open states',
         status: buildStatus({
           state: 'unknown',
           openItems: [],
           summary: 'Merge readiness is ambiguous',
         }),
         expected: {
-          actionability: 'stop',
-          reason: 'non_actionable_open_items',
+          actionability: 'wait',
+          reason: 'unknown_status',
           repairItems: [],
-          waitItems: [],
-          stopItems: [],
         },
       },
     ])('$name', ({ status, expected }) => {
@@ -247,12 +225,55 @@ describe('merge-ready auto repair safety helpers', () => {
       expect(classification.repairItems.map((openItem) => openItem.id)).toEqual(
         expected.repairItems,
       );
-      expect(classification.waitItems.map((openItem) => openItem.id)).toEqual(expected.waitItems);
-      expect(classification.stopItems.map((openItem) => openItem.id)).toEqual(expected.stopItems);
+    });
+    it.each([{ ids: ['ci_failing'] }, { ids: ['ci_running'] }] as const)(
+      'does not authorize repair or known recovery for unknown status with $ids',
+      ({ ids }) => {
+        const classification = classifyMergeReadyAutoStatus(
+          buildStatus({
+            state: 'unknown',
+            openItems: ids.map((id) => buildOpenItem(id)),
+          }),
+        );
+        expect(classification.actionability).toBe('wait');
+        expect(classification.reason).toBe('unknown_status');
+      },
+    );
+
+    it('unknown items veto repair even beside a known actionable blocker', () => {
+      const classification = classifyMergeReadyAutoStatus(
+        buildStatus({
+          state: 'blocked',
+          openItems: [
+            buildOpenItem('ci_failing'),
+            buildOpenItem('future_item' as MergeReadyOpenItem['id']),
+          ],
+        }),
+      );
+      expect(classification.actionability).toBe('wait');
+      expect(classification.reason).toBe('unknown_open_items_present');
+      expect(classification.repairItems.map(({ id }) => id)).toEqual(['ci_failing']);
     });
   });
 
   describe('createMergeReadyAutoBlockerSignature', () => {
+    it('compares repository owner and repo, not property order or provider metadata', () => {
+      const first = buildStatus({
+        pr: { ...OPEN_PR, headRepository: { owner: 'team', repo: 'repo' } },
+      });
+      const reordered = { repo: 'repo', owner: 'team', metadata: 'ignored' };
+      const second = buildStatus({ pr: { ...OPEN_PR, headRepository: reordered } });
+      expect(createMergeReadyAutoBlockerSignature(first, [])).toBe(
+        createMergeReadyAutoBlockerSignature(second, []),
+      );
+      const changed = buildStatus({
+        pr: { ...OPEN_PR, headRepository: { owner: 'other', repo: 'repo' } },
+      });
+      expect(createMergeReadyAutoBlockerSignature(first, [])).not.toBe(
+        createMergeReadyAutoBlockerSignature(changed, []),
+      );
+    });
+
     it('ignores generatedAt, actionable item ordering, and detail ordering', () => {
       const firstStatus = buildStatus({
         generatedAt: GENERATED_AT,

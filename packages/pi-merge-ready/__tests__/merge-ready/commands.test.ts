@@ -148,7 +148,6 @@ function createCommandContext(
   options: {
     cwd?: string;
     mode?: MergeReadyCommandContext['mode'];
-    signal?: AbortSignal;
     compact?: MergeReadyCommandContext['compact'];
     isProjectTrusted?: MergeReadyCommandContext['isProjectTrusted'];
   } = {},
@@ -157,8 +156,6 @@ function createCommandContext(
     cwd: options.cwd ?? '/repo',
     mode: options.mode ?? 'tui',
     isIdle: vi.fn(() => true),
-    waitForIdle: vi.fn(async () => undefined),
-    ...(options.signal === undefined ? {} : { signal: options.signal }),
     ...(options.compact === undefined ? {} : { compact: options.compact }),
     ...(options.isProjectTrusted === undefined
       ? {}
@@ -572,6 +569,7 @@ describe('merge-ready command', () => {
       },
     };
     const refreshed = await refreshMergeReadyStatusBar({
+      owner: api,
       exec: api.exec,
       ctx: refreshCtx,
       now: new Date(GENERATED_AT).getTime() + MERGE_READY_STATUS_BAR_TTL_MS - 1,
@@ -647,10 +645,12 @@ describe('merge-ready command', () => {
       assertDone();
       expect(events).toEqual(['claim', 'get', 'sync']);
       expect(claimMergeReadyStatusBarOwnership).toHaveBeenCalledWith({
+        owner: api,
         exec: expect.any(Function),
         ctx,
       });
       expect(syncMergeReadyStatusBar).toHaveBeenCalledWith({
+        owner: api,
         ctx,
         status,
         projectTrusted: false,
@@ -794,6 +794,7 @@ describe('merge-ready command', () => {
         },
       };
       const refreshed = await refreshMergeReadyStatusBar({
+        owner: api,
         exec: api.exec,
         ctx: refreshCtx,
         now: new Date(GENERATED_AT).getTime() + 5_000,
@@ -849,6 +850,7 @@ describe('merge-ready command', () => {
     await handler?.(`--url ${url}`, ctx);
 
     const refreshed = await refreshMergeReadyStatusBar({
+      owner: api,
       exec: api.exec,
       ctx: {
         cwd: ctx.cwd,

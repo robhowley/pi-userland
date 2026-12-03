@@ -1,3 +1,4 @@
+import type { MergeReadyAutoContext } from './auto-repair.js';
 import { BADGE_ICON_BY_ID } from './badge-icon.js';
 import {
   createMergeReadyUrlStatusReader,
@@ -33,20 +34,12 @@ export type MergeReadyCommandCompactOptions = {
   onError?: (error: Error) => void;
 };
 
-export type MergeReadyCommandContext = {
-  cwd: string;
+export type MergeReadyCommandContext = MergeReadyAutoContext & {
   mode?: 'tui' | 'rpc' | 'json' | 'print';
   isIdle?: () => boolean;
   isProjectTrusted?: () => boolean;
   hasUI?: boolean;
   hasPendingMessages?: () => boolean;
-  waitForIdle?: () => Promise<void>;
-  signal?: AbortSignal;
-  sessionManager?: {
-    getSessionDir?: () => string;
-    getSessionId?: () => string;
-    getSessionFile?: () => string | undefined;
-  };
   ui: {
     notify: (message: string, type?: MergeReadyCommandNotificationLevel) => void;
     setStatus?: (key: string, status?: string) => void;
@@ -124,8 +117,11 @@ export function registerMergeReadyCommand(
       }
 
       if (parsedArgs.mode === 'auto') {
-        await toggleMergeReadyAutoRepair({
+        await toggleMergeReadyAutoRepair(pi, {
           ...ctx,
+          get model() {
+            return ctx.model;
+          },
           ui: { ...ctx.ui, setStatus: ctx.ui.setStatus ?? (() => {}) },
         });
         return;
@@ -152,6 +148,7 @@ export function registerMergeReadyCommand(
       const ownership =
         url === undefined
           ? claimMergeReadyStatusBarOwnership({
+              owner: pi,
               exec,
               ctx,
             })
@@ -164,6 +161,7 @@ export function registerMergeReadyCommand(
       });
 
       syncMergeReadyStatusBar({
+        owner: pi,
         ctx,
         status,
         projectTrusted: ctx.isProjectTrusted?.() ?? false,

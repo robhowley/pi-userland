@@ -94,7 +94,6 @@ describe('missing required reports', () => {
       expect(classification.repairItems.map(({ id }) => id)).toEqual(
         fixture.checks === 'failing' ? ['ci_failing'] : [],
       );
-      expect(classification.unknownItems).toBeUndefined();
       expect(classifyMergeReadyAttention(status).bucket).toBe(fixture.attention);
       expect(renderMergeReadyStatus(status).message).toContain('  - required-unit 📭');
     },
