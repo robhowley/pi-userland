@@ -380,6 +380,67 @@ test('timeout emits one preview, preserves pending final JSON, and does not chan
   assert.deepEqual(JSON.parse(readFileSync(join(saved.dir, 'status.json'), 'utf8')), saved.state);
 });
 
+test.each(['completed', 'timeout', 'cancelled', 'corrupt state'])(
+  'a throwing preview consumer preserves %s wait results and releases subscriptions',
+  async (outcome) => {
+    const saved = seed('Task');
+    const watchers = [];
+    vi.spyOn(fs, 'watch').mockImplementation((...args) => {
+      const watcher = originals.watch(...args);
+      watchers.push(vi.spyOn(watcher, 'close'));
+      return watcher;
+    });
+    syncBuiltinESMExports();
+    const intervals = vi.spyOn(globalThis, 'setInterval');
+    const clearIntervals = vi.spyOn(globalThis, 'clearInterval');
+    const signal = new AbortController();
+    const added = vi.spyOn(signal.signal, 'addEventListener');
+    const removed = vi.spyOn(signal.signal, 'removeEventListener');
+    const { execution, updates } = execute([saved.runId], {
+      signal: signal.signal,
+      timeoutMs: outcome === 'timeout' ? 5 : undefined,
+      onUpdate() {
+        throw new Error('Preview consumer failed');
+      },
+    });
+    assert.equal(updates.length, 1);
+    assert.equal(watchers.length, 1, 'Publication failure must not prevent subscription');
+    if (outcome === 'completed') writeFileSync(join(saved.dir, 'exit'), '0');
+    else if (outcome === 'cancelled') signal.abort();
+    else if (outcome === 'corrupt state') {
+      writeFileSync(join(saved.dir, 'status.json'), '{');
+      writeFileSync(join(saved.dir, 'exit'), '0');
+    }
+    const response = await execution;
+    if (outcome === 'corrupt state') {
+      assert.equal(response.isError, true, 'Genuine wait errors still fail');
+      assert.doesNotMatch(response.content[0].text, /Preview consumer failed/);
+    } else {
+      assert.deepEqual(decode(response), {
+        runs: [
+          {
+            runId: saved.runId,
+            sessionId: saved.state.sessionId,
+            status: outcome === 'completed' ? 'completed' : 'starting',
+            ...(outcome === 'completed'
+              ? { exitCode: 0, result: '', logPath: join(saved.dir, 'stdout.log') }
+              : {}),
+          },
+        ],
+        timedOut: outcome !== 'completed',
+      });
+    }
+    assert.equal(updates.length, 1, 'Failed publication is never retried');
+    assert.ok(watchers.every((close) => close.mock.calls.length === 1));
+    assert.equal(intervals.mock.results.length, 1);
+    assert.ok(
+      clearIntervals.mock.calls.some(([timer]) => timer === intervals.mock.results[0].value),
+    );
+    assert.equal(added.mock.calls.length, 1);
+    assert.deepEqual(removed.mock.calls, [['abort', added.mock.calls[0][1]]]);
+  },
+);
+
 test('all targets finishing replace the ephemeral preview with unchanged final results', async () => {
   const saved = seed('Task');
   const { execution, updates } = execute([saved.runId]);

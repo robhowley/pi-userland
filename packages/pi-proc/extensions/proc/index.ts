@@ -822,6 +822,14 @@ function isWaitPreview(value: unknown): value is WaitPreview {
   );
 }
 
+// Escape whitespace and backslashes so wrapping preserves complete paths and IDs.
+function waitPreviewText(text: string): string {
+  return text.replace(
+    /[\s\p{Cc}\\]/gu,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
 // Render only returned snapshots. In particular, never inspect run files here.
 function plainText(text: string): string {
   return stripVTControlCharacters(text.replace(/\r\n?/g, '\n')).replace(/\p{Cc}/gu, (char) =>
@@ -1254,6 +1262,8 @@ export default function piProc(pi: ExtensionAPI) {
         .map((block) => (block.type === 'text' ? block.text : ''))
         .join('\n');
       if (isPartial && !context.isError && !raw && context.args?.action === 'wait') {
+        const result = new Container();
+        if (!expanded) return result;
         const details = response?.details;
         const preview =
           details && typeof details === 'object' && 'waitPreview' in details
@@ -1265,18 +1275,18 @@ export default function piProc(pi: ExtensionAPI) {
             : (Array.isArray(context.args.runIds) ? context.args.runIds : [])
                 .filter((id): id is string => typeof id === 'string' && !!id.trim())
                 .map((runId) => ({ runId }));
-        const result = new Container();
-        if (!expanded || !rows.length) return result;
+        if (!rows.length) return result;
         result.addChild(processText('Requested runs:', true));
         rows.forEach((row, index) => {
           if (index) result.addChild(new Spacer(1));
-          result.addChild(processText(`  runId   : ${plainText(row.runId)}`, true));
-          if ('prompt' in row && typeof row.prompt === 'string' && excerpt(row.prompt, 80))
-            result.addChild(processText(`  prompt  : ${excerpt(row.prompt, 80)}`));
+          result.addChild(processText(`  runId   : ${waitPreviewText(row.runId)}`, true));
+          const prompt =
+            'prompt' in row && typeof row.prompt === 'string' ? excerpt(row.prompt, 80) : '';
+          if (prompt) result.addChild(processText(`  prompt  : ${prompt}`));
           if ('stdout' in row && typeof row.stdout === 'string')
-            result.addChild(processText(`  stdout  : ${plainText(row.stdout)}`, true));
+            result.addChild(processText(`  stdout  : ${waitPreviewText(row.stdout)}`, true));
           if ('stderr' in row && typeof row.stderr === 'string')
-            result.addChild(processText(`  stderr  : ${plainText(row.stderr)}`, true));
+            result.addChild(processText(`  stderr  : ${waitPreviewText(row.stderr)}`, true));
         });
         return result;
       }
@@ -1414,10 +1424,14 @@ export default function piProc(pi: ExtensionAPI) {
                         },
                       ]),
                     );
-                    onUpdate({
-                      content: [],
-                      details: { waitPreview: params.runIds!.map((id) => previews.get(id)!) },
-                    });
+                    try {
+                      onUpdate({
+                        content: [],
+                        details: { waitPreview: params.runIds!.map((id) => previews.get(id)!) },
+                      });
+                    } catch {
+                      // Optional preview publication must not interrupt waiting or cleanup.
+                    }
                   }
                 : undefined,
             );

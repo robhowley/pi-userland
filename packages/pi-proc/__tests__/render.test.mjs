@@ -408,12 +408,53 @@ test.each([12, 24, 40, 80])(
       expanded: true,
       width,
     });
-    const unwrapped = expanded.replace(/\s/g, '');
+    const unwrapped = expanded
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .join('');
     for (const row of requestedRows) {
       assert.ok(unwrapped.includes(row.runId));
       assert.ok(unwrapped.includes(row.stdout));
       assert.ok(unwrapped.includes(row.stderr));
     }
+  },
+);
+
+test.each([12, 24, 40, 80, 240])(
+  'wait preview paths remain recoverable and distinct at %s columns',
+  (width) => {
+    const paths = [
+      `/nonexistent/pi-proc/${runId}/stdout.log`,
+      '/tmp/same space/stdout.log',
+      '/tmp/same  space/stdout.log',
+      '/tmp/real\ttab/stdout.log',
+      String.raw`/tmp/real\ttab/stdout.log`,
+      '/tmp/carriage\rreturn/line\nfeed/stderr.log',
+      '/tmp/escape\x1b[2J/c1\u009b31m/bell\x07/delete\x7f/stderr.log',
+      String.raw`/tmp/literal\u0020\u001b[2J/stderr.log`,
+      '/tmp/unicode\u00a0space\u2028separator/stderr.log',
+    ];
+    const recovered = paths.map((path) => {
+      const value = waitPreviewResponse([{ ...requestedRows[0], stdout: path, stderr: path }]);
+      const expanded = result(value, { args: waitArgs, isPartial: true, expanded: true, width });
+      assert.doesNotMatch(expanded, /[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
+      // Remove only line padding and wrapping, never spaces within a rendered path.
+      const unwrapped = expanded
+        .split('\n')
+        .map((line) => line.trimEnd())
+        .join('');
+      const [, stdout, stderr] = unwrapped.match(/  stdout  : ?(.*?)  stderr  : ?(.*)$/) ?? [];
+      assert.ok(stdout, 'Full stdout path has a labeled representation');
+      assert.equal(stderr, stdout, 'Both path fields use the same lossless representation');
+      const decoded = stdout.replace(/\\u([\da-f]{4})/g, (_escape, hex) =>
+        String.fromCharCode(parseInt(hex, 16)),
+      );
+      assert.equal(decoded, path, 'Path survives escaping and narrow wrapping exactly');
+      assert.equal(value.details.waitPreview[0].stdout, path, 'Rendering is read-only');
+      if (path === paths[0]) assert.equal(stdout, path, 'Default paths stay readable');
+      return stdout;
+    });
+    assert.equal(new Set(recovered).size, paths.length, 'Adversarial paths stay distinct');
   },
 );
 
