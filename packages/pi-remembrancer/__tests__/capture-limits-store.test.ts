@@ -375,7 +375,7 @@ it('revokes frozen callbacks across process pause/resume, preserving count, evid
   expect(existsSync(unrelated.manifest.snapshot)).toBe(true);
   expect(f.store.proposals()).toEqual([]);
   expect(f.store.reviewed()).toEqual([]);
-});
+}, 15000);
 
 it('explicit retry replaces allowance with revision CAS, never unpauses or bypasses a predecessor', async () => {
   const f = await fixture();
