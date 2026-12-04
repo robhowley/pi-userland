@@ -79,8 +79,11 @@ pruning at the excluded directory; negated path filters still support it.
 Only literal arguments and recognized search options qualify. Unknown options,
 redirects, assignments, expansions, quote concatenation, wrappers, executable
 search options (such as `rg --pre` and `find -exec`), and unsupported shell syntax
-retain raw-text matching. Excluding search results does not guarantee that a
-recursive tool never traverses the directory.
+retain raw-text matching. A dependency-free scanner validates the whole supported
+command list before masking exclusions; malformed syntax and shell comments also
+retain raw matching. It does not execute commands or expand shell words.
+Excluding search results does not guarantee that a recursive tool never traverses
+the directory.
 
 Direct `.git` references elsewhere still match `path.git`, including reads,
 writes, redirects, search roots, and later commands. Existing severity overrides

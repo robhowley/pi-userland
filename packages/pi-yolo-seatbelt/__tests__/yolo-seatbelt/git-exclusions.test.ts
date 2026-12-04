@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { classify, classifyRule } from '../../extensions/yolo-seatbelt/matcher.js';
 import { evaluate, RuleSeverity } from '../../extensions/yolo-seatbelt/evaluate.js';
+import { withoutGitExclusions } from '../../extensions/yolo-seatbelt/git-exclusions.js';
 
 const searches = [
   'grep -RIn --exclude-dir=.git smoke . | head -100',
@@ -246,6 +247,70 @@ describe('unsupported syntax keeps raw path matching', () => {
     "find . -not -path './.git/*' -type",
   ])('does not exempt: %s', (command) => {
     expect(evaluate(command)).toMatchObject({ decision: 'block', matchedRule: 'path.git' });
+  });
+});
+
+describe('dependency-free scanning at the classifier boundary', () => {
+  it.each([
+    'pwd&&grep --exclude-dir=.git smoke .|head -1',
+    'pwd||grep --exclude-dir=.git smoke .;echo done',
+    'grep --exclude-dir=.git smoke .|\nhead -1',
+    '\n\ngrep --exclude-dir=.git smoke .;\n\n',
+    "grep --exclude-dir=.git '' .",
+    'grep --exclude-dir=.git "" .',
+    "grep --exclude-dir=.git 'a; b|c && d || e #f' .",
+    "grep --exclude-dir=.git '$HOME `literal` \\ text' .",
+    'grep --exclude-dir=.git smoke a#b',
+  ])('preserves supported literal searches: %j', (command) => {
+    expect(evaluate(command)).toMatchObject({ decision: 'allow', matchedRule: 'allow-default' });
+  });
+
+  it.each([
+    '# ignored ; grep --exclude-dir=.git smoke .',
+    'echo ok # ignored ; grep --exclude-dir=.git smoke .',
+    'grep --exclude-dir=.git smoke . # comment',
+    '# comment\ngrep --exclude-dir=.git smoke .',
+    'grep --exclude-dir=.git smoke .; # ignored | cat .git/config',
+    'grep --exclude-dir=.git smoke . |',
+    'grep --exclude-dir=.git smoke . &&\n',
+    'grep --exclude-dir=.git smoke . ||| head',
+    'grep --exclude-dir=.git smoke . &&& head',
+    'grep --exclude-dir=.git smoke .;; echo ok',
+    'grep --exclude-dir=.git smoke .;| echo ok',
+    'grep --exclude-dir=.git smoke . | ; echo ok',
+    '; grep --exclude-dir=.git smoke .',
+    'grep --exclude-dir=.git smoke .; if true; then pwd; fi',
+    'grep --exclude-dir=.git smoke .; time pwd',
+    'grep --exclude-dir=.git smoke .; A=x pwd',
+    'grep --exclude-dir=.git smoke .; export X=x',
+    'grep --exclude-dir=.git smoke .; let x=1',
+    'grep --exclude-dir=.git smoke .; echo "a"\'b\'',
+    'grep --exclude-dir=.git smoke .\r',
+  ])('does not partially mask unsupported source: %j', (command) => {
+    expect(withoutGitExclusions(command)).toBe(command);
+    expect(evaluate(command)).toMatchObject({ decision: 'block', matchedRule: 'path.git' });
+  });
+
+  it('masks only exclusion spans using string offsets after Unicode', () => {
+    const prefix = "echo '🍀 café 数据'; grep ";
+    const exclusion = "--exclude-dir='.git'";
+    // Concatenation is deliberately not an eligible exclusion.
+    expect(withoutGitExclusions(`${prefix}${exclusion} smoke .`)).toBe(
+      `${prefix}${exclusion} smoke .`,
+    );
+    const command = `${prefix}--exclude-dir '.git' smoke .; cat .git/config`;
+    expect(withoutGitExclusions(command)).toBe(
+      `${prefix}--exclude-dir ${' '.repeat("'.git'".length)} smoke .; cat .git/config`,
+    );
+    expect(evaluate(command)).toMatchObject({ decision: 'block', matchedRule: 'path.git' });
+  });
+
+  it('masks multiple exclusions without disturbing Unicode or later protected references', () => {
+    const command = "grep --exclude-dir=.git '🍀' .; rg -g '!**/.git/**' 数据; cat .ssh/config";
+    expect(withoutGitExclusions(command)).toBe(
+      `grep ${' '.repeat('--exclude-dir=.git'.length)} '🍀' .; rg -g ${' '.repeat("'!**/.git/**'".length)} 数据; cat .ssh/config`,
+    );
+    expect(evaluate(command)).toMatchObject({ decision: 'block', matchedRule: 'path.ssh' });
   });
 });
 

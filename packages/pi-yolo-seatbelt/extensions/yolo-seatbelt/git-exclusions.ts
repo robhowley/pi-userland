@@ -1,23 +1,12 @@
-import { BinCmdOperator, parse, walk, type Word as ShellWord } from 'sh-syntax/sync';
+import { scanShellWords, type ShellWord } from './shell-words.js';
 type Word = { text: string; start: number; end: number };
 
-// Only literal arguments are eligible. Expansion and shell programs keep raw matching.
-function literal(node: ShellWord, source: Buffer): Word | undefined {
-  const { start, end } = node;
-  const raw = source.toString('utf8', start, end);
-  const part = node.parts[0];
-  if (node.parts.length !== 1 || !part) return undefined;
-  const { type } = part;
-  if (type === 'SglQuoted' && raw.startsWith("'")) {
-    return { text: raw.slice(1, -1), start, end };
-  }
-  if (type === 'DblQuoted' && raw.startsWith('"') && !/[\\$`]/.test(raw)) {
-    return { text: raw.slice(1, -1), start, end };
-  }
-  if (type === 'Lit' && !/[\\$`~*?[\]{}]/.test(raw)) {
-    return { text: raw, start, end };
-  }
-  return undefined;
+// Git exclusions require one literal fragment, not concatenation or active globs.
+function literal(word: ShellWord): Word | undefined {
+  const part = word.parts[0];
+  if (word.parts.length !== 1 || !part) return undefined;
+  if (part.quote === 'bare' && /[~*?[\]{}]/.test(part.text)) return undefined;
+  return { text: part.text, start: word.start, end: word.end };
 }
 
 const SEARCH_OPTIONS = {
@@ -165,45 +154,33 @@ function findExclusions(words: Word[]): Word[] {
 
 /** Return text for path.git only. Every other rule must see the original command. */
 export function withoutGitExclusions(command: string): string {
-  const source = Buffer.from(command);
+  const calls = scanShellWords(command);
+  if (!calls) return command;
   const exclusions: Word[] = [];
-  let supported = true;
-  try {
-    const tree = parse(command);
-    walk(tree, (node) => {
-      if (!supported) return false;
-      if (node.type === 'Stmt') {
-        supported = !node.background && !node.negated && !node.coprocess && !node.disown;
-      } else if (node.type === 'BinaryCmd') {
-        supported = node.op !== BinCmdOperator.PipeAll;
-      } else if (node.type === 'CallExpr') {
-        const literals = node.args
-          .map((arg) => literal(arg, source))
-          .filter((word) => word !== undefined);
-        if (node.assigns.length > 0 || literals.length !== node.args.length) {
-          supported = false;
-          return false;
-        }
-        const name = literals[0];
-        // Quoted command names are deliberately outside the recognized command grammar.
-        if (name && source.toString('utf8', name.start, name.end) === name.text) {
-          if (name.text === 'grep' || name.text === 'rg') {
-            exclusions.push(...searchExclusions(literals, name.text));
-          } else if (name.text === 'find') {
-            exclusions.push(...findExclusions(literals));
-          }
-        }
-        return false; // Arguments were checked above; do not traverse them twice.
-      } else if (node.type !== 'File') {
-        supported = false;
+  for (const call of calls) {
+    const words: Word[] = [];
+    for (const arg of call.words) {
+      const word = literal(arg);
+      if (!word) return command;
+      words.push(word);
+    }
+    const name = words[0];
+    // Quoted command names are deliberately outside the recognized command grammar.
+    if (name && call.words[0]!.parts[0]!.quote === 'bare') {
+      if (name.text === 'grep' || name.text === 'rg') {
+        exclusions.push(...searchExclusions(words, name.text));
+      } else if (name.text === 'find') {
+        exclusions.push(...findExclusions(words));
       }
-      return supported;
-    });
-  } catch {
-    return command;
+    }
   }
-  if (!supported || exclusions.length === 0) return command;
-  // Parser positions are UTF-8 byte offsets, not JavaScript string indices.
-  for (const word of exclusions) source.fill(0x20, word.start, word.end);
-  return source.toString();
+  if (exclusions.length === 0) return command;
+  const masked: string[] = [];
+  let end = 0;
+  for (const word of exclusions) {
+    masked.push(command.slice(end, word.start), ' '.repeat(word.end - word.start));
+    end = word.end;
+  }
+  masked.push(command.slice(end));
+  return masked.join('');
 }

@@ -39,8 +39,5 @@
   },
   "devDependencies": {
     "@types/node": "^22.15.17"
-  },
-  "dependencies": {
-    "sh-syntax": "0.8.7"
   }
 }

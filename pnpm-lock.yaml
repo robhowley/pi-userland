@@ -204,9 +204,6 @@ importers:
       '@mariozechner/pi-coding-agent':
         specifier: '*'
         version: 0.68.1(ws@8.20.0)(zod@4.3.6)
-      sh-syntax:
-        specifier: 0.8.7
-        version: 0.8.7
     devDependencies:
       '@types/node':
         specifier: ^22.15.17
@@ -3761,10 +3758,6 @@ packages:
 
   serialize-javascript@6.0.2:
     resolution: {integrity: sha512-Saa1xPByTTq2gdeFZYLLo+RFE35NHZkAbqZeWNd3BpzppeVisAqpDjcp8dyf6uIvEqJRd46jemmyA4iFIeVk8g==}
-
-  sh-syntax@0.8.7:
-    resolution: {integrity: sha512-zaJUdXFCbDFgtREm3KiqvX3dBlngGY0tumPzHvC5RqX67UuaBLIIZqb16MCbYLGyk5rPYrM+5FlghF+w6WdVUw==, tarball: https://registry.npmjs.org/sh-syntax/-/sh-syntax-0.8.7.tgz}
-    engines: {node: '>=18.0.0'}
 
   shebang-command@2.0.0:
     resolution: {integrity: sha512-kHxr2zZpYtdmrN1qDjrrX/Z1rR1kG8Dx+gkpK1G4eXmvXswmcE1hTWBWYUzlraYw1/yZp6YuDY77YtvbN0dmDA==}
@@ -8930,8 +8923,6 @@ snapshots:
   serialize-javascript@6.0.2:
     dependencies:
       randombytes: 2.1.0
-
-  sh-syntax@0.8.7: {}
 
   shebang-command@2.0.0:
     dependencies:
