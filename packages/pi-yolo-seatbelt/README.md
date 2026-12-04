@@ -45,6 +45,47 @@ yolo-seatbelt intercepts bash tool calls and evaluates commands against a set of
 | `git.update-ref`         | `git update-ref`     | |
 | `git.reflog-expire`      | `git reflog expire`  | |
 
+### Git search exclusions
+
+`path.git` ignores supported exclusion arguments by default, including in pipelines
+and command lists (`;`, `&&`, `||`, and newlines):
+
+```sh
+grep -RIn --exclude-dir=.git smoke . | head -100
+rg -n smoke -g '!**/.git/**' .
+find . -type f -not -path './.git/*' | sort
+find . -path './.git' -prune -o -type f -print
+```
+
+Grep accepts `--exclude-dir=.git` or `--exclude-dir .git`. Ripgrep accepts `-g`
+or `--glob` with `!.git`, `!.git/**`, or `!**/.git/**`. A positive rg glob after
+a recognized Git exclusion retains raw matching, even if another Git exclusion
+follows it. Positive globs before the Git exclusion and additional negative globs
+remain supported.
+
+Find accepts leading `-path '*/.git' -prune -o` branches and negated
+`-path '*/.git/*'` filters across literal roots, including multiple roots.
+With exactly one root spelled `.`, it also accepts `./.git` prune patterns and
+`./.git/*` negated patterns. Those `./` patterns retain raw matching with other
+root spellings (including `./`) or multiple roots. Bare `.git` and `.git/*`
+patterns and other root-specific patterns are not exempted: find matches its
+emitted paths, not paths normalized relative to each root. Empty roots and find
+expression markers are unsupported as roots. Explicit `.git` roots still block.
+Find's remaining expression supports conjunctions, `-type`, `-name`, `-path`,
+`-maxdepth`, `-mindepth`, and a final `-print` or `-print0`. Prune expressions with
+nonzero `-mindepth` retain raw matching because that global option can prevent
+pruning at the excluded directory; negated path filters still support it.
+
+Only literal arguments and recognized search options qualify. Unknown options,
+redirects, assignments, expansions, quote concatenation, wrappers, executable
+search options (such as `rg --pre` and `find -exec`), and unsupported shell syntax
+retain raw-text matching. Excluding search results does not guarantee that a
+recursive tool never traverses the directory.
+
+Direct `.git` references elsewhere still match `path.git`, including reads,
+writes, redirects, search roots, and later commands. Existing severity overrides
+still apply to those references. All other rules inspect the original command.
+
 ## Configuration
 
 Create `~/.pi/agent/yolo-seatbelt.json`:
