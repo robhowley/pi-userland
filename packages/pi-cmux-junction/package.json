@@ -7,7 +7,7 @@
       "types": "./extensions/cmux-junction/events.d.ts"
     }
   },
-  "description": "Fork and run parallel Pi sessions in isolated Git worktrees and cmux workspaces, with fast session jumping and safe teardown.",
+  "description": "Turn cmux into your Pi command center: launch parallel sessions, fork conversations into Git worktrees, and plug any Pi extension into cmux's native status and notification systems.",
   "files": [
     "extensions",
     "native/bin",

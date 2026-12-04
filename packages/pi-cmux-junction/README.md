@@ -1,6 +1,14 @@
 # pi-cmux-junction
 
-Branch into parallel Pi sessions: open Git worktrees in new cmux workspaces, fork conversations, and see what every agent is doing at a glance.
+Turn cmux into your Pi command center: launch parallel sessions, fork conversations into Git worktrees, and plug any Pi extension into cmux's native status and notification systems.
+
+## Contents
+
+- [Install](#install)
+- [Launch sessions](#launch-sessions)
+- [Live agent status](#live-agent-status)
+- [Connect your extensions to cmux](#connect-your-extensions-to-cmux)
+- [Native development and releases](#native-development-and-releases)
 
 ## Install
 
@@ -9,24 +17,12 @@ pi install npm:@robhowley/pi-cmux-junction
 ```
 
 Requires macOS 13+ on Apple Silicon or Intel and cmux **0.65.2 (113) or newer**.
-Older cmux versions are not supported. The npm package includes the native
-Rust coordinator; consumers need no Rust toolchain. Missing or unusable binaries
-warn and disable background status, not `/junction` commands. There
-is no JavaScript coordinator fallback, runtime download or runtime build.
 
-## Use
+## Launch sessions
 
-From Pi running inside cmux in a Git repository:
+Run these commands from Pi inside cmux in a Git repository.
 
-```text
-/junction --branch <name> [--tab]
-/junction --branch <name> --from <commit-ish> [--tab]
-/junction fork --branch <name> [--tab]
-/junction fork --branch <name> --from <commit-ish> [--tab]
-/junction checkout --branch <local-branch> [--tab]
-```
-
-Run `/junction` without arguments or `/junction help` to show this help. Add `--tab` as the final argument to open the new Pi session in the same cmux pane and workspace as the current session; otherwise, Junction opens a new workspace. Both leave your current focus unchanged.
+### Command reference
 
 - `/junction --branch <name> [--tab]`: create a new worktree from the default base or reuse a matching worktree; start a fresh Pi session.
 - `/junction --branch <name> --from <commit-ish> [--tab]`: create a new worktree from the specified commit-ish (never reuse); start a fresh Pi session.
@@ -34,15 +30,29 @@ Run `/junction` without arguments or `/junction help` to show this help. Add `--
 - `/junction fork --branch <name> --from <commit-ish> [--tab]`: wait for the current persisted session to idle, then create a new worktree from the specified commit-ish (never reuse); fork the conversation.
 - `/junction checkout --branch <local-branch> [--tab]`: open an existing local branch in its worktree; start a fresh Pi session.
 
-New sessions open in the same directory in the new worktree. If that directory is unavailable, Junction opens the worktree root and warns you. It uses the same Pi config directory and does not create missing directories or copy uncommitted files.
+Run `/junction` without arguments or `/junction help` for help. Add `--tab` to open a Pi session in a new tab in the same workspace.
 
-No-`--from` forms use the repository's default base when creating a worktree and may reuse a matching worktree. Forms with `--from <commit-ish>` always create a new branch worktree from that committed ref and reject existing branch or path collisions.
+New sessions reuse your Pi config and open in the matching worktree directory, or its root if unavailable. Uncommitted changes are not copied.
 
-`checkout` requires the exact name of an existing local branch, uses its current tip, and does not accept `--from`.
+### Worktree location and reuse
 
-When opening a tab, Junction creates it and then asks cmux to start Pi. A success message confirms that cmux accepted the start command, not that Pi has finished starting. If startup is uncertain, Junction leaves the tab and worktree in place for inspection. It retries only when it can prove that no tab was created; the retry keeps `--tab` and drops `--from` because the worktree already exists.
+Worktrees live under:
 
-## Detailed agent status
+```text
+~/.pi/cmux-junction-worktrees/
+```
+
+Their names include the repository owner, repository, and branch when available:
+
+```text
+robhowley-pi-userland-feature-example
+```
+
+Set `PI_CMUX_JUNCTION_WORKTREE_ROOT` to another location. It accepts an absolute path, `~`, or a path under `~/`.
+
+Junction leaves worktrees in place. It reuses one only when the expected path and branch match; otherwise, it stops without changing existing Git state.
+
+## Live agent status
 
 Junction adds detailed and accurate live status updates to get quick insight into what your Pi agents are doing. It distinguishes input waits that need your attention from active work:
 
@@ -70,11 +80,11 @@ Status pills are enabled by default, but can be disabled in either the global or
 
 A project setting overrides the global setting. After editing a settings file directly, run `/reload`; settings from untrusted projects do not apply. `disableStatus` only disables the lifecycle pill and its UI wrappers, not producer output or `/junction` commands. Junction does not manage cmux session restore.
 
-## Producer events
+## Connect your extensions to cmux
 
-Emit events from your Pi extension to show status pills and notifications in cmux.
+Create custom cmux status pills and send notifications from any Pi extension.
 
-### Publish status on session start and change
+### Custom status pills
 
 ```ts
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
@@ -134,7 +144,7 @@ Optional styling:
 | `color`    | Hex color, such as `#22AA66`                        |
 | `url`      | Link to an HTTP or HTTPS URL                        |
 
-### Send a notification
+### Notifications
 
 Status changes do not send notifications. Emit `pi-cmux-junction:notify` when you
 want one:
@@ -166,13 +176,6 @@ Use optional `effects` booleans to request specific behavior:
 - Notifications are best effort and are not retried. Do not rely on them for critical alerts.
 - If cmux requires a password, set `CMUX_SOCKET_PASSWORD` or use `~/.local/state/cmux/socket-control-password`. Keychain-only authentication is not supported.
 
-### When output appears
-
-- Run Pi in TUI mode inside cmux to see status pills and notifications.
-- Publish initial status in `session_start`, then publish whenever it changes.
-- Junction restores the latest status after reconnecting.
-- On session changes or shutdown, Junction tries to clear old statuses and drops unsent notifications. Crashes can leave stale pills behind.
-
 ## Native development and releases
 
 From this package directory, with Rust 1.88+ and repository dependencies installed:
@@ -184,49 +187,3 @@ pnpm test
 pnpm verify:native
 pnpm pack:smoke
 ```
-
-Source checkouts must build before starting Junction. macOS arm64/x64 are the
-installed runtime targets. Linux GNU x64/arm64 builds are for development/testing
-only, not supported cmux deployments; the npm release ships only macOS binaries.
-`build:native --target <Rust-target>` selects a cross-build target when its Rust
-standard library and linker are available.
-
-The coordinator owns workspace locking, socket transport, lifecycle and producer
-state, process checks, durable lifecycle ledgers and cmux lifecycle and producer
-status publication. Producer output and key ownership are not persisted.
-TypeScript retains Pi registration, the lifecycle and producer clients, and
-`/junction` commands. The old coordinator lives only in
-`__tests__/oracle`, excluded from npm, for differential proof. The port intentionally
-fixes five inherited failures documented in `native/BUGS.md`.
-
-CI builds and tests both macOS architectures and a Linux development host from
-locked source, then runs a real packed native coordinator without Cargo on PATH.
-Release Please owns npm/Cargo versions. Release and recovery assemble binaries
-from each package's immutable release-tag commit. `prepack` verifies both macOS
-executables, architecture, permissions, checksums, source/build-script digest,
-minimum macOS target and matching npm/Cargo versions; it never compiles. Generated
-`native/bin` and `native/target` stay untracked. Host-only pack smokes are developer
-checks, not proof of complete release artifacts. No live cmux session is needed
-for these tests; status output uses a disposable fake cmux executable and
-notification transport uses an isolated fake socket peer. These checks do not
-prove native rendering, authorization, preferences or desktop/sound effects.
-
-Third-party notices are bundled in `THIRD_PARTY_LICENSES.txt`; review when dependencies/toolchain change.
-
-## Worktrees
-
-Worktrees live under:
-
-```text
-~/.pi/cmux-junction-worktrees/
-```
-
-Their names include the repository owner, repository, and branch when available:
-
-```text
-robhowley-pi-userland-feature-example
-```
-
-Set `PI_CMUX_JUNCTION_WORKTREE_ROOT` to another location. It accepts an absolute path, `~`, or a path under `~/`.
-
-Junction leaves worktrees in place. It reuses one only when the expected path and branch match; otherwise, it stops without changing existing Git state.
