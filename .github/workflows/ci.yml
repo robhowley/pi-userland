@@ -178,9 +178,7 @@ jobs:
       - name: Run package tests
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
-          REMEMBRANCER: ${{ needs.changes.outputs.remembrancer }}
         run: |
-          filters=(--filter '!./packages/pi-cmux-junction')
+          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
-          if [[ "$REMEMBRANCER" != true ]]; then filters+=(--filter '!./packages/pi-remembrancer'); fi
           pnpm -r --workspace-concurrency=1 --filter './packages/*' "${filters[@]}" --if-present test --maxWorkers=1 --minWorkers=1

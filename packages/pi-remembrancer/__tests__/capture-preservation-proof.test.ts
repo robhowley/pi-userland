@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, createReadStream } from 'node:fs';
+import { constants, createReadStream, mkdtempSync, rmSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import { Worker } from 'node:worker_threads';
 import {
@@ -22,7 +22,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import { CaptureWorkerOwnership } from '../extensions/remembrancer/capture-jobs.js';
 
@@ -53,6 +53,9 @@ import {
 // process-crash retention, not power-cut or
 // storage-controller durability. Real sync calls + ordering assertions cover
 // the OS durability protocol; no fsync test can prove hardware flush behavior.
+// Lazy source transforms are shared only within this file invocation.
+const typescriptCache = mkdtempSync(join(tmpdir(), 'capture-preservation-typescript-'));
+afterAll(() => rmSync(typescriptCache, { recursive: true, force: true }));
 const dirs: string[] = [];
 const children = new Set<ChildProcess>();
 afterEach(async () => {
@@ -277,11 +280,11 @@ it.each(['EACCES', 'ENOSPC'])(
 
 it('preserves and releases repeated handoffs without SQLite warnings, retaining foreground warnings', async () => {
   const input = await fixture();
-  const { stderr } = await promisify(execFile)(
+  const command = promisify(execFile)(
     process.execPath,
     [
-      '--loader',
-      fileURLToPath(new URL('./fixtures/typescript-loader.mjs', import.meta.url)),
+      '--import',
+      fileURLToPath(new URL('./fixtures/typescript-register.mjs', import.meta.url)),
       '--input-type=module',
       '--eval',
       `
@@ -299,8 +302,10 @@ it('preserves and releases repeated handoffs without SQLite warnings, retaining 
       JSON.stringify(input),
     ],
     // Do not inherit warning suppression or loaders from the test runner.
-    { env: {}, timeout: 8000 },
+    { env: { PI_REMEMBRANCER_TEST_TS_CACHE: typescriptCache }, timeout: 8000 },
   );
+  children.add(command.child);
+  const { stderr } = await command;
   expect(stderr).not.toContain('SQLite is an experimental feature');
   expect(stderr).toContain('ExperimentalWarning: foreground-warning-probe');
   expect(await readyNames(input)).toEqual(['first.ready.json', 'second.ready.json']);
@@ -844,8 +849,8 @@ async function publisherAt(
   const child = spawn(
     process.execPath,
     [
-      '--loader',
-      fileURLToPath(new URL('./fixtures/typescript-loader.mjs', import.meta.url)),
+      '--import',
+      fileURLToPath(new URL('./fixtures/typescript-register.mjs', import.meta.url)),
       fileURLToPath(new URL('./fixtures/capture-preservation-proof-child.mjs', import.meta.url)),
       JSON.stringify(input),
       stopAt,
@@ -865,6 +870,7 @@ async function publisherAt(
         TASKDATA: join(home, 'tasks'),
         TMPDIR: join(home, 'tmp'),
         NODE_NO_WARNINGS: '1',
+        PI_REMEMBRANCER_TEST_TS_CACHE: typescriptCache,
       },
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     },

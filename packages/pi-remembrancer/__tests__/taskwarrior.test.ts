@@ -919,6 +919,7 @@ async function driveUI(
     lines(): string[];
     text(): string;
     press(key: string, paint?: boolean): Promise<void>;
+    pressSync(key: string): void;
     pages(): Promise<string>;
     resize(columns: number, rows: number): void;
     active(): boolean;
@@ -1002,6 +1003,11 @@ async function driveUI(
       active!.handleInput?.(key);
       await settle();
       if (active) tui.renderNow();
+    },
+    // Dispatch only, without waiting or painting. Use only for known synchronous input.
+    pressSync(key: string) {
+      expect(active, 'keys must be delivered only to the active custom component').toBeDefined();
+      active!.handleInput?.(key);
     },
     async pages() {
       const pages = [this.text()];
@@ -2210,7 +2216,7 @@ it('Source navigates references and huge quote pages with pinned controls, lazy 
     await screen.press(keys.up);
     expect(screen.text()).toContain('quote page 4/4');
     for (let index = 1; index < 120; index++) {
-      await screen.press(keys.down, false);
+      screen.pressSync(keys.down);
       expect(screen.text()).toContain(`Evidence ${index + 1}/120`);
     }
     const last = screen.text();
