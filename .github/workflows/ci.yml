@@ -20,28 +20,36 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      native: ${{ steps.paths.outputs.native }}
-      junction: ${{ steps.paths.outputs.junction }}
-      remembrancer: ${{ steps.paths.outputs.remembrancer }}
+      native: ${{ steps.paths.outputs.structured-return-native }}
+      remembrancer: ${{ steps.paths.outputs.remembrancer-native }}
+      test-plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
-        if: github.event_name == 'push'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+      - name: Read package test jobs
+        id: filters
+        run: |
+          filters=$(node scripts/test-packages.mjs --ci-filters)
+          echo "filters=$filters" >> "$GITHUB_OUTPUT"
       - name: Detect native package changes
         uses: dorny/paths-filter@v4
         id: paths
         with:
           base: ${{ github.ref }}
-          filters: |
-            native:
-              - 'packages/pi-structured-return/**'
-            remembrancer:
-              - 'packages/pi-remembrancer/**'
-            junction:
-              - 'packages/pi-cmux-junction/**'
+          filters: ${{ steps.filters.outputs.filters }}
+      - name: Plan package tests
+        id: plan
+        env:
+          TEST_PACKAGE_FILTERS: ${{ toJSON(steps.paths.outputs) }}
+        run: |
+          plan=$(node scripts/test-packages.mjs --ci-plan)
+          echo "plan=$plan" >> "$GITHUB_OUTPUT"
 
   junction-native:
     needs: changes
-    if: needs.changes.outputs.junction == 'true'
+    if: contains(fromJSON(needs.changes.outputs.test-plan).jobs, 'junction-native')
     uses: ./.github/workflows/junction-native.yml
     with:
       ref: ${{ github.sha }}
@@ -49,7 +57,7 @@ jobs:
 
   structured-return-native:
     needs: changes
-    if: needs.changes.outputs.native == 'true'
+    if: contains(fromJSON(needs.changes.outputs.test-plan).jobs, 'structured-return-native')
     uses: ./.github/workflows/structured-return-native.yml
     with:
       ref: ${{ github.sha }}
@@ -57,7 +65,7 @@ jobs:
 
   remembrancer-native:
     needs: changes
-    if: needs.changes.outputs.remembrancer == 'true'
+    if: contains(fromJSON(needs.changes.outputs.test-plan).jobs, 'remembrancer-native')
     uses: ./.github/workflows/remembrancer-native.yml
     with:
       ref: ${{ github.sha }}
@@ -115,10 +123,6 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Require native target checks
-        if: needs.changes.result != 'success' || (needs.changes.outputs.native == 'true' && needs.structured-return-native.result != 'success') || (needs.changes.outputs.junction == 'true' && needs.junction-native.result != 'success') || (needs.changes.outputs.remembrancer == 'true' && needs.remembrancer-native.result != 'success')
-        run: exit 1
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -173,9 +177,9 @@ jobs:
         run: node --test scripts/changelog-policy.test.mjs
 
       - name: Test release recovery
-        run: node --test scripts/recover-release.test.mjs scripts/junction-release.test.mjs
+        run: node --test scripts/recover-release.test.mjs scripts/junction-release.test.mjs scripts/test-packages.test.mjs
 
       - name: Run package tests
-        run: |
-          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --filter '!./packages/pi-structured-return')
-          pnpm -r --workspace-concurrency=1 --filter './packages/*' "${filters[@]}" --if-present test --maxWorkers=1 --minWorkers=1
+        env:
+          TEST_PACKAGE_NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/test-packages.mjs --ci

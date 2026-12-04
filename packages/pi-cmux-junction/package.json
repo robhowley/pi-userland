@@ -36,6 +36,9 @@
     "directory": "packages/pi-cmux-junction"
   },
   "homepage": "https://github.com/robhowley/pi-userland/blob/main/packages/pi-cmux-junction/README.md",
+  "ci": {
+    "testJob": "junction-native"
+  },
   "scripts": {
     "lint": "eslint extensions/ __tests__/",
     "format:check": "prettier --check extensions/ __tests__/ scripts/ native/*.md",
