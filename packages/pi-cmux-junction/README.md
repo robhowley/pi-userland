@@ -16,7 +16,7 @@ Turn cmux into your Pi command center: launch parallel sessions, fork conversati
 pi install npm:@robhowley/pi-cmux-junction
 ```
 
-Requires macOS 13+ on Apple Silicon or Intel and cmux **0.65.2 (113) or newer**.
+Requires cmux **0.65.2 (113) or newer**.
 
 ## Launch sessions
 
