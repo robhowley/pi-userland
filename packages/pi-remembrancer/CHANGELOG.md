@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.2](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.6.1...pi-remembrancer-v0.6.2) (2026-12-04)
+
+
+### Bug Fixes
+
+* **pi-remembrancer:** suppress capture lock SQLite warnings ([#262](https://github.com/robhowley/pi-userland/issues/262)) ([eb42606](https://github.com/robhowley/pi-userland/commit/eb426061777285d48bf202b50fba1c91dd460dbf))
+
+
+### Performance Improvements
+
+* **pi-remembrancer:** accelerate session parsing ([#260](https://github.com/robhowley/pi-userland/issues/260)) ([dbc8bf8](https://github.com/robhowley/pi-userland/commit/dbc8bf8706d8f611a750a30918c6183a5b68a21e))
+
 ## [0.6.1](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.6.0...pi-remembrancer-v0.6.1) (2026-12-01)
 
 

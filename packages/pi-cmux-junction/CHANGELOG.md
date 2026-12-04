@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.0.0](https://github.com/robhowley/pi-userland/compare/pi-cmux-junction-v0.5.0...pi-cmux-junction-v1.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **pi-cmux-junction:** split status and notification events ([#280](https://github.com/robhowley/pi-userland/issues/280))
+* **pi-cmux-junction:** remove custom dashboard output ([#269](https://github.com/robhowley/pi-userland/issues/269))
+
+### Features
+
+* **pi-cmux-junction:** publish producer updates as native statuses ([#273](https://github.com/robhowley/pi-userland/issues/273)) ([00b4883](https://github.com/robhowley/pi-userland/commit/00b488359bb891c312983ba314df9a30f10c0230))
+* **pi-cmux-junction:** split status and notification events ([#280](https://github.com/robhowley/pi-userland/issues/280)) ([1ff2827](https://github.com/robhowley/pi-userland/commit/1ff2827b85d9709a516aa8c842e1db31a694f048))
+
+
+### Bug Fixes
+
+* **pi-cmux-junction:** enable public npm releases ([#287](https://github.com/robhowley/pi-userland/issues/287)) ([73b921b](https://github.com/robhowley/pi-userland/commit/73b921bbdca71f42c2e60290acb233c1b1e2a7d2))
+* **root:** skip npm publishing for private packages ([#281](https://github.com/robhowley/pi-userland/issues/281)) ([bfffade](https://github.com/robhowley/pi-userland/commit/bfffaded94dfbc0158e1e15179f1e97ad37b7cbb))
+
+
+### Performance Improvements
+
+* **pi-cmux-junction:** replace workspace coordinator with Rust ([#261](https://github.com/robhowley/pi-userland/issues/261)) ([eb2b3c7](https://github.com/robhowley/pi-userland/commit/eb2b3c70fa3e14324a2deac9cb505ff221934152))
+
+
+### Code Refactoring
+
+* **pi-cmux-junction:** remove custom dashboard output ([#269](https://github.com/robhowley/pi-userland/issues/269)) ([70e46b8](https://github.com/robhowley/pi-userland/commit/70e46b87514b05f3b235ad8f2f98940c647df9cd))
+
 ## [0.5.0](https://github.com/robhowley/pi-userland/compare/pi-cmux-junction-v0.4.1...pi-cmux-junction-v0.5.0) (2026-10-07)
 
 

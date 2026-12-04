@@ -1,9 +1,9 @@
 {
-  "packages/pi-cmux-junction": "0.5.0",
-  "packages/pi-merge-ready": "0.17.0",
+  "packages/pi-cmux-junction": "1.0.0",
+  "packages/pi-merge-ready": "1.0.0",
   "packages/pi-openrouter": "0.14.5",
-  "packages/pi-proc": "1.0.0",
-  "packages/pi-remembrancer": "0.6.1",
+  "packages/pi-proc": "1.1.0",
+  "packages/pi-remembrancer": "0.6.2",
   "packages/pi-session-hygiene": "0.3.0",
   "packages/pi-spinner-verbs": "3.7.0",
   "packages/pi-structured-return": "2.0.1",
