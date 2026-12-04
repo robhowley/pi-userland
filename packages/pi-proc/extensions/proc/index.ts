@@ -2,6 +2,8 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -22,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
-import { Container, Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import { Container, Spacer, Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { Type } from '@sinclair/typebox';
 import {
   getAgentDir,
@@ -661,11 +663,17 @@ function ensureLock(cwd: string, sessionId: string, runId: string): void {
   writeFileSync(path, runId, { mode: 0o600 });
 }
 
-async function wait(ids: string[], timeoutMs?: number, signal?: AbortSignal) {
+async function wait(
+  ids: string[],
+  timeoutMs?: number,
+  signal?: AbortSignal,
+  onBlocking?: (states: State[]) => void,
+) {
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
-  const states = new Map(ids.map((id) => [id, inspect(id)]));
+  const states = new Map([...new Set(ids)].map((id) => [id, inspect(id)]));
   const pending = new Set(ids.filter((id) => !terminal.has(states.get(id)!.status)));
   if (pending.size && timeoutMs !== 0 && !signal?.aborted) {
+    onBlocking?.([...states.values()]);
     await new Promise<void>((resolve, reject) => {
       const watchers: FSWatcher[] = [];
       const listeners: Array<[ChildProcess, () => void]> = [];
@@ -757,6 +765,69 @@ function activeCount(conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => bool
     active++;
   }
   return active;
+}
+
+type WaitPreview = {
+  runId: string;
+  prompt?: string;
+  stdout: string;
+  stderr: string;
+};
+
+function promptPreview(runId: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    // Nonblocking avoids FIFO hangs; no-follow rejects symlink targets.
+    fd = openSync(
+      join(runsDir, runId, 'prompt.txt'),
+      constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
+    );
+    const info = fstatSync(fd);
+    if (!info.isFile()) return undefined;
+    const buffer = Buffer.alloc(4096);
+    const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+    // Streaming decode drops a split trailing code point; invalid prefixes are optional failures.
+    const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      buffer.subarray(0, bytes),
+      { stream: true },
+    );
+    const text = plainText(decoded).replace(/\s+/g, ' ').trim();
+    if (!text) return undefined;
+    const shortened = info.size > bytes || Buffer.byteLength(decoded, 'utf8') < bytes;
+    return excerpt(text + (shortened ? '...' : ''), 80);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* Optional enrichment must not fail waiting. */
+      }
+    }
+  }
+}
+
+function isWaitPreview(value: unknown): value is WaitPreview {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row['runId'] === 'string' &&
+    !!row['runId'].trim() &&
+    typeof row['stdout'] === 'string' &&
+    isAbsolute(row['stdout']) &&
+    typeof row['stderr'] === 'string' &&
+    isAbsolute(row['stderr']) &&
+    (row['prompt'] === undefined || typeof row['prompt'] === 'string')
+  );
+}
+
+// Escape whitespace and backslashes so wrapping preserves complete paths and IDs.
+function waitPreviewText(text: string): string {
+  return text.replace(
+    /[\s\p{Cc}\\]/gu,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
 }
 
 // Render only returned snapshots. In particular, never inspect run files here.
@@ -1190,6 +1261,35 @@ export default function piProc(pi: ExtensionAPI) {
         .filter((block) => block?.type === 'text' && typeof block.text === 'string')
         .map((block) => (block.type === 'text' ? block.text : ''))
         .join('\n');
+      if (isPartial && !context.isError && !raw && context.args?.action === 'wait') {
+        const result = new Container();
+        if (!expanded) return result;
+        const details = response?.details;
+        const preview =
+          details && typeof details === 'object' && 'waitPreview' in details
+            ? details.waitPreview
+            : undefined;
+        const rows =
+          Array.isArray(preview) && preview.length > 0 && preview.every(isWaitPreview)
+            ? preview
+            : (Array.isArray(context.args.runIds) ? context.args.runIds : [])
+                .filter((id): id is string => typeof id === 'string' && !!id.trim())
+                .map((runId) => ({ runId }));
+        if (!rows.length) return result;
+        result.addChild(processText('Requested runs:', true));
+        rows.forEach((row, index) => {
+          if (index) result.addChild(new Spacer(1));
+          result.addChild(processText(`  runId   : ${waitPreviewText(row.runId)}`, true));
+          const prompt =
+            'prompt' in row && typeof row.prompt === 'string' ? excerpt(row.prompt, 80) : '';
+          if (prompt) result.addChild(processText(`  prompt  : ${prompt}`));
+          if ('stdout' in row && typeof row.stdout === 'string')
+            result.addChild(processText(`  stdout  : ${waitPreviewText(row.stdout)}`, true));
+          if ('stderr' in row && typeof row.stderr === 'string')
+            result.addChild(processText(`  stderr  : ${waitPreviewText(row.stderr)}`, true));
+        });
+        return result;
+      }
       let payload: unknown;
       try {
         payload = JSON.parse(raw);
@@ -1271,7 +1371,7 @@ export default function piProc(pi: ExtensionAPI) {
       }
       return processText(plainText(summary), false, (line) => theme.fg(color, line));
     },
-    async execute(_id, params, signal, _onUpdate, ctx) {
+    async execute(_id, params, signal, onUpdate, ctx) {
       const origin = session;
       let retainedRun: State | undefined;
       try {
@@ -1307,7 +1407,34 @@ export default function piProc(pi: ExtensionAPI) {
           const waiting = new Set(params.runIds);
           activeWaits.add(waiting);
           try {
-            const output = await wait(params.runIds, params.timeoutMs, signal);
+            const output = await wait(
+              params.runIds,
+              params.timeoutMs,
+              signal,
+              onUpdate
+                ? (states) => {
+                    const previews = new Map(
+                      states.map(({ runId }) => [
+                        runId,
+                        {
+                          runId,
+                          prompt: promptPreview(runId),
+                          stdout: join(runsDir, runId, 'stdout.log'),
+                          stderr: join(runsDir, runId, 'stderr.log'),
+                        },
+                      ]),
+                    );
+                    try {
+                      onUpdate({
+                        content: [],
+                        details: { waitPreview: params.runIds!.map((id) => previews.get(id)!) },
+                      });
+                    } catch {
+                      // Optional preview publication must not interrupt waiting or cleanup.
+                    }
+                  }
+                : undefined,
+            );
             if (isCurrent(origin)) {
               for (const run of output.runs) {
                 if (!terminal.has(run.status)) continue;
