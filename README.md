@@ -75,6 +75,8 @@ Private apps can be pnpm workspaces for CI/build coverage, but they are not adde
 ## Releasing
 
 Packages are versioned and released independently using conventional commits.
+Packages marked `"private": true` still receive tags and GitHub releases, but skip npm publishing and release-only native builds.
+Publishing and recovery use the package metadata at the tagged commit; older public tags remain eligible for recovery.
 
 ## License
 

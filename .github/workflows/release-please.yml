@@ -93,7 +93,7 @@ jobs:
 
   publish:
     needs: [release, native, junction-native, remembrancer-native]
-    if: always() && needs.release.result == 'success' && needs.release.outputs.releases_created == 'true' && (needs.native.result == 'success' || needs.native.result == 'skipped') && (needs.junction-native.result == 'success' || needs.junction-native.result == 'skipped') && (needs.remembrancer-native.result == 'success' || needs.remembrancer-native.result == 'skipped')
+    if: always() && needs.release.result == 'success' && needs.release.outputs.releases_created == 'true' && needs.release.outputs.releases != '[]' && (needs.native.result == 'success' || needs.native.result == 'skipped') && (needs.junction-native.result == 'success' || needs.junction-native.result == 'skipped') && (needs.remembrancer-native.result == 'success' || needs.remembrancer-native.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -218,7 +218,7 @@ jobs:
 
   recover:
     needs: [recover-select, recover-native, recover-junction, recover-remembrancer-native]
-    if: always() && needs.recover-select.result == 'success' && (needs.recover-native.result == 'success' || needs.recover-native.result == 'skipped') && (needs.recover-junction.result == 'success' || needs.recover-junction.result == 'skipped') && (needs.recover-remembrancer-native.result == 'success' || needs.recover-remembrancer-native.result == 'skipped')
+    if: always() && needs.recover-select.result == 'success' && needs.recover-select.outputs.releases != '[]' && (needs.recover-native.result == 'success' || needs.recover-native.result == 'skipped') && (needs.recover-junction.result == 'success' || needs.recover-junction.result == 'skipped') && (needs.recover-remembrancer-native.result == 'success' || needs.recover-remembrancer-native.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -205,20 +205,81 @@ test('invalid, missing, duplicate, unlisted, and shell-like selections fail befo
   assert.ok(mock.calls.every((call) => call.file === 'git'));
 });
 
-test('tag version, package name, and public package must match', (t) => {
+test('tag version and package name must match for public and private packages', (t) => {
   const { root, git, write } = fixture(t);
   git('tag', 'pi-one-v3.0.0');
   assert.throws(() => selectReleases('pi-one-v3.0.0', root), /mismatch/);
-  for (const metadata of [
-    { name: '@someone/pi-one', version: '4.0.0' },
-    { name: '@robhowley/pi-one', version: '4.0.0', private: true },
-  ]) {
-    write('packages/pi-one/package.json', metadata);
-    git('add', '.');
-    git('commit', '-qm', 'invalid metadata');
-    git('tag', '-f', 'pi-one-v4.0.0');
-    assert.throws(() => selectReleases('pi-one-v4.0.0', root), /mismatch|private/);
+  for (const isPrivate of [false, true]) {
+    for (const metadata of [
+      { name: '@someone/pi-one', version: '4.0.0' },
+      { name: '@robhowley/pi-one', version: '4.0.1' },
+    ]) {
+      write('packages/pi-one/package.json', { ...metadata, private: isPrivate });
+      git('add', '.');
+      git('commit', '-qm', 'invalid metadata');
+      git('tag', '-f', 'pi-one-v4.0.0');
+      assert.throws(() => selectReleases('pi-one-v4.0.0', root), /mismatch/);
+    }
   }
+});
+
+test('private releases keep validation and skip recovery work using tagged metadata', (t) => {
+  const { root, git, write, commit } = fixture(t);
+  const metadata = { name: '@robhowley/pi-one', version: '2.0.0', private: true };
+  write('packages/pi-one/package.json', metadata);
+  git('add', '.');
+  git('commit', '-qm', 'private release');
+  const tag = 'pi-one-v2.0.0';
+  git('tag', tag);
+  write('packages/pi-one/package.json', { ...metadata, private: false });
+  const [release] = selectReleases(tag, root);
+  assert.equal(release.private, true);
+  const outputs = {
+    paths_released: '["packages/pi-one"]',
+    'packages/pi-one--tag_name': tag,
+  };
+  assert.deepEqual(selectCreatedReleases(outputs, root), []);
+  assert.throws(
+    () => selectCreatedReleases({ ...outputs, 'packages/pi-one--sha': commit }, root),
+    /does not match reported commit/,
+  );
+  assert.throws(
+    () =>
+      selectCreatedReleases(
+        { paths_released: '["packages/pi-two"]', 'packages/pi-two--tag_name': tag },
+        root,
+      ),
+    /does not match package path/,
+  );
+  assert.throws(
+    () => validatePinnedReleases([{ ...release, name: '@someone/other' }], root),
+    /Pinned release name mismatch/,
+  );
+
+  const privateOnly = mockCommands(root);
+  assert.deepEqual(
+    planRecovery(tag, root, privateOnly.run, () => {}),
+    {
+      releases: [],
+      native_ref: '',
+      junction_ref: '',
+    },
+  );
+  assert.equal(privateOnly.recover(tag), 0);
+  assert.equal(privateOnly.recover([{ ...release, private: false }]), 0);
+  assert.ok(privateOnly.calls.every((call) => call.file === 'git'));
+  assert.match(privateOnly.logs.at(-1), /skipped \(private package\)/);
+
+  const mixed = mockCommands(root);
+  assert.equal(mixed.recover(`${tag} pi-two-v1.0.0`), 0);
+  assert.deepEqual(
+    mixed.calls
+      .filter((call) => call.file === 'npm' && call.args[0] === 'view')
+      .map((call) => call.args[1]),
+    ['@robhowley/pi-two'],
+  );
+  assert.equal(mixed.calls.filter((call) => call.args[0] === 'publish').length, 1);
+  assert.match(mixed.logs.at(-1), /pi-one-v2.0.0: skipped[\s\S]*pi-two-v1.0.0: published/);
 });
 
 test('already published exact versions skip checkout, install, build, and publish', (t) => {
@@ -595,6 +656,73 @@ test('normal workflow passes selected immutable commits to native and publish jo
     /junction_ref: \$\{\{ steps\.select\.outputs\.junction_ref \}\}/,
   );
   assert.match(workflowJob('publish'), /ref: \$\{\{ matrix\.commit \}\}/);
+});
+
+test('workflow selections skip private native packages and empty publish jobs', (t) => {
+  const { root, write, git, commit } = fixture(t);
+  const components = ['pi-structured-return', 'pi-cmux-junction', 'pi-remembrancer'];
+  const paths = components.map((component) => `packages/${component}`);
+  write('.github/release-please-config.json', {
+    packages: Object.fromEntries(
+      ['packages/pi-two', ...paths].map((packagePath) => [packagePath, {}]),
+    ),
+  });
+  for (const component of components) {
+    write(`packages/${component}/package.json`, {
+      name: `@robhowley/${component}`,
+      version: '1.0.0',
+      private: true,
+    });
+  }
+  git('add', '.');
+  git('commit', '-qm', 'private native releases');
+  const tags = components.map((component) => `${component}-v1.0.0`);
+  for (const tag of tags) git('tag', tag);
+  for (const mixed of [false, true]) {
+    const selectedPaths = [...paths, ...(mixed ? ['packages/pi-two'] : [])];
+    const selectedTags = [...tags, ...(mixed ? ['pi-two-v1.0.0'] : [])];
+    for (const [selection, publisher, env] of [
+      [
+        'release',
+        'publish',
+        {
+          RELEASE_OUTPUTS: JSON.stringify({
+            paths_released: JSON.stringify(selectedPaths),
+            ...Object.fromEntries(selectedPaths.map((p, i) => [`${p}--tag_name`, selectedTags[i]])),
+          }),
+        },
+      ],
+      ['recover-select', 'recover', { RECOVERY_TAGS: selectedTags.join(' ') }],
+    ]) {
+      const output = workflowSelection(root, selection, env);
+      assert.equal(output.native_ref, '');
+      assert.equal(output.junction_ref, '');
+      assert.equal(output.remembrancer_ref, '');
+      assert.deepEqual(
+        JSON.parse(output.releases).map((release) => [release.tag, release.commit]),
+        mixed ? [['pi-two-v1.0.0', commit]] : [],
+      );
+      const job = workflowJob(publisher);
+      const needs = Object.fromEntries(
+        job
+          .match(/^    needs: \[(.*)\]/m)[1]
+          .split(', ')
+          .map((name) => [name, { result: 'skipped' }]),
+      );
+      needs[selection] = { result: 'success', outputs: { ...output, releases_created: 'true' } };
+      const guard = job.match(/^    if: (.*)$/m)[1];
+      const shouldRun = new Function(
+        'needs',
+        'always',
+        `return ${guard.replace(/needs\.([\w-]+)/g, 'needs["$1"]')}`,
+      );
+      assert.equal(
+        shouldRun(needs, () => true),
+        mixed,
+        publisher,
+      );
+    }
+  }
 });
 
 test('cross-job recovery retains A source and A artifacts after the tag moves to B', async (t) => {
