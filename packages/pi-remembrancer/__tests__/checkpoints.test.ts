@@ -417,7 +417,7 @@ it.each(['fresh', 'legacy'] as const)(
           ]),
         ),
       );
-      sql.exec('COMMIT');
+      sql.exec('ROLLBACK');
       const results = await Promise.all(children.map(({ result }) => result));
       expect(results[0]).toEqual(results[1]);
       expect(results[0]).toEqual({
