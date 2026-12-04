@@ -9,7 +9,7 @@ import {
   type LifecycleClientOptions,
 } from '../extensions/cmux-junction/lifecycle-client.js';
 import { attachPresentationClient } from '../extensions/cmux-junction/presentation-client.js';
-import { createProducerViewStore } from '../extensions/cmux-junction/producer-view.js';
+import { createStatusStore } from '../extensions/cmux-junction/producer-view.js';
 import { resolveNativeCoordinator } from '../extensions/cmux-junction/native-coordinator.js';
 
 it('both Pi clients share the native socket and presentation retains its lifetime after status leaves', async () => {
@@ -42,7 +42,14 @@ it('both Pi clients share the native socket and presentation retains its lifetim
       surfaceId: 'surface-clients',
     },
     coordinatorPath: coordinator.path,
-    env: { ...process.env, CMUX_BUNDLED_CLI_PATH: cmux },
+    env: {
+      ...process.env,
+      CMUX_BUNDLED_CLI_PATH: cmux,
+      CMUX_SOCKET_PASSWORD: 'junction-fixture-password',
+      CMUX_SOCKET_CAPABILITY: '',
+      CMUX_AUTOMATION_RULE_ID: '',
+      CMUX_AUTOMATION_CHAIN: '',
+    },
     createPaths: () => paths,
     spawn: launch,
   };
@@ -64,16 +71,14 @@ it('both Pi clients share the native socket and presentation retains its lifetim
   let presentation: ReturnType<typeof attachPresentationClient> | undefined;
   try {
     expect(await lifecycle.start(snapshot)).toBe(true);
-    const store = createProducerViewStore();
+    const store = createStatusStore();
     store.accept({
-      producer: { key: 'native-test', label: 'Native test' },
-      items: [{ key: 'item', title: 'Shared transport' }],
+      producer: 'native-test',
+      statuses: [{ key: 'item', value: 'Shared transport' }],
     });
     presentation = attachPresentationClient(store, { ...shared, source: owner });
     await vi.waitFor(() => expect(presentation!.diagnostics().generation).toBe(1));
-    await vi.waitFor(async () =>
-      expect(await readFile(log, 'utf8')).toContain('Native test: Shared transport'),
-    );
+    await vi.waitFor(async () => expect(await readFile(log, 'utf8')).toContain('Shared transport'));
     expect(children).toHaveLength(1);
     expect(JSON.parse(await readFile(paths.ledgerPath, 'utf8')).owners).toHaveLength(1);
     expect(await lifecycle.goodbye()).toBe(true);
@@ -95,7 +100,7 @@ it('both Pi clients share the native socket and presentation retains its lifetim
     expect(commands).toContain('Thinking');
     expect(commands).toContain('clear-status');
     expect(commands).toMatch(/pi-junction-producer-v1-[a-f0-9]{64}/);
-    expect(commands).toContain('Native test: Shared transport');
+    expect(commands).toContain('Shared transport');
     expect(commands).not.toContain('description');
   } finally {
     await lifecycle.goodbye();

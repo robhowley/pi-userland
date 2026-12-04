@@ -24,7 +24,7 @@ struct Source {
     receipt_at: f64,
     connected: bool,
     disconnected_at: Option<f64>,
-    views: Vec<Value>,
+    snapshots: Vec<Value>,
 }
 
 #[derive(Clone)]
@@ -50,16 +50,14 @@ fn reject(reason: &str) -> Value {
 fn ordered_blocks(sources: &[Source]) -> Value {
     let mut blocks = Vec::new();
     for source in sources {
-        for view in &source.views {
-            blocks.push(
-                json!({"sourceId":source.id, "producer":view["producer"], "items":view["items"]}),
-            );
+        for snapshot in &source.snapshots {
+            blocks.push(json!({"sourceId":source.id, "producer":snapshot["producer"], "statuses":snapshot["statuses"]}));
         }
     }
     blocks.sort_by(|a, b| {
-        a["producer"]["key"]
+        a["producer"]
             .as_str()
-            .cmp(&b["producer"]["key"].as_str())
+            .cmp(&b["producer"].as_str())
             .then(a["sourceId"].as_str().cmp(&b["sourceId"].as_str()))
     });
     Value::Array(blocks)
@@ -192,7 +190,7 @@ impl PresentationCore {
             receipt_at: now,
             connected: true,
             disconnected_at: None,
-            views: message["views"].as_array().unwrap().clone(),
+            snapshots: message["snapshots"].as_array().unwrap().clone(),
         };
         let mut draft = self.sources.clone();
         match position {
@@ -217,9 +215,76 @@ impl PresentationCore {
         json!({"ok":true,"acceptedGeneration":generation,"acceptedRevision":message["revision"]})
     }
 
+    /// Notification admission advances only revision/receipt, never status blocks.
+    pub fn accept_notification(
+        &mut self,
+        input: &Value,
+        socket: &str,
+        now: f64,
+        probe: &dyn Fn(i32, f64) -> Probe,
+    ) -> Value {
+        let message = match decode(input) {
+            Ok(v) if v["kind"] == "notify" => v,
+            _ => return reject("fenced"),
+        };
+        if message["workspaceId"] != self.target["workspaceId"] {
+            return reject("wrong-target");
+        }
+        let Some((tuple, id)) = self.identify(&message) else {
+            return reject("identity-collision");
+        };
+        let Some(source) = self.sources.iter_mut().find(|s| s.id == id) else {
+            return reject("fenced");
+        };
+        if !same_tuple(&source.tuple, &tuple) {
+            return reject("identity-collision");
+        }
+        let Some(binding) = self.bindings.get(socket) else {
+            return reject("fenced");
+        };
+        if !source.connected
+            || source.socket != socket
+            || binding.source_id != id
+            || binding.connection_id != message["connectionId"]
+            || binding.generation != source.generation
+            || source.connection_id != message["connectionId"]
+            || safe_integer(&message["sourceGeneration"], true) != Some(source.generation)
+        {
+            return reject("fenced");
+        }
+        let revision = safe_integer(&message["revision"], false).unwrap();
+        if revision <= source.revision {
+            return reject("stale-revision");
+        }
+        if matches!(
+            probe(source.pid, source.started_at),
+            Probe::Missing | Probe::Reused
+        ) {
+            return reject("dead-source");
+        }
+        source.revision = revision;
+        source.receipt_at = now;
+        json!({"ok":true,"acceptedGeneration":source.generation,"acceptedRevision":revision})
+    }
+
+    pub fn notification_identity(&self, message: &Value) -> Option<(String, u64)> {
+        let (_, id) = self.identify(message)?;
+        self.sources
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| (id, s.generation))
+    }
+    // Admitted FIFO work belongs to the lease, not the physical socket.
+    // Temporary disconnect does not revoke it before source retirement.
+    pub fn notification_source_live(&self, id: &str, generation: u64) -> bool {
+        self.sources
+            .iter()
+            .any(|s| s.id == id && s.generation == generation)
+    }
+
     pub fn goodbye(&mut self, input: &Value, socket: &str) -> Value {
         let message = match decode(input) {
-            Ok(v) if v["kind"] == "goodbye" => v,
+            Ok(v) if v["kind"] == "goodbye" || v["kind"] == "retire" => v,
             _ => return reject("fenced"),
         };
         if message["workspaceId"] != self.target["workspaceId"] {
@@ -235,16 +300,19 @@ impl PresentationCore {
         if !same_tuple(&source.tuple, &tuple) {
             return reject("identity-collision");
         }
-        let Some(binding) = self.bindings.get(socket) else {
-            return reject("fenced");
-        };
-        let generation = safe_integer(&message["sourceGeneration"], true).unwrap();
-        if source.socket != socket
-            || binding.source_id != source.id
-            || binding.connection_id != message["connectionId"]
-            || binding.generation != generation
+        let generation = source.generation;
+        let physical_binding = self.bindings.get(socket).is_some_and(|binding| {
+            source.socket == socket
+                && binding.source_id == source.id
+                && binding.connection_id == message["connectionId"]
+                && binding.generation == generation
+        });
+        // Explicit retirement can arrive on an unbound socket after a lost ACK.
+        // The original connection token, tuple and revision cannot retire a takeover.
+        if (message["kind"] == "goodbye" && !physical_binding)
             || source.connection_id != message["connectionId"]
-            || source.generation != generation
+            || (!message["sourceGeneration"].is_null()
+                && safe_integer(&message["sourceGeneration"], true) != Some(generation))
             || safe_integer(&message["revision"], false).unwrap() <= source.revision
         {
             return reject("fenced");
@@ -296,8 +364,10 @@ impl PresentationCore {
             }
             false
         });
-        self.blocks = ordered_blocks(&self.sources);
         let changed = previous != self.sources.len();
+        if changed {
+            self.blocks = ordered_blocks(&self.sources);
+        }
         json!({"ok":true,"changed":changed})
     }
 
@@ -335,6 +405,7 @@ pub fn replay(input: &Value) -> Value {
         let socket = action["socket"].as_str().unwrap_or("socket-a");
         let result = match action["op"].as_str() {
             Some("snapshot") => core.accept_snapshot(&action["message"], socket, now, &probe),
+            Some("notify") => core.accept_notification(&action["message"], socket, now, &probe),
             Some("goodbye") => core.goodbye(&action["message"], socket),
             Some("close") => core.connection_closed(socket, now),
             Some("maintain") => core.maintain(now, &probe),

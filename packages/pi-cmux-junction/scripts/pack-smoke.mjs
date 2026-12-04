@@ -39,6 +39,7 @@ try {
     'native/src/main.rs',
     'native/src/presentation.rs',
     'native/src/presentation_protocol.rs',
+    'extensions/cmux-junction/events.d.ts',
     'extensions/cmux-junction/producer-view.ts',
     'extensions/cmux-junction/presentation-client.ts',
     'extensions/cmux-junction/presentation-protocol.mjs',
@@ -52,7 +53,9 @@ try {
   }
   assert.ok(
     !pack.files.some((file) =>
-      /__tests__|native\/target|\/coordinator\.mjs|\/sidebar\/|\.swift$|\.j2$/.test(file.path),
+      /__tests__|public-events\.json$|native\/target|\/coordinator\.mjs|\/sidebar\/|\.swift$|\.j2$/.test(
+        file.path,
+      ),
     ),
   );
   writeFileSync(join(temporary, 'package.json'), '{"private":true,"type":"module"}');
@@ -70,6 +73,30 @@ try {
   );
   const consumer = join(temporary, 'node_modules/@robhowley/pi-cmux-junction');
   const metadata = JSON.parse(readFileSync(join(consumer, 'package.json')));
+  assert.deepEqual(metadata.exports, {
+    './events': { types: './extensions/cmux-junction/events.d.ts' },
+  });
+  const declarations = readFileSync(join(consumer, metadata.exports['./events'].types), 'utf8');
+  assert.deepEqual(
+    [...declarations.matchAll(/^export interface (\w+)/gm)].map((match) => match[1]).sort(),
+    ['NotificationEffects', 'NotificationRequest', 'StatusEntry', 'StatusSnapshot'],
+  );
+  assert.equal((declarations.match(/^export /gm) ?? []).length, 4);
+  // TypeScript can resolve /events, but Node must not find a runtime helper.
+  execFileSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+    import assert from 'node:assert/strict';
+    await assert.rejects(import('@robhowley/pi-cmux-junction/events'), {
+      code: 'ERR_PACKAGE_PATH_NOT_EXPORTED',
+    });
+  `,
+    ],
+    { cwd: temporary, stdio: 'pipe' },
+  );
   assert.ok(
     !metadata.scripts.install && !metadata.scripts.postinstall && !metadata.scripts.preinstall,
   );

@@ -65,7 +65,7 @@ impl Decoder {
                 let value: Value = serde_json::from_str(&line).ok()?;
                 match value["protocol"].as_str()? {
                     "pi-junction.lifecycle.v1" => Some(Protocol::Lifecycle),
-                    "pi-junction.presentation.v1" => Some(Protocol::Presentation),
+                    crate::presentation_protocol::PROTOCOL => Some(Protocol::Presentation),
                     _ => None,
                 }
             });

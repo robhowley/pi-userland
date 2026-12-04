@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { normalize } from 'node:path';
 import { decodePresentationRequest } from '../../extensions/cmux-junction/presentation-protocol.mjs';
@@ -34,19 +35,20 @@ function sameTuple(left, right) {
 function orderedBlocks(sources) {
   const blocks = [];
   for (const source of sources.values()) {
-    for (const view of source.views) {
+    for (const view of source.snapshots) {
       blocks.push(
-        Object.freeze({ sourceId: source.sourceId, producer: view.producer, items: view.items }),
+        Object.freeze({
+          sourceId: source.sourceId,
+          producer: view.producer,
+          statuses: view.statuses,
+        }),
       );
     }
   }
   blocks.sort(
     (left, right) =>
-      (left.producer.key < right.producer.key
-        ? -1
-        : left.producer.key > right.producer.key
-          ? 1
-          : 0) || (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0),
+      Buffer.compare(Buffer.from(left.producer), Buffer.from(right.producer)) ||
+      (left.sourceId < right.sourceId ? -1 : left.sourceId > right.sourceId ? 1 : 0),
   );
   return Object.freeze(blocks);
 }
@@ -144,7 +146,7 @@ export function createPresentationCore(options) {
       receiptAt,
       connected: true,
       disconnectedAt: null,
-      views: message.views,
+      snapshots: message.snapshots,
     });
     const draftSources = new Map(sources);
     draftSources.set(identity.sourceId, candidate);
@@ -168,8 +170,9 @@ export function createPresentationCore(options) {
     };
   };
 
-  const goodbye = (input, socketToken) => {
-    const message = decode(input, 'goodbye');
+  // Source fencing only. Queue admission, native effects and scheduling stay native-only.
+  const acceptNotification = (input, socketToken) => {
+    const message = decode(input, 'notify');
     if (!message) return reject('fenced');
     if (message.workspaceId !== options.target.workspaceId) return reject('wrong-target');
     const identity = identify(message);
@@ -179,11 +182,51 @@ export function createPresentationCore(options) {
     const binding = bindings.get(socketToken);
     if (
       !source ||
+      !source.connected ||
       source.socketToken !== socketToken ||
       !binding ||
       !bindingMatches(binding, source, message) ||
       source.connectionId !== message.connectionId ||
-      source.generation !== message.sourceGeneration ||
+      source.generation !== message.sourceGeneration
+    )
+      return reject('fenced');
+    if (message.revision <= source.acceptedRevision) return reject('stale-revision');
+    const pid = probePid(message.pid, message.processStartedAt);
+    if (pid === 'missing' || pid === 'reused') return reject('dead-source');
+    const draftSources = new Map(sources);
+    draftSources.set(
+      identity.sourceId,
+      Object.freeze({
+        ...source,
+        acceptedRevision: message.revision,
+        receiptAt: now(),
+      }),
+    );
+    sources = draftSources;
+    return {
+      ok: true,
+      acceptedGeneration: source.generation,
+      acceptedRevision: message.revision,
+    };
+  };
+
+  const goodbye = (input, socketToken) => {
+    const message = decode(input, input?.kind === 'retire' ? 'retire' : 'goodbye');
+    if (!message) return reject('fenced');
+    if (message.workspaceId !== options.target.workspaceId) return reject('wrong-target');
+    const identity = identify(message);
+    if (!identity) return reject('identity-collision');
+    const source = sources.get(identity.sourceId);
+    if (source && !sameTuple(source.tuple, identity.tuple)) return reject('identity-collision');
+    const binding = bindings.get(socketToken);
+    if (
+      !source ||
+      (message.kind === 'goodbye' &&
+        (source.socketToken !== socketToken ||
+          !binding ||
+          !bindingMatches(binding, source, message))) ||
+      source.connectionId !== message.connectionId ||
+      (message.sourceGeneration !== null && source.generation !== message.sourceGeneration) ||
       message.revision <= source.acceptedRevision
     ) {
       return reject('fenced');
@@ -239,16 +282,16 @@ export function createPresentationCore(options) {
         draftBindings.delete(source.socketToken);
       }
     }
-    const draftBlocks = orderedBlocks(draftSources);
+    if (previousSize !== draftSources.size) blocks = orderedBlocks(draftSources);
     sources = draftSources;
     bindings = draftBindings;
-    blocks = draftBlocks;
     notifyIfEmptied(previousSize);
     return { ok: true, changed: previousSize !== sources.size };
   };
 
   return {
     acceptSnapshot,
+    acceptNotification,
     goodbye,
     connectionClosed,
     maintain,

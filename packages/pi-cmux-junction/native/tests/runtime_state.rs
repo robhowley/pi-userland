@@ -16,17 +16,17 @@ fn matching(_: i32, _: f64) -> Probe {
 }
 fn presentation(kind: &str, empty: bool) -> Value {
     let mut message = json!({
-        "protocol":"pi-junction.presentation.v1", "kind":kind,
+        "protocol":"pi-junction.presentation.v2", "kind":kind,
         "workspaceId":WORKSPACE, "surfaceId":"presentation-surface",
         "sessionId":"session-a", "runtimeId":"runtime-a", "pid":1234,
         "processStartedAt":1_700_000_000_000_u64, "connectionId":"presentation-connection",
         "sourceGeneration":null, "revision":0
     });
     if kind == "snapshot" {
-        message["views"] = if empty {
+        message["snapshots"] = if empty {
             json!([])
         } else {
-            json!([{"producer":{"key":"p","label":"Producer"},"items":[{"key":"i","title":"Item","status":"Passed","rows":[]}]}])
+            json!([{"producer":"p","statuses":[{"key":"i","value":"Passed"}]}])
         };
     } else {
         message["sourceGeneration"] = json!(1);
@@ -73,7 +73,7 @@ impl Harness {
         let committed = &mut self.committed;
         let fail = self.fail_persistence;
         self.state.message(
-            if message["protocol"] == "pi-junction.presentation.v1" {
+            if message["protocol"] == "pi-junction.presentation.v2" {
                 Protocol::Presentation
             } else {
                 Protocol::Lifecycle
@@ -324,13 +324,13 @@ fn producer_input_is_acknowledged_and_published_without_ledger_writes() {
     assert_eq!(ack["acceptedGeneration"], 1);
     h.state.acknowledged("presentation");
     assert_eq!(
-        h.state.presentation.blocks()[0]["items"][0]["status"],
+        h.state.presentation.blocks()[0]["statuses"][0]["value"],
         "Passed"
     );
     assert!(h.committed.is_empty());
     assert!(!h.can_stop());
     let command = h.next("set-status");
-    assert_eq!(command[4], "Producer: Item: Passed");
+    assert_eq!(command[4], "Passed");
     assert!(command[3].starts_with("pi-junction-producer-v1-"));
     assert!(h.committed.is_empty());
     h.finish(false);
@@ -486,10 +486,10 @@ fn producer_retry_deadline_survives_unchanged_updates_without_lifecycle_writes()
 fn lifecycle_and_producer_work_alternate_and_completions_stay_with_their_owner() {
     let mut h = Harness::new();
     let mut producer = presentation("snapshot", false);
-    producer["views"][0]["items"]
+    producer["snapshots"][0]["statuses"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"key":"second","title":"Second","rows":[]}));
+        .push(json!({"key":"second","value":"Second"}));
     h.accepted(&producer, "presentation");
     h.accepted(&lifecycle("snapshot"), "lifecycle");
     let lifecycle_command = h.next("set-status");
@@ -530,7 +530,7 @@ fn source_replacement_and_goodbye_clear_old_keys_without_changing_other_sources(
     }];
     h.finish(true);
     first["connectionId"] = json!("replacement");
-    first["views"][0]["items"][0]["key"] = json!("new-item");
+    first["snapshots"][0]["statuses"][0]["key"] = json!("new-item");
     assert_eq!(h.accepted(&first, "replacement")["acceptedGeneration"], 3);
     let mut cleared = String::new();
     let mut added = String::new();
@@ -575,6 +575,40 @@ fn dead_and_reused_producer_processes_clear_output_on_existing_maintenance_event
         assert!(h.can_stop());
         assert!(h.committed.is_empty());
     }
+}
+
+#[test]
+fn notifications_lifecycle_and_status_each_dispatch_within_three_completions() {
+    let mut h = Harness::new();
+    let mut producer = presentation("snapshot", false);
+    producer["snapshots"][0]["statuses"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"key":"second","value":"Second"}));
+    h.accepted(&producer, "presentation");
+    let mut request = producer.clone();
+    request.as_object_mut().unwrap().remove("snapshots");
+    request["kind"] = json!("notify");
+    request["sourceGeneration"] = json!(1);
+    for revision in 1..=3 {
+        request["revision"] = json!(revision);
+        request["notification"] = json!({"producer":"p","title":format!("Notice {revision}")});
+        h.accepted(&request, "presentation");
+    }
+    h.accepted(&lifecycle("snapshot"), "lifecycle");
+    assert_eq!(h.next("rpc")[3], "notification.create");
+    h.finish(false);
+    assert_eq!(h.next("set-status")[3], "pi-junction");
+    h.finish(true);
+    assert!(h.next("set-status")[3].starts_with("pi-junction-producer-v1-"));
+    h.finish(true);
+    // Failed notice 1 is consumed; FIFO progresses to 2, not a retry.
+    let next = h.next("rpc");
+    assert_eq!(
+        serde_json::from_str::<Value>(&next[4]).unwrap()["title"],
+        "Notice 2"
+    );
+    h.finish(false);
 }
 
 #[test]

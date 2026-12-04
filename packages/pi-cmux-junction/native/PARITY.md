@@ -1,83 +1,130 @@
-# Native coordinator parity
+# Native coordinator contract proof
 
-Supplied archive checkpoint, original source:
-`42d545dd741ae1e29be2885df5d54f96c52f872e`, package 0.5.0.
-These results describe archive author checks before the inherited bug fixes,
-not this repository's current CI results.
+The lifecycle differential suite and its `pi-junction.lifecycle.v1` fixtures are
+unchanged by the public-event cutover. Presentation now uses
+`pi-junction.presentation.v2`, with no v1 decoder or public event aliases.
 
-The lifecycle differential suite matched 585 cases against unchanged JavaScript.
-After the fixes in `BUGS.md`, it retained 580 unchanged comparisons and added five
-explicit original-bug-to-corrected-output checks.
+## What each check proves
 
-## Scope
+| Check                                                                              | Boundary proved                                                                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `__tests__/native-presentation-parity.test.ts`                                     | Independent JS/Rust decoding, explicit fixture acceptance/rejection, normalized JSON, UTF-8 order and byte limits; deterministic source generations, revisions, collision fencing, leases and reconnects                                        |
+| `__tests__/presentation-core.test.ts` and `__tests__/oracle/presentation-core.mjs` | Source identity and atomic source-state transitions, including notification-only sources and notification fencing without replacing statuses                                                                                                    |
+| `__tests__/public-events-consumer.ts`                                              | Compile-only use of the real `/events` type export, explicit undefined, null rejection, no publisher routing or executable command text                                                                                                         |
+| `__tests__/producer-native.test.ts`                                                | Raw public events through the real listener/store/client/native process into isolated fake cmux boundaries, with lifecycle status enabled/disabled, two sources, exact text, style reset, notification effects/FIFO/surface routing and cleanup |
+| `__tests__/native-runtime.test.ts`                                                 | Lifecycle and presentation sharing one native coordinator; presentation keeps it alive after the lifecycle owner leaves                                                                                                                         |
+| Native presentation/output/actor tests                                             | Status reconciliation, complete styled desired/attempted/acknowledged equality, retries, fair scheduling, pending notification capacity, FIFO, source-specific discard and single-attempt notification completion                               |
 
-- Lifecycle wire messages, ACKs, generations, reconnect fencing, leases,
-  aggregation, ledgers, status publication order, retry budgets and shutdown.
-- Same per-workspace socket, ledger and lock identity; the Rust process holds the lock itself.
-- The original JavaScript lifecycle coordinator is retained under `__tests__/oracle`,
-  with imports adjusted for its test-only location. It is not shipped or launched.
-- All five inherited behaviors in `BUGS.md` were preserved and reproduced before fixes.
-- Native port discrepancies were corrected before this checkpoint.
+The shared JSON corpus is
+`__tests__/wire-fixtures/public-events.json` (excluded from the package). Public cases have
+`name`, `valid` and `input`; valid JSON payloads normalize unchanged. Empty public
+status snapshots withdraw locally, so wire snapshots omit empty producer blocks.
+`wireRejections` cases apply a patch to a valid envelope and assert the exact
+rejection category, rather than only comparing two implementations that could
+share a mistake. Descriptor/proxy/undefined cases require TypeScript ingress tests
+because JSON cannot encode them. Isolated JSON surrogate escapes are explicitly
+rejected by both implementations: serde rejects them during JSON parsing,
+whereas JSON.parse permits strings that TS later rejects at field validation.
+That malformed-input rejection category differs intentionally; valid surrogate
+pairs still require identical accepted output. URL whitespace uses Unicode
+White_Space, so U+00A0 is rejected but U+FEFF in an otherwise valid path is not
+mistaken for whitespace or stripped.
 
-## Producer transport
+The maximum-envelope check constructs 64 individually valid 8,192-byte producer
+snapshots containing 512 entries total and proves they fit the 528 KiB request
+bound. Field checks include multibyte exact/one-over cases and JSON escaping costs.
+Producer order is UTF-8 byte lexical order, including BMP/astral pairs that differ
+from JavaScript UTF-16 ordering. It is not a visible status-order guarantee.
 
-The retained `pi-junction.presentation.v1` path accepts producer snapshots,
-replacement snapshots, withdrawals and goodbye messages. It keeps source
-generations, revisions, ACKs, reconnect fencing and in-memory producer state.
-Producer state is separate from the durable lifecycle ledger.
+The JS oracle is test-only source-state logic, not a second production coordinator
+or a native output engine. Notification admission updates source revision/lease,
+not status collections. The oracle does not duplicate the native notification
+queue, effects dispatcher, status retries or fair actor scheduler. Those need
+native actor and transport checks, not a claim of cross-language output parity.
 
-Producer ACKs still confirm in-memory coordinator acceptance, not visible output.
-The native publisher now displays every item with a separate status keyed by
-source, producer key and item key. Text is `producer.label: item.title`, with
-`: item.status` appended only when distinct. There is no cross-source winner,
-aggregation, truncation, inferred styling or workspace description publication.
-The existing JavaScript oracle remains a source-state/transport comparison, not
-an output oracle for this native-only publisher; wire fixtures are unchanged.
+## Fake boundaries versus native behavior
 
-The publisher tracks desired, attempted and acknowledged output in memory.
-Failed commands retry on deadlines without changing lifecycle ACK semantics.
-Live replacement, withdrawal, goodbye and expiry clear only keys tracked by this
-process, including possibly-set keys after failed or timed-out commands.
-Ordinary shutdown attempts bounded cleanup. Abrupt process loss can leave
-statuses behind: no producer-key persistence or prior-process startup recovery
-is provided. Foreign keys, including Merge Ready's separate `pi-merge-ready`
-output, remain untouched, so duplicate Merge Ready display is possible.
+The producer integration test uses no real cmux socket or executable. Its status
+fake records argv and rejects foreign keys/commands; its notification peer captures
+one-shot v2 requests and returns matching-ID success with a nullable notification
+ID. A held native completion proves later notifications remain FIFO, not coalesced.
+Two originating surfaces must not route to the coordinator owner's surface.
+Status events must not generate notifications.
 
-## Host limits
+Argv equality alone does not prove native status parsing or visual rendering.
+cmux 0.65.2's parser treats `--`-leading values as options even after a bare `--`.
+Public and wire validation reject only status values starting exactly `--`, using
+`unsupported-native-value` locally. Boundary/recovery tests preserve the old
+snapshot and prove later valid events continue. The shared corpus rejects this
+prefix while preserving ordinary backslashes and nonleading option-like text.
+Do not assert that adding `--` repairs it or broaden the text prohibition.
+Native output doubles backslashes before CLI serialization. On macOS with the
+installed CLI, a fixture captures its native status frames and parses them with
+the source-faithful tokenizer/option parser, checking exact backslashes, quotes,
+padding, Unicode, styling and 1,024-byte values. The fixture uses only its own
+socket and synthetic password; it is not a visible-rendering test.
 
-Unix socket creation was denied on the archive author's host. Runtime-boundary,
-interoperability and live native socket checks could not all run there. Pure
-runtime actor tests covered integration without sockets. This checkpoint is not
-live macOS/cmux validation.
+Likewise, `cmux rpc` internally retries some admission rejections. The existing
+command runner intercepts only the exact actor-owned notification operation and
+uses one bounded authenticated Unix connection, not that CLI path. Native tests
+observe socket writes for capability/automation wrappers, password preflight,
+auth denial, malformed/mismatched responses, EOF/timeout and overload rejection.
+Client/native tests separately cover no reconnect/restart replay. No notification
+may be retried after an ambiguous result. Integration and packed peers require
+synthetic password auth and override all inherited credential/capability/origin
+environment fields. Explicit passwords avoid reading the account state file.
+Legacy keychain-only fallback is unsupported and fails closed; native authorization
+is never bypassed.
+Fake peers do not prove installed cmux authorization, native preferences/hooks,
+permissions, desktop/sound effects, click behavior or rendering. No live cmux
+mutation is required or implied by these checks.
 
-## Reproduce
+ACKs mean in-memory source-state acceptance or transient notification admission,
+never visible output. Status ownership and output state are memory-only; failed
+status operations retry, ordinary shutdown attempts bounded tracked-key cleanup,
+and abrupt coordinator loss can leave keys behind. Notifications have no durable
+queue/retry. The 1,024 pending capacity is shared per workspace, active request
+separate, with drop-new rejection and no eviction. Source shutdown discards only
+that source's pending requests; coordinator shutdown discards all pending work.
 
-From the package directory, with Rust and repository development dependencies installed:
+## Reproduce after integrating bridge and native changes
+
+From the package directory, with frozen repository dependencies and Rust 1.88+:
 
 ```sh
-cargo test --manifest-path native/Cargo.toml --locked --all-targets -- --nocapture
-pnpm test
-pnpm typecheck
+pnpm typecheck --pretty false
+pnpm exec vitest run __tests__/presentation-core.test.ts \
+  __tests__/native-presentation-parity.test.ts --reporter=json --maxWorkers=1 --minWorkers=1
+pnpm test:native
+pnpm build:native
+pnpm exec vitest run __tests__ --reporter=json --maxWorkers=1 --minWorkers=1
 pnpm lint
 pnpm format:check
+pnpm verify:native
+pnpm pack:smoke
 ```
 
-The TypeScript differential suites build their native driver automatically.
-On a socket-restricted host, the runnable TypeScript subset is:
+The parity driver builds its Rust example automatically. Runtime tests require
+fresh packaged native artifacts built from the combined source, not a worker's
+older digest. Packed smoke must check shipped declarations and type-only metadata,
+new envelopes, source-scoped output, notification targets/effects and shutdown.
+Pack smoke is a host check, not proof of both macOS release artifacts or live cmux.
+It verifies the exact type-only export map and four shipped declarations, Node's
+runtime-import rejection, v2 status/style replacement and a notification-only
+second source. Its fake notification peer checks originating surfaces, all effect
+booleans, omitted optional fields and one overloaded request without retry.
+The peer also requires synthetic password preflight. Transport/authentication
+changes require extending it explicitly, never replacing payload assertions with
+a broad `rpc` command allowlist.
+Restart all affected Pi sessions for the hard upgrade; a coordinator serving other
+sessions survives an individual `/reload` and must not be treated as v2-compatible.
 
-```sh
-pnpm exec vitest run __tests__ --exclude __tests__/interoperability.test.ts \
-  --testNamePattern '^(?!.*coordinator runtime boundary)'
-```
+## Historical lifecycle checkpoint
 
-Run `pnpm pack:smoke` after building the host native binary to check a packed
-consumer's lifecycle socket, status publication, persistence and shutdown without
-Cargo on PATH. The same smoke checks producer snapshot/replacement/withdrawal and
-goodbye ACKs, actual all-item producer status output, exact 388-byte UTF-8 text,
-replacement and withdrawal clearing. The fake cmux boundary accepts only
-lifecycle and hashed producer set/clear operations, never descriptions or
-foreign keys. `__tests__/producer-native.test.ts` additionally sends actual
-Merge Ready and Session Hygiene emitters through Junction's listener, store,
-presentation client and native runtime into fake cmux, with lifecycle status
-both enabled and disabled. These are host checks, not live cmux validation or
-verification of complete release artifacts.
+The supplied archive at `42d545dd741ae1e29be2885df5d54f96c52f872e` (package
+0.5.0) recorded 585 lifecycle differential cases. After `BUGS.md` fixes, it retained
+580 unchanged comparisons and added five explicit old-bug-to-corrected-output
+checks. These are archive-author results, not a claim that this patch's combined
+checks have run. The archive host denied Unix socket creation, so pure actor proof
+there did not establish all runtime/socket interoperability. Lifecycle fixtures,
+ledger semantics and unrelated worktree/command behavior remain outside this cutover.

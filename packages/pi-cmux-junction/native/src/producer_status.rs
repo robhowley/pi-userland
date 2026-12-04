@@ -11,20 +11,17 @@ pub fn status_key(source: &str, producer: &str, item: &str) -> String {
     format!("pi-junction-producer-v1-{}", sha256(tuple.to_string()))
 }
 
-pub fn status_text(label: &str, title: &str, status: Option<&str>) -> String {
-    let mut text = format!("{label}: {title}");
-    if let Some(status) = status.filter(|status| *status != title) {
-        text.push_str(": ");
-        text.push_str(status);
-    }
-    text
+// cmux CLI shell-quotes argv; its native tokenizer still interprets backslashes
+// inside either quote kind. Double them once at this output boundary.
+fn native_argument(text: &str) -> String {
+    text.replace('\\', "\\\\")
 }
 
-pub fn status_args(target: &Value, key: &str, text: Option<&str>) -> Vec<String> {
+pub fn status_args(target: &Value, key: &str, entry: Option<&Value>) -> Vec<String> {
     let mut args = vec![
         "--socket".into(),
         target["socketPath"].as_str().unwrap_or_default().into(),
-        if text.is_some() {
+        if entry.is_some() {
             "set-status"
         } else {
             "clear-status"
@@ -32,20 +29,37 @@ pub fn status_args(target: &Value, key: &str, text: Option<&str>) -> Vec<String>
         .into(),
         key.into(),
     ];
-    if let Some(text) = text {
-        args.push(text.into());
+    if let Some(entry) = entry {
+        args.push(native_argument(entry["value"].as_str().unwrap()));
     }
     args.extend([
         "--workspace".into(),
         target["workspaceId"].as_str().unwrap_or_default().into(),
     ]);
+    if let Some(entry) = entry {
+        args.extend([
+            "--priority".into(),
+            entry["priority"].as_i64().unwrap_or(0).to_string(),
+            "--format".into(),
+            entry["format"].as_str().unwrap_or("plain").into(),
+        ]);
+        for field in ["icon", "color", "url"] {
+            if let Some(value) = entry[field].as_str() {
+                if value.starts_with("--") {
+                    args.push(format!("--{field}={}", native_argument(value)));
+                } else {
+                    args.extend([format!("--{field}"), native_argument(value)]);
+                }
+            }
+        }
+    }
     args
 }
 
 #[derive(Default)]
 struct Entry {
-    desired: Option<String>,
-    acknowledged: Option<String>,
+    desired: Option<Value>,
+    acknowledged: Option<Value>,
     possibly_set: bool,
     failures: u32,
     retry_at: f64,
@@ -61,7 +75,7 @@ impl Entry {
 
 struct Attempt {
     key: String,
-    text: Option<String>,
+    text: Option<Value>,
 }
 
 #[derive(Default)]
@@ -75,20 +89,17 @@ impl ProducerStatus {
     pub fn reconcile(&mut self, blocks: &Value, now: f64) {
         let mut desired = BTreeMap::new();
         for block in blocks.as_array().into_iter().flatten() {
-            for item in block["items"].as_array().into_iter().flatten() {
+            for item in block["statuses"].as_array().into_iter().flatten() {
                 let key = status_key(
                     block["sourceId"].as_str().unwrap(),
-                    block["producer"]["key"].as_str().unwrap(),
+                    block["producer"].as_str().unwrap(),
                     item["key"].as_str().unwrap(),
                 );
-                desired.insert(
-                    key,
-                    status_text(
-                        block["producer"]["label"].as_str().unwrap(),
-                        item["title"].as_str().unwrap(),
-                        item["status"].as_str(),
-                    ),
-                );
+                let mut entry = item.clone();
+                let object = entry.as_object_mut().unwrap();
+                object.entry("priority").or_insert(json!(0));
+                object.entry("format").or_insert(json!("plain"));
+                desired.insert(key, entry);
             }
         }
         for key in desired.keys() {
@@ -142,7 +153,7 @@ impl ProducerStatus {
         // cleared later, and any previously acknowledged text is now uncertain.
         entry.possibly_set |= text.is_some();
         entry.acknowledged = None;
-        let args = status_args(target, &key, text.as_deref());
+        let args = status_args(target, &key, text.as_ref());
         self.attempted = Some(Attempt { key, text });
         Some(args)
     }

@@ -2,7 +2,12 @@ import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { createConnection, type Socket } from 'node:net';
-import type { NormalizedProducerView, ProducerViewStore } from './producer-view.js';
+import type {
+  NormalizedStatusSnapshot,
+  NormalizedNotificationRequest,
+  StatusStore,
+} from './producer-view.js';
+import type { EventDiagnostic } from './diagnostics.js';
 import {
   coordinatorLaunchArgs,
   lifecycleClientPaths,
@@ -49,15 +54,26 @@ interface SnapshotMessage {
   connectionId: string;
   sourceGeneration: number | null;
   revision: number;
-  views: readonly NormalizedProducerView[];
+  snapshots: readonly NormalizedStatusSnapshot[];
 }
 
-interface GoodbyeMessage extends Omit<SnapshotMessage, 'kind' | 'views' | 'sourceGeneration'> {
+interface NotifyMessage extends Omit<SnapshotMessage, 'kind' | 'snapshots' | 'sourceGeneration'> {
+  kind: 'notify';
+  sourceGeneration: number;
+  notification: NormalizedNotificationRequest;
+  automationOrigin?: { rule_id: string; chain: string[] };
+}
+
+interface GoodbyeMessage extends Omit<SnapshotMessage, 'kind' | 'snapshots' | 'sourceGeneration'> {
   kind: 'goodbye';
   sourceGeneration: number;
 }
 
-type WireMessage = SnapshotMessage | GoodbyeMessage;
+interface RetireMessage extends Omit<SnapshotMessage, 'kind' | 'snapshots'> {
+  kind: 'retire';
+}
+
+type WireMessage = SnapshotMessage | NotifyMessage | GoodbyeMessage | RetireMessage;
 
 type PresentationResponse =
   | {
@@ -95,6 +111,7 @@ export interface PresentationClientOptions {
   source: PresentationSourceIdentity;
   coordinatorPath: string;
   onCoordinatorError?: () => void;
+  onDiagnostic?: (diagnostic: EventDiagnostic, sessionId: string) => void;
   env?: NodeJS.ProcessEnv;
   home?: string;
   randomId?: () => string;
@@ -111,6 +128,7 @@ export interface PresentationClientOptions {
 }
 
 export interface PresentationClient {
+  notify(request: NormalizedNotificationRequest): void;
   changeSession(sessionId: string): Promise<void>;
   goodbye(): Promise<boolean>;
   diagnostics(): {
@@ -122,7 +140,7 @@ export interface PresentationClient {
 }
 
 export function attachPresentationClient(
-  store: ProducerViewStore,
+  store: StatusStore,
   options: PresentationClientOptions,
 ): PresentationClient {
   const client = new AttachedPresentationClient(options);
@@ -151,10 +169,17 @@ class AttachedPresentationClient implements PresentationClient {
   private connectionId: string;
   private sourceGeneration: number | null = null;
   private revision = -1;
-  private latestViews: readonly NormalizedProducerView[] = Object.freeze([]);
+  private latestSnapshots: readonly NormalizedStatusSnapshot[] = Object.freeze([]);
+  private readonly notifications: NormalizedNotificationRequest[] = [];
+  private bound = false;
+  private notificationTurn = false;
+  private snapshotSent = false;
   private dirty = false;
   private closing = false;
   private resetting = false;
+  private pendingSessionId: string | null = null;
+  private sessionChangePromise: Promise<boolean> | null = null;
+  private readonly rolloverNotifications: NormalizedNotificationRequest[] = [];
   private unsubscribe: (() => void) | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private socket: Socket | null = null;
@@ -191,9 +216,9 @@ class AttachedPresentationClient implements PresentationClient {
     this.paths = this.options.createPaths(options.target, options.home ?? homedir());
   }
 
-  attach(store: ProducerViewStore): void {
-    this.unsubscribe = store.subscribe((views) => this.replaceLatest(views));
-    this.latestViews = store.snapshot();
+  attach(store: StatusStore): void {
+    this.unsubscribe = store.subscribe((snapshots) => this.replaceLatest(snapshots));
+    this.latestSnapshots = store.snapshot();
     this.dirty = true;
     this.heartbeat = this.options.setInterval(() => {
       if (this.closing || this.resetting) return;
@@ -203,30 +228,51 @@ class AttachedPresentationClient implements PresentationClient {
     this.trigger();
   }
 
+  notify(request: NormalizedNotificationRequest): void {
+    if (this.closing) return;
+    // A rollover's new source cannot use the retiring source's physical binding.
+    (this.resetting ? this.rolloverNotifications : this.notifications).push(request);
+    this.trigger();
+  }
+
   async changeSession(sessionId: string): Promise<void> {
-    if (this.closing || sessionId === this.sessionId) return;
-    this.resetting = true;
+    if (this.closing) return;
+    if (sessionId !== (this.pendingSessionId ?? this.sessionId)) {
+      this.resetting = true;
+      this.pendingSessionId = sessionId;
+      this.notifications.length = 0;
+      this.rolloverNotifications.length = 0;
+      this.sessionChangePromise ??= this.finishSessionChange();
+    }
+    await this.sessionChangePromise;
+  }
+
+  private async finishSessionChange(): Promise<boolean> {
     await this.waitForPump();
-    if (this.closing) {
-      this.resetting = false;
-      return;
-    }
-    if (this.sourceGeneration !== null) {
-      await this.deliver(this.createGoodbye());
-    }
+    const retired = await this.retire();
     this.disconnect(false);
-    this.sessionId = sessionId;
-    this.connectionId = this.options.randomId();
     this.sourceGeneration = null;
     this.revision = -1;
-    this.dirty = true;
+    this.snapshotSent = false;
+    this.notificationTurn = false;
+    this.dirty = !this.closing;
+    if (!this.closing) {
+      this.sessionId = this.pendingSessionId!;
+      this.connectionId = this.options.randomId();
+      for (const request of this.rolloverNotifications.splice(0)) this.notifications.push(request);
+    }
+    this.pendingSessionId = null;
     this.resetting = false;
-    this.trigger();
+    this.sessionChangePromise = null;
+    if (!this.closing) this.trigger();
+    return retired;
   }
 
   goodbye(): Promise<boolean> {
     if (this.goodbyePromise) return this.goodbyePromise;
     this.closing = true;
+    this.notifications.length = 0;
+    this.rolloverNotifications.length = 0;
     this.unsubscribe?.();
     this.unsubscribe = null;
     if (this.heartbeat !== null) this.options.clearInterval(this.heartbeat);
@@ -244,9 +290,9 @@ class AttachedPresentationClient implements PresentationClient {
     };
   }
 
-  private replaceLatest(views: readonly NormalizedProducerView[]): void {
+  private replaceLatest(snapshots: readonly NormalizedStatusSnapshot[]): void {
     if (this.closing) return;
-    this.latestViews = views;
+    this.latestSnapshots = snapshots;
     this.dirty = true;
     this.trigger();
   }
@@ -260,7 +306,7 @@ class AttachedPresentationClient implements PresentationClient {
       if (this.pumpPromise !== pump) return;
       this.pumpPromise = null;
       if (
-        this.dirty &&
+        (this.dirty || this.notifications.length > 0) &&
         !this.closing &&
         !this.resetting &&
         this.triggerNumber > this.lastAttemptTrigger
@@ -271,14 +317,50 @@ class AttachedPresentationClient implements PresentationClient {
   }
 
   private async runPump(): Promise<void> {
-    while (this.dirty && !this.closing && !this.resetting) {
+    while ((this.dirty || this.notifications.length > 0) && !this.closing && !this.resetting) {
       this.lastAttemptTrigger = this.triggerNumber;
-      this.dirty = false;
-      const delivered = await this.deliver(this.createSnapshot());
-      if (!delivered) {
-        this.dirty = true;
-        if (this.triggerNumber <= this.lastAttemptTrigger) return;
+      if (
+        !this.bound ||
+        (this.dirty && (!this.notificationTurn || this.notifications.length === 0))
+      ) {
+        this.dirty = false;
+        this.notificationTurn = true;
+        const delivered = await this.deliver(this.createSnapshot());
+        if (!delivered) {
+          this.notifications.length = 0;
+          this.dirty = true;
+          if (this.triggerNumber <= this.lastAttemptTrigger) return;
+        }
+        continue;
       }
+      const notification = this.notifications.shift();
+      if (!notification || this.sourceGeneration === null) continue;
+      this.notificationTurn = false;
+      this.revision += 1;
+      const env = this.options.env ?? process.env;
+      const rule = env['CMUX_AUTOMATION_RULE_ID'];
+      let automationOrigin: NotifyMessage['automationOrigin'];
+      if (rule) {
+        const raw = env['CMUX_AUTOMATION_CHAIN'] ?? rule;
+        let chain: unknown;
+        try {
+          chain = JSON.parse(raw);
+        } catch {
+          chain = raw.split(',');
+        }
+        const entries =
+          Array.isArray(chain) && chain.every((item) => typeof item === 'string')
+            ? (chain.filter((item) => item.length > 0) as string[])
+            : raw.split(',').filter(Boolean);
+        automationOrigin = { rule_id: rule, chain: entries.length > 0 ? entries : [rule] };
+      }
+      await this.deliver({
+        ...this.common('notify'),
+        kind: 'notify',
+        sourceGeneration: this.sourceGeneration,
+        notification,
+        ...(automationOrigin ? { automationOrigin } : {}),
+      });
     }
   }
 
@@ -287,19 +369,29 @@ class AttachedPresentationClient implements PresentationClient {
   }
 
   private async finishGoodbye(): Promise<boolean> {
+    const retired = await this.sessionChangePromise;
     await this.waitForPump();
-    let snapshotDelivered = true;
-    if (this.dirty) {
-      this.dirty = false;
-      snapshotDelivered = await this.deliver(this.createSnapshot());
-      if (!snapshotDelivered) this.dirty = true;
-    }
-    let goodbyeDelivered = true;
-    if (this.sourceGeneration !== null) {
-      goodbyeDelivered = await this.deliver(this.createGoodbye());
-    }
+    const goodbyeDelivered = await this.retire();
     this.disconnect(false);
-    return snapshotDelivered && goodbyeDelivered;
+    return retired !== false && goodbyeDelivered;
+  }
+
+  private async retire(): Promise<boolean> {
+    if (!this.snapshotSent) return true;
+    if (this.bound && this.sourceGeneration !== null && this.socket && !this.socket.destroyed) {
+      const delivered = await this.deliver(this.createGoodbye());
+      if (delivered || (this.socket && !this.socket.destroyed)) return delivered;
+    }
+    // One dial to an existing coordinator, never launch or rebind just to retire.
+    // The connection token also fences a snapshot whose admission ACK was lost.
+    const socket = this.socket && !this.socket.destroyed ? this.socket : await this.trySocket();
+    if (!socket) return false;
+    this.revision += 1;
+    return await this.deliver({
+      ...this.common('retire'),
+      kind: 'retire',
+      sourceGeneration: this.sourceGeneration,
+    });
   }
 
   private createSnapshot(): SnapshotMessage {
@@ -308,7 +400,7 @@ class AttachedPresentationClient implements PresentationClient {
       ...this.common('snapshot'),
       kind: 'snapshot',
       sourceGeneration: this.sourceGeneration,
-      views: this.latestViews,
+      snapshots: this.latestSnapshots,
     };
   }
 
@@ -347,12 +439,23 @@ class AttachedPresentationClient implements PresentationClient {
     }
     if (Buffer.byteLength(line, 'utf8') > MAX_PRESENTATION_REQUEST_LINE_BYTES) return false;
     let socket: Socket | null;
-    try {
-      socket = await this.ensureConnected();
-    } catch {
-      return false;
+    if (message.kind !== 'snapshot') {
+      // A notification may use only the physical binding established by a snapshot.
+      // In particular, do not reconnect between selecting it and writing it.
+      socket = message.kind === 'retire' || this.bound ? this.socket : null;
+      if (!socket || socket.destroyed) {
+        this.disconnect(true);
+        return false;
+      }
+    } else {
+      try {
+        socket = await this.ensureConnected();
+      } catch {
+        return false;
+      }
     }
     if (!socket) return false;
+    if (message.kind === 'snapshot') this.snapshotSent = true;
     const response = await new Promise<PresentationResponse | null>((resolve) => {
       const timer = this.options.setTimeout(() => {
         if (this.waiting?.message !== message) return;
@@ -374,7 +477,40 @@ class AttachedPresentationClient implements PresentationClient {
         failed(error);
       }
     });
-    if (!response || response.kind !== 'ack') return false;
+    if (!response || response.kind !== 'ack') {
+      if (
+        message.kind === 'notify' &&
+        response?.kind === 'rejection' &&
+        response.reason === 'notification-capacity' &&
+        !this.closing &&
+        !this.resetting &&
+        message.sessionId === this.sessionId
+      ) {
+        try {
+          this.options.onDiagnostic?.(
+            {
+              event: 'pi-cmux-junction:notify',
+              producer: message.notification.producer,
+              field: '$',
+              reason: 'notification-capacity',
+            },
+            message.sessionId,
+          );
+        } catch {
+          /* A diagnostic cannot block later requests. */
+        }
+      }
+      if (
+        message.kind === 'notify' &&
+        response?.kind === 'rejection' &&
+        response.reason !== 'notification-capacity'
+      ) {
+        this.sourceGeneration = null;
+        this.disconnect(true, true);
+      }
+      return false;
+    }
+    this.bound = message.kind === 'snapshot' || message.kind === 'notify';
     this.sourceGeneration = response.acceptedGeneration;
     return true;
   }
@@ -480,6 +616,8 @@ class AttachedPresentationClient implements PresentationClient {
   private socketClosed(socket: Socket): void {
     if (this.socket !== socket) return;
     this.socket = null;
+    this.bound = false;
+    this.notifications.length = 0;
     if (this.waiting?.socket === socket) {
       this.options.clearTimeout(this.waiting.timer);
       this.waiting.resolve(null);
@@ -522,9 +660,11 @@ class AttachedPresentationClient implements PresentationClient {
     }
   }
 
-  private disconnect(replay: boolean): void {
+  private disconnect(replay: boolean, keepUnsent = false): void {
     const socket = this.socket;
     this.socket = null;
+    this.bound = false;
+    if (!keepUnsent) this.notifications.length = 0;
     if (this.waiting) {
       this.options.clearTimeout(this.waiting.timer);
       this.waiting.resolve(null);

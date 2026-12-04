@@ -61,11 +61,11 @@ fn lifecycle_snapshot() -> Value {
 }
 fn presentation_snapshot() -> Value {
     json!({
-        "protocol":"pi-junction.presentation.v1","kind":"snapshot",
+        "protocol":"pi-junction.presentation.v2","kind":"snapshot",
         "workspaceId":target()["workspaceId"],"surfaceId":"surface-a",
         "sessionId":"session-a","runtimeId":"runtime-a","pid":1234,
         "processStartedAt":1_700_000_000_000_u64,"connectionId":"connection-a",
-        "sourceGeneration":null,"revision":0,"views":[]
+        "sourceGeneration":null,"revision":0,"snapshots":[]
     })
 }
 fn line(value: &Value) -> Vec<u8> {
@@ -485,6 +485,10 @@ fn spawn_runtime_with_script(directory: &TestDirectory, script: &str) -> Child {
             PathBuf::from(target()["workspaceId"].as_str().unwrap()),
         ])
         .env("CMUX_BUNDLED_CLI_PATH", cmux)
+        .env("CMUX_SOCKET_PASSWORD", "junction-fixture-password")
+        .env("CMUX_SOCKET_CAPABILITY", "")
+        .env("CMUX_AUTOMATION_RULE_ID", "")
+        .env("CMUX_AUTOMATION_CHAIN", "")
         .env("JUNCTION_TEST_COMMAND_LOG", directory.join("commands.log"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -534,7 +538,8 @@ fn current_producer_snapshot() -> Value {
     let pid = std::process::id() as i32;
     message["pid"] = json!(pid);
     message["processStartedAt"] = json!(process_start_ms(pid).unwrap());
-    message["views"] = json!([{"producer":{"key":"check","label":"Checks"},"items":[{"key":"test","title":"Unit tests","status":"Passed","rows":[]}]}]);
+    message["snapshots"] =
+        json!([{"producer":"check","statuses":[{"key":"test","value":"Passed"}]}]);
     message
 }
 
@@ -573,7 +578,7 @@ async fn real_runtime_producer_reconnect_and_disconnect_clear_only_its_output() 
         .unwrap();
     assert!(status.success());
     let commands = fs::read_to_string(directory.join("commands.log")).unwrap();
-    assert!(commands.contains("Checks: Unit tests: Passed"));
+    assert!(commands.contains("Passed"));
     assert_eq!(commands.matches("set-status\n").count(), 1);
     assert_eq!(commands.matches("clear-status\n").count(), 1);
     assert!(commands.contains("pi-junction-producer-v1-"));
@@ -598,15 +603,15 @@ async fn real_runtime_producer_withdrawal_keeps_owner_until_goodbye_ack_is_writt
         response(&mut stream, &message).await["acceptedGeneration"],
         1
     );
-    wait_for_command(&directory, "Checks: Unit tests: Passed").await;
+    wait_for_command(&directory, "Passed").await;
     message["sourceGeneration"] = json!(1);
     message["revision"] = json!(1);
-    message["views"] = json!([]);
+    message["snapshots"] = json!([]);
     assert_eq!(response(&mut stream, &message).await["acceptedRevision"], 1);
     assert!(child.try_wait().unwrap().is_none());
     message["kind"] = json!("goodbye");
     message["revision"] = json!(2);
-    message.as_object_mut().unwrap().remove("views");
+    message.as_object_mut().unwrap().remove("snapshots");
     assert_eq!(
         response(&mut stream, &message).await["acceptedKind"],
         "goodbye"
@@ -668,10 +673,10 @@ async fn real_runtime_shutdown_cleanup_has_a_total_budget_even_when_clears_timeo
     let mut stream = BufReader::new(connect_runtime(&directory, &mut child).await);
     let mut message = current_producer_snapshot();
     for i in 0..3 {
-        message["views"][0]["items"]
+        message["snapshots"][0]["statuses"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"key":format!("item-{i}"),"title":format!("Item {i}"),"rows":[]}));
+            .push(json!({"key":format!("item-{i}"),"value":format!("Item {i}")}));
     }
     assert_eq!(response(&mut stream, &message).await["kind"], "ack");
     let started = Instant::now();
@@ -714,10 +719,10 @@ async fn real_runtime_automatic_cleanup_is_bounded_when_producer_clears_fail_or_
         let mut stream = BufReader::new(connect_runtime(&directory, &mut child).await);
         let mut message = current_producer_snapshot();
         for i in 0..3 {
-            message["views"][0]["items"]
+            message["snapshots"][0]["statuses"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"key":format!("item-{i}"),"title":format!("Item {i}"),"rows":[]}));
+                .push(json!({"key":format!("item-{i}"),"value":format!("Item {i}")}));
         }
         assert_eq!(response(&mut stream, &message).await["kind"], "ack");
         let started = Instant::now();
@@ -732,7 +737,7 @@ async fn real_runtime_automatic_cleanup_is_bounded_when_producer_clears_fail_or_
         message["kind"] = json!("goodbye");
         message["sourceGeneration"] = json!(1);
         message["revision"] = json!(1);
-        message.as_object_mut().unwrap().remove("views");
+        message.as_object_mut().unwrap().remove("snapshots");
         assert_eq!(response(&mut stream, &message).await["kind"], "ack");
         drop(stream);
         let status = tokio::time::timeout(Duration::from_secs(7), child.wait())

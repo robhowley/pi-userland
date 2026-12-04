@@ -1,9 +1,10 @@
-//! The presentation wire contract. All limits are UTF-8 byte limits.
+//! Presentation v2. Public event budgets count compact normalized JSON before defaults.
+use crate::compat::js_json;
 pub use crate::lifecycle_protocol::{exact_fields, has_control};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
-pub const PROTOCOL: &str = "pi-junction.presentation.v1";
+pub const PROTOCOL: &str = "pi-junction.presentation.v2";
 pub const MAX_REQUEST_BYTES: usize = 528 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024;
 pub const MAX_HREF_BYTES: usize = 2048;
@@ -21,10 +22,15 @@ const COMMON: &[&str] = &[
     "sourceGeneration",
     "revision",
 ];
-
-pub fn js_whitespace(c: char) -> bool {
-    matches!(c, '\u{9}'..='\u{d}' | '\u{20}' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
-}
+const EFFECTS: &[&str] = &[
+    "desktop",
+    "sound",
+    "record",
+    "markUnread",
+    "reorderWorkspace",
+    "paneFlash",
+    "command",
+];
 
 fn optional_fields(v: &Value, allowed: &[&str], required: &[&str]) -> bool {
     v.as_object().is_some_and(|o| {
@@ -32,7 +38,6 @@ fn optional_fields(v: &Value, allowed: &[&str], required: &[&str]) -> bool {
             && o.keys().all(|k| allowed.contains(&k.as_str()))
     })
 }
-
 pub fn safe_integer(v: &Value, positive: bool) -> Option<u64> {
     let n = v.as_f64()?;
     (n.is_finite()
@@ -41,152 +46,142 @@ pub fn safe_integer(v: &Value, positive: bool) -> Option<u64> {
         && n.fract() == 0.0)
         .then_some(n as u64)
 }
-
 fn identity(v: &Value) -> bool {
     v.as_str()
         .is_some_and(|s| !s.is_empty() && s.len() <= 256 && !has_control(s))
 }
-
-fn identifier(v: &Value) -> bool {
+fn text(v: &Value, max: usize, multiline: bool) -> bool {
     v.as_str().is_some_and(|s| {
-        !s.is_empty()
-            && s.len() <= 64
-            && s.as_bytes()[0].is_ascii_alphanumeric()
-            && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._:+/@-".contains(&c))
+        if s.len() > max || s.chars().all(char::is_whitespace) {
+            return false;
+        }
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if matches!(c, '\u{2028}' | '\u{2029}') {
+                return false;
+            }
+            if c.is_control() {
+                if multiline && (c == '\t' || c == '\n' || c == '\r' && chars.peek() == Some(&'\n'))
+                {
+                    continue;
+                }
+                return false;
+            }
+        }
+        true
     })
 }
-
-fn text(v: &Value, max: usize) -> bool {
-    v.as_str().is_some_and(|s| {
-        s.len() <= max && !s.trim_matches(js_whitespace).is_empty() && !has_control(s)
-    })
+fn optional_text(v: &Value, key: &str, max: usize, multiline: bool) -> bool {
+    v.get(key).is_none_or(|x| text(x, max, multiline))
 }
-
-fn optional_text(v: &Value, key: &str, max: usize) -> bool {
-    v.get(key).is_none_or(|x| text(x, max))
-}
-
 pub fn valid_url(v: &Value) -> bool {
     let Some(s) = v.as_str() else { return false };
-    if s.len() > MAX_HREF_BYTES || has_control(s) || s.chars().any(js_whitespace) {
+    if !text(v, MAX_HREF_BYTES, false) || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    if rest
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|a| a.contains('@'))
+    {
         return false;
     }
     url::Url::parse(s).is_ok_and(|u| {
-        u.scheme() == "https"
+        matches!(u.scheme(), "http" | "https")
             && u.host_str().is_some_and(|h| !h.is_empty())
             && u.username().is_empty()
-            && u.password().is_none_or(str::is_empty)
+            && u.password().is_none()
     })
 }
-
-fn optional_url(v: &Value, key: &str) -> bool {
-    v.get(key).is_none_or(valid_url)
-}
-
-fn add_optional(out: &mut Map<String, Value>, v: &Value, key: &str) {
-    if let Some(value) = v.get(key) {
-        out.insert(key.into(), value.clone());
+fn budget(v: Value) -> Result<Value, String> {
+    if js_json(&v).len() > 8192 {
+        Err("event-limit".into())
+    } else {
+        Ok(v)
     }
 }
-
-fn normalize_row(v: &Value) -> Option<Value> {
-    if !optional_fields(v, &["label", "value", "detail", "href"], &["value"])
-        || !optional_text(v, "label", 128)
-        || !text(&v["value"], 256)
-        || !optional_text(v, "detail", 256)
-        || !optional_url(v, "href")
-    {
-        return None;
+pub fn normalize_status_snapshot(v: &Value) -> Result<Value, String> {
+    let bad = || "snapshot".to_owned();
+    if !exact_fields(v, &["producer", "statuses"]) || !text(&v["producer"], 128, false) {
+        return Err(bad());
     }
-    let mut out = Map::new();
-    add_optional(&mut out, v, "label");
-    out.insert("value".into(), v["value"].clone());
-    add_optional(&mut out, v, "detail");
-    add_optional(&mut out, v, "href");
-    Some(Value::Object(out))
-}
-
-fn normalize_progress(v: &Value) -> Option<Value> {
-    if !exact_fields(v, &["label", "value", "max"]) || !text(&v["label"], 128) {
-        return None;
+    let statuses = v["statuses"].as_array().ok_or_else(bad)?;
+    if statuses.len() > 32 {
+        return Err(bad());
     }
-    let value = safe_integer(&v["value"], false)?;
-    let max = safe_integer(&v["max"], true)?;
-    (value <= max).then(|| json!({"label": v["label"], "value": value, "max": max}))
+    let mut keys = HashSet::new();
+    let mut normalized = Vec::new();
+    for entry in statuses {
+        if !optional_fields(
+            entry,
+            &["key", "value", "icon", "color", "priority", "format", "url"],
+            &["key", "value"],
+        ) || !text(&entry["key"], 128, false)
+            || !text(&entry["value"], 1024, false)
+            || !optional_text(entry, "icon", 128, false)
+            || !keys.insert(entry["key"].as_str().unwrap())
+        {
+            return Err(bad());
+        }
+        if entry["value"].as_str().unwrap().starts_with("--") {
+            return Err("unsupported-native-value".into());
+        }
+        if let Some(color) = entry.get("color") {
+            if !color.as_str().is_some_and(|s| {
+                s.len() == 7 && s.starts_with('#') && s[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                return Err(bad());
+            }
+        }
+        let mut entry = entry.clone();
+        if let Some(priority) = entry.get("priority") {
+            let Some(n) = priority
+                .as_f64()
+                .filter(|n| n.is_finite() && n.fract() == 0.0 && (-9999.0..=9999.0).contains(n))
+            else {
+                return Err(bad());
+            };
+            entry["priority"] = json!(n as i64);
+        }
+        if entry
+            .get("format")
+            .is_some_and(|f| f != "plain" && f != "markdown")
+            || entry.get("url").is_some_and(|u| !valid_url(u))
+        {
+            return Err(bad());
+        }
+        normalized.push(entry);
+    }
+    budget(json!({"producer":v["producer"],"statuses":normalized}))
 }
-
-fn normalize_item(v: &Value) -> Option<Value> {
+pub fn normalize_notification_request(v: &Value) -> Result<Value, String> {
+    let bad = || "notification".to_owned();
     if !optional_fields(
         v,
-        &[
-            "key", "title", "status", "summary", "progress", "rows", "href",
-        ],
-        &["key", "title", "rows"],
-    ) || !identifier(&v["key"])
-        || !text(&v["title"], 128)
-        || !optional_text(v, "status", 128)
-        || !optional_text(v, "summary", 512)
-        || !optional_url(v, "href")
-    {
-        return None;
-    }
-    let rows = v["rows"].as_array()?;
-    if rows.len() > 16 {
-        return None;
-    }
-    let rows = rows.iter().map(normalize_row).collect::<Option<Vec<_>>>()?;
-    let progress = match v.get("progress") {
-        None => None,
-        Some(value) => Some(normalize_progress(value)?),
-    };
-    let mut out = Map::new();
-    out.insert("key".into(), v["key"].clone());
-    out.insert("title".into(), v["title"].clone());
-    add_optional(&mut out, v, "status");
-    add_optional(&mut out, v, "summary");
-    if let Some(p) = progress {
-        out.insert("progress".into(), p);
-    }
-    out.insert("rows".into(), Value::Array(rows));
-    add_optional(&mut out, v, "href");
-    Some(Value::Object(out))
-}
-
-pub fn normalize_view(v: &Value) -> Result<Value, String> {
-    let bad = || "view".to_owned();
-    if !exact_fields(v, &["producer", "items"])
-        || !exact_fields(&v["producer"], &["key", "label"])
-        || !identifier(&v["producer"]["key"])
-        || !text(&v["producer"]["label"], 128)
+        &["producer", "title", "subtitle", "body", "effects"],
+        &["producer", "title"],
+    ) || !text(&v["producer"], 128, false)
+        || !text(&v["title"], 256, false)
+        || !optional_text(v, "subtitle", 256, false)
+        || !optional_text(v, "body", 4096, true)
     {
         return Err(bad());
     }
-    let items = v["items"].as_array().ok_or_else(bad)?;
-    if items.is_empty() || items.len() > 32 {
-        return Err(bad());
-    }
-    let mut normalized = Vec::with_capacity(items.len());
-    let mut keys = HashSet::new();
-    let mut rows = 0;
-    for item in items {
-        let item = normalize_item(item).ok_or_else(bad)?;
-        if !keys.insert(item["key"].as_str().unwrap().to_owned()) {
+    if let Some(effects) = v.get("effects") {
+        if !optional_fields(effects, EFFECTS, &[])
+            || !effects.as_object().unwrap().values().all(Value::is_boolean)
+        {
             return Err(bad());
         }
-        rows += item["rows"].as_array().unwrap().len();
-        if rows > 256 {
-            return Err(bad());
-        }
-        normalized.push(item);
     }
-    let out = json!({"producer": {"key":v["producer"]["key"], "label":v["producer"]["label"]}, "items":normalized});
-    if serde_json::to_vec(&out).map_err(|_| bad())?.len() > 8192 {
-        return Err(bad());
-    }
-    Ok(out)
+    budget(v.clone())
 }
-
 pub fn decode_line(line: &str) -> Result<Value, String> {
     if line.len() > MAX_REQUEST_BYTES || line.contains(['\n', '\r', '\0']) {
         return Err("line".into());
@@ -198,14 +193,29 @@ pub fn decode_line(line: &str) -> Result<Value, String> {
     if value["protocol"] != PROTOCOL {
         return Err("protocol".into());
     }
-    let snapshot = match value["kind"].as_str() {
-        Some("snapshot") => true,
-        Some("goodbye") => false,
+    let content = match value["kind"].as_str() {
+        Some("snapshot") => Some("snapshots"),
+        Some("notify") => Some("notification"),
+        Some("goodbye" | "retire") => None,
         _ => return Err("kind".into()),
     };
     let mut expected = COMMON.to_vec();
-    if snapshot {
-        expected.push("views");
+    if let Some(key) = content {
+        expected.push(key);
+    }
+    if value["kind"] == "notify" && value.get("automationOrigin").is_some() {
+        expected.push("automationOrigin");
+        let origin = &value["automationOrigin"];
+        if !exact_fields(origin, &["rule_id", "chain"])
+            || !origin["rule_id"].as_str().is_some_and(|s| !s.is_empty())
+            || !origin["chain"].as_array().is_some_and(|chain| {
+                chain
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            })
+        {
+            return Err("automation-origin".into());
+        }
     }
     if !exact_fields(&value, &expected) {
         return Err("fields".into());
@@ -228,46 +238,46 @@ pub fn decode_line(line: &str) -> Result<Value, String> {
     {
         return Err("identity".into());
     }
-    if !snapshot {
-        if value["sourceGeneration"].is_null() {
+    if value["kind"] != "snapshot" {
+        if value["kind"] != "retire" && value["sourceGeneration"].is_null() {
             return Err("generation".into());
+        }
+        if value["kind"] == "notify" {
+            value["notification"] = normalize_notification_request(&value["notification"])
+                .map_err(|_| "notification".to_owned())?;
         }
         return Ok(value);
     }
-    let views = value["views"].as_array().ok_or("views")?;
-    if views.len() > 64 {
-        return Err("views".into());
+    let snapshots = value["snapshots"].as_array().ok_or("snapshots")?;
+    if snapshots.len() > 64 {
+        return Err("snapshots".into());
     }
-    let mut normalized = Vec::with_capacity(views.len());
+    let mut normalized = Vec::new();
     let mut previous = None::<String>;
-    let (mut items, mut rows) = (0, 0);
-    for view in views {
-        let view = normalize_view(view)?;
-        let key = view["producer"]["key"].as_str().unwrap();
+    let mut count = 0;
+    for snapshot in snapshots {
+        let snapshot = normalize_status_snapshot(snapshot).map_err(|_| "snapshot".to_owned())?;
+        let statuses = snapshot["statuses"].as_array().unwrap();
+        if statuses.is_empty() {
+            return Err("snapshot".into());
+        }
+        let key = snapshot["producer"].as_str().unwrap();
         if previous.as_ref().is_some_and(|p| key <= p.as_str()) {
             return Err("producer-order".into());
         }
         previous = Some(key.into());
-        items += view["items"].as_array().unwrap().len();
-        rows += view["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|i| i["rows"].as_array().unwrap().len())
-            .sum::<usize>();
-        if items > 512 || rows > 4096 {
+        count += statuses.len();
+        if count > 512 {
             return Err("capacity".into());
         }
-        normalized.push(view);
+        normalized.push(snapshot);
     }
-    value["views"] = Value::Array(normalized);
+    value["snapshots"] = Value::Array(normalized);
     Ok(value)
 }
-
 pub fn decode(value: &Value) -> Result<Value, String> {
     decode_line(&serde_json::to_string(value).map_err(|_| "json".to_owned())?)
 }
-
 fn response_identity(message: &Value) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("protocol".into(), json!(PROTOCOL));
@@ -284,7 +294,6 @@ fn response_identity(message: &Value) -> Map<String, Value> {
     }
     out
 }
-
 pub fn ack(message: &Value, generation: u64) -> Value {
     let mut out = response_identity(message);
     out.insert("kind".into(), json!("ack"));
@@ -293,7 +302,6 @@ pub fn ack(message: &Value, generation: u64) -> Value {
     out.insert("acceptedKind".into(), message["kind"].clone());
     Value::Object(out)
 }
-
 pub fn rejection(message: &Value, reason: &str) -> Value {
     let mut out = response_identity(message);
     out.insert("kind".into(), json!("rejection"));
