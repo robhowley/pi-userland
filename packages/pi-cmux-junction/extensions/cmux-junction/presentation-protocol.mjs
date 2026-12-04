@@ -4,7 +4,7 @@ import { URL } from 'node:url';
 export const PRESENTATION_PROTOCOL = 'pi-junction.presentation.v2';
 export const PRESENTATION_ACK_KIND = 'ack';
 export const PRESENTATION_REJECTION_KIND = 'rejection';
-export const PRESENTATION_MESSAGE_KINDS = ['snapshot', 'notify', 'goodbye'];
+export const PRESENTATION_MESSAGE_KINDS = ['snapshot', 'notify', 'goodbye', 'retire'];
 export const PRESENTATION_REJECTION_REASONS = [
   'wrong-target',
   'fenced',
@@ -97,13 +97,17 @@ export function decodePresentationRequestLine(line) {
       value.kind === 'snapshot'
         ? PRESENTATION_SNAPSHOT_FIELDS
         : value.kind === 'notify'
-          ? PRESENTATION_NOTIFY_FIELDS
+          ? [
+              ...PRESENTATION_NOTIFY_FIELDS,
+              ...(Object.hasOwn(value, 'automationOrigin') ? ['automationOrigin'] : []),
+            ]
           : PRESENTATION_COMMON_FIELDS,
     )
   ) {
     return fail('fields');
   }
   if (!validCommon(value)) return fail('identity');
+  if (value.kind === 'retire') return { ok: true, value: Object.freeze({ ...value }) };
   if (value.kind === 'goodbye') {
     if (value.sourceGeneration === null) return fail('generation');
     return { ok: true, value: Object.freeze({ ...value }) };
@@ -111,6 +115,18 @@ export function decodePresentationRequestLine(line) {
 
   if (value.kind === 'notify') {
     if (value.sourceGeneration === null) return fail('generation');
+    if (Object.hasOwn(value, 'automationOrigin')) {
+      const origin = value.automationOrigin;
+      if (
+        !plainRecord(origin) ||
+        !exactFields(origin, ['rule_id', 'chain']) ||
+        typeof origin.rule_id !== 'string' ||
+        !origin.rule_id ||
+        !Array.isArray(origin.chain) ||
+        !origin.chain.every((item) => typeof item === 'string' && item.length > 0)
+      )
+        return fail('automation-origin');
+    }
     const notification = normalizePublicNotificationRequest(value.notification);
     if (!notification.ok) return fail('notification');
     return { ok: true, value: Object.freeze({ ...value, notification: notification.value }) };
@@ -166,7 +182,9 @@ export function decodePresentationResponseLine(line, expected) {
       !nonnegativeSafeInteger(value.acceptedRevision) ||
       value.acceptedRevision !== expected.revision ||
       value.acceptedKind !== expected.kind ||
-      (expected.kind !== 'snapshot' && value.acceptedGeneration !== expected.sourceGeneration)
+      (expected.sourceGeneration !== null &&
+        expected.kind !== 'snapshot' &&
+        value.acceptedGeneration !== expected.sourceGeneration)
     ) {
       return null;
     }

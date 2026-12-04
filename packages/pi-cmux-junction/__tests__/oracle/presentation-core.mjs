@@ -211,7 +211,7 @@ export function createPresentationCore(options) {
   };
 
   const goodbye = (input, socketToken) => {
-    const message = decode(input, 'goodbye');
+    const message = decode(input, input?.kind === 'retire' ? 'retire' : 'goodbye');
     if (!message) return reject('fenced');
     if (message.workspaceId !== options.target.workspaceId) return reject('wrong-target');
     const identity = identify(message);
@@ -221,11 +221,12 @@ export function createPresentationCore(options) {
     const binding = bindings.get(socketToken);
     if (
       !source ||
-      source.socketToken !== socketToken ||
-      !binding ||
-      !bindingMatches(binding, source, message) ||
+      (message.kind === 'goodbye' &&
+        (source.socketToken !== socketToken ||
+          !binding ||
+          !bindingMatches(binding, source, message))) ||
       source.connectionId !== message.connectionId ||
-      source.generation !== message.sourceGeneration ||
+      (message.sourceGeneration !== null && source.generation !== message.sourceGeneration) ||
       message.revision <= source.acceptedRevision
     ) {
       return reject('fenced');
@@ -281,10 +282,9 @@ export function createPresentationCore(options) {
         draftBindings.delete(source.socketToken);
       }
     }
-    const draftBlocks = orderedBlocks(draftSources);
+    if (previousSize !== draftSources.size) blocks = orderedBlocks(draftSources);
     sources = draftSources;
     bindings = draftBindings;
-    blocks = draftBlocks;
     notifyIfEmptied(previousSize);
     return { ok: true, changed: previousSize !== sources.size };
   };

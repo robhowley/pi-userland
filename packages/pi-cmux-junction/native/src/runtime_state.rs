@@ -108,6 +108,15 @@ impl RuntimeState {
             }
             Protocol::Presentation => {
                 self.pending_acks.insert(socket.to_string());
+                // Reclaim retired work before rejecting at capacity, without
+                // probing every other source on ordinary notification intake.
+                if message["kind"] == "notify"
+                    && self.notifications.len() >= notification::MAX_PENDING
+                    && self.presentation.maintain(now, probe)["changed"] == true
+                {
+                    self.producer_status
+                        .reconcile(&self.presentation.blocks(), now);
+                }
                 self.purge_notifications();
                 let result = match message["kind"].as_str() {
                     Some("snapshot") => self
@@ -129,12 +138,15 @@ impl RuntimeState {
                         generation,
                         surface: message["surfaceId"].as_str().unwrap().into(),
                         request: message["notification"].clone(),
+                        automation_origin: message.get("automationOrigin").cloned(),
                     });
                 }
                 self.purge_notifications();
                 if result["ok"] == true {
-                    self.producer_status
-                        .reconcile(&self.presentation.blocks(), now);
+                    if message["kind"] != "notify" {
+                        self.producer_status
+                            .reconcile(&self.presentation.blocks(), now);
+                    }
                     self.allow_stop = true;
                     Some(crate::presentation_protocol::ack(
                         message,
@@ -196,44 +208,31 @@ impl RuntimeState {
         if self.stopping {
             return;
         }
-        // Check queued source liveness again before the next dispatch, not only
-        // on the thirty-second status maintenance cadence.
-        if !self.notifications.is_empty()
-            && self.presentation.maintain(now, probe)["changed"] == true
-        {
+        let scheduled = now >= self.maintenance_at;
+        let mut presentation_due =
+            scheduled || (self.active.is_none() && !self.notifications.is_empty());
+        let mut lifecycle_due = scheduled;
+        self.delayed_maintenance.retain(|(deadline, protocol)| {
+            if now < *deadline {
+                return true;
+            }
+            match protocol {
+                Protocol::Lifecycle => lifecycle_due = true,
+                Protocol::Presentation => presentation_due = true,
+            }
+            false
+        });
+        if scheduled {
+            self.maintenance_at = now + 30_000.0;
+        }
+        if presentation_due && self.presentation.maintain(now, probe)["changed"] == true {
             self.producer_status
                 .reconcile(&self.presentation.blocks(), now);
         }
+        if lifecycle_due && self.lifecycle.maintain(now, probe, persist).is_ok() && scheduled {
+            self.lifecycle.request_reconcile();
+        }
         self.purge_notifications();
-        if now >= self.maintenance_at {
-            self.maintenance_at = now + 30_000.0;
-            if self.presentation.maintain(now, probe)["changed"] == true {
-                self.producer_status
-                    .reconcile(&self.presentation.blocks(), now);
-            }
-            if self.lifecycle.maintain(now, probe, persist).is_ok() {
-                self.lifecycle.request_reconcile();
-            }
-        }
-        let mut remaining = Vec::new();
-        for (deadline, protocol) in std::mem::take(&mut self.delayed_maintenance) {
-            if now < deadline {
-                remaining.push((deadline, protocol));
-                continue;
-            }
-            match protocol {
-                Protocol::Lifecycle => {
-                    let _ = self.lifecycle.maintain(now, probe, persist);
-                }
-                Protocol::Presentation => {
-                    if self.presentation.maintain(now, probe)["changed"] == true {
-                        self.producer_status
-                            .reconcile(&self.presentation.blocks(), now);
-                    }
-                }
-            }
-        }
-        self.delayed_maintenance = remaining;
     }
 
     pub fn collect_commands(&mut self, now: f64, persist: &mut PersistFn<'_>) {

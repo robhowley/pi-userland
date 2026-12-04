@@ -54,10 +54,7 @@ function goodbye() {
 describe('presentation v2 protocol', () => {
   it('matches shared public fixtures without requiring the Rust parity driver', () => {
     const fixture = JSON.parse(
-      readFileSync(
-        new URL('../extensions/cmux-junction/wire-fixtures/public-events.json', import.meta.url),
-        'utf8',
-      ),
+      readFileSync(new URL('./wire-fixtures/public-events.json', import.meta.url), 'utf8'),
     );
     expect(fixture.protocol).toBe(PRESENTATION_PROTOCOL);
     for (const [cases, normalize] of [
@@ -172,6 +169,11 @@ describe('presentation v2 protocol', () => {
       surfaceId: '"'.repeat(256),
       sessionId: '"'.repeat(256),
       runtimeId: '"'.repeat(256),
+      connectionId: 'x'.repeat(64),
+      pid: Number.MAX_SAFE_INTEGER,
+      revision: Number.MAX_SAFE_INTEGER,
+      sourceGeneration: Number.MAX_SAFE_INTEGER,
+      processStartedAt: Number.MAX_VALUE,
       snapshots,
     });
     expect(Buffer.byteLength(JSON.stringify(input))).toBeLessThan(

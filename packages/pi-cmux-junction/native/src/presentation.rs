@@ -284,7 +284,7 @@ impl PresentationCore {
 
     pub fn goodbye(&mut self, input: &Value, socket: &str) -> Value {
         let message = match decode(input) {
-            Ok(v) if v["kind"] == "goodbye" => v,
+            Ok(v) if v["kind"] == "goodbye" || v["kind"] == "retire" => v,
             _ => return reject("fenced"),
         };
         if message["workspaceId"] != self.target["workspaceId"] {
@@ -300,16 +300,19 @@ impl PresentationCore {
         if !same_tuple(&source.tuple, &tuple) {
             return reject("identity-collision");
         }
-        let Some(binding) = self.bindings.get(socket) else {
-            return reject("fenced");
-        };
-        let generation = safe_integer(&message["sourceGeneration"], true).unwrap();
-        if source.socket != socket
-            || binding.source_id != source.id
-            || binding.connection_id != message["connectionId"]
-            || binding.generation != generation
+        let generation = source.generation;
+        let physical_binding = self.bindings.get(socket).is_some_and(|binding| {
+            source.socket == socket
+                && binding.source_id == source.id
+                && binding.connection_id == message["connectionId"]
+                && binding.generation == generation
+        });
+        // Explicit retirement can arrive on an unbound socket after a lost ACK.
+        // The original connection token, tuple and revision cannot retire a takeover.
+        if (message["kind"] == "goodbye" && !physical_binding)
             || source.connection_id != message["connectionId"]
-            || source.generation != generation
+            || (!message["sourceGeneration"].is_null()
+                && safe_integer(&message["sourceGeneration"], true) != Some(generation))
             || safe_integer(&message["revision"], false).unwrap() <= source.revision
         {
             return reject("fenced");
@@ -361,8 +364,10 @@ impl PresentationCore {
             }
             false
         });
-        self.blocks = ordered_blocks(&self.sources);
         let changed = previous != self.sources.len();
+        if changed {
+            self.blocks = ordered_blocks(&self.sources);
+        }
         json!({"ok":true,"changed":changed})
     }
 

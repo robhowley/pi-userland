@@ -266,12 +266,14 @@ fn styling_only_changes_reset_and_old_completions_do_not_ack_new_styles() {
 }
 
 #[cfg(target_os = "macos")]
-#[test]
-fn installed_cli_round_trips_native_parser_backslashes_quotes_unicode_and_full_value() {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        os::unix::net::UnixListener,
+#[tokio::test(flavor = "current_thread")]
+async fn installed_cli_round_trips_native_parser_backslashes_quotes_unicode_and_full_value() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
         process::Command,
+        time::timeout,
     };
     let cli = "/Applications/cmux.app/Contents/Resources/bin/cmux";
     if !std::path::Path::new(cli).exists() {
@@ -349,34 +351,21 @@ fn installed_cli_round_trips_native_parser_backslashes_quotes_unicode_and_full_v
         }
         (positional, options)
     }
-    let socket = format!("/tmp/junction-status-{}", std::process::id());
-    let listener = UnixListener::bind(&socket).unwrap();
-    let values = vec![
-        "ordinary".into(),
-        r"literal\n\t\r\\end".into(),
-        r#"quotes '\" and slash\"#.into(),
-        " padded 界🦀 ".into(),
-        "🦀".repeat(256),
-    ];
-    let peer = std::thread::spawn(move || {
-        let mut frames = Vec::new();
-        for _ in 0..values.len() {
-            let (mut c, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(c.try_clone().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            assert_eq!(line, "auth junction-fixture-password\n");
-            c.write_all(b"OK\n").unwrap();
-            let mut line = String::new();
-            BufReader::new(c.try_clone().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            c.write_all(b"OK\n").unwrap();
-            frames.push(line);
+    struct SocketPath(String);
+    impl Drop for SocketPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
         }
-        (values, frames)
-    });
+    }
+    let socket = SocketPath(format!(
+        "/tmp/j-status-{}-{:x}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let listener = UnixListener::bind(&socket.0).unwrap();
     let values = vec![
         "ordinary".into(),
         r"literal\n\t\r\\end".into(),
@@ -384,20 +373,46 @@ fn installed_cli_round_trips_native_parser_backslashes_quotes_unicode_and_full_v
         " padded 界🦀 ".into(),
         "🦀".repeat(256),
     ];
-    let target = json!({"socketPath":socket,"workspaceId":"11111111-1111-4111-8111-111111111111"});
-    for value in values {
+    let case_count = values.len();
+    let peer = tokio::spawn(async move {
+        timeout(Duration::from_secs(30), async move {
+            let mut frames = Vec::new();
+            for _ in 0..case_count {
+                let (c, _) = listener.accept().await.unwrap();
+                let mut c = BufReader::new(c);
+                let mut line = String::new();
+                c.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "auth junction-fixture-password\n");
+                c.get_mut().write_all(b"OK\n").await.unwrap();
+                line.clear();
+                c.read_line(&mut line).await.unwrap();
+                c.get_mut().write_all(b"OK\n").await.unwrap();
+                frames.push(line);
+            }
+            frames
+        })
+        .await
+        .expect("installed CLI peer deadline")
+    });
+    let target =
+        json!({"socketPath":socket.0,"workspaceId":"11111111-1111-4111-8111-111111111111"});
+    for value in &values {
         let entry = json!({"value":value,"icon":"text:go\\next","priority":-7,"format":"markdown","color":"#abcdef","url":"http://example.com"});
-        let output = Command::new(cli)
+        let mut command = Command::new(cli);
+        command
             .args(status_args(&target, "junction-fixture", Some(&entry)))
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
             .env("CMUX_SOCKET_PASSWORD", "junction-fixture-password")
-            .output()
+            .kill_on_drop(true);
+        let output = timeout(Duration::from_secs(5), command.output())
+            .await
+            .expect("installed CLI subprocess deadline")
             .unwrap();
         assert!(output.status.success(), "{:?}", output.stderr);
     }
-    let (values, frames) = peer.join().unwrap();
-    std::fs::remove_file(socket).unwrap();
+    let frames = peer.await.unwrap();
+    assert_eq!(frames.len(), values.len());
     for (value, frame) in values.iter().zip(frames) {
         let (positional, options) = parse(&frame);
         assert_eq!(

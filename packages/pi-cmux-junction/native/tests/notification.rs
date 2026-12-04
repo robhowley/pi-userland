@@ -112,6 +112,38 @@ fn workspace_capacity_is_1024_pending_plus_active_fifo_rejects_new_without_revis
     assert_eq!(s.diagnostics()["pendingNotifications"], 0);
 }
 #[test]
+fn a_full_queue_reclaims_expired_sources_before_the_capacity_decision() {
+    let mut s = RuntimeState::new(&args(), None, 0.0);
+    send(&mut s, &snapshot("a"), "a");
+    for revision in 1..=1024 {
+        send(&mut s, &notify("a", 1, revision), "a");
+    }
+    let fresh = snapshot("b");
+    s.message(
+        Protocol::Presentation,
+        &fresh,
+        "b",
+        59_000.0,
+        &|_, _| Probe::Match,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    let result = s
+        .message(
+            Protocol::Presentation,
+            &notify("b", 2, 1),
+            "b",
+            60_000.0,
+            &|_, _| Probe::Match,
+            &mut |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(result["kind"], "ack");
+    assert_eq!(s.diagnostics()["pendingNotifications"], 1);
+    assert_eq!(command_title(&s.next_command().unwrap()), "b-1");
+}
+
+#[test]
 fn goodbye_replacement_disconnect_dead_pid_and_shutdown_discard_only_unsent_work() {
     for retirement in ["goodbye", "replace", "close", "dead", "expiry", "shutdown"] {
         let mut s = RuntimeState::new(&args(), None, 0.0);
@@ -157,6 +189,9 @@ fn goodbye_replacement_disconnect_dead_pid_and_shutdown_discard_only_unsent_work
             _ => unreachable!(),
         }
         complete(&mut s, active, false); // Active is consumed exactly once after retirement.
+        if retirement == "dead" {
+            s.tick(1.0, &|_, _| Probe::Reused, &mut |_| Ok(()));
+        }
         if ["dead", "expiry", "shutdown"].contains(&retirement) {
             assert!(s.next_command().is_none());
         } else {
@@ -167,6 +202,183 @@ fn goodbye_replacement_disconnect_dead_pid_and_shutdown_discard_only_unsent_work
         }
     }
 }
+#[test]
+fn explicit_retirement_after_lost_ack_purges_atomically_but_cannot_retire_a_takeover() {
+    for lost_generation in [false, true] {
+        let mut s = RuntimeState::new(&args(), None, 0.0);
+        send(&mut s, &snapshot("a"), "a");
+        send(&mut s, &notify("a", 1, 1), "a");
+        let active = s.next_command().unwrap();
+        send(&mut s, &notify("a", 1, 2), "a"); // Its admission ACK may be lost.
+        s.closed(
+            "a",
+            Some(Protocol::Presentation),
+            0.0,
+            &|_, _| Probe::Match,
+            &mut |_| Ok(()),
+        );
+        let mut retire = notify("a", 1, 3);
+        retire["kind"] = json!("retire");
+        retire.as_object_mut().unwrap().remove("notification");
+        if lost_generation {
+            retire["sourceGeneration"] = Value::Null;
+        }
+        assert_eq!(send(&mut s, &retire, "fresh-unbound")["kind"], "ack");
+        assert_eq!(s.diagnostics()["pendingNotifications"], 0);
+        complete(&mut s, active, true);
+        assert!(s.next_command().is_none());
+
+        let mut takeover = snapshot("a");
+        takeover["connectionId"] = json!("takeover");
+        assert_eq!(send(&mut s, &takeover, "takeover")["kind"], "ack");
+        assert_eq!(send(&mut s, &retire, "fresh-unbound")["reason"], "fenced");
+        assert_eq!(s.presentation.diagnostics()["sourceCount"], 1);
+    }
+}
+
+#[test]
+fn temporary_disconnect_retains_admitted_work_and_coincident_maintenance_probes_once() {
+    use std::cell::Cell;
+    let mut s = RuntimeState::new(&args(), None, 0.0);
+    send(&mut s, &snapshot("a"), "a");
+    send(&mut s, &notify("a", 1, 1), "a");
+    let active = s.next_command().unwrap();
+    send(&mut s, &notify("a", 1, 2), "a");
+    let probes = Cell::new(0);
+    let probe = |_, _| {
+        probes.set(probes.get() + 1);
+        Probe::Match
+    };
+    s.tick(1.0, &probe, &mut |_| Ok(()));
+    assert_eq!(
+        probes.get(),
+        0,
+        "no queue-driven maintenance while an effect is active"
+    );
+    s.closed("a", Some(Protocol::Presentation), 2.0, &probe, &mut |_| {
+        Ok(())
+    });
+    complete(&mut s, active, true);
+    s.tick(3.0, &probe, &mut |_| Ok(()));
+    assert_eq!(probes.get(), 1);
+    let retained = s.next_command().unwrap();
+    assert_eq!(command_title(&retained), "a-2");
+    complete(&mut s, retained, true);
+    send(&mut s, &snapshot("b"), "b");
+    send(&mut s, &notify("b", 2, 1), "b");
+    probes.set(0);
+    // Queue dispatch, scheduled maintenance and disconnect expiry coincide.
+    s.tick(30_000.0, &probe, &mut |_| Ok(()));
+    assert_eq!(
+        probes.get(),
+        2,
+        "one presentation pass across the two sources"
+    );
+    assert_eq!(s.presentation.diagnostics()["sourceCount"], 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_sources_share_one_coordinator_but_keep_their_automation_origin() {
+    use junction_coordinator::notification::run_with_discovery;
+    let path = SocketPath::new();
+    let listener = UnixListener::bind(&path.0).unwrap();
+    let peer = tokio::spawn(async move {
+        for source in ["a", "b"] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("__cmux_automation_origin "));
+            assert!(line.ends_with("auth fixture-password\n"));
+            stream.get_mut().write_all(b"OK\n").await.unwrap();
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            let command = line.splitn(3, ' ').nth(2).unwrap();
+            let request: Value = serde_json::from_str(command).unwrap();
+            assert_eq!(
+                request["automation_origin"],
+                json!({"rule_id":source,"chain":["parent",source]})
+            );
+            assert_eq!(request["params"]["surface_id"], source);
+            assert!(request["params"].get("automation_origin").is_none());
+            stream
+                .get_mut()
+                .write_all(
+                    format!("{}\n", json!({"id":request["id"],"ok":true,"result":{}})).as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let mut s = RuntimeState::new(&args(), None, 0.0);
+    for (i, source) in ["a", "b"].iter().enumerate() {
+        send(&mut s, &snapshot(source), source);
+        let mut message = notify(source, i as u64 + 1, 1);
+        message["automationOrigin"] = json!({"rule_id":source,"chain":["parent",source]});
+        assert_eq!(send(&mut s, &message, source)["kind"], "ack");
+    }
+    for _ in 0..2 {
+        let command = s.next_command().unwrap();
+        let origin: Value = serde_json::from_str(&command.args[5]).unwrap();
+        let env = HashMap::from([
+            ("CMUX_SOCKET_PASSWORD".into(), "fixture-password".into()),
+            (
+                "CMUX_AUTOMATION_RULE_ID".into(),
+                "wrong-coordinator-origin".into(),
+            ),
+        ]);
+        let result = run_with_discovery(&path.0, &command.args[4], env, Some(origin), || {
+            panic!("inherited password wins")
+        })
+        .await;
+        assert!(result.ok);
+        complete(&mut s, command, true);
+    }
+    peer.await.unwrap();
+}
+
+#[test]
+fn slow_discovery_is_bounded_off_executor_and_does_not_hold_runtime_shutdown_or_open_late_socket() {
+    use junction_coordinator::notification::run_with_discovery;
+    let path = SocketPath::new();
+    let listener = std::os::unix::net::UnixListener::bind(&path.0).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let attempt = run_with_discovery(&path.0, "{}", HashMap::new(), None, move || {
+            blocked.recv().unwrap();
+            finished.send(()).unwrap();
+            Some("late-synthetic-password".into())
+        });
+        let progress = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            42
+        };
+        let (result, progressed) = tokio::join!(attempt, progress);
+        assert_eq!(progressed, 42);
+        assert_eq!(result.outcome, "timed-out");
+        let busy = run_with_discovery(&path.0, "{}", HashMap::new(), None, || {
+            panic!("no second blocked thread")
+        })
+        .await;
+        assert_eq!(busy.outcome, "credential-lookup-busy");
+    });
+    let start = std::time::Instant::now();
+    drop(runtime);
+    assert!(start.elapsed() < Duration::from_millis(250));
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[test]
 fn notification_intake_fences_generation_binding_revision_and_never_creates_statuses() {
     let mut s = RuntimeState::new(&args(), None, 0.0);
@@ -315,6 +527,7 @@ fn every_effect_boolean_and_omission_reaches_native_params_without_producer_or_f
                 generation: 1,
                 surface: "origin".into(),
                 request,
+                automation_origin: None,
             };
             let args = notification_args(
                 &json!({"socketPath":"socket","workspaceId":"workspace"}),
@@ -332,6 +545,7 @@ fn every_effect_boolean_and_omission_reaches_native_params_without_producer_or_f
         generation: 1,
         surface: "origin".into(),
         request: json!({"producer":"p","title":"T"}),
+        automation_origin: None,
     };
     let args = notification_args(
         &json!({"socketPath":"socket","workspaceId":"workspace"}),
@@ -355,6 +569,32 @@ impl SocketPath {
 impl Drop for SocketPath {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_notification_dispatch_never_falls_through_to_the_retrying_cli() {
+    for args in [
+        vec![
+            "--socket",
+            "fake-socket",
+            "rpc",
+            "notification.create",
+            "{}",
+        ],
+        vec![
+            "--socket",
+            "fake-socket",
+            "--new-flag",
+            "rpc",
+            "notification.create",
+            "{}",
+            "null",
+        ],
+    ] {
+        let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let result = junction_coordinator::commands::run("/must-not-execute", &args).await;
+        assert_eq!(result.outcome, "invalid-request");
     }
 }
 

@@ -56,6 +56,27 @@ fn source_identity_accepts_equivalent_integer_and_float_wire_numbers() {
 }
 
 #[test]
+fn retirement_and_automation_provenance_have_distinct_wire_shapes() {
+    let mut retire = goodbye(1, 1);
+    retire["kind"] = json!("retire");
+    retire["sourceGeneration"] = Value::Null;
+    assert!(decode(&retire).is_ok());
+    let mut notification = goodbye(1, 1);
+    notification["kind"] = json!("notify");
+    notification["notification"] = json!({"producer":"p","title":"T"});
+    notification["automationOrigin"] = json!({"rule_id":"rule","chain":["parent","rule"]});
+    assert!(decode(&notification).is_ok());
+    for invalid in [
+        Value::Null,
+        json!({"rule_id":"rule","chain":[1]}),
+        json!({"rule_id":"rule","chain":[],"password":"synthetic"}),
+    ] {
+        notification["automationOrigin"] = invalid;
+        assert!(decode(&notification).is_err());
+    }
+}
+
+#[test]
 fn protocol_rejects_unsafe_numbers_unknown_fields_and_bad_views() {
     let original = snapshot();
     assert!(decode(&original).is_ok());

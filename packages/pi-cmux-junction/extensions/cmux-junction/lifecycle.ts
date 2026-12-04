@@ -57,7 +57,7 @@ export interface LifecycleDeliveryClient {
 
 export interface LifecycleDependencies {
   statusStore?: StatusStore;
-  onDiagnostic?: (diagnostic: EventDiagnostic) => void;
+  onDiagnostic?: (diagnostic: EventDiagnostic, sessionId: string) => void;
   attachPresentation?: typeof attachPresentationClient;
   env?: NodeJS.ProcessEnv;
   now?: () => number;

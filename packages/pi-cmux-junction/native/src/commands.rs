@@ -103,12 +103,19 @@ async fn read_bounded(reader: impl AsyncRead + Unpin, maximum: usize) -> std::io
 pub async fn run(file: &str, args: &[String]) -> CommandResult {
     // This exact actor-owned operation must bypass cmux CLI's admission retry
     // loop, not native authorization. All other commands retain the CLI runner.
-    if args.len() == 5
-        && args[0] == "--socket"
-        && args[2] == "rpc"
-        && args[3] == "notification.create"
+    if args
+        .windows(2)
+        .any(|pair| pair[0] == "rpc" && pair[1] == "notification.create")
     {
-        return crate::notification::run(&args[1], &args[4]).await;
+        if args.len() != 6 || args[0] != "--socket" || args[2] != "rpc" {
+            return CommandResult::failed("invalid-request");
+        }
+        let origin = match serde_json::from_str::<Value>(&args[5]) {
+            Ok(Value::Null) => None,
+            Ok(origin) if origin.is_object() => Some(origin),
+            _ => return CommandResult::failed("invalid-request"),
+        };
+        return crate::notification::run(&args[1], &args[4], origin).await;
     }
     let maximum = 64 * 1024;
     let mut child = match Command::new(file)

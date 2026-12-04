@@ -194,15 +194,19 @@ remain in transient FIFO order while another notification is active; they are
 not coalesced like statuses. The workspace coordinator admits **1,024 pending
 requests shared across all its sources**, plus one active request. At capacity it
 rejects the newest request with a local diagnostic, never evicting an accepted
-one. There is no capacity setting. Source shutdown discards that source's unsent
-requests; an active delivery can finish once. Coordinator shutdown discards all
+one. There is no capacity setting. Once bound, dirty status and waiting notices
+alternate so neither starves the other. Source shutdown discards that source's
+unsent requests; an active delivery can finish once. Coordinator shutdown discards all
 pending requests. Native notifications target the originating surface, not the
 coordinator owner's pane; cmux may follow a surface moved to another workspace.
 
 Notifications use one bounded local socket attempt rather than the CLI's retrying
-`rpc` path. Native authorization remains in force. The coordinator preserves its
-inherited capability and automation-origin controls, and uses an inherited
-`CMUX_SOCKET_PASSWORD` or the account-home
+`rpc` path. Native authorization remains in force. Bearer capability and password
+policy use the coordinator's environment; automation rule ID and chain follow the
+emitting Pi process's environment, not the coordinator owner. The two-second
+attempt deadline includes off-executor password discovery. A stuck lookup does
+not block coordinator shutdown or accumulate further lookup threads. Passwords
+use an inherited `CMUX_SOCKET_PASSWORD` or the account-home
 `~/.local/state/cmux/socket-control-password` file when password auth is needed.
 Legacy keychain-only password fallback is not implemented: an unmigrated setup
 can fail closed unless a password is inherited. Authorization denial consumes the
@@ -280,8 +284,12 @@ not visible status or notification delivery. Generation/revision fencing rejects
 stale sources and bindings. A workspace coordinator admits at most 16 source
 leases. Disconnected sources have a 5-second grace; receipts expire after 60
 seconds without renewal (the client normally heartbeats every 10 seconds).
-Latest status reconciles after reconnect/restart;
-notifications never replay. Lifecycle transport remains `pi-junction.lifecycle.v1`.
+Latest status reconciles after reconnect/restart; notifications never replay.
+Already admitted notices survive temporary disconnect until lease retirement.
+Explicit shutdown or rollover attempts fenced retirement, including on a fresh
+socket after binding loss, without first rebinding or publishing dirty status.
+Retirement purges queued effects atomically when received; unavailable-coordinator
+cleanup remains best effort. Lifecycle transport remains `pi-junction.lifecycle.v1`.
 
 Status output retries failures after 500ms, 1s, 2s, then at most 5s. Replacement,
 withdrawal, source goodbye and expiry reconcile only this coordinator's tracked

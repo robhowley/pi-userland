@@ -23,10 +23,25 @@ export function diagnosticProducer(value: unknown): string | undefined {
 export function createEventDiagnostics() {
   const seen = new Set<string>();
   let context: ExtensionContext | undefined;
+  const pending: EventDiagnostic[] = [];
+  function render(diagnostic: EventDiagnostic): void {
+    const line = `${diagnostic.event} producer=${JSON.stringify(diagnostic.producer ?? '(unknown)')} field=${diagnostic.field} reason=${diagnostic.reason}`;
+    try {
+      if (context?.hasUI) {
+        context.ui.notify(context.mode === 'tui' ? context.ui.theme.fg('dim', line) : line, 'info');
+      } else {
+        process.stderr.write(`${line}\n`);
+      }
+    } catch {
+      // Diagnostics must not interrupt event intake or transport.
+    }
+  }
   return {
-    reset(ctx?: ExtensionContext): void {
+    startSession(ctx: ExtensionContext): void {
+      // Startup warnings belong to the first session, including their suppression state.
+      if (context) seen.clear();
       context = ctx;
-      seen.clear();
+      for (const diagnostic of pending.splice(0)) render(diagnostic);
     },
     report(diagnostic: EventDiagnostic): void {
       const key = JSON.stringify([
@@ -37,19 +52,8 @@ export function createEventDiagnostics() {
       ]);
       if (seen.has(key)) return;
       seen.add(key);
-      const line = `${diagnostic.event} producer=${JSON.stringify(diagnostic.producer ?? '(unknown)')} field=${diagnostic.field} reason=${diagnostic.reason}`;
-      try {
-        if (context?.hasUI) {
-          context.ui.notify(
-            context.mode === 'tui' ? context.ui.theme.fg('dim', line) : line,
-            'info',
-          );
-        } else {
-          process.stderr.write(`${line}\n`);
-        }
-      } catch {
-        // Diagnostics must not interrupt event intake or transport.
-      }
+      if (context) render(diagnostic);
+      else pending.push(diagnostic);
     },
   };
 }

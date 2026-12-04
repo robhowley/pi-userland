@@ -14,6 +14,7 @@ pub struct PendingNotification {
     pub generation: u64,
     pub surface: String,
     pub request: Value,
+    pub automation_origin: Option<Value>,
 }
 
 pub fn notification_args(target: &Value, pending: &PendingNotification) -> Vec<String> {
@@ -28,10 +29,16 @@ pub fn notification_args(target: &Value, pending: &PendingNotification) -> Vec<S
         "rpc".into(),
         "notification.create".into(),
         Value::Object(params.clone()).to_string(),
+        pending
+            .automation_origin
+            .as_ref()
+            .unwrap_or(&Value::Null)
+            .to_string(),
     ]
 }
 
-/// Credentials/origin are inherited by the coordinator, never publisher controlled.
+/// Bearer credentials are inherited by the coordinator, never publisher controlled.
+/// Automation origin comes from the emitting Pi process's trusted environment.
 /// Missing credentials leave native authorization in force; denial is terminal.
 #[derive(Default, Clone)]
 pub struct Authorization {
@@ -148,14 +155,9 @@ async fn exchange(
 }
 
 /// Used by the existing serialized command runner, not the CLI's retrying RPC.
-pub async fn run(socket: &str, params: &str) -> CommandResult {
+pub async fn run(socket: &str, params: &str, origin: Option<Value>) -> CommandResult {
     let mut env = HashMap::new();
-    for key in [
-        "CMUX_SOCKET_CAPABILITY",
-        "CMUX_SOCKET_PASSWORD",
-        "CMUX_AUTOMATION_RULE_ID",
-        "CMUX_AUTOMATION_CHAIN",
-    ] {
+    for key in ["CMUX_SOCKET_CAPABILITY", "CMUX_SOCKET_PASSWORD"] {
         match std::env::var(key) {
             Ok(value) => {
                 env.insert(key.into(), value);
@@ -164,46 +166,104 @@ pub async fn run(socket: &str, params: &str) -> CommandResult {
             Err(_) => return CommandResult::failed("invalid-authorization"),
         }
     }
-    // The current cmux password store uses the account home, not XDG_STATE_HOME.
-    let inherited_password = env
-        .get("CMUX_SOCKET_PASSWORD")
-        .and_then(|s| normalize_password(s));
-    let file_password = inherited_password
-        .is_none()
-        .then(account_home)
-        .flatten()
-        .and_then(|home| {
-            let mut bytes = Vec::new();
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(format!("{home}/.local/state/cmux/socket-control-password"))
-                .ok()?;
-            if !file.metadata().ok()?.is_file() {
-                return None;
-            }
-            file.take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
-            (bytes.len() <= 64 * 1024)
-                .then(|| String::from_utf8(bytes).ok())
-                .flatten()
-        });
-    let auth = match Authorization::from_environment(&env, file_password.as_deref()) {
-        Ok(auth) => auth,
-        Err(reason) => return CommandResult::failed(reason),
-    };
-    run_with_authorization(socket, params, &auth).await
+    run_with_discovery(socket, params, env, origin, discover_password).await
 }
+
+// A detached OS thread cannot hold Tokio shutdown open. Only one discovery may
+// run at a time, so a stuck account/filesystem lookup cannot accumulate threads.
+static DISCOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub async fn run_with_discovery(
+    socket: &str,
+    params: &str,
+    env: HashMap<String, String>,
+    origin: Option<Value>,
+    discover: impl FnOnce() -> Option<String> + Send + 'static,
+) -> CommandResult {
+    let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut auth = Authorization::from_environment(&env, None)?;
+        if auth.password.is_none() {
+            use std::sync::atomic::Ordering;
+            DISCOVERING
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| "credential-lookup-busy")?;
+            let (send, receive) = tokio::sync::oneshot::channel();
+            if std::thread::Builder::new()
+                .name("junction-credentials".into())
+                .spawn(move || {
+                    struct Release;
+                    impl Drop for Release {
+                        fn drop(&mut self) {
+                            DISCOVERING.store(false, Ordering::Release);
+                        }
+                    }
+                    let release = Release;
+                    let password = discover();
+                    drop(release);
+                    let _ = send.send(password);
+                })
+                .is_err()
+            {
+                DISCOVERING.store(false, Ordering::Release);
+                return Err("credential-lookup-failed");
+            }
+            let password = receive.await.map_err(|_| "credential-lookup-failed")?;
+            auth = Authorization::from_environment(&env, password.as_deref())?;
+        }
+        auth.automation_origin = origin;
+        attempt(socket, params, &auth).await
+    })
+    .await;
+    command_result(outcome)
+}
+
+fn discover_password() -> Option<String> {
+    // cmux uses the account home, not HOME or XDG_STATE_HOME.
+    let home = account_home()?;
+    let mut bytes = Vec::new();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(format!("{home}/.local/state/cmux/socket-control-password"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.take(64 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= 64 * 1024)
+        .then(|| String::from_utf8(bytes).ok())
+        .flatten()
+}
+
 fn account_home() -> Option<String> {
-    // getpwuid is called only by the coordinator's single-threaded runtime.
-    unsafe {
-        let entry = libc::getpwuid(libc::geteuid());
-        if entry.is_null() || (*entry).pw_dir.is_null() {
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let code = unsafe {
+            libc::getpwuid_r(
+                libc::geteuid(),
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if code == libc::ERANGE && buffer.len() < 1024 * 1024 {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if code != 0 || result.is_null() {
             return None;
         }
-        std::ffi::CStr::from_ptr((*entry).pw_dir)
+        let entry = unsafe { entry.assume_init() };
+        if entry.pw_dir.is_null() {
+            return None;
+        }
+        return unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) }
             .to_str()
             .ok()
-            .map(str::to_owned)
+            .map(str::to_owned);
     }
 }
 
@@ -212,39 +272,49 @@ pub async fn run_with_authorization(
     params: &str,
     auth: &Authorization,
 ) -> CommandResult {
-    let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-        let params: Value = serde_json::from_str(params).map_err(|_| "invalid-request")?;
-        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = format!(
-            "junction-{}-{}",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let mut request = json!({"id":id,"method":"notification.create","params":params});
-        if let Some(origin) = &auth.automation_origin {
-            request["automation_origin"] = origin.clone();
+    command_result(
+        tokio::time::timeout(Duration::from_secs(2), attempt(socket, params, auth)).await,
+    )
+}
+
+async fn attempt(
+    socket: &str,
+    params: &str,
+    auth: &Authorization,
+) -> Result<Vec<u8>, &'static str> {
+    let params: Value = serde_json::from_str(params).map_err(|_| "invalid-request")?;
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!(
+        "junction-{}-{}",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let mut request = json!({"id":id,"method":"notification.create","params":params});
+    if let Some(origin) = &auth.automation_origin {
+        request["automation_origin"] = origin.clone();
+    }
+    let stream = UnixStream::connect(socket)
+        .await
+        .map_err(|_| "connect-failed")?;
+    let mut stream = BufReader::new(stream);
+    if let Some(password) = &auth.password {
+        let reply = exchange(&mut stream, auth.wrap(format!("auth {password}"))).await?;
+        if std::str::from_utf8(&reply).ok().map(str::trim) != Some("OK") {
+            return Err("authorization-failed");
         }
-        let stream = UnixStream::connect(socket)
-            .await
-            .map_err(|_| "connect-failed")?;
-        let mut stream = BufReader::new(stream);
-        if let Some(password) = &auth.password {
-            let reply = exchange(&mut stream, auth.wrap(format!("auth {password}"))).await?;
-            if std::str::from_utf8(&reply).ok().map(str::trim) != Some("OK") {
-                return Err("authorization-failed");
-            }
-        }
-        let reply = exchange(&mut stream, auth.wrap(request.to_string())).await?;
-        let response: Value = serde_json::from_slice(&reply).map_err(|_| "invalid-response")?;
-        if response["id"] != request["id"]
-            || response["ok"] != true
-            || !response["result"].is_object()
-        {
-            return Err("notification-failed");
-        }
-        Ok(reply)
-    })
-    .await;
+    }
+    let reply = exchange(&mut stream, auth.wrap(request.to_string())).await?;
+    let response: Value = serde_json::from_slice(&reply).map_err(|_| "invalid-response")?;
+    if response["id"] != request["id"] || response["ok"] != true || !response["result"].is_object()
+    {
+        return Err("notification-failed");
+    }
+    Ok(reply)
+}
+
+fn command_result(
+    outcome: Result<Result<Vec<u8>, &'static str>, tokio::time::error::Elapsed>,
+) -> CommandResult {
     match outcome {
         Ok(Ok(stdout)) => CommandResult {
             ok: true,

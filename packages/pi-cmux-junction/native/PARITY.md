@@ -16,7 +16,7 @@ unchanged by the public-event cutover. Presentation now uses
 | Native presentation/output/actor tests                                             | Status reconciliation, complete styled desired/attempted/acknowledged equality, retries, fair scheduling, pending notification capacity, FIFO, source-specific discard and single-attempt notification completion                               |
 
 The shared JSON corpus is
-`extensions/cmux-junction/wire-fixtures/public-events.json`. Public cases have
+`__tests__/wire-fixtures/public-events.json` (excluded from the package). Public cases have
 `name`, `valid` and `input`; valid JSON payloads normalize unchanged. Empty public
 status snapshots withdraw locally, so wire snapshots omit empty producer blocks.
 `wireRejections` cases apply a patch to a valid envelope and assert the exact

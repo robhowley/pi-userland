@@ -20,6 +20,17 @@ import { resolveNativeCoordinator } from '../extensions/cmux-junction/native-coo
 
 const producerKey = /^pi-junction-producer-v1-[a-f0-9]{64}$/;
 
+function options(args: string[]) {
+  const pairs = args.slice(5);
+  expect(pairs.length % 2, 'status options must be paired').toBe(0);
+  return Object.fromEntries(
+    Array.from({ length: pairs.length / 2 }, (_, index) => [
+      pairs[index * 2],
+      pairs[index * 2 + 1],
+    ]),
+  );
+}
+
 it.each([false, true])(
   'raw public producers publish exact text, isolate sources and route FIFO notifications (disableStatus=%s)',
   async (disableStatus) => {
@@ -56,8 +67,9 @@ process.stdout.write('OK\\n');
       socket.on('close', () => sockets.delete(socket));
       let buffer = '';
       let authenticated = false;
-      socket.on('data', (chunk) => {
-        buffer += chunk.toString();
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk: string) => {
+        buffer += chunk;
         let end: number;
         while ((end = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, end);
@@ -72,6 +84,8 @@ process.stdout.write('OK\\n');
             }
             const request = JSON.parse(line);
             if (request.method !== 'notification.create') throw new Error('unexpected method');
+            if (typeof request.id !== 'string' || request.id.length === 0)
+              throw new Error('expected nonempty string request ID');
             nativeRequests.push(request);
             if (request.params.title === 'No retry') {
               socket.write(
@@ -256,13 +270,7 @@ process.stdout.write('OK\\n');
         (args) => args[4] === '✅ [Passed](https://example.com/tests)',
       )!;
       const firstKey = rich[3]!;
-      const options = Object.fromEntries(
-        Array.from({ length: (rich.length - 5) / 2 }, (_, index) => [
-          rich[5 + index * 2],
-          rich[6 + index * 2],
-        ]),
-      );
-      expect(options).toEqual({
+      expect(options(rich)).toEqual({
         '--workspace': 'workspace-events',
         '--icon': 'sf:checkmark.circle',
         '--color': '#12abEF',
@@ -312,13 +320,7 @@ process.stdout.write('OK\\n');
       const plain = sets(await commands()).find(
         (args) => args[3] === firstKey && args[4] === 'Checking' && args.includes('plain'),
       )!;
-      const plainOptions = Object.fromEntries(
-        Array.from({ length: (plain.length - 5) / 2 }, (_, index) => [
-          plain[5 + index * 2],
-          plain[6 + index * 2],
-        ]),
-      );
-      expect(plainOptions).toEqual({
+      expect(options(plain)).toEqual({
         '--workspace': 'workspace-events',
         '--priority': '0',
         '--format': 'plain',

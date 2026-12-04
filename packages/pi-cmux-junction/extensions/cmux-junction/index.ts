@@ -5,7 +5,7 @@ import {
   STATUS_EVENT,
   NOTIFY_EVENT,
 } from './producer-view.js';
-import { createEventDiagnostics, diagnosticProducer, type EventDiagnostic } from './diagnostics.js';
+import { createEventDiagnostics, diagnosticProducer } from './diagnostics.js';
 import { registerJunctionCommand } from './command.js';
 import { registerJunctionLifecycle, type JunctionLifecycle } from './lifecycle.js';
 
@@ -15,16 +15,12 @@ export default function (pi: ExtensionAPI): void {
   let lifecycle: JunctionLifecycle | undefined = undefined;
   let context: ExtensionContext | undefined;
   let sessionId: string | undefined;
-  const startupDiagnostics: EventDiagnostic[] = [];
-  const reportDiagnostic = (diagnostic: EventDiagnostic) => {
-    if (context) diagnostics.report(diagnostic);
-    else startupDiagnostics.push(diagnostic);
-  };
   const observeDiagnosticSession = () => {
-    const current = context?.sessionManager.getSessionId();
+    if (!context) return;
+    const current = context.sessionManager.getSessionId();
     if (current !== sessionId) {
       sessionId = current;
-      diagnostics.reset(context);
+      diagnostics.startSession(context);
     }
   };
   const observeSession = () => {
@@ -36,7 +32,7 @@ export default function (pi: ExtensionAPI): void {
     const result = statusStore.accept(value);
     if (!result.accepted) {
       const producer = diagnosticProducer(value);
-      reportDiagnostic({
+      diagnostics.report({
         event: STATUS_EVENT,
         ...(producer === undefined ? {} : { producer }),
         field: result.field,
@@ -51,7 +47,7 @@ export default function (pi: ExtensionAPI): void {
       lifecycle?.notify(result.value);
     } else {
       const producer = diagnosticProducer(value);
-      reportDiagnostic({
+      diagnostics.report({
         event: NOTIFY_EVENT,
         ...(producer === undefined ? {} : { producer }),
         field: result.field,
@@ -62,12 +58,12 @@ export default function (pi: ExtensionAPI): void {
   pi.on('session_start', (_event, ctx) => {
     context = ctx;
     observeDiagnosticSession();
-    for (const diagnostic of startupDiagnostics.splice(0)) diagnostics.report(diagnostic);
   });
   registerJunctionCommand(pi);
   lifecycle = registerJunctionLifecycle(pi, {
     statusStore,
-    onDiagnostic(diagnostic) {
+    onDiagnostic(diagnostic, originatingSessionId) {
+      if (!context || originatingSessionId !== context.sessionManager.getSessionId()) return;
       observeSession();
       diagnostics.report(diagnostic);
     },

@@ -43,8 +43,9 @@ export async function runtimeSmoke() {
     socket.on('close', () => peerSockets.delete(socket));
     let buffer = '';
     let authenticated = false;
+    socket.setEncoding('utf8');
     socket.on('data', (chunk) => {
-      buffer += chunk.toString();
+      buffer += chunk;
       let end;
       while ((end = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, end);

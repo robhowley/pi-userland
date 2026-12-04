@@ -80,6 +80,18 @@ function acceptedGeneration(result: any) {
 }
 
 describe('presentation source identity and blocks', () => {
+  it('retires over an unbound connection after a lost ACK but fences a newer takeover', () => {
+    const core = createPresentationCore({ target, probePid: () => 'match' });
+    acceptedGeneration(core.acceptSnapshot(snapshot(), 'old'));
+    core.connectionClosed('old');
+    const retire = goodbye(1, { kind: 'retire', sourceGeneration: null });
+    expect(core.goodbye(retire, 'unbound')).toMatchObject({ ok: true, removed: true });
+    expect(core.blocks()).toEqual([]);
+    acceptedGeneration(core.acceptSnapshot(snapshot({ connectionId: 'new' }), 'new'));
+    expect(core.goodbye(retire, 'unbound')).toMatchObject({ ok: false, reason: 'fenced' });
+    expect(core.diagnostics().sourceCount).toBe(1);
+  });
+
   it('uses the full stable tuple and full lowercase SHA-256', () => {
     const message = snapshot();
     const tuple = [

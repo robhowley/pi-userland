@@ -40,7 +40,6 @@ try {
     'native/src/presentation.rs',
     'native/src/presentation_protocol.rs',
     'extensions/cmux-junction/events.d.ts',
-    'extensions/cmux-junction/wire-fixtures/public-events.json',
     'extensions/cmux-junction/producer-view.ts',
     'extensions/cmux-junction/presentation-client.ts',
     'extensions/cmux-junction/presentation-protocol.mjs',
@@ -54,7 +53,9 @@ try {
   }
   assert.ok(
     !pack.files.some((file) =>
-      /__tests__|native\/target|\/coordinator\.mjs|\/sidebar\/|\.swift$|\.j2$/.test(file.path),
+      /__tests__|public-events\.json$|native\/target|\/coordinator\.mjs|\/sidebar\/|\.swift$|\.j2$/.test(
+        file.path,
+      ),
     ),
   );
   writeFileSync(join(temporary, 'package.json'), '{"private":true,"type":"module"}');

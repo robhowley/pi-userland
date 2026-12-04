@@ -196,12 +196,26 @@ pub fn decode_line(line: &str) -> Result<Value, String> {
     let content = match value["kind"].as_str() {
         Some("snapshot") => Some("snapshots"),
         Some("notify") => Some("notification"),
-        Some("goodbye") => None,
+        Some("goodbye" | "retire") => None,
         _ => return Err("kind".into()),
     };
     let mut expected = COMMON.to_vec();
     if let Some(key) = content {
         expected.push(key);
+    }
+    if value["kind"] == "notify" && value.get("automationOrigin").is_some() {
+        expected.push("automationOrigin");
+        let origin = &value["automationOrigin"];
+        if !exact_fields(origin, &["rule_id", "chain"])
+            || !origin["rule_id"].as_str().is_some_and(|s| !s.is_empty())
+            || !origin["chain"].as_array().is_some_and(|chain| {
+                chain
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+            })
+        {
+            return Err("automation-origin".into());
+        }
     }
     if !exact_fields(&value, &expected) {
         return Err("fields".into());
@@ -225,7 +239,7 @@ pub fn decode_line(line: &str) -> Result<Value, String> {
         return Err("identity".into());
     }
     if value["kind"] != "snapshot" {
-        if value["sourceGeneration"].is_null() {
+        if value["kind"] != "retire" && value["sourceGeneration"].is_null() {
             return Err("generation".into());
         }
         if value["kind"] == "notify" {

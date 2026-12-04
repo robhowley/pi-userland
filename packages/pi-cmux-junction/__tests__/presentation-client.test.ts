@@ -284,7 +284,7 @@ describe('presentation send pump', () => {
     await value.goodbye();
   });
 
-  it('sends a dirty snapshot before one fenced goodbye during shutdown', async () => {
+  it('skips dirty status and sends one fenced goodbye during shutdown', async () => {
     const store = createStatusStore();
     const socket = new MockSocket(false);
     const value = client(store, socket);
@@ -294,15 +294,12 @@ describe('presentation send pump', () => {
 
     socket.acknowledgeLatest();
     await waitForMessages(socket, 2);
-    expect(socket.messages[1]).toMatchObject({ kind: 'snapshot', revision: 1 });
-    socket.acknowledgeLatest();
-    await waitForMessages(socket, 3);
-    expect(socket.messages[2]).toMatchObject({
+    expect(socket.messages[1]).toMatchObject({
       kind: 'goodbye',
       sourceGeneration: 7,
-      revision: 2,
+      revision: 1,
     });
-    expect(socket.messages[2]).not.toHaveProperty('snapshots');
+    expect(socket.messages[1]).not.toHaveProperty('snapshots');
     socket.acknowledgeLatest();
     await expect(goodbye).resolves.toBe(true);
     expect(socket.destroyed).toBe(true);
@@ -310,6 +307,175 @@ describe('presentation send pump', () => {
 });
 
 describe('notification admission pump', () => {
+  it('alternates dirty status and FIFO notices after binding despite updates before every ACK', async () => {
+    const store = createStatusStore();
+    const socket = new MockSocket(false);
+    const value = client(store, socket);
+    await waitForMessages(socket, 1);
+    value.notify({ producer: 'p', title: 'first' });
+    value.notify({ producer: 'p', title: 'second' });
+    for (let i = 0; i < 5; i++) {
+      store.accept(update(`progress ${i}`));
+      socket.acknowledgeLatest();
+      await waitForMessages(socket, i + 2);
+    }
+    expect(socket.messages.map((m) => m['kind'])).toEqual([
+      'snapshot',
+      'notify',
+      'snapshot',
+      'notify',
+      'snapshot',
+      'snapshot',
+    ]);
+    expect(
+      socket.messages.filter((m) => m['kind'] === 'notify').map((m) => m['notification'].title),
+    ).toEqual(['first', 'second']);
+    const goodbye = value.goodbye();
+    socket.acknowledgeLatest();
+    await waitForMessages(socket, 7);
+    socket.acknowledgeLatest();
+    await goodbye;
+  });
+
+  it('consumes a fenced notice once and snapshots a fresh binding before later unsent notices', async () => {
+    const first = new MockSocket(false);
+    const next = new MockSocket(false);
+    const sockets = [first, next];
+    const value = client(createStatusStore(), () => sockets.shift()!);
+    await waitForMessages(first, 1);
+    value.notify({ producer: 'p', title: 'rejected' });
+    value.notify({ producer: 'p', title: 'later' });
+    first.acknowledgeLatest();
+    await waitForMessages(first, 2);
+    first.rejectLatest('fenced');
+    await waitForMessages(next, 1);
+    expect(next.messages[0]).toMatchObject({ kind: 'snapshot', sourceGeneration: null });
+    next.acknowledgeLatest();
+    await waitForMessages(next, 2);
+    expect(next.messages[1]).toMatchObject({ kind: 'notify', notification: { title: 'later' } });
+    next.acknowledgeLatest();
+    const goodbye = value.goodbye();
+    await waitForMessages(next, 3);
+    next.acknowledgeLatest();
+    await goodbye;
+  });
+
+  it.each(['shutdown', 'rollover'])(
+    'retires after a lost admission ACK on %s without a snapshot dispatch window',
+    async (mode) => {
+      const first = new MockSocket(false);
+      const retire = new MockSocket();
+      const next = new MockSocket();
+      const sockets = [first, retire, next];
+      const spawn = vi.fn();
+      const value = client(createStatusStore(), () => sockets.shift()!, { spawn });
+      await waitForMessages(first, 1);
+      value.notify({ producer: 'p', title: 'lost admission ACK' });
+      first.acknowledgeLatest();
+      await waitForMessages(first, 2);
+      const finishing = mode === 'shutdown' ? value.goodbye() : value.changeSession('session-b');
+      first.destroy();
+      await finishing;
+      expect(retire.messages).toEqual([
+        expect.objectContaining({
+          kind: 'retire',
+          connectionId: 'connection-a',
+          sourceGeneration: 7,
+          revision: 2,
+        }),
+      ]);
+      expect(spawn).not.toHaveBeenCalled();
+      if (mode === 'rollover') {
+        await waitForMessages(next, 1);
+        expect(next.messages[0]).toMatchObject({ kind: 'snapshot', sessionId: 'session-b' });
+        await value.goodbye();
+      }
+    },
+  );
+
+  it('uses explicit retirement if the binding is lost during the final goodbye', async () => {
+    const first = new MockSocket(false);
+    const retire = new MockSocket();
+    const sockets = [first, retire];
+    const value = client(createStatusStore(), () => sockets.shift()!);
+    await waitForMessages(first, 1);
+    first.acknowledgeLatest();
+    const finishing = value.goodbye();
+    await waitForMessages(first, 2);
+    expect(first.messages[1]).toMatchObject({ kind: 'goodbye' });
+    first.destroy();
+    await expect(finishing).resolves.toBe(true);
+    expect(retire.messages[0]).toMatchObject({ kind: 'retire', sourceGeneration: 7, revision: 2 });
+  });
+
+  it('retires a possibly admitted initial snapshot even when its generation ACK was lost', async () => {
+    const first = new MockSocket(false);
+    const retire = new MockSocket();
+    const sockets = [first, retire];
+    const value = client(createStatusStore(), () => sockets.shift()!);
+    await waitForMessages(first, 1);
+    const finishing = value.goodbye();
+    first.destroy();
+    await expect(finishing).resolves.toBe(true);
+    expect(retire.messages[0]).toMatchObject({
+      kind: 'retire',
+      sourceGeneration: null,
+      revision: 1,
+    });
+  });
+
+  it('suppresses old and closing capacity replies but reports the current session rejection', async () => {
+    const first = new MockSocket(false);
+    const next = new MockSocket(false);
+    const sockets = [first, next];
+    const onDiagnostic = vi.fn();
+    const value = client(createStatusStore(), () => sockets.shift()!, { onDiagnostic });
+    await waitForMessages(first, 1);
+    value.notify({ producer: 'p', title: 'old' });
+    first.acknowledgeLatest();
+    await waitForMessages(first, 2);
+    const changing = value.changeSession('session-b');
+    first.rejectLatest('notification-capacity');
+    await waitForMessages(first, 3);
+    first.acknowledgeLatest();
+    await changing;
+    await waitForMessages(next, 1);
+    expect(onDiagnostic).not.toHaveBeenCalled();
+    value.notify({ producer: 'p', title: 'current' });
+    next.acknowledgeLatest();
+    await waitForMessages(next, 2);
+    next.rejectLatest('notification-capacity');
+    await vi.waitFor(() => expect(onDiagnostic).toHaveBeenCalledOnce());
+    value.notify({ producer: 'p', title: 'closing' });
+    await waitForMessages(next, 3);
+    const goodbye = value.goodbye();
+    next.rejectLatest('notification-capacity');
+    await waitForMessages(next, 4);
+    next.acknowledgeLatest();
+    await goodbye;
+    expect(onDiagnostic).toHaveBeenCalledOnce();
+  });
+
+  it.each(['rule-a', 'rule-b'])(
+    'takes automation provenance from the source environment %s',
+    async (rule) => {
+      const socket = new MockSocket();
+      const value = client(createStatusStore(), socket, {
+        env: {
+          CMUX_AUTOMATION_RULE_ID: rule,
+          CMUX_AUTOMATION_CHAIN: JSON.stringify(['parent', rule]),
+          CMUX_SOCKET_PASSWORD: 'synthetic-not-public',
+        },
+      });
+      value.notify({ producer: 'p', title: 'T' });
+      await waitForMessages(socket, 2);
+      expect(socket.messages[1]).toMatchObject({
+        automationOrigin: { rule_id: rule, chain: ['parent', rule] },
+      });
+      expect(JSON.stringify(socket.messages)).not.toContain('synthetic-not-public');
+      await value.goodbye();
+    },
+  );
   it('discards startup requests when delivery is unavailable instead of carrying them into recovery', async () => {
     vi.useFakeTimers();
     let available = false;
@@ -369,12 +535,15 @@ describe('notification admission pump', () => {
     await waitForMessages(socket, 2);
     socket.rejectLatest('notification-capacity');
     await waitForMessages(socket, 3);
-    expect(onDiagnostic).toHaveBeenCalledExactlyOnceWith({
-      event: 'pi-cmux-junction:notify',
-      producer: 'p',
-      field: '$',
-      reason: 'notification-capacity',
-    });
+    expect(onDiagnostic).toHaveBeenCalledExactlyOnceWith(
+      {
+        event: 'pi-cmux-junction:notify',
+        producer: 'p',
+        field: '$',
+        reason: 'notification-capacity',
+      },
+      'session-a',
+    );
     expect(socket.messages[2]).toMatchObject({
       kind: 'notify',
       revision: 2,

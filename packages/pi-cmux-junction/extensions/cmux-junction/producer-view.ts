@@ -2,12 +2,12 @@ import type { StatusEntry, NotificationEffects } from './events.js';
 import {
   normalizePublicStatusSnapshot,
   normalizePublicNotificationRequest,
+  MAX_PRESENTATION_PRODUCERS,
+  MAX_PRESENTATION_STATUSES,
 } from './presentation-protocol.mjs';
 
 export const STATUS_EVENT = 'pi-cmux-junction:status' as const;
 export const NOTIFY_EVENT = 'pi-cmux-junction:notify' as const;
-export const MAX_LOCAL_PRODUCERS = 64;
-export const MAX_LOCAL_STATUSES = 512;
 
 export interface NormalizedStatusSnapshot {
   readonly producer: string;
@@ -95,7 +95,10 @@ export function createStatusStore(): StatusStore {
         publish();
         return { accepted: true, action: 'withdrawn' };
       }
-      if (entries.size + (previous ? 0 : 1) > MAX_LOCAL_PRODUCERS || count > MAX_LOCAL_STATUSES) {
+      if (
+        entries.size + (previous ? 0 : 1) > MAX_PRESENTATION_PRODUCERS ||
+        count > MAX_PRESENTATION_STATUSES
+      ) {
         return { accepted: false, field: '$', reason: 'capacity' };
       }
       const json = JSON.stringify(next);
