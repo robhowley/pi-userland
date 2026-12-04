@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import * as notices from '../extensions/remembrancer/capture-notices.js';
 import { captureJob, runtime } from './fixtures/capture-job.js';
@@ -40,6 +40,9 @@ import {
 } from '../extensions/remembrancer/capture-notices.js';
 import { runCaptureWorker } from '../extensions/remembrancer/capture-worker.js';
 
+// Lazy source transforms are shared only within this file invocation.
+const typescriptCache = mkdtempSync(join(tmpdir(), 'capture-jobs-typescript-'));
+afterAll(() => rmSync(typescriptCache, { recursive: true, force: true }));
 const dirs: string[] = [];
 const stores: CheckpointStore[] = [];
 const owners: CaptureWorkerOwnership[] = [];
@@ -739,13 +742,17 @@ function publishInChild(input: HandoffInput, acceptedAt = '2020-01-01T00:00:00.0
   return spawnSync(
     process.execPath,
     [
-      '--loader',
-      fileURLToPath(new URL('./fixtures/typescript-loader.mjs', import.meta.url)),
+      '--import',
+      fileURLToPath(new URL('./fixtures/typescript-register.mjs', import.meta.url)),
       fileURLToPath(new URL('./fixtures/capture-publication-child.mjs', import.meta.url)),
       JSON.stringify(input),
       acceptedAt,
     ],
-    { encoding: 'utf8', env: { NODE_NO_WARNINGS: '1' }, timeout: 8000 },
+    {
+      encoding: 'utf8',
+      env: { NODE_NO_WARNINGS: '1', PI_REMEMBRANCER_TEST_TS_CACHE: typescriptCache },
+      timeout: 8000,
+    },
   );
 }
 
@@ -993,8 +1000,8 @@ async function stoppedChild(f: Awaited<ReturnType<typeof fixture>>, point: strin
   const child = spawn(
     process.execPath,
     [
-      '--loader',
-      fileURLToPath(new URL('./fixtures/typescript-loader.mjs', import.meta.url)),
+      '--import',
+      fileURLToPath(new URL('./fixtures/typescript-register.mjs', import.meta.url)),
       fileURLToPath(new URL('./fixtures/capture-jobs-child.mjs', import.meta.url)),
       f.path,
       f.handoff.ready,
@@ -1014,6 +1021,7 @@ async function stoppedChild(f: Awaited<ReturnType<typeof fixture>>, point: strin
         TASKDATA: join(home, 'tasks'),
         TMPDIR: join(home, 'tmp'),
         NODE_NO_WARNINGS: '1',
+        PI_REMEMBRANCER_TEST_TS_CACHE: typescriptCache,
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     },

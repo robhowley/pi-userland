@@ -174,6 +174,9 @@ it.each(['pending', 'edited', 'conflict-marked'] as const)(
   'keeps raw bytes, revision, timestamps and notices through 100 identical %s capture saves',
   (kind) => {
     const f = fixture();
+    // WAL avoids recreating the rollback journal; FULL keeps each commit durable.
+    f.sql.exec('PRAGMA journal_mode = WAL');
+    expect(f.sql.prepare('PRAGMA synchronous').get()!['synchronous']).toBe(2);
     const conflict = 'New evidence conflicts with an edited draft. Review both before applying.';
     const draft: ProposalDraft = {
       change: {
@@ -526,6 +529,9 @@ it('repairs existing duplicates plus one novel passage with one new entry and re
 
 it('retains many distinct passages with linear persisted growth and no snapshots', () => {
   const f = fixture();
+  // WAL avoids recreating the rollback journal; FULL keeps each commit durable.
+  f.sql.exec('PRAGMA journal_mode = WAL');
+  expect(f.sql.prepare('PRAGMA synchronous').get()!['synchronous']).toBe(2);
   writeFileSync(
     f.file,
     [

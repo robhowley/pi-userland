@@ -39,6 +39,9 @@
     "directory": "packages/pi-structured-return"
   },
   "homepage": "https://github.com/robhowley/pi-userland/tree/main/packages/pi-structured-return",
+  "ci": {
+    "testJob": "structured-return-native"
+  },
   "scripts": {
     "lint": "eslint extensions/",
     "format:check": "prettier --check extensions/",

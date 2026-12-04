@@ -44,6 +44,9 @@
     "directory": "packages/pi-remembrancer"
   },
   "homepage": "https://github.com/robhowley/pi-userland/blob/main/packages/pi-remembrancer/README.md",
+  "ci": {
+    "testJob": "remembrancer-native"
+  },
   "scripts": {
     "lint": "eslint extensions/ __tests__/",
     "format:check": "prettier --check extensions/ __tests__/",

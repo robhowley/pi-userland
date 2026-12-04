@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   mkdirSync,
@@ -11,6 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { URL } from 'node:url';
 import { assembleNativeArtifacts, command, planRecovery } from './recover-release.mjs';
 
 function fixture(t) {
@@ -97,12 +99,16 @@ test('Junction recovery refuses missing artifacts and validates the replaced bin
   );
 });
 
-test('CI selects each native matrix only for its own package', () => {
+test('CI selects each native matrix only for its declared package', () => {
   const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const changes = workflow.match(/^  changes:\n[\s\S]*?(?=^  junction-native:)/m)[0];
-  const filters = [
+  const result = spawnSync(process.execPath, ['scripts/test-packages.mjs', '--ci-filters'], {
+    cwd: new URL('..', import.meta.url),
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const filters = JSON.parse(result.stdout);
+  for (const [component, job, examples] of [
     [
-      'native',
       'pi-structured-return',
       'structured-return-native',
       [
@@ -113,7 +119,6 @@ test('CI selects each native matrix only for its own package', () => {
       ],
     ],
     [
-      'remembrancer',
       'pi-remembrancer',
       'remembrancer-native',
       [
@@ -124,7 +129,6 @@ test('CI selects each native matrix only for its own package', () => {
       ],
     ],
     [
-      'junction',
       'pi-cmux-junction',
       'junction-native',
       [
@@ -134,17 +138,11 @@ test('CI selects each native matrix only for its own package', () => {
         '__tests__/native-coordinator.test.ts',
       ],
     ],
-  ];
-  for (const [output, component, job, examples] of filters) {
-    assert.ok(changes.includes(`${output}: \${{ steps.paths.outputs.${output} }}`));
-    const filter = changes.match(
-      new RegExp(`^            ${output}:\\n((?:              - '[^']+'\\n)+)`, 'm'),
-    )[1];
-    const patterns = [...filter.matchAll(/^              - '([^']+)'/gm)].map((match) => match[1]);
-    const packagePath = `packages/${component}`;
+  ]) {
+    const patterns = filters[job];
     for (const [files, expected] of [
       ...['package.json', 'scripts/build-native.mjs', ...examples].map((file) => [
-        [`${packagePath}/${file}`],
+        [`packages/${component}/${file}`],
         true,
       ]),
       ...[
@@ -159,50 +157,36 @@ test('CI selects each native matrix only for its own package', () => {
         '.github/workflows/remembrancer-native.yml',
         '.github/workflows/pr-title-check.yml',
         'packages/pi-merge-ready/extensions/merge-ready/index.ts',
-        ...filters
-          .filter(([, other]) => other !== component)
-          .map(([, other]) => `packages/${other}/package.json`),
+        ...['pi-structured-return', 'pi-remembrancer', 'pi-cmux-junction']
+          .filter((other) => other !== component)
+          .map((other) => `packages/${other}/package.json`),
       ].map((file) => [[file], false]),
       [['packages/pi-merge-ready/extensions/merge-ready/index.ts', 'pnpm-lock.yaml'], false],
     ]) {
       assert.equal(
         files.some((file) => patterns.some((pattern) => path.matchesGlob(file, pattern))),
         expected,
-        `${output}: ${files.join(', ')}`,
+        `${job}: ${files.join(', ')}`,
       );
     }
-    assert.deepEqual(patterns, [`${packagePath}/**`]);
+    assert.deepEqual(patterns, [`packages/${component}/**`]);
     const invocation = workflow.match(new RegExp(`^  ${job}:\\n[\\s\\S]*?(?=^  [a-z-]+:)`, 'm'))[0];
-    assert.ok(invocation.includes(`needs: changes\n    if: needs.changes.outputs.${output} == 'true'`));
+    assert.ok(
+      invocation.includes(
+        `needs: changes\n    if: contains(fromJSON(needs.changes.outputs.test-plan).jobs, '${job}')`,
+      ),
+    );
     assert.ok(invocation.includes(`uses: ./.github/workflows/${job}.yml`));
+    assert.match(workflow, new RegExp(`needs: \\[changes, [^\\n]*${job}`));
   }
 });
 
-test('CI accepts intentionally skipped matrices but fails any selected matrix without success', () => {
+test('CI always passes dependency results to the package test gate', () => {
   const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const guard = workflow.match(
-    /- name: Require native target checks\n        if: (.*)\n        run: exit 1/,
-  )[1];
-  const fails = new Function('needs', `return ${guard.replace(/needs\.([\w-]+)/g, 'needs["$1"]')}`);
-  for (const native of [false, true]) {
-    for (const junction of [false, true]) {
-      for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
-        const needs = {
-          changes: {
-            result: 'success',
-            outputs: { native: String(native), junction: String(junction) },
-          },
-          'structured-return-native': { result: native ? 'success' : 'skipped' },
-          'junction-native': { result: junction ? result : 'skipped' },
-        };
-        assert.equal(fails(needs), junction && result !== 'success');
-        needs['structured-return-native'].result = 'failure';
-        assert.equal(fails(needs), native || (junction && result !== 'success'));
-        needs.changes.result = 'failure';
-        assert.equal(fails(needs), true);
-      }
-    }
-  }
+  const tests = workflow.match(/^ {2}package-tests:\n[\s\S]*/m)[0];
+  assert.match(tests, /if: always\(\)/);
+  assert.ok(tests.includes('TEST_PACKAGE_NEEDS: ${{ toJSON(needs) }}'));
+  assert.match(tests, /run: node scripts\/test-packages\.mjs --ci/);
 });
 
 test('normal release and recovery transfer verified Junction artifacts', () => {
@@ -215,7 +199,10 @@ test('normal release and recovery transfer verified Junction artifacts', () => {
     ['recover-junction', 'recover-select', 'junction-recovery'],
   ]) {
     const invocation = workflow.match(new RegExp(`^  ${job}:\\n[\\s\\S]*?(?=^  [a-z-]+:)`, 'm'))[0];
-    assert.equal(invocation.match(/^    if: (.*)$/m)[1], `needs.${selection}.outputs.junction_ref != ''`);
+    assert.equal(
+      invocation.match(/^ {4}if: (.*)$/m)[1],
+      `needs.${selection}.outputs.junction_ref != ''`,
+    );
     assert.match(invocation, /uses: \.\/\.github\/workflows\/junction-native\.yml/);
     assert.ok(invocation.includes(`ref: \${{ needs.${selection}.outputs.junction_ref }}`));
     assert.ok(invocation.includes(`artifact-prefix: ${prefix}`));
