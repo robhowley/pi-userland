@@ -115,7 +115,34 @@ function emptyRequiredCheckPolicyPayload() {
   return value;
 }
 
+function conflictingEmptyPolicyPayload(baseRefName = 'main') {
+  const value = emptyRequiredCheckPolicyPayload();
+  const pr = value.data.repository.pullRequest;
+  pr.headRefName = 'feature';
+  pr.baseRefName = baseRefName;
+  pr.baseRef.name = baseRefName;
+  // The current base target need not equal the PR's recorded base OID.
+  pr.baseRef.target.oid = 'd'.repeat(40);
+  object(pr)['potentialMergeCommit'] = null;
+  return value;
+}
+
 describe('GitHub required-check raw-name absence', () => {
+  it.each(['main', 'parent-feature'])(
+    'proves empty policy on %s without a test-merge commit or reports',
+    async (baseRefName) => {
+      for (const nodes of [null, [rawCheck('optional')]]) {
+        const value = conflictingEmptyPolicyPayload(baseRefName);
+        value.data.repository.pullRequest.commits.nodes = [{ commit: commit(HEAD, nodes) }];
+        const { result } = await collect([response(value)], {
+          headRefName: 'feature',
+          baseRefName,
+        });
+        expect(result).toEqual({ kind: 'known', requirements: [], missing: [] });
+      }
+    },
+  );
+
   it.each([null, []])(
     'proves the four historical ruleset names missing with rollups %j in one response',
     async (nodes) => {
@@ -140,6 +167,216 @@ describe('GitHub required-check raw-name absence', () => {
       expect(exec.mock.calls[0]?.[2]).toMatchObject({ cwd: '/repo', timeout: expect.any(Number) });
     },
   );
+
+  it.each([false, true])(
+    'finishes policy pages before deciding whether reports are needed (later checks: %s)',
+    async (laterChecks) => {
+      const first = conflictingEmptyPolicyPayload();
+      first.data.repository.pullRequest.baseRef.rules = connection(
+        [{ id: 'other-rule', type: 'PULL_REQUEST' }],
+        true,
+        2,
+        'rules-next',
+      );
+      // Reports are deliberately unavailable. Empty policy must not inspect them.
+      object(first.data.repository.pullRequest.commits.nodes[0])['commit'] = { oid: HEAD };
+      const second = conflictingEmptyPolicyPayload();
+      second.data.repository.pullRequest.baseRef.rules = connection(
+        laterChecks ? [rule(['later-check'])] : [{ id: 'last-rule', type: 'CREATION' }],
+        false,
+        2,
+        'rules-end',
+      );
+      object(second.data.repository.pullRequest.commits.nodes[0])['commit'] = { oid: HEAD };
+      const { result, exec } = await collect([response(first), response(second)], {
+        headRefName: 'feature',
+      });
+      if (laterChecks) {
+        expect(result).toMatchObject({
+          kind: 'unknown',
+          message: expect.stringContaining('test-merge commit is unavailable'),
+        });
+      } else expect(result).toEqual({ kind: 'known', requirements: [], missing: [] });
+      expect(exec).toHaveBeenCalledTimes(2);
+      expect(exec.mock.calls[1]?.[1]).toContain('rulesAfter=rules-next');
+    },
+  );
+
+  it.each([
+    [
+      'missing PR id',
+      (pr) => {
+        pr['id'] = '';
+      },
+    ],
+    [
+      'wrong PR number',
+      (pr) => {
+        pr['number'] = 43;
+      },
+    ],
+    [
+      'closed PR',
+      (pr) => {
+        pr['state'] = 'CLOSED';
+      },
+    ],
+    [
+      'wrong head OID',
+      (pr) => {
+        pr['headRefOid'] = BASE;
+      },
+    ],
+    [
+      'wrong head branch',
+      (pr) => {
+        pr['headRefName'] = 'other';
+      },
+    ],
+    [
+      'wrong base branch',
+      (pr) => {
+        pr['baseRefName'] = 'other';
+      },
+    ],
+    [
+      'invalid base OID',
+      (pr) => {
+        pr['baseRefOid'] = 'bad';
+      },
+    ],
+    [
+      'mismatched head commit',
+      (pr) => {
+        pr['commits'] = { nodes: [{ commit: commit(BASE) }] };
+      },
+    ],
+    [
+      'missing base ref',
+      (pr) => {
+        pr['baseRef'] = null;
+      },
+    ],
+    [
+      'missing base ref id',
+      (pr) => {
+        object(pr['baseRef'])['id'] = '';
+      },
+    ],
+    [
+      'wrong base ref name',
+      (pr) => {
+        object(pr['baseRef'])['name'] = 'other';
+      },
+    ],
+    [
+      'invalid base target',
+      (pr) => {
+        object(pr['baseRef'])['target'] = { oid: 'bad' };
+      },
+    ],
+    [
+      'inaccessible classic policy',
+      (pr) => {
+        delete object(pr['baseRef'])['branchProtectionRule'];
+      },
+    ],
+    [
+      'inaccessible rules',
+      (pr) => {
+        delete object(pr['baseRef'])['rules'];
+      },
+    ],
+    [
+      'incomplete rules',
+      (pr) => {
+        object(pr['baseRef'])['rules'] = connection([], false, 1);
+      },
+    ],
+    [
+      'invalid merge identity',
+      (pr) => {
+        pr['potentialMergeCommit'] = { oid: 'bad' };
+      },
+    ],
+  ] satisfies [string, (pr: Record<string, unknown>) => void][])(
+    'does not prove empty policy with %s',
+    async (_name, corrupt) => {
+      const value = conflictingEmptyPolicyPayload();
+      corrupt(value.data.repository.pullRequest);
+      const { result } = await collect([response(value)], { headRefName: 'feature' });
+      expect(result.kind).toBe('unknown');
+      expect(result).not.toHaveProperty('missing');
+    },
+  );
+
+  it.each([
+    'id',
+    'headRefOid',
+    'baseRefOid',
+    'base target',
+    'base ref id',
+    'merge',
+    'changed merge',
+    'classic',
+  ])('rejects changed %s while collecting otherwise empty policy', async (change) => {
+    const first = conflictingEmptyPolicyPayload();
+    const second = conflictingEmptyPolicyPayload();
+    first.data.repository.pullRequest.baseRef.rules = connection(
+      [{ id: 'first-rule', type: 'PULL_REQUEST' }],
+      true,
+      2,
+      'next',
+    );
+    second.data.repository.pullRequest.baseRef.rules = connection(
+      [{ id: 'last-rule', type: 'CREATION' }],
+      false,
+      2,
+      'end',
+    );
+    const pr = second.data.repository.pullRequest;
+    if (change === 'id') pr.id = 'another-pr';
+    if (change === 'headRefOid') {
+      pr.headRefOid = MERGE;
+      pr.commits.nodes = [{ commit: commit(MERGE) }];
+    }
+    if (change === 'baseRefOid') pr.baseRefOid = MERGE;
+    if (change === 'base target') pr.baseRef.target.oid = MERGE;
+    if (change === 'base ref id') pr.baseRef.id = 'another-ref';
+    if (change === 'merge') object(pr)['potentialMergeCommit'] = commit(MERGE);
+    if (change === 'changed merge') {
+      object(first.data.repository.pullRequest)['potentialMergeCommit'] = commit(MERGE);
+      object(pr)['potentialMergeCommit'] = commit(BASE);
+    }
+    if (change === 'classic')
+      object(pr.baseRef)['branchProtectionRule'] = {
+        requiresStatusChecks: false,
+        requiredStatusChecks: null,
+      };
+    const { result } = await collect([response(first), response(second)], {
+      headRefName: 'feature',
+    });
+    expect(result).toMatchObject({
+      kind: 'unknown',
+      message: expect.stringContaining('identity'),
+    });
+  });
+
+  it('keeps GraphQL errors conservative even with otherwise complete empty policy', async () => {
+    const { result } = await collect(
+      [
+        response({
+          ...conflictingEmptyPolicyPayload(),
+          errors: [{ message: 'Forbidden' }],
+        }),
+      ],
+      { headRefName: 'feature' },
+    );
+    expect(result).toMatchObject({
+      kind: 'unknown',
+      message: expect.stringContaining('GraphQL returned errors'),
+    });
+  });
 
   it('accepts complete empty applicable policy but preserves classic and ruleset app bindings', async () => {
     const empty = await collect([response(emptyRequiredCheckPolicyPayload())]);
@@ -267,7 +504,16 @@ describe('GitHub required-check raw-name absence', () => {
           ),
         },
       };
-      const { result, exec } = await collect([response(first), response(second)]);
+      // Reports are collected only after all policy pages have been read.
+      const policyComplete = payload({
+        ...first.data.repository.pullRequest,
+        baseRef: second.data.repository.pullRequest.baseRef,
+      });
+      const { result, exec } = await collect([
+        response(first),
+        response(policyComplete),
+        response(second),
+      ]);
       expect(result).toMatchObject({
         kind: 'known',
         requirements: [{ name: 'package-tests' }, { name: 'later-report' }, { name: 'missing' }],
@@ -275,8 +521,10 @@ describe('GitHub required-check raw-name absence', () => {
       });
       if (result.kind === 'known')
         expect(result.missing.map(({ name }) => name)).not.toContain('later-report');
-      expect(exec).toHaveBeenCalledTimes(2);
-      expect(exec.mock.calls[1]?.[1]).toEqual(
+      expect(exec).toHaveBeenCalledTimes(3);
+      expect(exec.mock.calls[1]?.[1]).toContain('rulesAfter=rule-cursor');
+      expect(exec.mock.calls[1]?.[1].join(' ')).not.toMatch(/(?:head|merge)After=/);
+      expect(exec.mock.calls[2]?.[1]).toEqual(
         expect.arrayContaining([
           'headAfter=head-cursor',
           'mergeAfter=merge-cursor',
@@ -388,12 +636,81 @@ describe('GitHub required-check raw-name absence', () => {
       if (change === 'count') second.data.repository.pullRequest.baseRef.rules.totalCount = 3;
       if (change === 'duplicate')
         second.data.repository.pullRequest.baseRef.rules.nodes = [rule(['package-tests'])];
-      if (change === 'completed connection')
-        second.data.repository.pullRequest.commits.nodes = [
-          { commit: commit(HEAD, [rawCheck('package-tests')]) },
+      if (change === 'completed connection') {
+        first.data.repository.pullRequest.commits.nodes = [
+          {
+            commit: {
+              oid: HEAD,
+              statusCheckRollup: {
+                contexts: connection([rawCheck('package-tests')], true, 3, 'head-next'),
+              },
+            },
+          },
         ];
-      const { result } = await collect([response(first), response(second)]);
+        first.data.repository.pullRequest.potentialMergeCommit = {
+          oid: MERGE,
+          statusCheckRollup: {
+            contexts: connection([rawCheck('optional')], true, 2, 'merge-next'),
+          },
+        };
+        second.data.repository.pullRequest.potentialMergeCommit = {
+          oid: MERGE,
+          statusCheckRollup: {
+            contexts: connection([rawCheck('other')], false, 2, 'merge-end'),
+          },
+        };
+        second.data.repository.pullRequest.commits.nodes = [
+          {
+            commit: {
+              oid: HEAD,
+              statusCheckRollup: {
+                contexts: connection([rawCheck('head-other')], true, 3, 'head-last'),
+              },
+            },
+          },
+        ];
+      }
+      const policyComplete = payload({
+        ...first.data.repository.pullRequest,
+        baseRef: second.data.repository.pullRequest.baseRef,
+      });
+      if (change === 'identity')
+        policyComplete.data.repository.pullRequest.potentialMergeCommit =
+          second.data.repository.pullRequest.potentialMergeCommit;
+      const responses = [response(first), response(policyComplete), response(second)];
+      if (change === 'completed connection') {
+        // Keep collecting head pages after the merge connection has completed.
+        responses.push(
+          response(
+            payload({
+              ...second.data.repository.pullRequest,
+              commits: {
+                nodes: [
+                  {
+                    commit: {
+                      oid: HEAD,
+                      statusCheckRollup: {
+                        contexts: connection([rawCheck('head-last')], false, 3, 'head-end'),
+                      },
+                    },
+                  },
+                ],
+              },
+              potentialMergeCommit: commit(MERGE, [rawCheck('changed')]),
+            }),
+          ),
+        );
+      }
+      const { result, exec } = await collect(responses);
       expect(result.kind).toBe('unknown');
+      if (change === 'completed connection') {
+        expect(exec).toHaveBeenCalledTimes(4);
+        expect(result).toEqual({
+          kind: 'unknown',
+          message:
+            'GitHub required-check absence is unknown: completed connection changed across pages',
+        });
+      }
     },
   );
 
@@ -503,6 +820,36 @@ async function providerFixture(
 }
 
 describe('GitHub collector to merge-ready status', () => {
+  it.each(['main', 'parent-feature'])(
+    'keeps conflicts as the only blocker with empty policy on %s and no test-merge commit',
+    async (baseRefName) => {
+      for (const requiredResult of [
+        {
+          stdout: '',
+          stderr: "no required checks reported on the 'feature' branch\n",
+          exitCode: 1,
+        },
+        { stdout: '[]', exitCode: 0 },
+      ]) {
+        const { result, status } = await providerFixture({
+          requiredResult,
+          evidence: conflictingEmptyPolicyPayload(baseRefName),
+          prOverrides: {
+            headRefName: 'feature',
+            baseRefName,
+            mergeable: 'CONFLICTING',
+            mergeStateStatus: 'DIRTY',
+          },
+        });
+        expect(result.signals.checks).toBe('passing');
+        expect(result.issues).toBeUndefined();
+        expect(status.state).toBe('blocked');
+        expect(status.summary).toBe('Merge conflicts detected');
+        expect(status.openItems.map((item) => item.id)).toEqual(['merge_conflicts']);
+      }
+    },
+  );
+
   it.each([
     { stdout: '', stderr: "no checks reported on the 'feat/merge-ready' branch\n", exitCode: 1 },
     {
@@ -581,11 +928,15 @@ describe('GitHub collector to merge-ready status', () => {
     expect(result.issues).toBeUndefined();
   });
 
-  it('keeps optional failures nonrequired and preserves optional-running fallback', async () => {
-    for (const conclusion of ['FAILURE', null]) {
-      const { result } = await providerFixture({
-        evidence: emptyRequiredCheckPolicyPayload(),
-        prOverrides: { mergeStateStatus: 'CLEAN' },
+  it('keeps optional failures nonrequired and preserves optional-running fallback without a test-merge commit', async () => {
+    for (const conclusion of ['FAILURE', 'ACTION_REQUIRED', null]) {
+      const { result, status } = await providerFixture({
+        evidence: conflictingEmptyPolicyPayload(),
+        prOverrides: {
+          headRefName: 'feature',
+          mergeable: 'CONFLICTING',
+          mergeStateStatus: 'DIRTY',
+        },
         rollup: [
           {
             __typename: 'CheckRun',
@@ -598,6 +949,10 @@ describe('GitHub collector to merge-ready status', () => {
       });
       expect(result.signals.checks).toBe(conclusion ? 'passing' : 'running');
       expect(result.issues).toBeUndefined();
+      expect(status.state).toBe('blocked');
+      expect(status.openItems.map((item) => item.id)).toEqual(
+        conclusion ? ['merge_conflicts'] : ['merge_conflicts', 'ci_running'],
+      );
     }
   });
 

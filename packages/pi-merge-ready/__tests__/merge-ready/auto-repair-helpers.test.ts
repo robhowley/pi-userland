@@ -9,6 +9,10 @@ import {
   type MergeReadyTarget,
   type MergeReadySignals,
 } from '../../extensions/merge-ready/index.js';
+import {
+  EMPTY_POLICY_REQUIRED_RESULTS,
+  readEmptyPolicyConflict,
+} from './empty-policy-conflict-fixture.js';
 const GENERATED_AT = '2026-06-05T00:00:00.000Z';
 
 const OPEN_PR: MergeReadyPullRequest = {
@@ -74,6 +78,21 @@ function buildStatus(
 
 describe('merge-ready auto repair safety helpers', () => {
   describe('classifyMergeReadyAutoStatus', () => {
+    it.each(EMPTY_POLICY_REQUIRED_RESULTS)(
+      'repairs only conflicts from real empty-policy collection (required CLI exit $exitCode)',
+      async (requiredResult) => {
+        const { result, status } = await readEmptyPolicyConflict(requiredResult);
+        const classification = classifyMergeReadyAutoStatus(status);
+        expect(classification.actionability).toBe('repair');
+        expect(classification.repairItems.map((item) => item.id)).toEqual(['merge_conflicts']);
+        expect(result.signals?.checks).toBe('passing');
+        expect(result.issues).toBeUndefined();
+        expect(status.state).toBe('blocked');
+        expect(status.summary).toBe('Merge conflicts detected');
+        expect(status.openItems.map((item) => item.id)).toEqual(['merge_conflicts']);
+      },
+    );
+
     it.each([
       {
         name: 'waits while ready with no open items',
