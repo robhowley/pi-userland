@@ -124,7 +124,8 @@ export async function fetchGitHubRequiredCheckAbsence(
         'invalid head commit',
       );
       const headCommit = record(record(commits['nodes'][0])['commit']);
-      const mergeCommit = record(pr['potentialMergeCommit']);
+      const mergeCommit =
+        pr['potentialMergeCommit'] === null ? null : record(pr['potentialMergeCommit']);
       requireShape(
         nonBlank(pr['id']) &&
           pr['number'] === options.number &&
@@ -134,7 +135,7 @@ export async function fetchGitHubRequiredCheckAbsence(
           pr['baseRefName'] === options.baseRefName &&
           isOid(pr['baseRefOid']) &&
           headCommit['oid'] === pr['headRefOid'] &&
-          isOid(mergeCommit['oid']) &&
+          (mergeCommit === null || isOid(mergeCommit['oid'])) &&
           nonBlank(base['id']) &&
           base['name'] === pr['baseRefName'] &&
           isOid(target['oid']),
@@ -149,7 +150,7 @@ export async function fetchGitHubRequiredCheckAbsence(
         pr['baseRefName'],
         base['id'],
         target['oid'],
-        mergeCommit['oid'],
+        mergeCommit?.['oid'] ?? null,
         base['branchProtectionRule'],
       ]);
       requireShape(
@@ -158,12 +159,17 @@ export async function fetchGitHubRequiredCheckAbsence(
       );
       identity = currentIdentity;
       classic = readClassicRequirements(base['branchProtectionRule']);
-      readCommitPage(headCommit, head);
-      readCommitPage(mergeCommit, merge);
       readPage(base['rules'], rules);
-      if (!head.done || !merge.done || !rules.done) continue;
+      if (!rules.done) continue;
 
       const requirements = [...classic, ...readRuleRequirements(rules.nodes)];
+      // Empty policy needs no reports, even when conflicts prevent a test-merge commit.
+      if (requirements.length === 0) return { kind: 'known', requirements: [], missing: [] };
+
+      requireShape(mergeCommit !== null, 'test-merge commit is unavailable');
+      readCommitPage(headCommit, head);
+      readCommitPage(mergeCommit, merge);
+      if (!head.done || !merge.done) continue;
       const names = new Set([...readNames(head.nodes), ...readNames(merge.nodes)]);
       return {
         kind: 'known',

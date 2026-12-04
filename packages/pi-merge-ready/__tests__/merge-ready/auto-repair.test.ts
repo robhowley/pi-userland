@@ -16,6 +16,11 @@ import {
   type MergeReadyCommandRegistration,
 } from '../../extensions/merge-ready/index.js';
 
+import {
+  EMPTY_POLICY_REQUIRED_RESULTS,
+  readEmptyPolicyConflict,
+} from './empty-policy-conflict-fixture.js';
+
 const publisher = vi.hoisted(() => ({
   enqueue: vi.fn(),
   observeAttention: vi.fn(),
@@ -77,7 +82,7 @@ const drain = async () => {
   for (let n = 0; n < 40; n++) await Promise.resolve();
 };
 
-function runtime() {
+function runtime(urlStatus?: MergeReadyStatus) {
   const handlers = new Map<
     string,
     Array<(event: unknown, ctx: MergeReadyStatusBarContext) => unknown>
@@ -155,10 +160,11 @@ function runtime() {
   registerMergeReadyStatusBar(api, { getStatus, loadConfig });
   registerMergeReadyCommand(api, {
     getStatus,
-    createUrlStatusReader: () => async () => ({
-      ...ready(),
-      target: { mode: 'url', owner: 'team', repo: 'repo', url: pr.url, prNumber: 64 },
-    }),
+    createUrlStatusReader: () => async () =>
+      urlStatus ?? {
+        ...ready(),
+        target: { mode: 'url', owner: 'team', repo: 'repo', url: pr.url, prNumber: 64 },
+      },
   });
   const event = async (name: string, value: unknown = {}) => {
     for (const handler of handlers.get(name) ?? []) await handler(value, ctx);
@@ -233,6 +239,48 @@ afterEach(() => {
 });
 
 describe('auto repair through the existing poller', () => {
+  it.each(EMPTY_POLICY_REQUIRED_RESULTS)(
+    'dispatches once for collected empty-policy conflicts without clearing them (required CLI exit $exitCode)',
+    async (requiredResult) => {
+      const { status } = await readEmptyPolicyConflict(requiredResult);
+      const r = runtime();
+      await r.event('session_start');
+      r.status(status);
+      await r.toggle();
+      await r.poll();
+      await r.poll();
+      expect(r.sendUserMessage).toHaveBeenCalledTimes(1);
+      expect(r.sendUserMessage.mock.calls[0]?.[0]).toContain('merge_conflicts');
+      expect(r.text()).toContain('Repairing · Conflicts');
+      expect(status.state).toBe('blocked');
+      expect(status.openItems.map((item) => item.id)).toEqual(['merge_conflicts']);
+      await r.start();
+      await r.settle();
+      await r.toggle();
+      await r.poll();
+      expect(r.sendUserMessage).toHaveBeenCalledTimes(1);
+      expect(r.text()).not.toContain('Ready');
+      expect(r.text()).not.toContain('Repairing');
+    },
+  );
+
+  it('does not authorize repair from URL-only collected empty-policy conflicts', async () => {
+    const { status } = await readEmptyPolicyConflict(undefined, 'url');
+    const r = runtime(status);
+    await r.event('session_start');
+    await r.toggle();
+    const text = r.text();
+    const publishes = r.emit.mock.calls.length;
+    await r.command(`--url ${status.pr!.url}`);
+    expect(r.emit).toHaveBeenCalledTimes(publishes);
+    expect(r.text()).toBe(text);
+    await r.poll();
+    expect(r.sendUserMessage).not.toHaveBeenCalled();
+    expect(r.text()).toBe(text);
+    expect(status.state).toBe('blocked');
+    expect(status.openItems.map((item) => item.id)).toEqual(['merge_conflicts']);
+  });
+
   it('defaults off, toggles with dim confirmations, and starts an idle blocked poll without any settlement', async () => {
     const r = runtime();
     await r.event('session_start');
