@@ -47,8 +47,8 @@ yolo-seatbelt intercepts bash tool calls and evaluates commands against a set of
 
 ### Git search exclusions
 
-`path.git` ignores supported exclusion arguments by default, including in pipelines
-and command lists (`;`, `&&`, `||`, and newlines):
+`path.git` ignores common Git exclusion patterns by default, including searches
+in pipelines and command lists:
 
 ```sh
 grep -RIn --exclude-dir=.git smoke . | head -100
@@ -57,37 +57,15 @@ find . -type f -not -path './.git/*' | sort
 find . -path './.git' -prune -o -type f -print
 ```
 
-Grep accepts `--exclude-dir=.git` or `--exclude-dir .git`. Ripgrep accepts `-g`
-or `--glob` with `!.git`, `!.git/**`, or `!**/.git/**`. A positive rg glob after
-a recognized Git exclusion retains raw matching, even if another Git exclusion
-follows it. Positive globs before the Git exclusion and additional negative globs
-remain supported.
+This is pattern-based friction reduction, not validated shell exclusion semantics.
+Exclusion-looking text inside quoted search patterns can be mistaken for options;
+option ordering, find expression meaning, and arbitrary shell syntax are not
+validated. An ignored pattern does not prove that a tool avoids traversing `.git`.
+Grouped find prunes and executable search options such as `find -exec` and
+`rg --pre` are not exempted.
 
-Find accepts leading `-path '*/.git' -prune -o` branches and negated
-`-path '*/.git/*'` filters across literal roots, including multiple roots.
-With exactly one root spelled `.`, it also accepts `./.git` prune patterns and
-`./.git/*` negated patterns. Those `./` patterns retain raw matching with other
-root spellings (including `./`) or multiple roots. Bare `.git` and `.git/*`
-patterns and other root-specific patterns are not exempted: find matches its
-emitted paths, not paths normalized relative to each root. Empty roots and find
-expression markers are unsupported as roots. Explicit `.git` roots still block.
-Find's remaining expression supports conjunctions, `-type`, `-name`, `-path`,
-`-maxdepth`, `-mindepth`, and a final `-print` or `-print0`. Prune expressions with
-nonzero `-mindepth` retain raw matching because that global option can prevent
-pruning at the excluded directory; negated path filters still support it.
-
-Only literal arguments and recognized search options qualify. Unknown options,
-redirects, assignments, expansions, quote concatenation, wrappers, executable
-search options (such as `rg --pre` and `find -exec`), and unsupported shell syntax
-retain raw-text matching. A dependency-free scanner validates the whole supported
-command list before masking exclusions; malformed syntax and shell comments also
-retain raw matching. It does not execute commands or expand shell words.
-Excluding search results does not guarantee that a recursive tool never traverses
-the directory.
-
-Direct `.git` references elsewhere still match `path.git`, including reads,
-writes, redirects, search roots, and later commands. Existing severity overrides
-still apply to those references. All other rules inspect the original command.
+Direct `.git` operands, redirects, and later references still match `path.git`.
+Severity overrides still apply. All other rules inspect the original command.
 
 ## Configuration
 
