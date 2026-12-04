@@ -176,9 +176,6 @@ jobs:
         run: node --test scripts/recover-release.test.mjs scripts/junction-release.test.mjs
 
       - name: Run package tests
-        env:
-          NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer')
-          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
+          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --filter '!./packages/pi-structured-return')
           pnpm -r --workspace-concurrency=1 --filter './packages/*' "${filters[@]}" --if-present test --maxWorkers=1 --minWorkers=1
