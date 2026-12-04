@@ -67,10 +67,17 @@ export function validatePinnedReleases(releases, root, run = command) {
       run('git', ['show', `${commit}:${packagePath}/package.json`], root),
     );
     const name = `@robhowley/${component}`;
-    if (metadata.name !== name || metadata.version !== version || metadata.private === true) {
-      throw new Error(`Tag/package mismatch or private package: ${tag}`);
+    if (metadata.name !== name || metadata.version !== version) {
+      throw new Error(`Tag/package mismatch: ${tag}`);
     }
-    const validated = { tag, commit, packagePath, name, version };
+    const validated = {
+      tag,
+      commit,
+      packagePath,
+      name,
+      version,
+      private: metadata.private === true,
+    };
     for (const key of ['packagePath', 'name', 'version']) {
       if (Object.hasOwn(release, key) && release[key] !== validated[key]) {
         throw new Error(`Pinned release ${key} mismatch: ${tag}`);
@@ -102,7 +109,7 @@ export function selectCreatedReleases(outputs, root, run = command) {
       throw new Error(`Release tag does not match reported commit: ${release.tag}`);
     }
   }
-  return releases;
+  return releases.filter((release) => !release.private);
 }
 
 export function assembleNativeArtifacts(packageDirectory, artifacts, run = command) {
@@ -176,7 +183,7 @@ function recoveryStatus({ name, version }, root, run) {
 }
 
 export function planRecovery(input, root, run = command, log = console.log) {
-  const releases = selectReleases(input, root, run);
+  const releases = selectReleases(input, root, run).filter((release) => !release.private);
   const remembrancer = releases.find((r) => r.packagePath === 'packages/pi-remembrancer');
   let remembrancer_ref = '';
   if (remembrancer) {
@@ -240,6 +247,10 @@ export function recover(input, root, run = command, log = console.log) {
   let failed = false;
   for (const release of releases) {
     const { tag, commit, packagePath, name, version } = release;
+    if (release.private) {
+      results.push(`${tag}: skipped (private package)`);
+      continue;
+    }
     let temporary;
     let checkout;
     try {
