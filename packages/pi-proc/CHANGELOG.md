@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.1.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.0.0...pi-proc-v1.1.0) (2026-12-04)
+
+
+### Features
+
+* **pi-proc:** add identity-checked process stop ([#265](https://github.com/robhowley/pi-userland/issues/265)) ([253ed9f](https://github.com/robhowley/pi-userland/commit/253ed9fd1edf90bd87621493bc211ec411781867))
+* **pi-proc:** expand active wait cards with run details ([#279](https://github.com/robhowley/pi-userland/issues/279)) ([c71ed2e](https://github.com/robhowley/pi-userland/commit/c71ed2e63835690534317695a4850414d7bc1c37))
+
+
+### Bug Fixes
+
+* **pi-proc:** load symlinked agent definitions ([#271](https://github.com/robhowley/pi-userland/issues/271)) ([3485c95](https://github.com/robhowley/pi-userland/commit/3485c9539a8ff86429607eb0e51c5f92451658e5))
+* **pi-proc:** suppress stale worker completion turns ([#274](https://github.com/robhowley/pi-userland/issues/274)) ([b70d5dd](https://github.com/robhowley/pi-userland/commit/b70d5dd079e287a2e43485c633464baab242e0b2))
+
+
+### Performance Improvements
+
+* **pi-proc:** reclaim inactive session lock pointers ([#264](https://github.com/robhowley/pi-userland/issues/264)) ([28ad4bd](https://github.com/robhowley/pi-userland/commit/28ad4bd54db92efc494c1cb3a740f3df1b8b1275))
+
 ## [1.0.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v0.1.0...pi-proc-v1.0.0) (2026-12-01)
 
 

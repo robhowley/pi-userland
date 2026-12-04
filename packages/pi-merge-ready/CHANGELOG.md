@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.0.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v0.17.0...pi-merge-ready-v1.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **pi-cmux-junction:** split status and notification events ([#280](https://github.com/robhowley/pi-userland/issues/280))
+* **pi-merge-ready:** replace watch mode with opt-in auto-repair ([#277](https://github.com/robhowley/pi-userland/issues/277))
+
+### Features
+
+* **pi-cmux-junction:** split status and notification events ([#280](https://github.com/robhowley/pi-userland/issues/280)) ([1ff2827](https://github.com/robhowley/pi-userland/commit/1ff2827b85d9709a516aa8c842e1db31a694f048))
+* **pi-merge-ready:** replace watch mode with opt-in auto-repair ([#277](https://github.com/robhowley/pi-userland/issues/277)) ([4918120](https://github.com/robhowley/pi-userland/commit/4918120508980133cc7f76c5cffcce424ac5842b))
+
+
+### Bug Fixes
+
+* **pi-merge-ready:** allow conflict repair with empty check policy ([#282](https://github.com/robhowley/pi-userland/issues/282)) ([9a48bf5](https://github.com/robhowley/pi-userland/commit/9a48bf547c0ff5f1260db5b264181e20ecc919a4))
+* **pi-merge-ready:** report missing required checks ([#275](https://github.com/robhowley/pi-userland/issues/275)) ([40df45c](https://github.com/robhowley/pi-userland/commit/40df45c324198643dc84f61652ce6621ca4b72d0))
+
 ## [0.17.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v0.16.1...pi-merge-ready-v0.17.0) (2026-10-07)
 
 
