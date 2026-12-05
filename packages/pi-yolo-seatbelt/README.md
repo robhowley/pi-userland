@@ -19,11 +19,11 @@ yolo-seatbelt intercepts bash tool calls and evaluates commands against a set of
 
 ### Rule Categories
 
-| Category                 | Rules                | Description            |
+| Category                 | Example command      | Description            |
 |--------------------------|----------------------|------------------------|
-| `rm-rf-root`             | `rm -rf /`           | delete entire filesystem |
+| `rm-rf-root`             | `rm -rf /`           | wipe `/` or a top-level path |
 | `rm-rf-git`              | `rm -rf .git`        | delete repository      |
-| `rm-rf-home`             | `rm -rf ~`           | delete home directory  |
+| `rm-rf-home`             | `rm -rf ~`           | current home directory or contents |
 | `rm-rf`                  | `rm -rf`             | dangerous without path |
 | `find-delete`            | `find ... -delete`   | delete via find        |
 | `chmod-recursive`        | `chmod -R`           | recursive permissions  |

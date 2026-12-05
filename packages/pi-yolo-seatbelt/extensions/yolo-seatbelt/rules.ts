@@ -5,6 +5,24 @@
  * Pattern: type.name (e.g., "rm-rf-root", "sudo", "push-force")
  */
 
+import { homedir } from 'node:os';
+
+// Literal spelling checks only. No shell, cwd, or filesystem interpretation.
+const removalSpan = String.raw`[^\n;&|<>()]*`;
+const removalEnd = '(?=$|[ \\t\\n"\'`;|&<>()])';
+const recursiveFlag = String.raw`(?:-[A-Za-z]*[rR][A-Za-z]*|--recursive)`;
+const forceFlag = String.raw`(?:-[A-Za-z]*f[A-Za-z]*|--force)`;
+const bulkSuffix = String.raw`/*(?:\*+/?)?`;
+const topLevel = String.raw`/(?:[A-Za-z0-9_.-]+)?`;
+const macAliases = String.raw`/private/(?:tmp|var|etc)`;
+const currentHome = homedir().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function removalPattern(target: string): RegExp {
+  const has = (value: string) => `(?=(?:${removalSpan}[ \\t])?${value}${removalEnd})`;
+  const operand = `(?:${target}|'${target}'|"${target}")`;
+  return new RegExp(String.raw`\brm[ \t]+` + has(recursiveFlag) + has(forceFlag) + has(operand));
+}
+
 /** Severity levels for rule enforcement */
 export enum RuleSeverity {
   BLOCK = 'block',
@@ -35,9 +53,12 @@ export const BUILTIN_RULES: RuleDefinition[] = [
   // Data loss rules
   {
     id: 'rm-rf-root',
-    pattern: /\brm\s+-rf\s+\//,
+    pattern: removalPattern(
+      `(?!${currentHome}${bulkSuffix}${removalEnd})(?:${topLevel}|${macAliases})${bulkSuffix}`,
+    ),
     defaultSeverity: RuleSeverity.BLOCK,
-    description: 'rm -rf / would delete the entire filesystem',
+    description:
+      'Recursive forced removal of /, an ASCII immediate-root name, or a known macOS alias',
   },
   {
     id: 'rm-rf-git',
@@ -47,9 +68,9 @@ export const BUILTIN_RULES: RuleDefinition[] = [
   },
   {
     id: 'rm-rf-home',
-    pattern: /\brm\s+-rf\s+~(?=\s|$)/,
+    pattern: removalPattern(`(?:${currentHome}|\\$HOME|\\$\\{HOME\\}|~)${bulkSuffix}`),
     defaultSeverity: RuleSeverity.BLOCK,
-    description: 'rm -rf ~ would delete the home directory',
+    description: 'Recursive forced removal of the current home directory or its contents',
   },
   {
     id: 'rm-rf',

@@ -16,8 +16,8 @@ describe('classify', () => {
       expect(classify('rm -rf ~').decision).toBe(RuleSeverity.BLOCK);
     });
 
-    it('blocks rm -rf /path/to/dir', () => {
-      expect(classify('rm -rf /path/to/dir').decision).toBe(RuleSeverity.BLOCK);
+    it('leaves ordinary absolute paths to rm-rf', () => {
+      expect(classify('rm -rf /path/to/dir').decision).toBe(RuleSeverity.ASK);
     });
   });
 

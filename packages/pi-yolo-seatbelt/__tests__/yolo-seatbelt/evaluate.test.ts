@@ -7,7 +7,9 @@ describe('evaluate', () => {
     it('blocks rm -rf /', () => {
       const result = evaluate('rm -rf /');
       expect(result.decision).toBe(RuleSeverity.BLOCK);
-      expect(result.message).toBe('BLOCK: rm -rf / would delete the entire filesystem');
+      expect(result.message).toBe(
+        'BLOCK: Recursive forced removal of /, an ASCII immediate-root name, or a known macOS alias',
+      );
     });
 
     it('blocks rm -rf .git', () => {
