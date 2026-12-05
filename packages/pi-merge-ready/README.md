@@ -49,9 +49,11 @@ The Pi status bar shows the current branch PR number and its top readiness state
 
 ### cmux
 
+Status pills and notifications require [cmux](https://cmux.com/) **0.65.2 (113) or newer** and **Junction 1.0.0 or newer** active in Pi.
+
 #### status pills
 
-When Pi runs in [cmux](https://cmux.com/), the same current-branch status appears in the workspace sidebar:
+The same current-branch status appears in the workspace sidebar:
 
 <img src="https://raw.githubusercontent.com/robhowley/pi-userland/main/packages/pi-merge-ready/img/cmux-pr-status.png" alt="cmux workspace sidebar showing Pi thinking and PR #173 mergeable with one comment" width="422">
 
@@ -210,7 +212,7 @@ Configure the package in Pi's `settings.json`:
 | `autoCompactRepair`          | `true`  | Compact after confirmed repair recovery; status polling continues. |
 | `cacheTTLSeconds`            | `60`    | Cache the current-branch status bar result for this many seconds.  |
 | `enableStatusBarDiagnostics` | `false` | Write status refresh diagnostics as JSONL.                         |
-| `cmux.enabled`               | `true`  | Show status and notifications when Pi runs in cmux.                |
+| `cmux.enabled`               | `true`  | Send cmux status and notifications through active Junction.        |
 | `repairGuidance`             | `{}`    | Add blocker-specific instructions to repair handoffs.              |
 
 `repairGuidance` accepts only `branch_out_of_date`, `merge_conflicts`, and `ci_failing`. Automatic current-branch repairs combine global and trusted-project guidance.

@@ -1,11 +1,16 @@
-import { accessSync, constants } from 'node:fs';
-import { spawn, type ChildProcess } from 'node:child_process';
 import { SettingsManager } from '@earendil-works/pi-coding-agent';
+import { selectMergeReadyBadgeId } from './status.js';
 import { parseGitHubPullRequestUrl } from './target.js';
 import type { MergeReadyStatus } from './types.js';
 
-const CMUX_STATUS_KEY = 'pi-merge-ready';
-const CMUX_OPERATION_TIMEOUT_MS = 2_000;
+const STATUS_EVENT = 'pi-cmux-junction:status';
+const NOTIFY_EVENT = 'pi-cmux-junction:notify';
+const PRODUCER = 'pi-merge-ready';
+const STATUS_KEY = 'current-branch';
+const MAX_STATUS_BYTES = 1_024;
+// Reject characters URL parsing would silently strip or replace.
+// eslint-disable-next-line no-control-regex
+const URL_CONTROL_PATTERN = /[\u0000-\u001f\u007f-\u009f]/u;
 
 type MergeReadyCmuxSetAction = {
   kind: 'set';
@@ -49,51 +54,65 @@ type MergeReadyNotification = {
 };
 
 type MergeReadyCmuxPublisher = {
-  enqueue: (action: MergeReadyCmuxAction) => void;
+  enqueue: (action: MergeReadyCmuxAction | null) => void;
   observeAttention: (status: MergeReadyStatus) => void;
   observeUnknown: () => void;
   shutdown: () => Promise<void>;
 };
 
-type CmuxChild = Pick<ChildProcess, 'kill' | 'once'>;
-type CmuxSpawn = (
-  command: string,
-  args: readonly string[],
-  options: { env: NodeJS.ProcessEnv; shell: false; stdio: 'ignore' },
-) => CmuxChild;
+export type MergeReadyCmuxEventEmitter = {
+  emit(channel: string, data: unknown): void | Promise<void>;
+};
 
 type CreateMergeReadyCmuxPublisherOptions = {
   cwd: string;
   mode?: string;
   projectTrusted: boolean;
   env?: NodeJS.ProcessEnv;
-  run?: (command: string, args: readonly string[], env: NodeJS.ProcessEnv) => Promise<void>;
+  events?: MergeReadyCmuxEventEmitter;
 };
 
 export function createMergeReadyCmuxAction(
   status: MergeReadyStatus,
   renderedStatus: string,
-): MergeReadyCmuxAction {
+): MergeReadyCmuxAction | null {
+  if (status.target.mode !== 'current_branch') {
+    return null;
+  }
   if (status.openItems.some((item) => item.id === 'no_pull_request')) {
     return { kind: 'clear' };
   }
 
   const linkedStatus = createLinkedCmuxStatus(status, renderedStatus);
   return linkedStatus === null
-    ? { kind: 'set', value: renderedStatus }
+    ? { kind: 'set', value: truncateUtf8(renderedStatus, MAX_STATUS_BYTES) }
     : { kind: 'set', value: linkedStatus, format: 'markdown' };
 }
 
 function createLinkedCmuxStatus(status: MergeReadyStatus, renderedStatus: string): string | null {
   const pr = status.pr;
-  if (!pr) {
+  if (
+    !pr ||
+    selectMergeReadyBadgeId(status) === 'unknown' ||
+    URL_CONTROL_PATTERN.test(pr.url) ||
+    hasLoneSurrogate(pr.url)
+  ) {
     return null;
   }
 
   let destination: string;
   try {
     const url = new URL(pr.url);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    if (
+      (url.protocol !== 'http:' && url.protocol !== 'https:') ||
+      !url.hostname ||
+      url.username ||
+      url.password ||
+      pr.url
+        .slice(pr.url.indexOf('://') + 3)
+        .split(/[/?#]/u)[0]!
+        .includes('@')
+    ) {
       return null;
     }
     destination = url.href.replace(/[\\()]/gu, (character) => `\\${character}`);
@@ -104,7 +123,29 @@ function createLinkedCmuxStatus(status: MergeReadyStatus, renderedStatus: string
   const token = ` #${String(pr.number)} `;
   const replacement = ` [PR #${String(pr.number)}](${destination}) `;
   const linkedStatus = renderedStatus.replace(token, () => replacement);
-  return linkedStatus === renderedStatus ? null : linkedStatus;
+  return linkedStatus === renderedStatus ||
+    Buffer.byteLength(linkedStatus, 'utf8') > MAX_STATUS_BYTES
+    ? null
+    : linkedStatus;
+}
+
+function truncateUtf8(value: string, maximumBytes: number): string {
+  let bytes = 0;
+  let result = '';
+  for (const character of value) {
+    bytes += Buffer.byteLength(character, 'utf8');
+    if (bytes > maximumBytes) break;
+    result += character;
+  }
+  return result;
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (const character of value) {
+    const code = character.codePointAt(0)!;
+    if (code >= 0xd800 && code <= 0xdfff) return true;
+  }
+  return false;
 }
 
 const ACTION_REASON_PRECEDENCE: readonly MergeReadyActionReason[] = [
@@ -117,7 +158,7 @@ const ACTION_REASON_PRECEDENCE: readonly MergeReadyActionReason[] = [
 
 export function classifyMergeReadyAttention(status: MergeReadyStatus): MergeReadyAttention {
   const pr = status.pr;
-  if (!pr || pr.lifecycle !== 'open') {
+  if (status.target.mode !== 'current_branch' || !pr || pr.lifecycle !== 'open') {
     return { bucket: 'unknown' };
   }
 
@@ -172,190 +213,59 @@ export function createMergeReadyCmuxPublisher(
     return null;
   }
 
-  const command = resolveCmuxCommand(env);
-  const run = options.run ?? runCmuxProcess;
-  const statusTransport = (action: MergeReadyCmuxAction) => {
-    const args =
-      action.kind === 'set'
-        ? [
-            '--socket',
-            socket,
-            'set-status',
-            CMUX_STATUS_KEY,
-            action.value,
-            ...(action.format === 'markdown' ? ['--format', 'markdown'] : []),
-            '--workspace',
-            workspace,
-          ]
-        : ['--socket', socket, 'clear-status', CMUX_STATUS_KEY, '--workspace', workspace];
-    return run(command, args, env);
-  };
-  const notificationTransport = (notification: MergeReadyNotification) =>
-    run(
-      command,
-      [
-        '--socket',
-        socket,
-        'notify',
-        '--title',
-        notification.title,
-        '--subtitle',
-        notification.subtitle,
-        '--body',
-        notification.body,
-        '--workspace',
-        workspace,
-      ],
-      env,
-    );
-
-  return createSessionPublisher(statusTransport, notificationTransport);
-}
-
-export function createCmuxProcessRunner(
-  options: {
-    timeoutMs?: number;
-    spawn?: CmuxSpawn;
-  } = {},
-): (command: string, args: readonly string[], env: NodeJS.ProcessEnv) => Promise<void> {
-  const timeoutMs = options.timeoutMs ?? CMUX_OPERATION_TIMEOUT_MS;
-  const spawnProcess =
-    options.spawn ?? ((command, args, spawnOptions) => spawn(command, args, spawnOptions));
-
-  return (command, args, env) =>
-    new Promise((resolve) => {
-      let child: CmuxChild;
-      let settled = false;
-      const deadline: { timer?: ReturnType<typeof setTimeout> } = {};
-      const settle = () => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (deadline.timer !== undefined) {
-          clearTimeout(deadline.timer);
-        }
-        resolve();
-      };
-
-      try {
-        child = spawnProcess(command, args, { env, shell: false, stdio: 'ignore' });
-      } catch {
-        settle();
-        return;
-      }
-
-      child.once('error', settle);
-      child.once('close', settle);
-      deadline.timer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Best effort only.
-        }
-        settle();
-      }, timeoutMs);
-      deadline.timer.unref?.();
-    });
-}
-
-const runCmuxProcess = createCmuxProcessRunner();
-
-function createSessionPublisher(
-  statusTransport: (action: MergeReadyCmuxAction) => Promise<void>,
-  notificationTransport: (notification: MergeReadyNotification) => Promise<void>,
-): MergeReadyCmuxPublisher {
-  let activeStatus: Promise<void> | null = null;
-  let pendingStatus: MergeReadyCmuxAction | null = null;
   let lastRequested: string | null = null;
   let attention: MergeReadyAttention | null = null;
-  let activeNotification: Promise<void> | null = null;
-  const pendingNotifications: MergeReadyNotification[] = [];
   let closed = false;
   let shutdownPromise: Promise<void> | null = null;
 
-  const startStatus = (action: MergeReadyCmuxAction) => {
-    activeStatus = Promise.resolve()
-      .then(() => statusTransport(action))
-      .catch(() => undefined)
-      .then(() => {
-        activeStatus = null;
-        if (!closed && pendingStatus !== null) {
-          const next = pendingStatus;
-          pendingStatus = null;
-          startStatus(next);
-        }
-      });
-  };
-
-  const startNotification = (notification: MergeReadyNotification) => {
-    activeNotification = Promise.resolve()
-      .then(() => notificationTransport(notification))
-      .catch(() => undefined)
-      .then(() => {
-        activeNotification = null;
-        if (!closed) {
-          const next = pendingNotifications.shift();
-          if (next !== undefined) {
-            startNotification(next);
-          }
-        }
-      });
-  };
-
-  const observe = (next: MergeReadyAttention) => {
-    if (closed) {
-      return;
+  const emit = (channel: string, data: unknown) => {
+    try {
+      void Promise.resolve(options.events?.emit(channel, data)).catch(() => undefined);
+    } catch {
+      // Junction is optional presentation. Never fall back to a direct cmux writer.
     }
-
+  };
+  const publishStatus = (action: MergeReadyCmuxAction) => {
+    emit(STATUS_EVENT, {
+      producer: PRODUCER,
+      statuses:
+        action.kind === 'clear'
+          ? []
+          : [
+              {
+                key: STATUS_KEY,
+                value: action.value,
+                ...(action.format === undefined ? {} : { format: action.format }),
+              },
+            ],
+    });
+  };
+  const observe = (next: MergeReadyAttention) => {
+    if (closed) return;
     const previous = attention;
     attention = next;
-    if (previous === null || !samePullRequest(previous, next)) {
-      return;
-    }
-
+    if (previous === null || !samePullRequest(previous, next)) return;
     const notification = createAttentionNotification(previous, next);
-    if (notification === null) {
-      return;
-    }
-
-    if (activeNotification === null) {
-      startNotification(notification);
-    } else {
-      pendingNotifications.push(notification);
-    }
+    if (notification !== null) emit(NOTIFY_EVENT, { producer: PRODUCER, ...notification });
   };
 
   return {
     enqueue(action) {
-      if (closed || serializeAction(action) === lastRequested) {
-        return;
-      }
-
+      if (closed || action === null || serializeAction(action) === lastRequested) return;
       lastRequested = serializeAction(action);
-      if (activeStatus === null) {
-        startStatus(action);
-      } else {
-        pendingStatus = action;
-      }
+      publishStatus(action);
     },
     observeAttention(status) {
-      observe(classifyMergeReadyAttention(status));
+      if (status.target.mode === 'current_branch') observe(classifyMergeReadyAttention(status));
     },
     observeUnknown() {
       observe({ bucket: 'unknown' });
     },
     shutdown() {
-      if (shutdownPromise !== null) {
-        return shutdownPromise;
-      }
-
+      if (shutdownPromise !== null) return shutdownPromise;
       closed = true;
-      pendingStatus = null;
-      pendingNotifications.length = 0;
-      shutdownPromise = Promise.all([activeStatus, activeNotification])
-        .then(() => statusTransport({ kind: 'clear' }))
-        .catch(() => undefined);
+      shutdownPromise = Promise.resolve();
+      publishStatus({ kind: 'clear' });
       return shutdownPromise;
     },
   };
@@ -422,20 +332,6 @@ function notificationBody(attention: Exclude<MergeReadyAttention, { bucket: 'unk
 
 function serializeAction(action: MergeReadyCmuxAction): string {
   return action.kind === 'clear' ? 'clear' : `set:${action.format ?? 'plain'}:${action.value}`;
-}
-
-function resolveCmuxCommand(env: NodeJS.ProcessEnv): string {
-  const bundled = env['CMUX_BUNDLED_CLI_PATH']?.trim();
-  if (bundled) {
-    try {
-      accessSync(bundled, constants.X_OK);
-      return bundled;
-    } catch {
-      // Fall back to PATH lookup.
-    }
-  }
-
-  return 'cmux';
 }
 
 function loadCmuxEnabled(cwd: string, projectTrusted: boolean): boolean {

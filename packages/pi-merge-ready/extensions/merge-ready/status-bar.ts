@@ -7,20 +7,17 @@ import {
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type MergeReadyCommandAPI } from './commands.js';
-import { createMergeReadyCmuxAction, createMergeReadyCmuxPublisher } from './cmux-status.js';
+import {
+  createMergeReadyCmuxAction,
+  createMergeReadyCmuxPublisher,
+  type MergeReadyCmuxEventEmitter,
+} from './cmux-status.js';
 import { type MergeReadyConfig, loadMergeReadyConfig } from './config.js';
 import {
   type MergeReadyExec,
   type MergeReadyExecOptions,
   type MergeReadyExecResult,
 } from './git.js';
-import {
-  createMergeReadyJunctionUnknownUpdate,
-  createMergeReadyJunctionUpdate,
-  createMergeReadyJunctionWithdrawal,
-  emitMergeReadyJunctionUpdate,
-  type MergeReadyJunctionEventEmitter,
-} from './junction.js';
 import { BADGE_ICON_BY_ID } from './badge-icon.js';
 import { getMergeReadyStatus, type MergeReadyStatusReader } from './merge-ready.js';
 import { selectMergeReadyBadgeId } from './status.js';
@@ -52,7 +49,7 @@ export type MergeReadyStatusBarContext = MergeReadyAutoContext & {
 };
 
 export type MergeReadyStatusBarAPI = Pick<MergeReadyCommandAPI, 'exec'> & {
-  events?: MergeReadyJunctionEventEmitter;
+  events?: MergeReadyCmuxEventEmitter;
   sendUserMessage?: (content: string) => void;
   on: (
     event: MergeReadyStatusBarEventName,
@@ -124,7 +121,6 @@ type MergeReadyStatusBarRuntime = {
   cache: MergeReadyStatusBarCacheEntry | null;
   exec: MergeReadyExec | null;
   ctx: MergeReadyStatusBarAmbientSnapshot | null;
-  junctionEmitter: MergeReadyJunctionEventEmitter | undefined;
   cmuxPublisher: ReturnType<typeof createMergeReadyCmuxPublisher>;
   timer: ReturnType<typeof setTimeout> | null;
   dueAtMs: number | null;
@@ -200,12 +196,6 @@ export function registerMergeReadyStatusBar(
   dependencies: MergeReadyStatusBarDependencies = {},
 ): void {
   const runtime = getMergeReadyStatusBarRuntime(pi);
-  try {
-    runtime.junctionEmitter = pi.events;
-  } catch {
-    runtime.junctionEmitter = undefined;
-  }
-
   runtime.auto = createMergeReadyAutoRepair({
     exec: (command, args, options) => pi.exec(command, args, options),
     ...(pi.sendUserMessage === undefined
@@ -246,10 +236,17 @@ export function registerMergeReadyStatusBar(
     if (generation !== runtime.generation) return;
     const projectTrusted = ctx.isProjectTrusted?.() ?? false;
     const mode = resolveMergeReadyStatusBarMode(ctx);
+    let events: MergeReadyCmuxEventEmitter | undefined;
+    try {
+      events = pi.events;
+    } catch {
+      // The optional event bus must not prevent footer refreshes.
+    }
     runtime.cmuxPublisher = createMergeReadyCmuxPublisher({
       cwd: ctx.cwd,
       ...(mode === undefined ? {} : { mode }),
       projectTrusted,
+      ...(events === undefined ? {} : { events }),
     });
 
     await refreshMergeReadyStatusBar({
@@ -360,10 +357,6 @@ export function syncMergeReadyStatusBar(
   const cmuxAction = createMergeReadyCmuxAction(options.status, text);
   runtime.cmuxPublisher?.enqueue(cmuxAction);
   runtime.cmuxPublisher?.observeAttention(options.status);
-  emitMergeReadyJunctionUpdate(
-    runtime.junctionEmitter,
-    createMergeReadyJunctionUpdate(options.status, text),
-  );
 
   return {
     text,
@@ -489,19 +482,12 @@ function repaintMergeReadyStatusBar(runtime: MergeReadyStatusBarRuntime): void {
       ? { kind: 'set', value: text }
       : createMergeReadyCmuxAction(status, text),
   );
-  emitMergeReadyJunctionUpdate(
-    runtime.junctionEmitter,
-    runtime.unknown || !status
-      ? createMergeReadyJunctionUnknownUpdate(text)
-      : createMergeReadyJunctionUpdate(status, text),
-  );
 }
 
 export function resetMergeReadyStatusBarCache(owner?: object): void {
   const runtime = getMergeReadyStatusBarRuntime(owner);
-  invalidateMergeReadyStatusBarRuntime(runtime);
+  void invalidateMergeReadyStatusBarRuntime(runtime)?.shutdown();
   if (owner === undefined) defaultStatusBarRuntime = createMergeReadyStatusBarRuntime();
-  else runtime.junctionEmitter = undefined;
 }
 
 function applyMergeReadyStatusBarText(
@@ -603,12 +589,6 @@ async function refreshMergeReadyStatusBarInternal(
     entry.status ? createMergeReadyCmuxAction(entry.status, text) : { kind: 'set', value: text },
   );
   observeMergeReadyStatusBarAttention(runtime, entry.observation);
-  emitMergeReadyJunctionUpdate(
-    runtime.junctionEmitter,
-    entry.status
-      ? createMergeReadyJunctionUpdate(entry.status, text)
-      : createMergeReadyJunctionUnknownUpdate(text),
-  );
   const observation =
     entry.status?.target.mode === 'current_branch'
       ? {
@@ -878,7 +858,6 @@ function createMergeReadyStatusBarRuntime(owner?: object): MergeReadyStatusBarRu
     cache: null,
     exec: null,
     ctx: null,
-    junctionEmitter: undefined,
     cmuxPublisher: null,
     timer: null,
     dueAtMs: null,
@@ -900,7 +879,6 @@ function invalidateMergeReadyStatusBarRuntime(
   runtime.lastStatus = null;
   runtime.unknown = false;
   runtime.cache = null;
-  emitMergeReadyJunctionUpdate(runtime.junctionEmitter, createMergeReadyJunctionWithdrawal());
   clearMergeReadyStatusBarTimer(runtime);
   runtime.exec = null;
   runtime.ctx = null;

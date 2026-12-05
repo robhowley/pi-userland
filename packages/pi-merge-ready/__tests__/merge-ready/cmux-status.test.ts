@@ -1,14 +1,13 @@
-import { EventEmitter } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   classifyMergeReadyAttention,
-  createCmuxProcessRunner,
   createMergeReadyCmuxAction,
   createMergeReadyCmuxPublisher,
   type MergeReadyAttentionBucket,
+  type MergeReadyCmuxEventEmitter,
 } from '../../extensions/merge-ready/cmux-status.js';
 import { createMergeReadyStatus } from '../../extensions/merge-ready/status.js';
 import type {
@@ -17,19 +16,18 @@ import type {
   PullRequestLifecycle,
 } from '../../extensions/merge-ready/types.js';
 
+const STATUS_EVENT = 'pi-cmux-junction:status';
+const NOTIFY_EVENT = 'pi-cmux-junction:notify';
 const sandboxes: Array<() => void> = [];
-type CmuxRun = (command: string, args: readonly string[], env: NodeJS.ProcessEnv) => Promise<void>;
+type CmuxEmit = MergeReadyCmuxEventEmitter['emit'];
 
-function createRunMock(implementation: CmuxRun = async () => undefined) {
+function createEmitMock(implementation: CmuxEmit = () => undefined) {
   return vi.fn(implementation);
 }
 
 function createPullRequestStatus(
-  options: {
-    number?: number;
-    url?: string;
-  } = {},
-) {
+  options: { number?: number; url?: string } = {},
+): MergeReadyStatus {
   const number = options.number ?? 170;
   return createMergeReadyStatus({
     generatedAt: '2026-08-17T00:00:00.000Z',
@@ -53,16 +51,9 @@ function createPullRequestStatus(
 
 function createStatusWithItems(
   ids: MergeReadyOpenItemId[],
-  options: {
-    number?: number;
-    url?: string;
-    lifecycle?: PullRequestLifecycle;
-  } = {},
+  options: { number?: number; url?: string; lifecycle?: PullRequestLifecycle } = {},
 ): MergeReadyStatus {
-  const status = createPullRequestStatus({
-    ...(options.number === undefined ? {} : { number: options.number }),
-    ...(options.url === undefined ? {} : { url: options.url }),
-  });
+  const status = createPullRequestStatus(options);
   return createMergeReadyStatus({
     generatedAt: status.generatedAt,
     pr: { ...status.pr!, lifecycle: options.lifecycle ?? 'open' },
@@ -87,8 +78,20 @@ function createAttentionStatus(
   return createStatusWithItems(bucket === 'ready' ? [] : [ATTENTION_ITEM[bucket]], { number });
 }
 
-function notificationCalls(run: ReturnType<typeof createRunMock>) {
-  return run.mock.calls.filter(([, args]) => args[2] === 'notify');
+function notificationCalls(emit: ReturnType<typeof createEmitMock>) {
+  return emit.mock.calls
+    .filter(([channel]) => channel === NOTIFY_EVENT)
+    .map(([, data]) => data as { producer: string; title: string; subtitle: string; body: string });
+}
+
+function statusSnapshot(value?: string, format?: 'markdown') {
+  return {
+    producer: 'pi-merge-ready',
+    statuses:
+      value === undefined
+        ? []
+        : [{ key: 'current-branch', value, ...(format === undefined ? {} : { format }) }],
+  };
 }
 
 function createSandbox() {
@@ -103,18 +106,13 @@ function createSandbox() {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, JSON.stringify(value), 'utf8');
   };
-  const cleanup = () => {
-    if (originalAgentDir === undefined) {
-      delete process.env['PI_CODING_AGENT_DIR'];
-    } else {
-      process.env['PI_CODING_AGENT_DIR'] = originalAgentDir;
-    }
+  sandboxes.push(() => {
+    if (originalAgentDir === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+    else process.env['PI_CODING_AGENT_DIR'] = originalAgentDir;
     rmSync(root, { recursive: true, force: true });
-  };
-  sandboxes.push(cleanup);
+  });
 
   return {
-    root,
     cwd,
     writeGlobal(value: unknown) {
       writeJson(join(agentDir, 'settings.json'), value);
@@ -138,7 +136,7 @@ function createPublisher(
     env?: NodeJS.ProcessEnv;
     mode?: string;
     projectTrusted?: boolean;
-    run?: CmuxRun;
+    emit?: CmuxEmit;
   } = {},
 ) {
   const sandbox = createSandbox();
@@ -147,20 +145,17 @@ function createPublisher(
     mode: options.mode ?? 'tui',
     projectTrusted: options.projectTrusted ?? false,
     env: options.env ?? eligibleEnv(),
-    run: options.run ?? createRunMock(),
+    events: { emit: options.emit ?? createEmitMock() },
   });
 }
 
 afterEach(() => {
-  vi.useRealTimers();
-  while (sandboxes.length > 0) {
-    sandboxes.pop()?.();
-  }
+  while (sandboxes.length > 0) sandboxes.pop()?.();
   vi.restoreAllMocks();
 });
 
 describe('merge-ready cmux status', () => {
-  it('clears only confirmed no_pull_request and preserves ambiguous Unknown rendering', () => {
+  it('withdraws only confirmed no_pull_request and preserves ambiguous Unknown rendering', () => {
     const noPullRequest = createMergeReadyStatus({
       generatedAt: '2026-08-17T00:00:00.000Z',
       pr: null,
@@ -179,43 +174,87 @@ describe('merge-ready cmux status', () => {
     });
   });
 
-  it('links only the PR token and sends Markdown format for PR-backed sets', async () => {
-    const status = createPullRequestStatus();
-    const action = createMergeReadyCmuxAction(status, '✅ #170 Ready');
+  it('links only the PR token and emits the complete public snapshot without targeting fields', async () => {
+    const action = createMergeReadyCmuxAction(createPullRequestStatus(), '✅ #170 Ready');
+    const value = '✅ [PR #170](https://github.com/robhowley/pi-userland/pull/170) Ready';
+    expect(action).toEqual({ kind: 'set', value, format: 'markdown' });
+    const emit = createEmitMock();
+    const publisher = createPublisher({ emit })!;
+    publisher.enqueue(action);
+    await publisher.shutdown();
 
-    expect(action).toEqual({
+    expect(emit.mock.calls).toEqual([
+      [STATUS_EVENT, statusSnapshot(value, 'markdown')],
+      [STATUS_EVENT, statusSnapshot()],
+    ]);
+  });
+
+  it('replaces a linked status with unlinked Unknown, then withdraws confirmed absence', () => {
+    const emit = createEmitMock();
+    const publisher = createPublisher({ emit })!;
+    publisher.enqueue(createMergeReadyCmuxAction(createPullRequestStatus(), '✅ #170 Ready'));
+    publisher.enqueue({ kind: 'set', value: '❔ Unknown' });
+    publisher.enqueue(
+      createMergeReadyCmuxAction(
+        createMergeReadyStatus({ generatedAt: '2026-08-17T00:00:00.000Z', pr: null }),
+        '❔ No PR',
+      ),
+    );
+    expect(emit.mock.calls.slice(1)).toEqual([
+      [STATUS_EVENT, statusSnapshot('❔ Unknown')],
+      [STATUS_EVENT, statusSnapshot()],
+    ]);
+  });
+
+  it.each(['merged', 'closed'] as const)('keeps a %s PR visible', (lifecycle) => {
+    expect(
+      createMergeReadyCmuxAction(createStatusWithItems([], { lifecycle }), `✅ #170 ${lifecycle}`),
+    ).toEqual({
       kind: 'set',
-      value: '✅ [PR #170](https://github.com/robhowley/pi-userland/pull/170) Ready',
+      value: `✅ [PR #170](https://github.com/robhowley/pi-userland/pull/170) ${lifecycle}`,
       format: 'markdown',
     });
+  });
 
-    const run = createRunMock();
-    const publisher = createPublisher({ run });
-    publisher!.enqueue(action);
-    await publisher!.shutdown();
-
-    expect(run.mock.calls[0]?.[0]).toBe('cmux');
-    expect(run.mock.calls[0]?.[1]).toEqual([
-      '--socket',
-      '/tmp/cmux.sock',
-      'set-status',
-      'pi-merge-ready',
-      '✅ [PR #170](https://github.com/robhowley/pi-userland/pull/170) Ready',
-      '--format',
-      'markdown',
-      '--workspace',
-      'workspace:1',
-    ]);
-    expect(run.mock.calls[0]?.[1]).not.toContain('--url');
+  it('ignores explicit-URL actions and observations without resetting the current-branch baseline', () => {
+    const emit = createEmitMock();
+    const publisher = createPublisher({ emit })!;
+    const status = createAttentionStatus('action_required');
+    const urlStatus: MergeReadyStatus = {
+      ...status,
+      target: {
+        mode: 'url',
+        url: status.pr!.url,
+        owner: 'robhowley',
+        repo: 'pi-userland',
+        prNumber: 170,
+      },
+    };
+    publisher.observeAttention(createAttentionStatus('waiting'));
+    publisher.enqueue(createMergeReadyCmuxAction(urlStatus, '❌ #170 Checks failing'));
+    publisher.observeAttention(urlStatus);
+    expect(emit).not.toHaveBeenCalled();
+    publisher.observeAttention(createAttentionStatus('ready'));
+    expect(notificationCalls(emit)).toHaveLength(1);
+    expect(notificationCalls(emit)[0]?.body).toContain('✅ Ready to merge');
   });
 
   it.each([
     { name: 'eligible TUI', mode: 'tui', env: eligibleEnv(), active: true },
     { name: 'print mode', mode: 'print', env: eligibleEnv(), active: false },
+    { name: 'RPC mode', mode: 'rpc', env: eligibleEnv(), active: false },
+    { name: 'JSON mode', mode: 'json', env: eligibleEnv(), active: false },
+    { name: 'missing mode', mode: '', env: eligibleEnv(), active: false },
     {
       name: 'blank workspace',
       mode: 'tui',
       env: eligibleEnv({ CMUX_WORKSPACE_ID: '  ' }),
+      active: false,
+    },
+    {
+      name: 'missing workspace',
+      mode: 'tui',
+      env: eligibleEnv({ CMUX_WORKSPACE_ID: undefined }),
       active: false,
     },
     {
@@ -224,40 +263,47 @@ describe('merge-ready cmux status', () => {
       env: eligibleEnv({ CMUX_SOCKET_PATH: '\t' }),
       active: false,
     },
+    {
+      name: 'missing socket',
+      mode: 'tui',
+      env: eligibleEnv({ CMUX_SOCKET_PATH: undefined }),
+      active: false,
+    },
     { name: 'nonblank CI', mode: 'tui', env: eligibleEnv({ CI: '0' }), active: false },
+    { name: 'blank CI', mode: 'tui', env: eligibleEnv({ CI: ' ' }), active: true },
     { name: 'nested tmux', mode: 'tui', env: eligibleEnv({ TMUX: '/tmp/tmux' }), active: true },
-  ])('$name eligibility is $active', ({ mode, env, active }) => {
-    const publisher = createPublisher({ mode, env });
+  ])('$name eligibility is $active', async ({ mode, env, active }) => {
+    const emit = createEmitMock();
+    const publisher = createPublisher({ mode, env, emit });
     expect(publisher !== null).toBe(active);
+    publisher?.enqueue({ kind: 'set', value: 'Ready' });
+    publisher?.observeAttention(createAttentionStatus('waiting'));
+    publisher?.observeAttention(createAttentionStatus('ready'));
+    await publisher?.shutdown();
+    if (!active) expect(emit).not.toHaveBeenCalled();
   });
 
-  it('makes no transport call when disabled, including attempted shutdown', async () => {
+  it('makes no event call when disabled, including attempted notification and shutdown', async () => {
     const sandbox = createSandbox();
     sandbox.writeGlobal({ 'pi-merge-ready': { cmux: { enabled: false } } });
-    const run = createRunMock();
+    const emit = createEmitMock();
     const publisher = createMergeReadyCmuxPublisher({
       cwd: sandbox.cwd,
       mode: 'tui',
       projectTrusted: false,
       env: eligibleEnv(),
-      run,
+      events: { emit },
     });
-
     publisher?.enqueue({ kind: 'set', value: 'Ready' });
+    publisher?.observeAttention(createAttentionStatus('waiting'));
+    publisher?.observeAttention(createAttentionStatus('ready'));
     await publisher?.shutdown();
-
     expect(publisher).toBeNull();
-    expect(run).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalled();
   });
 
   it.each([
-    {
-      name: 'defaults enabled',
-      global: {},
-      project: {},
-      trusted: false,
-      active: true,
-    },
+    { name: 'defaults enabled', global: {}, project: {}, trusted: false, active: true },
     {
       name: 'global false',
       global: { 'pi-merge-ready': { cmux: { enabled: false } } },
@@ -273,6 +319,13 @@ describe('merge-ready cmux status', () => {
       active: true,
     },
     {
+      name: 'trusted project disables',
+      global: { 'pi-merge-ready': { cmux: { enabled: true } } },
+      project: { 'pi-merge-ready': { cmux: { enabled: false } } },
+      trusted: true,
+      active: false,
+    },
+    {
       name: 'untrusted project is ignored',
       global: { 'pi-merge-ready': { cmux: { enabled: true } } },
       project: { 'pi-merge-ready': { cmux: { enabled: false } } },
@@ -286,55 +339,22 @@ describe('merge-ready cmux status', () => {
       trusted: true,
       active: false,
     },
-  ])('$name config layering', ({ global, project, trusted, active }) => {
+  ])('$name config layering', async ({ global, project, trusted, active }) => {
     const sandbox = createSandbox();
     sandbox.writeGlobal(global);
     sandbox.writeProject(project);
-
+    const emit = createEmitMock();
     const publisher = createMergeReadyCmuxPublisher({
       cwd: sandbox.cwd,
       mode: 'tui',
       projectTrusted: trusted,
       env: eligibleEnv(),
-      run: createRunMock(),
+      events: { emit },
     });
-
     expect(publisher !== null).toBe(active);
-  });
-
-  it('uses PATH cmux and exact set/clear argv with trimmed targets', async () => {
-    const run = createRunMock();
-    const publisher = createPublisher({ run });
-    expect(publisher).not.toBeNull();
-
-    publisher!.enqueue({ kind: 'set', value: '✅ #42 Ready' });
-    await publisher!.shutdown();
-
-    expect(run.mock.calls.map(([command, args]) => [command, args])).toEqual([
-      [
-        'cmux',
-        [
-          '--socket',
-          '/tmp/cmux.sock',
-          'set-status',
-          'pi-merge-ready',
-          '✅ #42 Ready',
-          '--workspace',
-          'workspace:1',
-        ],
-      ],
-      [
-        'cmux',
-        [
-          '--socket',
-          '/tmp/cmux.sock',
-          'clear-status',
-          'pi-merge-ready',
-          '--workspace',
-          'workspace:1',
-        ],
-      ],
-    ]);
+    publisher?.enqueue({ kind: 'clear' });
+    await publisher?.shutdown();
+    if (!active) expect(emit).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -343,16 +363,8 @@ describe('merge-ready cmux status', () => {
       number: 2033794,
       url: 'https://meteorite.shopify.io/repos/shop/world/pulls/2033794',
     },
-    {
-      name: 'generic provider URL',
-      number: 7,
-      url: 'https://code.example/shop/pi/changes/7',
-    },
-    {
-      name: 'HTTP provider URL',
-      number: 8,
-      url: 'http://code.example/shop/pi/changes/8',
-    },
+    { name: 'generic provider URL', number: 7, url: 'https://code.example/shop/pi/changes/7' },
+    { name: 'HTTP provider URL', number: 8, url: 'http://code.example/shop/pi/changes/8' },
   ])('links the $name without rebuilding its destination', ({ number, url }) => {
     expect(
       createMergeReadyCmuxAction(
@@ -366,11 +378,10 @@ describe('merge-ready cmux status', () => {
     });
   });
 
-  it('canonicalizes provider URLs before linking', () => {
+  it('normalizes provider URLs before linking', () => {
     const status = createPullRequestStatus({
       url: 'HTTPS://Code.Example:443/shop/pi/changes/170?title=hello world',
     });
-
     expect(createMergeReadyCmuxAction(status, '✅ #170 Ready')).toEqual({
       kind: 'set',
       value: '✅ [PR #170](https://code.example/shop/pi/changes/170?title=hello%20world) Ready',
@@ -382,7 +393,6 @@ describe('merge-ready cmux status', () => {
     const status = createPullRequestStatus({
       url: 'https://code.example/shop/repo(with)/changes/170?note=(a)\\b#part=(c)\\d',
     });
-
     expect(createMergeReadyCmuxAction(status, '✅ #170 Ready')).toEqual({
       kind: 'set',
       value:
@@ -396,6 +406,13 @@ describe('merge-ready cmux status', () => {
     { name: 'javascript URL', url: 'javascript:alert(1)' },
     { name: 'malformed URL', url: 'https://[invalid' },
     { name: 'invalid URL', url: 'not a URL' },
+    { name: 'credentials', url: 'https://user:secret@code.example/170' },
+    { name: 'empty userinfo', url: 'https://@code.example/170' },
+    { name: 'C0 control', url: 'https://code.example/170\u0000' },
+    { name: 'C1 control', url: 'https://code.example/170\u0085' },
+    { name: 'embedded newline', url: 'https://code.example/17\n0' },
+    { name: 'lone high surrogate', url: 'https://code.example/170\ud800' },
+    { name: 'lone low surrogate', url: 'https://code.example/170\udc00' },
     {
       name: 'missing PR token',
       url: 'https://github.com/robhowley/pi-userland/pull/170',
@@ -413,194 +430,166 @@ describe('merge-ready cmux status', () => {
     });
   });
 
-  it('treats plain and Markdown set formats as different requests', async () => {
-    const run = createRunMock();
-    const publisher = createPublisher({ run });
-
-    publisher!.enqueue({ kind: 'set', value: '✅ #170 Ready' });
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
-    publisher!.enqueue({
-      kind: 'set',
-      value: '✅ #170 Ready',
-      format: 'markdown',
-    });
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
-    await publisher!.shutdown();
-
-    expect(run.mock.calls[0]?.[1]).toContain('✅ #170 Ready');
-    expect(run.mock.calls[0]?.[1]).not.toContain('--format');
+  it.each([1_024, 1_025])('caps the complete Markdown value at 1024 UTF-8 bytes (%i)', (bytes) => {
+    const prefix = 'https://code.example/';
+    const overhead = Buffer.byteLength('✅ [PR #170]() Ready', 'utf8');
+    const url = `${prefix}${'a'.repeat(bytes - overhead - Buffer.byteLength(prefix))}`;
+    const action = createMergeReadyCmuxAction(createPullRequestStatus({ url }), '✅ #170 Ready');
+    expect(action).toEqual(
+      bytes === 1_024
+        ? { kind: 'set', value: `✅ [PR #170](${url}) Ready`, format: 'markdown' }
+        : { kind: 'set', value: '✅ #170 Ready' },
+    );
   });
 
-  it('prefers an executable bundled cmux CLI', async () => {
+  it('measures normalized and escaped URL bytes, not raw URL length', () => {
+    const url = `https://code.example/${'é('.repeat(160)}`;
+    expect(url.length).toBeLessThan(1_024);
+    expect(createMergeReadyCmuxAction(createPullRequestStatus({ url }), '✅ #170 Ready')).toEqual({
+      kind: 'set',
+      value: '✅ #170 Ready',
+    });
+  });
+
+  it('caps oversized plain captions at whole UTF-8 characters without clipping Markdown', () => {
+    const caption = `✅ #170 ${'😀'.repeat(400)}`;
+    const action = createMergeReadyCmuxAction(createPullRequestStatus(), caption);
+    const expected = `✅ #170 ${'😀'.repeat(253)}`;
+    expect(action).toEqual({ kind: 'set', value: expected });
+    expect(Buffer.byteLength(expected, 'utf8')).toBeLessThanOrEqual(1_024);
+  });
+
+  it('dedupes identical snapshots but treats plain and Markdown formats as distinct', async () => {
+    const emit = createEmitMock();
+    const publisher = createPublisher({ emit })!;
+    publisher.enqueue({ kind: 'set', value: '✅ #170 Ready' });
+    publisher.enqueue({ kind: 'set', value: '✅ #170 Ready' });
+    publisher.enqueue({ kind: 'set', value: '✅ #170 Ready', format: 'markdown' });
+    await publisher.shutdown();
+    expect(emit.mock.calls).toEqual([
+      [STATUS_EVENT, statusSnapshot('✅ #170 Ready')],
+      [STATUS_EVENT, statusSnapshot('✅ #170 Ready', 'markdown')],
+      [STATUS_EVENT, statusSnapshot()],
+    ]);
+  });
+
+  it('publishes every changed snapshot immediately instead of keeping a pending queue', async () => {
+    const emit = createEmitMock(() => new Promise<void>(() => undefined));
+    const publisher = createPublisher({ emit })!;
+    for (const value of ['A', 'B', 'C']) publisher.enqueue({ kind: 'set', value });
+    await publisher.shutdown();
+    expect(emit.mock.calls).toEqual([
+      [STATUS_EVENT, statusSnapshot('A')],
+      [STATUS_EVENT, statusSnapshot('B')],
+      [STATUS_EVENT, statusSnapshot('C')],
+      [STATUS_EVENT, statusSnapshot()],
+    ]);
+  });
+
+  it('works without an event bus or Junction listener and never needs a fallback', async () => {
     const sandbox = createSandbox();
-    const bundled = join(sandbox.root, 'cmux-bundled');
-    writeFileSync(bundled, '#!/bin/sh\nexit 0\n', 'utf8');
-    chmodSync(bundled, 0o700);
-    const run = createRunMock();
     const publisher = createMergeReadyCmuxPublisher({
       cwd: sandbox.cwd,
       mode: 'tui',
       projectTrusted: false,
-      env: eligibleEnv({ CMUX_BUNDLED_CLI_PATH: bundled }),
-      run,
-    });
-
-    publisher!.enqueue({ kind: 'clear' });
-    await publisher!.shutdown();
-
-    expect(run).toHaveBeenCalledTimes(2);
-    expect(run.mock.calls.every(([command]) => command === bundled)).toBe(true);
+      env: eligibleEnv(),
+    })!;
+    expect(() => {
+      publisher.enqueue({ kind: 'set', value: 'Ready' });
+      publisher.observeAttention(createAttentionStatus('waiting'));
+      publisher.observeAttention(createAttentionStatus('ready'));
+    }).not.toThrow();
+    await expect(publisher.shutdown()).resolves.toBeUndefined();
   });
 
-  it('falls back to PATH when the bundled path is not executable', async () => {
-    const run = createRunMock();
-    const publisher = createPublisher({
-      env: eligibleEnv({ CMUX_BUNDLED_CLI_PATH: '/missing/cmux' }),
-      run,
-    });
+  it.each(['sync', 'async'] as const)(
+    'swallows %s emitter failures and dedupes attempted status',
+    async (failure) => {
+      const emit = createEmitMock(() => {
+        if (failure === 'sync') throw new Error('Junction unavailable');
+        return Promise.reject(new Error('Junction unavailable'));
+      });
+      const publisher = createPublisher({ emit })!;
+      publisher.enqueue({ kind: 'set', value: 'A' });
+      publisher.enqueue({ kind: 'set', value: 'A' });
+      publisher.observeAttention(createAttentionStatus('waiting'));
+      publisher.observeAttention(createAttentionStatus('ready'));
+      await expect(publisher.shutdown()).resolves.toBeUndefined();
+      expect(emit.mock.calls).toEqual([
+        [STATUS_EVENT, statusSnapshot('A')],
+        [
+          NOTIFY_EVENT,
+          {
+            producer: 'pi-merge-ready',
+            title: 'Merge Ready',
+            subtitle: 'robhowley/pi-userland PR #170',
+            body: 'robhowley/pi-userland PR #170 · ✅ Ready to merge',
+          },
+        ],
+        [STATUS_EVENT, statusSnapshot()],
+      ]);
+    },
+  );
 
-    publisher!.enqueue({ kind: 'clear' });
-    await publisher!.shutdown();
-
-    expect(run.mock.calls.every(([command]) => command === 'cmux')).toBe(true);
-  });
-
-  it('swallows asynchronous and synchronous transport failures', async () => {
-    const asyncFailure = createPublisher({
-      run: vi.fn(async () => {
-        throw new Error('cmux unavailable');
-      }),
-    });
-    const syncFailure = createPublisher({
-      run: vi.fn(() => {
-        throw new Error('cmux unavailable');
-      }),
-    });
-
-    asyncFailure!.enqueue({ kind: 'set', value: '❔ Unknown' });
-    syncFailure!.enqueue({ kind: 'set', value: '❔ Unknown' });
-
-    await expect(asyncFailure!.shutdown()).resolves.toBeUndefined();
-    await expect(syncFailure!.shutdown()).resolves.toBeUndefined();
-  });
-
-  it('force-kills and settles a child at the fixed deadline', async () => {
-    vi.useFakeTimers();
-    const child = new EventEmitter() as EventEmitter & {
-      kill: ReturnType<typeof vi.fn>;
-      once: EventEmitter['once'];
-    };
-    child.kill = vi.fn(() => true);
-    const spawnProcess = vi.fn(
-      (
-        _command: string,
-        _args: readonly string[],
-        _options: { env: NodeJS.ProcessEnv; shell: false; stdio: 'ignore' },
-      ) => child,
-    );
-    const runner = createCmuxProcessRunner({
-      timeoutMs: 10,
-      spawn: spawnProcess as never,
-    });
-    const env = { PATH: '/bin' };
-
-    const result = runner('/bundled/cmux', ['--socket', '/tmp/cmux.sock'], env);
-    await vi.advanceTimersByTimeAsync(9);
-    expect(child.kill).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-
-    await expect(result).resolves.toBeUndefined();
-    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
-    expect(spawnProcess).toHaveBeenCalledWith('/bundled/cmux', ['--socket', '/tmp/cmux.sock'], {
-      env,
-      shell: false,
-      stdio: 'ignore',
-    });
-  });
-
-  it('settles silently when spawning throws or the child exits nonzero', async () => {
-    const spawnError = createCmuxProcessRunner({
-      spawn: vi.fn(() => {
-        throw new Error('missing executable');
-      }) as never,
-    });
-    const child = new EventEmitter() as EventEmitter & {
-      kill: ReturnType<typeof vi.fn>;
-      once: EventEmitter['once'];
-    };
-    child.kill = vi.fn(() => true);
-    const nonzeroExit = createCmuxProcessRunner({ spawn: vi.fn(() => child) as never });
-
-    await expect(spawnError('cmux', [], {})).resolves.toBeUndefined();
-    const exited = nonzeroExit('cmux', [], {});
-    child.emit('close', 1);
-    await expect(exited).resolves.toBeUndefined();
-  });
-
-  it('dedupes the last requested action even when transport fails', async () => {
-    const run = createRunMock(async () => {
-      throw new Error('failed');
-    });
-    const publisher = createPublisher({ run });
-
-    publisher!.enqueue({ kind: 'set', value: 'A' });
-    publisher!.enqueue({ kind: 'set', value: 'A' });
-    await publisher!.shutdown();
-
-    expect(run).toHaveBeenCalledTimes(2);
-    expect(run.mock.calls[0]?.[1]).toContain('A');
-    expect(run.mock.calls[1]?.[1]).toContain('clear-status');
-  });
-
-  it('keeps one active operation and only the latest pending action', async () => {
-    let releaseFirst!: () => void;
-    const first = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    const values: string[] = [];
-    const run = vi.fn(async (_command: string, args: readonly string[]) => {
-      const operation = args[2];
-      values.push(operation === 'set-status' ? args[4]! : 'clear');
-      if (values.length === 1) {
-        await first;
-      }
-    });
-    const publisher = createPublisher({ run });
-
-    publisher!.enqueue({ kind: 'set', value: 'A' });
-    await vi.waitFor(() => expect(values).toEqual(['A']));
-    publisher!.enqueue({ kind: 'set', value: 'B' });
-    publisher!.enqueue({ kind: 'set', value: 'C' });
-    releaseFirst();
-    await vi.waitFor(() => expect(values).toEqual(['A', 'C']));
-    await publisher!.shutdown();
-
-    expect(values).toEqual(['A', 'C', 'clear']);
-  });
-
-  it('closes intake, drops pending sets, waits for active work, then clears last', async () => {
-    let releaseFirst!: () => void;
-    const first = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    const values: string[] = [];
-    const run = vi.fn(async (_command: string, args: readonly string[]) => {
-      values.push(args[2] === 'set-status' ? args[4]! : 'clear');
-      if (values.length === 1) {
-        await first;
-      }
-    });
-    const publisher = createPublisher({ run });
-
-    publisher!.enqueue({ kind: 'set', value: 'active' });
-    await vi.waitFor(() => expect(values).toEqual(['active']));
-    publisher!.enqueue({ kind: 'set', value: 'pending' });
-    const shutdown = publisher!.shutdown();
-    publisher!.enqueue({ kind: 'set', value: 'late' });
-    releaseFirst();
+  it('closes intake before withdrawal and makes shutdown idempotent', async () => {
+    const emit = createEmitMock();
+    const publisher = createPublisher({ emit })!;
+    publisher.enqueue({ kind: 'set', value: 'current' });
+    publisher.observeAttention(createAttentionStatus('waiting'));
+    const shutdown = publisher.shutdown();
+    expect(publisher.shutdown()).toBe(shutdown);
+    publisher.enqueue({ kind: 'set', value: 'late' });
+    publisher.observeAttention(createAttentionStatus('ready'));
+    publisher.observeUnknown();
     await shutdown;
+    expect(emit.mock.calls).toEqual([
+      [STATUS_EVENT, statusSnapshot('current')],
+      [STATUS_EVENT, statusSnapshot()],
+    ]);
+  });
 
-    expect(values).toEqual(['active', 'clear']);
+  it('keeps status, attention, and closure scoped to each publisher', async () => {
+    const firstEmit = createEmitMock();
+    const secondEmit = createEmitMock();
+    const first = createPublisher({ emit: firstEmit })!;
+    const second = createPublisher({ emit: secondEmit })!;
+    first.enqueue({ kind: 'set', value: 'Ready' });
+    second.enqueue({ kind: 'set', value: 'Ready' });
+    first.observeAttention(createAttentionStatus('waiting'));
+    second.observeAttention(createAttentionStatus('ready'));
+    expect(notificationCalls(secondEmit)).toHaveLength(0);
+    await first.shutdown();
+    first.observeAttention(createAttentionStatus('ready'));
+    second.observeAttention(createAttentionStatus('action_required'));
+    expect(notificationCalls(firstEmit)).toHaveLength(0);
+    expect(notificationCalls(secondEmit)).toHaveLength(1);
+    expect(secondEmit.mock.calls[0]).toEqual([STATUS_EVENT, statusSnapshot('Ready')]);
+    await second.shutdown();
+  });
+
+  it('rejects reentrant work during withdrawal', async () => {
+    const emit = createEmitMock();
+    const publisher = createPublisher({ emit })!;
+    publisher.observeAttention(createAttentionStatus('waiting'));
+    emit.mockImplementation(() => {
+      publisher.enqueue({ kind: 'set', value: 'reentrant' });
+      publisher.observeAttention(createAttentionStatus('ready'));
+      void publisher.shutdown();
+    });
+    await publisher.shutdown();
+    expect(emit.mock.calls).toEqual([[STATUS_EVENT, statusSnapshot()]]);
+  });
+
+  it('withdraws on shutdown even after an earlier clear', async () => {
+    const emit = createEmitMock();
+    const publisher = createPublisher({ emit })!;
+    publisher.enqueue({ kind: 'clear' });
+    publisher.enqueue({ kind: 'clear' });
+    await publisher.shutdown();
+    expect(emit.mock.calls).toEqual([
+      [STATUS_EVENT, statusSnapshot()],
+      [STATUS_EVENT, statusSnapshot()],
+    ]);
   });
 
   describe('attention notifications', () => {
@@ -614,6 +603,7 @@ describe('merge-ready cmux status', () => {
       ['ci_failing', 'action_required'],
       ['changes_requested', 'action_required'],
       ['unresolved_conversations', 'quiet_blocked'],
+      ['ci_missing', 'quiet_blocked'],
       ['ci_running', 'waiting'],
       ['review_pending', 'waiting'],
     ] satisfies Array<[MergeReadyOpenItemId, MergeReadyAttentionBucket]>)(
@@ -643,6 +633,7 @@ describe('merge-ready cmux status', () => {
           url: 'https://meteorite.shopify.io/repos/shop/world/pulls/2033794',
         }),
       ],
+      ['unsafe PR number', createStatusWithItems([], { number: Number.MAX_SAFE_INTEGER + 1 })],
       ['closed PR', createStatusWithItems([], { lifecycle: 'closed' })],
       ['merged PR', createStatusWithItems([], { lifecycle: 'merged' })],
     ])('maps %s to unknown', (_name, status) => {
@@ -666,10 +657,9 @@ describe('merge-ready cmux status', () => {
         reason: null,
       },
       { items: ['review_pending', 'ci_running'], bucket: 'waiting', reason: null },
+      { items: ['ci_missing', 'ci_running'], bucket: 'waiting', reason: null },
     ] as const)('applies mixed precedence for $items', ({ items, bucket, reason }) => {
-      const attention = classifyMergeReadyAttention(
-        createStatusWithItems([...items] as MergeReadyOpenItemId[]),
-      );
+      const attention = classifyMergeReadyAttention(createStatusWithItems([...items]));
       expect(attention.bucket).toBe(bucket);
       expect(attention.bucket === 'unknown' ? undefined : attention.reason).toBe(reason);
     });
@@ -715,214 +705,129 @@ describe('merge-ready cmux status', () => {
         'action_required->ready',
         'quiet_blocked->ready',
       ]);
-
       for (const from of buckets) {
         for (const to of buckets) {
-          const run = createRunMock();
-          const publisher = createPublisher({ run })!;
-          if (from === 'unknown') {
-            publisher.observeUnknown();
-          } else {
-            publisher.observeAttention(createAttentionStatus(from));
-          }
-          if (to === 'unknown') {
-            publisher.observeUnknown();
-          } else {
-            publisher.observeAttention(createAttentionStatus(to));
-          }
+          const emit = createEmitMock();
+          const publisher = createPublisher({ emit })!;
+          if (from === 'unknown') publisher.observeUnknown();
+          else publisher.observeAttention(createAttentionStatus(from));
+          if (to === 'unknown') publisher.observeUnknown();
+          else publisher.observeAttention(createAttentionStatus(to));
           await publisher.shutdown();
-
-          expect(notificationCalls(run).length, `${from}->${to}`).toBe(
+          expect(notificationCalls(emit).length, `${from}->${to}`).toBe(
             notifyingEdges.has(`${from}->${to}`) ? 1 : 0,
           );
         }
       }
     });
 
-    it('uses exact title, subtitle, body, and argv for every payload', async () => {
-      const cases: Array<{ item: MergeReadyOpenItemId; body: string }> = [
-        { item: 'merge_conflicts', body: '❌ Merge conflicts need attention' },
-        { item: 'branch_out_of_date', body: '🔄 Branch is out of date' },
-        { item: 'merge_blocked', body: '❌ GitHub reports merge is blocked' },
-        { item: 'ci_failing', body: '❌ Required checks are failing' },
-        { item: 'changes_requested', body: '❌ Changes requested by reviewers' },
-      ];
-
-      for (const { item, body } of cases) {
-        const run = createRunMock();
-        const publisher = createPublisher({ run })!;
+    it.each([
+      { item: 'merge_conflicts', body: '❌ Merge conflicts need attention' },
+      { item: 'branch_out_of_date', body: '🔄 Branch is out of date' },
+      { item: 'merge_blocked', body: '❌ GitHub reports merge is blocked' },
+      { item: 'ci_failing', body: '❌ Required checks are failing' },
+      { item: 'changes_requested', body: '❌ Changes requested by reviewers' },
+    ] satisfies Array<{ item: MergeReadyOpenItemId; body: string }>)(
+      'uses exact notification text for $item with effects omitted',
+      async ({ item, body }) => {
+        const emit = createEmitMock();
+        const publisher = createPublisher({ emit })!;
         publisher.observeAttention(createAttentionStatus('ready'));
         publisher.observeAttention(createStatusWithItems([item]));
         await publisher.shutdown();
-        expect(notificationCalls(run)[0]?.[1]).toEqual([
-          '--socket',
-          '/tmp/cmux.sock',
-          'notify',
-          '--title',
-          'Merge Ready',
-          '--subtitle',
-          'robhowley/pi-userland PR #170',
-          '--body',
-          `robhowley/pi-userland PR #170 · ${body}`,
-          '--workspace',
-          'workspace:1',
+        expect(notificationCalls(emit)).toEqual([
+          {
+            producer: 'pi-merge-ready',
+            title: 'Merge Ready',
+            subtitle: 'robhowley/pi-userland PR #170',
+            body: `robhowley/pi-userland PR #170 · ${body}`,
+          },
         ]);
-      }
-
-      const run = createRunMock();
-      const publisher = createPublisher({ run })!;
-      publisher.observeAttention(createAttentionStatus('action_required'));
-      publisher.observeAttention(createAttentionStatus('ready'));
-      await publisher.shutdown();
-      expect(notificationCalls(run)[0]?.[1]).toEqual([
-        '--socket',
-        '/tmp/cmux.sock',
-        'notify',
-        '--title',
-        'Merge Ready',
-        '--subtitle',
-        'robhowley/pi-userland PR #170',
-        '--body',
-        'robhowley/pi-userland PR #170 · ✅ Ready to merge',
-        '--workspace',
-        'workspace:1',
-      ]);
-    });
+      },
+    );
 
     it('treats first observations and PR identity changes as baselines', async () => {
-      const run = createRunMock();
-      const publisher = createPublisher({ run })!;
-
+      const emit = createEmitMock();
+      const publisher = createPublisher({ emit })!;
       publisher.observeAttention(createAttentionStatus('action_required'));
       publisher.observeAttention(createAttentionStatus('ready', 171));
       publisher.observeAttention(createAttentionStatus('action_required', 171));
-      await vi.waitFor(() => expect(notificationCalls(run)).toHaveLength(1));
       publisher.observeAttention(createAttentionStatus('ready', 171));
-      await vi.waitFor(() => expect(notificationCalls(run)).toHaveLength(2));
       await publisher.shutdown();
-
-      expect(notificationCalls(run)).toHaveLength(2);
-      expect(notificationCalls(run).map(([, args]) => args[8])).toEqual([
+      expect(notificationCalls(emit).map(({ body }) => body)).toEqual([
         'robhowley/pi-userland PR #171 · ❌ Required checks are failing',
         'robhowley/pi-userland PR #171 · ✅ Ready to merge',
       ]);
     });
 
     it('keeps same-bucket details, comments, and blocker churn silent', async () => {
-      const run = createRunMock();
-      const publisher = createPublisher({ run })!;
+      const emit = createEmitMock();
+      const publisher = createPublisher({ emit })!;
       const failing = createStatusWithItems(['ci_failing']);
-      const changedDetails = {
+      publisher.observeAttention(failing);
+      publisher.observeAttention({
         ...failing,
         openItems: [
           {
-            id: 'ci_failing' as const,
+            id: 'ci_failing',
             summary: 'Two failures',
-            details: [
-              { label: 'new check', status: 'failing' as const, url: 'https://example.test' },
-            ],
+            details: [{ label: 'new check', status: 'failing', url: 'https://example.test' }],
           },
         ],
-      };
-
-      publisher.observeAttention(failing);
-      publisher.observeAttention(changedDetails);
+      });
       publisher.observeAttention(createStatusWithItems(['changes_requested']));
       publisher.observeAttention(createStatusWithItems(['merge_conflicts']));
       publisher.observeAttention(createStatusWithItems(['draft']));
       publisher.observeAttention(createStatusWithItems(['unresolved_conversations']));
       await publisher.shutdown();
-
-      expect(notificationCalls(run)).toHaveLength(0);
+      expect(notificationCalls(emit)).toHaveLength(0);
     });
 
-    it('stores the baseline before failed transport and does not retry unchanged observations', async () => {
-      let notificationAttempts = 0;
-      const run = createRunMock(async (_command, args) => {
-        if (args[2] === 'notify') {
-          notificationAttempts += 1;
-          throw new Error('notification failed');
-        }
-      });
-      const publisher = createPublisher({ run })!;
+    it('unknown observations reset the baseline, while display-only enqueues do not observe', async () => {
+      const emit = createEmitMock();
+      const publisher = createPublisher({ emit })!;
+      publisher.observeAttention(createAttentionStatus('waiting'));
+      publisher.observeUnknown();
+      publisher.observeAttention(createAttentionStatus('ready'));
+      expect(notificationCalls(emit)).toHaveLength(0);
+      publisher.observeAttention(createAttentionStatus('waiting'));
+      publisher.enqueue({ kind: 'set', value: '❔ Unknown' });
+      publisher.observeAttention(createAttentionStatus('ready'));
+      await publisher.shutdown();
+      expect(notificationCalls(emit)).toHaveLength(1);
+    });
 
+    it('stores the baseline before a failed emitter and does not retry unchanged observations', async () => {
+      const emit = createEmitMock((channel) => {
+        if (channel === NOTIFY_EVENT) throw new Error('notification failed');
+      });
+      const publisher = createPublisher({ emit })!;
       publisher.observeAttention(createAttentionStatus('waiting'));
       publisher.observeAttention(createAttentionStatus('action_required'));
-      await vi.waitFor(() => expect(notificationAttempts).toBe(1));
       publisher.observeAttention(createAttentionStatus('action_required'));
       publisher.enqueue({ kind: 'set', value: 'pill survives' });
       await publisher.shutdown();
-
-      expect(notificationAttempts).toBe(1);
-      expect(run.mock.calls.some(([, args]) => args[2] === 'set-status')).toBe(true);
-      expect(run.mock.calls.at(-1)?.[1][2]).toBe('clear-status');
+      expect(notificationCalls(emit)).toHaveLength(1);
+      expect(emit.mock.calls.slice(-2)).toEqual([
+        [STATUS_EVENT, statusSnapshot('pill survives')],
+        [STATUS_EVENT, statusSnapshot()],
+      ]);
     });
 
-    it('serializes every notification across repeated cycles', async () => {
-      let releaseFirst!: () => void;
-      const first = new Promise<void>((resolve) => {
-        releaseFirst = resolve;
-      });
-      const bodies: string[] = [];
-      const run = createRunMock(async (_command, args) => {
-        if (args[2] !== 'notify') {
-          return;
-        }
-        bodies.push(args[8]!);
-        if (bodies.length === 1) {
-          await first;
-        }
-      });
-      const publisher = createPublisher({ run })!;
-
+    it('emits every notification across repeated cycles without a delivery queue', async () => {
+      const emit = createEmitMock(() => new Promise<void>(() => undefined));
+      const publisher = createPublisher({ emit })!;
       publisher.observeAttention(createAttentionStatus('waiting'));
       publisher.observeAttention(createAttentionStatus('ready'));
-      await vi.waitFor(() =>
-        expect(bodies).toEqual(['robhowley/pi-userland PR #170 · ✅ Ready to merge']),
-      );
       publisher.observeAttention(createAttentionStatus('action_required'));
       publisher.observeAttention(createAttentionStatus('ready'));
-      releaseFirst();
-      await vi.waitFor(() => expect(bodies).toHaveLength(3));
       await publisher.shutdown();
-
-      expect(bodies).toEqual([
+      expect(notificationCalls(emit).map(({ body }) => body)).toEqual([
         'robhowley/pi-userland PR #170 · ✅ Ready to merge',
         'robhowley/pi-userland PR #170 · ❌ Required checks are failing',
         'robhowley/pi-userland PR #170 · ✅ Ready to merge',
       ]);
-    });
-
-    it('shutdown rejects new work, drops queued notifications, waits active transport, and clears last', async () => {
-      let releaseNotification!: () => void;
-      const activeNotification = new Promise<void>((resolve) => {
-        releaseNotification = resolve;
-      });
-      const operations: string[] = [];
-      const run = createRunMock(async (_command, args) => {
-        const operation = args[2]!;
-        operations.push(operation);
-        if (operation === 'notify') {
-          await activeNotification;
-        }
-      });
-      const publisher = createPublisher({ run })!;
-
-      publisher.enqueue({ kind: 'set', value: 'current pill' });
-      publisher.observeAttention(createAttentionStatus('waiting'));
-      publisher.observeAttention(createAttentionStatus('ready'));
-      await vi.waitFor(() => expect(operations).toContain('notify'));
-      publisher.observeAttention(createAttentionStatus('action_required'));
-      const shutdown = publisher.shutdown();
-      publisher.enqueue({ kind: 'set', value: 'late pill' });
-      publisher.observeAttention(createAttentionStatus('ready'));
-      expect(operations).not.toContain('clear-status');
-      releaseNotification();
-      await shutdown;
-
-      expect(operations.filter((operation) => operation === 'notify')).toHaveLength(1);
-      expect(operations.at(-1)).toBe('clear-status');
-      expect(run.mock.calls.some(([, args]) => args.includes('late pill'))).toBe(false);
+      expect(emit.mock.calls.at(-1)).toEqual([STATUS_EVENT, statusSnapshot()]);
     });
   });
 });
