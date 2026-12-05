@@ -270,9 +270,9 @@ describe('auto repair through the existing poller', () => {
     await r.event('session_start');
     await r.toggle();
     const text = r.text();
-    const publishes = r.emit.mock.calls.length;
+    const publishes = publisher.enqueue.mock.calls.length;
     await r.command(`--url ${status.pr!.url}`);
-    expect(r.emit).toHaveBeenCalledTimes(publishes);
+    expect(publisher.enqueue).toHaveBeenCalledTimes(publishes);
     expect(r.text()).toBe(text);
     await r.poll();
     expect(r.sendUserMessage).not.toHaveBeenCalled();
@@ -697,11 +697,11 @@ describe('auto repair through the existing poller', () => {
     await drain();
     await r.event('session_start');
     const count = r.ctx.ui.notify.mock.calls.length;
-    const publishes = r.emit.mock.calls.length;
+    const publishes = publisher.enqueue.mock.calls.length;
     failure!(new Error('old compact failed'));
     await finishing;
     expect(r.ctx.ui.notify).toHaveBeenCalledTimes(count);
-    expect(r.emit).toHaveBeenCalledTimes(publishes);
+    expect(publisher.enqueue).toHaveBeenCalledTimes(publishes);
     expect(r.text()).not.toContain('Auto');
   });
 
@@ -736,18 +736,19 @@ describe('auto repair through the existing poller', () => {
     await r.toggle();
     await r.command('');
     expect(r.text()).toContain('Ready · Auto');
-    const publishes = r.emit.mock.calls.length;
+    const publishes = publisher.enqueue.mock.calls.length;
     const text = r.text();
     await r.command(`--url ${pr.url}`);
-    expect(r.emit).toHaveBeenCalledTimes(publishes);
+    expect(publisher.enqueue).toHaveBeenCalledTimes(publishes);
     expect(r.text()).toBe(text);
     expect(r.sendUserMessage).not.toHaveBeenCalled();
     r.status(blocked());
     await r.poll();
     await r.command('');
     expect(r.text()).toContain('Repairing · CI');
-    const view = r.emit.mock.calls.at(-1)?.[1];
-    expect(JSON.stringify(view)).toContain('Repairing · CI');
+    expect(publisher.enqueue).toHaveBeenLastCalledWith(
+      expect.objectContaining({ value: expect.stringContaining('Repairing · CI') }),
+    );
   });
 
   it('does not repair from cached reads, direct syncs, unknown or incomplete observations', async () => {
@@ -863,10 +864,10 @@ describe('auto repair through the existing poller', () => {
     await drain();
     r.status(ready());
     await r.event('session_start');
-    const publishes = r.emit.mock.calls.length;
+    const publishes = publisher.enqueue.mock.calls.length;
     gate.resolve(ready());
     await finishing;
-    expect(r.emit).toHaveBeenCalledTimes(publishes);
+    expect(publisher.enqueue).toHaveBeenCalledTimes(publishes);
     expect(r.ctx.compact).not.toHaveBeenCalled();
     expect(r.text()).not.toContain('Auto');
   });
@@ -890,7 +891,7 @@ describe('auto repair through the existing poller', () => {
     expect(r.ctx.compact).not.toHaveBeenCalled();
   });
 
-  it('publishes one shared footer/cmux/Junction rendering and does not observe attention on mode-only changes', async () => {
+  it('passes the footer rendering to the publisher without observing attention on mode-only changes', async () => {
     const r = runtime();
     await r.event('session_start');
     await r.toggle();
@@ -903,7 +904,6 @@ describe('auto repair through the existing poller', () => {
         .at(-1)?.[0]
         .value.replace('[PR #64](https://forge.example/team/repo/pull/64)', '#64');
       expect(cmux).toBe(text);
-      expect(JSON.stringify(r.emit.mock.calls.at(-1)?.[1])).toContain(text);
     };
     assertSurfaces();
     await r.toggle();

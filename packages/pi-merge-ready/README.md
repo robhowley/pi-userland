@@ -51,15 +51,25 @@ The Pi status bar shows the current branch PR number and its top readiness state
 
 #### status pills
 
-When Pi runs in [cmux](https://cmux.com/), the same current-branch status appears in the workspace sidebar:
+With **cmux 0.65.2 (113)+** and **Junction 1.0.0+** installed and active in Pi, the same current-branch status appears in the [cmux](https://cmux.com/) workspace sidebar:
 
 <img src="https://raw.githubusercontent.com/robhowley/pi-userland/main/packages/pi-merge-ready/img/cmux-pr-status.png" alt="cmux workspace sidebar showing Pi thinking and PR #173 mergeable with one comment" width="422">
 
-Click the PR number to open the pull request. cmux integration is enabled by default. To disable it, set `pi-merge-ready.cmux.enabled` to `false` and reload Pi.
+Click the PR number to open the pull request. Integration is enabled by default in interactive TUI sessions inside cmux, outside CI, with both `CMUX_SOCKET_PATH` and `CMUX_WORKSPACE_ID` set. To disable it, set `pi-merge-ready.cmux.enabled` to `false` and restart Pi.
+
+Merge Ready sends status and notification events to Junction. It no longer calls the cmux CLI or publishes the old Merge Ready-specific Junction channel. Without Junction, sidebar status and cmux notifications are unavailable; the Pi footer, commands, tool, polling, and auto-repair still work.
+
+Restart Pi after upgrading so the old and new publishers do not run together. Only if the old shared `pi-merge-ready` status pill remains after restart, remove that stranded key manually in the affected workspace:
+
+```bash
+cmux --socket "$CMUX_SOCKET_PATH" clear-status pi-merge-ready --workspace "$CMUX_WORKSPACE_ID"
+```
+
+This is a one-time cleanup of the legacy key, not a command Merge Ready runs.
 
 #### notifications
 
-For GitHub PRs, cmux sends a notification when the current-branch PR has an actionable merge-readiness change:
+For GitHub PRs, Merge Ready asks Junction to notify through cmux when the current-branch PR has an actionable merge-readiness change:
 
 | From    | To              |
 | ------- | --------------- |
@@ -210,7 +220,7 @@ Configure the package in Pi's `settings.json`:
 | `autoCompactRepair`          | `true`  | Compact after confirmed repair recovery; status polling continues. |
 | `cacheTTLSeconds`            | `60`    | Cache the current-branch status bar result for this many seconds.  |
 | `enableStatusBarDiagnostics` | `false` | Write status refresh diagnostics as JSONL.                         |
-| `cmux.enabled`               | `true`  | Show status and notifications when Pi runs in cmux.                |
+| `cmux.enabled`               | `true`  | Send cmux status and notifications through active Junction.        |
 | `repairGuidance`             | `{}`    | Add blocker-specific instructions to repair handoffs.              |
 
 `repairGuidance` accepts only `branch_out_of_date`, `merge_conflicts`, and `ci_failing`. Automatic current-branch repairs combine global and trusted-project guidance.

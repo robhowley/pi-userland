@@ -1695,7 +1695,17 @@ describe('merge-ready status bar', () => {
   });
 
   describe('cmux integration', () => {
+    let cmuxSettingsDir: string;
+    beforeEach(() => {
+      cmuxSettingsDir = mkdtempSync(join(tmpdir(), 'merge-ready-cmux-hooks-'));
+      vi.stubEnv('PI_CODING_AGENT_DIR', cmuxSettingsDir);
+      vi.stubEnv('CMUX_WORKSPACE_ID', 'workspace-test');
+      vi.stubEnv('CMUX_SOCKET_PATH', '/tmp/merge-ready-test.sock');
+      vi.stubEnv('CI', undefined);
+    });
     afterEach(() => {
+      vi.unstubAllEnvs();
+      rmSync(cmuxSettingsDir, { recursive: true, force: true });
       vi.doUnmock('../../extensions/merge-ready/cmux-status.js');
       vi.doUnmock('../../extensions/merge-ready/merge-ready.js');
       vi.resetModules();
@@ -1717,35 +1727,31 @@ describe('merge-ready status bar', () => {
         .mockResolvedValueOnce(noPullRequest)
         .mockResolvedValueOnce(ambiguous)
         .mockRejectedValueOnce(new Error('ambient fetch failed'));
-      const enqueue = vi.fn();
-      const shutdown = vi.fn(async () => undefined);
-
       vi.resetModules();
       vi.doMock('../../extensions/merge-ready/merge-ready.js', async () => ({
         ...(await vi.importActual('../../extensions/merge-ready/merge-ready.js')),
         getMergeReadyStatus,
       }));
-      vi.doMock('../../extensions/merge-ready/cmux-status.js', async () => ({
-        ...(await vi.importActual('../../extensions/merge-ready/cmux-status.js')),
-        createMergeReadyCmuxPublisher: vi.fn(() => ({
-          enqueue,
-          observeAttention: vi.fn(),
-          observeUnknown: vi.fn(),
-          shutdown,
-        })),
-      }));
-
+      // Keep the production publisher: assertions cover the public event, not its internals.
       const statusBar = await import('../../extensions/merge-ready/status-bar.js');
-      const runtimes = [createMockAPI(), createMockAPI(), createMockAPI()];
+      const runtime = createMockAPI();
+      const emit = vi.fn();
+      const api = { ...runtime.api, events: { emit } };
       const tuiContext = Object.assign(createStatusContext(), { mode: 'tui' });
-      for (const runtime of runtimes) {
-        statusBar.registerMergeReadyStatusBar(runtime.api);
-        await runtime.getHandler('session_start')?.({ reason: 'startup' }, tuiContext);
-      }
+      statusBar.registerMergeReadyStatusBar(api);
+      await runtime.getHandler('session_start')?.({ reason: 'startup' }, tuiContext);
+      await statusBar.refreshMergeReadyStatusBar({ owner: api, exec: api.exec, ctx: tuiContext, force: true });
+      await statusBar.refreshMergeReadyStatusBar({ owner: api, exec: api.exec, ctx: tuiContext, force: true });
 
-      expect(enqueue).toHaveBeenNthCalledWith(1, { kind: 'clear' });
-      expect(enqueue).toHaveBeenNthCalledWith(2, { kind: 'set', value: '❔ Unknown' });
-      expect(enqueue).toHaveBeenNthCalledWith(3, { kind: 'set', value: '❔ Unknown' });
+      // Repeated Unknown is deduplicated; absence withdraws rather than showing No PR.
+      expect(emit.mock.calls).toEqual([
+        ['pi-cmux-junction:status', { producer: 'pi-merge-ready', statuses: [] }],
+        ['pi-cmux-junction:status', {
+          producer: 'pi-merge-ready',
+          statuses: [{ key: 'current-branch', value: '❔ Unknown' }],
+        }],
+      ]);
+      await runtime.getHandler('session_shutdown')?.({}, tuiContext);
     });
 
     it('publishes only fresh ownership-approved current-branch applications', async () => {
