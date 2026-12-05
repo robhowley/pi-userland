@@ -21,9 +21,9 @@ yolo-seatbelt intercepts bash tool calls and evaluates commands against a set of
 
 | Category                 | Rules                | Description            |
 |--------------------------|----------------------|------------------------|
-| `rm-rf-root`             | `rm -rf /`           | delete entire filesystem |
+| `rm-rf-root`             | `rm -rf /`           | literal `/`, ASCII immediate-root names, or known macOS aliases (or contents) |
 | `rm-rf-git`              | `rm -rf .git`        | delete repository      |
-| `rm-rf-home`             | `rm -rf ~`           | delete home directory  |
+| `rm-rf-home`             | `rm -rf ~`           | current home directory or contents |
 | `rm-rf`                  | `rm -rf`             | dangerous without path |
 | `find-delete`            | `find ... -delete`   | delete via find        |
 | `chmod-recursive`        | `chmod -R`           | recursive permissions  |
@@ -44,6 +44,43 @@ yolo-seatbelt intercepts bash tool calls and evaluates commands against a set of
 | `git.filter-branch`      | `git filter-branch`  | |
 | `git.update-ref`         | `git update-ref`     | |
 | `git.reflog-expire`      | `git reflog expire`  | |
+
+### Git search exclusions
+
+`path.git` ignores common Git exclusion patterns by default, including searches
+in pipelines and command lists:
+
+```sh
+grep -RIn --exclude-dir=.git smoke . | head -100
+rg -n smoke -g '!**/.git/**' .
+find . -type f -not -path './.git/*' | sort
+find . -path './.git' -prune -o -type f -print
+```
+
+This is pattern-based friction reduction, not validated shell exclusion semantics.
+Exclusion-looking text inside quoted search patterns can be mistaken for options;
+option ordering, find expression meaning, and arbitrary shell syntax are not
+validated. An ignored pattern does not prove that a tool avoids traversing `.git`.
+Grouped find prunes and executable search options such as `find -exec` and
+`rg --pre` are not exempted.
+
+Direct `.git` operands, redirects, and later references still match `path.git`.
+Severity overrides still apply. All other rules inspect the original command.
+
+### Literal deletion targets
+
+Recursive forced removal of `/`, ASCII immediate-root names such as `/tmp`, the
+current home (`~`, `$HOME`, `${HOME}`, or its literal path), and the exact macOS
+aliases `/private/tmp`, `/private/var`, `/private/etc` is blocked by default.
+Common recursive/force flags, quoted targets, later operands, trailing slashes,
+and bulk stars such as `/tmp/*` are recognized. Home matches use `rm-rf-home`;
+root and alias matches use `rm-rf-root`, with independent severity overrides.
+
+This checks spelling, not filesystem identity or shell execution. It does not
+resolve cwd, `..`, symlinks, arbitrary variables, or actual mounts. Descendants
+such as `/tmp/build` and unlisted mount paths remain subject to the existing
+`rm-rf` rule (ASK by default). Quoted examples can still match, and unsupported
+spellings can be missed; there is no blanket block for unrecognized rm syntax.
 
 ## Configuration
 
