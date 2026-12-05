@@ -5,6 +5,7 @@
  */
 
 import { BUILTIN_RULES, RuleDefinition, RuleSeverity } from './rules.js';
+import { withoutGitExclusions } from './git-exclusions.js';
 
 export { BUILTIN_RULES } from './rules.js';
 export type { RuleDefinition, RuleSeverity } from './rules.js';
@@ -51,9 +52,9 @@ export function classifyRule(
 ): RuleDefinition | undefined {
   const sortedRules = sortByEffectiveSeverity(BUILTIN_RULES, config);
   for (const rule of sortedRules) {
-    if (rule.pattern.test(command)) {
-      return rule;
-    }
+    if (!rule.pattern.test(command)) continue;
+    if (rule.id === 'path.git' && !rule.pattern.test(withoutGitExclusions(command))) continue;
+    return rule;
   }
   return undefined;
 }
