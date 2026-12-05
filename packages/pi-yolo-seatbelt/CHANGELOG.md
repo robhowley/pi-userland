@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1](https://github.com/robhowley/pi-userland/compare/pi-yolo-seatbelt-v0.5.0...pi-yolo-seatbelt-v0.5.1) (2026-12-05)
+
+
+### Bug Fixes
+
+* **pi-yolo-seatbelt:** match literal deletion targets ([#285](https://github.com/robhowley/pi-userland/issues/285)) ([7b21562](https://github.com/robhowley/pi-userland/commit/7b21562f9760e03566aa35b7e44a98bc3743ab70))
+* **pi-yolo-seatbelt:** recognize Git search exclusions ([#284](https://github.com/robhowley/pi-userland/issues/284)) ([ef9c0db](https://github.com/robhowley/pi-userland/commit/ef9c0db0e4acfecf4dbec06a0edc18429a92f1e0))
+
 ## [0.5.0](https://github.com/robhowley/pi-userland/compare/pi-yolo-seatbelt-v0.4.0...pi-yolo-seatbelt-v0.5.0) (2026-08-20)
 
 

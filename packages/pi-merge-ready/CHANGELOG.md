@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v1.0.0...pi-merge-ready-v2.0.0) (2026-12-05)
+
+
+### ⚠ BREAKING CHANGES
+
+* **pi-merge-ready:** publish cmux output through Junction ([#289](https://github.com/robhowley/pi-userland/issues/289))
+
+### Features
+
+* **pi-merge-ready:** publish cmux output through Junction ([#289](https://github.com/robhowley/pi-userland/issues/289)) ([0581f13](https://github.com/robhowley/pi-userland/commit/0581f1382f5f3df9e529edbfab7d8f3c7643aa7f))
+
 ## [1.0.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v0.17.0...pi-merge-ready-v1.0.0) (2026-12-04)
 
 
