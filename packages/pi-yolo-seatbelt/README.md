@@ -45,28 +45,6 @@ yolo-seatbelt intercepts bash tool calls and evaluates commands against a set of
 | `git.update-ref`         | `git update-ref`     | |
 | `git.reflog-expire`      | `git reflog expire`  | |
 
-### Git search exclusions
-
-`path.git` ignores common Git exclusion patterns by default, including searches
-in pipelines and command lists:
-
-```sh
-grep -RIn --exclude-dir=.git smoke . | head -100
-rg -n smoke -g '!**/.git/**' .
-find . -type f -not -path './.git/*' | sort
-find . -path './.git' -prune -o -type f -print
-```
-
-This is pattern-based friction reduction, not validated shell exclusion semantics.
-Exclusion-looking text inside quoted search patterns can be mistaken for options;
-option ordering, find expression meaning, and arbitrary shell syntax are not
-validated. An ignored pattern does not prove that a tool avoids traversing `.git`.
-Grouped find prunes and executable search options such as `find -exec` and
-`rg --pre` are not exempted.
-
-Direct `.git` operands, redirects, and later references still match `path.git`.
-Severity overrides still apply. All other rules inspect the original command.
-
 ## Configuration
 
 Create `~/.pi/agent/yolo-seatbelt.json`:
