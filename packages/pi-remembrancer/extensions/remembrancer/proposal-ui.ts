@@ -138,7 +138,7 @@ function savedReviewText(proposal: Proposal): string {
         ]),
   ].join('\n');
 }
-export function previewText(preview: TaskPreview, unavailable?: string): string {
+export function previewText(preview: TaskPreview, unavailable?: string, width?: number): string {
   const { proposal, task } = preview;
   const draft = proposal.draft ?? proposal;
   const change = draft.change;
@@ -197,7 +197,12 @@ export function previewText(preview: TaskPreview, unavailable?: string): string 
       Array.isArray(task['annotations']) &&
       task['annotations'].some((item) => item.description === annotation);
     lines.push(`  Add note ${index + 1}${matches ? ' (already present, retained)' : ''}`);
-    for (const line of annotation.split('\n')) lines.push(`  │ ${displayText(line)}`);
+    for (const line of annotation.split('\n')) {
+      const text = displayText(line);
+      const parts = width === undefined ? [text] : wrapTextWithAnsi(text, Math.max(1, width - 4));
+      for (const [index, part] of parts.entries())
+        lines.push(`${index === 0 ? '  │ ' : '    '}${part}`);
+    }
   }
   lines.push(
     '',
@@ -532,12 +537,13 @@ export async function openProposals(
             } else if (expanded && proposal) {
               body = wrapTextWithAnsi(
                 preview
-                  ? previewText(preview)
+                  ? previewText(preview, undefined, bodyWidth)
                   : previewText(
                       { proposal, task: null },
                       loading
                         ? 'Loading current target…'
                         : `Preview unavailable: ${exact(previewError)}`,
+                      bodyWidth,
                     ),
                 bodyWidth,
               );

@@ -2121,29 +2121,68 @@ it('rationale has indented physical lines while the title keeps its newline visi
   expect(terminalControls(text)).toEqual([]);
 });
 
-it('marked note lines preserve empty lines and distinguish saved newlines from visual wraps', async () => {
-  const f = setup({
-    ...update,
-    change: {
-      ...update.change,
-      annotations: ['A long line ' + 'words '.repeat(20) + 'end\n\nNext\\nnot a newline\n'],
-    },
-  });
-  const preview = previewText(await previewProposal(f.store, f.proposal.id, f.execute));
-  expect(preview).toContain('end\n  │ \n  │ Next\\\\nnot a newline\n  │ \n');
-  await driveUI(
-    f.store,
-    f.execute,
-    async (screen) => {
-      await screen.press(keys.enter);
-      const text = await screen.pages();
-      expect(text).toMatch(/words[^\n]*\n│words/u);
-      expect(text).toContain('│ Next\\\\nnot a newline');
-      expect(text).toMatch(/^│ {2}│ +[█│]│$/mu);
-    },
-    { columns: 48, rows: 32 },
-  );
-});
+it.each([
+  [80, 24],
+  [48, 32],
+])(
+  'marked saved lines and unmarked visual wraps align note text at %ix%i',
+  async (columns, rows) => {
+    const firstLine = 'A long line ' + 'words 界😀 '.repeat(20) + '界😀'.repeat(40) + 'end';
+    const f = setup({
+      ...update,
+      change: {
+        ...update.change,
+        annotations: [firstLine + '\n\nNext\\nnot a newline\n'],
+      },
+    });
+    const preview = previewText(await previewProposal(f.store, f.proposal.id, f.execute));
+    expect(preview).toContain('end\n  │ \n  │ Next\\\\nnot a newline\n  │ \n');
+    await driveUI(
+      f.store,
+      f.execute,
+      async (screen) => {
+        await screen.press(keys.enter);
+        const renderedRows: string[] = [];
+        for (let page = 0; page < 100; page++) {
+          const lines = screen.lines();
+          expect(lines.length).toBeLessThanOrEqual(rows - 2);
+          for (const line of lines) expect(visibleWidth(line), line).toBeLessThanOrEqual(columns);
+          const text = lines.join('\n');
+          for (const action of [/ctrl\+a/i, /dismiss/i, /source/i, /history/i, /esc/i])
+            expect(text).toMatch(action);
+          const start = Number(text.match(/Rows (\d+)-/)?.[1]) - 1;
+          lines
+            .filter((line) => /[█│]│$/u.test(line))
+            .forEach((line, index) => {
+              renderedRows[start + index] = line.slice(1, -2).trimEnd();
+            });
+          await screen.press(keys.pageDown);
+          if (screen.text() === text) break;
+        }
+        const label = renderedRows.indexOf('  Add note 1');
+        expect(label).toBeGreaterThanOrEqual(0);
+        const noteRows = renderedRows.slice(label + 1, renderedRows.indexOf('', label + 1));
+        expect(noteRows[0]).toMatch(/^ {2}│ A long line/u);
+        const blank = noteRows.indexOf('  │');
+        expect(blank).toBeGreaterThan(1);
+        for (const continuation of noteRows.slice(1, blank)) {
+          expect(continuation).toMatch(/^ {4}\S/u);
+          expect(continuation).not.toContain('│');
+        }
+        expect(
+          noteRows
+            .slice(0, blank)
+            .map((line) => line.slice(4))
+            .join('')
+            .replaceAll(' ', ''),
+        ).toBe(firstLine.replaceAll(' ', ''));
+        expect(noteRows.slice(blank)).toEqual(['  │', '  │ Next\\\\nnot a newline', '  │']);
+        expect(terminalControls(renderedRows.join('\n'))).toEqual([]);
+      },
+      { columns, rows },
+    );
+  },
+);
 
 it('preview distinguishes unset, null, empty, exact dates, safe whitespace and already matching values', async () => {
   const f = setup({
