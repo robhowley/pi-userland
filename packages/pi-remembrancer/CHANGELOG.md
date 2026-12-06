@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.3](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.6.2...pi-remembrancer-v0.6.3) (2026-12-06)
+
+
+### Bug Fixes
+
+* **pi-remembrancer:** clarify expanded proposal review ([#290](https://github.com/robhowley/pi-userland/issues/290)) ([fc43c93](https://github.com/robhowley/pi-userland/commit/fc43c93d43118f797f49acc1aa9d9e278354ee2f))
+
 ## [0.6.2](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.6.1...pi-remembrancer-v0.6.2) (2026-12-04)
 
 
