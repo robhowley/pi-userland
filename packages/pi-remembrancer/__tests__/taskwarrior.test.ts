@@ -592,6 +592,7 @@ it('a failed task preview retains saved rationale and quotes without reading sou
     for (const value of ['Task unavailable', 'Send comparison', 'Promised'])
       expect(text).toContain(value);
     expect(readSource).not.toHaveBeenCalled();
+    for (let page = 0; page < 20; page++) await screen.press(keys.pageUp);
     await screen.press(keys.apply);
     expect(await screen.pages()).toContain('Task unavailable');
     expect(f.store.proposal(f.proposal.id)?.state).toBe('pending');
@@ -879,11 +880,11 @@ it('preview shows the actual target and changed project, not the old extraction 
     await screen.press(keys.enter);
     const text = (await screen.pages()).replace(/[\s│█]/gu, '');
     for (const line of [
-      'Current description: "Actual description"',
-      'Project: "Current project" (current)',
+      'Actual description',
+      'project "Current project" (current)',
       'Saved fallback description (not current): "Before"',
       'Saved fallback project (not current): "work"',
-      'waitingon: "Actual prerequisite" -> null',
+      'waitingon: "Actual prerequisite" → null',
     ])
       expect(text).toContain(line.replace(/\s/gu, ''));
     for (const omitted of [
@@ -1091,7 +1092,7 @@ it('formats only visible collapsed summaries in a large Inbox', async () => {
     screen.resize(100, 40);
     expect(paint()).toContain('> "Task 0001"');
     await screen.press(keys.enter);
-    expect(screen.text()).toContain('Saved title');
+    expect(screen.text()).toContain('Proposed changes');
     expect(screen.text()).toContain('Task 0001');
     expect(screen.text()).not.toContain('Task 0002');
     await screen.press(keys.enter);
@@ -1529,11 +1530,11 @@ it.each([false, true])(
       if (expanded) {
         screen.resize(80, 24);
         await screen.press(keys.enter);
-        const headerRow = screen.lines().findIndex((line) => line.includes('First'));
+        expect(screen.text().match(/First/g)).toHaveLength(1);
         const before = screen.text();
         await screen.press(keys.pageDown);
         expect(screen.text()).not.toBe(before);
-        expect(screen.lines()[headerRow]).toContain('First');
+        expect(screen.text()).toContain('Task proposals');
       }
       expect(screen.text()).toMatch(/d\b[^\n]*dismiss/i);
       await screen.press('d');
@@ -1660,10 +1661,10 @@ it.each(['completion', 'interrupted update', 'unresolved question'] as const)(
       const review = (await screen.pages()).replace(/[\s│█]/gu, '');
       expect(review).toContain(
         (kind === 'completion'
-          ? 'status: "pending" -> "completed"'
+          ? 'status: "pending" → "completed"'
           : kind === 'interrupted update'
-            ? 'status: "completed" -> "pending"'
-            : 'Apply disabled: "Which delivery date?"'
+            ? 'Verification requires status: "pending" (current: "completed")'
+            : 'Needs an answer before applying: "Which delivery date?"'
         ).replace(/\s/gu, ''),
       );
       if (kind === 'unresolved question') {
@@ -2013,6 +2014,300 @@ it.each(['dismiss', 'preview freshness', 'partial task write'])(
   },
 );
 
+it.each([
+  [80, 24],
+  [48, 32],
+])(
+  'expanded changes lead evidence and IDs at %ix%i without repeating the selected title',
+  async (columns, rows) => {
+    const f = setup({
+      ...update,
+      change: {
+        operation: 'update',
+        targetUuid: uuid,
+        fields: { due: '20261210T170000Z' },
+        annotations: ['Include the results.\nLink the scorecard.'],
+      },
+    });
+    f.set({ ...record, id: 42, due: '20261208T170000Z' });
+    const preview = previewText(await previewProposal(f.store, f.proposal.id, f.execute));
+    expect(preview).toContain('due: "20261208T170000Z" → "20261210T170000Z"');
+    expect(preview).toContain('  │ Include the results.\n  │ Link the scorecard.');
+    expect(preview).toMatch(/^Before\n/);
+    expect(preview).toContain('Why it was proposed\n  Promised\n');
+    expect(preview.indexOf('Supporting quote')).toBeLessThan(preview.indexOf('Unmentioned fields'));
+    expect(preview.indexOf('Proposed changes')).toBeLessThan(
+      preview.indexOf('Why it was proposed'),
+    );
+    expect(preview.indexOf('Why it was proposed')).toBeLessThan(
+      preview.indexOf('Saved quote · "user" · "2026-01-01"'),
+    );
+    expect(preview.indexOf('Supporting quote')).toBeLessThan(preview.indexOf('Proposal ID:'));
+    await driveUI(
+      f.store,
+      f.execute,
+      async (screen) => {
+        await screen.press(keys.enter);
+        const text = screen.text();
+        expect(text.match(/Before/g)).toHaveLength(1);
+        expect(text).toContain('task #42');
+        expect(text).toContain('work');
+        expect(text).toContain('→');
+        expect(text).not.toContain('Proposal ID:');
+        for (const action of ['Ctrl+A Apply', 'Source', 'History', 'Esc'])
+          expect(text).toContain(action);
+        expect(screen.lines().length).toBeLessThanOrEqual(rows - 2);
+        expect(screen.lines().every((line) => visibleWidth(line) <= columns)).toBe(true);
+        const pages = await screen.pages();
+        expect(pages).toContain('Why it was proposed');
+      },
+      { columns, rows },
+    );
+    expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+  },
+);
+
+it.each(['missing', 'error'] as const)(
+  'unavailable target (%s) shows saved target, unverified changes, then evidence',
+  async (kind) => {
+    const f = setup(update);
+    f.set(null);
+    if (kind === 'error') f.execute.mockRejectedValue(new Error('Read failed'));
+    const blocker = kind === 'missing' ? 'Task not found' : 'Preview unavailable';
+    const preview = previewText(
+      { proposal: f.proposal, task: null },
+      kind === 'error' ? 'Preview unavailable: Read failed' : undefined,
+    );
+    expect(preview).toMatch(new RegExp(`^${blocker}`));
+    expect(preview).toContain('Saved target title (not current): Before');
+    expect(preview).toContain('Saved target project (not current): "work"');
+    expect(preview).toContain('description: (current unavailable) → "After"');
+    expect(preview.match(/Saved target title/g)).toHaveLength(1);
+    expect(preview.match(/Saved target project/g)).toHaveLength(1);
+    expect(preview).not.toContain('Saved fallback');
+    await driveUI(f.store, f.execute, async (screen) => {
+      await screen.press(keys.enter);
+      const text = (await screen.pages()).replace(/[\s│█]/gu, '');
+      const sections = [
+        blocker,
+        'Saved target title (not current): Before',
+        'Saved target project (not current): "work"',
+        'Proposed changes (unverified)',
+        'description: (current unavailable) → "After"',
+        'Why it was proposed',
+        'Supporting quote',
+      ];
+      const positions = sections.map((section) => text.indexOf(section.replace(/\s/gu, '')));
+      expect(positions.every((position) => position >= 0)).toBe(true);
+      expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    });
+    expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+  },
+);
+
+it('rationale has indented physical lines while the title keeps its newline visibly escaped', async () => {
+  const f = setup(update);
+  const text = previewText({
+    proposal: {
+      ...f.proposal,
+      explanation: 'First line\n\nTask and proposal details\n leading  spaces\t\r\u001b\u202e',
+    },
+    task: { ...record, description: 'Title\ncontinuation' },
+  });
+  expect(text).toMatch(/^Title\\ncontinuation\nUPDATE/u);
+  expect(text).toContain(
+    'Why it was proposed\n  First line\n  \n  Task and proposal details\n  \\u0020leading\\u0020\\u0020spaces\\t\\r\\u001b\\u202e\nEvidence:',
+  );
+  expect(terminalControls(text)).toEqual([]);
+});
+
+it.each([
+  [80, 24],
+  [48, 32],
+])(
+  'marked saved lines and unmarked visual wraps align note text at %ix%i',
+  async (columns, rows) => {
+    const firstLine = 'A long line ' + 'words 界😀 '.repeat(20) + '界😀'.repeat(40) + 'end';
+    const f = setup({
+      ...update,
+      change: {
+        ...update.change,
+        annotations: [firstLine + '\n\nNext\\nnot a newline\n'],
+      },
+    });
+    const preview = previewText(await previewProposal(f.store, f.proposal.id, f.execute));
+    expect(preview).toContain('end\n  │ \n  │ Next\\\\nnot a newline\n  │ \n');
+    await driveUI(
+      f.store,
+      f.execute,
+      async (screen) => {
+        await screen.press(keys.enter);
+        const renderedRows: string[] = [];
+        for (let page = 0; page < 100; page++) {
+          const lines = screen.lines();
+          expect(lines.length).toBeLessThanOrEqual(rows - 2);
+          for (const line of lines) expect(visibleWidth(line), line).toBeLessThanOrEqual(columns);
+          const text = lines.join('\n');
+          for (const action of [/ctrl\+a/i, /dismiss/i, /source/i, /history/i, /esc/i])
+            expect(text).toMatch(action);
+          const start = Number(text.match(/Rows (\d+)-/)?.[1]) - 1;
+          lines
+            .filter((line) => /[█│]│$/u.test(line))
+            .forEach((line, index) => {
+              renderedRows[start + index] = line.slice(1, -2).trimEnd();
+            });
+          await screen.press(keys.pageDown);
+          if (screen.text() === text) break;
+        }
+        const label = renderedRows.indexOf('  Add note 1');
+        expect(label).toBeGreaterThanOrEqual(0);
+        const noteRows = renderedRows.slice(label + 1, renderedRows.indexOf('', label + 1));
+        expect(noteRows[0]).toMatch(/^ {2}│ A long line/u);
+        const blank = noteRows.indexOf('  │');
+        expect(blank).toBeGreaterThan(1);
+        for (const continuation of noteRows.slice(1, blank)) {
+          expect(continuation).toMatch(/^ {4}\S/u);
+          expect(continuation).not.toContain('│');
+        }
+        expect(
+          noteRows
+            .slice(0, blank)
+            .map((line) => line.slice(4))
+            .join('')
+            .replaceAll(' ', ''),
+        ).toBe(firstLine.replaceAll(' ', ''));
+        expect(noteRows.slice(blank)).toEqual(['  │', '  │ Next\\\\nnot a newline', '  │']);
+        expect(terminalControls(renderedRows.join('\n'))).toEqual([]);
+      },
+      { columns, rows },
+    );
+  },
+);
+
+it('preview distinguishes unset, null, empty, exact dates, safe whitespace and already matching values', async () => {
+  const f = setup({
+    ...update,
+    change: {
+      operation: 'update',
+      targetUuid: uuid,
+      fields: {
+        due: null,
+        wait: null,
+        project: null,
+        description: 'Before',
+        scheduled: '20261210T170000Z',
+      },
+      annotations: [' leading  spaces \n\t\r\u001b\u009b\u202e\u00a0'],
+    },
+  });
+  f.set({
+    ...record,
+    due: null,
+    wait: '',
+    annotations: [
+      { entry: '20260101T000000Z', description: ' leading  spaces \n\t\r\u001b\u009b\u202e\u00a0' },
+    ],
+  });
+  const text = previewText(await previewProposal(f.store, f.proposal.id, f.execute));
+  expect(text).toContain('due: null → null (already matches)');
+  expect(text).toContain('wait: "" → null');
+  expect(text).toContain('scheduled: (unset) → "20261210T170000Z"');
+  expect(text).toContain('description: "Before" → "Before" (already matches)');
+  expect(text).toContain('Add note 1 (already present, retained)');
+  expect(text).toContain(
+    '│ \\u0020leading\\u0020\\u0020spaces\\u0020\n  │ \\t\\r\\u001b\\u009b\\u202e\\u00a0',
+  );
+  expect(terminalControls(text)).toEqual([]);
+  const complete = previewText({
+    proposal: {
+      ...f.proposal,
+      change: { operation: 'complete', targetUuid: uuid, annotations: [] },
+    },
+    task: { ...record, status: 'completed' },
+  });
+  expect(complete).toContain(
+    'Complete task\n  status: "completed" → "completed" (already matches)',
+  );
+  const add = previewText({
+    proposal: {
+      ...f.proposal,
+      change: { operation: 'add', fields: { description: 'New' }, annotations: [] },
+      expected: null,
+    },
+    task: null,
+  });
+  expect(add).toContain('Create task');
+  expect(add).toContain('description: "New"');
+  expect(add).not.toContain('→');
+  expect(add).not.toContain('task #');
+  const unavailableAdd = previewText(
+    {
+      proposal: {
+        ...f.proposal,
+        change: { operation: 'add', fields: { description: 'New' }, annotations: [] },
+        expected: null,
+      },
+      task: null,
+    },
+    'Loading current target…',
+  );
+  expect(unavailableAdd).toContain('Current target not verified.');
+  expect(unavailableAdd).not.toContain('No current target.');
+});
+
+it.each([
+  [80, 24],
+  [48, 32],
+])(
+  'blockers and verify-only remain honest with visible actions at %ix%i',
+  async (columns, rows) => {
+    for (const kind of ['question', 'missing', 'applying', 'uncertain'] as const) {
+      const f = setup({ ...update, question: kind === 'question' ? 'Which date?' : null });
+      if (kind === 'missing') f.set(null);
+      if (kind === 'applying' || kind === 'uncertain') {
+        const claim = f.store.claimProposal(f.proposal.id, 1, snapshot(record));
+        if (kind === 'uncertain')
+          f.store.recordProposalResult(claim.id, claim.revision, claim.claim!, {
+            state: 'uncertain',
+            verified: null,
+            actual: null,
+            error: 'Not verified',
+          });
+      }
+      await driveUI(
+        f.store,
+        f.execute,
+        async (screen) => {
+          await screen.press(keys.enter);
+          const text = screen.text().replace(/[\s│█]/gu, '');
+          expect(text).toContain(
+            (kind === 'question'
+              ? 'Needs an answer before applying'
+              : kind === 'missing'
+                ? 'Task not found'
+                : 'Verify only (no replay)'
+            ).replace(/\s/gu, ''),
+          );
+          expect(text).toContain(
+            (kind === 'question' || kind === 'missing'
+              ? 'Ctrl+A Blocked'
+              : 'Ctrl+A Verify only (no replay)'
+            ).replace(/\s/gu, ''),
+          );
+          expect(screen.lines().length).toBeLessThanOrEqual(rows - 2);
+          expect(screen.lines().every((line) => visibleWidth(line) <= columns)).toBe(true);
+          await screen.press(keys.apply);
+          expect(f.store.proposal(f.proposal.id)?.state).toBe(
+            kind === 'applying' || kind === 'uncertain' ? kind : 'pending',
+          );
+        },
+        { columns, rows },
+      );
+      expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+    }
+  },
+);
+
 const longNotes = Array.from(
   { length: 4 },
   (_, note) =>
@@ -2097,11 +2392,11 @@ it.each([
         }
         const unwrapped = renderedRows.join('').replace(/\s/gu, '');
         for (const [index, note] of longNotes.entries())
-          expect(unwrapped).toContain(`${index + 1}.${JSON.stringify(note)}`.replace(/\s/gu, ''));
+          expect(unwrapped).toContain(`Add note ${index + 1}│${note}`.replace(/\s/gu, ''));
         if (longDraft.change.operation !== 'complete')
           for (const [field, value] of Object.entries(longDraft.change.fields))
             expect(unwrapped).toContain(
-              `${field}: ${JSON.stringify(record[field] ?? null)} -> ${JSON.stringify(value)}`.replace(
+              `${field}: ${record[field] === undefined ? '(unset)' : JSON.stringify(record[field])} → ${JSON.stringify(value).replaceAll('\u200d', '\\u200d')}`.replace(
                 /\s/gu,
                 '',
               ),
