@@ -15,6 +15,7 @@ import {
   previewProposal,
   requireTui,
   resolveProposal,
+  satisfies,
   type TaskExecutor,
   type TaskPreview,
 } from './taskwarrior.js';
@@ -23,7 +24,12 @@ import {
 function exact(value: unknown, indent?: number): string {
   return Array.from(JSON.stringify(value ?? null, null, indent), (character) => {
     const code = character.charCodeAt(0);
-    return code >= 0x7f && code <= 0x9f ? `\\u${code.toString(16).padStart(4, '0')}` : character;
+    return (code >= 0x7f && code <= 0x9f) || /[\p{Cf}\p{Zl}\p{Zp}]/u.test(character)
+      ? character
+          .split('')
+          .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`)
+          .join('')
+      : character;
   }).join('');
 }
 function project(proposal: Proposal): string {
@@ -95,63 +101,131 @@ export function sourceText(proposal: Proposal, index = 0, page = 0): string {
     return `${saved}\n\nExtra file context is unavailable: source missing, unreadable, over limits, or saved reference no longer matches.`;
   }
 }
+// Keep unset distinct from null/empty, and make otherwise invisible whitespace inspectable.
+function displayValue(value: unknown): string {
+  if (value === undefined) return '(unset)';
+  return exact(value).replace(/ {2,}|(?<=") | (?=")|[^\S\x20\r\n\t]/gu, (spaces) =>
+    Array.from(
+      spaces,
+      (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+    ).join(''),
+  );
+}
+function displayText(value: unknown): string {
+  const safe = displayValue(value);
+  return typeof value === 'string' ? safe.slice(1, -1) : safe;
+}
 function savedReviewText(proposal: Proposal): string {
-  const quote = proposal.sources[0]?.quote;
+  const source = proposal.sources[0];
+  const quote = source?.quote;
   const end = quote === undefined ? 0 : safePrefixLength(quote, 0, 240);
   return [
-    `Saved title (not live verification): ${exact(title(proposal))}`,
-    `Why: ${exact(proposal.explanation)}`,
+    'Why it was proposed',
+    proposal.explanation
+      .split('\n')
+      .map((line) => `  ${displayText(line)}`)
+      .join('\n'),
     `Evidence: ${proposal.sources.length} saved reference(s). Press s for full saved quotes.`,
+    ...(source
+      ? [
+          `Saved quote · ${displayValue(source.role)} · ${displayValue(source.timestamp)} · ${displayValue(source.locator)}`,
+        ]
+      : []),
     ...(quote === undefined
       ? []
       : [
-          `Supporting quote${end < quote.length ? ' (shortened)' : ''}: ${exact(quote.slice(0, end))}${end < quote.length ? '…' : ''}`,
+          `Supporting quote${end < quote.length ? ' (shortened)' : ''}: ${displayValue(quote.slice(0, end))}${end < quote.length ? '…' : ''}`,
         ]),
   ].join('\n');
 }
-export function previewText(preview: TaskPreview): string {
+export function previewText(preview: TaskPreview, unavailable?: string): string {
   const { proposal, task } = preview;
   const draft = proposal.draft ?? proposal;
   const change = draft.change;
   const unresolved = ['applying', 'uncertain'].includes(proposal.state);
-  const status =
-    change.operation === 'complete'
-      ? 'completed'
-      : unresolved
-        ? (proposal.applicationBefore?.status ?? draft.expected?.status ?? 'pending')
-        : (task?.['status'] ?? 'pending');
-  const lines = [
-    `${change.operation.toUpperCase()} · ${exact(proposal.state)} · revision ${proposal.revision}`,
-    `Proposal ID: ${exact(proposal.id)}`,
-    `Target UUID: ${exact(change.operation === 'add' ? (proposal.claim ?? '(new task)') : change.targetUuid)}`,
-  ];
-  if (task) {
+  const lines: string[] = [];
+  if (unavailable) lines.push(unavailable);
+  if (unresolved) lines.push('Unresolved write. Ctrl+A Verify only (no replay).');
+  if (!unavailable && change.operation !== 'add' && !task)
+    lines.push('Task not found. Apply blocked: target missing.');
+  if (draft.question)
+    lines.push(`Needs an answer before applying: ${displayValue(draft.question)}`);
+  if (task)
     lines.push(
-      `Current UUID: ${exact(task['uuid'])}`,
-      `Current task ID: ${exact(task['id'])}`,
-      `Current description: ${exact(task['description'])}`,
-      `Project: ${exact(task['project'] ?? '(no project)')} (current)`,
+      displayText(task['description']),
+      `${change.operation.toUpperCase()} · task #${displayValue(task['id'])} · project ${displayValue(task['project'])} (current)`,
     );
-  } else if (change.operation === 'add') lines.push('New task. No current target.');
-  else lines.push('Apply disabled: target missing');
-  if (draft.expected)
+  else if (change.operation === 'add')
     lines.push(
-      `Saved fallback description (not current): ${exact(draft.expected.fields.description)}`,
-      `Saved fallback project (not current): ${exact(draft.expected.fields.project)}`,
+      unavailable
+        ? 'Create task proposal. Current target not verified.'
+        : 'New task. No current target.',
     );
-  lines.push('Exact changes (current -> proposed replacement):');
+  else
+    lines.push(
+      `Saved target title (not current): ${displayText(draft.expected?.fields.description)}`,
+      `Saved target project (not current): ${displayValue(draft.expected?.fields.project)}`,
+    );
+  lines.push(
+    '',
+    `Proposed changes${unavailable || (!task && change.operation !== 'add') ? ' (unverified)' : ''}`,
+  );
+  if (change.operation === 'add')
+    lines.push(
+      `  Create task${unresolved ? ' (saved request, verify only)' : ''}`,
+      '  status: "pending"',
+    );
+  if (unresolved && change.operation !== 'complete')
+    lines.push(
+      `  Verification requires status: ${displayValue(proposal.applicationBefore?.status ?? draft.expected?.status ?? 'pending')} (current: ${task ? displayValue(task['status']) : 'unavailable'})`,
+    );
+  if (change.operation === 'complete')
+    lines.push(
+      `  Complete task${unresolved ? ' (saved request, verify only)' : ''}`,
+      `  status: ${task ? displayValue(task['status']) : '(current unavailable)'} → "completed"${task?.['status'] === 'completed' ? ' (already matches)' : ''}`,
+    );
   if (change.operation !== 'complete')
     for (const [field, value] of Object.entries(change.fields))
-      lines.push(`${field}: ${exact(task?.[field])} -> ${exact(value)}`);
+      lines.push(
+        change.operation === 'add'
+          ? `  ${field}: ${displayValue(value)}${task ? ` (current: ${displayValue(task[field])})` : ''}`
+          : `  ${field}: ${task ? displayValue(task[field]) : '(current unavailable)'} → ${displayValue(value)}${task && satisfies({ ...change, fields: { [field]: value }, annotations: [] }, task, task['status']) ? ' (already matches)' : ''}`,
+      );
+  for (const [index, annotation] of change.annotations.entries()) {
+    const matches =
+      task &&
+      Array.isArray(task['annotations']) &&
+      task['annotations'].some((item) => item.description === annotation);
+    lines.push(`  Add note ${index + 1}${matches ? ' (already present, retained)' : ''}`);
+    for (const line of annotation.split('\n')) lines.push(`  │ ${displayText(line)}`);
+  }
   lines.push(
-    `status: ${exact(task?.['status'])} -> ${exact(status)}`,
-    'Unmentioned fields are retained. Null clears the named field.',
-    'Append annotations (existing identical text is retained; no semantic deduplication):',
-    ...change.annotations.map((annotation, index) => `${index + 1}. ${exact(annotation)}`),
+    '',
+    savedReviewText(proposal),
+    '',
+    'Task and proposal details',
+    'Unmentioned fields and status are retained (except Complete). Null clears the named field.',
+    'Notes append; identical text is retained, not added again.',
+    'Each marked note line starts a saved line; unmarked continuations are visual wraps.',
+    `State: ${displayValue(proposal.state)} · revision ${proposal.revision}`,
+    `Proposal ID: ${displayValue(proposal.id)}`,
+    `Target UUID: ${displayValue(change.operation === 'add' ? proposal.claim : change.targetUuid)}`,
   );
-  if (!change.annotations.length) lines.push('(none)');
-  if (draft.question) lines.push(`Apply disabled: ${exact(draft.question)}`);
-  lines.push(savedReviewText(proposal));
+  if (task)
+    lines.push(
+      `Current UUID: ${displayValue(task['uuid'])}`,
+      `Current status: ${displayValue(task['status'])}`,
+    );
+  if (draft.expected && task) {
+    if (draft.expected.fields.description !== task['description'])
+      lines.push(
+        `Saved fallback description (not current): ${displayValue(draft.expected.fields.description)}`,
+      );
+    if (draft.expected.fields.project !== task['project'])
+      lines.push(
+        `Saved fallback project (not current): ${displayValue(draft.expected.fields.project)}`,
+      );
+  }
   if (proposal.draft)
     lines.push('Edited draft. Press i to inspect the saved proposal and current draft.');
   if (proposal.result) {
@@ -388,7 +462,6 @@ export async function openProposals(
             const header = wrap(
               `Task proposals · ${view === 'inbox' ? 'Inbox' : view === 'source' ? 'Source' : view === 'history' ? 'History' : 'Proposal inspection'} · ${queue.length} Inbox · ${proposals.filter(decided).length} decided`,
             );
-            if (view === 'inbox' && expanded && proposal) header.push(...summary(proposal, true));
             if (view === 'source' && proposal?.sources[sourceIndex])
               header.push(
                 ...wrap(
@@ -406,7 +479,7 @@ export async function openProposals(
               controls = 'PgUp/PgDn Scroll · Esc Back\nRead-only. No task writes.';
             else {
               controls = queue.length
-                ? `↑/↓ Focus · Enter ${expanded ? 'Collapse' : 'Expand'} · PgUp/PgDn Scroll\nCtrl+A ${!expanded ? 'Review' : loading ? 'Loading review' : !preview ? 'Preview unavailable' : ['applying', 'uncertain'].includes(preview.proposal.state) ? 'Verify only (no replay)' : 'Apply'}`
+                ? `↑/↓ Focus · Enter ${expanded ? 'Collapse' : 'Expand'} · PgUp/PgDn Scroll\nCtrl+A ${!expanded ? 'Review' : loading ? 'Loading review' : !preview ? 'Preview unavailable' : ['applying', 'uncertain'].includes(preview.proposal.state) ? 'Verify only (no replay)' : (preview.proposal.draft ?? preview.proposal).question || ((preview.proposal.draft ?? preview.proposal).change.operation !== 'add' && !preview.task) ? 'Blocked (review details)' : 'Apply'}`
                 : 'Inbox empty.';
               if (proposal?.state === 'pending') controls += ' · e Edit · d Dismiss';
               if (proposal) controls += ' · s Source · i Inspect';
@@ -460,7 +533,12 @@ export async function openProposals(
               body = wrapTextWithAnsi(
                 preview
                   ? previewText(preview)
-                  : `${loading ? 'Loading current target…' : `Preview unavailable: ${exact(previewError)}`}\n${savedReviewText(proposal)}\nSaved proposed change (not verified): ${exact((proposal.draft ?? proposal).change, 2)}\nSaved unresolved question: ${exact((proposal.draft ?? proposal).question)}`,
+                  : previewText(
+                      { proposal, task: null },
+                      loading
+                        ? 'Loading current target…'
+                        : `Preview unavailable: ${exact(previewError)}`,
+                    ),
                 bodyWidth,
               );
             } else {
