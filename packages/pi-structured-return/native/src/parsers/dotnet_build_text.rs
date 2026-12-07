@@ -64,7 +64,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         }
         failures.push(diagnostic);
     }
-    let total_errors = reported_errors.unwrap_or(error_count);
+    let total_errors = reported_errors.unwrap_or(0).max(error_count);
     let total_warnings = reported_warnings.unwrap_or(warning_count);
     let summary = if total_warnings > 0 {
         format!(
@@ -77,11 +77,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     };
     Ok(result(
         "dotnet build",
-        if error_count > 0 || total_errors > 0 {
-            "fail"
-        } else {
-            "pass"
-        },
+        if total_errors > 0 { "fail" } else { "pass" },
         summary,
         failures,
         ctx,

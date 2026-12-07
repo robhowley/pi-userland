@@ -82,6 +82,33 @@ Build FAILED.
     expect(result.summary).toBe("1 error");
     expect(result.failures).toHaveLength(1);
   });
+
+  it.each([false, true])(
+    "parsed errors override a zero-error footer (warnings: %s)",
+    async (withWarning) => {
+      const result = await parser.parse(
+        makeCtx(
+          [
+            "/project/App.cs(6,29): error CS0029: Cannot implicitly convert type 'int' to 'string'",
+            ...(withWarning ? ["/project/App.cs(4,25): warning CS0618: obsolete"] : []),
+            `    ${withWarning ? 1 : 0} Warning(s)`,
+            "    0 Error(s)",
+          ].join("\n"),
+        ),
+      );
+      expect(result.status).toBe("fail");
+      expect(result.summary).toBe(withWarning ? "1 error, 1 warning" : "1 error");
+      expect(result.failures).toHaveLength(withWarning ? 2 : 1);
+      expect(result.failures![0]).toMatchObject({
+        severity: "error",
+        rule: "CS0029",
+        file: "App.cs",
+        line: 6,
+        column: 29,
+      });
+    },
+  );
+
   it("retains Roslyn 5.9 warnings alongside errors and their exact columns", async () => {
     const result = await parser.parse(
       makeCtx(

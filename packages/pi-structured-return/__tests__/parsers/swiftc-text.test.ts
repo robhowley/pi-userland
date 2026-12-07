@@ -121,6 +121,31 @@ describe("swiftc-text parser", () => {
     expect(result.failures![0].id).not.toBe(result.failures![1].id);
   });
 
+  it.each(["error", "warning"])(
+    "deduplicates repeated %s blocks without losing additional notes",
+    async (severity) => {
+      const header = `main.swift:1:2: ${severity}: repeated reason\n`;
+      const annotation = "  | ^ annotation\n";
+      const note = "/project/Other.swift:2:3: note: use replacement()\n  |   ^ replacement\n";
+      const result = await parser.parse(
+        makeCtx(header + annotation + header + annotation + header + annotation + note),
+      );
+      expect(result.status).toBe(severity === "error" ? "fail" : "pass");
+      expect(result.summary).toBe(severity === "error" ? "1 error" : "0 errors, 1 warning");
+      expect(result.failures).toHaveLength(1);
+      expect(new Set(result.failures!.map((f) => f.id)).size).toBe(result.failures!.length);
+      expect(result.failures![0]).toMatchObject({
+        file: "main.swift",
+        line: 1,
+        column: 2,
+        severity,
+        message: "repeated reason",
+      });
+      expect(result.failures![0].details).toContain(annotation);
+      expect(result.failures![0].details).toContain(note);
+    },
+  );
+
   it("retains native Swift same-line identical warning text at distinct columns", async () => {
     const stderr =
       "SameLine.swift:3:15: warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n1 | @available(*, deprecated, message: \"use replacement()\")\n2 | func oldCall() {}\n3 | func both() { oldCall(); oldCall() }\n  |               `- warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n4 | \n\nSameLine.swift:3:26: warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n1 | @available(*, deprecated, message: \"use replacement()\")\n2 | func oldCall() {}\n3 | func both() { oldCall(); oldCall() }\n  |                          `- warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n4 | \n\n[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>\n";
