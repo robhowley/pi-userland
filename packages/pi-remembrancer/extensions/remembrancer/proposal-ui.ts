@@ -138,7 +138,12 @@ function savedReviewText(proposal: Proposal): string {
         ]),
   ].join('\n');
 }
-export function previewText(preview: TaskPreview, unavailable?: string, width?: number): string {
+export function previewText(
+  preview: TaskPreview,
+  unavailable?: string,
+  width?: number,
+  omitTaskTitle = false,
+): string {
   const { proposal, task } = preview;
   const draft = proposal.draft ?? proposal;
   const change = draft.change;
@@ -150,12 +155,12 @@ export function previewText(preview: TaskPreview, unavailable?: string, width?: 
     lines.push('Task not found. Apply blocked: target missing.');
   if (draft.question)
     lines.push(`Needs an answer before applying: ${displayValue(draft.question)}`);
-  if (task)
+  if (task) {
+    if (!omitTaskTitle) lines.push(displayText(task['description']));
     lines.push(
-      displayText(task['description']),
       `${change.operation.toUpperCase()} · task #${displayValue(task['id'])} · project ${displayValue(task['project'])} (current)`,
     );
-  else if (change.operation === 'add')
+  } else if (change.operation === 'add')
     lines.push(
       unavailable
         ? 'Create task proposal. Current target not verified.'
@@ -314,6 +319,8 @@ export async function openProposals(
         let lastColumns = 0;
         let viable = false;
         let reveal = true;
+        let focusLine = 0;
+        let focusExtent = 1;
 
         async function loadPreview() {
           const proposal = inbox()[selected];
@@ -444,28 +451,32 @@ export async function openProposals(
             const wrap = (text: string) => wrapTextWithAnsi(text, inner);
             const queue = inbox();
             const proposal = queue[selected];
+            const inlineAttention = bodyWidth >= 60;
+            const changeColumn = Math.max(14, bodyWidth - (inlineAttention ? 24 : 9));
+            const attentionColumn = inlineAttention ? bodyWidth - 13 : 5;
+            const titleWidth = Math.max(1, changeColumn - 7);
+            const padTo = (text: string, column: number) =>
+              text + ' '.repeat(Math.max(0, column - visibleWidth(text)));
+            const verifyOnly = (item: Proposal) => ['applying', 'uncertain'].includes(item.state);
             const summary = (item: Proposal, focused: boolean) => {
-              const change = (item.draft ?? item).change;
-              const effect =
-                change.operation === 'complete'
-                  ? 'complete task'
-                  : change.operation === 'add'
-                    ? 'add task'
-                    : `replace ${
-                        Object.entries(change.fields)
-                          .map(([field, value]) => `${field}=${exact(value)}`)
-                          .join(', ') || 'no fields'
-                      }`;
-              return [
-                truncateToWidth(`${focused ? '>' : ' '} ${exact(title(item))}`, inner),
-                truncateToWidth(
-                  `  ${exact(project(item))} · ${exact(item.state)} · proposed ${effect}; ${change.annotations.length} annotation(s)`,
-                  inner,
-                ),
-              ];
+              const operation = (item.draft ?? item).change.operation;
+              const label =
+                operation === 'add' ? 'Add' : operation === 'update' ? 'Update' : 'Complete';
+              const text =
+                padTo(
+                  ` ${focused ? '>' : ' '} ${expanded ? '▾' : '▸'} ${truncateToWidth(displayText(title(item)), titleWidth)}`,
+                  changeColumn,
+                ) + label;
+              return inlineAttention && verifyOnly(item)
+                ? padTo(text, attentionColumn) + 'Verify only'
+                : text;
             };
+            const groupLabel = (name: string) =>
+              theme.fg('muted', truncateToWidth(`   ${displayText(name)}`, bodyWidth));
             const header = wrap(
-              `Task proposals · ${view === 'inbox' ? 'Inbox' : view === 'source' ? 'Source' : view === 'history' ? 'History' : 'Proposal inspection'} · ${queue.length} Inbox · ${proposals.filter(decided).length} decided`,
+              view === 'inbox'
+                ? `Task proposals · Inbox (${queue.length}) · History (${proposals.filter(decided).length})`
+                : `Task proposals · ${view === 'source' ? 'Source' : view === 'history' ? 'History' : 'Proposal inspection'} · ${queue.length} Inbox · ${proposals.filter(decided).length} decided`,
             );
             if (view === 'source' && proposal?.sources[sourceIndex])
               header.push(
@@ -473,6 +484,14 @@ export async function openProposals(
                   `Evidence ${sourceIndex + 1}/${proposal.sources.length} · quote page ${sourcePage + 1}/${Math.max(1, Math.ceil(proposal.sources[sourceIndex]!.quote.length / SOURCE_QUOTE_UNITS))}`,
                 ),
               );
+            if (view === 'inbox' && queue.length) {
+              const columns = padTo('     Proposal', changeColumn) + 'Change';
+              header.push(
+                inlineAttention ? padTo(columns, attentionColumn) + 'Attention' : columns,
+                ...(!inlineAttention ? ['     Attention'] : []),
+                '',
+              );
+            }
             let controls: string;
             if (view === 'history')
               controls =
@@ -484,11 +503,11 @@ export async function openProposals(
               controls = 'PgUp/PgDn Scroll · Esc Back\nRead-only. No task writes.';
             else {
               controls = queue.length
-                ? `↑/↓ Focus · Enter ${expanded ? 'Collapse' : 'Expand'} · PgUp/PgDn Scroll\nCtrl+A ${!expanded ? 'Review' : loading ? 'Loading review' : !preview ? 'Preview unavailable' : ['applying', 'uncertain'].includes(preview.proposal.state) ? 'Verify only (no replay)' : (preview.proposal.draft ?? preview.proposal).question || ((preview.proposal.draft ?? preview.proposal).change.operation !== 'add' && !preview.task) ? 'Blocked (review details)' : 'Apply'}`
+                ? `↑/↓ Focus · Enter ${expanded ? 'Collapse' : 'Expand'} · PgUp/PgDn Scroll · Esc ${expanded ? 'Back' : 'Close'}\nCtrl+A ${!expanded ? 'Review' : loading ? 'Loading review' : !preview ? 'Preview unavailable' : ['applying', 'uncertain'].includes(preview.proposal.state) ? 'Verify only (no replay)' : (preview.proposal.draft ?? preview.proposal).question || ((preview.proposal.draft ?? preview.proposal).change.operation !== 'add' && !preview.task) ? 'Blocked (review details)' : 'Apply'}`
                 : 'Inbox empty.';
               if (proposal?.state === 'pending') controls += ' · e Edit · d Dismiss';
               if (proposal) controls += ' · s Source · i Inspect';
-              controls += ` · h History · Esc ${expanded ? 'Back' : 'Close'}\nEnter never applies.`;
+              controls += ` · h History${queue.length ? '' : ' · Esc Close'}\nEnter never applies.`;
             }
             const footer = wrap(controls);
             const feedback = message ? wrap(`Feedback: ${exact(message)}`) : [];
@@ -497,8 +516,13 @@ export async function openProposals(
                 ? [...feedback.slice(0, 2), ...wrap('Full feedback is in the body.')]
                 : feedback;
             let body: string[] = [];
-            const summaryRows = view === 'inbox' && !expanded ? queue.length * 2 : 0;
-            let focusLine = 0;
+            const pinned: string[] = [];
+            // Build positions without formatting offscreen titles or project labels.
+            const inboxRows: Array<
+              { project: string } | { index: number; attention: boolean } | null
+            > = [];
+            focusLine = 0;
+            focusExtent = 1;
             if (view === 'source')
               body = wrapTextWithAnsi(sourceBody || 'No saved sources.', bodyWidth);
             else if (view === 'inspection') {
@@ -535,53 +559,71 @@ export async function openProposals(
                 );
               }
             } else if (expanded && proposal) {
+              pinned.push(groupLabel(project(proposal)), summary(proposal, true));
+              if (!inlineAttention && verifyOnly(proposal)) pinned.push('     Verify only');
+              const reviewWidth = Math.max(1, bodyWidth - 7);
+              const omitTaskTitle =
+                preview?.task?.['description'] === title(proposal) &&
+                visibleWidth(displayText(title(proposal))) <= titleWidth;
               body = wrapTextWithAnsi(
                 preview
-                  ? previewText(preview, undefined, bodyWidth)
+                  ? previewText(preview, undefined, reviewWidth, omitTaskTitle)
                   : previewText(
                       { proposal, task: null },
                       loading
                         ? 'Loading current target…'
                         : `Preview unavailable: ${exact(previewError)}`,
-                      bodyWidth,
+                      reviewWidth,
                     ),
-                bodyWidth,
+                reviewWidth,
               );
             } else {
               if (!queue.length) body = ['No proposals in Inbox. History remains available.'];
-              focusLine = selected * 2;
+              let previousProject: string | undefined;
+              for (const [index, item] of queue.entries()) {
+                const name = project(item);
+                if (name !== previousProject) {
+                  if (index) inboxRows.push(null);
+                  inboxRows.push({ project: name });
+                  previousProject = name;
+                }
+                const continuation = !inlineAttention && verifyOnly(item);
+                if (index === selected) {
+                  focusLine = inboxRows.length;
+                  focusExtent = continuation ? 2 : 1;
+                }
+                inboxRows.push({ index, attention: false });
+                if (continuation) inboxRows.push({ index, attention: true });
+              }
             }
             if (feedback.length > 3) {
-              const fullFeedback = wrapTextWithAnsi(`Full feedback: ${exact(message)}`, bodyWidth);
+              const fullFeedback = wrapTextWithAnsi(
+                `Full feedback: ${exact(message)}`,
+                view === 'inbox' && expanded ? Math.max(1, bodyWidth - 7) : bodyWidth,
+              );
               body.push('', ...fullFeedback);
             }
-            // Keep collapsed summaries whole at both paging endpoints.
-            if (view === 'inbox' && !expanded && body.length % 2) body.push('');
-            const bodyLength = summaryRows + body.length;
+            const bodyLength = inboxRows.length + body.length;
             // Reserve the longest range cue before allocating the single local viewport.
             const cueRows = wrap(
               `Rows ${bodyLength}-${bodyLength}/${bodyLength} · above · more below`,
             ).length;
-            pageSize = Math.max(
-              1,
-              height - 2 - header.length - fixedFeedback.length - footer.length - cueRows,
-            );
-            viable =
-              width >= 28 &&
-              height >= 12 &&
-              pageSize >= 4 &&
-              2 + header.length + fixedFeedback.length + footer.length + cueRows + 4 <= height;
+            const fixedRows =
+              2 + header.length + pinned.length + fixedFeedback.length + footer.length + cueRows;
+            pageSize = Math.max(1, height - fixedRows);
+            viable = width >= 28 && height >= 12 && pageSize >= 4 && fixedRows + 4 <= height;
             if (!viable) {
               return wrapTextWithAnsi(
                 'Resize terminal to review safely. Application blocked. Esc back/close.',
                 Math.max(1, width),
               ).slice(0, height);
             }
-            if (view === 'inbox' && !expanded) pageSize = Math.max(2, pageSize - (pageSize % 2));
+            if (view === 'inbox' && !expanded)
+              pageSize = Math.min(pageSize, Math.max(1, bodyLength));
             const maxOffset = Math.max(0, bodyLength - pageSize);
             let offset = Math.max(0, Math.min(offsets[view], maxOffset));
             if (reveal && ((view === 'inbox' && !expanded) || view === 'history')) {
-              const focusEnd = focusLine + (view === 'inbox' ? 2 : 1);
+              const focusEnd = focusLine + (view === 'inbox' ? focusExtent : 1);
               if (focusLine < offset) offset = focusLine;
               else if (focusEnd > offset + pageSize) offset = focusEnd - pageSize;
               offset = Math.max(0, Math.min(offset, maxOffset));
@@ -595,20 +637,25 @@ export async function openProposals(
             const thumbStart = maxOffset
               ? Math.round((offset / maxOffset) * (pageSize - thumbSize))
               : 0;
-            const firstSummary = Math.floor(offset / 2);
-            const visibleSummaries = summaryRows
-              ? queue
-                  .slice(firstSummary, Math.ceil(Math.min(offset + pageSize, summaryRows) / 2))
-                  .flatMap((item, index) => summary(item, firstSummary + index === selected))
-              : [];
             const rows = Array.from({ length: pageSize }, (_, index) => {
               const position = offset + index;
-              const text =
-                position < summaryRows
-                  ? visibleSummaries[position - firstSummary * 2]
-                  : body[position - summaryRows];
-              const line = sliceByColumn(text ?? '', 0, bodyWidth, true);
-              const track = index >= thumbStart && index < thumbStart + thumbSize ? '█' : '│';
+              const entry = inboxRows[position];
+              let text = body[position - inboxRows.length] ?? '';
+              if (entry) {
+                if ('project' in entry) text = groupLabel(entry.project);
+                else
+                  text = entry.attention
+                    ? '     Verify only'
+                    : summary(queue[entry.index]!, entry.index === selected);
+              }
+              const inset = view === 'inbox' && expanded ? theme.fg('dim', '     │ ') : '';
+              const line = sliceByColumn(inset + text, 0, bodyWidth, true);
+              const track =
+                view === 'inbox' && !expanded && !maxOffset
+                  ? ' '
+                  : index >= thumbStart && index < thumbStart + thumbSize
+                    ? '█'
+                    : '│';
               return (
                 line +
                 ' '.repeat(Math.max(0, bodyWidth - visibleWidth(line))) +
@@ -632,6 +679,7 @@ export async function openProposals(
               theme.fg('border', `╭${'─'.repeat(inner)}╮`),
               ...header.map((line) => row(theme.fg('accent', line))),
               ...fixedFeedback.map((line) => row(theme.fg('muted', line))),
+              ...pinned.map(row),
               ...rows.map(row),
               ...cue.map((line) => row(theme.fg('dim', line))),
               ...footer.map((line) => row(theme.fg('dim', line))),
@@ -712,10 +760,10 @@ export async function openProposals(
                   done('edit');
                   return;
                 } else if (data === 'd' && proposal?.state === 'pending') {
-                  const focusLine = selected * 2;
                   if (
                     !expanded &&
-                    (focusLine < offsets.inbox || focusLine + 2 > offsets.inbox + pageSize)
+                    (focusLine < offsets.inbox ||
+                      focusLine + focusExtent > offsets.inbox + pageSize)
                   ) {
                     reveal = true;
                     tui.requestRender();
