@@ -106,14 +106,26 @@ fn append_node(parent: &mut Node, node: Node) {
             if skipped {
                 parent.direct_cases.skipped += 1;
             }
-            // Retain only compact identity counts for successful cases.
-            return;
+            // Retain skipped identities/reasons and historical retry diagnostics
+            // without treating either as a final failure.
+            if !node.children.iter().any(|child| {
+                matches!(
+                    child.name.as_str(),
+                    "skipped" | "flakyFailure" | "flakyError" | "rerunFailure" | "rerunError"
+                )
+            }) {
+                // Count successful cases without retaining their attributes/tree.
+                return;
+            }
         }
     }
     parent.children.push(node);
 }
 impl Node {
     pub fn attr(&self, name: &str) -> Option<&str> {
+        self.raw_attr(name).map(str::trim)
+    }
+    pub fn raw_attr(&self, name: &str) -> Option<&str> {
         self.attrs.get(name).map(String::as_str)
     }
     pub fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> {
@@ -144,7 +156,7 @@ fn start(
                 resolve_entity(name, entities, remaining)
             })
             .map_err(|e| e.to_string())?;
-        node.attrs.insert(key, value.trim().to_owned());
+        node.attrs.insert(key, value.into_owned());
     }
     Ok(node)
 }

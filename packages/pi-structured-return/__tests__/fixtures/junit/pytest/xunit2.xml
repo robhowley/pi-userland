@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="2" failures="3" skipped="2" tests="7" time="0.018"><testcase classname="test_diagnostics" name="test_failure_and_teardown[x,y [z]::\U0001f9ea]" time="0.001"><failure message="AssertionError: assert {'first': 'x,y [z]::#x1F9EA', 'second': [1, 2, 3]} == {'first': 'expected first', 'second': [4, 5, 6]}&#10;  &#10;  Differing items:&#10;  {'second': [1, 2, 3]} != {'second': [4, 5, 6]}&#10;  {'first': 'x,y [z]::#x1F9EA'} != {'first': 'expected first'}&#10;  &#10;  Full diff:&#10;    {&#10;  -     'first': 'expected first',&#10;  +     'first': 'x,y [z]::#x1F9EA',&#10;        'second': [&#10;  -         4,&#10;  ?         ^&#10;  +         1,&#10;  ?         ^&#10;  -         5,&#10;  ?         ^&#10;  +         2,&#10;  ?         ^&#10;  -         6,&#10;  ?         ^&#10;  +         3,&#10;  ?         ^&#10;        ],&#10;    }">value = 'x,y [z]::#x1F9EA', teardown_error = None
+
+    @pytest.mark.parametrize("value", ["x,y [z]::#x1F9EA"])
+    def test_failure_and_teardown(value, teardown_error):
+&gt;       assert {"first": value, "second": [1, 2, 3]} == {
+            "first": "expected first",
+            "second": [4, 5, 6],
+        }
+E       AssertionError: assert {'first': 'x,y [z]::#x1F9EA', 'second': [1, 2, 3]} == {'first': 'expected first', 'second': [4, 5, 6]}
+E         
+E         Differing items:
+E         {'second': [1, 2, 3]} != {'second': [4, 5, 6]}
+E         {'first': 'x,y [z]::#x1F9EA'} != {'first': 'expected first'}
+E         
+E         Full diff:
+E           {
+E         -     'first': 'expected first',
+E         +     'first': 'x,y [z]::#x1F9EA',
+E               'second': [
+E         -         4,
+E         ?         ^
+E         +         1,
+E         ?         ^
+E         -         5,
+E         ?         ^
+E         +         2,
+E         ?         ^
+E         -         6,
+E         ?         ^
+E         +         3,
+E         ?         ^
+E               ],
+E           }
+
+test_diagnostics.py:18: AssertionError</failure></testcase><testcase classname="test_diagnostics" name="test_failure_and_teardown[x,y [z]::\U0001f9ea]" time="0.000"><error message="failed on teardown with &quot;RuntimeError: teardown evidence&quot;">&gt;   request.addfinalizer(lambda: explode("teardown evidence"))
+                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+test_diagnostics.py:8: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+message = 'teardown evidence'
+
+    def explode(message):
+&gt;       raise RuntimeError(message)
+E       RuntimeError: teardown evidence
+
+service.py:2: RuntimeError</error></testcase><testcase classname="test_diagnostics" name="test_origin" time="0.000"><failure message="RuntimeError: origin evidence">def test_origin():
+&gt;       explode("origin evidence")
+
+test_diagnostics.py:25: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+message = 'origin evidence'
+
+    def explode(message):
+&gt;       raise RuntimeError(message)
+E       RuntimeError: origin evidence
+
+service.py:2: RuntimeError</failure></testcase><testcase classname="test_diagnostics" name="test_setup" time="0.000"><error message="failed on setup with &quot;RuntimeError: setup evidence&quot;">@pytest.fixture
+    def setup_error():
+&gt;       explode("setup evidence")
+
+test_diagnostics.py:13: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+message = 'setup evidence'
+
+    def explode(message):
+&gt;       raise RuntimeError(message)
+E       RuntimeError: setup evidence
+
+service.py:2: RuntimeError</error></testcase><testcase classname="test_diagnostics" name="test_xfail" time="0.000"><skipped type="pytest.xfail" message="known failure" /></testcase><testcase classname="test_diagnostics" name="test_xpass" time="0.000" /><testcase classname="test_diagnostics" name="test_strict_xpass" time="0.000"><failure message="[XPASS(strict)] strict unexpected pass">[XPASS(strict)] strict unexpected pass</failure></testcase><testcase classname="test_diagnostics" name="test_skip" time="0.000"><skipped type="pytest.skip" message="skip evidence">/fixture/test_diagnostics.py:47: skip evidence</skipped></testcase></testsuite></testsuites>

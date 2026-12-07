@@ -18,7 +18,7 @@ const cases = [
     // though its failure element carries neither attributes nor body text.
     expectedAfterFix: {
       tool: 'junit', status: 'fail', summary: '1 failed, 0 passed',
-      failures: [{ id: 'test_empty', message: 'test failed' }],
+      failures: [{ id: 'test_empty', testName: 'test_empty', problemKind: 'failure', message: 'test failed' }],
     },
   },
   {
@@ -33,11 +33,13 @@ at com.example.CheckoutTest.test_total(CheckoutTest.java:42)
       tool: 'junit', status: 'fail', summary: '1 failed, 0 passed',
       failures: [{ id: 'CheckoutAssertions.java:8:test_total', file: 'CheckoutAssertions.java', line: 8, message: 'wrong total' }],
     },
-    // The testcase's qualified classname identifies the test frame; the
-    // preceding user helper frame is only a fallback when no match exists.
+    // Preserve the explicitly named test frame and the throwing helper frame.
     expectedAfterFix: {
       tool: 'junit', status: 'fail', summary: '1 failed, 0 passed',
-      failures: [{ id: 'CheckoutTest.java:42:test_total', file: 'CheckoutTest.java', line: 42, message: 'wrong total' }],
+      failures: [{ id: 'CheckoutTest.java:42:test_total', file: 'CheckoutTest.java', line: 42,
+        testName: 'test_total', className: 'com.example.CheckoutTest', problemKind: 'failure',
+        message: 'wrong total', origin: { file: 'CheckoutAssertions.java', line: 8 },
+        details: 'java.lang.AssertionError: wrong total\nat com.example.CheckoutAssertions.check(CheckoutAssertions.java:8)\nat com.example.CheckoutTest.test_total(CheckoutTest.java:42)\n' }],
     },
   },
 ];
