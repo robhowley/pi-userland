@@ -1,6 +1,6 @@
 import process from 'node:process';
 import { spawnSync } from 'node:child_process';
-import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
   binaryName,
@@ -63,8 +63,16 @@ const bytes = await readFile(executable);
 validateBinary(bytes, target);
 const output = join(packageRoot, 'native', 'bin', nativeTargets[target].directory);
 await mkdir(output, { recursive: true });
-await copyFile(executable, join(output, binaryName));
-await chmod(join(output, binaryName), 0o755);
+// macOS caches code signatures by inode; never overwrite an executable in place.
+const temporary = await mkdtemp(join(output, '.build-'));
+try {
+  const staged = join(temporary, binaryName);
+  await copyFile(executable, staged);
+  await chmod(staged, 0o755);
+  await rename(staged, join(output, binaryName));
+} finally {
+  await rm(temporary, { recursive: true, force: true });
+}
 await writeFile(
   join(output, 'metadata.json'),
   `${JSON.stringify(

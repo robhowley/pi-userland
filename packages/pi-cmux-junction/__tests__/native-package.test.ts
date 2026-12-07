@@ -2,9 +2,11 @@ import { spawnSync } from 'node:child_process';
 import {
   chmod,
   copyFile,
+  link,
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rm,
   writeFile,
@@ -77,6 +79,8 @@ it.each(['default', 'relative', 'absolute'])(
       : join(root, 'native/target');
     const executable = join(targetDirectory, target, 'release', artifacts.binaryName);
     const oldBytes = await readFile(binary);
+    const previousBinary = join(root, 'previous-binary');
+    await link(binary, previousBinary);
     const newBytes = Buffer.concat([oldBytes, Buffer.from('fresh build')]);
     await mkdir(dirname(executable), { recursive: true });
     await writeFile(executable, oldBytes);
@@ -113,6 +117,12 @@ copyFileSync('fresh-binary', output);
     );
     expect(result.status, result.stderr).toBe(0);
     expect(await readFile(binary)).toEqual(newBytes);
+    // Existing users of the old inode must retain its bytes and code signature.
+    expect(await readFile(previousBinary)).toEqual(oldBytes);
+    expect((await readdir(dirname(binary))).sort()).toEqual([
+      'metadata.json',
+      artifacts.binaryName,
+    ]);
     expect(await readFile(join(root, 'cargo-target-dir'), 'utf8')).toBe(targetDirectory);
     expect(JSON.parse(await readFile(metadata, 'utf8'))).toMatchObject({
       sha256: artifacts.sha256(newBytes),
