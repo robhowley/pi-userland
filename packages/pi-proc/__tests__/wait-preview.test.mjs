@@ -152,9 +152,12 @@ function render(...args) {
   return stripVTControlCharacters(renderRaw(...args));
 }
 function assertLogLinks(text, runs, { complete = false } = {}) {
-  const link = /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)(stdout|stderr)\x1b\]8;;(?:\x07|\x1b\\)/g;
+  const link =
+    /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
   const uncolored = text.replace(/\x1b\[(?:31|32|34|39)m/g, '');
-  const rows = uncolored.split('\n').filter((line) => /^\s*[⏳✔✘]/u.test(line));
+  const rows = uncolored
+    .split('\n')
+    .filter((line) => /^\s*[◷✓✕]\s+\S+\s+(?:\d{2}:\d{2}|--:--)/u.test(line));
   if (complete) assert.equal(rows.length, runs.length);
   for (const row of rows) {
     const links = [...row.matchAll(link)];
@@ -177,7 +180,7 @@ function assertLogLinks(text, runs, { complete = false } = {}) {
         assert.match(match[1], /state%20%23%20artifacts/, 'Space and # are encoded');
       }
       if (complete) {
-        const label = /^\s*[⏳✔✘]\uFE0E?\s+(\S+)\s+/u.exec(stripVTControlCharacters(row))?.[1];
+        const label = /^\s*[◷✓✕]\s+(\S+)\s+/u.exec(stripVTControlCharacters(row))?.[1];
         assert.equal(
           label,
           run.state.agent ?? run.runId.slice(0, 8) + '...',
@@ -199,7 +202,7 @@ function assertLogLinks(text, runs, { complete = false } = {}) {
 }
 const decode = (response) => {
   assert.notEqual(response.isError, true, response.content[0]?.text);
-  assert.equal(response.details, undefined, 'Preview metadata never reaches final results');
+  assert.ok(Array.isArray(response.details?.waitPreview), 'Final wait retains UI-only snapshots');
   return JSON.parse(response.content[0].text);
 };
 afterEach(async () => {
@@ -256,23 +259,20 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
   const rows = (update) =>
     render(update, ids, true)
       .split('\n')
-      .filter((line) => /^\s*[⏳✔✘]/u.test(line));
+      .filter((line) => /^\s*[◷✓✕]/u.test(line));
   const initial = rows(updates[0]);
   assert.equal(initial.length, ids.length);
   assert.deepEqual(
     [...renderRaw(updates[0], ids, true).matchAll(/\x1b\[(\d+)m([^\x1b]+)\x1b\[39m/g)].map(
       (match) => [Number(match[1]), match[2]],
     ),
-    [...Array(11).fill([34, '\u23F3\uFE0E']), [32, '\u2714'], [31, '\u2718']],
+    [...Array(11).fill([34, '\u25F7']), [32, '\u2713'], [31, '\u2715']],
     'Only status marks receive exact terminal foreground colors and text codepoints',
   );
-  assert.match(
-    initial[0],
-    /⏳\uFE0E\s+reviewer\s+01:0[5-9]\s+stdout\s+stderr\s+Review 界面 code\s*$/,
-  );
+  assert.match(initial[0], /◷\s+reviewer\s+01:0[5-9]\s+stdout\s+stderr\s+Review 界面 code\s*$/);
   assertLogLinks(renderRaw(updates[0], ids, true), [...runs, runs[0]], { complete: true });
   assert.ok(
-    initial.slice(0, 11).every((line) => line.includes('⏳')),
+    initial.slice(0, 11).every((line) => line.includes('◷')),
     'Active rows come first',
   );
   assert.deepEqual(
@@ -285,21 +285,21 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     assert.ok(initial.some((line) => line.includes(label) && line.includes('00:18')));
   }
   const columns = initial.map((line) => {
-    const match =
-      /^(\s*[⏳✔✘]\uFE0E?\s+)(\S+)(\s+)(\d{2}:\d{2})(\s+)(stdout)(\s+)(stderr)(\s+)/u.exec(line);
+    const match = /^(\s*[◷✓✕]\s+)(\S+)(\s+)(\d{2}:\d{2})(\s+)(stdout)(\s+)(stderr)(\s*|$)/u.exec(
+      line,
+    );
     assert.ok(match, line);
     return [
-      visibleWidth(match[1]),
-      visibleWidth(match[1] + match[2] + match[3]),
-      visibleWidth(match.slice(1, 6).join('')),
-      visibleWidth(match.slice(1, 8).join('')),
-      visibleWidth(match[0]),
+      match[1].replace(/[◷✓✕]/u, '').length,
+      visibleWidth(match[2] + match[3]),
+      visibleWidth(match.slice(2, 6).join('')),
+      visibleWidth(match.slice(2, 8).join('')),
     ];
   });
   assert.deepEqual(
     columns,
     Array(ids.length).fill(columns[0]),
-    'Name, duration, stdout, stderr and prompt columns align by display width',
+    'Every mark has the same explicit gap; the remaining columns share display-width padding',
   );
   const beforeRender = {
     reads: artifacts.reads.length,
@@ -320,25 +320,15 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     assert.ok(
       expanded
         .split('\n')
-        .filter((line) => /^\s*[⏳✔✘]/u.test(line))
+        .filter((line) => /^\s*[◷✓✕]/u.test(line))
         .every((line) => visibleWidth(line) <= Math.min(80, width)),
       'Progress rows obey the 80-column cap',
     );
-    if (width >= 24) {
-      // Rejoin wrapped escape sequences before decoding them.
-      const unwrapped = expanded
-        .replace(/\s/g, '')
-        .replace(/\\u([0-9a-f]{4})/g, (_match, hex) =>
-          String.fromCharCode(Number.parseInt(hex, 16)),
-        )
-        .replace(/\s/g, '');
-      for (const run of runs) {
-        for (const value of [run.runId, join(run.dir, 'stdout.log'), join(run.dir, 'stderr.log')])
-          assert.ok(
-            unwrapped.includes(value.replace(/\s/g, '')),
-            `Full detail survives wrapping: ${value}`,
-          );
-      }
+    assert.equal(expanded.split('\n').length, ids.length, 'Only compact rows remain');
+    assert.doesNotMatch(expanded, /Requested runs:|runId\s*:|session\s*:|exitCode\s*:|error\s*:/);
+    for (const run of runs) {
+      for (const value of [run.runId, join(run.dir, 'stdout.log'), join(run.dir, 'stderr.log')])
+        assert.ok(!expanded.includes(value), `No plain detail field: ${value}`);
     }
   }
   assert.deepEqual(
@@ -351,7 +341,11 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     beforeRender,
     'Renderer expansion and resize perform no artifact work',
   );
-  assert.equal(artifacts.reads.length, runs.length, 'One prompt read per distinct target');
+  assert.equal(
+    artifacts.reads.length,
+    runs.length - 2,
+    'One prompt read per distinct pending target',
+  );
   assert.ok(artifacts.reads.every(({ length, position }) => length <= 4096 && position === 0));
   assert.deepEqual(
     artifacts.closed,
@@ -360,10 +354,10 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
   writeFileSync(join(runs[0].dir, 'exit'), '0');
   await vi.waitFor(() => {
     assert.ok(updates.length > 1);
-    assert.ok(rows(updates.at(-1)).some((line) => /✔\s+reviewer/.test(line)));
+    assert.ok(rows(updates.at(-1)).some((line) => /✓\s+reviewer/.test(line)));
   });
   const frozen = /\d{2}:\d{2}/.exec(
-    rows(updates.at(-1)).find((line) => /✔\s+reviewer/.test(line)),
+    rows(updates.at(-1)).find((line) => /✓\s+reviewer/.test(line)),
   )[0];
   const updateCount = updates.length;
   await new Promise((resolve) => setTimeout(resolve, 1100));
@@ -372,14 +366,14 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     assert.ok(updates.length > updateCount);
     assert.ok(
       rows(updates.at(-1)).some(
-        (line) => line.includes('✘') && line.includes(runs[3].runId.slice(0, 8) + '...'),
+        (line) => line.includes('✕') && line.includes(runs[3].runId.slice(0, 8) + '...'),
       ),
     );
   });
   const latest = rows(updates.at(-1));
-  assert.equal(/\d{2}:\d{2}/.exec(latest.find((line) => /✔\s+reviewer/.test(line)))[0], frozen);
-  assert.ok(latest.filter((line) => /(?:✔|✘)/u.test(line)).some((line) => line.includes('00:18')));
-  assert.ok(latest.slice(0, 8).every((line) => line.includes('⏳')));
+  assert.equal(/\d{2}:\d{2}/.exec(latest.find((line) => /✓\s+reviewer/.test(line)))[0], frozen);
+  assert.ok(latest.filter((line) => /(?:✓|✕)/u.test(line)).some((line) => line.includes('00:18')));
+  assert.ok(latest.slice(0, 8).every((line) => line.includes('◷')));
   assert.ok(
     /\d{2}:\d{2}/.exec(latest.find((line) => line.includes('界面界面界面')))[0] >
       /\d{2}:\d{2}/.exec(initial.find((line) => line.includes('界面界面界面')))[0],
@@ -387,8 +381,14 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
   );
   assert.equal(settled, false, 'Remaining targets keep the wait open');
   assert.ok(updates.every((update) => update.content.length === 0));
-  assert.equal(artifacts.reads.length, runs.length, 'Transitions reuse the prompt cache');
-  assert.deepEqual(artifacts.logs, [], 'Preview observation never accesses logs');
+  assert.equal(artifacts.reads.length, runs.length - 2, 'Missing terminal logs do not add reads');
+  assert.ok(artifacts.logs.every(([operation]) => operation === 'openSync'));
+  const tailOpens = artifacts.logs.map(([, path]) => path);
+  assert.equal(
+    new Set(tailOpens).size,
+    tailOpens.length,
+    'Optional tails are tried once per artifact',
+  );
   controller.abort();
   const output = decode(await execution);
   assert.equal(output.timedOut, true);
@@ -410,6 +410,114 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
   );
 });
 
+test('mixed waits read bounded terminal tails once, retain the end on resize, and reuse final results', async () => {
+  const finished = seed('NEVER_SHOW_TERMINAL_PROMPT', 'completed', { agent: 'worker' });
+  const pending = seed('Still working');
+  const output = '界'.repeat(3000) + '\n\x1b[2JActual output end\x07';
+  writeFileSync(join(finished.dir, 'stdout.log'), output);
+  const failed = seed('NEVER_SHOW_FAILED_PROMPT', 'failed', { error: 'Failure diagnostic' });
+  const stderr = seed('NEVER_SHOW_STDERR_PROMPT', 'failed');
+  writeFileSync(join(stderr.dir, 'stdout.log'), ' \n');
+  writeFileSync(join(stderr.dir, 'stderr.log'), 'Error from stderr');
+  const ids = [finished.runId, pending.runId, finished.runId, failed.runId, stderr.runId];
+  const artifacts = trackArtifacts();
+  const { execution, updates, controller } = execute(ids);
+  const initial = render(updates[0], ids, true);
+  assert.doesNotMatch(initial, /NEVER_SHOW/);
+  assert.equal(initial.match(/Actual output end/g)?.length, 2);
+  assert.match(initial, /Failure diagnostic/);
+  assert.match(initial, /Error from stderr/);
+  const tailReads = artifacts.reads.filter(({ path }) => /\/(stdout|stderr)\.log$/.test(path));
+  assert.equal(
+    tailReads.length,
+    3,
+    'One bounded read per existing terminal artifact, duplicates reuse it',
+  );
+  const stdoutRead = tailReads.find(({ path }) => path === join(finished.dir, 'stdout.log'));
+  assert.equal(stdoutRead.length, 4096);
+  assert.equal(
+    stdoutRead.position,
+    Buffer.byteLength(output) - 4096,
+    'Read starts inside UTF-8 safely',
+  );
+  assert.ok(tailReads.every(({ length }) => length <= 4096));
+  const accesses = artifacts.accesses.length;
+  for (const width of [1, 12, 24, 40, 60, 80, 120]) {
+    const raw = renderRaw(updates[0], ids, true, true, width);
+    assertLogLinks(raw, [finished, pending, failed, stderr]);
+    assert.ok(raw.split('\n').every((line) => visibleWidth(line) <= width));
+    assert.doesNotMatch(stripVTControlCharacters(raw), /\ufffd|\x1b|\x07/);
+    if (width >= 60) assert.match(stripVTControlCharacters(raw), /Actual output end/);
+  }
+  assert.equal(artifacts.accesses.length, accesses, 'Rerenders do not reread tails');
+  controller.abort();
+  const response = await execution;
+  const json = decode(response);
+  assert.equal(
+    json.runs[0].result,
+    output.trim(),
+    'Final JSON keeps the ordinary complete result tail',
+  );
+  const readsAfterSettlement = artifacts.accesses.length;
+  const final = render(response, ids, true, false);
+  assert.match(final, /Actual output end/);
+  assert.doesNotMatch(final, /NEVER_SHOW|Output:/);
+  assert.equal(
+    artifacts.accesses.length,
+    readsAfterSettlement,
+    'Final rendering reuses returned output',
+  );
+});
+
+test.each([
+  'missing',
+  'directory',
+  'fifo',
+  'symlink',
+  'open failure',
+  'fstat failure',
+  'read failure',
+])('optional %s terminal tails cannot block or fail a mixed wait', async (kind) => {
+  const finished = seed('NEVER_SHOW_PROMPT', 'completed');
+  const pending = seed('Working');
+  const path = join(finished.dir, 'stdout.log');
+  if (kind === 'directory') mkdirSync(path);
+  else if (kind === 'fifo') execFileSync('/usr/bin/mkfifo', [path]);
+  else if (kind === 'symlink') {
+    writeFileSync(join(finished.dir, 'target'), 'SECRET_TARGET');
+    symlinkSync(join(finished.dir, 'target'), path);
+  } else if (kind.endsWith('failure')) writeFileSync(path, 'OPTIONAL_OUTPUT');
+  const artifacts = trackArtifacts();
+  const failingOperation = {
+    'open failure': 'openSync',
+    'fstat failure': 'fstatSync',
+    'read failure': 'readSync',
+  }[kind];
+  if (failingOperation)
+    vi.spyOn(fs, failingOperation).mockImplementation(() => {
+      throw new Error('Optional tail failure');
+    });
+  syncBuiltinESMExports();
+  const ids = [finished.runId, pending.runId, finished.runId];
+  const { execution, updates, controller } = execute(ids);
+  assert.equal(updates.length, 1);
+  const initial = render(updates[0], ids, true);
+  assert.equal(initial.match(/✓/g)?.length, 2);
+  assert.doesNotMatch(initial, /NEVER_SHOW|SECRET_TARGET|OPTIONAL_OUTPUT/);
+  assert.deepEqual(
+    artifacts.closed,
+    artifacts.opened.map(({ fd, path }) => ({ fd, path })),
+  );
+  assert.equal(artifacts.reads.filter(({ path: value }) => value === path).length, 0);
+  // Restore the artifact before the existing model-facing result reader runs.
+  vi.restoreAllMocks();
+  syncBuiltinESMExports();
+  rmSync(path, { recursive: true, force: true });
+  writeFileSync(path, 'Final output');
+  controller.abort();
+  assert.equal(decode(await execution).timedOut, true);
+});
+
 test.each([
   ['80 columns', 'x'.repeat(80), /^x+…$/],
   ['81 columns', 'x'.repeat(81), /^x+…$/],
@@ -428,7 +536,7 @@ test.each([
   const raw = renderRaw(updates[0], [saved.runId], true);
   assertLogLinks(raw, [saved, saved], { complete: true });
   const expanded = stripVTControlCharacters(raw);
-  const rows = expanded.split('\n').filter((line) => /^\s*⏳/u.test(line));
+  const rows = expanded.split('\n').filter((line) => /^\s*◷/u.test(line));
   assert.equal(rows.length, 2, 'Duplicate requests retain two rows');
   assert.equal(rows[0], rows[1]);
   const preview = rows[0].replace(/^.*\d{2}:\d{2}\s+stdout\s+stderr\s*/, '').trim();
@@ -487,12 +595,11 @@ test.each([
     const { execution, updates, controller } = execute([saved.runId]);
     assert.equal(updates.length, 1);
     const expanded = render(updates[0], [saved.runId], true);
-    const row = expanded.split('\n').find((line) => /^\s*⏳/u.test(line));
+    const row = expanded.split('\n').find((line) => /^\s*◷/u.test(line));
     assert.ok(row, 'Missing or unsafe prompt still renders a progress row');
     assert.match(row, /\d{2}:\d{2}\s+stdout\s+stderr\s*$/);
     assert.doesNotMatch(expanded, /Task|Must not follow this target/);
-    assert.match(expanded, /stdout  :/);
-    assert.match(expanded, /stderr  :/);
+    assert.doesNotMatch(expanded, /Requested runs:|stdout\s*:|stderr\s*:/);
     assert.deepEqual(
       artifacts.closed,
       artifacts.opened.map(({ fd, path }) => ({ fd, path })),
@@ -538,15 +645,32 @@ test.each([
   }
 });
 
+test('invalid optional terminal timestamps do not break preview publication or final waits', async () => {
+  const finished = seed('NEVER_SHOW_PROMPT', 'completed', { finishedAt: { toString: 7 } });
+  const pending = seed('Pending');
+  const ids = [finished.runId, pending.runId];
+  const { execution, updates } = execute(ids, { timeoutMs: 5 });
+  const response = await execution;
+  const output = decode(response);
+  assert.equal(output.timedOut, true);
+  for (const [value, partial] of [
+    [updates[0], true],
+    [response, false],
+  ]) {
+    const card = render(value, ids, true, partial);
+    assert.match(card, /✓\s+\S+\s+--:--\s+stdout\s+stderr/);
+    assert.doesNotMatch(card, /NaN|NEVER_SHOW_PROMPT/);
+  }
+});
+
 test('missing optional progress metadata keeps the ordinary partial fallback', () => {
   const id = randomUUID();
   for (const details of [undefined, null, {}]) {
     const partial = { content: [], ...(details === undefined ? {} : { details }) };
     assert.equal(render(partial, [id]), '');
     const expanded = render(partial, [id], true);
-    assert.match(expanded, /Requested runs:/);
-    assert.ok(expanded.includes(id));
-    assert.doesNotMatch(expanded, /stdout|stderr|undefined|NaN/);
+    assert.equal(expanded.trimEnd(), `◷  ${id.slice(0, 8)}...  --:--`);
+    assert.doesNotMatch(expanded, /Requested runs:|stdout|stderr|undefined|NaN/);
   }
 });
 
@@ -648,13 +772,10 @@ test('all targets finishing replace the ephemeral preview with unchanged final r
   const response = await execution;
   const output = decode(response);
   const finalDisplay = render(response, [saved.runId], true, false);
-  assert.doesNotMatch(
-    renderRaw(response, [saved.runId], true, false),
-    /\x1b\]8;/,
-    'Final completion output does not acquire live-card log links',
-  );
+  assertLogLinks(renderRaw(response, [saved.runId], true, false), [saved], { complete: true });
   assert.match(finalDisplay, /1 completed/);
-  assert.doesNotMatch(finalDisplay, /Requested runs|prompt  :|stderr  :/);
+  assert.doesNotMatch(finalDisplay, /Requested runs:|runId\s*:|session\s*:|exitCode\s*:|error\s*:/);
+  assert.doesNotMatch(finalDisplay, /Task|Output:/);
   assert.equal(output.timedOut, false);
   assert.equal(output.runs[0].status, 'completed');
   assert.deepEqual(Object.keys(output).sort(), ['runs', 'timedOut']);

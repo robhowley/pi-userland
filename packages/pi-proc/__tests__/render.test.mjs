@@ -373,92 +373,66 @@ test('in-flight wait stays exactly one header line while collapsed', () => {
   );
 });
 
-test('expanded in-flight wait labels complete requested IDs and separate log paths in order', () => {
+test('expanded in-flight wait shows only compact rows in request order', () => {
   const expanded = result(waitPreviewResponse(), {
     args: waitArgs,
     isPartial: true,
     expanded: true,
     width: 240,
   });
-  assert.equal(
-    expanded
-      .slice(expanded.indexOf('Requested runs:'))
-      .split('\n')
-      .map((line) => line.trimEnd())
-      .join('\n'),
-    'Requested runs:\n' +
-      requestedRows
-        .map((row) =>
-          [
-            `  runId   : ${row.runId}`,
-            `  stdout  : ${row.stdout}`,
-            `  stderr  : ${row.stderr}`,
-          ].join('\n'),
-        )
-        .join('\n\n'),
+  assert.equal(expanded.split('\n').length, requestedRows.length);
+  assert.deepEqual(
+    expanded.split('\n').map((line) => line.match(/^◷\s+(\S+)/)[1]),
+    requestedRows.map((row) => `${row.runId.slice(0, 8)}...`),
   );
-  const progress = expanded.slice(0, expanded.indexOf('Requested runs:'));
-  assert.match(progress, /⏳/);
-  assert.match(progress, /Inspect the code/);
+  assert.match(expanded, /Inspect the code/);
+  assert.doesNotMatch(expanded, /Requested runs:|runId\s*:|session\s*:|exitCode\s*:|error\s*:/);
   assert.doesNotMatch(expanded, /Pending runs|Partial result|Status:|completed|running|prompt  :/);
 });
 
-test.each([12, 24, 40, 80])(
-  'requested IDs and paths wrap without truncation at %s columns',
-  (width) => {
-    const expanded = result(waitPreviewResponse(), {
-      args: waitArgs,
-      isPartial: true,
-      expanded: true,
-      width,
-    });
-    const unwrapped = expanded
-      .split('\n')
-      .map((line) => line.trimEnd())
-      .join('');
-    for (const row of requestedRows) {
-      assert.ok(unwrapped.includes(row.runId));
-      assert.ok(unwrapped.includes(row.stdout));
-      assert.ok(unwrapped.includes(row.stderr));
-    }
-  },
-);
+test.each([12, 24, 40, 80])('compact rows clip without wrapping at %s columns', (width) => {
+  const expanded = result(waitPreviewResponse(), {
+    args: waitArgs,
+    isPartial: true,
+    expanded: true,
+    width,
+  });
+  assert.equal(expanded.split('\n').length, requestedRows.length);
+  for (const row of requestedRows) {
+    assert.ok(!expanded.includes(row.runId));
+    assert.ok(!expanded.includes(row.stdout));
+    assert.ok(!expanded.includes(row.stderr));
+  }
+});
 
-test.each([12, 24, 40, 80, 240])(
-  'wait preview paths remain recoverable and distinct at %s columns',
-  (width) => {
-    const paths = [
-      `/nonexistent/pi-proc/${runId}/stdout.log`,
-      '/tmp/same space/stdout.log',
-      '/tmp/same  space/stdout.log',
-      '/tmp/real\ttab/stdout.log',
-      String.raw`/tmp/real\ttab/stdout.log`,
-      '/tmp/carriage\rreturn/line\nfeed/stderr.log',
-      '/tmp/escape\x1b[2J/c1\u009b31m/bell\x07/delete\x7f/stderr.log',
-      String.raw`/tmp/literal\u0020\u001b[2J/stderr.log`,
-      '/tmp/unicode\u00a0space\u2028separator/stderr.log',
-    ];
-    const recovered = paths.map((path) => {
-      const value = waitPreviewResponse([{ ...requestedRows[0], stdout: path, stderr: path }]);
-      const expanded = result(value, { args: waitArgs, isPartial: true, expanded: true, width });
-      assert.doesNotMatch(expanded, /[\x00-\x09\x0b-\x1f\x7f-\x9f]/);
-      // Remove only line padding and wrapping, never spaces within a rendered path.
-      const unwrapped = expanded
-        .split('\n')
-        .map((line) => line.trimEnd())
-        .join('');
-      const [, stdout, stderr] = unwrapped.match(/  stdout  : ?(.*?)  stderr  : ?(.*)$/) ?? [];
-      assert.ok(stdout, 'Full stdout path has a labeled representation');
-      assert.equal(stderr, stdout, 'Both path fields use the same lossless representation');
-      const decoded = stdout.replace(/\\u([\da-f]{4})/g, (_escape, hex) =>
-        String.fromCharCode(parseInt(hex, 16)),
-      );
-      assert.equal(decoded, path, 'Path survives escaping and narrow wrapping exactly');
-      assert.equal(value.details.waitPreview[0].stdout, path, 'Rendering is read-only');
-      if (path === paths[0]) assert.equal(stdout, path, 'Default paths stay readable');
-      return stdout;
-    });
-    assert.equal(new Set(recovered).size, paths.length, 'Adversarial paths stay distinct');
+test.each(
+  [40, 80, 240].flatMap((width) => [
+    [width, true],
+    [width, false],
+  ]),
+)(
+  'wait cards retain only compact rows and links at %s columns (partial: %s)',
+  (width, isPartial) => {
+    const preview = waitPreviewResponse([{ ...requestedRows[0], sessionId, exitCode: 31 }]);
+    const value = isPartial ? preview : { ...waitResponse([entry()]), details: preview.details };
+    const before = JSON.stringify(value);
+    const ctx = context(waitArgs, { expanded: true, isPartial });
+    const raw = tool.renderResult(value, { expanded: true, isPartial }, theme, ctx).render(width);
+    const expanded = raw.map(stripVTControlCharacters).join('\n');
+    assert.equal(raw.length, isPartial ? 1 : 2, 'No detail block or blank separators');
+    for (const label of ['stdout', 'stderr']) {
+      assert.ok(raw.join('\n').includes(`file://${requestedRows[0][label]}`));
+      assert.match(expanded, new RegExp(label));
+      assert.ok(!expanded.includes(requestedRows[0][label]));
+    }
+    assert.doesNotMatch(expanded, /Requested runs:|runId\s*:|session\s*:|exitCode\s*:|error\s*:/);
+    assert.ok(!expanded.includes(runId));
+    assert.ok(!expanded.includes(sessionId));
+    assert.equal(
+      JSON.stringify(value),
+      before,
+      'Rendering leaves model JSON and metadata unchanged',
+    );
   },
 );
 
@@ -468,10 +442,10 @@ test.each([16, 40, 120, 240])(
     const prompt = `  Inspect\n\t\x1b[2J界面 👩‍💻 e\u0301\x07 ${'task '.repeat(100)}`;
     const value = waitPreviewResponse([{ ...requestedRows[0], prompt }]);
     const expanded = result(value, { args: waitArgs, isPartial: true, expanded: true, width });
-    const progress = expanded.slice(0, expanded.indexOf('Requested runs:')).trimEnd();
+    const progress = expanded.trimEnd();
     const [preview] = progress.split('\n');
     assert.equal(progress.split('\n').length, 1, 'Progress stays on one clipped line');
-    assert.match(preview, /^⏳\uFE0E/);
+    assert.match(preview, /^◷/);
     assert.ok(visibleWidth(preview) <= Math.min(width, 80));
     if (width >= 120) {
       assert.match(preview, /Inspect 界面 👩‍💻 e\u0301/);
@@ -504,9 +478,9 @@ test.each([
       .split('\n')
       .map((line) => line.trimEnd())
       .join('\n'),
-    `Requested runs:\n  runId   : ${runId}\n\n  runId   : ${sessionId}\n\n  runId   : ${runId}`,
+    waitArgs.runIds.map((id) => `◷  ${id.slice(0, 8)}...  --:--`).join('\n'),
   );
-  assert.doesNotMatch(expanded, /stdout|stderr|prompt|Partial result|⏳|✔|✘/);
+  assert.doesNotMatch(expanded, /stdout|stderr|prompt|Partial result|Requested runs:|✓|✕/);
 });
 
 test.each([undefined, null, {}, { action: 'wait' }, { action: 'wait', runIds: [null, {}, 7] }])(
@@ -536,12 +510,18 @@ test('wait preview handling preserves errors and nonempty partial-text fallback'
 });
 
 test('final wait results ignore stale preview metadata and show existing diagnostics', () => {
-  const final = { ...waitResponse([entry()]), details: waitPreviewResponse().details };
+  const final = {
+    ...waitResponse([entry()]),
+    details: waitPreviewResponse([
+      { ...requestedRows[0], error: 'STALE_ERROR', tail: 'STALE_TAIL' },
+    ]).details,
+  };
   const expanded = result(final, { args: waitArgs, expanded: true });
   assert.match(expanded, /1 completed/);
-  assert.match(expanded, /Run:/);
   assert.match(expanded, /Inspection complete/);
-  assert.doesNotMatch(expanded, /Requested runs|prompt  :|stderr  :|⏳|✔|✘/);
+  assert.match(expanded, /✓/);
+  assert.doesNotMatch(expanded, /Requested runs:|runId\s*:/);
+  assert.doesNotMatch(expanded, /Inspect the code|◷|Output:|STALE_ERROR|STALE_TAIL/);
 });
 
 test('stop call describes its action and run count without wait-timeout language', () => {
@@ -759,14 +739,14 @@ test('native error context cannot be overridden by a success-shaped payload', ()
   assert.match(text, /✕ Failed/);
 });
 
-test('expansion preserves full identifiers, statuses, returned tails, notices and artifact paths', () => {
-  const completed = entry({ result: '[truncated; see log]\nOUT_FIRST\nOUT_LAST' });
+test('wait expansion keeps failure summary and end-clipped tails without detail fields', () => {
+  const completed = entry({ result: 'OUT_FIRST\n' + 'hidden '.repeat(80) + '\nOUT_LAST' });
   const failed = entry({
     runId: '87654321-4321-4765-89ab-abcdef012345',
     sessionId: 'fedcba98-7654-4321-89ab-fedcba987654',
     status: 'failed',
     exitCode: 31,
-    result: 'FAILED_OUT_FIRST\nFAILED_OUT_LAST',
+    result: 'FAILED_OUT_FIRST\n' + 'hidden '.repeat(80) + '\nFAILED_OUT_LAST',
     error: '[truncated; see log]\nERR_FIRST\nERR_LAST',
     logPath: '/nonexistent/failed/stdout.log',
   });
@@ -775,13 +755,16 @@ test('expansion preserves full identifiers, statuses, returned tails, notices an
   const args = { action: 'wait', runIds: [completed.runId, failed.runId, running.runId] };
   const expanded = result(value, { args, expanded: true });
   for (const run of [completed, failed, running]) {
-    for (const field of ['runId', 'sessionId', 'status', 'result', 'error', 'logPath']) {
-      if (typeof run[field] === 'string') {
-        for (const line of run[field].split('\n')) assert.ok(expanded.includes(line), line);
-      }
+    for (const field of ['runId', 'sessionId', 'logPath']) {
+      if (typeof run[field] === 'string') assert.ok(!expanded.includes(run[field]));
     }
   }
+  assert.doesNotMatch(expanded, /Requested runs:|runId\s*:|session\s*:|exitCode\s*:|error\s*:/);
+  assert.match(expanded, /ERR_FIRST ERR_LAST/);
   assert.match(expanded, /exit(?: code)?\s*[:=]?\s*31\b/i);
+  assert.match(expanded, /OUT_LAST/);
+  assert.match(expanded, /FAILED_OUT_LAST/);
+  assert.doesNotMatch(expanded, /OUT_FIRST|Output:/);
   const collapsed = result(value, { args });
   for (const hidden of [
     completed.runId,
