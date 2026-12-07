@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/npm-audit-json";
+import { nativeParser } from "../../extensions/structured-return/native";
+import { formatResult } from "../../extensions/structured-return/index";
+const parser = nativeParser("npm-audit-json");
 import type { RunContext } from "../../extensions/structured-return/types";
 
 function makeCtx(stdout: string, cwd = "/project"): RunContext {
@@ -48,6 +50,42 @@ describe("npm-audit-json parser", () => {
     expect(result.failures![0].message).toContain("ReDoS");
     // No URLs in output
     expect(result.failures![0].message).not.toContain("https://");
+  });
+
+  it("retains advisory identity, ranges, dependency paths and distinct fixes without grouping titles", async () => {
+    // Benign synthetic JSON only. No audit command or vulnerable code is run.
+    const vulnerabilities = {
+      alpha: {
+        name: "alpha", severity: "high", isDirect: true, range: "<2.0.0",
+        via: [
+          { source: 1001, name: "alpha", title: "Example advisory", range: "<1.5.0", severity: "high", url: "https://example.invalid/1001" },
+          { source: 1002, name: "alpha", title: "Example advisory", range: ">=1.5.0 <2.0.0", severity: "moderate", url: "https://example.invalid/1002" },
+        ],
+        effects: ["beta"], nodes: ["node_modules/alpha", "node_modules/beta/node_modules/alpha"],
+        fixAvailable: { name: "alpha", version: "2.0.0", isSemVerMajor: true },
+      },
+      beta: {
+        name: "beta", severity: "high", isDirect: false, range: "*",
+        via: ["alpha"], effects: [], nodes: ["node_modules/beta"], fixAvailable: false,
+      },
+      gamma: {
+        name: "gamma", severity: "low", isDirect: true, range: "<3.0.0",
+        via: [{ source: 1003, title: "Example advisory", range: "<3.0.0" }],
+        effects: [], nodes: ["node_modules/gamma"], fixAvailable: true,
+      },
+    };
+    const result = await parser.parse(makeCtx(JSON.stringify({ vulnerabilities })));
+    expect(result.status).toBe("fail");
+    expect(result.failures!.map(f => f.id)).toEqual(["alpha", "beta", "gamma"]);
+    result.failures!.forEach(f => {
+      const expected = vulnerabilities[f.id as keyof typeof vulnerabilities];
+      expect(JSON.parse(f.details!)).toEqual(expected);
+    });
+    expect(result.failures![0].message).toBe("Example advisory; Example advisory");
+    const rendered = formatResult({ ...result, exitCode: 1 });
+    for (const failure of result.failures!) {
+      expect(rendered).toContain(failure.details!.split("\n").join("\n    "));
+    }
   });
 
   it("no vulnerabilities → status pass", async () => {

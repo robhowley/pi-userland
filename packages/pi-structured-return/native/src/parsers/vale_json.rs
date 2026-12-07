@@ -20,7 +20,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         let file = relative_input(&ctx.cwd, &file_name);
         for alert in required_array(Some(alerts), "alerts")? {
             let severity = required_string(alert.get("Severity"), "Severity")?.to_lowercase();
-            *severities.entry(severity).or_default() += 1;
+            *severities.entry(severity.clone()).or_default() += 1;
             let mut out = Map::new();
             out.insert(
                 "id".into(),
@@ -33,6 +33,23 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             );
             out.insert("file".into(), json!(file));
             copy_field(&mut out, "line", alert.get("Line"));
+            copy_field(&mut out, "column", alert.get("Span").and_then(|v| v.get(0)));
+            let display_severity = match severity.as_str() {
+                "error" | "warning" => Some(json!(severity)),
+                "suggestion" => Some(json!("info")),
+                _ => None,
+            };
+            copy_field(&mut out, "severity", display_severity.as_ref());
+            let mut details = Map::new();
+            for key in ["Severity", "Span", "Action"] {
+                copy_field(&mut details, key, alert.get(key).filter(|v| !v.is_null()));
+            }
+            if !details.is_empty() {
+                out.insert(
+                    "details".into(),
+                    json!(serde_json::to_string_pretty(&details).unwrap()),
+                );
+            }
             copy_field(&mut out, "message", alert.get("Message"));
             copy_field(&mut out, "rule", alert.get("Check"));
             failures.push(Value::Object(out));

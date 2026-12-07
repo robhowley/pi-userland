@@ -55,10 +55,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 js_string(item.get("test_name"))
             )),
         );
+        let severity = required_string(item.get("issue_severity"), "issue_severity")?;
+        let mut details = format!("severity: {severity}");
+        if let Some(confidence) = item.get("issue_confidence").filter(|v| !v.is_null()) {
+            details.push_str(&format!("\nconfidence: {}", js_string(Some(confidence))));
+        }
+        // HIGH/MEDIUM/LOW describe Bandit risk, not error/warning/info levels.
+        out.insert("details".into(), json!(details));
         failures.push(Value::Object(out));
-        let severity =
-            required_string(item.get("issue_severity"), "issue_severity")?.to_lowercase();
-        *severities.entry(severity).or_default() += 1;
+        *severities.entry(severity.to_lowercase()).or_default() += 1;
     }
     let parts: Vec<_> = ["high", "medium", "low"]
         .iter()

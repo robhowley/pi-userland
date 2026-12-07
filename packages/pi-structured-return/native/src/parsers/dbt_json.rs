@@ -24,8 +24,25 @@ fn compilation_failures(events: &[Value]) -> Result<Vec<Value>, String> {
         if event_info.get("level").and_then(Value::as_str) != Some("error") {
             continue;
         }
+        let node = event
+            .get("data")
+            .and_then(|v| v.get("node_info"))
+            .filter(|v| !v.is_null());
         let mut failure = Map::new();
-        failure.insert("id".to_owned(), json!(failures.len().to_string()));
+        failure.insert(
+            "id".to_owned(),
+            node.and_then(|v| v.get("node_name"))
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!(failures.len().to_string())),
+        );
+        optional(&mut failure, "file", node.and_then(|v| v.get("node_path")));
+        if let Some(node) = node {
+            failure.insert(
+                "details".to_owned(),
+                json!(serde_json::to_string_pretty(node).map_err(|e| e.to_string())?),
+            );
+        }
         optional(&mut failure, "message", event_info.get("msg"));
         failures.push(Value::Object(failure));
     }
@@ -197,6 +214,14 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             let mut failure = Map::new();
             failure.insert("id".to_owned(), name);
             optional(&mut failure, "file", node.and_then(|v| v.get("node_path")));
+            // The renderer intentionally hides internal dedup IDs. Preserve
+            // supplied dbt identity in the existing visible details field.
+            if let Some(node) = node {
+                failure.insert(
+                    "details".to_owned(),
+                    json!(serde_json::to_string_pretty(node).map_err(|e| e.to_string())?),
+                );
+            }
             if is_warning {
                 failure.insert(
                     "message".to_owned(),

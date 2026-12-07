@@ -77,6 +77,12 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         out.insert("file".into(), json!(package));
         out.insert("message".into(), json!(message));
         copy_field(&mut out, "rule", vulnerability.get("severity"));
+        // Keep advisory IDs/ranges and dependency/fix objects together with
+        // their package. Equal titles do not imply equal advisories or fixes.
+        out.insert(
+            "details".into(),
+            json!(serde_json::to_string_pretty(vulnerability).map_err(|e| e.to_string())?),
+        );
         failures.push(Value::Object(out));
     }
     let metadata = report

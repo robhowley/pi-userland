@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
+import { nativeParse } from "../native-parity-helper";
+import { formatResult } from "../../extensions/structured-return";
 import parser from "../../extensions/structured-return/parsers/eslint-json";
 import type { RunContext } from "../../extensions/structured-return/types";
 
@@ -21,6 +23,38 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("eslint-json parser", () => {
+  it("retains warning/error severity, fatal syntax errors, end positions and complete fixes/suggestions", async () => {
+    const fix = { range: [0, 14], text: "const unused = 1\n// keep this line" };
+    const suggestions = [
+      { desc: "Remove unused variable.", messageId: "removeVar", fix: { range: [0, 14], text: "" } },
+      { desc: "Keep both lines.", fix: { range: [0, 14], text: "use(1);\nuse(2);" } },
+    ];
+    const result = await nativeParse("eslint-json", makeCtx(JSON.stringify([{
+      filePath: "/project/src/a.js",
+      messages: [
+        { line: 1, column: 5, endLine: 1, endColumn: 11, severity: 1, fatal: false,
+          ruleId: "prefer-const", message: "Use const.", fix, suggestions },
+        { line: 1, column: 15, severity: 2, ruleId: "semi", message: "Missing semicolon.", fix: null },
+        { line: 3, column: 7, severity: 2, fatal: true, ruleId: null, message: "Parsing error: Unexpected token =" },
+      ],
+    }])));
+
+    expect(result.failures).toHaveLength(3);
+    expect(result.failures![0]).toMatchObject({ file: "src/a.js", line: 1, column: 5, severity: "warning", rule: "prefer-const" });
+    expect(JSON.parse(result.failures![0].details!)).toEqual({ fatal: false, endLine: 1, endColumn: 11, fix, suggestions });
+    expect(result.failures![1]).toMatchObject({ line: 1, column: 15, severity: "error", rule: "semi" });
+    expect(result.failures![1].details).toBeUndefined();
+    expect(result.failures![2]).toMatchObject({ line: 3, column: 7, severity: "error", message: "Parsing error: Unexpected token =" });
+    expect(result.failures![2].rule).toBeUndefined();
+    expect(JSON.parse(result.failures![2].details!)).toEqual({ fatal: true });
+    const rendered = formatResult({ ...result, exitCode: 1, logPath: "/log" });
+    expect(rendered).toContain("src/a.js:1:5  Use const.  [warning]  [prefer-const]");
+    expect(rendered).toContain('"fatal": true');
+    expect(rendered).toContain(JSON.stringify(fix.text));
+    expect(rendered).toContain(JSON.stringify(suggestions[1].fix.text));
+    expect(rendered).toContain("log: /log");
+  });
+
   it("multiple errors across multiple files → correct relative paths, correct failure count, status fail", async () => {
     const cwd = "/project";
     const stdout = JSON.stringify([

@@ -2,7 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/tidy-text";
+import { nativeParser } from "../../extensions/structured-return/native";
+const parser = nativeParser("tidy-text");
 import type { RunContext } from "../../extensions/structured-return/types";
 
 function makeCtx(stderr: string, cwd = "/project"): RunContext {
@@ -64,6 +65,53 @@ line 1 column 1 - Warning: missing <!DOCTYPE> declaration
     const result = await parser.parse(makeCtx(stderr));
     expect(result.status).toBe("pass");
     expect(result.failures).toHaveLength(0);
+  });
+
+  it.each([
+    ["-config", "config/tidy.conf", "src/actual page.html"],
+    ["-o", "out.html", "-f", "errors.txt", "src/actual page.html"],
+    ["--wrap", "80", "--show-warnings", "yes", "src/actual page.html"],
+    ["--wrap=80", "--", "src/actual page.html"],
+  ])("does not attribute warnings to option values: %j", async (...args) => {
+    // Synthetic equivalent of the captured Tidy 5.8.0 classic location.
+    const ctx = makeCtx('line 1 column 68 - Warning: <img> lacks "alt" attribute\nTidy found 1 warning and 0 errors!');
+    ctx.argv = ["tidy", ...args];
+    fs.writeFileSync(ctx.stdoutPath, "<html>corrected document, not diagnostics</html>");
+    const result = await parser.parse(ctx);
+    expect(result.summary).toBe("1 warning");
+    expect(result.failures).toEqual([{
+      id: 'src/actual page.html:1:68:<img> lacks "alt" attribute',
+      file: "src/actual page.html", line: 1, column: 68,
+      message: '<img> lacks "alt" attribute', rule: "warning", severity: "warning",
+    }]);
+    expect(result.rawTail).toBeUndefined();
+  });
+
+  it("uses explicit GNU locations rather than argv order", async () => {
+    // Synthetic GNU-compatible form, not a new native producer observation.
+    const ctx = makeCtx('/project/src/second.html:7:13: Error: unexpected end of file\n1 warning, 1 error were found!');
+    ctx.argv = ["tidy", "-config", "tidy.conf", "src/first.html", "src/second.html"];
+    const result = await parser.parse(ctx);
+    expect(result.failures![0]).toMatchObject({
+      file: "src/second.html", line: 7, column: 13, severity: "error",
+      message: "unexpected end of file",
+    });
+  });
+
+  it("keeps classic multi-file ordering and stdin attribution", async () => {
+    const ctx = makeCtx([
+      "line 1 column 2 - Warning: first warning", "Tidy found 1 warning and 0 errors!",
+      "line 4 column 5 - Error: second error", "Tidy found 0 warnings and 1 error!",
+    ].join("\n"));
+    ctx.argv = ["tidy", "-config", "tidy.conf", "first.html", "second.html"];
+    const result = await parser.parse(ctx);
+    expect(result.summary).toBe("1 error, 1 warning");
+    expect(result.failures!.map(f => [f.file, f.line, f.column])).toEqual([
+      ["first.html", 1, 2], ["second.html", 4, 5],
+    ]);
+    ctx.argv = ["tidy", "-config", "tidy.conf"];
+    const stdin = await parser.parse(ctx);
+    expect(stdin.failures!.map(f => f.file)).toEqual(["input", "input"]);
   });
 
   it("empty stderr → no crash, status pass", async () => {

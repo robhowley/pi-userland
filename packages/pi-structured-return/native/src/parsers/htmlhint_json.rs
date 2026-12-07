@@ -46,6 +46,13 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             );
             out.insert("file".into(), json!(file));
             copy_field(&mut out, "line", message.get("line"));
+            copy_field(&mut out, "column", message.get("col"));
+            if matches!(
+                message.get("type").and_then(Value::as_str),
+                Some("error" | "warning" | "info")
+            ) {
+                copy_field(&mut out, "severity", message.get("type"));
+            }
             copy_field(&mut out, "message", message.get("message"));
             copy_field(&mut out, "rule", rule);
             failures.push(Value::Object(out));
