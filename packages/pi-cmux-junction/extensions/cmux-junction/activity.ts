@@ -352,7 +352,10 @@ export function sanitizeInputTitle(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
 
   const firstLine = value.split(/[\r\n\u2028\u2029]/u, 1)[0] ?? '';
-  const withoutAnsi = stripVTControlCharacters(firstLine);
+  // Node 22 does not strip OSC sequences terminated by ESC followed by a backslash.
+  // eslint-disable-next-line no-control-regex
+  const withoutOsc = firstLine.replace(/\u001b\].*?(?:\u0007|\u001b\\)/g, '');
+  const withoutAnsi = stripVTControlCharacters(withoutOsc);
   let clean = '';
   for (const character of withoutAnsi) {
     const code = character.codePointAt(0) ?? 0;

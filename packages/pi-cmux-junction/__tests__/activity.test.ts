@@ -494,6 +494,7 @@ describe('Junction lifecycle reducer', () => {
     ['\u001b[31m Red? \u001b[0m', 'Red?'],
     ['\u001b]8;;https://private.test\u0007Question?\u001b]8;;\u0007', 'Question?'],
     ['\u001b]0;private title\u001b\\ Question?', 'Question?'],
+    ['\u001b]8;;https://private.test\u001b\\Question?\u001b]8;;\u001b\\', 'Question?'],
     ['Q\u0000\t\u007f\u0085?', 'Q?'],
     ['a'.repeat(161), 'a'.repeat(160)],
     ['é'.repeat(81), 'é'.repeat(80)],
