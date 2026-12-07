@@ -26,59 +26,30 @@ async function parseFixture(parser: string, fixture: string, stderr = false) {
 
 it('renders the complete native Cargo body once under its exact identity and coordinates', async () => {
   const parsed = await parseFixture('cargo-test', 'cargo-test/native-1.88.0.txt');
-  expect(formatResult({ ...parsed, exitCode: 101, cwd: '/project', logPath: '/run.log' })).toBe([
-    'cwd: /project',
-    '1 failed, 0 passed, 1 ignored',
-    'exit: 101',
-    '  test: "multiline_values"',
-    '  test id: "multiline_values"',
-    '  src/lib.rs:4:5  message: detail lines 5-9',
-    '  details:',
-    '    before assertion',
-    '      context',
-    '    ',
-    "    thread 'multiline_values' panicked at src/lib.rs:4:5:",
-    '    assertion `left == right` failed: custom',
-    '      detail',
-    '      left: ["left\\nline2", "extra-left"]',
-    '     right: ["right\\nline2", "extra-right"]',
-    '    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace',
-    'log: /run.log',
-  ].join('\n'));
+  expect(
+    formatResult({ ...parsed, exitCode: 101, cwd: '/project', logPath: '/benchmark/combined.log' }),
+  ).toBe(
+    JSON.parse(
+      fs.readFileSync(
+        new URL('./fixtures/cargo-test/native-1.88.0.txt.returned.json', import.meta.url),
+        'utf8',
+      ),
+    ).join('\n'),
+  );
 });
 
 it('preserves both complete unittest diagnostics and their primary-message ranges when shorter', async () => {
   const parsed = await parseFixture('unittest-text', 'unittest/diagnostics.txt', true);
-  expect(formatResult({ ...parsed, exitCode: 1, cwd: '/project', logPath: '/run.log' })).toBe([
-    'cwd: /project',
-    '2 failed, 0 passed',
-    'exit: 1',
-    '  test: "test_type_and_multiline"',
-    '  class: "test_native.NativeEvidence"',
-    '  test id: "test_native.NativeEvidence.test_type_and_multiline"',
-    '  test_native.py:6  TypeError: outer  [error]  [error]',
-    '      detail',
-    '    origin: test_native.py:6',
-    '    Traceback (most recent call last):',
-    '      File "/project/test_native.py", line 6, in test_type_and_multiline',
-    "        raise TypeError('outer\\n  detail')",
-    '    TypeError: outer',
-    '      detail',
-    '  test: "test_identity"',
-    '  class: "test_native.NativeEvidence"',
-    '  test id: "test_native.NativeEvidence.test_identity"',
-    '  test_native.py:4  message: detail lines 5-7  [assertion]  [failure]',
-    '    origin: test_native.py:4',
-    '  details:',
-    '    Traceback (most recent call last):',
-    '      File "/project/test_native.py", line 4, in test_identity',
-    "        self.assertEqual({'nested': {'actual': 'left'}}, {'nested': {'expected': 'right'}})",
-    '        ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
-    "    AssertionError: {'nested': {'actual': 'left'}} != {'nested': {'expected': 'right'}}",
-    "    - {'nested': {'actual': 'left'}}",
-    "    + {'nested': {'expected': 'right'}}",
-    'log: /run.log',
-  ].join('\n'));
+  expect(
+    formatResult({ ...parsed, exitCode: 1, cwd: '/project', logPath: '/benchmark/combined.log' }),
+  ).toBe(
+    JSON.parse(
+      fs.readFileSync(
+        new URL('./fixtures/unittest/diagnostics.txt.returned.json', import.meta.url),
+        'utf8',
+      ),
+    ).join('\n'),
+  );
 });
 
 it.each([

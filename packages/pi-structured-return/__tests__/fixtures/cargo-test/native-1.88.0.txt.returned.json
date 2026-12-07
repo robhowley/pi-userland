@@ -1,0 +1,19 @@
+[
+  "cwd: /project",
+  "1 failed, 0 passed, 1 ignored",
+  "exit: 101",
+  "  test: \"multiline_values\"",
+  "  test id: \"multiline_values\"",
+  "  src/lib.rs:4:5  message: detail lines 5-9",
+  "  details:",
+  "    before assertion",
+  "      context",
+  "    ",
+  "    thread 'multiline_values' panicked at src/lib.rs:4:5:",
+  "    assertion `left == right` failed: custom",
+  "      detail",
+  "      left: [\"left\\nline2\", \"extra-left\"]",
+  "     right: [\"right\\nline2\", \"extra-right\"]",
+  "    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+  "log: /benchmark/combined.log"
+]

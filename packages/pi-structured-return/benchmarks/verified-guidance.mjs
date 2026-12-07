@@ -41,7 +41,7 @@ try {
       'test-runners/node-test/test_math.mjs',
       'node --test --test-reporter=spec test_math.mjs',
       'node-test-text',
-      process.version,
+      execFileSync('node', ['--version'], { encoding: 'utf8' }).trim(),
     ],
     [
       'ruff-json',
@@ -76,11 +76,33 @@ try {
           native.toString().includes(`✖ ${identity} (`),
           `missing native failure: ${identity}`,
         );
-        assert.ok(
-          returned.includes(`  test: ${JSON.stringify(identity)}\n`),
-          `missing SR failure: ${identity}`,
-        );
       }
+      const failures = native
+        .toString()
+        .split('✖ failing tests:\n\n')[1]
+        .trimEnd()
+        .split(/\n\ntest at /);
+      assert.equal(failures.length, 2);
+      const bodies = failures.map((block) => block.slice(block.indexOf('  AssertionError')));
+      assert.equal(
+        returned,
+        [
+          `cwd: ${fs.realpathSync(cwd)}`,
+          '2 failed, 1 passed',
+          'exit: 1',
+          '  test: "multiplies two numbers correctly"',
+          '  test_math.mjs:9:3  message: detail lines 1-3  [ERR_ASSERTION]',
+          '    origin: test_math.mjs:10',
+          '  details:',
+          ...bodies[0].split('\n').map((line) => `    ${line}`),
+          '  test: "does not divide by zero"',
+          '  test_math.mjs:13:3  message: detail lines 1-3  [ERR_ASSERTION]',
+          '    origin: test_math.mjs:15',
+          '  details:',
+          ...bodies[1].split('\n').map((line) => `    ${line}`),
+          `log: ${result.details.logPath}`,
+        ].join('\n'),
+      );
     } else {
       const findings = JSON.parse(native);
       assert.equal(findings.length, 1);
@@ -139,6 +161,13 @@ try {
     );
     fs.writeFileSync(path.join(dir, 'returned.txt'), returned);
     fs.writeFileSync(path.join(dir, 'parsed.json'), JSON.stringify(parsed, null, 2));
+    // Checked expectations include every identity, location, kind and complete body.
+    assert.equal(
+      returned,
+      JSON.parse(
+        fs.readFileSync(path.join(pkg, '__tests__/fixtures', `${fixture}.returned.json`), 'utf8'),
+      ).join('\n'),
+    );
     measurements.push({
       name,
       kind: 'saved fixture replay, not live execution',
