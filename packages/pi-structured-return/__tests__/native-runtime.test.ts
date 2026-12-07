@@ -23,6 +23,7 @@ const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
 const nodeCommand = (script: string) => `${quote(process.execPath)} -e ${quote(script)}`;
 function tool() {
   let registered: {
+    renderCall: (args: { command: string }) => { render: (width: number) => string[] };
     execute: (
       ...args: unknown[]
     ) => Promise<{ content: { text: string }[]; details: Record<string, unknown> }>;
@@ -90,6 +91,60 @@ it('isolates four concurrent command captures and parser executions', async () =
   }
 });
 
+it('retains the full invocation in the call, runs once and returns only complete grouped diagnostics', async () => {
+  const cwd = temporary();
+  const file = 'directory/with/a/long/name/[x],🧪.js';
+  const output = JSON.stringify([{ filePath: file, messages: [
+    { line: 1, column: 3, severity: 2, ruleId: 'R1', message: 'first' },
+    { line: 2, column: 7, severity: 1, ruleId: 'R2', message: 'second' },
+  ] }]);
+  const command = nodeCommand(
+    `require('node:fs').appendFileSync('runs','1');process.stdout.write(${JSON.stringify(output)});process.exitCode=1;`,
+  );
+  const registered = tool();
+  expect(registered.renderCall({ command }).render(10000).join('\n')).toContain(`structured_return ${command}`);
+  const result = await registered.execute(
+    'compact', { command, parseAs: 'eslint-json' }, undefined, undefined, context(cwd),
+  );
+  expect(fs.readFileSync(path.join(cwd, 'runs'), 'utf8')).toBe('1');
+  expect(fs.readFileSync(String(result.details.logPath), 'utf8')).toBe(output);
+  expect(result.details).toMatchObject({ exitCode: 1, parser: 'eslint-json', cancelled: false, terminationSignal: null });
+  expect(result.content[0].text).toBe([
+    `cwd: ${fs.realpathSync.native(cwd)}`, '2 lint errors', 'exit: 1',
+    `  file: ${JSON.stringify(file)}`,
+    '    1:3  first  [error]  [R1]',
+    '    2:7  second  [warning]  [R2]',
+    `log: ${result.details.logPath}`,
+  ].join('\n'));
+});
+
+it('returns a complete multiline Cargo primary-message reference with unchanged native log bytes', async () => {
+  const cwd = temporary();
+  const output = fs.readFileSync(new URL('./fixtures/cargo-test/native-1.88.0.txt', import.meta.url), 'utf8');
+  const command = nodeCommand(
+    `require('node:fs').appendFileSync('runs','1');process.stdout.write(${JSON.stringify(output)});process.exitCode=101;`,
+  );
+  const result = await tool().execute(
+    'cargo-reference', { command, parseAs: 'cargo-test' }, undefined, undefined, context(cwd),
+  );
+  expect(fs.readFileSync(path.join(cwd, 'runs'), 'utf8')).toBe('1');
+  expect(fs.readFileSync(String(result.details.logPath), 'utf8')).toBe(output);
+  expect(result.details).toMatchObject({ exitCode: 101, parser: 'cargo-test', cancelled: false, terminationSignal: null });
+  expect(result.content[0].text).toBe([
+    `cwd: ${fs.realpathSync.native(cwd)}`,
+    '1 failed, 0 passed, 1 ignored', 'exit: 101',
+    '  test: "multiline_values"', '  test id: "multiline_values"',
+    '  src/lib.rs:4:5  message: detail lines 5-9', '  details:',
+    '    before assertion', '      context', '    ',
+    "    thread 'multiline_values' panicked at src/lib.rs:4:5:",
+    '    assertion `left == right` failed: custom', '      detail',
+    '      left: ["left\\nline2", "extra-left"]',
+    '     right: ["right\\nline2", "extra-right"]',
+    '    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace',
+    `log: ${result.details.logPath}`,
+  ].join('\n'));
+});
+
 it('expands JUnit artifact globs after the command creates its reports', async () => {
   const cwd = temporary();
   const xml =
@@ -125,7 +180,7 @@ it.each([0, 7])(
     expect(fs.readFileSync(String(result.details.logPath), 'utf8')).toBe('fallback-output');
     if (exitCode === 0) {
       expect(result.content[0].text).toBe(
-        `${command} → cwd: ${fs.realpathSync.native(cwd)}\ncommand completed; no parser matched`,
+        `cwd: ${fs.realpathSync.native(cwd)}\ncommand completed; no parser matched`,
       );
     } else {
       expect(result.content[0].text).toContain('no parser matched; returning tail + log path');
