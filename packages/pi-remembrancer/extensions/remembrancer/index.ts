@@ -218,7 +218,7 @@ function captureStatusSummary(status: CaptureStatus, pending: number): string {
     active: 0,
     stopped: 0,
     'waiting on a stopped job': 0,
-    'waiting on an earlier job': 0,
+    'waiting on another job': 0,
     'retry scheduled': 0,
     queued: 0,
     unsupported: 0,
@@ -238,7 +238,7 @@ function captureStatusSummary(status: CaptureStatus, pending: number): string {
     else if (job.blockedBy) {
       const predecessor = byId.get(job.blockedBy);
       if (predecessor && stopped(predecessor)) counts['waiting on a stopped job']++;
-      else counts['waiting on an earlier job']++;
+      else counts['waiting on another job']++;
     } else if (job.nextAttemptAt !== null && job.nextAttemptAt > now) counts['retry scheduled']++;
     else counts.queued++;
   }

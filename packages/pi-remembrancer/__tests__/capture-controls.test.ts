@@ -298,7 +298,7 @@ it('summary counts disjoint states with stopped and non-stopped session predeces
           '1 active',
           '1 stopped',
           '1 waiting on a stopped job',
-          '1 waiting on an earlier job',
+          '1 waiting on another job',
           '1 retry scheduled',
           '2 queued',
         ]) {
@@ -389,6 +389,7 @@ it.each([false, true])(
 );
 
 it('summary separates unsupported saved rows from queued work and preserves their blockers', async () => {
+  const earlier = await admit();
   const unsupported = await admit();
   const sql = new DatabaseSync(fixture.db!.file);
   try {
@@ -398,12 +399,14 @@ it('summary separates unsupported saved rows from queued work and preserves thei
   } finally {
     sql.close();
   }
-  await admit();
   await admit('ordinary');
+  expect(
+    fixture.db!.captureStatus().jobs.find((job) => job.manifest.id === earlier)?.blockedBy,
+  ).toBe(unsupported);
   await command('capture status');
   const message = vi.mocked(fixture.ctx.ui.notify).mock.calls.at(-1)![0];
   expect(message).toContain('1 unsupported saved job');
-  expect(message).toContain('1 waiting on an earlier job');
+  expect(message).toContain('1 waiting on another job');
   expect(message).toContain('1 queued');
   expect(message).not.toContain('2 queued');
   expect(message).not.toContain(unsupported);
