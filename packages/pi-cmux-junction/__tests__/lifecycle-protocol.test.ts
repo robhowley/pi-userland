@@ -7,9 +7,11 @@ import {
   LIFECYCLE_MESSAGE_KINDS,
   LIFECYCLE_PROTOCOL,
   LIFECYCLE_SNAPSHOT_FIELDS,
+  LIFECYCLE_SNAPSHOT_OPTIONAL_FIELDS,
   LIFECYCLE_STATES,
   MAX_LIFECYCLE_FRAME_BYTES,
   MAX_LIFECYCLE_TOOL_NAME_LENGTH,
+  MAX_LIFECYCLE_INPUT_TITLE_BYTES,
 } from '../extensions/cmux-junction/lifecycle-protocol.mjs';
 
 const fixturePath = new URL('../extensions/cmux-junction/wire-fixtures/v1.json', import.meta.url);
@@ -45,5 +47,7 @@ describe('shared lifecycle protocol facts', () => {
     ]);
     expect(MAX_LIFECYCLE_FRAME_BYTES).toBe(16 * 1024);
     expect(MAX_LIFECYCLE_TOOL_NAME_LENGTH).toBe(64);
+    expect(MAX_LIFECYCLE_INPUT_TITLE_BYTES).toBe(160);
+    expect(LIFECYCLE_SNAPSHOT_OPTIONAL_FIELDS).toEqual(['inputTitle']);
   });
 });

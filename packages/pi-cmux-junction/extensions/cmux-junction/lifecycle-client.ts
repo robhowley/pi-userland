@@ -67,6 +67,7 @@ interface SnapshotMessage {
   sentAt: number;
   state: LifecycleSnapshot['state'];
   toolName: string | null;
+  inputTitle?: string;
   transitionAt: number;
   lastEventAt: number | null;
   compactionAt: number | null;
@@ -339,6 +340,9 @@ export class LifecycleClient {
       ownerGeneration: this.ownerGeneration,
       state: snapshot.state,
       toolName: snapshot.toolName,
+      ...(snapshot.state === 'awaiting-input' && snapshot.inputTitle
+        ? { inputTitle: snapshot.inputTitle }
+        : {}),
       transitionAt: snapshot.transitionAt,
       lastEventAt: snapshot.lastEventAt,
       compactionAt: snapshot.compaction?.at ?? null,

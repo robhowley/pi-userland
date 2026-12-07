@@ -513,6 +513,8 @@ struct State {
     // must preserve that order when two distinct identifiers collate equally.
     owners: Map<String, Value>,
     bindings: BTreeMap<String, Value>,
+    // Updated atomically with accepted owners, never included in snapshot().
+    input_titles: BTreeMap<String, String>,
     final_clear_obligated: bool,
     final_clear_ready_at: Option<f64>,
     final_clear_started_at: Option<f64>,
@@ -584,11 +586,18 @@ impl State {
     }
 }
 
+struct Publication {
+    // Grace-period downgrades change only the display, not durable applied state.
+    durable: Option<Value>,
+    rendered: Value,
+}
+
 pub struct LifecycleCore {
     target: Value,
     state: State,
     pending_closures: BTreeMap<String, (Value, f64)>,
-    in_flight: Option<Value>,
+    in_flight: Option<Publication>,
+    rendered_applied: Option<Value>,
     pending_applied: Option<Value>,
     publication_requested: bool,
     retry_deadline: Option<f64>,
@@ -599,6 +608,12 @@ pub struct LifecycleCore {
 impl LifecycleCore {
     pub fn new(target: Value, initial: Option<Value>, now: f64) -> Self {
         let ledger = safe_initial_ledger(initial, &target, now);
+        // Settled non-waiting statuses cannot hide a private title. A newer
+        // desired revision may have superseded an unfinished rich publication.
+        let restoring = ledger["desired"]["state"] == "awaiting-input"
+            || ledger["applied"]["state"] == "awaiting-input"
+            || n(&ledger["desired"]["revision"]) > n(&ledger["applied"]["revision"]);
+        let rendered_applied = (!restoring).then(|| ledger["applied"].clone());
         let owners = ledger["owners"]
             .as_array()
             .unwrap()
@@ -616,6 +631,7 @@ impl LifecycleCore {
                 ledger,
                 owners,
                 bindings: BTreeMap::new(),
+                input_titles: BTreeMap::new(),
                 final_clear_obligated: false,
                 final_clear_ready_at: None,
                 final_clear_started_at: None,
@@ -623,8 +639,9 @@ impl LifecycleCore {
             },
             pending_closures: BTreeMap::new(),
             in_flight: None,
+            rendered_applied,
             pending_applied: None,
-            publication_requested: false,
+            publication_requested: restoring,
             retry_deadline: None,
             delivery_outcome: None,
             final_clear_event: false,
@@ -730,11 +747,20 @@ impl LifecycleCore {
                     && same_value(&owner["ownerGeneration"], &generation)
             }) {
                 draft.owners.shift_remove(surface);
+                draft.input_titles.remove(surface);
                 draft.recompute(now, false);
                 draft.persist(now, persist)?;
                 self.commit(draft);
             }
             return Ok(failed("dead"));
+        }
+        draft.input_titles.remove(surface);
+        if candidate["liveness"] == "live" {
+            if let Some(title) = message["inputTitle"].as_str() {
+                draft
+                    .input_titles
+                    .insert(surface.to_owned(), title.to_owned());
+            }
         }
         draft.owners.insert(surface.to_owned(), candidate);
         let mut owner_binding = Map::new();
@@ -792,6 +818,7 @@ impl LifecycleCore {
         }
         let mut draft = self.state.clone();
         draft.owners.shift_remove(surface);
+        draft.input_titles.remove(surface);
         draft.bindings.remove(socket);
         draft.recompute(now, false);
         draft.persist(now, persist)?;
@@ -812,6 +839,16 @@ impl LifecycleCore {
             return Ok(json!({"ok": true, "changed": false}));
         };
         let surface = binding["surfaceId"].as_str().unwrap();
+        // EOF invalidates private metadata even if persisting the closure fails.
+        if self
+            .state
+            .owners
+            .get(surface)
+            .is_some_and(|owner| owner["socketToken"] == socket)
+        {
+            self.state.input_titles.remove(surface);
+            self.request_reconcile();
+        }
         let mut draft = self.state.clone();
         draft.bindings.remove(socket);
         let mut changed = false;
@@ -870,6 +907,12 @@ impl LifecycleCore {
             }
             !remove
         });
+        draft.input_titles.retain(|surface, _| {
+            draft
+                .owners
+                .get(surface)
+                .is_some_and(|owner| owner["liveness"] == "live")
+        });
         draft.recompute(now, clear_immediately);
         draft.persist(now, persist)?;
         self.commit(draft);
@@ -912,6 +955,25 @@ impl LifecycleCore {
         Ok(())
     }
 
+    fn rendered_desired(&self, now: f64) -> Value {
+        let mut rendered = self.state.ledger["desired"].clone();
+        if rendered["state"] == "awaiting-input" {
+            let mut waiters = self
+                .state
+                .owners
+                .iter()
+                .filter(|(_, owner)| display_state(owner, now) == "awaiting-input");
+            if let Some((surface, _)) = waiters.next() {
+                if waiters.next().is_none() {
+                    if let Some(title) = self.state.input_titles.get(surface) {
+                        rendered["label"] = json!(format!("Needs input: {title}"));
+                    }
+                }
+            }
+        }
+        rendered
+    }
+
     pub fn next_publication(
         &mut self,
         now: f64,
@@ -926,26 +988,46 @@ impl LifecycleCore {
         }
         self.publication_requested = false;
         self.apply_pending(now, persist)?;
+        let rendered = self.rendered_desired(now);
         if (!self.state.final_clear_obligated
-            && status_equal(&self.state.ledger["desired"], &self.state.ledger["applied"]))
-            || (self.state.ledger["desired"]["state"].is_null()
-                && self.state.final_clear_attempts >= 3)
+            && status_equal(&self.state.ledger["desired"], &self.state.ledger["applied"])
+            && self
+                .rendered_applied
+                .as_ref()
+                .is_some_and(|applied| status_equal(applied, &rendered)))
+            || (rendered["state"].is_null() && self.state.final_clear_attempts >= 3)
         {
             return Ok(None);
         }
-        let attempted = self.state.ledger["desired"].clone();
-        if attempted["state"].is_null() {
+        if rendered["state"].is_null() {
             if let Some(ready) = self.state.final_clear_ready_at.filter(|ready| now < *ready) {
-                if self.retry_deadline.is_none() {
-                    self.retry_deadline = Some(ready);
+                self.retry_deadline = Some(ready);
+                // Do not leave a departed owner's question visible during grace.
+                // This write has no durable applied-state obligation of its own.
+                let previous = self
+                    .rendered_applied
+                    .as_ref()
+                    .unwrap_or(&self.state.ledger["applied"]);
+                let generic = json!({"state":"awaiting-input", "label":"Needs input"});
+                if previous["state"] == "awaiting-input"
+                    && (self.rendered_applied.is_none() || !status_equal(previous, &generic))
+                {
+                    self.in_flight = Some(Publication {
+                        durable: None,
+                        rendered: generic.clone(),
+                    });
+                    return Ok(Some(generic));
                 }
                 return Ok(None);
             }
             self.state.final_clear_started_at.get_or_insert(now);
             self.state.final_clear_attempts += 1;
         }
-        self.in_flight = Some(attempted.clone());
-        Ok(Some(attempted))
+        self.in_flight = Some(Publication {
+            durable: Some(self.state.ledger["desired"].clone()),
+            rendered: rendered.clone(),
+        });
+        Ok(Some(rendered))
     }
 
     pub fn complete_publication(
@@ -972,12 +1054,20 @@ impl LifecycleCore {
             .into(),
         );
         if result["ok"] == true {
-            self.pending_applied = Some(attempted);
+            self.rendered_applied = Some(attempted.rendered);
+            self.pending_applied = attempted.durable;
             self.publication_requested = true;
             self.apply_pending(now, persist)?;
-        } else if !status_equal(&attempted, &self.state.ledger["desired"]) {
+        } else if attempted.durable.is_none() {
+            // A failed grace-period downgrade must still reach the final clear.
+            if self.state.ledger["desired"]["state"].is_null() {
+                self.retry_deadline = self.state.final_clear_ready_at;
+            } else {
+                self.publication_requested = true;
+            }
+        } else if !status_equal(&attempted.rendered, &self.rendered_desired(now)) {
             self.publication_requested = true;
-        } else if attempted["state"].is_null() {
+        } else if attempted.rendered["state"].is_null() {
             let offset = match self.state.final_clear_attempts {
                 1 => Some(500.0),
                 2 => Some(1_500.0),

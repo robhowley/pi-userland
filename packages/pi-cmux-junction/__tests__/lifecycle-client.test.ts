@@ -320,6 +320,49 @@ describe('lifecycle client wire contract', () => {
     await expect(registration).resolves.toBe(true);
   });
 
+  it('replays a title only in the latest live awaiting-input snapshot and never in diagnostics or goodbye', async () => {
+    const first = new MockSocket();
+    const second = new MockSocket();
+    const third = new MockSocket();
+    const sockets = [first, second, third];
+    const value = client({ connect: () => sockets.shift() as any });
+    const waiting: LifecycleSnapshot = {
+      ...snapshot,
+      state: 'awaiting-input',
+      inputTitle: 'Question?',
+    };
+    await value.start(waiting);
+    expect(first.messages[0]).toMatchObject({ state: 'awaiting-input', inputTitle: 'Question?' });
+    first.destroy();
+    await vi.waitFor(() => expect(second.messages).toHaveLength(1));
+    expect(second.messages[0]).toMatchObject({ state: 'awaiting-input', inputTitle: 'Question?' });
+    await value.snapshot({ ...waiting, inputTitle: 'Newest?' });
+    expect(second.messages[1]).toMatchObject({ inputTitle: 'Newest?' });
+    await value.snapshot({ ...snapshot, state: 'awaiting-input' });
+    expect(second.messages[2]).not.toHaveProperty('inputTitle');
+    for (const state of [
+      'idle',
+      'thinking',
+      'tool-running',
+      'compacting',
+      'error',
+      'unknown',
+    ] as const) {
+      await value.snapshot({ ...waiting, state });
+      expect(second.messages.at(-1)).not.toHaveProperty('inputTitle');
+    }
+    second.destroy();
+    await vi.waitFor(() => expect(third.messages).toHaveLength(1));
+    expect(third.messages[0]).toMatchObject({ state: 'unknown' });
+    expect(third.messages[0]).not.toHaveProperty('inputTitle');
+    expect(JSON.stringify(value.diagnostics())).not.toContain('Question?');
+    expect(value.diagnostics()).not.toHaveProperty('inputTitle');
+    await value.snapshot(waiting);
+    await value.goodbye();
+    expect(third.messages.at(-1)).toMatchObject({ kind: 'goodbye' });
+    expect(third.messages.at(-1)).not.toHaveProperty('inputTitle');
+  });
+
   it('reconnects with the accepted generation and a full latest snapshot', async () => {
     const firstSocket = new MockSocket();
     const reconnect = new MockSocket();
