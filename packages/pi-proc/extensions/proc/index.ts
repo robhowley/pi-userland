@@ -20,11 +20,18 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
-import { Container, Spacer, Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import {
+  Container,
+  hyperlink,
+  sliceByColumn,
+  Text,
+  truncateToWidth,
+  visibleWidth,
+} from '@earendil-works/pi-tui';
 import { Type } from '@sinclair/typebox';
 import {
   getAgentDir,
@@ -192,6 +199,7 @@ interface State {
   mode: 'sync' | 'async' | 'detached';
   status: 'starting' | 'running' | 'completed' | 'failed';
   startedAt: string;
+  agent?: string;
   pid?: number;
   processIdentity?: string;
   finishedAt?: string;
@@ -212,6 +220,7 @@ function readState(id: string): State {
     !['sync', 'async', 'detached'].includes(state.mode) ||
     !['starting', 'running', 'completed', 'failed'].includes(state.status) ||
     !Number.isFinite(Date.parse(state.startedAt)) ||
+    (state.agent !== undefined && (typeof state.agent !== 'string' || !state.agent.trim())) ||
     (state.pid !== undefined && (!Number.isSafeInteger(state.pid) || state.pid <= 0)) ||
     (state.processIdentity !== undefined &&
       (typeof state.processIdentity !== 'string' || !state.processIdentity)) ||
@@ -667,13 +676,14 @@ async function wait(
   ids: string[],
   timeoutMs?: number,
   signal?: AbortSignal,
-  onBlocking?: (states: State[]) => void,
+  onProgress?: (states: State[]) => void,
+  onSettled?: (states: State[]) => void,
 ) {
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
   const states = new Map([...new Set(ids)].map((id) => [id, inspect(id)]));
   const pending = new Set(ids.filter((id) => !terminal.has(states.get(id)!.status)));
   if (pending.size && timeoutMs !== 0 && !signal?.aborted) {
-    onBlocking?.([...states.values()]);
+    onProgress?.([...states.values()]);
     await new Promise<void>((resolve, reject) => {
       const watchers: FSWatcher[] = [];
       const listeners: Array<[ChildProcess, () => void]> = [];
@@ -697,8 +707,11 @@ async function wait(
         try {
           const state = inspect(id);
           states.set(id, state);
-          if (terminal.has(state.status)) pending.delete(id);
-          if (!pending.size) finish();
+          if (terminal.has(state.status)) {
+            pending.delete(id);
+            if (!pending.size) finish();
+            else onProgress?.([...states.values()]);
+          }
         } catch (error) {
           finish(error);
         }
@@ -745,6 +758,7 @@ async function wait(
     states.set(id, state);
     if (terminal.has(state.status)) pending.delete(id);
   }
+  onSettled?.([...states.values()]);
   return {
     runs: ids.map((id) => result(states.get(id)!)),
     timedOut: pending.size > 0,
@@ -769,32 +783,39 @@ function activeCount(conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => bool
 
 type WaitPreview = {
   runId: string;
-  prompt?: string;
-  stdout: string;
-  stderr: string;
+  agent?: string | undefined;
+  status: State['status'];
+  elapsedMs?: number | undefined;
+  prompt?: string | undefined;
+  tail?: string | undefined;
+  error?: string | undefined;
+  stdout?: string | undefined;
+  stderr?: string | undefined;
 };
 
-function promptPreview(runId: string): string | undefined {
+function readWaitPreview(path: string, fromEnd = false): string | undefined {
   let fd: number | undefined;
   try {
     // Nonblocking avoids FIFO hangs; no-follow rejects symlink targets.
-    fd = openSync(
-      join(runsDir, runId, 'prompt.txt'),
-      constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW,
-    );
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
     const info = fstatSync(fd);
     if (!info.isFile()) return undefined;
     const buffer = Buffer.alloc(4096);
-    const bytes = readSync(fd, buffer, 0, buffer.length, 0);
-    // Streaming decode drops a split trailing code point; invalid prefixes are optional failures.
+    const position = fromEnd ? Math.max(0, info.size - buffer.length) : 0;
+    const bytes = readSync(fd, buffer, 0, buffer.length, position);
+    // Drop a partial leading UTF-8 code point when starting inside a tail.
+    let start = 0;
+    if (position) while (start < bytes && (buffer[start]! & 0xc0) === 0x80) start++;
+    // Streaming decode drops a split trailing code point; invalid bytes are optional failures.
     const decoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
-      buffer.subarray(0, bytes),
+      buffer.subarray(start, bytes),
       { stream: true },
     );
+    if (fromEnd) return outputPreview(decoded);
     const text = plainText(decoded).replace(/\s+/g, ' ').trim();
     if (!text) return undefined;
     const shortened = info.size > bytes || Buffer.byteLength(decoded, 'utf8') < bytes;
-    return excerpt(text + (shortened ? '...' : ''), 80);
+    return stripVTControlCharacters(truncateToWidth(text + (shortened ? '…' : ''), 80, '…'));
   } catch {
     return undefined;
   } finally {
@@ -814,20 +835,124 @@ function isWaitPreview(value: unknown): value is WaitPreview {
   return (
     typeof row['runId'] === 'string' &&
     !!row['runId'].trim() &&
-    typeof row['stdout'] === 'string' &&
-    isAbsolute(row['stdout']) &&
-    typeof row['stderr'] === 'string' &&
-    isAbsolute(row['stderr']) &&
-    (row['prompt'] === undefined || typeof row['prompt'] === 'string')
+    typeof row['status'] === 'string' &&
+    ['starting', 'running', 'completed', 'failed'].includes(row['status']) &&
+    (row['agent'] === undefined || typeof row['agent'] === 'string') &&
+    (row['elapsedMs'] === undefined ||
+      (typeof row['elapsedMs'] === 'number' &&
+        Number.isFinite(row['elapsedMs']) &&
+        row['elapsedMs'] >= 0)) &&
+    ['stdout', 'stderr'].every(
+      (key) => row[key] === undefined || (typeof row[key] === 'string' && isAbsolute(row[key])),
+    ) &&
+    ['prompt', 'tail', 'error'].every(
+      (key) => row[key] === undefined || typeof row[key] === 'string',
+    )
   );
 }
 
-// Escape whitespace and backslashes so wrapping preserves complete paths and IDs.
-function waitPreviewText(text: string): string {
-  return text.replace(
-    /[\s\p{Cc}\\]/gu,
-    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+function outputPreview(text: string, width = 80): string {
+  if (width <= 0) return '';
+  const clean = plainText(text).replace(/\s+/g, ' ').trim();
+  return visibleWidth(clean) <= width
+    ? clean
+    : `…${sliceByColumn(clean, visibleWidth(clean) - width + 1, width - 1)}`;
+}
+
+function waitSnapshot(state: State): WaitPreview {
+  const end = terminal.has(state.status)
+    ? typeof state.finishedAt === 'string'
+      ? Date.parse(state.finishedAt)
+      : NaN
+    : Date.now();
+  const elapsed = end - Date.parse(state.startedAt);
+  return {
+    runId: state.runId,
+    agent: state.agent,
+    status: state.status,
+    elapsedMs: Number.isFinite(elapsed) ? Math.max(0, elapsed) : undefined,
+    stdout: join(runsDir, state.runId, 'stdout.log'),
+    stderr: join(runsDir, state.runId, 'stderr.log'),
+    error: state.error,
+  };
+}
+
+function waitProgress(rows: WaitPreview[]) {
+  const ordered = [...rows].sort(
+    (a, b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)),
   );
+  const progress = ordered.map((row) => {
+    const seconds = row.elapsedMs === undefined ? undefined : Math.floor(row.elapsedMs / 1000);
+    return {
+      terminal: terminal.has(row.status),
+      status: row.status === 'completed' ? '✓' : row.status === 'failed' ? '✕' : '◷',
+      color: row.status === 'completed' ? 32 : row.status === 'failed' ? 31 : 34,
+      name:
+        plainText(row.agent ?? '')
+          .replace(/\s+/g, ' ')
+          .trim() ||
+        plainText(`${row.runId.slice(0, 8)}...`)
+          .replace(/\s+/g, ' ')
+          .trim(),
+      duration:
+        seconds === undefined
+          ? '--:--'
+          : `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`,
+      stdout: row.stdout,
+      stderr: row.stderr,
+      prompt: plainText((terminal.has(row.status) ? row.tail || row.error : row.prompt) ?? '')
+        .replace(/\s+/g, ' ')
+        .trim(),
+    };
+  });
+  const statusWidth = Math.max(...['✓', '✕', '◷'].map(visibleWidth));
+  const durationWidth = Math.max(...progress.map((row) => visibleWidth(row.duration)));
+  const logWidth = visibleWidth('stdout  stderr  ');
+  const fullNameWidth = Math.max(...progress.map((row) => visibleWidth(row.name)));
+  const pad = (text: string, width: number) =>
+    text + ' '.repeat(Math.max(0, width - visibleWidth(text)));
+  return {
+    render(available: number) {
+      const width = Math.min(80, available);
+      if (width <= 0) return [];
+      const nameWidth = Math.min(
+        fullNameWidth,
+        Math.max(1, width - statusWidth - durationWidth - logWidth - 7),
+      );
+      const lines = progress.map((row) => {
+        const name = stripVTControlCharacters(truncateToWidth(row.name, nameWidth, '…'));
+        const prefix = `${row.status}  ${pad(name, nameWidth)}  ${pad(row.duration, durationWidth)}  `;
+        let used = visibleWidth(prefix);
+        if (used > width)
+          return stripVTControlCharacters(truncateToWidth(prefix, width, '…')).trimEnd();
+        let line = prefix;
+        for (const label of ['stdout', 'stderr'] as const) {
+          const path = row[label];
+          if (!path || !isAbsolute(path)) continue;
+          const labelWidth = visibleWidth(label);
+          if (used + labelWidth > width) return line.trimEnd();
+          line += hyperlink(`\x1b[4m${label}\x1b[24m`, pathToFileURL(path).href);
+          used += labelWidth;
+          if (used + 2 > width) return line;
+          line += '  ';
+          used += 2;
+        }
+        // Only trusted, complete link labels receive escapes, after plain-text clipping.
+        const prompt = row.terminal
+          ? outputPreview(row.prompt, width - used)
+          : stripVTControlCharacters(truncateToWidth(row.prompt, width - used, '…'));
+        return (line + prompt).trimEnd();
+      });
+      return lines.map((line, index) => {
+        const row = progress[index]!;
+        // Color only complete marks after clipping, without resetting the shell background.
+        return line.startsWith(row.status)
+          ? `\x1b[${row.color}m${row.status}\x1b[39m${line.slice(row.status.length)}`
+          : line;
+      });
+    },
+    invalidate() {},
+  };
 }
 
 // Render only returned snapshots. In particular, never inspect run files here.
@@ -1262,33 +1387,21 @@ export default function piProc(pi: ExtensionAPI) {
         .map((block) => (block.type === 'text' ? block.text : ''))
         .join('\n');
       if (isPartial && !context.isError && !raw && context.args?.action === 'wait') {
-        const result = new Container();
-        if (!expanded) return result;
+        if (!expanded) return new Container();
         const details = response?.details;
         const preview =
           details && typeof details === 'object' && 'waitPreview' in details
             ? details.waitPreview
             : undefined;
+        const candidates = Array.isArray(preview) ? [...preview] : [];
+        const progress =
+          candidates.length > 0 && candidates.every(isWaitPreview) ? candidates : undefined;
         const rows =
-          Array.isArray(preview) && preview.length > 0 && preview.every(isWaitPreview)
-            ? preview
-            : (Array.isArray(context.args.runIds) ? context.args.runIds : [])
-                .filter((id): id is string => typeof id === 'string' && !!id.trim())
-                .map((runId) => ({ runId }));
-        if (!rows.length) return result;
-        result.addChild(processText('Requested runs:', true));
-        rows.forEach((row, index) => {
-          if (index) result.addChild(new Spacer(1));
-          result.addChild(processText(`  runId   : ${waitPreviewText(row.runId)}`, true));
-          const prompt =
-            'prompt' in row && typeof row.prompt === 'string' ? excerpt(row.prompt, 80) : '';
-          if (prompt) result.addChild(processText(`  prompt  : ${prompt}`));
-          if ('stdout' in row && typeof row.stdout === 'string')
-            result.addChild(processText(`  stdout  : ${waitPreviewText(row.stdout)}`, true));
-          if ('stderr' in row && typeof row.stderr === 'string')
-            result.addChild(processText(`  stderr  : ${waitPreviewText(row.stderr)}`, true));
-        });
-        return result;
+          progress ??
+          (Array.isArray(context.args.runIds) ? context.args.runIds : [])
+            .filter((id): id is string => typeof id === 'string' && !!id.trim())
+            .map((runId): WaitPreview => ({ runId, status: 'running' }));
+        return waitProgress(rows);
       }
       let payload: unknown;
       try {
@@ -1362,11 +1475,40 @@ export default function piProc(pi: ExtensionAPI) {
         summary = excerpt(raw) || 'No result text';
       }
       if (expanded) {
-        const details =
-          !isPartial && (run || runs) ? (runs ?? [run!]).map(expandedRun).join('\n\n') : raw;
         const result = new Container();
         result.addChild(processText(plainText(summary), true, (line) => theme.fg(color, line)));
-        result.addChild(processText(plainText(details), true));
+        if (!isPartial && runs && data?.['action'] !== 'stop') {
+          const supplied = response?.details;
+          const previews =
+            supplied &&
+            typeof supplied === 'object' &&
+            'waitPreview' in supplied &&
+            Array.isArray(supplied.waitPreview)
+              ? supplied.waitPreview.filter(isWaitPreview)
+              : [];
+          result.addChild(
+            waitProgress(
+              runs.map((run) => {
+                const preview = previews.find((row) => row.runId === run.runId);
+                return {
+                  ...preview,
+                  ...run,
+                  stdout: run.logPath ?? preview?.stdout,
+                  elapsedMs: preview?.status === run.status ? preview.elapsedMs : undefined,
+                  error: run.error,
+                  // Final content owns status, diagnostics and output, even with stale UI metadata.
+                  tail: terminal.has(run.status)
+                    ? outputPreview(run.result ?? '') || outputPreview(run.error ?? '')
+                    : undefined,
+                };
+              }),
+            ),
+          );
+        } else {
+          const details =
+            !isPartial && (run || runs) ? (runs ?? [run!]).map(expandedRun).join('\n\n') : raw;
+          result.addChild(processText(plainText(details), true));
+        }
         return result;
       }
       return processText(plainText(summary), false, (line) => theme.fg(color, line));
@@ -1406,6 +1548,14 @@ export default function piProc(pi: ExtensionAPI) {
           if (!params.runIds?.length) throw new Error('wait requires runIds');
           const waiting = new Set(params.runIds);
           activeWaits.add(waiting);
+          // Optional previews are bounded and cached per unique run, never read by rendering.
+          const prompts = new Map<string, string | undefined>();
+          const promptFor = (id: string) => {
+            if (!prompts.has(id)) prompts.set(id, readWaitPreview(join(runsDir, id, 'prompt.txt')));
+            return prompts.get(id);
+          };
+          const tails = new Map<string, string | undefined>();
+          let settled: WaitPreview[] = [];
           try {
             const output = await wait(
               params.runIds,
@@ -1413,27 +1563,48 @@ export default function piProc(pi: ExtensionAPI) {
               signal,
               onUpdate
                 ? (states) => {
-                    const previews = new Map(
-                      states.map(({ runId }) => [
-                        runId,
-                        {
-                          runId,
-                          prompt: promptPreview(runId),
-                          stdout: join(runsDir, runId, 'stdout.log'),
-                          stderr: join(runsDir, runId, 'stderr.log'),
-                        },
-                      ]),
+                    const snapshots = new Map(
+                      states.map((state) => {
+                        const row = waitSnapshot(state);
+                        if (terminal.has(row.status)) {
+                          if (!tails.has(row.runId)) {
+                            const output = readWaitPreview(row.stdout!, true);
+                            tails.set(
+                              row.runId,
+                              output ||
+                                row.error ||
+                                (row.status === 'failed'
+                                  ? readWaitPreview(row.stderr!, true)
+                                  : undefined),
+                            );
+                          }
+                          row.tail = tails.get(row.runId);
+                        } else {
+                          row.prompt = promptFor(row.runId);
+                        }
+                        return [row.runId, row];
+                      }),
                     );
                     try {
                       onUpdate({
                         content: [],
-                        details: { waitPreview: params.runIds!.map((id) => previews.get(id)!) },
+                        details: { waitPreview: params.runIds!.map((id) => snapshots.get(id)!) },
                       });
                     } catch {
                       // Optional preview publication must not interrupt waiting or cleanup.
                     }
                   }
                 : undefined,
+              (states) => {
+                const snapshots = new Map(
+                  states.map((state) => {
+                    const row = waitSnapshot(state);
+                    if (onUpdate && !terminal.has(row.status)) row.prompt = promptFor(row.runId);
+                    return [row.runId, row];
+                  }),
+                );
+                settled = params.runIds!.map((id) => snapshots.get(id)!);
+              },
             );
             if (isCurrent(origin)) {
               for (const run of output.runs) {
@@ -1444,7 +1615,7 @@ export default function piProc(pi: ExtensionAPI) {
             }
             return {
               content: [{ type: 'text', text: JSON.stringify(output) }],
-              details: undefined,
+              details: { waitPreview: settled },
             };
           } finally {
             activeWaits.delete(waiting);
@@ -1511,6 +1682,7 @@ export default function piProc(pi: ExtensionAPI) {
           mode,
           status: 'starting',
           startedAt: new Date().toISOString(),
+          ...(params.agent === undefined ? {} : { agent: params.agent }),
         };
         saveState(state);
         try {

@@ -139,15 +139,26 @@ async function blockingWait(runs, check) {
 function assertRequested(host, runs, width = 240) {
   const lines = render(host, width);
   const text = lines.join('\n');
-  assert.equal(text.match(/Requested runs:/g)?.length, 1);
+  assert.doesNotMatch(text, /Requested runs:|runId\s*:|session\s*:|exitCode\s*:|error\s*:/);
   assert.deepEqual(
-    [...text.matchAll(/runId\s+: (\S+)/g)].map((match) => match[1]),
-    runs.map((run) => run.runId),
-    'Request order and duplicates survive native expansion',
+    lines
+      .filter((line) => /^\s*[◷✓✕]\s+\S+\s+(?:\d{2}:\d{2}|--:--)/u.test(line))
+      .map((line) => line.match(/[◷✓✕]\s+(\S+)/u)[1]),
+    runs.map((run) => `${run.runId.slice(0, 8)}...`),
+    'Active-first stable order and duplicates survive native expansion',
   );
   for (const run of runs) {
-    assert.ok(text.includes(join(run.dir, 'stdout.log')), 'Full absolute stdout path');
-    assert.ok(text.includes(join(run.dir, 'stderr.log')), 'Full absolute stderr path');
+    assert.ok(!text.includes(run.runId), 'No full run ID');
+    for (const label of ['stdout', 'stderr']) {
+      assert.ok(!text.includes(join(run.dir, `${label}.log`)), 'No plain absolute path');
+      assert.ok(
+        host
+          .render(width)
+          .join('\n')
+          .includes(pathToFileURL(join(run.dir, `${label}.log`)).href),
+        'Log target stays clickable',
+      );
+    }
   }
   assert.doesNotMatch(text, /Partial result|Pending runs:/);
   return lines;
@@ -162,13 +173,13 @@ test('initial public wait partial unlocks native header clicks; settlement repla
       expanded.find((line) => line.includes('pi_process')),
       collapsed.find((line) => line.includes('pi_process')),
     );
-    assert.match(expanded.join('\n'), /prompt\s+: Inspect the first file/);
-    assert.match(expanded.join('\n'), /prompt\s+: Check the second file/);
-    const firstStderr = expanded.findIndex((line) =>
-      line.includes(join(runs[0].dir, 'stderr.log')),
+    assert.match(
+      expanded.join('\n'),
+      /◷\s+\S+\s+00:0\d\s+stdout\s+stderr\s+Inspect the first file/,
     );
-    assert.equal(expanded[firstStderr + 1].trim(), '', 'One blank line separates requested blocks');
-    assert.match(expanded[firstStderr + 2], /runId\s+:/);
+    assert.match(expanded.join('\n'), /◷\s+\S+\s+00:0\d\s+stdout\s+stderr\s+Check the second file/);
+    const firstRow = expanded.findIndex((line) => /^\s*◷/u.test(line));
+    assert.match(expanded[firstRow + 1], /^\s*◷/u, 'Compact rows remain adjacent');
     assert.equal(isSettled(), false);
     assert.equal(clickHeader(host)?.handled, true);
     assert.deepEqual(
@@ -178,10 +189,24 @@ test('initial public wait partial unlocks native header clicks; settlement repla
     );
     assert.equal(clickHeader(host)?.handled, true);
 
-    for (const run of runs) writeFileSync(join(run.dir, 'exit'), '0');
+    writeFileSync(join(runs[0].dir, 'stdout.log'), 'First output tail');
+    writeFileSync(join(runs[0].dir, 'exit'), '0');
+    await vi.waitFor(() => {
+      assert.ok(updates.length > 1, 'Observed terminal transition refreshes the native card');
+      const live = assertRequested(host, [runs[1], runs[0]]).join('\n');
+      assert.match(live, /✓\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+First output tail/);
+      assert.doesNotMatch(live, /Inspect the first file/);
+      assert.match(live, /◷\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+Check the second file/);
+    });
+    assert.equal(isSettled(), false);
+    assert.equal(clickHeader(host)?.handled, true);
+    assert.deepEqual(render(host), collapsed, 'Live updates leave the collapsed header unchanged');
+    assert.equal(clickHeader(host)?.handled, true);
+    writeFileSync(join(runs[1].dir, 'stdout.log'), 'Second output tail');
+    writeFileSync(join(runs[1].dir, 'exit'), '0');
     const final = await waiting;
     assert.notEqual(final.isError, true);
-    assert.equal(final.details, undefined, 'Final history details stay unchanged');
+    assert.ok(final.details?.waitPreview, 'Settlement retains UI snapshots, not model content');
     const output = JSON.parse(final.content[0].text);
     assert.equal(output.timedOut, false);
     assert.deepEqual(
@@ -189,17 +214,67 @@ test('initial public wait partial unlocks native header clicks; settlement repla
       runs.map((run) => run.runId),
     );
     assert.ok(output.runs.every((run) => run.status === 'completed' && run.exitCode === 0));
-    assert.equal(updates.length, 1, 'Finishing targets does not stream more snapshots');
+    assert.ok(
+      updates.every((update) => update.content.length === 0),
+      'Live updates stay UI-only',
+    );
     host.updateResult(final, false);
-    const settled = render(host).join('\n');
+    const settled = assertRequested(host, runs).join('\n');
     assert.doesNotMatch(
       settled,
-      /Requested runs:|Inspect the first file|Check the second file|Partial result/,
+      /Inspect the first file|Check the second file|Partial result|Output:/,
     );
+    assert.match(settled, /✓\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+First output tail/);
+    assert.match(settled, /✓\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+Second output tail/);
     assert.match(settled, /completed/i);
     for (const run of runs)
-      assert.ok(settled.includes(run.runId), 'Expanded final diagnostics remain');
+      assert.ok(!settled.includes(run.runId), 'Expanded final has no full IDs');
   });
+});
+
+test('native settled timeout cards retain failure diagnostics and render old history without metadata', async () => {
+  const failed = seed('NEVER_SHOW_PROMPT');
+  const pending = seed('Pending task');
+  writeFileSync(join(failed.dir, 'stdout.log'), ' \n');
+  writeFileSync(join(failed.dir, 'stderr.log'), 'Failure detail\nDIAGNOSTIC_LAST');
+  writeFileSync(join(failed.dir, 'exit'), '31');
+  const runs = [failed, pending, failed];
+  const args = { action: 'wait', runIds: runs.map((run) => run.runId), timeoutMs: 0 };
+  const response = await tool.execute(randomUUID(), args, undefined, undefined, ctx);
+  assert.notEqual(response.isError, true);
+  const json = response.content[0].text;
+  const output = JSON.parse(json);
+  assert.equal(output.timedOut, true);
+  assert.equal(output.runs[0].exitCode, 31);
+  assert.equal(output.runs[0].error, 'Failure detail\nDIAGNOSTIC_LAST');
+  const host = new ToolExecutionComponent('pi_process', randomUUID(), args, {}, tool, ui, root);
+  host.setArgsComplete();
+  host.setExpanded(true);
+  host.updateResult(response, false);
+  const settled = assertRequested(host, [pending, failed, failed]).join('\n');
+  assert.match(settled, /0 completed · 2 failed · 1 running/);
+  assert.match(settled, /exit 31/);
+  assert.match(settled, /Failure detail/);
+  assert.match(settled, /DIAGNOSTIC_LAST/);
+  assert.doesNotMatch(settled, /NEVER_SHOW_PROMPT|Output:/);
+  for (const details of [undefined, null, { waitPreview: [null] }]) {
+    host.updateResult({ ...response, details }, false);
+    const restored = render(host).join('\n');
+    assert.match(restored, /✕\s+\S+\s+--:--\s+stdout\s+Failure detail DIAGNOSTIC_LAST/);
+    assert.match(restored, /✕ Failed.*exit 31/);
+    assert.doesNotMatch(restored, /stderr|NaN|undefined|Output:/);
+    for (const width of [12, 24, 40, 80]) {
+      const narrow = render(host, width);
+      const joined = narrow.join('\n');
+      assert.doesNotMatch(joined, /Requested runs:|runId\s*:|error\s*:/);
+      for (const run of runs) assert.ok(!joined.includes(run.runId));
+    }
+  }
+  assert.equal(
+    response.content[0].text,
+    json,
+    'Rendering and restoration do not rewrite result JSON',
+  );
 });
 
 test('native editor keyboard expansion works while public wait remains pending', async () => {
@@ -219,7 +294,7 @@ test('native editor keyboard expansion works while public wait remains pending',
     assert.equal(actions, 1, 'Real native editor dispatches the app action');
     const lines = assertRequested(host, runs);
     assert.equal(
-      lines.filter((line) => /prompt\s+:/.test(line)).length,
+      lines.filter((line) => line.includes('Keyboard preview')).length,
       1,
       'Missing prompt has no placeholder',
     );
@@ -230,31 +305,40 @@ test('native editor keyboard expansion works while public wait remains pending',
   });
 });
 
-test('native expansion preserves terminal targets, request duplicates, safe previews and narrow full paths', async () => {
+test('native expansion preserves terminal targets, request duplicates and clipped safe previews', async () => {
   const terminal = seed('  界面\n\t\x1b[2Jreview\r\ncode\x07 ' + '👩‍💻 e\u0301 '.repeat(80), {
     completed: true,
   });
+  writeFileSync(
+    join(terminal.dir, 'stdout.log'),
+    '  界面\n\t\x1b[2Jreview\r\ncode\x07 ' + '👩‍💻 e\u0301 '.repeat(80),
+  );
   const pending = seed(undefined);
   const runs = [terminal, pending, terminal];
   await blockingWait(runs, async ({ host, isSettled }) => {
     assert.equal(clickHeader(host)?.handled, true);
-    const wide = assertRequested(host, runs);
-    const previews = wide.filter((line) => /prompt\s+:/.test(line));
+    const wide = assertRequested(host, [pending, terminal, terminal]);
+    const previews = wide.filter((line) => /^\s*✓/u.test(line));
     assert.equal(previews.length, 2);
     assert.equal(previews[0], previews[1]);
-    const preview = previews[0].replace(/^\s*prompt\s+: /, '');
-    assert.match(preview, /^界面 review code 👩‍💻 e\u0301/);
+    const preview = previews[0].replace(/^.*\d{2}:\d{2}\s+stdout\s+stderr\s+/, '');
+    assert.match(preview, /^….*👩‍💻 e\u0301/);
     assert.ok(visibleWidth(preview) <= 80, 'Preview cap includes the ellipsis');
-    assert.match(preview, /(?:\.\.\.|…)$/);
+    assert.match(preview, /e\u0301$/);
+    assert.ok(
+      wide.findIndex((line) => /^\s*◷/u.test(line)) < wide.findIndex((line) => /^\s*✓/u.test(line)),
+      'An old terminal record without agent or finishedAt follows the pending target',
+    );
     const narrow = render(host, 40);
-    const unwrapped = narrow.join('').replace(/\s/g, '');
+    const text = narrow.join('\n');
+    assert.doesNotMatch(text, /Requested runs:|runId\s*:/);
     for (const run of runs) {
       for (const value of [run.runId, join(run.dir, 'stdout.log'), join(run.dir, 'stderr.log')]) {
-        assert.ok(unwrapped.includes(value), `Narrow expansion retains ${value}`);
+        assert.ok(!text.includes(value), `No plain detail field: ${value}`);
       }
     }
     assert.equal(
-      narrow.filter((line) => /prompt\s+:/.test(line)).length,
+      narrow.filter((line) => /^\s*✓/u.test(line)).length,
       2,
       'Prompt clips instead of wrapping',
     );
