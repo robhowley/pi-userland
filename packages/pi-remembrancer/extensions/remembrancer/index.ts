@@ -225,7 +225,7 @@ function captureStatusSummary(status: CaptureStatus, pending: number): string {
   };
   const stopped = (job: CaptureStatus['jobs'][number]) =>
     !job.activeAttemptId && job.state === 'failed' && !job.retryEligible;
-  const jobs = status.jobs.filter((job) => job.state !== 'completed');
+  const { jobs } = status;
   const byId = new Map(jobs.map((job) => [job.manifest.id, job]));
   const now = Date.now();
   let readerUnavailable = 0;
