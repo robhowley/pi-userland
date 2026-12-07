@@ -48,6 +48,35 @@ describe("tsc-text parser", () => {
     expect(result.failures![2].file).toBeUndefined();
   });
 
+  it.each(["/project/lib.d.ts", "", "Found 1 error."])(
+    "stops continuation collection at a non-diagnostic boundary %j",
+    async (boundary) => {
+      const message = "Type 'number' is not assignable to type 'string'.";
+      const continuation = "  Types of property 'value' are incompatible.";
+      const result = await parser.parse(
+        makeCtx(
+          [
+            `fixture.ts(1,7): error TS2322: ${message}`,
+            continuation,
+            boundary,
+            "  Default library for target 'es5'",
+            "/project/fixture.ts",
+            "  Root file specified for compilation",
+            "next.ts(2,3): error TS2304: Cannot find name 'missing'.",
+            "  Related diagnostic context.",
+          ].join("\n"),
+        ),
+      );
+      expect(result.status).toBe("fail");
+      expect(result.summary).toBe("2 type errors");
+      expect(result.failures).toHaveLength(2);
+      expect(result.failures![0].message).toBe(`${message}\n${continuation}`);
+      expect(result.failures![1].message).toBe(
+        "Cannot find name 'missing'.\n  Related diagnostic context.",
+      );
+    },
+  );
+
   it("multiple type errors → correct file, line, message, rule, status fail", async () => {
     const stdout = [
       "type_check.ts(5,7): error TS2322: Type 'number' is not assignable to type 'string'.",

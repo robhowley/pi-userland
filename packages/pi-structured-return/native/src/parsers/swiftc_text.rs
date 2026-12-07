@@ -1,6 +1,7 @@
 use super::compiler_helpers::{errors, number, regex, relative_if_absolute};
 use crate::common::{read_file, result, Context};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
     let stderr = read_file(&ctx.stderr_path)?;
@@ -8,8 +9,6 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let driver_issue = regex(r"^(?:(?:swiftc|<unknown>:0):\s*)?(error|warning|note):\s+(.+)$");
     let mut failures: Vec<Value> = Vec::new();
     let mut leading = Vec::new();
-    let mut error_count = 0;
-    let mut warning_count = 0;
     for line in stderr.lines() {
         let diagnostic = if let Some(m) = issue.captures(line) {
             if &m[4] == "note" && !failures.is_empty() {
@@ -40,11 +39,6 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             None
         };
         if let Some(mut diagnostic) = diagnostic {
-            match diagnostic["severity"].as_str() {
-                Some("error") => error_count += 1,
-                Some("warning") => warning_count += 1,
-                _ => {}
-            }
             if !leading.is_empty() {
                 diagnostic["details"] =
                     json!(leading.join("\n") + "\n" + diagnostic["details"].as_str().unwrap_or(""));
@@ -57,6 +51,30 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         } else {
             leading.push(line);
         }
+    }
+    // Merge completed blocks so repeated headers do not lose their notes or annotations.
+    let mut unique: Vec<Value> = Vec::new();
+    let mut seen = HashMap::<String, usize>::new();
+    let mut error_count = 0;
+    let mut warning_count = 0;
+    for diagnostic in failures {
+        let id = diagnostic["id"].as_str().unwrap().to_owned();
+        if let Some(&index) = seen.get(&id) {
+            let previous = &mut unique[index];
+            let details = diagnostic["details"].as_str().unwrap_or("");
+            let previous_details = previous["details"].as_str().unwrap_or("");
+            if !details.is_empty() && !previous_details.contains(details) {
+                previous["details"] = json!(format!("{previous_details}{details}"));
+            }
+            continue;
+        }
+        seen.insert(id, unique.len());
+        match diagnostic["severity"].as_str() {
+            Some("error") => error_count += 1,
+            Some("warning") => warning_count += 1,
+            _ => {}
+        }
+        unique.push(diagnostic);
     }
     let summary = if warning_count > 0 {
         format!(
@@ -71,7 +89,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         "swiftc",
         if error_count > 0 { "fail" } else { "pass" },
         summary,
-        failures,
+        unique,
         ctx,
     ))
 }
