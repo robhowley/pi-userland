@@ -1,10 +1,18 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from '@earendil-works/pi-tui';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  KeybindingsManager,
+  TUI_KEYBINDINGS,
+  visibleWidth,
+  wrapTextWithAnsi,
+} from '@earendil-works/pi-tui';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderMergeReadyStatus } from '../../extensions/merge-ready/commands.js';
 import { createMergeReadyStatus } from '../../extensions/merge-ready/status.js';
 import { showMergeReadyStackPopup } from '../../extensions/merge-ready/stack-ui.js';
-import type { MergeReadyStackSnapshot } from '../../extensions/merge-ready/stack.js';
+import {
+  readMergeReadyStackSnapshot,
+  type MergeReadyStackSnapshot,
+} from '../../extensions/merge-ready/stack.js';
 import type { MergeReadyStatus } from '../../extensions/merge-ready/types.js';
 import { CURRENT_BRANCH_TARGET } from './test-fixtures.js';
 
@@ -19,7 +27,7 @@ type Component = {
   dispose?: () => void;
   invalidate: () => void;
 };
-type SnapshotReader = NonNullable<Parameters<typeof showMergeReadyStackPopup>[0]['readSnapshot']>;
+const reader = vi.mocked(readMergeReadyStackSnapshot);
 
 function status(number = 42, overrides: Partial<MergeReadyStatus> = {}): MergeReadyStatus {
   return {
@@ -53,7 +61,8 @@ function stack(
   return { kind: 'stack', current: 44, readAt: READ_AT, rows };
 }
 
-function openPopup(readSnapshot: SnapshotReader, rows = 30) {
+function openPopup(readSnapshot?: typeof readMergeReadyStackSnapshot, rows = 30) {
+  if (readSnapshot) reader.mockImplementation(readSnapshot);
   let component!: Component;
   const terminal = { rows };
   const requestRender = vi.fn();
@@ -86,7 +95,6 @@ function openPopup(readSnapshot: SnapshotReader, rows = 30) {
     exec: vi.fn(),
     getStatus: vi.fn(),
     createUrlStatusReader: vi.fn(),
-    readSnapshot,
   });
   return { component, terminal, requestRender, done, controller, completion, customOptions };
 }
@@ -95,26 +103,40 @@ async function settle() {
   for (let index = 0; index < 6; index++) await Promise.resolve();
 }
 
-function readAll(component: Component, width = 80): string {
-  const seen = new Set<string>();
+function readAll({ component, terminal }: ReturnType<typeof openPopup>, width = 80): string {
+  const sidePadding = Math.min(4, Math.floor((Math.max(1, width) - 1) / 2));
+  const end = wrapTextWithAnsi(
+    'Rerun /merge-ready stack for a new snapshot.',
+    width - sidePadding * 2,
+  );
+  const seen: string[] = [];
   for (let index = 0; index < 500; index++) {
     const lines = component.render(width);
-    for (const line of lines) {
-      expect(visibleWidth(line)).toBeLessThanOrEqual(width);
-      const sidePadding = Math.min(4, Math.floor((Math.max(1, width) - 1) / 2));
-      seen.add(line.slice(sidePadding));
-    }
+    for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+    const content = lines
+      .filter((line) => line !== '') // Outer padding, not blank content rows.
+      .map((line) => line.slice(sidePadding))
+      .filter((line) => !line.startsWith('↑↓'));
+    // Keep the first viewport, then only the row revealed by each down key.
+    seen.push(...(index === 0 ? content : content.slice(-1)));
+    const text = seen.join('\n');
+    if (text.includes(end.join('\n'))) return text;
     component.handleInput?.('\u001b[B');
   }
-  return [...seen].join('\n');
+  throw new Error(
+    `Did not reach the final rerun instruction within 500 frames at ${terminal.rows} rows, ${width} columns`,
+  );
 }
 
+beforeEach(() => {
+  reader.mockReset();
+});
 afterEach(() => vi.useRealTimers());
 
 describe('merge-ready stack popup', () => {
   it('returns a synchronous loading component before starting blocked reads', async () => {
-    const reader = vi.fn<SnapshotReader>(() => new Promise(() => {}));
-    const popup = openPopup(reader);
+    reader.mockImplementation(() => new Promise(() => {}));
+    const popup = openPopup();
     expect(popup.component.render(80).join('\n')).toContain('Loading stack through current PR…');
     expect(popup.customOptions).toEqual({
       overlay: true,
@@ -136,7 +158,6 @@ describe('merge-ready stack popup', () => {
     'reports a noop custom factory only if not cancelled (%s)',
     async (cancelled) => {
       const controller = new AbortController();
-      const readSnapshot = vi.fn<SnapshotReader>();
       let finish!: () => void;
       const completion = showMergeReadyStackPopup({
         ui: {
@@ -150,19 +171,17 @@ describe('merge-ready stack popup', () => {
         exec: vi.fn(),
         getStatus: vi.fn(),
         createUrlStatusReader: vi.fn(),
-        readSnapshot,
       });
       if (cancelled) controller.abort();
       finish();
       expect(await completion).toBe(cancelled ? undefined : 'unavailable');
-      expect(readSnapshot).not.toHaveBeenCalled();
+      expect(reader).not.toHaveBeenCalled();
       expect(controller.signal.aborted).toBe(true);
     },
   );
 
   it('does not start a read if dismissed before admission', async () => {
-    const reader = vi.fn<SnapshotReader>();
-    const popup = openPopup(reader);
+    const popup = openPopup();
     popup.component.handleInput?.('\u001b');
     await popup.completion;
     await settle();
@@ -173,14 +192,14 @@ describe('merge-ready stack popup', () => {
     '%s aborts loading work and closes only once',
     async (method) => {
       vi.useFakeTimers();
-      const reader = vi.fn<SnapshotReader>(
+      reader.mockImplementation(
         ({ signal }) =>
           new Promise(() => {
             const deadline = setTimeout(() => {}, 20_000);
             signal.addEventListener('abort', () => clearTimeout(deadline), { once: true });
           }),
       );
-      const popup = openPopup(reader);
+      const popup = openPopup();
       await settle();
       expect(vi.getTimerCount()).toBe(1);
       if (method === 'escape') popup.component.handleInput?.('\u001b');
@@ -247,24 +266,25 @@ describe('merge-ready stack popup', () => {
       12,
     );
     await settle();
-    const text = readAll(popup.component, 96);
-    for (const result of [ready, blocked]) {
-      for (const line of renderMergeReadyStatus(result).message.split('\n'))
-        expect(text).toContain(line);
-    }
-    expect(text).toContain('✅ Ready to merge');
-    expect(text).toContain('State: ready');
-    expect(text).toContain('Open items: none');
-    expect(text).toContain('Lifecycle: open');
-    expect(text).toContain('#42 · Ready change · first unmerged');
-    expect(text).toContain('#44 · current checkout');
+    const text = readAll(popup, 96);
+    expect(text).toContain(
+      [
+        '#42 · Ready change · first unmerged',
+        renderMergeReadyStatus(ready).message,
+        'Lifecycle: open',
+        '',
+        '#44 · current checkout',
+        renderMergeReadyStatus(blocked).message,
+        'Lifecycle: open',
+      ].join('\n'),
+    );
     expect(text).toContain('non-atomic snapshot');
     expect(text).toContain(READ_AT);
     popup.controller.abort();
     await popup.completion;
   });
 
-  it('keeps unknown/absent statuses and unavailable reads at their member positions, and omits merged rows', async () => {
+  it('keeps unknown/absent statuses and unavailable reads at their member positions', async () => {
     const absent = createMergeReadyStatus({
       generatedAt: READ_AT,
       target: CURRENT_BRANCH_TARGET,
@@ -276,14 +296,11 @@ describe('merge-ready stack popup', () => {
       pr: status(43).pr,
       forceStatusAmbiguous: true,
     });
-    const merged = status(40);
-    merged.pr!.lifecycle = 'merged';
     const closed = status(44);
     closed.pr!.lifecycle = 'closed';
     const popup = openPopup(
       async () =>
         stack([
-          { number: 40, title: 'Merged predecessor', result: { kind: 'status', status: merged } },
           { number: 41, result: { kind: 'unavailable', reason: 'Permission denied' } },
           { number: 42, result: { kind: 'status', status: absent } },
           { number: 43, result: { kind: 'status', status: unknown } },
@@ -292,23 +309,64 @@ describe('merge-ready stack popup', () => {
       10,
     );
     await settle();
-    const text = readAll(popup.component);
-    expect(text).not.toContain('Merged predecessor');
-    expect(text).not.toContain('#40');
+    const text = readAll(popup);
     expect(text).not.toContain('first unmerged');
     expect(text).toContain('1 PR read(s) unavailable');
-    expect(text).toContain('Unavailable: Permission denied');
-    expect(text).toContain(renderMergeReadyStatus(absent).message.split('\n')[0]);
-    expect(text).toContain(renderMergeReadyStatus(unknown).message.split('\n')[0]);
-    expect(text).toContain('State: unknown');
-    expect(text).toContain('Lifecycle: closed');
-    const headings = ['#41', '#42', '#43', '#44 · current checkout'];
-    expect(headings.map((heading) => text.indexOf(heading))).toEqual(
-      headings.map((heading) => text.indexOf(heading)).sort((a, b) => a - b),
+    expect(text).toContain(
+      [
+        '#41',
+        'Unavailable: Permission denied',
+        '',
+        '#42',
+        renderMergeReadyStatus(absent).message,
+        '',
+        '#43',
+        renderMergeReadyStatus(unknown).message,
+        'Lifecycle: open',
+        '',
+        '#44 · current checkout',
+        renderMergeReadyStatus(closed).message,
+        'Lifecycle: closed',
+      ].join('\n'),
     );
     popup.controller.abort();
     await popup.completion;
   });
+
+  it.each(['absent', 'unknown', 'unavailable', 'closed'] as const)(
+    'labels only a verified first member as first unmerged (%s)',
+    async (kind) => {
+      const first = createMergeReadyStatus({
+        generatedAt: READ_AT,
+        target: CURRENT_BRANCH_TARGET,
+        ...(kind === 'absent' ? { hasPr: false } : { pr: status(42).pr }),
+        forceStatusAmbiguous: kind === 'unknown',
+      });
+      if (kind === 'closed') first.pr!.lifecycle = 'closed';
+      const popup = openPopup(async () =>
+        stack([
+          {
+            number: 42,
+            result:
+              kind === 'unavailable'
+                ? { kind: 'unavailable', reason: 'read failed' }
+                : { kind: 'status', status: first },
+          },
+          { number: 44, result: { kind: 'status', status: status(44) } },
+        ]),
+      );
+      await settle();
+      const headings = readAll(popup)
+        .split('\n')
+        .filter((line) => line.startsWith('#'));
+      expect(headings).toEqual([
+        kind === 'unknown' || kind === 'closed' ? '#42 · first unmerged' : '#42',
+        '#44 · current checkout',
+      ]);
+      popup.controller.abort();
+      await popup.completion;
+    },
+  );
 
   it.each([
     'Not in a published native stack',
@@ -323,7 +381,7 @@ describe('merge-ready stack popup', () => {
       readAt: READ_AT,
     }));
     await settle();
-    const text = readAll(popup.component);
+    const text = readAll(popup);
     expect(text).toContain(reason);
     expect(text).toContain('Current PR only');
     expect(text).toContain(renderMergeReadyStatus(current).message);
@@ -340,7 +398,7 @@ describe('merge-ready stack popup', () => {
       readAt: READ_AT,
     }));
     await settle();
-    const text = readAll(popup.component);
+    const text = readAll(popup);
     expect(text).not.toContain('PR: #');
     expect(text).toContain('ambient read failed');
     popup.controller.abort();
@@ -386,14 +444,14 @@ describe('merge-ready stack popup', () => {
         expect(line.startsWith('    ')).toBe(true);
         expect(visibleWidth(line)).toBeLessThanOrEqual(width - 4);
       }
-      const text = readAll(popup.component, width);
+      const text = readAll(popup, width);
       expect(text).toContain('x'.repeat(width - 8));
       expect(text).toContain('Rerun /merge-ready stack for a');
       const finalPage = popup.component.render(width);
       expect(finalPage).toHaveLength(height);
       if (height - paddingRows >= 3)
         expect(finalPage[finalPage.length - 1 - paddingRows / 2]).toContain('Esc close');
-      else expect(text).not.toContain('Esc close');
+      else expect(finalPage.join('\n')).not.toContain('Esc close');
       popup.controller.abort();
       await popup.completion;
     },
@@ -420,7 +478,7 @@ describe('merge-ready stack popup', () => {
     expect(lines).toHaveLength(height + padding);
     expect(lines[Math.ceil(padding / 2)]).toBe('    Current PR only');
     expect(lines[lines.length - 1 - Math.floor(padding / 2)]).toContain('Esc close');
-    expect(readAll(popup.component, 96)).toContain('Rerun /merge-ready stack for a new snapshot.');
+    expect(readAll(popup, 96)).toContain('Rerun /merge-ready stack for a new snapshot.');
     popup.controller.abort();
     await popup.completion;
   });
@@ -461,13 +519,13 @@ describe('merge-ready stack popup', () => {
     'keeps pending and ordinary full current-only PR height and footer stable at %i rows',
     async (rows) => {
       let resolve!: (snapshot: MergeReadyStackSnapshot) => void;
-      const reader = vi.fn<SnapshotReader>(
+      reader.mockImplementation(
         () =>
           new Promise((yes) => {
             resolve = yes;
           }),
       );
-      const popup = openPopup(reader, rows);
+      const popup = openPopup(undefined, rows);
       const loading = popup.component.render(120);
       expect(loading).toHaveLength(17);
       expect(loading[2]).toContain('Loading stack through current PR…');
@@ -543,7 +601,7 @@ describe('merge-ready stack popup', () => {
     expect(lines[1]).toContain('GitHub native stack');
     expect(lines[2]).toBe('    ');
     expect(lines.at(-1)).toContain('Esc close');
-    expect(readAll(popup.component, 96)).toContain('Rerun /merge-ready stack for a new snapshot.');
+    expect(readAll(popup, 96)).toContain('Rerun /merge-ready stack for a new snapshot.');
     popup.controller.abort();
     await popup.completion;
   });
@@ -597,9 +655,10 @@ describe('merge-ready stack popup', () => {
     }
     popup.terminal.rows = 10;
     popup.component.invalidate();
-    expect(popup.component.render(20)).toHaveLength(1);
-    const text = readAll(popup.component, 20);
-    expect(text).not.toContain('Esc close');
+    const tinyFrame = popup.component.render(20);
+    expect(tinyFrame).toHaveLength(1);
+    expect(tinyFrame.join('\n')).not.toContain('Esc close');
+    const text = readAll(popup, 20);
     expect(text).toContain('界面😀');
     for (let index = 0; index < 30; index++) {
       expect(text).toContain(`item-${index}`);
@@ -622,7 +681,7 @@ describe('merge-ready stack popup', () => {
     expect(popup.component.render(120).join('\n')).toContain('detail-29');
     popup.terminal.rows = 12;
     popup.component.invalidate();
-    expect(readAll(popup.component)).toContain('detail-29');
+    expect(readAll(popup)).toContain('detail-29');
     const compact = popup.component.render(80);
     expect(compact).toHaveLength(3);
     expect(compact.join('\n')).toContain('Rerun /merge-ready stack for a new snapshot.');

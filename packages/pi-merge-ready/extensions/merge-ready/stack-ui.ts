@@ -54,7 +54,6 @@ export async function showMergeReadyStackPopup(options: {
   cwd: string;
   getStatus: Parameters<typeof readMergeReadyStackSnapshot>[0]['getStatus'];
   createUrlStatusReader: Parameters<typeof readMergeReadyStackSnapshot>[0]['createUrlStatusReader'];
-  readSnapshot?: typeof readMergeReadyStackSnapshot;
 }): Promise<'unavailable' | void> {
   const { controller } = options;
   let factoryStarted = false;
@@ -85,7 +84,7 @@ export async function showMergeReadyStackPopup(options: {
         void Promise.resolve()
           .then(() => {
             if (closed) return undefined;
-            return (options.readSnapshot ?? readMergeReadyStackSnapshot)({
+            return readMergeReadyStackSnapshot({
               exec: options.exec,
               cwd: options.cwd,
               getStatus: options.getStatus,
@@ -223,9 +222,7 @@ function snapshotLines(snapshot: MergeReadyStackSnapshot): string[] {
     ];
   }
 
-  const rows = snapshot.rows.filter(
-    (row) => row.result.kind !== 'status' || row.result.status.pr?.lifecycle !== 'merged',
-  );
+  const { rows } = snapshot;
   const failures = rows.filter((row) => row.result.kind === 'unavailable').length;
   const lines = [
     `Stack through #${snapshot.current} · bottom first`,

@@ -472,7 +472,8 @@ describe('membership and pinned identity gates', () => {
     [
       'unconnected cycle',
       (h) => {
-        h.detail.pull_requests[0]!.base.ref = 'layer-3';
+        h.detail.pull_requests.push(member(4, 'layer-5'), member(5, 'layer-4'));
+        h.setList(listing(h.detail));
       },
     ],
     [
@@ -864,12 +865,14 @@ describe('deadline and close', () => {
     h.getStatus.mockReturnValue(new Promise(() => {}));
     const result = h.read();
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(await result).toEqual(
+    const snapshot = await result;
+    expect(snapshot).toEqual(
       expect.objectContaining({
         kind: 'current',
         reason: 'Stack membership unavailable: Stack read timed out',
       }),
     );
+    expect(snapshot).not.toHaveProperty('status');
     expect(h.exec).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
