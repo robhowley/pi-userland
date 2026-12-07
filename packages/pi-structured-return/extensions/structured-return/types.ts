@@ -6,6 +6,16 @@ export type ParsedFailure = {
   message?: string;
   rule?: string;
   severity?: 'error' | 'warning' | 'info';
+  testName?: string;
+  className?: string;
+  testId?: string;
+  problemKind?: 'failure' | 'error' | 'flakyFailure' | 'flakyError' | 'rerunFailure' | 'rerunError';
+  origin?: { file?: string; line?: number; column?: number };
+  details?: string;
+};
+
+export type ParsedSkipped = Omit<ParsedFailure, 'problemKind'> & {
+  problemKind: 'skipped' | 'xfail';
 };
 
 export type ParsedResult = {
@@ -18,6 +28,7 @@ export type ParsedResult = {
   summary: string;
   cwd?: string;
   failures?: ParsedFailure[];
+  skipped?: ParsedSkipped[];
   logPath?: string;
   rawTail?: string;
 };

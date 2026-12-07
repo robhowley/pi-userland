@@ -117,7 +117,7 @@ describe("junit-xml parser", () => {
       </testsuite>`;
       const result = await parser.parse(makeCtx(xml));
       expect(result.status).toBe("fail");
-      expect(result.summary).toBe("1 failed, 1 passed");
+      expect(result.summary).toBe("reported: 2 tests, 0 failures, 1 errors, 0 skipped");
       expect(result.failures![0].message).toBe("NullPointerException");
       expect(result.failures![0].rule).toBe("java.lang.NullPointerException");
     });
@@ -155,12 +155,13 @@ describe("junit-xml parser", () => {
       expect(result.failures![0].file).toBe("src/spec/foo_spec.rb");
     });
 
-    it("no file attr → classname converted to java path", async () => {
+    it("no file attr does not invent a Java path from an ambiguous classname", async () => {
       const xml = `<testsuite name="suite" tests="1" failures="1" errors="0">
         ${FAILING("test_b", "com.example.service.MyTest", "oops")}
       </testsuite>`;
       const result = await parser.parse(makeCtx(xml));
-      expect(result.failures![0].file).toBe("com/example/service/MyTest.java");
+      expect(result.failures![0].file).toBeUndefined();
+      expect(result.failures![0].className).toBe("com.example.service.MyTest");
     });
 
     it("path-like classname with extension is treated as a file, not a java package", async () => {
@@ -336,8 +337,9 @@ Received: 12
       expect(result.failures![0].file).toBe("math.test.js");
       expect(result.failures![0].line).toBe(7);
       expect(result.failures![0].message).toBe(
-        "Error: expect(received).toBe(expected) // Object.is equality\nExpected: 99\nReceived: 12"
+        "Error: expect(received).toBe(expected) // Object.is equality"
       );
+      expect(result.failures![0].details).toBe("Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: 99\nReceived: 12\n    at Object.toBe (/project/math.test.js:7:19)\n    at Promise.then.completed (/project/node_modules/jest-circus/build/utils.js:298:28)");
       expect(result.failures![1].file).toBe("math.test.js");
       expect(result.failures![1].line).toBe(11);
       expect(result.failures![1].message).toBe("TypeError: Cannot read properties of null (reading 'value')");
@@ -386,12 +388,11 @@ Received: 12
 </testsuites>`;
       const result = await parser.parse(makeCtx(xml, "/project"));
       expect(result.status).toBe("fail");
-      expect(result.summary).toBe("2 failed, 1 passed");
+      expect(result.summary).toBe("reported: 3 tests, 1 failures, 1 errors, 0 skipped");
       expect(result.failures![0].file).toBe("math.test.ts");
       expect(result.failures![0].line).toBe(9);
-      expect(result.failures![0].message).toContain("expect(received).toBe(expected)");
-      expect(result.failures![0].message).toContain("Expected: 99");
-      expect(result.failures![0].message).toContain("Received: 12");
+      expect(result.failures![0].message).toBe("expect(received).toBe(expected) // Object.is equality");
+      expect(result.failures![0].origin).toEqual({ file: "math.test.ts", line: 9, column: 19 });
       expect(result.failures![1].file).toBe("math.test.ts");
       expect(result.failures![1].line).toBe(13);
       expect(result.failures![1].message).toBe("Cannot read properties of null (reading 'value')");
@@ -399,7 +400,7 @@ Received: 12
   });
 
   describe("phpunit output", () => {
-    it("extracts file:line from body when tc.line is method definition line", async () => {
+    it("keeps the declared method location separate from the exception origin", async () => {
       const xml = `<?xml version="1.0" encoding="UTF-8"?>
         <testsuites>
           <testsuite name="MathTest" file="/project/MathTest.php" tests="2" assertions="2" errors="0" failures="1">
@@ -416,7 +417,8 @@ Failed asserting that 12 is identical to 99.
       expect(result.status).toBe("fail");
       expect(result.summary).toBe("1 failed, 1 passed");
       expect(result.failures![0].file).toBe("MathTest.php");
-      expect(result.failures![0].line).toBe(16);
+      expect(result.failures![0].line).toBe(14);
+      expect(result.failures![0].origin).toEqual({ file: "MathTest.php", line: 16 });
       expect(result.failures![0].message).toBe("Failed asserting that 12 is identical to 99.");
       expect(result.failures![0].rule).toBe("PHPUnit\\Framework\\ExpectationFailedException");
     });
@@ -446,12 +448,14 @@ DivisionByZeroError: Division by zero
         </testsuites>`;
       const result = await parser.parse(makeCtx(xml, "/project"));
       expect(result.status).toBe("fail");
-      expect(result.summary).toBe("2 failed, 1 passed");
+      expect(result.summary).toBe("reported: 3 tests, 1 failures, 1 errors, 0 skipped");
       expect(result.failures).toHaveLength(2);
       expect(result.failures![0].file).toBe("MathTest.php");
-      expect(result.failures![0].line).toBe(16);
+      expect(result.failures![0].line).toBe(14);
+      expect(result.failures![0].origin).toEqual({ file: "MathTest.php", line: 16 });
       expect(result.failures![1].file).toBe("MathTest.php");
-      expect(result.failures![1].line).toBe(21);
+      expect(result.failures![1].line).toBe(19);
+      expect(result.failures![1].origin).toEqual({ file: "MathTest.php", line: 21 });
     });
 
     it("extracts file:line from error body for exceptions", async () => {
@@ -469,7 +473,8 @@ DivisionByZeroError: Division by zero
       const result = await parser.parse(makeCtx(xml, "/project"));
       expect(result.status).toBe("fail");
       expect(result.failures![0].file).toBe("MathTest.php");
-      expect(result.failures![0].line).toBe(21);
+      expect(result.failures![0].line).toBe(19);
+      expect(result.failures![0].origin).toEqual({ file: "MathTest.php", line: 21 });
       expect(result.failures![0].message).toBe("DivisionByZeroError: Division by zero");
       expect(result.failures![0].rule).toBe("DivisionByZeroError");
     });
@@ -497,15 +502,15 @@ at tests/MathTest.php:12</error>
         </testsuites>`;
       const result = await parser.parse(makeCtx(xml, "/project"));
       expect(result.status).toBe("fail");
-      expect(result.summary).toBe("2 failed, 1 passed");
+      expect(result.summary).toBe("reported: 3 tests, 1 failures, 1 errors, 0 skipped");
       expect(result.failures).toHaveLength(2);
       expect(result.failures![0].file).toBe("tests/MathTest.php");
       expect(result.failures![0].line).toBe(8);
-      expect(result.failures![0].message).toBe("Failed asserting that 12 is identical to 99.");
+      expect(result.failures![0].message).toBe("it multiplies two numbers correctlyFailed asserting that 12 is identical to 99.");
       expect(result.failures![0].rule).toBe("PHPUnit\\Framework\\ExpectationFailedException");
       expect(result.failures![1].file).toBe("tests/MathTest.php");
       expect(result.failures![1].line).toBe(12);
-      expect(result.failures![1].message).toBe("DivisionByZeroError: Division by zero");
+      expect(result.failures![1].message).toBe("it does not divide by zeroDivisionByZeroError: Division by zero");
       expect(result.failures![1].rule).toBe("DivisionByZeroError");
     });
 
@@ -535,7 +540,7 @@ at tests/MathTest.php:5</failure>
       </testsuites>`;
       const result = await parser.parse(makeCtx(xml));
       expect(result.status).toBe("fail");
-      expect(result.summary).toBe("2 failed, 2 passed");
+      expect(result.summary).toBe("reported: 4 tests, 1 failures, 1 errors, 0 skipped");
       expect(result.failures).toHaveLength(2);
     });
 
@@ -607,7 +612,7 @@ at tests/MathTest.php:5</failure>
       });
       const result = await parser.parse(ctx);
       expect(result.status).toBe("fail");
-      expect(result.summary).toBe("2 failed, 2 passed");
+      expect(result.summary).toBe("reported: 4 tests, 1 failures, 1 errors, 0 skipped");
       expect(result.failures).toHaveLength(2);
       expect(result.failures![0].message).toBe("foo broke");
       expect(result.failures![1].message).toBe("bar exploded");
