@@ -1,17 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
 import structuredReturn, { expandArtifactPaths } from '../../extensions/structured-return';
 import type { RunContext } from '../../extensions/structured-return/types';
 import { nativeParse } from '../native-parity-helper';
-
-vi.mock('../../extensions/structured-return/storage/session-stats', () => ({
-  appendRun: vi.fn(),
-  readLifetimeStats: vi.fn(),
-  formatStatsBlock: vi.fn(),
-}));
 
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-lint-boundaries-'));
 afterAll(() => fs.rmSync(temporary, { recursive: true, force: true }));
@@ -219,7 +213,6 @@ describe('R102 Bandit scan errors', () => {
       ctx: ExtensionContext,
     ) => Promise<{ content: { text: string }[]; details: Record<string, unknown> }>;
     structuredReturn({
-      registerCommand() {},
       registerTool(value: { execute: typeof execute }) {
         execute = value.execute;
       },
@@ -231,7 +224,7 @@ describe('R102 Bandit scan errors', () => {
       { command: 'cat report.json', parseAs: 'bandit-json' },
       undefined,
       undefined,
-      { cwd, sessionManager: {} } as ExtensionContext,
+      { cwd } as ExtensionContext,
     );
     expect(result.details.exitCode).toBe(0);
     expect(result.content[0].text).toContain('1 scan error');

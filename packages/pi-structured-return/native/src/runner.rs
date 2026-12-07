@@ -247,6 +247,6 @@ fn run_command(request: &RunRequest) -> Result<Value, String> {
     guard.armed = false;
     Ok(
         json!({"stdoutPath":stdout_path,"stderrPath":stderr_path,"logPath":log_path,
-        "exitCode":exit_code,"cancelled":cancelled,"rawBytes":out_bytes+err_bytes}),
+        "exitCode":exit_code,"cancelled":cancelled}),
     )
 }

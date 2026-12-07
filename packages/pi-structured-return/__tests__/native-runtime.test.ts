@@ -2,16 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it } from 'vitest';
 import { nativeExecutable, runNative } from '../extensions/structured-return/native';
 import structuredReturn from '../extensions/structured-return/index';
 import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
-
-vi.mock('../extensions/structured-return/storage/session-stats', () => ({
-  appendRun: vi.fn(),
-  readLifetimeStats: vi.fn(),
-  formatStatsBlock: vi.fn(),
-}));
 
 const version = JSON.parse(
   fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
@@ -27,19 +21,13 @@ function temporary() {
 }
 const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
 const nodeCommand = (script: string) => `${quote(process.execPath)} -e ${quote(script)}`;
-function tool(
-  registerCommand: (
-    id: string,
-    value: { handler: (args: string, ctx: ExtensionContext) => Promise<void> },
-  ) => void = () => {},
-) {
+function tool() {
   let registered: {
     execute: (
       ...args: unknown[]
     ) => Promise<{ content: { text: string }[]; details: Record<string, unknown> }>;
   };
   structuredReturn({
-    registerCommand,
     registerTool(value: typeof registered) {
       registered = value;
     },
@@ -47,7 +35,7 @@ function tool(
   return registered!;
 }
 function context(cwd: string) {
-  return { cwd, sessionManager: {}, ui: {} } as unknown as ExtensionContext;
+  return { cwd } as unknown as ExtensionContext;
 }
 
 it('preserves exact stdout/stderr bytes, split UTF-8, combined ordering and exit status', async () => {
@@ -60,7 +48,6 @@ it('preserves exact stdout/stderr bytes, split UTF-8, combined ordering and exit
   expect(fs.readFileSync(result.stdoutPath)).toEqual(Buffer.from(output));
   expect(fs.readFileSync(result.stderrPath, 'utf8')).toBe('err');
   expect(fs.readFileSync(result.logPath, 'utf8')).toBe(output + '\nerr');
-  expect(result.rawBytes).toBe(Buffer.byteLength(output) + 3);
   expect(result.exitCode).toBe(7);
 });
 
@@ -73,7 +60,6 @@ it('preserves arbitrary non-UTF-8 log bytes', async () => {
     'binary',
   );
   expect(fs.readFileSync(result.stdoutPath)).toEqual(Buffer.from([0xff, 0, 0xfe]));
-  expect(result.rawBytes).toBe(3);
 });
 
 it('isolates four concurrent command captures and parser executions', async () => {
@@ -171,9 +157,7 @@ it.each(['module', 'built-in-id', 'remap', 'bad-json', 'invalid-regex', 'missing
       path.join(cwd, '.pi/structured-return.json'),
       kind === 'bad-json' ? '{' : JSON.stringify({ parsers: [registration] }),
     );
-    const commands: string[] = [];
-    const registered = tool((id) => commands.push(id));
-    expect(commands).toEqual(['sr-stats']);
+    const registered = tool();
     expect(fs.existsSync(marker)).toBe(false);
     for (const executionCwd of [cwd, other]) {
       const result = await registered.execute(
