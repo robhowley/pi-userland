@@ -178,7 +178,14 @@ it.each(['diagnostics', 'xunit2'])(
 
 it.each([
   ['collection', 2, 'fail', 'reported: 1 tests, 0 failures, 1 errors, 0 skipped'],
-  ['interrupt', 2, 'pass', 'reported: 0 tests, 0 failures, 0 errors, 0 skipped'],
+  // Pytest emits an anonymous testcase despite declaring zero tests on interruption.
+  // Keep the inherited count-validation error, not a successful zero-test result.
+  [
+    'interrupt',
+    2,
+    'error',
+    `partial report results; reported: 0 tests, 0 failures, 0 errors, 0 skipped; partial report ${JSON.stringify(path.join(fixtures, 'pytest', 'interrupt.xml'))}: declared 0 tests, represented at least 1 distinct testcases/aggregate tests`,
+  ],
   ['no-tests', 5, 'pass', '0 passed'],
   ['skips', 0, 'pass', '1 passed, 2 skipped'],
 ] as const)(
