@@ -426,7 +426,7 @@ it.each(['junit-xml', 'checkstyle-xml'])(
           )
         : 'true';
       const result = await tool(cwd)({ command, parseAs: parser, artifactPaths: [file] });
-      const text = result.content[0].text.split(' → ')[1];
+      const text = result.content[0].text;
       expect(result.details.exitCode).toBe(0);
       expect(text).toContain('exit: 0');
       expect(text).not.toContain('command failed');
