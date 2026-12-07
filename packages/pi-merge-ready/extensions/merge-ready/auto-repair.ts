@@ -21,6 +21,9 @@ import {
 export const MERGE_READY_AUTO_REPAIR_OPEN_ITEM_IDS =
   MERGE_READY_REPAIR_GUIDANCE_IDS satisfies ReadonlyArray<MergeReadyOpenItemId>;
 
+const DIRTY_WORKTREE_WARNING =
+  'local Git changes are present. No repair was started. Save your work and run /merge-ready auto again from a clean checkout.';
+
 const MERGE_READY_AUTO_REPAIR_REASON_ORDER = [
   'merge_conflicts',
   'branch_out_of_date',
@@ -476,7 +479,7 @@ export function createMergeReadyAutoRepair(options: {
       });
       if (!canContinue()) return;
       if (!dirty.ok || dirty.dirty) {
-        disable(ctx, dirty.ok ? 'local git changes are present.' : dirty.message);
+        disable(ctx, dirty.ok ? DIRTY_WORKTREE_WARNING : dirty.message);
         return;
       }
       let config = DEFAULT_MERGE_READY_CONFIG;
@@ -544,7 +547,7 @@ export function createMergeReadyAutoRepair(options: {
       });
       if (!canContinue() || ctx.model !== model) return;
       if (!finalDirty.ok || finalDirty.dirty) {
-        disable(ctx, finalDirty.ok ? 'local git changes are present.' : finalDirty.message);
+        disable(ctx, finalDirty.ok ? DIRTY_WORKTREE_WARNING : finalDirty.message);
         return;
       }
       op.items = classification.repairItems;

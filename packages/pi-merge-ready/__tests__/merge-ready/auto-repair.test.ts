@@ -475,7 +475,7 @@ describe('auto repair through the existing poller', () => {
     expect(r.sendUserMessage).not.toHaveBeenCalled();
   });
 
-  it.each(['dirty', 'failed', 'throws'] as const)(
+  it.each(['dirty', 'untracked', 'failed', 'throws'] as const)(
     'disables on %s worktree preflight',
     async (mode) => {
       const r = runtime();
@@ -484,7 +484,7 @@ describe('auto repair through the existing poller', () => {
       if (mode === 'throws') r.exec.mockRejectedValueOnce(new Error('git unavailable'));
       else
         r.exec.mockResolvedValueOnce({
-          stdout: mode === 'dirty' ? ' M file' : '',
+          stdout: mode === 'dirty' ? ' M file' : mode === 'untracked' ? '?? user-file' : '',
           stderr: '',
           code: mode === 'failed' ? 1 : 0,
           killed: false,
@@ -493,10 +493,19 @@ describe('auto repair through the existing poller', () => {
       await r.poll();
       expect(r.sendUserMessage).not.toHaveBeenCalled();
       expect(r.ctx.ui.notify).toHaveBeenCalledWith(
-        expect.stringContaining('Auto-repair disabled:'),
+        mode === 'dirty' || mode === 'untracked'
+          ? 'Auto-repair disabled: local Git changes are present. No repair was started. Save your work and run /merge-ready auto again from a clean checkout.'
+          : expect.stringContaining('unable to inspect the local git working tree'),
         'warning',
       );
       expect(r.text()).not.toContain('Auto');
+      if (mode === 'dirty' || mode === 'untracked') {
+        await r.poll(); // A clean checkout alone does not re-enable auto-repair.
+        expect(r.sendUserMessage).not.toHaveBeenCalled();
+        expect(r.text()).not.toContain('Auto');
+        await r.toggle();
+        expect(r.sendUserMessage).toHaveBeenCalledTimes(1);
+      }
     },
   );
 
