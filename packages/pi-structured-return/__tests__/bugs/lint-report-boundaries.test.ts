@@ -158,7 +158,7 @@ describe('R036 stream boundaries', () => {
       context('Restoring...', '/project/A.cs(1,1): error CS1000: bad'),
     );
     expect(result.failures).toEqual([
-      { id: 'A.cs:1:CS1000', file: 'A.cs', line: 1, rule: 'CS1000', message: 'bad' },
+      { id: 'A.cs:1:1:error:CS1000::bad', file: 'A.cs', line: 1, column: 1, severity: 'error', rule: 'CS1000', message: 'bad' },
     ]);
   });
   it('retains Node test failure counts when stdout has no final newline', async () => {

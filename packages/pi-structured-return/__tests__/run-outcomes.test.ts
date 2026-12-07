@@ -40,6 +40,26 @@ function tool(cwd: string) {
   return (args: ObservedRunArgs, signal?: AbortSignal) =>
     execute('outcomes', args, signal, undefined, { cwd } as ExtensionContext);
 }
+it('shows an unparsed Cargo failure cause even when a warning was parsed', async () => {
+  const cwd = temporary();
+  const warning = JSON.stringify({
+    reason: 'compiler-message',
+    message: { level: 'warning', message: 'unused variable', spans: [], code: null },
+  });
+  const finished = JSON.stringify({ reason: 'build-finished', success: false });
+  const cause = 'error: failed to write build artifact: No space left on device';
+  const result = await tool(cwd)({
+    command: node(`console.log(${JSON.stringify(warning)}); console.error(${JSON.stringify(cause)}); console.log(${JSON.stringify(finished)}); process.exitCode = 101;`),
+    parseAs: 'cargo-build',
+  });
+  const text = result.content[0].text;
+  expect(result.details.exitCode).toBe(101);
+  expect(text).toContain('build failed, 1 warning');
+  expect(text).toContain('unused variable  [warning]');
+  expect(text).toContain(cause);
+  expect(text).toContain(`log: ${result.details.logPath}`);
+});
+
 function parserContext(cwd: string, files: string[]): RunContext {
   const stdoutPath = path.join(cwd, 'stdout');
   fs.writeFileSync(stdoutPath, '');

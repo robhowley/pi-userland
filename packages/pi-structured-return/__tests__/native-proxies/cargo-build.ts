@@ -1,3 +1,3 @@
-import legacy from '../legacy-parsers/cargo-build';
-import { nativeParser } from '../native-parity-helper';
-export default nativeParser('cargo-build', legacy);
+// Diagnostic retention intentionally differs from the frozen legacy parser.
+// The cargo-build.test.ts cases assert the retained facts directly.
+export { default } from '../../extensions/structured-return/parsers/cargo-build';

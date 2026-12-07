@@ -21,6 +21,33 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("tsc-text parser", () => {
+  it("retains continuation chains, related locations and distinct columns in CRLF output", async () => {
+    const result = await parser.parse(makeCtx([
+      "src/a (copy).ts(2,3): error TS2322: Type 'Source' is not assignable to type 'Target'.",
+      "  Types of property 'value' are incompatible.",
+      "    Type 'number' is not assignable to type 'string'.",
+      "  src/types.ts(8,5): The expected type comes from property 'value'.",
+      "src/a (copy).ts(2,14): error TS2322: A different assignment failed.",
+      "error TS18003: No inputs were found in config file.",
+      "  Specified include paths were '[\"src/**/*.ts\"]'.",
+      "Found 3 errors.",
+    ].join("\r\n")));
+    expect(result.status).toBe("fail");
+    expect(result.summary).toBe("3 type errors");
+    expect(result.failures).toHaveLength(3);
+    expect(result.failures![0]).toMatchObject({
+      file: "src/a (copy).ts", line: 2, column: 3, severity: "error", rule: "TS2322",
+      message: "Type 'Source' is not assignable to type 'Target'.\n  Types of property 'value' are incompatible.\n    Type 'number' is not assignable to type 'string'.\n  src/types.ts(8,5): The expected type comes from property 'value'.",
+    });
+    expect(result.failures![1]).toMatchObject({ column: 14, message: "A different assignment failed." });
+    expect(result.failures![0].id).not.toBe(result.failures![1].id);
+    expect(result.failures![2]).toMatchObject({
+      rule: "TS18003", severity: "error",
+      message: 'No inputs were found in config file.\n  Specified include paths were \'["src/**/*.ts"]\'.',
+    });
+    expect(result.failures![2].file).toBeUndefined();
+  });
+
   it("multiple type errors → correct file, line, message, rule, status fail", async () => {
     const stdout = [
       "type_check.ts(5,7): error TS2322: Type 'number' is not assignable to type 'string'.",

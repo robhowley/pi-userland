@@ -140,7 +140,21 @@ describe('valid JSON report encoding contracts', () => {
       it(`${id}: ${prefix ? 'BOM-prefixed' : 'plain'} JSON report`, async () => {
         const plain = JSON.stringify(report) + '\n';
         const ctx = context({ [channel]: prefix + plain });
-        if (prefix && (id === 'cargo-build' || id === 'dbt-json')) {
+        if (id === 'cargo-build' || id === 'mypy-json') {
+          // These lanes retain diagnostic facts that the frozen legacy parser loses.
+          // Assert the same complete result for plain and BOM-prefixed input.
+          const failure = id === 'cargo-build'
+            ? { id: ':0', severity: 'error', message: 'input contract diagnostic' }
+            : {
+              id: 'src/types.py:1:1:return:0', file: 'src/types.py', line: 1, column: 1,
+              severity: 'error', message: 'Missing return statement', rule: 'return',
+            };
+          expect(await nativeParse(id, ctx)).toEqual({
+            tool: id === 'cargo-build' ? 'cargo' : 'mypy', status: 'fail',
+            summary: id === 'cargo-build' ? '1 error' : '1 type errors',
+            failures: [failure], logPath: ctx.logPath,
+          });
+        } else if (prefix && id === 'dbt-json') {
           // SR-018/SR-019 deliberately correct legacy first-record omissions.
           const legacyCtx = { ...context({ [channel]: plain }), logPath: ctx.logPath };
           await expectParity(parser, ctx, legacyCtx);
