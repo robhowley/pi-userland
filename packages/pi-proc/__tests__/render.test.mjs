@@ -350,7 +350,8 @@ test.each([
 const waitArgs = { action: 'wait', runIds: [runId, sessionId, runId] };
 const requestedRows = waitArgs.runIds.map((id, index) => ({
   runId: id,
-  ...(index === 1 ? {} : { prompt: 'Inspect the code' }),
+  status: 'running',
+  ...(index === 1 ? {} : { prompt: 'Inspect the code', elapsedMs: 18_000 }),
   stdout: `/nonexistent/pi-proc/${id}/stdout.log`,
   stderr: `/nonexistent/pi-proc/${id}/stderr.log`,
 }));
@@ -381,6 +382,7 @@ test('expanded in-flight wait labels complete requested IDs and separate log pat
   });
   assert.equal(
     expanded
+      .slice(expanded.indexOf('Requested runs:'))
       .split('\n')
       .map((line) => line.trimEnd())
       .join('\n'),
@@ -389,14 +391,16 @@ test('expanded in-flight wait labels complete requested IDs and separate log pat
         .map((row) =>
           [
             `  runId   : ${row.runId}`,
-            ...(row.prompt ? [`  prompt  : ${row.prompt}`] : []),
             `  stdout  : ${row.stdout}`,
             `  stderr  : ${row.stderr}`,
           ].join('\n'),
         )
         .join('\n\n'),
   );
-  assert.doesNotMatch(expanded, /Pending runs|Partial result|Status:|completed|running/);
+  const progress = expanded.slice(0, expanded.indexOf('Requested runs:'));
+  assert.match(progress, /⏳/);
+  assert.match(progress, /Inspect the code/);
+  assert.doesNotMatch(expanded, /Pending runs|Partial result|Status:|completed|running|prompt  :/);
 });
 
 test.each([12, 24, 40, 80])(
@@ -464,10 +468,15 @@ test.each([16, 40, 120, 240])(
     const prompt = `  Inspect\n\t\x1b[2J界面 👩‍💻 e\u0301\x07 ${'task '.repeat(100)}`;
     const value = waitPreviewResponse([{ ...requestedRows[0], prompt }]);
     const expanded = result(value, { args: waitArgs, isPartial: true, expanded: true, width });
-    const preview = expanded.split('\n').find((line) => line.startsWith('  prompt  : '));
-    assert.ok(preview, 'Prompt stays on one clipped line instead of wrapping');
-    assert.ok(visibleWidth(preview.slice('  prompt  : '.length)) <= 80);
-    assert.match(preview, /\.\.\.$/);
+    const progress = expanded.slice(0, expanded.indexOf('Requested runs:')).trimEnd();
+    const [preview] = progress.split('\n');
+    assert.equal(progress.split('\n').length, 1, 'Progress stays on one clipped line');
+    assert.match(preview, /^⏳/);
+    assert.ok(visibleWidth(preview) <= Math.min(width, 80));
+    if (width >= 120) {
+      assert.match(preview, /Inspect 界面 👩‍💻 e\u0301/);
+      assert.match(preview, /…$/);
+    }
     assert.doesNotMatch(preview, /\ufffd|\x1b|[\x00-\x1f\x7f]/);
     assert.equal(value.details.waitPreview[0].prompt, prompt, 'Rendering is read-only');
   },
@@ -479,7 +488,13 @@ test.each([
   {},
   { waitPreview: [] },
   { waitPreview: [null] },
-  { waitPreview: [{ runId, prompt: 7 }] },
+  { waitPreview: [{ ...requestedRows[0], prompt: 7 }] },
+  { waitPreview: [{ ...requestedRows[0], status: undefined }] },
+  { waitPreview: [{ ...requestedRows[0], status: 'unknown' }] },
+  { waitPreview: [{ ...requestedRows[0], agent: 7 }] },
+  ...[-1, NaN, Infinity, '18000'].map((elapsedMs) => ({
+    waitPreview: [requestedRows[0], { ...requestedRows[1], elapsedMs }],
+  })),
 ])('absent or malformed wait details fall back to available IDs only: %j', (details) => {
   const value = { content: [], details };
   assert.equal(result(value, { args: waitArgs, isPartial: true }), '');
@@ -491,7 +506,7 @@ test.each([
       .join('\n'),
     `Requested runs:\n  runId   : ${runId}\n\n  runId   : ${sessionId}\n\n  runId   : ${runId}`,
   );
-  assert.doesNotMatch(expanded, /stdout|stderr|prompt|Partial result/);
+  assert.doesNotMatch(expanded, /stdout|stderr|prompt|Partial result|⏳|✅|❌/);
 });
 
 test.each([undefined, null, {}, { action: 'wait' }, { action: 'wait', runIds: [null, {}, 7] }])(
@@ -526,7 +541,7 @@ test('final wait results ignore stale preview metadata and show existing diagnos
   assert.match(expanded, /1 completed/);
   assert.match(expanded, /Run:/);
   assert.match(expanded, /Inspection complete/);
-  assert.doesNotMatch(expanded, /Requested runs|prompt  :|stderr  :/);
+  assert.doesNotMatch(expanded, /Requested runs|prompt  :|stderr  :|⏳|✅|❌/);
 });
 
 test('stop call describes its action and run count without wait-timeout language', () => {

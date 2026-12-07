@@ -12,11 +12,13 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 import { afterAll, afterEach, test, vi } from 'vitest';
 import { visibleWidth } from '@earendil-works/pi-tui';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-wait-preview-'));
-const home = join(root, 'state');
+const home = join(root, 'state # artifacts');
 const runsDir = join(home, 'runs');
 mkdirSync(runsDir, { recursive: true });
 process.env.PI_PROC_HOME = home;
@@ -54,7 +56,7 @@ const originals = Object.fromEntries(
     'watch',
   ].map((name) => [name, fs[name]]),
 );
-function seed(prompt, status = 'starting') {
+function seed(prompt, status = 'starting', metadata = {}) {
   const runId = randomUUID();
   const dir = join(runsDir, runId);
   mkdirSync(dir);
@@ -66,6 +68,7 @@ function seed(prompt, status = 'starting') {
     status,
     startedAt: new Date().toISOString(),
     ...(status === 'completed' ? { exitCode: 0 } : {}),
+    ...metadata,
   };
   writeFileSync(join(dir, 'status.json'), JSON.stringify(state));
   if (prompt !== undefined) writeFileSync(join(dir, 'prompt.txt'), prompt);
@@ -95,8 +98,18 @@ function trackArtifacts() {
   const closed = [];
   const logs = [];
   const prompts = [];
-  for (const name of ['openSync', 'readFileSync', 'statSync', 'lstatSync', 'existsSync', 'watch']) {
+  const accesses = [];
+  for (const name of [
+    'openSync',
+    'readFileSync',
+    'fstatSync',
+    'statSync',
+    'lstatSync',
+    'existsSync',
+    'watch',
+  ]) {
     vi.spyOn(fs, name).mockImplementation((path, ...args) => {
+      accesses.push([name, path]);
       if (typeof path === 'string' && /\/(stdout|stderr)\.log$/.test(path)) logs.push([name, path]);
       if (typeof path === 'string' && path.endsWith('/prompt.txt')) {
         prompts.push([name, path]);
@@ -112,17 +125,19 @@ function trackArtifacts() {
     });
   }
   vi.spyOn(fs, 'readSync').mockImplementation((fd, buffer, offset, length, position) => {
+    accesses.push(['readSync', fd]);
     reads.push({ fd, path: descriptors.get(fd), length, position });
     return originals.readSync(fd, buffer, offset, length, position);
   });
   vi.spyOn(fs, 'closeSync').mockImplementation((fd) => {
+    accesses.push(['closeSync', fd]);
     closed.push({ fd, path: descriptors.get(fd) });
     return originals.closeSync(fd);
   });
   syncBuiltinESMExports();
-  return { opened, reads, closed, logs, prompts };
+  return { opened, reads, closed, logs, prompts, accesses };
 }
-function render(response, ids, expanded = false, isPartial = true, width = 120) {
+function renderRaw(response, ids, expanded = false, isPartial = true, width = 120) {
   return tool
     .renderResult(
       response,
@@ -132,6 +147,54 @@ function render(response, ids, expanded = false, isPartial = true, width = 120) 
     )
     .render(width)
     .join('\n');
+}
+function render(...args) {
+  return stripVTControlCharacters(renderRaw(...args));
+}
+function assertLogLinks(text, runs, { complete = false } = {}) {
+  const link = /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)(stdout|stderr)\x1b\]8;;(?:\x07|\x1b\\)/g;
+  const rows = text.split('\n').filter((line) => /^\s*[⏳✅❌]/u.test(line));
+  if (complete) assert.equal(rows.length, runs.length);
+  for (const row of rows) {
+    const links = [...row.matchAll(link)];
+    assert.deepEqual(
+      links.map((match) => match[2]),
+      ['stdout', 'stderr'].slice(0, links.length),
+    );
+    if (complete) assert.equal(links.length, 2, 'Both log links survive before prompt truncation');
+    if (links.length) {
+      const run = runs.find(
+        (run) => pathToFileURL(join(run.dir, links[0][2] + '.log')).href === links[0][1],
+      );
+      assert.ok(run, 'Link points to a requested run');
+      for (const match of links) {
+        assert.equal(
+          match[1],
+          pathToFileURL(join(run.dir, match[2] + '.log')).href,
+          'Exact encoded file destination, with both links belonging to the same run',
+        );
+        assert.match(match[1], /state%20%23%20artifacts/, 'Space and # are encoded');
+      }
+      if (complete) {
+        const label = /^\s*[⏳✅❌]\s+(\S+)\s+/u.exec(stripVTControlCharacters(row))?.[1];
+        assert.equal(
+          label,
+          run.state.agent ?? run.runId.slice(0, 8) + '...',
+          'Log links belong to the run identified by this row',
+        );
+      }
+    }
+    assert.doesNotMatch(
+      row.replace(link, ''),
+      /\x1b|\x07|\b(?:s|st|std|stdo|stdou|stde|stder)(?:…|\.\.\.|\s*$)/,
+      'Tiny rows never leave an OSC fragment or a truncated link label',
+    );
+  }
+  assert.doesNotMatch(
+    text.replace(link, ''),
+    /\x1b|\x07/,
+    'Every OSC opener and closer is complete',
+  );
 }
 const decode = (response) => {
   assert.notEqual(response.isError, true, response.content[0]?.text);
@@ -149,90 +212,199 @@ afterAll(async () => {
   rmSync(root, { recursive: true, force: true });
 });
 
-test('execute publishes one bounded snapshot in request order, including terminal runs and duplicates', async () => {
-  const first = seed('  Review\n\t\x1b[2J界面\x07 code  ');
-  const completed = seed('Already finished task', 'completed');
-  const last = seed('Wait for this task');
-  const ids = [completed.runId, first.runId, first.runId, last.runId];
+test('live mixed waits retain terminal rows, request multiplicity and bounded artifact reads', async () => {
+  const now = Date.now();
+  const runs = Array.from({ length: 12 }, (_, index) =>
+    seed(
+      index === 0 ? '  Review\n\t\x1b[2J界面\x07 code  ' : `Task ${index}`,
+      index === 1 ? 'completed' : index === 2 ? 'failed' : 'running',
+      {
+        ...(index % 2 === 0
+          ? {
+              agent: [
+                'reviewer',
+                '',
+                'worker2',
+                '',
+                '界面界面界面',
+                '',
+                'e\u0301'.repeat(12),
+                '',
+                '👩‍💻',
+                '',
+                'worker10',
+              ][index],
+            }
+          : {}),
+        ...(index !== 1 && index !== 2 ? { pid: process.pid } : {}),
+        startedAt: new Date(now - 65000).toISOString(),
+        ...(index === 1 || index === 2
+          ? { finishedAt: new Date(now - 47000).toISOString(), exitCode: index === 1 ? 0 : 1 }
+          : {}),
+      },
+    ),
+  );
+  const ids = [...runs.map((run) => run.runId), runs[0].runId];
   const artifacts = trackArtifacts();
   let settled = false;
   const { execution, updates, controller } = execute(ids);
   execution.then(() => (settled = true));
-  assert.equal(settled, false, 'Snapshot arrives while execution is blocked');
-  assert.equal(updates.length, 1);
-  assert.deepEqual(updates[0].content, [], 'No prompt copy enters model-facing content');
-  assert.deepEqual(Object.keys(updates[0].details), ['waitPreview']);
-  assert.deepEqual(
-    updates[0].details.waitPreview,
-    ids.map((runId) => ({
-      runId,
-      prompt:
-        runId === first.runId
-          ? 'Review 界面 code'
-          : runId === completed.runId
-            ? 'Already finished task'
-            : 'Wait for this task',
-      stdout: join(runsDir, runId, 'stdout.log'),
-      stderr: join(runsDir, runId, 'stderr.log'),
-    })),
+  assert.equal(settled, false);
+  assert.equal(updates.length, 1, 'Initial partial arrives before blocking');
+  assert.deepEqual(updates[0].content, [], 'Progress is UI-only');
+  const rows = (update) =>
+    render(update, ids, true)
+      .split('\n')
+      .filter((line) => /^\s*[⏳✅❌]/u.test(line));
+  const initial = rows(updates[0]);
+  assert.equal(initial.length, ids.length);
+  assert.match(initial[0], /⏳\s+reviewer\s+01:0[5-9]\s+stdout\s+stderr\s+Review 界面 code\s*$/);
+  assertLogLinks(renderRaw(updates[0], ids, true), [...runs, runs[0]], { complete: true });
+  assert.ok(
+    initial.slice(0, 11).every((line) => line.includes('⏳')),
+    'Active rows come first',
   );
-  const beforeRender = { reads: artifacts.reads.length, opened: artifacts.opened.length };
-  assert.equal(render(updates[0], ids), '', 'Actual execution update adds no collapsed output');
-  for (const width of [24, 120, 240]) {
-    const expanded = render(updates[0], ids, true, true, width);
-    assert.match(expanded, /Requested runs:/);
-    assert.ok(expanded.replace(/\s/g, '').includes(first.runId));
+  assert.deepEqual(
+    initial.slice(1, 10).map((line) => /Task (\d+)/.exec(line)?.[1]),
+    Array.from({ length: 9 }, (_, index) => String(index + 3)),
+    'Active rows retain request order',
+  );
+  for (const index of [1, 2]) {
+    const label = index === 1 ? runs[index].runId.slice(0, 8) + '...' : 'worker2';
+    assert.ok(initial.some((line) => line.includes(label) && line.includes('00:18')));
+  }
+  const columns = initial.map((line) => {
+    const match = /^(\s*[⏳✅❌]\s+)(\S+)(\s+)(\d{2}:\d{2})(\s+)(stdout)(\s+)(stderr)(\s+)/u.exec(
+      line,
+    );
+    assert.ok(match, line);
+    return [
+      visibleWidth(match[1]),
+      visibleWidth(match[1] + match[2] + match[3]),
+      visibleWidth(match.slice(1, 6).join('')),
+      visibleWidth(match.slice(1, 8).join('')),
+      visibleWidth(match[0]),
+    ];
+  });
+  assert.deepEqual(
+    columns,
+    Array(ids.length).fill(columns[0]),
+    'Name, duration, stdout, stderr and prompt columns align by display width',
+  );
+  const beforeRender = {
+    reads: artifacts.reads.length,
+    opened: artifacts.opened.length,
+    prompts: artifacts.prompts.length,
+    accesses: artifacts.accesses.length,
+  };
+  assert.equal(
+    renderRaw(updates[0], ids),
+    '',
+    'Collapsed result stays empty, without OSC controls',
+  );
+  for (const width of [1, 4, 12, 24, 40, 60, 80, 120, 240]) {
+    const raw = renderRaw(updates[0], ids, true, true, width);
+    assertLogLinks(raw, [...runs, runs[0]], { complete: width >= 60 });
+    const expanded = stripVTControlCharacters(raw);
+    assert.ok(expanded.split('\n').every((line) => visibleWidth(line) <= width));
+    assert.ok(
+      expanded
+        .split('\n')
+        .filter((line) => /^\s*[⏳✅❌]/u.test(line))
+        .every((line) => visibleWidth(line) <= Math.min(80, width)),
+      'Progress rows obey the 80-column cap',
+    );
+    if (width >= 24) {
+      const unwrapped = expanded
+        .replace(/\\u([0-9a-f]{4})/g, (_match, hex) =>
+          String.fromCharCode(Number.parseInt(hex, 16)),
+        )
+        .replace(/\s/g, '');
+      for (const run of runs) {
+        for (const value of [run.runId, join(run.dir, 'stdout.log'), join(run.dir, 'stderr.log')])
+          assert.ok(
+            unwrapped.includes(value.replace(/\s/g, '')),
+            `Full detail survives wrapping: ${value}`,
+          );
+      }
+    }
   }
   assert.deepEqual(
-    { reads: artifacts.reads.length, opened: artifacts.opened.length },
+    {
+      reads: artifacts.reads.length,
+      opened: artifacts.opened.length,
+      prompts: artifacts.prompts.length,
+      accesses: artifacts.accesses.length,
+    },
     beforeRender,
-    'Renderer expansion and resize never access artifacts',
+    'Renderer expansion and resize perform no artifact work',
   );
-  assert.deepEqual(artifacts.logs, [], 'Preview does not read, stat or open either log');
-  assert.equal(artifacts.reads.length, 3, 'Read once per distinct run, not per request slot');
+  assert.equal(artifacts.reads.length, runs.length, 'One prompt read per distinct target');
   assert.ok(artifacts.reads.every(({ length, position }) => length <= 4096 && position === 0));
   assert.deepEqual(
     artifacts.closed,
     artifacts.opened.map(({ fd, path }) => ({ fd, path })),
   );
-  writeFileSync(join(first.dir, 'exit'), '0');
+  writeFileSync(join(runs[0].dir, 'exit'), '0');
   await vi.waitFor(() => {
-    assert.equal(
-      JSON.parse(readFileSync(join(first.dir, 'status.json'), 'utf8')).status,
-      'completed',
+    assert.ok(updates.length > 1);
+    assert.ok(rows(updates.at(-1)).some((line) => /✅\s+reviewer/.test(line)));
+  });
+  const frozen = /\d{2}:\d{2}/.exec(
+    rows(updates.at(-1)).find((line) => /✅\s+reviewer/.test(line)),
+  )[0];
+  const updateCount = updates.length;
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  writeFileSync(join(runs[3].dir, 'exit'), '1');
+  await vi.waitFor(() => {
+    assert.ok(updates.length > updateCount);
+    assert.ok(
+      rows(updates.at(-1)).some(
+        (line) => line.includes('❌') && line.includes(runs[3].runId.slice(0, 8) + '...'),
+      ),
     );
   });
-  assert.equal(settled, false, 'Another target keeps the wait open');
-  assert.equal(updates.length, 1, 'Target completion does not publish live status updates');
-  assert.equal(artifacts.reads.length, 3, 'Target completion does not refresh previews');
-  assert.deepEqual(artifacts.logs, [], 'Observation still does not read logs');
+  const latest = rows(updates.at(-1));
+  assert.equal(/\d{2}:\d{2}/.exec(latest.find((line) => /✅\s+reviewer/.test(line)))[0], frozen);
+  assert.ok(
+    latest.filter((line) => /(?:✅|❌)/u.test(line)).some((line) => line.includes('00:18')),
+  );
+  assert.ok(latest.slice(0, 8).every((line) => line.includes('⏳')));
+  assert.ok(
+    /\d{2}:\d{2}/.exec(latest.find((line) => line.includes('界面界面界面')))[0] >
+      /\d{2}:\d{2}/.exec(initial.find((line) => line.includes('界面界面界面')))[0],
+    'Active durations advance on an observed progress update, without a wall-clock redraw',
+  );
+  assert.equal(settled, false, 'Remaining targets keep the wait open');
+  assert.ok(updates.every((update) => update.content.length === 0));
+  assert.equal(artifacts.reads.length, runs.length, 'Transitions reuse the prompt cache');
+  assert.deepEqual(artifacts.logs, [], 'Preview observation never accesses logs');
   controller.abort();
   const output = decode(await execution);
-  assert.deepEqual(output, {
-    runs: ids.map((runId) => ({
-      runId,
-      sessionId:
-        runId === first.runId
-          ? first.state.sessionId
-          : runId === completed.runId
-            ? completed.state.sessionId
-            : last.state.sessionId,
-      status: runId === last.runId ? 'starting' : 'completed',
-      ...(runId === last.runId
-        ? {}
-        : { exitCode: 0, result: '', logPath: join(runsDir, runId, 'stdout.log') }),
-    })),
-    timedOut: true,
-  });
-  assert.equal(updates.length, 1);
-  assert.equal(JSON.parse(readFileSync(join(last.dir, 'status.json'), 'utf8')).status, 'starting');
+  assert.equal(output.timedOut, true);
+  assert.deepEqual(
+    output.runs.map((run) => run.runId),
+    ids,
+    'Final order and duplicates are unchanged',
+  );
+  assert.deepEqual(
+    output.runs.map((run) => run.status),
+    [
+      ...runs.map((_, index) => (index <= 1 ? 'completed' : index <= 3 ? 'failed' : 'running')),
+      'completed',
+    ],
+  );
+  assert.equal(
+    JSON.parse(readFileSync(join(runs[4].dir, 'status.json'), 'utf8')).status,
+    'running',
+  );
 });
 
 test.each([
-  ['80 columns', 'x'.repeat(80), 'x'.repeat(80)],
-  ['81 columns', 'x'.repeat(81), 'x'.repeat(77) + '...'],
-  ['wide Unicode', '界面 👩‍💻 e\u0301 '.repeat(100), /界面 👩‍💻 e\u0301 .*\.\.\.$/],
-  ['split trailing UTF-8', 'Label' + ' '.repeat(4089) + '界SECRET_END', 'Label...'],
+  ['80 columns', 'x'.repeat(80), /^x+…$/],
+  ['81 columns', 'x'.repeat(81), /^x+…$/],
+  ['wide Unicode', '界面 👩‍💻 e\u0301 '.repeat(100), /^界面 👩‍💻 e\u0301 .*…$/],
+  ['split trailing UTF-8', 'Label' + ' '.repeat(4089) + '界SECRET_END', /^Label/],
   ['empty prefix', ' '.repeat(4096) + 'DO_NOT_SCAN_DEEPER', undefined],
   ['invalid UTF-8', Buffer.from([0xff, 0xfe, 0x61]), undefined],
   ['incomplete UTF-8', Buffer.from([0xe7, 0x95]), undefined],
@@ -243,18 +415,20 @@ test.each([
   const saved = seed(prompt);
   const artifacts = trackArtifacts();
   const { execution, updates, controller } = execute([saved.runId, saved.runId]);
-  const preview = updates[0].details.waitPreview[0].prompt;
+  const raw = renderRaw(updates[0], [saved.runId], true);
+  assertLogLinks(raw, [saved, saved], { complete: true });
+  const expanded = stripVTControlCharacters(raw);
+  const rows = expanded.split('\n').filter((line) => /^\s*⏳/u.test(line));
+  assert.equal(rows.length, 2, 'Duplicate requests retain two rows');
+  assert.equal(rows[0], rows[1]);
+  const preview = rows[0].replace(/^.*\d{2}:\d{2}\s+stdout\s+stderr\s*/, '').trim();
   if (expected instanceof RegExp) assert.match(preview, expected);
-  else assert.equal(preview, expected);
-  if (preview !== undefined) {
-    assert.ok(visibleWidth(preview) <= 80);
-    assert.doesNotMatch(preview, /\ufffd|[\x00-\x1f\x7f]|DO_NOT_SCAN_DEEPER|SECRET_END/);
-  }
-  const expanded = render(updates[0], [saved.runId], true);
-  if (preview === undefined) assert.doesNotMatch(expanded, /prompt  :/);
-  else assert.match(expanded, /prompt  :/);
+  else assert.equal(preview, expected ?? '');
+  assert.ok(visibleWidth(rows[0]) <= 80);
+  assert.doesNotMatch(expanded, /\ufffd|[\x00-\x09\x0b-\x1f\x7f]|DO_NOT_SCAN_DEEPER|SECRET_END/);
   assert.equal(artifacts.reads.length, 1);
-  assert.equal(artifacts.reads[0].length, 4096);
+  assert.ok(artifacts.reads[0].length <= 4096);
+  assert.equal(artifacts.reads[0].position, 0);
   assert.deepEqual(
     artifacts.closed,
     artifacts.opened.map(({ fd, path }) => ({ fd, path })),
@@ -302,9 +476,11 @@ test.each([
     syncBuiltinESMExports();
     const { execution, updates, controller } = execute([saved.runId]);
     assert.equal(updates.length, 1);
-    assert.equal(updates[0].details.waitPreview[0].prompt, undefined);
     const expanded = render(updates[0], [saved.runId], true);
-    assert.doesNotMatch(expanded, /prompt  :/);
+    const row = expanded.split('\n').find((line) => /^\s*⏳/u.test(line));
+    assert.ok(row, 'Missing or unsafe prompt still renders a progress row');
+    assert.match(row, /\d{2}:\d{2}\s+stdout\s+stderr\s*$/);
+    assert.doesNotMatch(expanded, /Task|Must not follow this target/);
     assert.match(expanded, /stdout  :/);
     assert.match(expanded, /stderr  :/);
     assert.deepEqual(
@@ -349,6 +525,18 @@ test.each([
     const output = decode(response);
     assert.equal(output.timedOut, kind !== 'completed');
     assert.equal(output.runs[0].status, kind === 'completed' ? 'completed' : 'starting');
+  }
+});
+
+test('missing optional progress metadata keeps the ordinary partial fallback', () => {
+  const id = randomUUID();
+  for (const details of [undefined, null, {}]) {
+    const partial = { content: [], ...(details === undefined ? {} : { details }) };
+    assert.equal(render(partial, [id]), '');
+    const expanded = render(partial, [id], true);
+    assert.match(expanded, /Requested runs:/);
+    assert.ok(expanded.includes(id));
+    assert.doesNotMatch(expanded, /stdout|stderr|undefined|NaN/);
   }
 });
 
@@ -439,6 +627,7 @@ test.each(['completed', 'timeout', 'cancelled', 'corrupt state'])(
     assert.equal(added.mock.calls.length, 1);
     assert.deepEqual(removed.mock.calls, [['abort', added.mock.calls[0][1]]]);
   },
+  15_000, // Allow the 5000 ms observer fallback to settle before the test times out.
 );
 
 test('all targets finishing replace the ephemeral preview with unchanged final results', async () => {
@@ -449,10 +638,15 @@ test('all targets finishing replace the ephemeral preview with unchanged final r
   const response = await execution;
   const output = decode(response);
   const finalDisplay = render(response, [saved.runId], true, false);
+  assert.doesNotMatch(
+    renderRaw(response, [saved.runId], true, false),
+    /\x1b\]8;/,
+    'Final completion output does not acquire live-card log links',
+  );
   assert.match(finalDisplay, /1 completed/);
   assert.doesNotMatch(finalDisplay, /Requested runs|prompt  :|stderr  :/);
   assert.equal(output.timedOut, false);
   assert.equal(output.runs[0].status, 'completed');
   assert.deepEqual(Object.keys(output).sort(), ['runs', 'timedOut']);
-  assert.equal(updates.length, 1);
+  assert.ok(updates.every((update) => update.content.length === 0));
 });

@@ -20,11 +20,18 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
-import { Container, Spacer, Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
+import {
+  Container,
+  hyperlink,
+  Spacer,
+  Text,
+  truncateToWidth,
+  visibleWidth,
+} from '@earendil-works/pi-tui';
 import { Type } from '@sinclair/typebox';
 import {
   getAgentDir,
@@ -192,6 +199,7 @@ interface State {
   mode: 'sync' | 'async' | 'detached';
   status: 'starting' | 'running' | 'completed' | 'failed';
   startedAt: string;
+  agent?: string;
   pid?: number;
   processIdentity?: string;
   finishedAt?: string;
@@ -212,6 +220,7 @@ function readState(id: string): State {
     !['sync', 'async', 'detached'].includes(state.mode) ||
     !['starting', 'running', 'completed', 'failed'].includes(state.status) ||
     !Number.isFinite(Date.parse(state.startedAt)) ||
+    (state.agent !== undefined && (typeof state.agent !== 'string' || !state.agent.trim())) ||
     (state.pid !== undefined && (!Number.isSafeInteger(state.pid) || state.pid <= 0)) ||
     (state.processIdentity !== undefined &&
       (typeof state.processIdentity !== 'string' || !state.processIdentity)) ||
@@ -667,13 +676,13 @@ async function wait(
   ids: string[],
   timeoutMs?: number,
   signal?: AbortSignal,
-  onBlocking?: (states: State[]) => void,
+  onProgress?: (states: State[]) => void,
 ) {
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
   const states = new Map([...new Set(ids)].map((id) => [id, inspect(id)]));
   const pending = new Set(ids.filter((id) => !terminal.has(states.get(id)!.status)));
   if (pending.size && timeoutMs !== 0 && !signal?.aborted) {
-    onBlocking?.([...states.values()]);
+    onProgress?.([...states.values()]);
     await new Promise<void>((resolve, reject) => {
       const watchers: FSWatcher[] = [];
       const listeners: Array<[ChildProcess, () => void]> = [];
@@ -697,8 +706,11 @@ async function wait(
         try {
           const state = inspect(id);
           states.set(id, state);
-          if (terminal.has(state.status)) pending.delete(id);
-          if (!pending.size) finish();
+          if (terminal.has(state.status)) {
+            pending.delete(id);
+            if (!pending.size) finish();
+            else onProgress?.([...states.values()]);
+          }
         } catch (error) {
           finish(error);
         }
@@ -769,7 +781,10 @@ function activeCount(conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => bool
 
 type WaitPreview = {
   runId: string;
-  prompt?: string;
+  agent?: string | undefined;
+  status: State['status'];
+  elapsedMs?: number | undefined;
+  prompt?: string | undefined;
   stdout: string;
   stderr: string;
 };
@@ -794,7 +809,7 @@ function promptPreview(runId: string): string | undefined {
     const text = plainText(decoded).replace(/\s+/g, ' ').trim();
     if (!text) return undefined;
     const shortened = info.size > bytes || Buffer.byteLength(decoded, 'utf8') < bytes;
-    return excerpt(text + (shortened ? '...' : ''), 80);
+    return stripVTControlCharacters(truncateToWidth(text + (shortened ? '…' : ''), 80, '…'));
   } catch {
     return undefined;
   } finally {
@@ -814,12 +829,83 @@ function isWaitPreview(value: unknown): value is WaitPreview {
   return (
     typeof row['runId'] === 'string' &&
     !!row['runId'].trim() &&
+    typeof row['status'] === 'string' &&
+    ['starting', 'running', 'completed', 'failed'].includes(row['status']) &&
+    (row['agent'] === undefined || typeof row['agent'] === 'string') &&
+    (row['elapsedMs'] === undefined ||
+      (typeof row['elapsedMs'] === 'number' &&
+        Number.isFinite(row['elapsedMs']) &&
+        row['elapsedMs'] >= 0)) &&
     typeof row['stdout'] === 'string' &&
     isAbsolute(row['stdout']) &&
     typeof row['stderr'] === 'string' &&
     isAbsolute(row['stderr']) &&
     (row['prompt'] === undefined || typeof row['prompt'] === 'string')
   );
+}
+
+function waitProgress(rows: WaitPreview[]) {
+  const progress = [...rows]
+    .sort((a, b) => Number(terminal.has(a.status)) - Number(terminal.has(b.status)))
+    .map((row) => {
+      const seconds = row.elapsedMs === undefined ? undefined : Math.floor(row.elapsedMs / 1000);
+      return {
+        status: row.status === 'completed' ? '✅' : row.status === 'failed' ? '❌' : '⏳',
+        name:
+          plainText(row.agent ?? '')
+            .replace(/\s+/g, ' ')
+            .trim() ||
+          plainText(`${row.runId.slice(0, 8)}...`)
+            .replace(/\s+/g, ' ')
+            .trim(),
+        duration:
+          seconds === undefined
+            ? '--:--'
+            : `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`,
+        stdout: row.stdout,
+        stderr: row.stderr,
+        prompt: plainText(row.prompt ?? '')
+          .replace(/\s+/g, ' ')
+          .trim(),
+      };
+    });
+  const statusWidth = Math.max(...progress.map((row) => visibleWidth(row.status)));
+  const durationWidth = Math.max(...progress.map((row) => visibleWidth(row.duration)));
+  const logWidth = visibleWidth('stdout  stderr  ');
+  const fullNameWidth = Math.max(...progress.map((row) => visibleWidth(row.name)));
+  const pad = (text: string, width: number) =>
+    text + ' '.repeat(Math.max(0, width - visibleWidth(text)));
+  return {
+    render(available: number) {
+      const width = Math.min(80, available);
+      if (width <= 0) return [];
+      const nameWidth = Math.min(
+        fullNameWidth,
+        Math.max(1, width - statusWidth - durationWidth - logWidth - 7),
+      );
+      return progress.map((row) => {
+        const name = stripVTControlCharacters(truncateToWidth(row.name, nameWidth, '…'));
+        const prefix = `${pad(row.status, statusWidth)}  ${pad(name, nameWidth)}  ${pad(row.duration, durationWidth)}  `;
+        let used = visibleWidth(prefix);
+        if (used > width)
+          return stripVTControlCharacters(truncateToWidth(prefix, width, '…')).trimEnd();
+        let line = prefix;
+        for (const label of ['stdout', 'stderr'] as const) {
+          const labelWidth = visibleWidth(label);
+          if (used + labelWidth > width) return line.trimEnd();
+          line += hyperlink(label, pathToFileURL(row[label]).href);
+          used += labelWidth;
+          if (used + 2 > width) return line;
+          line += '  ';
+          used += 2;
+        }
+        // Only trusted, complete link labels receive escapes, after plain-text clipping.
+        const prompt = stripVTControlCharacters(truncateToWidth(row.prompt, width - used, '…'));
+        return (line + prompt).trimEnd();
+      });
+    },
+    invalidate() {},
+  };
 }
 
 // Escape whitespace and backslashes so wrapping preserves complete paths and IDs.
@@ -1269,20 +1355,23 @@ export default function piProc(pi: ExtensionAPI) {
           details && typeof details === 'object' && 'waitPreview' in details
             ? details.waitPreview
             : undefined;
+        const candidates = Array.isArray(preview) ? [...preview] : [];
+        const progress =
+          candidates.length > 0 && candidates.every(isWaitPreview) ? candidates : undefined;
         const rows =
-          Array.isArray(preview) && preview.length > 0 && preview.every(isWaitPreview)
-            ? preview
-            : (Array.isArray(context.args.runIds) ? context.args.runIds : [])
-                .filter((id): id is string => typeof id === 'string' && !!id.trim())
-                .map((runId) => ({ runId }));
+          progress ??
+          (Array.isArray(context.args.runIds) ? context.args.runIds : [])
+            .filter((id): id is string => typeof id === 'string' && !!id.trim())
+            .map((runId) => ({ runId }));
         if (!rows.length) return result;
+        if (progress) {
+          result.addChild(waitProgress(progress));
+          result.addChild(new Spacer(1));
+        }
         result.addChild(processText('Requested runs:', true));
         rows.forEach((row, index) => {
           if (index) result.addChild(new Spacer(1));
           result.addChild(processText(`  runId   : ${waitPreviewText(row.runId)}`, true));
-          const prompt =
-            'prompt' in row && typeof row.prompt === 'string' ? excerpt(row.prompt, 80) : '';
-          if (prompt) result.addChild(processText(`  prompt  : ${prompt}`));
           if ('stdout' in row && typeof row.stdout === 'string')
             result.addChild(processText(`  stdout  : ${waitPreviewText(row.stdout)}`, true));
           if ('stderr' in row && typeof row.stderr === 'string')
@@ -1406,6 +1495,8 @@ export default function piProc(pi: ExtensionAPI) {
           if (!params.runIds?.length) throw new Error('wait requires runIds');
           const waiting = new Set(params.runIds);
           activeWaits.add(waiting);
+          // Prompt enrichment is bounded and read only once per unique run in this wait.
+          const previews = new Map<string, Pick<WaitPreview, 'prompt' | 'stdout' | 'stderr'>>();
           try {
             const output = await wait(
               params.runIds,
@@ -1413,21 +1504,41 @@ export default function piProc(pi: ExtensionAPI) {
               signal,
               onUpdate
                 ? (states) => {
-                    const previews = new Map(
-                      states.map(({ runId }) => [
-                        runId,
-                        {
+                    const now = Date.now();
+                    const snapshots = new Map(
+                      states.map((state) => {
+                        const { runId, agent, status } = state;
+                        let preview = previews.get(runId);
+                        if (!preview) {
+                          preview = {
+                            prompt: promptPreview(runId),
+                            stdout: join(runsDir, runId, 'stdout.log'),
+                            stderr: join(runsDir, runId, 'stderr.log'),
+                          };
+                          previews.set(runId, preview);
+                        }
+                        const end = terminal.has(status)
+                          ? typeof state.finishedAt === 'string'
+                            ? Date.parse(state.finishedAt)
+                            : NaN
+                          : now;
+                        const elapsed = end - Date.parse(state.startedAt);
+                        return [
                           runId,
-                          prompt: promptPreview(runId),
-                          stdout: join(runsDir, runId, 'stdout.log'),
-                          stderr: join(runsDir, runId, 'stderr.log'),
-                        },
-                      ]),
+                          {
+                            ...preview,
+                            runId,
+                            agent,
+                            status,
+                            elapsedMs: Number.isFinite(elapsed) ? Math.max(0, elapsed) : undefined,
+                          },
+                        ];
+                      }),
                     );
                     try {
                       onUpdate({
                         content: [],
-                        details: { waitPreview: params.runIds!.map((id) => previews.get(id)!) },
+                        details: { waitPreview: params.runIds!.map((id) => snapshots.get(id)!) },
                       });
                     } catch {
                       // Optional preview publication must not interrupt waiting or cleanup.
@@ -1511,6 +1622,7 @@ export default function piProc(pi: ExtensionAPI) {
           mode,
           status: 'starting',
           startedAt: new Date().toISOString(),
+          ...(params.agent === undefined ? {} : { agent: params.agent }),
         };
         saveState(state);
         try {
