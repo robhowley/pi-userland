@@ -1550,6 +1550,10 @@ export default function piProc(pi: ExtensionAPI) {
           activeWaits.add(waiting);
           // Optional previews are bounded and cached per unique run, never read by rendering.
           const prompts = new Map<string, string | undefined>();
+          const promptFor = (id: string) => {
+            if (!prompts.has(id)) prompts.set(id, readWaitPreview(join(runsDir, id, 'prompt.txt')));
+            return prompts.get(id);
+          };
           const tails = new Map<string, string | undefined>();
           let settled: WaitPreview[] = [];
           try {
@@ -1576,12 +1580,7 @@ export default function piProc(pi: ExtensionAPI) {
                           }
                           row.tail = tails.get(row.runId);
                         } else {
-                          if (!prompts.has(row.runId))
-                            prompts.set(
-                              row.runId,
-                              readWaitPreview(join(runsDir, row.runId, 'prompt.txt')),
-                            );
-                          row.prompt = prompts.get(row.runId);
+                          row.prompt = promptFor(row.runId);
                         }
                         return [row.runId, row];
                       }),
@@ -1598,12 +1597,13 @@ export default function piProc(pi: ExtensionAPI) {
                 : undefined,
               (states) => {
                 const snapshots = new Map(
-                  states.map((state) => [state.runId, waitSnapshot(state)]),
+                  states.map((state) => {
+                    const row = waitSnapshot(state);
+                    if (onUpdate && !terminal.has(row.status)) row.prompt = promptFor(row.runId);
+                    return [row.runId, row];
+                  }),
                 );
-                settled = params.runIds!.map((id) => ({
-                  ...snapshots.get(id)!,
-                  prompt: prompts.get(id),
-                }));
+                settled = params.runIds!.map((id) => snapshots.get(id)!);
               },
             );
             if (isCurrent(origin)) {

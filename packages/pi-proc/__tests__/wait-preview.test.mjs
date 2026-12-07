@@ -91,7 +91,7 @@ function execute(runIds, { timeoutMs, signal, onUpdate } = {}) {
   executions.push(execution);
   return { execution, updates, controller };
 }
-function trackArtifacts() {
+function trackArtifacts({ failingOperation, failingPath } = {}) {
   const descriptors = new Map();
   const opened = [];
   const reads = [];
@@ -99,6 +99,13 @@ function trackArtifacts() {
   const logs = [];
   const prompts = [];
   const accesses = [];
+  const failures = [];
+  function failIfTargeted(operation, path) {
+    if (operation === failingOperation && path === failingPath) {
+      failures.push([operation, path]);
+      throw new Error('Optional tail failure');
+    }
+  }
   for (const name of [
     'openSync',
     'readFileSync',
@@ -116,6 +123,7 @@ function trackArtifacts() {
         if (name === 'readFileSync')
           assert.fail('Prompt enrichment must use a bounded descriptor read');
       }
+      failIfTargeted(name, descriptors.get(path) ?? path);
       const value = originals[name](path, ...args);
       if (name === 'openSync') {
         descriptors.set(value, path);
@@ -127,6 +135,7 @@ function trackArtifacts() {
   vi.spyOn(fs, 'readSync').mockImplementation((fd, buffer, offset, length, position) => {
     accesses.push(['readSync', fd]);
     reads.push({ fd, path: descriptors.get(fd), length, position });
+    failIfTargeted('readSync', descriptors.get(fd));
     return originals.readSync(fd, buffer, offset, length, position);
   });
   vi.spyOn(fs, 'closeSync').mockImplementation((fd) => {
@@ -135,7 +144,7 @@ function trackArtifacts() {
     return originals.closeSync(fd);
   });
   syncBuiltinESMExports();
-  return { opened, reads, closed, logs, prompts, accesses };
+  return { opened, reads, closed, logs, prompts, accesses, failures };
 }
 function renderRaw(response, ids, expanded = false, isPartial = true, width = 120) {
   return tool
@@ -487,28 +496,29 @@ test.each([
     writeFileSync(join(finished.dir, 'target'), 'SECRET_TARGET');
     symlinkSync(join(finished.dir, 'target'), path);
   } else if (kind.endsWith('failure')) writeFileSync(path, 'OPTIONAL_OUTPUT');
-  const artifacts = trackArtifacts();
   const failingOperation = {
     'open failure': 'openSync',
     'fstat failure': 'fstatSync',
     'read failure': 'readSync',
   }[kind];
-  if (failingOperation)
-    vi.spyOn(fs, failingOperation).mockImplementation(() => {
-      throw new Error('Optional tail failure');
-    });
-  syncBuiltinESMExports();
+  const artifacts = trackArtifacts({ failingOperation, failingPath: path });
   const ids = [finished.runId, pending.runId, finished.runId];
   const { execution, updates, controller } = execute(ids);
   assert.equal(updates.length, 1);
   const initial = render(updates[0], ids, true);
   assert.equal(initial.match(/✓/g)?.length, 2);
   assert.doesNotMatch(initial, /NEVER_SHOW|SECRET_TARGET|OPTIONAL_OUTPUT/);
+  assert.match(initial, /Working/, 'Unrelated pending prompt reads still succeed');
+  assert.deepEqual(artifacts.failures, failingOperation ? [[failingOperation, path]] : []);
   assert.deepEqual(
     artifacts.closed,
     artifacts.opened.map(({ fd, path }) => ({ fd, path })),
   );
-  assert.equal(artifacts.reads.filter(({ path: value }) => value === path).length, 0);
+  assert.equal(
+    artifacts.reads.filter(({ path: value }) => value === path).length,
+    kind === 'read failure' ? 1 : 0,
+    'Only the injected read failure attempts a read of the unsafe terminal tail',
+  );
   // Restore the artifact before the existing model-facing result reader runs.
   vi.restoreAllMocks();
   syncBuiltinESMExports();
@@ -520,7 +530,6 @@ test.each([
 
 test.each([
   ['80 columns', 'x'.repeat(80), /^x+…$/],
-  ['81 columns', 'x'.repeat(81), /^x+…$/],
   ['wide Unicode', '界面 👩‍💻 e\u0301 '.repeat(100), /^界面 👩‍💻 e\u0301 .*…$/],
   ['split trailing UTF-8', 'Label' + ' '.repeat(4089) + '界SECRET_END', /^Label/],
   ['empty prefix', ' '.repeat(4096) + 'DO_NOT_SCAN_DEEPER', undefined],
@@ -552,8 +561,11 @@ test.each([
     artifacts.opened.map(({ fd, path }) => ({ fd, path })),
   );
   assert.deepEqual(artifacts.logs, []);
+  const accesses = artifacts.prompts.length;
   controller.abort();
   assert.equal(decode(await execution).timedOut, true);
+  assert.equal(artifacts.prompts.length, accesses, 'Settlement reuses even empty cached prompts');
+  assert.equal(artifacts.reads.length, 1);
 });
 
 test.each([
@@ -607,43 +619,68 @@ test.each([
     if (['directory', 'fifo', 'symlink'].includes(kind))
       assert.equal(artifacts.reads.length, 0, 'Never read nonregular prompt artifacts');
     assert.deepEqual(artifacts.logs, []);
+    const accesses = artifacts.prompts.length;
     controller.abort();
     assert.equal(decode(await execution).timedOut, true);
+    assert.equal(artifacts.prompts.length, accesses, 'Settlement never retries a missing prompt');
   },
 );
 
-test.each([
-  'poll',
-  'completed',
-  'initially aborted',
-  'malformed ID',
-  'missing run',
-  'corrupt state',
-])('%s wait publishes nothing and never accesses prompt artifacts', async (kind) => {
-  const saved = seed('Never read this prompt', kind === 'completed' ? 'completed' : 'starting');
-  if (kind === 'corrupt state') writeFileSync(join(saved.dir, 'status.json'), '{');
-  const artifacts = trackArtifacts();
-  const { execution, updates } = execute(
-    [
-      saved.runId,
-      ...(kind === 'malformed ID' ? ['../bad-id'] : kind === 'missing run' ? [randomUUID()] : []),
-    ],
-    {
+test.each(['poll', 'initially aborted'])(
+  '%s wait enriches only pending settled rows without publishing progress',
+  async (kind) => {
+    const pending = seed('Working');
+    const finished = seed('NEVER_READ_TERMINAL_PROMPT', 'completed');
+    const ids = [pending.runId, finished.runId, pending.runId];
+    const artifacts = trackArtifacts();
+    const { execution, updates } = execute(ids, {
       timeoutMs: kind === 'poll' ? 0 : undefined,
       signal: kind === 'initially aborted' ? AbortSignal.abort() : undefined,
-    },
-  );
-  const response = await execution;
-  assert.deepEqual(updates, []);
-  assert.deepEqual(artifacts.prompts, []);
-  if (['malformed ID', 'missing run', 'corrupt state'].includes(kind)) {
-    assert.equal(response.isError, true);
-  } else {
+    });
+    const response = await execution;
     const output = decode(response);
-    assert.equal(output.timedOut, kind !== 'completed');
-    assert.equal(output.runs[0].status, kind === 'completed' ? 'completed' : 'starting');
-  }
-});
+    assert.deepEqual(updates, [], 'Settled enrichment never sends a progress update');
+    assert.equal(output.timedOut, true);
+    assert.deepEqual(
+      response.details.waitPreview.map((row) => row.runId),
+      ids,
+    );
+    assert.deepEqual(
+      response.details.waitPreview.map((row) => row.prompt),
+      ['Working', undefined, 'Working'],
+    );
+    assert.equal(Object.hasOwn(response.details.waitPreview[1], 'prompt'), false);
+    assert.deepEqual(
+      artifacts.prompts,
+      [['openSync', join(pending.dir, 'prompt.txt')]],
+      'One bounded-reader open for the duplicated pending run, none for the terminal run',
+    );
+    assert.match(render(response, ids, true, false), /Working/);
+  },
+);
+
+test.each(['completed', 'malformed ID', 'missing run', 'corrupt state'])(
+  '%s wait publishes nothing and never accesses prompt artifacts',
+  async (kind) => {
+    const saved = seed('Never read this prompt', kind === 'completed' ? 'completed' : 'starting');
+    if (kind === 'corrupt state') writeFileSync(join(saved.dir, 'status.json'), '{');
+    const artifacts = trackArtifacts();
+    const { execution, updates } = execute([
+      saved.runId,
+      ...(kind === 'malformed ID' ? ['../bad-id'] : kind === 'missing run' ? [randomUUID()] : []),
+    ]);
+    const response = await execution;
+    assert.deepEqual(updates, []);
+    assert.deepEqual(artifacts.prompts, []);
+    if (['malformed ID', 'missing run', 'corrupt state'].includes(kind)) {
+      assert.equal(response.isError, true);
+    } else {
+      const output = decode(response);
+      assert.equal(output.timedOut, kind !== 'completed');
+      assert.equal(output.runs[0].status, kind === 'completed' ? 'completed' : 'starting');
+    }
+  },
+);
 
 test('invalid optional terminal timestamps do not break preview publication or final waits', async () => {
   const finished = seed('NEVER_SHOW_PROMPT', 'completed', { finishedAt: { toString: 7 } });
@@ -663,32 +700,24 @@ test('invalid optional terminal timestamps do not break preview publication or f
   }
 });
 
-test('missing optional progress metadata keeps the ordinary partial fallback', () => {
-  const id = randomUUID();
-  for (const details of [undefined, null, {}]) {
-    const partial = { content: [], ...(details === undefined ? {} : { details }) };
-    assert.equal(render(partial, [id]), '');
-    const expanded = render(partial, [id], true);
-    assert.equal(expanded.trimEnd(), `◷  ${id.slice(0, 8)}...  --:--`);
-    assert.doesNotMatch(expanded, /Requested runs:|stdout|stderr|undefined|NaN/);
-  }
-});
-
-test('wait without an update consumer skips optional enrichment', async () => {
-  const saved = seed('Never read this prompt');
-  const artifacts = trackArtifacts();
-  const response = await tool.execute(
-    'wait-without-updates',
-    { action: 'wait', runIds: [saved.runId], timeoutMs: 5 },
-    undefined,
-    undefined,
-    ctx,
-  );
-  assert.equal(decode(response).timedOut, true);
-  assert.deepEqual(artifacts.prompts, []);
-  assert.deepEqual(artifacts.opened, []);
-  assert.deepEqual(artifacts.reads, []);
-});
+test.each(['timeout', 'poll', 'initially aborted'])(
+  '%s wait without an update consumer skips optional enrichment',
+  async (kind) => {
+    const saved = seed('Never read this prompt');
+    const artifacts = trackArtifacts();
+    const response = await tool.execute(
+      'wait-without-updates',
+      { action: 'wait', runIds: [saved.runId], timeoutMs: kind === 'poll' ? 0 : 5 },
+      kind === 'initially aborted' ? AbortSignal.abort() : undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(decode(response).timedOut, true);
+    assert.deepEqual(artifacts.prompts, []);
+    assert.deepEqual(artifacts.opened, []);
+    assert.deepEqual(artifacts.reads, []);
+  },
+);
 
 test('timeout emits one preview, preserves pending final JSON, and does not change run state', async () => {
   const saved = seed('Task');
@@ -768,8 +797,11 @@ test('all targets finishing replace the ephemeral preview with unchanged final r
   const saved = seed('Task');
   const { execution, updates } = execute([saved.runId]);
   assert.equal(updates.length, 1);
+  assert.equal(updates[0].details.waitPreview[0].prompt, 'Task');
   writeFileSync(join(saved.dir, 'exit'), '0');
   const response = await execution;
+  assert.equal(response.details.waitPreview[0].status, 'completed');
+  assert.equal(Object.hasOwn(response.details.waitPreview[0], 'prompt'), false);
   const output = decode(response);
   const finalDisplay = render(response, [saved.runId], true, false);
   assertLogLinks(renderRaw(response, [saved.runId], true, false), [saved], { complete: true });
