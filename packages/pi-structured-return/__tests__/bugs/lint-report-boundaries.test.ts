@@ -50,7 +50,9 @@ describe('R033 XML completeness and R099-R100 Checkstyle artifacts', () => {
     '<testsuite tests="1"><testcase name="pass"/>',
     '<testsuite tests="1"><testcase name="pass"/></testsuites>',
   ])('does not declare incomplete or mismatched JUnit clean: %s', async (xml) => {
-    await expect(nativeParse('junit-xml', context('', '', [xml]))).rejects.toThrow();
+    const result = await nativeParse('junit-xml', context('', '', [xml]));
+    expect(result.status).toBe('error');
+    expect(result.summary).toContain('malformed XML report');
   });
 
   it.each(['missing', 'blank', 'wrong-root'])('R099 rejects a %s report', async (kind) => {

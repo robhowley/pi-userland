@@ -207,7 +207,7 @@ it('cancels a running process group and preserves partial logs', async () => {
   abort.abort();
   const result = await running;
   expect(result.cancelled).toBe(true);
-  expect(result.exitCode).toBe(130);
+  expect(result).toMatchObject({ exitCode: 137, terminationSignal: 9 });
   expect(fs.readFileSync(result.logPath, 'utf8')).toContain('started');
   const stopped = fs.readFileSync(heartbeat, 'utf8');
   await new Promise((resolve) => setTimeout(resolve, 60));
@@ -247,7 +247,7 @@ it('cancels when the parent control pipe closes', async () => {
     }) + '\n',
   );
   await completed;
-  expect(messages.at(-1)).toMatchObject({ cancelled: true, exitCode: 130 });
+  expect(messages.at(-1)).toMatchObject({ cancelled: true, exitCode: 143, terminationSignal: 15 });
 }, 5000);
 
 it('rejects cancellation before launch without starting the command', async () => {

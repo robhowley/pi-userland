@@ -11,6 +11,9 @@ export type ParsedFailure = {
 export type ParsedResult = {
   tool: string;
   exitCode: number;
+  terminationSignal?: number | null;
+  cancelled?: boolean;
+  reportPaths?: string[];
   status: 'pass' | 'fail' | 'error';
   summary: string;
   cwd?: string;

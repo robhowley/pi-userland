@@ -39,12 +39,15 @@ export default function structuredReturn(pi: ExtensionAPI) {
       const runDir = ensureRunDir(cwd);
       const runId = randomUUID();
       const argv = shellSplit(args.command);
+      const before = snapshotArtifacts(args.artifactPaths ?? [], cwd);
       const {
         exitCode,
+        terminationSignal,
         cancelled: captureCancelled,
         ...logs
       } = await runNative(args.command, cwd, runDir, runId, signal);
       let parserId = 'unknown';
+      let reportPaths = (args.artifactPaths ?? []).map((file) => path.resolve(cwd, file));
       let result: ParsedResult = {
         tool: parserId,
         status: 'error',
@@ -55,28 +58,46 @@ export default function structuredReturn(pi: ExtensionAPI) {
       };
       if (!captureCancelled && !signal?.aborted) {
         try {
+          const parser = resolveParser({ parseAs: args.parseAs, argv });
+          parserId = parser.id;
+          const consumesArtifacts = parser.id === 'junit-xml' || parser.id === 'checkstyle-xml';
           const artifactPaths = expandArtifactPaths(args.artifactPaths ?? [], cwd);
+          reportPaths = artifactPaths;
+          const stale = consumesArtifacts
+            ? artifactPaths.filter((file) => {
+                const previous = before.get(file);
+                return previous !== undefined && previous === artifactStamp(file);
+              })
+            : [];
+          const freshPaths = artifactPaths.filter((file) => !stale.includes(file));
           const runCtx: RunContext = {
             command: args.command,
             argv,
             cwd,
-            artifactPaths,
+            artifactPaths: freshPaths,
             signal,
             ...logs,
           };
-          const parser = resolveParser({ parseAs: args.parseAs, argv });
-          parserId = parser.id;
           if (!signal?.aborted) {
             // Successful fallback output is summary-only. Do not read and transmit a
             // potentially enormous tail just to discard it in formatResult.
-            const parsed =
-              parser === tailFallback && exitCode === 0
-                ? {
-                    tool: 'unknown',
-                    status: 'pass' as const,
-                    summary: 'command completed; no parser matched',
-                  }
-                : await parser.parse(runCtx);
+            let parsed =
+              consumesArtifacts && artifactPaths.length > 0 && freshPaths.length === 0
+                ? { tool: parser.id, status: 'error' as const, summary: 'no fresh reports' }
+                : parser === tailFallback && exitCode === 0
+                  ? {
+                      tool: 'unknown',
+                      status: 'pass' as const,
+                      summary: 'command completed; no parser matched',
+                    }
+                  : await parser.parse(runCtx);
+            if (stale.length > 0) {
+              parsed = {
+                ...parsed,
+                status: 'error',
+                summary: `${parsed.summary}; report freshness unverified; stale reports (unchanged since before command): ${stale.map((file) => JSON.stringify(file)).join(', ')}`,
+              };
+            }
             result = finalizeResult(parsed, exitCode, logs.logPath, cwd);
           }
         } catch (error) {
@@ -100,6 +121,9 @@ export default function structuredReturn(pi: ExtensionAPI) {
           logPath: logs.logPath,
         };
       }
+      result.terminationSignal = terminationSignal;
+      result.cancelled = cancelled;
+      result.reportPaths = reportPaths;
       const resultText = formatResult(result);
 
       return {
@@ -111,6 +135,8 @@ export default function structuredReturn(pi: ExtensionAPI) {
           ...logs,
           parser: parserId,
           cancelled,
+          terminationSignal,
+          reportPaths: result.reportPaths,
         },
       };
     },
@@ -128,6 +154,12 @@ export function formatResult(result: ParsedResult): string {
   const lines: string[] = [];
   if (result.cwd) lines.push(`cwd: ${result.cwd}`);
   lines.push(result.summary);
+  if (result.cancelled && result.summary !== 'command cancelled') lines.push('command cancelled');
+  if (result.terminationSignal !== undefined && result.terminationSignal !== null)
+    lines.push(`command terminated by signal ${result.terminationSignal}`);
+  if (result.exitCode !== 0 || result.status !== 'pass' || result.cancelled) {
+    lines.push(`exit: ${result.exitCode}`);
+  }
   for (const f of result.failures ?? []) {
     const location = [f.file, f.line, f.column].filter(Boolean).join(':');
     const severity = f.severity ? `  [${f.severity}]` : '';
@@ -136,13 +168,15 @@ export function formatResult(result: ParsedResult): string {
     lines.push(`  ${location}  ${msgLines[0]}${severity}${rule}`);
     for (const extra of msgLines.slice(1)) lines.push(`    ${extra}`);
   }
-  // If the parser detected failures but couldn't extract details, surface the
-  // log path and raw tail so the model has a path forward instead of a dead end.
+  // Reports can contain evidence that was never printed to the console.
+  for (const file of result.reportPaths ?? []) lines.push(`report: ${JSON.stringify(file)}`);
+  if (result.status !== 'pass' || result.exitCode !== 0 || result.cancelled) {
+    if (result.logPath) lines.push(`log: ${result.logPath}`);
+  }
   if (
     (result.status === 'fail' || result.status === 'error') &&
     (result.failures ?? []).length === 0
   ) {
-    if (result.logPath) lines.push(`log: ${result.logPath}`);
     if (result.rawTail) lines.push(result.rawTail);
   } else if (result.tool === 'dbt' && result.rawTail) {
     // DBT returns compiled SQL (and test diffs) here even when diagnostics exist.
@@ -151,13 +185,39 @@ export function formatResult(result: ParsedResult): string {
   return lines.join('\n');
 }
 
+// Metadata detects unchanged reports and identical rewrites with observable
+// metadata changes. It cannot prove who wrote a shared report path.
+function artifactStamp(file: string): string | undefined {
+  try {
+    const stat = fs.statSync(file, { bigint: true });
+    if (!stat.isFile()) return undefined;
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  } catch {
+    return undefined;
+  }
+}
+
+function snapshotArtifacts(raw: string[], cwd: string): Map<string, string | undefined> {
+  return new Map(expandArtifactPaths(raw, cwd).map((file) => [file, artifactStamp(file)]));
+}
+
 /** Resolve and glob-expand artifact paths. Patterns that match nothing are kept as-is (parser handles missing files). */
 export function expandArtifactPaths(raw: string[], cwd: string): string[] {
   return [
     ...new Set(
       raw.flatMap((p) => {
         const resolved = path.isAbsolute(p) ? p : path.join(cwd, p);
-        const expanded = globSync(resolved);
+        // Existing directories are literal, even when their names contain glob
+        // punctuation. Expand only the suffix that can contain a pattern.
+        let base = path.dirname(resolved);
+        let pattern = path.basename(resolved);
+        while (!fs.existsSync(base) && path.dirname(base) !== base) {
+          pattern = path.join(path.basename(base), pattern);
+          base = path.dirname(base);
+        }
+        const expanded = fs.existsSync(resolved)
+          ? [resolved]
+          : globSync(pattern, { cwd: base, absolute: true });
         return expanded.length > 0 ? expanded.sort() : [resolved];
       }),
     ),

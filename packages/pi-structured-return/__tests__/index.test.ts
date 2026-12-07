@@ -222,7 +222,7 @@ describe("formatResult safety net", () => {
     expect(result).toContain("expected 99, got 12");
   });
 
-  it("does not surface log path when failures have details", () => {
+  it("surfaces log path even when failures have details", () => {
     const result = formatResult({
       tool: "ava",
       exitCode: 1,
@@ -231,6 +231,6 @@ describe("formatResult safety net", () => {
       failures: [{ id: "test1", file: "test.js", line: 5, message: "boom" }],
       logPath: "/tmp/ava-run.log",
     });
-    expect(result).not.toContain("log:");
+    expect(result).toContain("log: /tmp/ava-run.log");
   });
 });

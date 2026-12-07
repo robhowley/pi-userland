@@ -1,6 +1,6 @@
 use super::json_support::{num_string, num_value, number_text, optional_string};
-use super::xml_support::{parse_xml, Node};
-use crate::common::{basename, read_file, relative, result, Context};
+use super::xml_support::{read_report, Node};
+use crate::common::{basename, relative, result, Context};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::LazyLock;
@@ -205,10 +205,12 @@ fn decode_entities(s: &str) -> String {
         .into_owned()
 }
 fn process_suite(suite: &Node, ctx: &Context, failures: &mut Vec<Value>) -> Result<(), String> {
-    for tc in suite.children_named("testcase") {
-        let Some(problem) = tc.child("failure").or_else(|| tc.child("error")) else {
-            continue;
-        };
+    for (tc, problem) in suite.children_named("testcase").flat_map(|tc| {
+        tc.children
+            .iter()
+            .filter(|problem| matches!(problem.name.as_str(), "failure" | "error"))
+            .map(move |problem| (tc, problem))
+    }) {
         // Element presence marks failure independently of its textual content.
         let empty_problem = problem.body().is_empty();
         let body = (!empty_problem).then(|| problem.body());
@@ -356,6 +358,73 @@ fn suite_counts(suite: &Node) -> [f64; 4] {
     counts
 }
 
+// Return a lower bound and whether the represented total is complete.
+// Failure and error outcomes can overlap on one test, so count them separately.
+fn represented_outcome(node: &Node, name: &str) -> (f64, bool) {
+    let mut known = node.direct_cases.tests > 0;
+    let mut complete = true;
+    let mut total = match name {
+        "failures" => node.direct_cases.failures,
+        "errors" => node.direct_cases.errors,
+        "skipped" => node.direct_cases.skipped,
+        _ => unreachable!(),
+    } as f64;
+    for child in node.children_named("testsuite") {
+        let (count, comparable) = count_attr(child, name)
+            .map(|count| (count, true))
+            .unwrap_or_else(|| represented_outcome(child, name));
+        total += count;
+        known = true;
+        complete &= comparable;
+    }
+    (total, known && complete)
+}
+
+fn check_counts(node: &Node, source: &str, issues: &mut Vec<String>) -> bool {
+    let mut ambiguous = node
+        .children_named("testcase")
+        .any(|case| case.child("failure").is_some() && case.child("error").is_some());
+    for child in node.children_named("testsuite") {
+        ambiguous |= check_counts(child, source, issues);
+    }
+    for name in ["tests", "failures", "errors", "skipped"] {
+        if node.attr(name).is_some() && count_attr(node, name).is_none() {
+            issues.push(format!("invalid {name} count in report {source:?}"));
+        }
+    }
+    for name in ["failures", "errors", "skipped"] {
+        if let Some(declared) = count_attr(node, name) {
+            let (represented, complete) = represented_outcome(node, name);
+            if declared < represented || (complete && declared > represented) {
+                issues.push(format!(
+                    "partial report {source:?}: declared {} {name}, represented {} {name}",
+                    num_string(declared),
+                    num_string(represented)
+                ));
+            }
+        }
+    }
+    // Compare testcase counts only, never problem elements against test totals.
+    // Aggregate-only reports are valid and do not promise testcase records.
+    let represented = node.direct_cases.tests as f64
+        + node
+            .children_named("testsuite")
+            .map(|child| suite_counts(child)[0])
+            .sum::<f64>();
+    if represented > 0.0 {
+        if let Some(declared) = count_attr(node, "tests") {
+            if declared > represented {
+                issues.push(format!("partial report {source:?}: declared {} tests, represented {} testcases/aggregate tests", num_string(declared), num_string(represented)));
+            } else if declared < represented {
+                // Pytest can emit separate call/teardown records for one test.
+                // Extra records do not prove missing tests or distinct failures.
+                ambiguous = true;
+            }
+        }
+    }
+    ambiguous
+}
+
 pub fn parse(ctx: &Context) -> Result<Value, String> {
     let sources: Vec<&str> = if ctx.artifact_paths.is_empty() {
         vec![&ctx.stdout_path]
@@ -364,14 +433,34 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     };
     let mut tests = 0.0;
     let mut failed = 0.0;
+    let mut errors = 0.0;
     let mut skipped = 0.0;
     let mut failures = Vec::new();
+    let mut issues = Vec::new();
+    let mut valid_reports = 0;
+    let mut ambiguous = false;
     for source in sources {
-        let xml = read_file(source)?;
-        if xml.trim().is_empty() {
+        let (doc, error) = match read_report(source) {
+            Ok(report) => report,
+            Err(error) => {
+                issues.push(error);
+                continue;
+            }
+        };
+        if let Some(error) = error {
+            issues.push(error);
+        }
+        if doc.children.len() != 1
+            || !doc.text.trim().is_empty()
+            || !matches!(doc.children[0].name.as_str(), "testsuite" | "testsuites")
+        {
+            issues.push(format!(
+                "wrong-format JUnit report {source:?}: expected testsuite or testsuites root"
+            ));
             continue;
         }
-        let doc = parse_xml(&xml)?;
+        valid_reports += 1;
+        ambiguous |= check_counts(&doc.children[0], source, &mut issues);
         let suites: Vec<&Node> = match doc.child("testsuites") {
             Some(root) if root.children_named("testsuite").next().is_some() => {
                 root.children_named("testsuite").collect()
@@ -399,30 +488,59 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 }
             }
         }
+        if counts[3] > counts[0] {
+            issues.push(format!(
+                "partial report {source:?}: skipped tests exceed total tests"
+            ));
+        }
         tests += counts[0];
-        failed += counts[1] + counts[2];
+        failed += counts[1];
+        errors += counts[2];
         skipped += counts[3];
         for suite in suites {
             process_suite(suite, ctx, &mut failures)?;
         }
     }
-    let summary = if failed > 0.0 {
+    let problems = failed + errors;
+    let summary = if !issues.is_empty() || ambiguous || problems + skipped > tests {
+        format!(
+            "reported: {} tests, {} failures, {} errors, {} skipped",
+            num_string(tests),
+            num_string(failed),
+            num_string(errors),
+            num_string(skipped)
+        )
+    } else if problems > 0.0 {
         format!(
             "{} failed, {} passed",
-            num_string(failed),
-            num_string(tests - failed - skipped)
+            num_string(problems),
+            num_string(tests - problems - skipped)
         )
     } else {
-        format!("{} passed", num_string(tests - failed - skipped))
+        format!("{} passed", num_string(tests - skipped))
     };
-    let summary = if skipped > 0.0 {
+    let summary = if skipped > 0.0 && issues.is_empty() && !ambiguous && problems + skipped <= tests
+    {
         format!("{summary}, {} skipped", num_string(skipped))
     } else {
         summary
     };
+    let summary = if issues.is_empty() {
+        summary
+    } else if valid_reports == 0 {
+        issues.join("; ")
+    } else {
+        format!("partial report results; {summary}; {}", issues.join("; "))
+    };
     Ok(result(
         "junit",
-        if failed > 0.0 { "fail" } else { "pass" },
+        if !issues.is_empty() {
+            "error"
+        } else if problems > 0.0 || !failures.is_empty() {
+            "fail"
+        } else {
+            "pass"
+        },
         summary,
         failures,
         ctx,

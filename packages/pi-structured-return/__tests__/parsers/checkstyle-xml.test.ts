@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import parser from '../../extensions/structured-return/parsers/checkstyle-xml';
+import { nativeParse } from '../native-parity-helper';
 import type { ParserModule, RunContext } from '../../extensions/structured-return/types';
 
 describe('checkstyle-xml parser', () => {
@@ -111,10 +112,11 @@ describe('checkstyle-xml parser', () => {
     const fixturePath = writeTempXml('not valid xml < broken');
     ctx.artifactPaths = [fixturePath];
 
-    const result = await parser.parse(ctx);
+    const result = await nativeParse('checkstyle-xml', ctx);
 
     expect(result.status).toBe('error');
-    expect(result.summary).toBe('failed to parse checkstyle XML output');
+    expect(result.summary).toContain('failed to parse checkstyle XML output');
+    expect(result.summary).toContain('malformed XML report');
     expect(result.failures).toHaveLength(0);
 
     cleanupTemp(fixturePath);

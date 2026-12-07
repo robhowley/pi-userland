@@ -68,7 +68,7 @@ it('R006 preserves partial capture logs when cancelled before parsing', async ()
     await waitForFile(marker);
     controller.abort();
     const result = await running;
-    expect(result.details).toMatchObject({ exitCode: 130, cancelled: true, parser: 'unknown' });
+    expect(result.details).toMatchObject({ exitCode: 143, terminationSignal: 15, cancelled: true, parser: 'unknown' });
     expect(result.content[0].text).toContain('command cancelled');
     expectLogs(result, 'partial');
   } finally {
