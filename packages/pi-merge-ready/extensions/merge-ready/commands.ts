@@ -1,5 +1,6 @@
+import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { MergeReadyAutoContext } from './auto-repair.js';
-import { BADGE_ICON_BY_ID } from './badge-icon.js';
+import { formatMergeReadyStatusLines, showMergeReadyStackPopup } from './stack-ui.js';
 import {
   createMergeReadyUrlStatusReader,
   getMergeReadyStatus,
@@ -15,13 +16,7 @@ import { selectMergeReadyBadgeId } from './status.js';
 import { MERGE_READY_PULL_REQUEST_URL_EXAMPLE } from './target.js';
 import type { MergeReadyExec, MergeReadyExecOptions, MergeReadyExecResult } from './git.js';
 import { getErrorMessage } from './internal.js';
-import type {
-  MergeReadyBadgeId,
-  MergeReadyOpenItemDetail,
-  MergeReadyPullRequest,
-  MergeReadyStatus,
-  MergeReadyTarget,
-} from './types.js';
+import type { MergeReadyBadgeId, MergeReadyStatus } from './types.js';
 
 export const MERGE_READY_COMMAND_NAME = 'merge-ready';
 export const MERGE_READY_COMMAND_TIMEOUT_MS = 20_000;
@@ -43,6 +38,7 @@ export type MergeReadyCommandContext = MergeReadyAutoContext & {
   ui: {
     notify: (message: string, type?: MergeReadyCommandNotificationLevel) => void;
     setStatus?: (key: string, status?: string) => void;
+    custom?: ExtensionContext['ui']['custom'];
     theme?: {
       fg: (color: string, text: string) => string;
     };
@@ -63,6 +59,7 @@ export type MergeReadyCommandRegistration = {
 };
 
 export type MergeReadyCommandAPI = {
+  on?: (event: 'session_shutdown', handler: () => void) => void;
   registerCommand: (name: string, options: MergeReadyCommandRegistration) => void;
   exec: (
     command: string,
@@ -72,12 +69,13 @@ export type MergeReadyCommandAPI = {
 };
 
 const AUTO_SUBCOMMAND = 'auto';
+const STACK_SUBCOMMAND = 'stack';
 const JSON_FLAG = '--json';
 const URL_FLAG = '--url';
 
 export const MERGE_READY_COMMAND_STATUS_USAGE = `Usage: /${MERGE_READY_COMMAND_NAME} [${URL_FLAG} <${MERGE_READY_PULL_REQUEST_URL_EXAMPLE}>] [${JSON_FLAG}]`;
 export const MERGE_READY_COMMAND_AUTO_USAGE = `Usage: /${MERGE_READY_COMMAND_NAME} auto`;
-export const MERGE_READY_COMMAND_USAGE = `${MERGE_READY_COMMAND_STATUS_USAGE}\n${MERGE_READY_COMMAND_AUTO_USAGE}`;
+export const MERGE_READY_COMMAND_USAGE = `${MERGE_READY_COMMAND_STATUS_USAGE}\n${MERGE_READY_COMMAND_AUTO_USAGE}\nUsage: /${MERGE_READY_COMMAND_NAME} stack`;
 
 const BADGE_LEVEL_BY_ID = {
   draft: 'warning',
@@ -105,6 +103,13 @@ export function registerMergeReadyCommand(
   pi: MergeReadyCommandAPI,
   dependencies: MergeReadyCommandDependencies = {},
 ): void {
+  let activePopup: AbortController | undefined;
+  pi.on?.('session_shutdown', () => {
+    const previous = activePopup;
+    activePopup = undefined;
+    previous?.abort();
+  });
+
   pi.registerCommand(MERGE_READY_COMMAND_NAME, {
     description:
       'Show merge readiness for the current pull request or an explicit pull request URL',
@@ -113,6 +118,47 @@ export function registerMergeReadyCommand(
       const parsedArgs = parseMergeReadyCommandArgs(args);
       if (!parsedArgs.ok) {
         ctx.ui.notify(parsedArgs.message, 'error');
+        return;
+      }
+
+      if (parsedArgs.mode === 'stack') {
+        if (
+          (ctx.mode !== undefined && ctx.mode !== 'tui') ||
+          (ctx.mode === undefined ? ctx.hasUI !== true : ctx.hasUI === false) ||
+          !ctx.ui.custom
+        ) {
+          ctx.ui.notify(
+            'The stack view requires interactive Pi. Use /merge-ready or /merge-ready --url <PR URL> for a single PR.',
+            'warning',
+          );
+          return;
+        }
+
+        const previous = activePopup;
+        const controller = new AbortController();
+        activePopup = controller;
+        previous?.abort();
+        try {
+          if (controller.signal.aborted) return;
+          const result = await showMergeReadyStackPopup({
+            ui: { custom: ctx.ui.custom.bind(ctx.ui) },
+            exec: createCommandExec(pi, ctx),
+            cwd: ctx.cwd,
+            getStatus: dependencies.getStatus ?? getMergeReadyStatus,
+            createUrlStatusReader:
+              dependencies.createUrlStatusReader ?? createMergeReadyUrlStatusReader,
+            controller,
+          });
+          if (result === 'unavailable' && activePopup === controller) {
+            ctx.ui.notify(
+              'The stack view requires interactive Pi. Use /merge-ready or /merge-ready --url <PR URL> for a single PR.',
+              'warning',
+            );
+          }
+        } finally {
+          controller.abort();
+          if (activePopup === controller) activePopup = undefined;
+        }
         return;
       }
 
@@ -184,37 +230,14 @@ export function renderMergeReadyStatus(status: MergeReadyStatus): {
   level: MergeReadyCommandNotificationLevel;
 } {
   const badgeId = selectMergeReadyBadgeId(status);
-  const lines = [
-    `${BADGE_ICON_BY_ID[badgeId]} ${status.summary}`,
-    `Target: ${formatTarget(status.target)}`,
-  ];
-
-  if (status.pr) {
-    lines.push(formatPullRequestIdentity(status.pr));
-  }
-
-  lines.push(`State: ${status.state}`);
-
-  if (status.openItems.length === 0) {
-    lines.push('Open items: none');
-  } else {
-    lines.push('Open items:');
-    for (const openItem of status.openItems) {
-      lines.push(`- ${openItem.summary}`);
-      for (const detail of openItem.details ?? []) {
-        lines.push(`  - ${formatOpenItemDetail(detail)}`);
-      }
-    }
-  }
-
   return {
-    message: lines.join('\n'),
+    message: formatMergeReadyStatusLines(status).join('\n'),
     level: BADGE_LEVEL_BY_ID[badgeId],
   };
 }
 
 function getMergeReadyCommandArgumentCompletions(prefix: string) {
-  return [AUTO_SUBCOMMAND, URL_FLAG, JSON_FLAG]
+  return [AUTO_SUBCOMMAND, STACK_SUBCOMMAND, URL_FLAG, JSON_FLAG]
     .filter((flag) => flag.startsWith(prefix))
     .map((flag) => ({ value: flag, label: flag }));
 }
@@ -227,6 +250,7 @@ export type MergeReadyParsedCommandArgs =
       url?: string;
     }
   | { ok: true; mode: 'auto' }
+  | { ok: true; mode: 'stack' }
   | {
       ok: false;
       message: string;
@@ -239,6 +263,10 @@ export function parseMergeReadyCommandArgs(args: string): MergeReadyParsedComman
     .filter((token) => token.length > 0);
 
   if (tokens.length === 1 && tokens[0] === AUTO_SUBCOMMAND) return { ok: true, mode: 'auto' };
+  if (tokens.length === 1 && tokens[0] === STACK_SUBCOMMAND) return { ok: true, mode: 'stack' };
+  if (tokens.includes(STACK_SUBCOMMAND)) {
+    return createCommandUsageError('stack accepts no flags or operands');
+  }
 
   return parseMergeReadyStatusCommandArgs(tokens);
 }
@@ -314,57 +342,4 @@ function createCommandExec(
 
     return pi.exec(command, args, execOptions);
   };
-}
-
-function formatOpenItemDetail(detail: MergeReadyOpenItemDetail): string {
-  let formatted = detail.label;
-
-  if (detail.status) {
-    formatted = `${formatted} ${formatOpenItemDetailStatus(detail.status)}`;
-  }
-
-  if (detail.url) {
-    formatted = `${formatted} — ${detail.url}`;
-  }
-
-  return formatted;
-}
-
-function formatOpenItemDetailStatus(
-  status: NonNullable<MergeReadyOpenItemDetail['status']>,
-): string {
-  if (status === 'failing') {
-    return '❌';
-  }
-
-  if (status === 'running') {
-    return '⏳';
-  }
-
-  if (status === 'missing') {
-    return '📭';
-  }
-
-  return '❔';
-}
-
-function formatTarget(target: MergeReadyTarget): string {
-  if (target.mode === 'url') {
-    return target.url;
-  }
-
-  const branch = target.branch ? `current branch ${target.branch}` : 'current branch';
-  if (target.owner && target.repo) {
-    return `${branch} (${target.owner}/${target.repo})`;
-  }
-
-  return branch;
-}
-
-function formatPullRequestIdentity(pr: MergeReadyPullRequest): string {
-  if (pr.title) {
-    return `PR: #${String(pr.number)} — ${pr.title}`;
-  }
-
-  return `PR: #${String(pr.number)}`;
 }

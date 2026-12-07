@@ -16,12 +16,13 @@ The built-in GitHub provider requires `git` and an authenticated GitHub CLI (`gh
 
 ## Quick start
 
-| Goal                           | Command                                                           |
-| ------------------------------ | ----------------------------------------------------------------- |
-| Check the current branch PR    | `/merge-ready`                                                    |
-| Toggle auto-repair             | `/merge-ready auto`                                               |
-| Check another PR               | `/merge-ready --url https://github.com/OWNER/REPO/pull/64`        |
-| Return machine-readable status | `/merge-ready --url https://github.com/OWNER/REPO/pull/64 --json` |
+| Goal                              | Command                                                           |
+| --------------------------------- | ----------------------------------------------------------------- |
+| Check the current branch PR       | `/merge-ready`                                                    |
+| Toggle auto-repair                | `/merge-ready auto`                                               |
+| Check PRs in the current stack    | `/merge-ready stack`                                              |
+| Check another PR                  | `/merge-ready --url https://github.com/OWNER/REPO/pull/64`        |
+| Return machine-readable status    | `/merge-ready --url https://github.com/OWNER/REPO/pull/64 --json` |
 
 The command lists everything that needs action, waiting, or verification.
 
@@ -101,6 +102,14 @@ Open items:
 ```
 
 Full pull request URLs are accepted. GitHub URLs remain supported by default. Detail URLs support a returned blocker; they are not separate action items.
+
+See whether each PR in your current branch’s stack is ready to merge:
+
+```text
+/merge-ready stack
+```
+
+The TUI shows each unmerged PR’s status and blockers, from the bottom of the stack through your current PR.
 
 ## Keep a PR moving
 
