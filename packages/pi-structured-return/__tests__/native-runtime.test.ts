@@ -52,6 +52,56 @@ it('preserves exact stdout/stderr bytes, split UTF-8, combined ordering and exit
   expect(result.exitCode).toBe(7);
 });
 
+it('retains both complete live Node spec diagnostics from the published three-test fixture', async () => {
+  const cwd = temporary();
+  fs.copyFileSync(
+    new URL('../benchmarks/test-runners/node-test/test_math.mjs', import.meta.url),
+    path.join(cwd, 'test_math.mjs'),
+  );
+  const command = `${quote(process.execPath)} --test --test-reporter=spec test_math.mjs`;
+  const result = await tool().execute(
+    'guidance-node',
+    { command, parseAs: 'node-test-text' },
+    undefined,
+    undefined,
+    context(cwd),
+  );
+  expect(result.details).toMatchObject({
+    exitCode: 1,
+    parser: 'node-test-text',
+    cancelled: false,
+    terminationSignal: null,
+  });
+  const raw = fs.readFileSync(String(result.details.logPath), 'utf8');
+  expect(raw).toMatch(/ℹ tests 3\nℹ suites 1\nℹ pass 1\nℹ fail 2\n/);
+  // Compare each entire diagnostic body, including every frame and operand, to its
+  // own returned identity/location. Do not reduce this to substring assertions.
+  const failures = raw
+    .split('✖ failing tests:\n\n')[1]
+    .trimEnd()
+    .split(/\n\ntest at /);
+  expect(failures).toHaveLength(2);
+  const bodies = failures.map((block) => block.slice(block.indexOf('  AssertionError')));
+  expect(result.content[0].text).toBe(
+    [
+      `cwd: ${fs.realpathSync.native(cwd)}`,
+      '2 failed, 1 passed',
+      'exit: 1',
+      '  test: "multiplies two numbers correctly"',
+      '  test_math.mjs:9:3  message: detail lines 1-3  [ERR_ASSERTION]',
+      '    origin: test_math.mjs:10',
+      '  details:',
+      ...bodies[0].split('\n').map((line) => `    ${line}`),
+      '  test: "does not divide by zero"',
+      '  test_math.mjs:13:3  message: detail lines 1-3  [ERR_ASSERTION]',
+      '    origin: test_math.mjs:15',
+      '  details:',
+      ...bodies[1].split('\n').map((line) => `    ${line}`),
+      `log: ${result.details.logPath}`,
+    ].join('\n'),
+  );
+});
+
 it('preserves arbitrary non-UTF-8 log bytes', async () => {
   const cwd = temporary();
   const result = await runNative(

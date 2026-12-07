@@ -1,52 +1,6 @@
 # pi-structured-return
 
-A Rust-powered [Pi](https://pi.dev/) extension that cuts command-output tokens by up to 95% while preserving diagnostics and full logs. Adds the `structured_return` tool.
-
-A failing test run, before and after:
-
-**Raw pytest output (262 tokens):**
-
-```
-============================= test session starts ==============================
-platform darwin -- Python 3.14.2, pytest-9.0.2
-collecting ... collected 3 items
-
-test_math.py::test_adds_two_numbers_correctly PASSED                     [ 33%]
-test_math.py::test_multiplies_two_numbers_correctly FAILED               [ 66%]
-test_math.py::test_does_not_divide_by_zero FAILED                        [100%]
-
-=================================== FAILURES ===================================
-____________________ test_multiplies_two_numbers_correctly _____________________
-
-    def test_multiplies_two_numbers_correctly():
->       assert 3 * 4 == 99
-E       assert (3 * 4) == 99
-
-test_math.py:5: AssertionError
-_________________________ test_does_not_divide_by_zero _________________________
-
-    def test_does_not_divide_by_zero():
->       result = 1 / 0
-                 ^^^^^
-E       ZeroDivisionError: division by zero
-
-test_math.py:8: ZeroDivisionError
-=========================== short test summary info ============================
-FAILED test_math.py::test_multiplies_two_numbers_correctly
-FAILED test_math.py::test_does_not_divide_by_zero - ZeroDivisionError: ...
-========================= 2 failed, 1 passed in 0.01s ==========================
-```
-
-**Structured result returned to the model (56 tokens):**
-
-```
-pytest test_math.py --junitxml=.tmp/report.xml → cwd: project
-2 failed, 1 passed
-  test_math.py:5  assert (3 * 4) == 99
-  test_math.py:8  ZeroDivisionError: division by zero
-```
-
-262 → 56 tokens on a 3-test example. Real test suites are much larger — the reduction scales with them, saving thousands of tokens per run.
+A Rust-powered [Pi](https://pi.dev/) extension that runs commands, extracts supported diagnostics, and saves full logs. Adds the `structured_return` tool. Output size depends on the invocation and retained evidence, not just the tool name.
 
 ## Installation
 
@@ -56,143 +10,97 @@ pi install npm:@robhowley/pi-structured-return
 
 Supports macOS 11+ and Linux on x64/arm64. Windows is not supported.
 
-## Design
+For a noisy run, preserve the project's command and scope and select its output format:
 
-`structured_return` is a separate tool, not a wrapper around `bash`. It doesn't intercept `bash` calls or silently rewrite commands. The agent chooses which tool to use, with the skill guiding it toward `structured_return` when compact output helps. This follows Pi's approach: build on, don't obfuscate, existing primitives to extend the harness.
+```js
+structured_return({
+  command: 'node --test --test-reporter=spec test_math.mjs',
+  cwd: '/absolute/project',
+  parseAs: 'node-test-text',
+});
+```
+
+Use `bash` instead when native output is already short. This small Node example is **not** a size win; see the measured comparison below.
+
+## Choose by invocation
+
+- **Node 24.22.3:** `node --test --test-reporter=spec <args>` works with `node-test-text`. The checked-in three-test fixture retains both failed identities, test/origin locations, assertion operands and complete diagnostic bodies. Native spec output is smaller on this fixture. Prefer `bash` if that readable output suffices; use SR when parsed diagnostics and saved logs are useful.
+- **Ruff 0.15.6:** `ruff check <args> --output-format=concise` is a short native option for messages, locations and counts. It does not carry JSON's complete end range or edit object. Use `ruff check <args> --output-format=json` with `ruff-json` when those supplied facts matter. The one-finding JSON fixture below is also smaller natively than the full SR return. Neither recipe applies fixes.
+- **Vitest:** use `vitest run <args> --reporter=json` with `vitest-json`, leaving JSON on stdout. `--outputFile` redirects the report away from this parser's input. Do not use `--reporter=minimal`: installed Vitest 3.2.4 rejected that reporter.
+- **JUnit:** use a run-unique report path when the producer supports it and pass that path in `artifactPaths`. Missing or unchanged reports cannot prove a clean current run. Shared paths/globs cannot establish authorship against a concurrent writer. Keep Gradle/Maven report globs and module scope intact.
+
+These are invocation-specific observations, not a replacement for project scripts, configuration, environment or selectors. Do not switch a build to a type check, suppress warnings, install reporters, or rerun a command just to make its output smaller.
+
+See the shipped skill's [command recipes](skills/structured-return/SKILL.md#command-recipes) for supported formats and built-in `parseAs` IDs, and [JUnit reports](skills/structured-return/SKILL.md#junit-reports) for report-file commands. All existing parsers remain available.
+
+## Reproduce the comparisons
+
+From a source checkout with workspace dependencies already installed, Rust 1.88.0, Node and Ruff on PATH:
+
+```bash
+scratch=$(mktemp -d)
+cargo +1.88.0 build --offline --locked \
+  --manifest-path packages/pi-structured-return/native/Cargo.toml \
+  --target-dir "$scratch/target" --message-format=json
+STRUCTURED_RETURN_NATIVE="$scratch/target/debug/structured-return-native" \
+  node packages/pi-structured-return/benchmarks/verified-guidance.mjs "$scratch/results"
+```
+
+The offline build requires cached Cargo dependencies. Supply exactly one output directory that does not yet exist (`"$scratch/results"` above). Its parent must exist; an existing destination is refused without modifying its files. Use a new destination for each run.
+
+The script uses the workspace's existing Vitest/Vite loader and copies checked-in fixtures to scratch. It prints the evidence directory first, saves each live invocation, native capture and complete returned result, then checks the selected parser and distinguishing fixture diagnostics before writing `measurements.json`. An unexpected result fails with that evidence retained and no measurements published. Inspect saved text with `wc -c "$scratch/results/"*/{native,returned}.txt`.
+
+Live commands, run once each inside the corresponding scratch directory:
+
+```bash
+node --test --test-reporter=spec test_math.mjs
+ruff check --isolated --output-format=json lint_check.py
+```
+
+`--isolated` excludes local Ruff configuration only for this fixture comparison. Do not add it to a project's existing lint command. To inspect the shorter native message-only alternative on the same copied fixture:
+
+```bash
+(cd "$scratch/results/ruff-json" && ruff check --isolated --output-format=concise lint_check.py)
+```
+
+All three commands intentionally exit 1 on these fixtures. Compare facts and exits before bytes. The concise Ruff alternative lacks the full edit object, so it is not an equivalent replacement when fix details are required.
+
+### Observed results
+
+Measured on macOS arm64, package source after the diagnostic-retention and compact-rendering fixes (2.0.1 source checkout), Rust 1.88.0, Node 24.22.3 and Ruff 0.15.6. These are UTF-8 bytes, **not token counts**. SR includes the entire `content[0].text`, including cwd, nonzero exit and log reference, with no added newline. Native is the same execution's captured combined output, without that SR context. Paths and timings change live totals.
+
+| Case                    | Native bytes | Complete SR bytes |           Exit | Scope                                                                               |
+| ----------------------- | -----------: | ----------------: | -------------: | ----------------------------------------------------------------------------------- |
+| Node spec, live         |        2,171 |             2,477 |              1 | Checked-in `benchmarks/test-runners/node-test/test_math.mjs`, 1 pass and 2 failures |
+| Ruff JSON, live         |          826 |               876 |              1 | Checked-in `benchmarks/linters/lint_check.py`, one F841 finding with an unsafe fix  |
+| Cargo fixture replay    |          955 |               518 | 101 (supplied) | Saved Rust 1.88.0 output, 1 failure and 1 ignored test                              |
+| unittest fixture replay |        1,303 |             1,168 |   1 (supplied) | Saved Python 3.13.18 output, 1 failure and 1 error                                  |
+
+The replay rows are **not live producer benchmarks**. The script parses `__tests__/fixtures/cargo-test/native-1.88.0.txt` and `__tests__/fixtures/unittest/diagnostics.txt` with controlled cwd `/project` and log reference `/benchmark/combined.log`. That illustrative log reference is not a real captured run; the original fixture text is saved as `native.txt`. These reproduce the corrected full-text measurements, not the earlier association-losing renderer. Cargo retains captured output, the custom multiline assertion and both arrays; unittest retains both qualified identities, failure/error kinds, traceback locations and complete diff. Primary messages either appear in full or explicitly refer to exact lines in a labelled details block.
+
+Node and Ruff lose this small-run byte comparison. Ruff's finding location, rule, end range, fix applicability and every edit survive; URL/noqa metadata remain in the raw log, not the displayed diagnostic. Node retains diagnostic bodies but does not reproduce passing-test names or timing/footer telemetry. The columns therefore compare actual output sizes, not byte-for-byte semantic equivalence of every producer field. No universal reduction, larger-suite scaling, native-passthrough equivalence, other-platform performance or RTK/tokf comparison is claimed.
+
+Regression coverage, from the package directory with the same built helper:
+
+```bash
+STRUCTURED_RETURN_NATIVE="$scratch/target/debug/structured-return-native" \
+  pnpm exec vitest run __tests__/verified-guidance.test.ts \
+  __tests__/compact-output.test.ts __tests__/native-runtime.test.ts \
+  __tests__/parsers/node-test-text.test.ts --reporter=json
+```
 
 ## How it works
 
-1. The agent runs commands through `structured_return` when it would reduce noise and token usage.
-2. Full output is captured.
-3. A parser converts noisy CLI output into a compact structured result. If no parser matches, a successful command returns only `command completed; no parser matched`, with the log path in tool details. An unsuccessful unmatched command returns the last 200 log lines and the log path in the text.
-4. The agent receives the structured result in context — signal only, no noise.
+`structured_return` is separate from `bash`: it does not intercept calls, rewrite commands or execute a second native comparison. Rust captures stdout/stderr and parses supported reports; TypeScript renders the result. The combined log concatenates stdout and stderr, not a time-interleaved stream.
 
-Full logs remain on disk for the agent and humans to inspect.
+- The tool call retains the invocation; returned text does not repeat it.
+- Failures, warnings and incomplete results include log references. Report-file evidence paths are retained when relevant.
+- An unmatched successful command returns `command completed; no parser matched`, with its log path in details. An unmatched unsuccessful command returns the last 200 log lines and a log reference.
+- Parse errors and missing/stale reports are not evidence of success. Process outcome remains separate from report availability.
 
-## Supported parsers
-
-See the shipped skill's [command recipes](skills/structured-return/SKILL.md#command-recipes) for supported output formats and built-in `parseAs` IDs, and [JUnit reports](skills/structured-return/SKILL.md#junit-reports) for report-file commands and `artifactPaths`.
-
-## Token reduction
-
-Measured with `cl100k_base` (tiktoken). All benchmarks use tiny fixtures — reduction grows with real-world output.
-
-### Test runners
-
-Benchmark: 3 tests — 1 passing, 1 assertion failure, 1 unexpected error.
-
-| Tool                  | Raw  | Structured | Reduction | Notes                                                                                                            |
-| --------------------- | ---- | ---------- | --------- | ---------------------------------------------------------------------------------------------------------------- |
-| `mvn test`            | 1063 | 86         | **92%**   | build lifecycle noise with surefire stack traces per failure                                                     |
-| `node --test`         | 629  | 64         | **90%**   | strips full stack traces, assertion internals, timing; preserves expected/actual                                 |
-| `npx ava`             | 483  | 56         | **88%**   | source snippets, diffs, full stack traces stripped; expected/actual preserved                                    |
-| `go test`             | 394  | 48         | **88%**   | stack traces, goroutine frames, panic recovery noise stripped; file:line + expected/actual preserved             |
-| `npx playwright test` | 542  | 91         | **83%**   | ANSI output, attachment paths, source snippets, and stack traces stripped; file:line + expected/actual preserved |
-| `pest`                | 382  | 81         | **79%**   | source snippets, test-name prefixes, and repeated file refs stripped; file:line preserved                        |
-| `dotnet test`         | 487  | 107        | **78%**   | build header and VSTest output with per-failure stack traces                                                     |
-| `npx vitest`          | 348  | 75         | **78%**   | source diff with inline arrows and ANSI color codes per failure                                                  |
-| `python -m unittest`  | 231  | 52         | **78%**   | full tracebacks with source annotations; expected/actual from AssertionError                                     |
-| `cargo test`          | 285  | 68         | **76%**   | cargo progress + test binary output with panic traces per failure                                                |
-| `pytest`              | 289  | 71         | **75%**   | verbose output with source snippets and summary footer                                                           |
-| `phpunit`             | 288  | 75         | **74%**   | method headers and absolute paths stripped; body file:line preferred over tc.line                                |
-| `rspec`               | 212  | 55         | **74%**   | default output with backtrace                                                                                    |
-| `gradle test`         | 263  | 81         | **69%**   | gradle console output with build lifecycle noise                                                                 |
-| `npx mocha`           | 180  | 55         | **69%**   | stack traces + assertion diff formatting; expected/actual preserved                                              |
-| `npx jest`            | 309  | 99         | **68%**   | source annotations with deep jest-circus stack traces per failure                                                |
-| `ruby` (minitest)     | 168  | 59         | **65%**   | default output with backtrace                                                                                    |
-
-### Build tools and compilers
-
-Benchmark: 1 file, 1–2 errors. Reduction scales with error count since raw output includes source snippets, caret indicators, and annotations per error.
-
-| Tool            | Raw | Structured | Reduction | Notes                                                                                      |
-| --------------- | --- | ---------- | --------- | ------------------------------------------------------------------------------------------ |
-| `dotnet build`  | 383 | 53         | **86%**   | strips restore/timing noise, deduplicates repeated error lines, absolute paths relativized |
-| `npx jsonlint`  | 148 | 28         | **81%**   | strips stack trace, source pointer line; preserves line number and expecting message       |
-| `tidy`          | 233 | 51         | **78%**   | strips remediation advice, accessibility tips, reformatted HTML output, Info lines         |
-| `cargo build`   | 225 | 77         | **66%**   | rustc error annotations with code spans and help text per error                            |
-| `swiftc`        | 161 | 58         | **64%**   | source annotations with backtick markers deduplicated                                      |
-| `gcc` / `clang` | 109 | 77         | **29%**   | strips source snippets, caret indicators, line numbers from gutter                         |
-| `javac`         | 79  | 66         | **16%**   | strips source snippets, caret indicators; folds symbol/location into message               |
-
-### Linters and type checkers
-
-Benchmark: 1 file, 1–2 violations. Reduction is a conservative lower bound — scales with file and error count since raw output repeats paths, source snippets, and annotations per violation.
-
-| Tool               | Raw | Structured | Reduction | Notes                                                                            |
-| ------------------ |-----|------------|-----------|----------------------------------------------------------------------------------|
-| `isort --check`    | 143 | 29         | **80%**   | strips diff hunks, absolute paths, timestamps; lists files with unsorted imports |
-| `black --check`    | 155 | 31         | **80%**   | strips diff hunks, emoji, timestamps; lists files needing reformatting           |
-| `ruff check`       | 107 | 52         | **51%**   | source context + help text per error                                             |
-| `shellcheck`       | 224 | 117        | **48%**   | strips source snippets, carets, suggestions, wiki URLs                           |
-| `npx htmlhint`     | 174 | 92         | **47%**   | strips ANSI codes, source evidence, rule descriptions, URLs                      |
-| `vale`             | 141 | 79         | **44%**   | strips ANSI codes, Action/Span metadata, column-aligned formatting               |
-| `markdownlint`     | 199 | 117        | **41%**   | strips context quotes, URLs, fix info, error ranges                              |
-| `pyright`          | 100 | 59         | **41%**   | strips version, timing, absolute paths; detail lines collapsed                   |
-| `rubocop`          | 149 | 90         | **40%**   | strips source snippets, caret indicators, summary line                           |
-| `tsc`              | 107 | 72         | **33%**   | vs `--pretty true` default; source snippets and underlines stripped              |
-| `stylelint`        | 70  | 51         | **27%**   | strips summary footer and fix hint                                               |
-| `checkstyle`       | 126 | 100        | **21%**   | relative paths, preamble, footer                                                 |
-| `pylint`           | 141 | 120        | **15%**   | strips header, score line, separator; scales with error count                    |
-| `prettier --check` | 38  | 33         | **13%**   | strips preamble, [warn] prefixes, footer hint; scales with file count            |
-| `hadolint`         | 178 | 156        | **12%**   | strips ANSI color codes and level labels; measured vs colored output             |
-| `eslint`           | 64  | 59         | **8%**    | already compact formatter                                                        |
-| `mypy`             | 75  | 72         | **4%**    | mypy text is already compact; notes folded into parent errors                    |
-
-### Security and audit
-
-| Tool        | Raw | Structured | Reduction | Notes                                                                                    |
-| ----------- | --- | ---------- | --------- | ---------------------------------------------------------------------------------------- |
-| `bandit`    | 402 | 99         | **75%**   | strips source snippets, CWE URLs, run metrics, confidence labels                         |
-| `npm audit` | 158 | 50         | **68%**   | strips advisory URLs, fix instructions, CVSS vectors; advisory titles joined per package |
-
-### Pipeline tools
-
-dbt output is the noisiest tool in this repo relative to useful signal. Every run prints version info, adapter registration, project stats, concurrency settings, and per-node start/finish lines — all before any result.
-
-The numbers below use 3–4 model toy examples; real projects run hundreds of models where the noise scales linearly and reduction compounds.
-
-| Tool                | Raw | Structured | Reduction | Notes                                                                        |
-| ------------------- | --- | ---------- | --------- | ---------------------------------------------------------------------------- |
-| `dbt run` (success) | 428 | 20         | **95%**   | version, adapter, concurrency, per-model start/finish — all noise on success |
-| `dbt run` (failure) | 618 | 198        | **68%**   | error messages, model paths, compiled code paths preserved                   |
-| `dbt test`          | 720 | 274        | **62%**   | unit test diff tables preserved verbatim; preamble stripped                  |
-| `dbt compile`       | 775 | 683        | **12%**   | compiled SQL is the signal and returned verbatim                             |
-
-At 12 models, run failures hit 85% reduction. An 18-model DAG success: 1,645 → 20 tokens (99%).
-
-### Already compact — use `bash` directly
-
-Evaluated for structured parsing but raw output is already compact enough that a parser adds no reduction (or goes negative). Use `bash` instead of `structured_return` for these tools.
-
-| Tool            | Raw tokens | Format                               | Why no parser                                                    |
-| --------------- | ---------- | ------------------------------------ | ---------------------------------------------------------------- |
-| `go build`      | 85         | `file:line:col: message`             | one line per error, no decoration                                |
-| `flake8`        | 75         | `file:line:col: CODE message`        | no JSON without a plugin; text is already one line per violation |
-| `yamllint`      | 72         | `file:line:col level message (rule)` | filename printed once; one line per issue                        |
-| `golangci-lint` | 59         | `file:line:col: message (linter)`    | text output already minimal; JSON includes massive linter report |
-| `go vet`        | ~60        | `file:line:col: message`             | same format as `go build`                                        |
-| `vulture`       | 58         | `file:line: message (confidence%)`   | single line per finding                                          |
-| `pydocstyle`    | 48         | `file:line context + CODE: message`  | two lines per issue; structured format would repeat file paths   |
-
-## Structured result schema
-
-Every parser returns the same shape. The model always knows where to look.
-
-| Field      | Type                                      | Description                                                         |
-| ---------- | ----------------------------------------- | ------------------------------------------------------------------- |
-| `tool`     | `string`                                  | Name of the tool that ran (`eslint`, `pytest`, etc.)                |
-| `exitCode` | `number`                                  | Raw process exit code                                               |
-| `status`   | `pass \| fail \| error`                   | Normalized outcome                                                  |
-| `summary`  | `string`                                  | One-line human+model readable result (`3 failed, 12 passed`)        |
-| `cwd`      | `string`                                  | Working directory — anchor for resolving relative paths in failures |
-| `failures` | `{ id, file?, line?, message?, rule? }[]` | Per-failure details with relative file paths                        |
-| `logPath`  | `string`                                  | Path to full stdout+stderr log                                      |
-| `rawTail`  | `string?`                                 | Last 200 log lines on unmatched errors, not successful unmatched commands  |
+Full logs remain on disk. Read a bounded section when displayed diagnostics are insufficient. The internal parsed result carries `tool`, `status`, `summary`, findings and optional identity/location/detail fields; the tool's `details` carries actual exit, termination/cancellation, stdout/stderr/combined log paths and report paths. Not every producer supplies every field.
 
 ## Native engine
-
-Command capture and built-in parsers run in Rust.
 
 - Prebuilt binaries ship with npm. No Rust toolchain or install-time downloads required.
 - Linux binaries support glibc and musl; Node/Pi requirements still apply.

@@ -25,7 +25,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
     description:
       'Run a command, store full logs, apply a built-in parser when available, and fall back to tail + log path.',
     promptGuidelines: [
-      'Prefer structured_return over bash for test suites, linters, type checkers, and build commands - it returns compact results. Check the structured-return skill for the right flags and parseAs value for each tool.',
+      'Choose by invocation: use bash for already-short native output and structured_return for noisy supported formats or saved-log access. Preserve scope and check the structured-return skill for verified recipes, limitations, and parseAs IDs. Structured results can be larger on small runs.',
     ],
     parameters: Type.Object({
       command: Type.String(),

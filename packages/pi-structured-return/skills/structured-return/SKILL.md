@@ -5,7 +5,7 @@ description: Choose compact, machine-readable commands across common test, lint,
 
 # structured-return
 
-Use `structured_return` for noisy checks and builds; it runs the command, saves full logs, and parses supported output. Use `bash` when the expected output is already short. For missing diagnostics, inspect a bounded section of the saved log.
+Choose by invocation, not tool name. Use `structured_return` for noisy supported output or saved-log access; use `bash` when native output is already short. Full structured results can be larger on small runs. For missing diagnostics, inspect a bounded section of the saved log.
 
 ## Rules
 
@@ -30,6 +30,15 @@ structured_return({
 ```
 
 Set `cwd` when needed; omit `artifactPaths` for output read directly from stdout/stderr.
+
+## Verified invocation choices
+
+- Node 24.22.3: `node --test --test-reporter=spec <args>` works with `node-test-text`. Native spec output is smaller on the checked-in three-test fixture. Use `bash` when that readable output suffices; use SR for parsed diagnostics and saved logs, not a guaranteed size reduction.
+- Ruff 0.15.6: `ruff check <args> --output-format=concise` is a short native option for messages, locations and counts. Use `bash` for that output. It lacks JSON's full end range and edit object; keep `--output-format=json` with `ruff-json` when those facts matter. SR is larger on the checked-in one-finding JSON fixture. Neither command applies fixes.
+- Vitest 3.2.4: `--reporter=minimal` is invalid. Keep the JSON recipe below; do not add `--outputFile`, since this parser reads stdout rather than a report file.
+- JUnit: prefer a run-unique report path where supported, and use the same path in `artifactPaths`. Unchanged reports do not prove this run's result; shared paths/globs cannot establish authorship against concurrent writers. Preserve module selectors and multi-report globs.
+
+These are limited fixture/version observations. Keep project configuration and scope; do not add Ruff's benchmark-only `--isolated` flag to a project recipe. See [reproducible comparisons](../../README.md#reproduce-the-comparisons) for commands, complete returned UTF-8 measurements (including losses), and saved-fixture versus live-run limits. All parsers remain available.
 
 ## Command recipes
 
