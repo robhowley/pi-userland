@@ -6,6 +6,7 @@ import {
   LIFECYCLE_UI_WAIT_KINDS,
   reduceLifecycle,
   sanitizeToolName,
+  sanitizeInputTitle,
   type LifecycleEvent,
   type LifecycleReducerState,
   type LifecycleSnapshot,
@@ -410,6 +411,100 @@ describe('Junction lifecycle reducer', () => {
 
     state = reduce(started.state, { type: 'ui_wait_end', waitId }, START + 2).state;
     expect(snapshotAt(state, START + 2).state).toBe('idle');
+  });
+
+  it('publishes the newest pending title, including untitled masking, without resetting transition time', () => {
+    let state = freshState();
+    let nextAt = START;
+    const start = (waitId: string, inputTitle?: string) => {
+      const result = reduce(
+        state,
+        {
+          type: 'ui_wait_start',
+          waitId,
+          kind: inputTitle ? 'confirm' : 'custom',
+          ...(inputTitle === undefined ? {} : { inputTitle }),
+        },
+        ++nextAt,
+      );
+      state = result.state;
+      return result;
+    };
+    const end = (waitId: string) => {
+      const result = reduce(state, { type: 'ui_wait_end', waitId }, ++nextAt);
+      state = result.state;
+      return result;
+    };
+
+    const first = start('first', 'First?');
+    const second = start('second', 'Second?');
+    expect(second.shouldPublish).toBe(true);
+    expect(second.snapshot).toEqual({
+      ...first.snapshot,
+      inputTitle: 'Second?',
+      lastEventAt: START + 2,
+    });
+    expect(end('missing').shouldPublish).toBe(false);
+    expect(end('first').snapshot.inputTitle).toBe('Second?');
+    expect(start('untitled').snapshot).not.toHaveProperty('inputTitle');
+    const revealed = end('untitled');
+    expect(revealed.shouldPublish).toBe(true);
+    expect(revealed.snapshot.inputTitle).toBe('Second?');
+    expect(revealed.snapshot.transitionAt).toBe(first.snapshot.transitionAt);
+    const complete = end('second');
+    expect(complete.snapshot.state).toBe('idle');
+    expect(complete.snapshot).not.toHaveProperty('inputTitle');
+  });
+
+  it('omits titles when compaction, error, unknown or session reset wins', () => {
+    const waiting = reduce(
+      freshState(),
+      {
+        type: 'ui_wait_start',
+        waitId: 'wait',
+        kind: 'input',
+        inputTitle: 'Question?',
+      },
+      START,
+    ).state;
+    const compacting = reduce(waiting, { type: 'session_before_compact' }, START + 1);
+    const error = reduce(
+      waiting,
+      { type: 'message_end', role: 'assistant', stopReason: 'error' },
+      START + 1,
+    );
+    const reset = reduce(waiting, { type: 'session_start', sessionId: 'new-session' }, START + 1);
+    const unknown = snapshotAt({ ...waiting, sessionId: null }, START + 1);
+    for (const snapshot of [compacting.snapshot, error.snapshot, reset.snapshot, unknown]) {
+      expect(snapshot).not.toHaveProperty('inputTitle');
+    }
+    const restored = reduce(compacting.state, { type: 'session_compact' }, START + 2);
+    expect(restored.snapshot.inputTitle).toBe('Question?');
+  });
+
+  it.each([
+    [undefined, undefined],
+    [42, undefined],
+    ['', undefined],
+    ['  \t\u0000\u009f ', undefined],
+    ['\nprivate second line', undefined],
+    [' Title?\r\nprivate body', 'Title?'],
+    ['Title?\u2028private body', 'Title?'],
+    ['Title?\u2029private body', 'Title?'],
+    ['\u001b[31m Red? \u001b[0m', 'Red?'],
+    ['\u001b]8;;https://private.test\u0007Question?\u001b]8;;\u0007', 'Question?'],
+    ['\u001b]0;private title\u001b\\ Question?', 'Question?'],
+    ['\u001b]8;;https://private.test\u001b\\Question?\u001b]8;;\u001b\\', 'Question?'],
+    ['Q\u0000\t\u007f\u0085?', 'Q?'],
+    ['a'.repeat(161), 'a'.repeat(160)],
+    ['é'.repeat(81), 'é'.repeat(80)],
+    ['界'.repeat(54), '界'.repeat(53)],
+    ['😀'.repeat(41), '😀'.repeat(40)],
+    ['a'.repeat(159) + '😀', 'a'.repeat(159)],
+  ])('sanitizes only the first title line (%j)', (input, expected) => {
+    const title = sanitizeInputTitle(input);
+    expect(title).toBe(expected);
+    if (title !== undefined) expect(Buffer.byteLength(title, 'utf8')).toBeLessThanOrEqual(160);
   });
 
   it('accepts custom waits explicitly', () => {

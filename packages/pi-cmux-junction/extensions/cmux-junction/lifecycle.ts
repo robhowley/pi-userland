@@ -12,6 +12,7 @@ import {
   createLifecycleState,
   deriveLifecycleSnapshot,
   reduceLifecycle,
+  sanitizeInputTitle,
   type LifecycleEvent,
   type LifecycleReducerState,
   type LifecycleSnapshot,
@@ -600,7 +601,13 @@ export function installUiWrappers(
     const wrapper = async function (this: unknown, ...args: unknown[]) {
       nextWait += 1;
       const waitId = `junction-${kind}-${nextWait}`;
-      void deliver({ type: 'ui_wait_start', waitId, kind });
+      const inputTitle = kind === 'custom' ? undefined : sanitizeInputTitle(args[0]);
+      void deliver({
+        type: 'ui_wait_start',
+        waitId,
+        kind,
+        ...(inputTitle === undefined ? {} : { inputTitle }),
+      });
       try {
         return await Reflect.apply(original, this, args);
       } finally {

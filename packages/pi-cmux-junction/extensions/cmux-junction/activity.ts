@@ -1,4 +1,8 @@
-import { MAX_LIFECYCLE_TOOL_NAME_LENGTH as MAX_TOOL_NAME_LENGTH } from './lifecycle-protocol.mjs';
+import { stripVTControlCharacters } from 'node:util';
+import {
+  MAX_LIFECYCLE_TOOL_NAME_LENGTH as MAX_TOOL_NAME_LENGTH,
+  MAX_LIFECYCLE_INPUT_TITLE_BYTES,
+} from './lifecycle-protocol.mjs';
 
 export { MAX_TOOL_NAME_LENGTH };
 
@@ -43,6 +47,7 @@ export interface LifecycleTool {
 export interface LifecycleUiWait {
   waitId: string;
   kind: LifecycleUiWaitKind;
+  inputTitle?: string;
   startedAt: number;
 }
 
@@ -54,6 +59,7 @@ export interface LifecycleCompactionSnapshot {
 export interface LifecycleSnapshot {
   state: LifecycleActivityState;
   toolName: string | null;
+  inputTitle?: string;
   transitionAt: number;
   lastEventAt: number | null;
   compaction: LifecycleCompactionSnapshot | null;
@@ -133,6 +139,7 @@ export type LifecycleEvent =
       type: 'ui_wait_start';
       waitId: string;
       kind: LifecycleUiWaitKind;
+      inputTitle?: string;
     })
   | (TimedLifecycleEvent & {
       type: 'ui_wait_end';
@@ -231,7 +238,10 @@ export function reduceLifecycle(
   };
   const snapshot = deriveLifecycleSnapshot(nextState, nowMs);
 
-  let shouldPublish = mutation.forcePublish === true || displayChanged;
+  let shouldPublish =
+    mutation.forcePublish === true ||
+    displayChanged ||
+    beforeSnapshot.inputTitle !== snapshot.inputTitle;
   let lastToolUpdatePublishedAt = nextState.lastToolUpdatePublishedAt;
   if (mutation.toolUpdateAccepted === true) {
     const previousPublishAt = state.lastToolUpdatePublishedAt;
@@ -336,6 +346,29 @@ export function deriveLifecycleSnapshot(
   }
 
   return unknown();
+}
+
+export function sanitizeInputTitle(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+
+  const firstLine = value.split(/[\r\n\u2028\u2029]/u, 1)[0] ?? '';
+  // Node 22 does not strip OSC sequences terminated by ESC followed by a backslash.
+  // eslint-disable-next-line no-control-regex
+  const withoutOsc = firstLine.replace(/\u001b\].*?(?:\u0007|\u001b\\)/g, '');
+  const withoutAnsi = stripVTControlCharacters(withoutOsc);
+  let clean = '';
+  for (const character of withoutAnsi) {
+    const code = character.codePointAt(0) ?? 0;
+    if (code > 0x1f && (code < 0x7f || code > 0x9f)) clean += character;
+  }
+  let title = '';
+  let bytes = 0;
+  for (const character of clean.trim()) {
+    bytes += Buffer.byteLength(character, 'utf8');
+    if (bytes > MAX_LIFECYCLE_INPUT_TITLE_BYTES) break;
+    title += character;
+  }
+  return title.trim() || undefined;
 }
 
 export function sanitizeToolName(value: unknown): string | null {
@@ -625,7 +658,12 @@ function applyUiWaitStart(
   const next = recordActivity(state, eventTime);
   return acceptedMutation(state, {
     ...next,
-    uiWaits: state.uiWaits.concat({ waitId, kind: event.kind, startedAt: eventTime }),
+    uiWaits: state.uiWaits.concat({
+      waitId,
+      kind: event.kind,
+      ...(event.inputTitle === undefined ? {} : { inputTitle: event.inputTitle }),
+      startedAt: eventTime,
+    }),
   });
 }
 
@@ -881,9 +919,12 @@ function createSnapshot(
   toolName: string | null,
   compaction: LifecycleCompactionSnapshot | null,
 ): LifecycleSnapshot {
+  const inputTitle =
+    activityState === 'awaiting-input' ? state.uiWaits.at(-1)?.inputTitle : undefined;
   return {
     state: activityState,
     toolName: activityState === 'tool-running' ? toolName : null,
+    ...(inputTitle === undefined ? {} : { inputTitle }),
     transitionAt: state.transitionAt,
     lastEventAt: state.lastEventAt,
     compaction,

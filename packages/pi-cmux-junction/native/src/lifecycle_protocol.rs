@@ -115,6 +115,17 @@ pub fn valid_snapshot(value: &Value, require_exact_fields: bool) -> bool {
     {
         return false;
     }
+    if value.get("inputTitle").is_some_and(|title| {
+        value["state"] != "awaiting-input"
+            || !title.as_str().is_some_and(|title| {
+                !title.trim().is_empty()
+                    && title.len() <= 160
+                    && !has_control(title)
+                    && !title.contains(['\u{2028}', '\u{2029}'])
+            })
+    }) {
+        return false;
+    }
     if (!value["toolName"].is_null()
         && (!value["toolName"].as_str().is_some_and(valid_tool_name)
             || value["state"] != "tool-running"))
@@ -165,14 +176,19 @@ fn validate_message(value: Value, target: &Value) -> Result<Value, String> {
     if value["kind"] != "snapshot" && value["kind"] != "goodbye" {
         return Err("kind".into());
     }
-    if !exact_fields(
-        &value,
-        if value["kind"] == "snapshot" {
-            SNAPSHOT_FIELDS
-        } else {
-            COMMON_FIELDS
-        },
-    ) {
+    let fields = if value["kind"] == "snapshot" {
+        SNAPSHOT_FIELDS
+    } else {
+        COMMON_FIELDS
+    };
+    let valid_fields = value.as_object().is_some_and(|object| {
+        fields.iter().all(|field| object.contains_key(*field))
+            && object.keys().all(|field| {
+                fields.contains(&field.as_str())
+                    || (value["kind"] == "snapshot" && field == "inputTitle")
+            })
+    });
+    if !valid_fields {
         return Err("fields".into());
     }
     if !IDENTITY_FIELDS

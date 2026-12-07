@@ -72,6 +72,8 @@ The pill reports:
 - `Error`
 - `Unknown`
 
+When one waiting pane supplies a dialog title, the pill shows `Needs input: <title>` using only its first line.
+
 Status pills are enabled by default, but can be disabled in either the global or project `settings.json`:
 
 ```json

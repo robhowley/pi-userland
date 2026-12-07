@@ -990,6 +990,72 @@ describe('Pi lifecycle adapter', () => {
 });
 
 describe('UI wait wrappers', () => {
+  it.each(['select', 'confirm', 'input', 'editor'] as const)(
+    'captures only the first line of %s args[0], never the other arguments',
+    async (kind) => {
+      const ui = context().ui as any;
+      const original = vi.fn(async () => undefined);
+      ui[kind] = original;
+      const calls: LifecycleEvent[] = [];
+      const installation = installUiWrappers(ui, async (event) => {
+        calls.push(event);
+      });
+      const privateArgument = {
+        get title(): never {
+          throw new Error('must not inspect');
+        },
+      };
+      const title = '\u001b[32m Question? \u001b[0m\nprivate body';
+      await ui[kind](title, privateArgument, { prefill: 'private prefill' });
+      expect(calls[0]).toMatchObject({ type: 'ui_wait_start', inputTitle: 'Question?' });
+      expect(JSON.stringify(calls)).not.toContain('private');
+      expect(original).toHaveBeenCalledExactlyOnceWith(title, privateArgument, {
+        prefill: 'private prefill',
+      });
+      calls.length = 0;
+      await ui[kind](privateArgument, 'private body');
+      expect(calls[0]).not.toHaveProperty('inputTitle');
+      restoreUiWrappers(ui, installation);
+    },
+  );
+
+  it('ends overlapping titled waits by their own IDs on cancel and rejection', async () => {
+    const ui = context().ui as any;
+    let cancel!: (value: undefined) => void;
+    let reject!: (reason: Error) => void;
+    ui.select = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          cancel = resolve;
+        }),
+    );
+    ui.editor = vi.fn(
+      () =>
+        new Promise((_resolve, fail) => {
+          reject = fail;
+        }),
+    );
+    const calls: LifecycleEvent[] = [];
+    const installation = installUiWrappers(ui, async (event) => {
+      calls.push(event);
+    });
+    const first = ui.select('First?', ['private option']);
+    const second = ui.editor('Second?', 'private prefill');
+    cancel(undefined);
+    await expect(first).resolves.toBeUndefined();
+    const error = new Error('private rejection');
+    const rejection = expect(second).rejects.toBe(error);
+    reject(error);
+    await rejection;
+    expect(calls).toEqual([
+      { type: 'ui_wait_start', waitId: 'junction-select-1', kind: 'select', inputTitle: 'First?' },
+      { type: 'ui_wait_start', waitId: 'junction-editor-2', kind: 'editor', inputTitle: 'Second?' },
+      { type: 'ui_wait_end', waitId: 'junction-select-1' },
+      { type: 'ui_wait_end', waitId: 'junction-editor-2' },
+    ]);
+    restoreUiWrappers(ui, installation);
+  });
+
   it.each(LIFECYCLE_UI_WAIT_KINDS)(
     'wraps %s with ordered start/end and restores the owned method',
     async (kind) => {
@@ -1012,6 +1078,8 @@ describe('UI wait wrappers', () => {
         waitId: `junction-${kind}-1`,
         kind,
       });
+      if (kind === 'custom') expect(calls[0]).not.toHaveProperty('inputTitle');
+      else expect(calls[0]).toHaveProperty('inputTitle', 'title');
       expect(calls[1]).toMatchObject({ type: 'ui_wait_end', waitId: `junction-${kind}-1` });
       restoreUiWrappers(ui, installation);
       expect(ui[kind]).toBe(original);
