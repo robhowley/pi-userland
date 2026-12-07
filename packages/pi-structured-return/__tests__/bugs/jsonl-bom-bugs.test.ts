@@ -39,7 +39,7 @@ it('SR-018 retains the first Cargo compiler diagnostic after a stream BOM', asyn
   });
   expect(await nativeParse('cargo-build', ctx)).toEqual({
     tool: 'cargo', status: 'fail', summary: '1 error',
-    failures: [{ id: '', message: 'input contract diagnostic' }], logPath: ctx.logPath,
+    failures: [{ id: ':0', severity: 'error', message: 'input contract diagnostic' }], logPath: ctx.logPath,
   });
 });
 

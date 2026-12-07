@@ -1,4 +1,4 @@
-use super::compiler_helpers::{errors, status, trim};
+use super::compiler_helpers::{errors, trim};
 use crate::common::{read_file, relative, result, string, truthy, Context};
 use serde_json::{Map, Value};
 
@@ -26,9 +26,12 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         let Some(message) = obj.get("message") else {
             continue;
         };
-        if message.get("level").and_then(Value::as_str) != Some("error") {
-            continue;
-        }
+        let severity = match message.get("level").and_then(Value::as_str) {
+            Some("error") => "error",
+            Some("warning") => "warning",
+            Some("note" | "help" | "failure-note") => "info",
+            _ => continue,
+        };
         let primary = message
             .get("spans")
             .and_then(Value::as_array)
@@ -47,11 +50,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             None => None,
         };
         let line_number = primary.and_then(|span| span.get("line_start"));
+        let column = primary.and_then(|span| span.get("column_start"));
         let label = primary
             .and_then(|span| span.get("label"))
             .filter(|label| !label.is_null());
-        let code = message.get("code").and_then(|code| code.get("code"));
-        let id = [file.as_ref(), line_number, code]
+        let code = message
+            .get("code")
+            .and_then(|code| code.get("code"))
+            .filter(|v| !v.is_null());
+        let id = [file.as_ref(), line_number, column, code]
             .into_iter()
             .flatten()
             .filter(|value| truthy(value))
@@ -59,12 +66,50 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             .collect::<Vec<_>>()
             .join(":");
         let mut failure = Map::new();
-        failure.insert("id".into(), Value::String(id));
+        failure.insert(
+            "id".into(),
+            Value::String(format!("{id}:{}", failures.len())),
+        );
+        failure.insert("severity".into(), Value::String(severity.into()));
         if let Some(file) = file {
             failure.insert("file".into(), file);
         }
         if let Some(line) = line_number {
             failure.insert("line".into(), line.clone());
+        }
+        if let Some(column) = column {
+            failure.insert("column".into(), column.clone());
+        }
+        // Keep every related span, child and suggestion, including facts that
+        // rustc may omit from its rendered block. No parent association is guessed.
+        let mut details = Map::new();
+        for field in ["spans", "children"] {
+            if let Some(value) = message
+                .get(field)
+                .filter(|v| v.as_array().is_some_and(|v| !v.is_empty()))
+            {
+                details.insert(field.into(), value.clone());
+            }
+        }
+        if let Some(rendered) = message
+            .get("rendered")
+            .and_then(Value::as_str)
+            .filter(|v| !trim(v).is_empty())
+        {
+            details.insert("rendered".into(), Value::String(rendered.into()));
+        }
+        if let Some(explanation) = message
+            .get("code")
+            .and_then(|code| code.get("explanation"))
+            .filter(|v| !v.is_null())
+        {
+            details.insert("explanation".into(), explanation.clone());
+        }
+        if !details.is_empty() {
+            failure.insert(
+                "details".into(),
+                Value::String(serde_json::to_string_pretty(&details).map_err(|e| e.to_string())?),
+            );
         }
         if let Some(label) = label.filter(|label| truthy(label)) {
             let text = message
@@ -83,13 +128,32 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         }
         failures.push(Value::Object(failure));
     }
-    if build_failed && failures.is_empty() {
-        return Ok(result("cargo", "error", "build failed", failures, ctx));
+    let error_count = failures.iter().filter(|f| f["severity"] == "error").count();
+    let warning_count = failures
+        .iter()
+        .filter(|f| f["severity"] == "warning")
+        .count();
+    let mut summary = if build_failed && error_count == 0 {
+        "build failed".into()
+    } else {
+        errors(error_count, "build succeeded")
+    };
+    if warning_count > 0 {
+        summary.push_str(&format!(
+            ", {warning_count} warning{}",
+            if warning_count == 1 { "" } else { "s" }
+        ));
     }
     Ok(result(
         "cargo",
-        status(&failures),
-        errors(failures.len(), "build succeeded"),
+        if error_count > 0 {
+            "fail"
+        } else if build_failed {
+            "error"
+        } else {
+            "pass"
+        },
+        summary,
         failures,
         ctx,
     ))

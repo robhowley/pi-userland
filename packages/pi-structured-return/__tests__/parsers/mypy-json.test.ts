@@ -24,6 +24,33 @@ function makeCtx(stderr: string, cwd = "/project"): RunContext {
 }
 
 describe("mypy-json parser", () => {
+  it("preserves hints and all notes without joining same-line errors or dropping orphan notes", async () => {
+    const result = await parser.parse(makeCtx([
+      { file: "/project/a.py", line: 4, column: 2, severity: "error", code: "assignment", message: "First error", hint: "First hint" },
+      { file: "/project/a.py", line: 4, column: 2, severity: "note", code: null, message: "Unassigned note one" },
+      { file: "/project/a.py", line: 4, column: 12, severity: "error", code: "assignment", message: "Second error", hint: "Second hint" },
+      { file: "/project/a.py", line: 4, column: 12, severity: "note", code: null, message: "Unassigned note two\n  extra context" },
+      { file: "/project/b.py", line: 9, column: 1, severity: "note", code: null, message: "Related definition in another file" },
+    ].map(item => JSON.stringify(item)).join("\n")));
+    expect(result.status).toBe("fail");
+    expect(result.summary).toBe("2 type errors");
+    expect(result.failures).toHaveLength(5);
+    expect(result.failures![0]).toMatchObject({ file: "a.py", line: 4, column: 2, severity: "error", message: "First error (First hint)" });
+    expect(result.failures![1]).toMatchObject({ severity: "info", message: "Unassigned note one" });
+    expect(result.failures![2]).toMatchObject({ file: "a.py", line: 4, column: 12, severity: "error", message: "Second error (Second hint)" });
+    expect(result.failures![3]).toMatchObject({ severity: "info", message: "Unassigned note two\n  extra context" });
+    expect(result.failures![4]).toMatchObject({ file: "b.py", line: 9, column: 1, severity: "info", message: "Related definition in another file" });
+    expect(new Set(result.failures!.map(f => f.id)).size).toBe(5);
+  });
+
+  it("note-only output preserves information without failing the type check", async () => {
+    const result = await parser.parse(makeCtx(JSON.stringify({ file: "a.py", line: 1, column: 1, severity: "note", message: 'Revealed type is "builtins.int"' })));
+    expect(result.status).toBe("pass");
+    expect(result.summary).toBe("no type errors");
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures![0].severity).toBe("info");
+  });
+
   it("multiple type errors → correct file, line, message, rule, status fail", async () => {
     const stderr = [
       '{"file": "type_check.py", "line": 5, "column": 14, "message": "Incompatible types in assignment (expression has type \\"int\\", variable has type \\"str\\")", "hint": null, "code": "assignment", "severity": "error"}',
@@ -62,24 +89,26 @@ describe("mypy-json parser", () => {
     expect(result.failures![0].file).not.toContain("/project");
   });
 
-  it("note severity items are skipped as standalone failures", async () => {
+  it("note records are retained as information at their own location", async () => {
     const stderr = [
       '{"file": "foo.py", "line": 5, "column": 1, "message": "Missing return statement", "hint": null, "code": "return", "severity": "error"}',
       '{"file": "foo.py", "line": 5, "column": 1, "message": "See https://mypy.readthedocs.io/...", "hint": null, "code": null, "severity": "note"}',
     ].join("\n");
     const result = await parser.parse(makeCtx(stderr));
-    expect(result.failures).toHaveLength(1);
+    expect(result.failures).toHaveLength(2);
     expect(result.failures![0].rule).toBe("return");
+    expect(result.failures![1]).toMatchObject({ severity: "info", file: "foo.py", line: 5, column: 1, message: "See https://mypy.readthedocs.io/..." });
   });
 
-  it("notes on the same line as an error are appended to the error message", async () => {
+  it("does not invent a parent for a note on the same line as an error", async () => {
     const stderr = [
       '{"file": "foo.py", "line": 5, "column": 1, "message": "Missing return statement", "hint": null, "code": "return", "severity": "error"}',
       '{"file": "foo.py", "line": 5, "column": 1, "message": "Did you forget to return a value?", "hint": null, "code": null, "severity": "note"}',
     ].join("\n");
     const result = await parser.parse(makeCtx(stderr));
-    expect(result.failures).toHaveLength(1);
-    expect(result.failures![0].message).toBe("Missing return statement (Did you forget to return a value?)");
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0].message).toBe("Missing return statement");
+    expect(result.failures![1]).toMatchObject({ severity: "info", message: "Did you forget to return a value?" });
   });
 
   it("hint field is included in message when present", async () => {

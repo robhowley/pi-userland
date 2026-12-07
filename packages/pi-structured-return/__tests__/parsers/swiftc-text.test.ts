@@ -23,7 +23,7 @@ function makeCtx(stderr: string, cwd = "/project"): RunContext {
 }
 
 describe("swiftc-text parser", () => {
-  it("multiple errors with source annotations → deduplicated, correct file/line/message", async () => {
+  it("multiple errors keep source annotations separate from diagnostic headers", async () => {
     const stderr = [
       "type_check.swift:5:22: error: cannot convert value of type 'Int' to specified type 'String'",
       "3 | }",
@@ -61,13 +61,78 @@ describe("swiftc-text parser", () => {
     expect(result.failures![0].file).toBe("Sources/main.swift");
   });
 
-  it("warnings are skipped", async () => {
+  it("warnings survive alongside errors", async () => {
     const stderr = [
       "foo.swift:1:1: warning: expression of type 'Int' is unused",
       "foo.swift:2:1: error: cannot find 'bar' in scope",
     ].join("\n");
     const result = await parser.parse(makeCtx(stderr));
-    expect(result.failures).toHaveLength(1);
-    expect(result.failures![0].message).toBe("cannot find 'bar' in scope");
+    expect(result.status).toBe("fail");
+    expect(result.summary).toBe("1 error, 1 warning");
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0]).toMatchObject({ severity: "warning", column: 1 });
+    expect(result.failures![1]).toMatchObject({
+      severity: "error",
+      message: "cannot find 'bar' in scope",
+    });
+  });
+  it("retains Swift 6.2.3 successful deprecated-call warnings and every annotation", async () => {
+    const stderr =
+      "/project/Swift.swift:3:16: warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n1 | @available(*, deprecated, message: \"use replacement()\")\n2 | func oldCall() {}\n3 | func first() { oldCall() }\n  |                `- warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n4 | func second() { oldCall() }\n5 | \n\n/project/Swift.swift:4:17: warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n2 | func oldCall() {}\n3 | func first() { oldCall() }\n4 | func second() { oldCall() }\n  |                 `- warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n5 | \n\n[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>\n";
+    const result = await parser.parse(makeCtx(stderr));
+    expect(result.status).toBe("pass");
+    expect(result.summary).toBe("0 errors, 2 warnings");
+    expect(result.failures).toMatchObject([
+      {
+        file: "Swift.swift",
+        line: 3,
+        column: 16,
+        severity: "warning",
+        message: "'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]",
+      },
+      {
+        file: "Swift.swift",
+        line: 4,
+        column: 17,
+        severity: "warning",
+        message: "'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]",
+      },
+    ]);
+    const blocks = stderr.split(/\/project\/Swift.swift:\d+:\d+: warning: [^\n]+\n/).slice(1);
+    expect(result.failures!.map((f) => f.details)).toEqual(blocks);
+  });
+
+  it("keeps identical same-line diagnostics at different columns and attaches notes to their owner", async () => {
+    const first =
+      "  | ^ annotation\n/project/Other.swift:2:3: note: use replacement()\n  |   ^ replacement\n";
+    const result = await parser.parse(
+      makeCtx(
+        "main.swift:1:2: error: repeated reason\n" +
+          first +
+          "main.swift:1:12: error: repeated reason\n  |            ^ second annotation\n",
+      ),
+    );
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0]).toMatchObject({ column: 2, details: first });
+    expect(result.failures![1]).toMatchObject({
+      column: 12,
+      details: "  |            ^ second annotation\n",
+    });
+    expect(result.failures![0].id).not.toBe(result.failures![1].id);
+  });
+
+  it("retains native Swift same-line identical warning text at distinct columns", async () => {
+    const stderr =
+      "SameLine.swift:3:15: warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n1 | @available(*, deprecated, message: \"use replacement()\")\n2 | func oldCall() {}\n3 | func both() { oldCall(); oldCall() }\n  |               `- warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n4 | \n\nSameLine.swift:3:26: warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n1 | @available(*, deprecated, message: \"use replacement()\")\n2 | func oldCall() {}\n3 | func both() { oldCall(); oldCall() }\n  |                          `- warning: 'oldCall()' is deprecated: use replacement() [#DeprecatedDeclaration]\n4 | \n\n[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>\n";
+    const result = await parser.parse(makeCtx(stderr));
+    expect(result.status).toBe("pass");
+    expect(result.summary).toBe("0 errors, 2 warnings");
+    expect(result.failures).toMatchObject([
+      { file: "SameLine.swift", line: 3, column: 15, severity: "warning" },
+      { file: "SameLine.swift", line: 3, column: 26, severity: "warning" },
+    ]);
+    expect(result.failures![0].message).toBe(result.failures![1].message);
+    const blocks = stderr.split(/SameLine.swift:3:\d+: warning: [^\n]+\n/).slice(1);
+    expect(result.failures!.map((f) => f.details)).toEqual(blocks);
   });
 });

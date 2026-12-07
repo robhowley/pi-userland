@@ -58,8 +58,8 @@ describe('documented compiler bug regressions', () => {
     expect(result.status).toBe('fail');
     expect(result.summary).toBe('2 type errors');
     expect(result.failures).toEqual([
-      { id: 'a.ts:1:TS2304', file: 'a.ts', line: 1, message: 'first', rule: 'TS2304' },
-      { id: 'b.ts:2:TS2304', file: 'b.ts', line: 2, message: 'second', rule: 'TS2304' },
+      { id: 'a.ts:1:1:TS2304', file: 'a.ts', line: 1, column: 1, severity: 'error', message: 'first', rule: 'TS2304' },
+      { id: 'b.ts:2:1:TS2304', file: 'b.ts', line: 2, column: 1, severity: 'error', message: 'second', rule: 'TS2304' },
     ]);
   });
 
@@ -77,7 +77,7 @@ describe('documented compiler bug regressions', () => {
     expect(result.summary).toBe('1 type errors');
     expect(result.failures).toEqual([
       {
-        id: 'TS18003', rule: 'TS18003',
+        id: 'TS18003', rule: 'TS18003', severity: 'error',
         message: "No inputs were found in config file '/project/tsconfig.json'.",
       },
     ]);
@@ -101,9 +101,9 @@ describe('documented compiler bug regressions', () => {
     expect(result.status).toBe('fail');
     expect(result.summary).toBe('3 type errors');
     expect(result.failures).toEqual([
-      { id: 'src/a.ts:4:TS2304', file: 'src/a.ts', line: 4, rule: 'TS2304', message: "Cannot find name 'missing'." },
-      { id: 'TS6053', rule: 'TS6053', message: "File 'missing.ts' not found." },
-      { id: 'src/b.ts:9:TS2322', file: 'src/b.ts', line: 9, rule: 'TS2322', message: "Type 'number' is not assignable to type 'string'." },
+      { id: 'src/a.ts:4:2:TS2304', file: 'src/a.ts', line: 4, column: 2, severity: 'error', rule: 'TS2304', message: "Cannot find name 'missing'." },
+      { id: 'TS6053', rule: 'TS6053', severity: 'error', message: "File 'missing.ts' not found." },
+      { id: 'src/b.ts:9:1:TS2322', file: 'src/b.ts', line: 9, column: 1, severity: 'error', rule: 'TS2322', message: "Type 'number' is not assignable to type 'string'." },
     ]);
   });
 

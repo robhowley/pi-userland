@@ -1,3 +1,3 @@
-import legacy from '../legacy-parsers/javac-text';
-import { nativeParser } from '../native-parity-helper';
-export default nativeParser('javac-text', legacy);
+// Diagnostic retention intentionally differs from the frozen legacy parser.
+// The javac-text.test.ts cases assert the retained facts directly.
+export { default } from '../../extensions/structured-return/parsers/javac-text';

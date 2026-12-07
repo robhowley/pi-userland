@@ -21,6 +21,21 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("pyright-json parser", () => {
+  it("keeps mixed severities, multiline text and same-line columns without a supplied summary", async () => {
+    const result = await parser.parse(makeCtx(JSON.stringify({ generalDiagnostics: [
+      { file: "/project/a.py", severity: "warning", message: "Unused symbol\n  remove this binding", rule: "reportUnusedVariable", range: { start: { line: 4, character: 2 } } },
+      { file: "/project/a.py", severity: "error", message: "Wrong type\n  expected int\n  received str", rule: "reportAssignmentType", range: { start: { line: 4, character: 12 } } },
+      { file: "/project/a.py", severity: "information", message: 'Type of "value" is "str"', range: { start: { line: 7, character: 0 } } },
+    ] })));
+    expect(result.status).toBe("fail");
+    expect(result.summary).toBe("1 error, 1 warning, 1 information");
+    expect(result.failures).toHaveLength(3);
+    expect(result.failures![0]).toMatchObject({ file: "a.py", line: 5, column: 3, severity: "warning", message: "Unused symbol\n  remove this binding" });
+    expect(result.failures![1]).toMatchObject({ file: "a.py", line: 5, column: 13, severity: "error", message: "Wrong type\n  expected int\n  received str" });
+    expect(result.failures![2]).toMatchObject({ line: 8, column: 1, severity: "info", message: 'Type of "value" is "str"' });
+    expect(new Set(result.failures!.map(f => f.id)).size).toBe(3);
+  });
+
   it("single error → correct relative path, 1-based line, rule mapped, status fail", async () => {
     const cwd = "/project";
     const stdout = JSON.stringify({
@@ -43,7 +58,9 @@ describe("pyright-json parser", () => {
     expect(result.failures![0].file).toBe("src/app.py");
     expect(result.failures![0].line).toBe(4); // 0-based → 1-based
     expect(result.failures![0].rule).toBe("reportAssignmentType");
-    expect(result.failures![0].message).not.toContain("\n");
+    expect(result.failures![0].column).toBe(15);
+    expect(result.failures![0].severity).toBe("error");
+    expect(result.failures![0].message).toBe('Type "str" is not assignable to declared type "int"\n  "str" is not assignable to "int"');
   });
 
   it("multiple errors across files → correct count and paths", async () => {
@@ -75,7 +92,7 @@ describe("pyright-json parser", () => {
     expect(result.failures![1].file).toBe("b.py");
   });
 
-  it("warnings only (no errors) → status pass, empty failures", async () => {
+  it("warnings only (no errors) → status pass, warning retained", async () => {
     const stdout = JSON.stringify({
       generalDiagnostics: [
         {
@@ -91,7 +108,11 @@ describe("pyright-json parser", () => {
     const result = await parser.parse(makeCtx(stdout));
     expect(result.status).toBe("pass");
     expect(result.summary).toBe("1 warning");
-    expect(result.failures).toHaveLength(0);
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures![0]).toMatchObject({
+      file: "c.py", line: 1, column: 1, severity: "warning",
+      rule: "reportUnusedImport", message: 'Import "os" is not accessed',
+    });
   });
 
   it("no diagnostics → status pass", async () => {
