@@ -74,17 +74,20 @@ With automatic capture enabled, run `/remembrancer capture now` to review this s
 
 Available even when automatic capture or the extension is disabled:
 
-| Command                                     | Use                                                                          |
-| ------------------------------------------- | ---------------------------------------------------------------------------- |
-| `/remembrancer capture status`              | See job IDs, attempts used/remaining, failures, retry times and blockers.    |
-| `/remembrancer capture pause`               | Pause queued reviews and cancel running ones. Cancellation may take time.    |
-| `/remembrancer capture resume`              | Resume paused work without resetting attempts or retry delays.               |
-| `/remembrancer capture retry <full-job-id>` | Confirm two fresh attempts for one stopped job in Pi's interactive terminal. |
+| Command                                     | Use                                                                                        |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `/remembrancer capture status`              | See unfinished jobs, whether capture is paused, and how many task proposals need approval. |
+| `/remembrancer capture status details`      | See full job IDs, errors, retry times, and blockers.                                       |
+| `/remembrancer capture pause`               | Pause queued reviews and cancel running ones. Cancellation may take time.                  |
+| `/remembrancer capture resume`              | Resume paused work without resetting attempts or retry delays.                             |
+| `/remembrancer capture retry <full-job-id>` | Confirm two fresh attempts for one stopped job in Pi's interactive terminal.               |
 
 - Turning capture off prevents new jobs. Use **pause** to stop queued or running reviews.
 - Pause survives restarts; new evidence may still queue.
-- For **retry**, copy the full job ID from status.
+- For **retry**, copy the full job ID from `/remembrancer capture status details`.
 - Retry does not unpause capture or skip earlier jobs from that session.
+
+Neither status command starts or changes capture. “No unresolved jobs” doesn’t mean every session was captured.
 
 **Attempt limits:**
 

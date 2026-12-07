@@ -5,10 +5,15 @@ import { StringEnum, Type } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { CheckpointStore, defaultCheckpointFile } from './checkpoints.js';
 import { captureExecution, captureHost, loadRemembrancerConfig } from './config.js';
-import { CaptureHandoffError, preserveHandoff } from './capture-handoff.js';
+import {
+  CAPTURE_MANIFEST_VERSION,
+  CaptureHandoffError,
+  preserveHandoff,
+} from './capture-handoff.js';
 import { launchCaptureWorker } from './capture-worker.js';
 import { CAPTURE_MAX_ATTEMPTS, type CaptureStatus } from './capture-jobs.js';
 import { readProposalNotice } from './capture-notices.js';
+import { NATIVE_READER_UNAVAILABLE_DIAGNOSTIC } from './native-reader.js';
 import { openProposals } from './proposal-ui.js';
 import { proposalReadDescription, proposalReadParameters, readProposals } from './proposal-read.js';
 import { discoverSources } from './discovery.js';
@@ -74,7 +79,7 @@ type Batch = {
 
 export const REMEMBRANCER_COMMAND_NAME = 'remembrancer';
 export const REMEMBRANCER_COMMAND_USAGE =
-  'Usage: /remembrancer seed <Nd>\n       /remembrancer proposals\n       /remembrancer capture now|status|pause|resume\n       /remembrancer capture retry <full-job-id>\n       /remembrancer help';
+  'Usage: /remembrancer seed <Nd>\n       /remembrancer proposals\n       /remembrancer capture now|status|pause|resume\n       /remembrancer capture status details\n       /remembrancer capture retry <full-job-id>\n       /remembrancer help';
 export const REMEMBRANCER_HELP = [
   REMEMBRANCER_COMMAND_USAGE,
   'Seed saved-session evidence from a bounded historical window, then follow the Remembrancer skill.',
@@ -111,7 +116,7 @@ type RemembrancerCommandArgs =
   | { ok: true; mode: 'proposals' }
   | { ok: true; mode: 'seed'; duration: string }
   | { ok: true; mode: 'capture'; action: 'now' }
-  | { ok: true; mode: 'capture'; action: 'status' }
+  | { ok: true; mode: 'capture'; action: 'status'; details?: true }
   | { ok: true; mode: 'capture'; action: 'pause' }
   | { ok: true; mode: 'capture'; action: 'resume' }
   | { ok: true; mode: 'capture'; action: 'retry'; jobId: string }
@@ -131,6 +136,8 @@ export function parseRemembrancerCommandArgs(args: string): RemembrancerCommandA
       tokens.length === 2
     )
       return { ok: true, mode: 'capture', action };
+    if (action === 'status' && tokens.length === 3 && tokens[2] === 'details')
+      return { ok: true, mode: 'capture', action, details: true };
     if (action === 'retry' && tokens.length === 3)
       return { ok: true, mode: 'capture', action, jobId: tokens[2]! };
     return { ok: false, message: `Invalid capture command. ${REMEMBRANCER_COMMAND_USAGE}` };
@@ -167,6 +174,15 @@ export function getRemembrancerArgumentCompletions(prefix: string) {
   const tokens = input.trim().length === 0 ? [] : input.trim().split(/\s+/u);
 
   if (tokens.length === 0) return REMEMBRANCER_SUBCOMMANDS;
+  if (
+    tokens[0] === 'capture' &&
+    tokens[1] === 'status' &&
+    ((tokens.length === 2 && trailingWhitespace) || (tokens.length === 3 && !trailingWhitespace))
+  ) {
+    return 'details'.startsWith(tokens[2] ?? '')
+      ? [{ value: 'capture status details', label: 'details' }]
+      : null;
+  }
   if (tokens[0] === 'capture' && (tokens.length === 2 || trailingWhitespace)) {
     if (tokens.length > 2 || (tokens.length === 2 && trailingWhitespace)) return null;
     const partial = tokens.length === 2 ? tokens[1]! : '';
@@ -195,6 +211,60 @@ export function getRemembrancerArgumentCompletions(prefix: string) {
   return matches.length > 0
     ? matches.map((item) => ({ ...item, value: `seed ${item.value}` }))
     : null;
+}
+
+function captureStatusSummary(status: CaptureStatus, pending: number): string {
+  const counts = {
+    active: 0,
+    stopped: 0,
+    'waiting on a stopped job': 0,
+    'waiting on another job': 0,
+    'retry scheduled': 0,
+    queued: 0,
+    unsupported: 0,
+  };
+  const stopped = (job: CaptureStatus['jobs'][number]) =>
+    !job.activeAttemptId && job.state === 'failed' && !job.retryEligible;
+  const { jobs } = status;
+  const byId = new Map(jobs.map((job) => [job.manifest.id, job]));
+  const now = Date.now();
+  let readerUnavailable = 0;
+  for (const job of jobs) {
+    if (job.activeAttemptId) counts.active++;
+    else if (stopped(job)) {
+      counts.stopped++;
+      if (job.diagnostic === NATIVE_READER_UNAVAILABLE_DIAGNOSTIC) readerUnavailable++;
+    } else if (job.manifest.version !== CAPTURE_MANIFEST_VERSION) counts.unsupported++;
+    else if (job.blockedBy) {
+      const predecessor = byId.get(job.blockedBy);
+      if (predecessor && stopped(predecessor)) counts['waiting on a stopped job']++;
+      else counts['waiting on another job']++;
+    } else if (job.nextAttemptAt !== null && job.nextAttemptAt > now) counts['retry scheduled']++;
+    else counts.queued++;
+  }
+  const summary = Object.entries(counts)
+    .filter(([, count]) => count > 0)
+    .map(([label, count]) =>
+      label === 'unsupported'
+        ? `${count} unsupported saved job${count === 1 ? '' : 's'}`
+        : `${count} ${label}`,
+    );
+  const stoppedReasons = readerUnavailable
+    ? [
+        `${readerUnavailable} session reader unavailable`,
+        ...(counts.stopped > readerUnavailable
+          ? [
+              `${counts.stopped - readerUnavailable} other stopped job${counts.stopped - readerUnavailable === 1 ? '' : 's'}`,
+            ]
+          : []),
+      ]
+    : [];
+  return [
+    `Capture: ${status.paused ? 'paused; ' : ''}${summary.join(', ') || 'no unresolved jobs'}`,
+    ...(stoppedReasons.length ? [`Stopped: ${stoppedReasons.join(', ')}`] : []),
+    ...(pending > 0 ? [`Task proposals: ${pending} pending approval`] : []),
+    'Details: /remembrancer capture status details',
+  ].join('\n');
 }
 
 function captureJobStatus(job: CaptureStatus['jobs'][number]): string {
@@ -349,10 +419,14 @@ export default function remembrancer(pi: ExtensionAPI) {
       if (parsed.action === 'status') {
         const status = store().captureStatus();
         ctx.ui.notify(
-          [
-            `Capture: ${status.paused ? 'paused' : 'running permitted'}`,
-            ...(status.jobs.length ? status.jobs.map(captureJobStatus) : ['No unresolved jobs.']),
-          ].join('\n\n'),
+          parsed.details
+            ? [
+                `Capture: ${status.paused ? 'paused' : 'running permitted'}`,
+                ...(status.jobs.length
+                  ? status.jobs.map(captureJobStatus)
+                  : ['No unresolved jobs.']),
+              ].join('\n\n')
+            : captureStatusSummary(status, store().proposalNotice().pending),
           'info',
         );
         return;
