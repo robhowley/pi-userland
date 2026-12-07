@@ -246,6 +246,37 @@ it.each([
   }
 });
 
+it.each([0, 2])(
+  'keeps a fresh pytest interrupt report incomplete through command exit %s and rendering',
+  async (exitCode) => {
+    const cwd = temporary();
+    const fixture = path.join(import.meta.dirname, 'fixtures/junit/pytest/interrupt.xml');
+    const file = path.join(cwd, 'report.xml');
+    const marker = 'fixture command stopped before recording a test outcome';
+    const command = node(
+      `require('node:fs').copyFileSync(${JSON.stringify(fixture)},'report.xml');process.stdout.write(${JSON.stringify(marker)});process.exitCode=${exitCode};`,
+    );
+    const result = await tool(cwd)({ command, parseAs: 'junit-xml', artifactPaths: [file] });
+    expect(result.details).toMatchObject({
+      exitCode,
+      parser: 'junit-xml',
+      cancelled: false,
+      terminationSignal: null,
+      reportPaths: [file],
+    });
+    expect(result.content[0].text).toBe(
+      [
+        `${command} → cwd: ${cwd}`,
+        `partial report results; reported: 0 tests, 0 failures, 0 errors, 0 skipped; partial report ${JSON.stringify(file)}: declared 0 tests, represented at least 1 distinct testcases/aggregate tests`,
+        `exit: ${exitCode}`,
+        `report: ${JSON.stringify(file)}`,
+        `log: ${result.details.logPath}`,
+        marker,
+      ].join('\n'),
+    );
+  },
+);
+
 it('accepts same-test call and teardown records through an undeclared nested suite', async () => {
   const cwd = temporary();
   const file = path.join(cwd, 'counts.xml');
