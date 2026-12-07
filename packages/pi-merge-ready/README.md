@@ -19,8 +19,8 @@ The built-in GitHub provider requires `git` and an authenticated GitHub CLI (`gh
 | Goal                              | Command                                                           |
 | --------------------------------- | ----------------------------------------------------------------- |
 | Check the current branch PR       | `/merge-ready`                                                    |
-| Inspect the stack through this PR | `/merge-ready stack`                                              |
 | Toggle auto-repair                | `/merge-ready auto`                                               |
+| Check PRs in the current stack    | `/merge-ready stack`                                              |
 | Check another PR                  | `/merge-ready --url https://github.com/OWNER/REPO/pull/64`        |
 | Return machine-readable status    | `/merge-ready --url https://github.com/OWNER/REPO/pull/64 --json` |
 
@@ -103,29 +103,13 @@ Open items:
 
 Full pull request URLs are accepted. GitHub URLs remain supported by default. Detail URLs support a returned blocker; they are not separate action items.
 
-### `/merge-ready stack`
-
-In interactive Pi, open a read-only snapshot of the checkout's published GitHub native stack:
+See whether each PR in your current branch’s stack is ready to merge:
 
 ```text
 /merge-ready stack
 ```
 
-Pi determines membership from the current checkout at runtime. The popup lists unmerged PRs from the verified bottom through the current PR, bottom first. Merged members and descendants above the current PR are omitted. Each status uses the same badge, summary, state, and open-item details as `/merge-ready`, including `ready`, `unknown`, and `Open items: none`. Returned PR lifecycle is shown separately. There is no combined stack verdict.
-
-The popup opens immediately while loading. Use ↑/↓ or PgUp/PgDn to scroll, and Esc or your configured selection-cancel key to dismiss it. Opening the command again closes the prior popup and starts a fresh snapshot. Session replacement, reload, and shutdown close it too.
-
-Only GitHub native published stacks are supported, not Graphite, Gitstream, local branch tracking, or inferred ancestry. When membership cannot be verified, the popup shows only the ambient current-PR result, if available, with the reason:
-
-- `Not in a published native stack`: the authoritative lookup succeeded without membership.
-- `Stack source unsupported`: the checkout's source is unsupported.
-- `Stack membership unavailable: …`: membership could not be read or fully verified.
-
-An unavailable member read stays at that member's position. It is distinct from a returned `unknown` or no-PR status. Reads are non-atomic and show their read time. Rerun the command for another snapshot; there is no refresh, retry, polling, repair, or status-bar publication from this view.
-
-Reads are bounded to 20 retained members, 10 discovery pages, three concurrent PR reads, and a 20-second deadline. Incomplete or oversized membership falls back to the current PR rather than displaying a truncated stack. Dismissal stops new reads and ignores late results; already-started provider calls may continue until their timeout.
-
-This view preserves existing provider policy and status semantics. It does not add trunk-policy checks for higher stack layers. Outside interactive Pi, it explains how to use the existing single-PR command and performs no stack reads. `stack` takes no flags or operands; `/merge-ready`, `--url`, `--json`, and `auto` retain their existing behavior.
+The TUI shows each unmerged PR’s status and blockers, from the bottom of the stack through your current PR.
 
 ## Keep a PR moving
 
