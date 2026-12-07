@@ -100,8 +100,9 @@ function readAll(component: Component, width = 80): string {
   for (let index = 0; index < 500; index++) {
     const lines = component.render(width);
     for (const line of lines) {
-      if (width < 80) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
-      seen.add(line);
+      expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+      const sidePadding = Math.min(4, Math.floor((Math.max(1, width) - 1) / 2));
+      seen.add(line.slice(sidePadding));
     }
     component.handleInput?.('\u001b[B');
   }
@@ -117,7 +118,11 @@ describe('merge-ready stack popup', () => {
     expect(popup.component.render(80).join('\n')).toContain('Loading stack through current PR…');
     expect(popup.customOptions).toEqual({
       overlay: true,
-      overlayOptions: { width: 80, maxHeight: 24, margin: 1 },
+      overlayOptions: {
+        anchor: 'bottom-center',
+        width: '88%',
+        margin: { top: 1, right: 1, bottom: 7, left: 1 },
+      },
     });
     expect(reader).not.toHaveBeenCalled();
     await settle();
@@ -242,7 +247,7 @@ describe('merge-ready stack popup', () => {
       12,
     );
     await settle();
-    const text = readAll(popup.component);
+    const text = readAll(popup.component, 96);
     for (const result of [ready, blocked]) {
       for (const line of renderMergeReadyStatus(result).message.split('\n'))
         expect(text).toContain(line);
@@ -342,6 +347,235 @@ describe('merge-ready stack popup', () => {
     await popup.completion;
   });
 
+  it.each([
+    [1, 40, 1, 0],
+    [9, 40, 1, 0],
+    [10, 40, 1, 0],
+    [11, 80, 2, 0],
+    [12, 80, 3, 0],
+    [18, 84, 9, 0],
+    [30, 96, 21, 4],
+    [50, 144, 37, 4],
+    [100, 160, 75, 4],
+  ])(
+    'uses the supplied width and height ceiling at %i rows, %i columns',
+    async (rows, width, height, paddingRows) => {
+      const popup = openPopup(
+        async () =>
+          stack([
+            {
+              number: 44,
+              result: {
+                kind: 'status',
+                status: status(44, { summary: 'x'.repeat(10_000) }),
+              },
+            },
+          ]),
+        rows,
+      );
+      await settle();
+      const rendered = popup.component.render(width);
+      expect(rendered).toHaveLength(height);
+      expect(rendered.length).toBeLessThanOrEqual(
+        Math.max(1, Math.min(Math.floor(rows * 0.75), rows - 9)),
+      );
+      expect(rendered.slice(0, paddingRows / 2)).toEqual(Array(paddingRows / 2).fill(''));
+      if (paddingRows) expect(rendered.slice(-paddingRows / 2)).toEqual(['', '']);
+      // The compositor supplies right padding; text reserves four cells on both sides.
+      for (const line of rendered.filter(Boolean)) {
+        expect(line.startsWith('    ')).toBe(true);
+        expect(visibleWidth(line)).toBeLessThanOrEqual(width - 4);
+      }
+      const text = readAll(popup.component, width);
+      expect(text).toContain('x'.repeat(width - 8));
+      expect(text).toContain('Rerun /merge-ready stack for a');
+      const finalPage = popup.component.render(width);
+      expect(finalPage).toHaveLength(height);
+      if (height - paddingRows >= 3)
+        expect(finalPage[finalPage.length - 1 - paddingRows / 2]).toContain('Esc close');
+      else expect(text).not.toContain('Esc close');
+      popup.controller.abort();
+      await popup.completion;
+    },
+  );
+
+  it.each([
+    [12, 4, 0],
+    [18, 10, 0],
+    [25, 13, 4],
+    [30, 16, 4],
+    [50, 27, 4],
+    [100, 54, 4],
+  ])('keeps the current-only content budget at %i rows', async (rows, height, padding) => {
+    const popup = openPopup(
+      async () => ({
+        kind: 'current',
+        reason: 'x'.repeat(10_000),
+        readAt: READ_AT,
+      }),
+      rows,
+    );
+    await settle();
+    const lines = popup.component.render(96);
+    expect(lines).toHaveLength(height + padding);
+    expect(lines[Math.ceil(padding / 2)]).toBe('    Current PR only');
+    expect(lines[lines.length - 1 - Math.floor(padding / 2)]).toContain('Esc close');
+    expect(readAll(popup.component, 96)).toContain('Rerun /merge-ready stack for a new snapshot.');
+    popup.controller.abort();
+    await popup.completion;
+  });
+
+  it.each([false, true])(
+    'keeps loading and short stacks at the single-PR floor (with row: %s)',
+    async (withRow) => {
+      const popup = openPopup(
+        async () =>
+          stack(
+            withRow ? [{ number: 44, result: { kind: 'unavailable', reason: 'read failed' } }] : [],
+          ),
+        100,
+      );
+      const loading = popup.component.render(96);
+      expect(loading).toHaveLength(17);
+      expect(loading[14]).toContain('1-1/1');
+      popup.component.handleInput?.('\u001b[6~');
+      expect(popup.component.render(96)).toEqual(loading);
+      expect(loading.slice(0, 3)).toEqual(['', '', '    Loading stack through current PR…']);
+      expect(loading.slice(-2)).toEqual(['', '']);
+      await settle();
+      const lines = popup.component.render(96);
+      expect(lines).toHaveLength(17);
+      expect(lines[14]).toContain(withRow ? '1-8/8' : '1-4/4');
+      popup.component.handleInput?.('\u001b[6~');
+      expect(popup.component.render(96)).toEqual(lines);
+      expect(lines.slice(0, 2)).toEqual(['', '']);
+      expect(lines.slice(-2)).toEqual(['', '']);
+      expect(lines[2]).toContain('Stack through #44');
+      expect(lines.at(-3)).toContain('Esc close');
+      popup.controller.abort();
+      await popup.completion;
+    },
+  );
+
+  it.each([25, 30, 100])(
+    'keeps pending and ordinary full current-only PR height and footer stable at %i rows',
+    async (rows) => {
+      let resolve!: (snapshot: MergeReadyStackSnapshot) => void;
+      const reader = vi.fn<SnapshotReader>(
+        () =>
+          new Promise((yes) => {
+            resolve = yes;
+          }),
+      );
+      const popup = openPopup(reader, rows);
+      const loading = popup.component.render(120);
+      expect(loading).toHaveLength(17);
+      expect(loading[2]).toContain('Loading stack through current PR…');
+      expect(loading[14]).toContain('1-1/1');
+      expect(loading.slice(3, 14)).toEqual(Array(11).fill('    '));
+      await settle();
+      const current = status();
+      resolve({
+        kind: 'current',
+        reason: 'Not in a published native stack',
+        readAt: READ_AT,
+        status: current,
+      });
+      await settle();
+      const complete = popup.component.render(120);
+      const body = [
+        'Current PR only',
+        'Not in a published native stack',
+        `Snapshot · read ${READ_AT} · non-atomic`,
+        '',
+        ...renderMergeReadyStatus(current).message.split('\n'),
+        'Lifecycle: open',
+        '',
+        'Rerun /merge-ready stack for a new snapshot.',
+      ];
+      expect(body).toHaveLength(12);
+      expect(complete).toHaveLength(loading.length);
+      expect(complete.slice(2, 14)).toEqual(body.map((line) => `    ${line}`));
+      expect(complete[14]).toContain('1-12/12');
+      popup.component.handleInput?.('\u001b[6~');
+      expect(popup.component.render(120)).toEqual(complete);
+      expect(reader).toHaveBeenCalledOnce();
+      // Resizing clips padding first, then scrolls real rows; growing restores offset zero.
+      popup.terminal.rows = 21;
+      expect(popup.component.render(120)).toHaveLength(13);
+      expect(popup.component.render(120)[0]).toContain('Current PR only');
+      popup.terminal.rows = 12;
+      popup.component.render(120);
+      popup.component.handleInput?.('\u001b[6~');
+      expect(popup.component.render(120).at(-1)).toContain('4-6/12');
+      popup.terminal.rows = rows;
+      expect(popup.component.render(120)).toEqual(complete);
+      popup.component.handleInput?.('\u001b');
+      await popup.completion;
+    },
+  );
+
+  it.each(['failure', 'current'] as const)(
+    'keeps short %s results at the floor without fake scrolling',
+    async (kind) => {
+      const popup = openPopup(async () => {
+        if (kind === 'failure') throw new Error('read failed');
+        return { kind: 'current', reason: 'Stack source unsupported', readAt: READ_AT };
+      });
+      await settle();
+      const lines = popup.component.render(120);
+      expect(lines).toHaveLength(17);
+      expect(lines[2]).toContain(kind === 'failure' ? 'read failed' : 'Current PR only');
+      expect(lines[14]).toContain(kind === 'failure' ? '1-1/1' : '1-6/6');
+      popup.component.handleInput?.('\u001b[6~');
+      expect(popup.component.render(120)).toEqual(lines);
+      popup.controller.abort();
+      await popup.completion;
+    },
+  );
+
+  it.each([13, 14, 15, 16, 17])('trims padding before content at %i rows', async (rows) => {
+    const popup = openPopup(async () => stack([]), rows);
+    await settle();
+    const lines = popup.component.render(96);
+    expect(lines).toHaveLength(rows - 9);
+    expect(lines[0]).toContain('Stack through #44');
+    expect(lines[1]).toContain('GitHub native stack');
+    expect(lines[2]).toBe('    ');
+    expect(lines.at(-1)).toContain('Esc close');
+    expect(readAll(popup.component, 96)).toContain('Rerun /merge-ready stack for a new snapshot.');
+    popup.controller.abort();
+    await popup.completion;
+  });
+
+  it.each([
+    [1, 0],
+    [2, 0],
+    [3, 1],
+    [4, 1],
+    [5, 2],
+    [7, 3],
+    [8, 3],
+    [9, 4],
+    [84, 4],
+  ])(
+    'trims side padding at %i columns before losing the last content cell',
+    async (width, padding) => {
+      const popup = openPopup(() => new Promise(() => {}));
+      const lines = popup.component.render(width);
+      expect(lines[0]).toBe('');
+      expect(lines.at(-1)).toBe('');
+      expect(lines[1]).toBe('');
+      expect(lines.at(-2)).toBe('');
+      expect(lines[2]).toBe(
+        ' '.repeat(padding) + 'Loading stack through current PR…'.slice(0, width - padding * 2),
+      );
+      for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width - padding);
+      popup.controller.abort();
+      await popup.completion;
+    },
+  );
+
   it('bounds ANSI and wide-character lines on tiny terminals and resize, keeping every item reachable', async () => {
     const current = status(44, {
       summary: '\u001b[31m界面😀\u001b[0m',
@@ -363,18 +597,36 @@ describe('merge-ready stack popup', () => {
     }
     popup.terminal.rows = 10;
     popup.component.invalidate();
+    expect(popup.component.render(20)).toHaveLength(1);
     const text = readAll(popup.component, 20);
+    expect(text).not.toContain('Esc close');
     expect(text).toContain('界面😀');
     for (let index = 0; index < 30; index++) {
       expect(text).toContain(`item-${index}`);
       expect(text).toContain(`detail-${index}`);
     }
+    expect(text).toContain('Rerun');
+    expect(text).toContain('/merge-ready');
+    expect(text).toContain('snapshot.');
     popup.component.handleInput?.('\u001b[5~');
     popup.terminal.rows = 50;
-    const resized = popup.component.render(80);
-    expect(resized.length).toBeLessThanOrEqual(24);
-    for (const line of resized) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
+    const resized = popup.component.render(120);
+    expect(resized).toHaveLength(37);
+    for (const line of resized) expect(visibleWidth(line)).toBeLessThanOrEqual(116);
+    expect(resized[0]).toBe('');
+    expect(resized.at(-1)).toBe('');
+    expect(resized[1]).toBe('');
+    expect(resized.at(-2)).toBe('');
+    expect(resized.at(-3)).toContain('Esc close');
     popup.component.handleInput?.('\u001b[6~');
+    expect(popup.component.render(120).join('\n')).toContain('detail-29');
+    popup.terminal.rows = 12;
+    popup.component.invalidate();
+    expect(readAll(popup.component)).toContain('detail-29');
+    const compact = popup.component.render(80);
+    expect(compact).toHaveLength(3);
+    expect(compact.join('\n')).toContain('Rerun /merge-ready stack for a new snapshot.');
+    expect(compact.at(-1)).toContain('Esc close');
     popup.controller.abort();
     await popup.completion;
   });

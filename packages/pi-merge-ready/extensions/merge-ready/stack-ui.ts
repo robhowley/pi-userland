@@ -11,6 +11,13 @@ import type {
   MergeReadyTarget,
 } from './types.js';
 
+const FALLBACK_HEIGHT_PERCENT = 54;
+// Ordinary current-only PR: heading/reason/read time, separator, six status rows
+// (including lifecycle), separator and rerun = 12 body rows, plus footer and 4 padding.
+const SINGLE_PR_BODY_ROWS = 12;
+const MINIMUM_HEIGHT = SINGLE_PR_BODY_ROWS + 1 + 4;
+const STACK_MARGIN = { top: 1, right: 1, bottom: 7, left: 1 };
+
 // Shared with the existing command so stack rows retain the single-PR display rules.
 export function formatMergeReadyStatusLines(status: MergeReadyStatus): string[] {
   const badgeId = selectMergeReadyBadgeId(status);
@@ -101,32 +108,72 @@ export async function showMergeReadyStackPopup(options: {
 
         return {
           render(width: number): string[] {
-            const columns = Math.max(1, Math.min(80, width));
-            const height = Math.max(1, Math.min(24, tui.terminal.rows - 2));
+            const columns = Math.max(1, width);
+            const sidePadding = Math.min(4, Math.floor((columns - 1) / 2));
+            const innerWidth = columns - sidePadding * 2;
+            const availableHeight = Math.max(
+              1,
+              tui.terminal.rows - STACK_MARGIN.top - STACK_MARGIN.bottom,
+            );
+            const isStack = snapshot?.kind === 'stack';
+            const frameHeight = isStack
+              ? Math.max(1, Math.min(Math.floor(tui.terminal.rows * 0.75), availableHeight - 1))
+              : availableHeight;
+            const contentHeight = isStack
+              ? frameHeight
+              : Math.max(
+                  1,
+                  Math.min(
+                    Math.max(
+                      SINGLE_PR_BODY_ROWS + 1,
+                      Math.floor((tui.terminal.rows * FALLBACK_HEIGHT_PERCENT) / 100),
+                    ),
+                    availableHeight,
+                  ),
+                );
             const content = snapshot
               ? snapshotLines(snapshot)
               : [failure ?? 'Loading stack through current PR…'];
             const lines = content.flatMap((line) =>
-              wrapTextWithAnsi(line, columns).map((part) => truncateToWidth(part, columns)),
+              wrapTextWithAnsi(line, innerWidth).map((part) => truncateToWidth(part, innerWidth)),
             );
+            // Trim padding before the single-PR content floor in tight terminals.
+            const reservedHeight = Math.min(
+              contentHeight,
+              isStack
+                ? SINGLE_PR_BODY_ROWS + 1
+                : Math.max(SINGLE_PR_BODY_ROWS + 1, lines.length + (contentHeight >= 3 ? 1 : 0)),
+            );
+            const paddingRows = Math.min(4, frameHeight - reservedHeight);
+            const height = Math.min(contentHeight, frameHeight - paddingRows);
             const hasFooter = height >= 3;
             pageSize = Math.max(1, height - (hasFooter ? 1 : 0));
             lineCount = lines.length;
             offset = Math.max(0, Math.min(offset, lineCount - pageSize));
             const window = lines.slice(offset, offset + pageSize);
             if (offset === 0 && window[0]) window[0] = theme.fg('accent', window[0]);
+            // Blank space fixes the footer position without adding scrollable content.
+            const minimumBodyHeight = Math.min(
+              pageSize,
+              Math.min(MINIMUM_HEIGHT, frameHeight) - paddingRows - (hasFooter ? 1 : 0),
+            );
+            while (window.length < minimumBodyHeight) window.push('');
             if (hasFooter) {
               window.push(
                 theme.fg(
                   'dim',
                   truncateToWidth(
                     `↑↓ / PgUp PgDn scroll · Esc close · ${offset + 1}-${Math.min(lineCount, offset + pageSize)}/${lineCount}`,
-                    columns,
+                    innerWidth,
                   ),
                 ),
               );
             }
-            return window;
+            return [
+              ...Array<string>(Math.ceil(paddingRows / 2)).fill(''),
+              ...window.map((line) => ' '.repeat(sidePadding) + line),
+              ...Array<string>(Math.floor(paddingRows / 2)).fill(''),
+            ];
           },
           handleInput(data: string): void {
             if (closed) return;
@@ -147,7 +194,14 @@ export async function showMergeReadyStackPopup(options: {
           dispose: close,
         };
       },
-      { overlay: true, overlayOptions: { width: 80, maxHeight: 24, margin: 1 } },
+      {
+        overlay: true,
+        overlayOptions: {
+          anchor: 'bottom-center',
+          width: '88%',
+          margin: STACK_MARGIN,
+        },
+      },
     );
     // Older RPC contexts expose custom(), but never invoke its factory.
     if (!factoryStarted && !controller.signal.aborted) return 'unavailable';
