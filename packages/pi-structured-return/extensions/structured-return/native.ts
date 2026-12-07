@@ -192,7 +192,10 @@ function validRun(result: Record<string, unknown>): boolean {
   return (
     ['stdoutPath', 'stderrPath', 'logPath'].every((key) => typeof result[key] === 'string') &&
     Number.isSafeInteger(result.exitCode) &&
-    typeof result.cancelled === 'boolean'
+    typeof result.cancelled === 'boolean' &&
+    (result.terminationSignal === undefined ||
+      result.terminationSignal === null ||
+      Number.isSafeInteger(result.terminationSignal))
   );
 }
 
@@ -208,6 +211,7 @@ export type NativeRun = {
   logPath: string;
   exitCode: number;
   cancelled: boolean;
+  terminationSignal?: number | null;
 };
 export function runNative(
   command: string,

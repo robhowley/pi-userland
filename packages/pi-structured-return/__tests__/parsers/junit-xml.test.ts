@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
 import parser from "../../extensions/structured-return/parsers/junit-xml";
+import { nativeParse } from "../native-parity-helper";
 import type { RunContext } from "../../extensions/structured-return/types";
 
 function makeCtx(xml: string, cwd = "/project"): RunContext {
@@ -612,16 +613,17 @@ at tests/MathTest.php:5</failure>
       expect(result.failures![1].message).toBe("bar exploded");
     });
 
-    it("skips empty artifact files gracefully", async () => {
+    it("marks empty artifact files incomplete while retaining valid siblings", async () => {
       const ctx = makeMultiCtx({
         "TEST-FooTest.xml": `<testsuite name="FooTest" tests="1" failures="0" errors="0">
           ${PASSING("a")}
         </testsuite>`,
         "TEST-Empty.xml": "",
       });
-      const result = await parser.parse(ctx);
-      expect(result.status).toBe("pass");
-      expect(result.summary).toBe("1 passed");
+      const result = await nativeParse("junit-xml", ctx);
+      expect(result.status).toBe("error");
+      expect(result.summary).toContain("reported: 1 tests");
+      expect(result.summary).toContain("empty report");
     });
   });
 });
