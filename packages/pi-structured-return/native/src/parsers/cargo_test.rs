@@ -9,6 +9,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     )
     .unwrap();
     let header_re = Regex::new(r"^---- (.+) stdout ----$").unwrap();
+    let run_re = Regex::new(r"^running [0-9]+ tests?$").unwrap();
     let diagnostic_re = Regex::new(r"^(error|warning)(?:\[([^\]]+)\])?: (.+)").unwrap();
     let source_re = Regex::new(r"^\s*--> (.+):([0-9]+):([0-9]+)").unwrap();
     let mut passed = 0_u64;
@@ -16,6 +17,8 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut ignored = 0_u64;
     let mut found_summary = false;
     let mut captured_stdout = false;
+    let mut capture_footer = None;
+    let mut capture_names = Vec::new();
     let mut blocks: Vec<(String, Vec<&str>)> = Vec::new();
     let mut diagnostics: Vec<(String, Option<String>, String, Vec<&str>)> = Vec::new();
     let mut in_diagnostic = false;
@@ -23,28 +26,38 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let lines: Vec<_> = log.lines().collect();
     for (index, raw) in lines.iter().copied().enumerate() {
         let line = raw.trim();
-        // Libtest closes captured output with a name list followed by its footer.
-        // A bare `failures:` in user output is not that boundary.
-        let section_footer = (line == "failures:" || line == "successes:")
-            && lines[index + 1..]
-                .iter()
-                .position(|line| count_re.is_match(line.trim()))
-                .is_some_and(|end| {
-                    let names: Vec<_> = lines[index + 1..index + 1 + end]
+        if let Some(m) = header_re
+            .captures(line)
+            .filter(|m| !captured_stdout || capture_names.contains(&&m[1]))
+        {
+            if !captured_stdout {
+                // Use the last closing name list in this run. Earlier lists and
+                // footers may be saved output printed by the failing test.
+                let end = lines[index + 1..]
+                    .iter()
+                    .position(|line| run_re.is_match(line.trim()))
+                    .map_or(lines.len(), |offset| index + 1 + offset);
+                let footer = (index + 1..end).rev().find_map(|start| {
+                    if !matches!(lines[start].trim(), "failures:" | "successes:") {
+                        return None;
+                    }
+                    let count = lines[start + 1..end]
+                        .iter()
+                        .position(|line| count_re.is_match(line.trim()))?;
+                    let names: Vec<_> = lines[start + 1..start + 1 + count]
                         .iter()
                         .map(|line| line.trim())
                         .filter(|line| !line.is_empty())
                         .collect();
-                    !names.is_empty()
-                        && names
-                            .iter()
-                            .all(|line| blocks.iter().any(|(name, _)| line == name))
+                    names.contains(&&m[1]).then_some((start, names))
                 });
-        if let Some(m) = header_re.captures(line) {
+                capture_footer = footer.as_ref().map(|(start, _)| *start);
+                capture_names = footer.map(|(_, names)| names).unwrap_or_default();
+            }
             captured_stdout = true;
             in_diagnostic = false;
             blocks.push((m[1].to_owned(), Vec::new()));
-        } else if section_footer
+        } else if capture_footer == Some(index)
             || (!captured_stdout && (line == "failures:" || line == "successes:"))
         {
             captured_stdout = false;

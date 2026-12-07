@@ -107,6 +107,26 @@ describe("cargo-test parser", () => {
     expect(result.failures![0].details).not.toContain("    captured_markers");
   });
 
+  it.each([
+    "---- other stdout ----",
+    "failures:\n    captured_markers\n\ntest result: FAILED. 7 passed; 1 failed; 0 ignored;",
+  ])("keeps saved reporter delimiters inside the original failure (%j)", async (saved) => {
+    const output = fs.readFileSync(new URL("../fixtures/cargo-test/captured-markers-1.88.0.txt", import.meta.url), "utf8")
+      .replace("before\n", `before\n${saved}\n`);
+    const result = await parser.parse(makeCtx(output));
+    expect(result).toMatchObject({ status: "fail", summary: "1 failed, 0 passed" });
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures![0]).toMatchObject({
+      testId: "captured_markers", file: "src/lib.rs", line: 4, column: 5,
+      details: `before\n${saved}\nfailures:\nerror: expected text\nsuccesses:\nafter\n\n` +
+        "thread 'captured_markers' panicked at src/lib.rs:4:5:\nactual failure\n" +
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+    });
+    const aggregate = await parser.parse(makeCtx(ALL_PASSING + output + output));
+    expect(aggregate).toMatchObject({ status: "fail", summary: "2 failed, 2 passed" });
+    expect(aggregate.failures).toEqual([result.failures![0], result.failures![0]]);
+  });
+
   it("does not turn real passing --nocapture test output into compiler diagnostics", async () => {
     const output = fs.readFileSync(new URL("../fixtures/cargo-test/nocapture-1.88.0.txt", import.meta.url), "utf8");
     expect(output).toContain("error: expected text\nwarning: expected text");
