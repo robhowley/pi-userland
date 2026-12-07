@@ -325,7 +325,9 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
       'Progress rows obey the 80-column cap',
     );
     if (width >= 24) {
+      // Rejoin wrapped escape sequences before decoding them.
       const unwrapped = expanded
+        .replace(/\s/g, '')
         .replace(/\\u([0-9a-f]{4})/g, (_match, hex) =>
           String.fromCharCode(Number.parseInt(hex, 16)),
         )
