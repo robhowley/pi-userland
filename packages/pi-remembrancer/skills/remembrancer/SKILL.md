@@ -108,18 +108,21 @@ On a missing/stale proposal error, discard all partial detail/evidence for that 
 
 Available even when capture or the extension is disabled:
 
-| Command                                     | Use                                                                |
-| ------------------------------------------- | ------------------------------------------------------------------ |
-| `/remembrancer capture status`              | Check job ID, reason, attempts remaining, retry time and blockers. |
-| `/remembrancer capture pause`               | Stop capture work. Cancellation may take time.                     |
-| `/remembrancer capture resume`              | Resume paused work, not stopped jobs.                              |
-| `/remembrancer capture retry <full-job-id>` | Give one stopped job two fresh attempts, with user confirmation.   |
+| Command                                     | Use                                                              |
+| ------------------------------------------- | ---------------------------------------------------------------- |
+| `/remembrancer capture status`              | Summarize unresolved stored jobs and pending task proposals.     |
+| `/remembrancer capture status details`      | Check IDs, diagnostics, allowance, retry times and predecessors. |
+| `/remembrancer capture pause`               | Stop capture work. Cancellation may take time.                   |
+| `/remembrancer capture resume`              | Resume paused work, not stopped jobs.                            |
+| `/remembrancer capture retry <full-job-id>` | Give one stopped job two fresh attempts, with user confirmation. |
+
+Status counts unresolved stored jobs, including active work and whether capture is paused, not unimported inbox signals or worker health. Pending task approvals are separate from job counts. Use details for full IDs, allowance, retry dates and diagnostics. Neither status command wakes work, starts a model turn, changes pause or grants retries.
 
 **Retry rules:**
 
-- Use one full job ID, never a prefix or batch.
+- Copy one full job ID from status details, never a prefix or batch.
 - Require UI confirmation of the reason and allowance; no headless approval.
-- If the job changes, recheck status and get fresh approval.
+- If the job changes, recheck status details and get fresh approval.
 - Retry does not resume capture, skip blockers or approve task changes.
 
 ### Review saved proposals

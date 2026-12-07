@@ -76,15 +76,20 @@ Available even when automatic capture or the extension is disabled:
 
 | Command                                     | Use                                                                          |
 | ------------------------------------------- | ---------------------------------------------------------------------------- |
-| `/remembrancer capture status`              | See job IDs, attempts used/remaining, failures, retry times and blockers.    |
+| `/remembrancer capture status`              | Summarize unresolved stored jobs and pending task proposals.                 |
+| `/remembrancer capture status details`      | See job IDs, attempts used/remaining, diagnostics, retry times and blockers. |
 | `/remembrancer capture pause`               | Pause queued reviews and cancel running ones. Cancellation may take time.    |
 | `/remembrancer capture resume`              | Resume paused work without resetting attempts or retry delays.               |
 | `/remembrancer capture retry <full-job-id>` | Confirm two fresh attempts for one stopped job in Pi's interactive terminal. |
 
 - Turning capture off prevents new jobs. Use **pause** to stop queued or running reviews.
 - Pause survives restarts; new evidence may still queue.
-- For **retry**, copy the full job ID from status.
+- For **retry**, copy the full job ID from `/remembrancer capture status details`.
 - Retry does not unpause capture or skip earlier jobs from that session.
+
+Status summarizes unresolved stored jobs, including active work and whether capture is paused. It does not include unimported inbox signals or establish worker health. Pending task approvals are counted separately, even when no jobs remain.
+
+Use details for full job IDs, attempt allowance, retry dates and diagnostics. Neither status command wakes work, starts a model turn, changes pause or grants retries.
 
 **Attempt limits:**
 
