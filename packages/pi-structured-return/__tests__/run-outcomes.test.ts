@@ -166,7 +166,7 @@ it('compares testcase counts, keeps partial findings, and accepts aggregate-only
   expect(overlapping.summary).not.toContain('partial');
   expect(overlapping.failures?.map(({ message }) => message)).toEqual(['call', 'teardown']);
   // Some producers emit separate records for call failure and teardown error.
-  // Neither extra records nor overlapping problems prove missing tests.
+  // Identifiable call/teardown pairs and overlapping problems need not be partial.
   for (const records of [
     '<testcase name="a"><failure message="call"/><error message="teardown"/></testcase>',
     '<testcase name="a"><failure message="call"/></testcase><testcase name="a"><error message="teardown"/></testcase>',
@@ -178,6 +178,88 @@ it('compares testcase counts, keeps partial findings, and accepts aggregate-only
     expect(parsed.summary).toBe('reported: 3 tests, 1 failures, 1 errors, 1 skipped');
     expect(parsed.summary).not.toContain('partial');
     expect(parsed.failures?.map(({ message }) => message)).toEqual(['call', 'teardown']);
+  }
+});
+
+it.each(['failures', 'errors', 'skipped'])(
+  'rejects individual %s counts above the declared test total at every suite level',
+  async (outcome) => {
+    const cwd = temporary();
+    const file = path.join(cwd, 'counts.xml');
+    for (const xml of [
+      `<testsuite tests="1" ${outcome}="2"/>`,
+      `<testsuites tests="1" ${outcome}="2"/>`,
+      `<testsuites><testsuite tests="1" ${outcome}="2"/><testsuite tests="2" failures="1"><testcase name="a"><failure message="kept"/></testcase><testcase name="b"/></testsuite></testsuites>`,
+    ]) {
+      fs.writeFileSync(file, xml);
+      const parsed = await nativeParse('junit-xml', parserContext(cwd, [file]));
+      expect(parsed.status, xml).toBe('error');
+      expect(parsed.summary).toContain(`${outcome} exceed total tests`);
+      expect(parsed.summary).not.toContain('passed');
+      expect(parsed.failures?.map(({ message }) => message)).toEqual(
+        xml.includes('message="kept"') ? ['kept'] : [],
+      );
+    }
+  },
+);
+
+it.each([
+  ['zero tests', 0, '<testcase name="a"/>', []],
+  ['distinct passing tests', 1, '<testcase name="a"/><testcase name="b"/>', []],
+  [
+    'distinct failing tests',
+    1,
+    '<testcase name="a"><failure message="call"/></testcase><testcase name="b"><error message="teardown"/></testcase>',
+    ['call', 'teardown'],
+  ],
+  [
+    'distinct classes',
+    1,
+    '<testcase name="a" classname="A"><failure message="call"/></testcase><testcase name="a" classname="B"><error message="teardown"/></testcase>',
+    ['call', 'teardown'],
+  ],
+  [
+    'distinct files',
+    1,
+    '<testcase name="a" file="a.py"><failure message="call"/></testcase><testcase name="a" file="b.py"><error message="teardown"/></testcase>',
+    ['call', 'teardown'],
+  ],
+  [
+    'unnamed records',
+    1,
+    '<testcase><failure message="call"/></testcase><testcase><error message="teardown"/></testcase>',
+    ['call', 'teardown'],
+  ],
+] as const)('rejects excess testcase records for %s', async (_label, tests, records, messages) => {
+  const cwd = temporary();
+  const file = path.join(cwd, 'counts.xml');
+  for (const xml of [
+    `<testsuite tests="${tests}">${records}</testsuite>`,
+    `<testsuites tests="${tests}"><testsuite>${records}</testsuite></testsuites>`,
+  ]) {
+    fs.writeFileSync(file, xml);
+    const parsed = await nativeParse('junit-xml', parserContext(cwd, [file]));
+    expect(parsed.status, xml).toBe('error');
+    expect(parsed.summary).toContain('partial report');
+    expect(parsed.summary).not.toContain('passed');
+    expect(parsed.failures?.map(({ message }) => message)).toEqual(messages);
+  }
+});
+
+it('accepts same-test call and teardown records through an undeclared nested suite', async () => {
+  const cwd = temporary();
+  const file = path.join(cwd, 'counts.xml');
+  for (const call of ['', '<failure message="call"/>']) {
+    fs.writeFileSync(
+      file,
+      `<testsuites tests="1"><testsuite><testcase name="a" classname="A" file="a.py">${call}</testcase><testcase name="a" classname="A" file="a.py"><error message="teardown"/></testcase></testsuite></testsuites>`,
+    );
+    const parsed = await nativeParse('junit-xml', parserContext(cwd, [file]));
+    expect(parsed.status).toBe('fail');
+    expect(parsed.summary).not.toContain('partial');
+    expect(parsed.failures?.map(({ message }) => message)).toEqual(
+      call ? ['call', 'teardown'] : ['teardown'],
+    );
   }
 });
 

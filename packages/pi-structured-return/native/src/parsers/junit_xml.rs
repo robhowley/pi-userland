@@ -380,6 +380,16 @@ fn represented_outcome(node: &Node, name: &str) -> (f64, bool) {
     (total, known && complete)
 }
 
+fn minimum_tests(node: &Node) -> f64 {
+    count_attr(node, "tests").unwrap_or_else(|| {
+        node.direct_cases.minimum_tests() as f64
+            + node
+                .children_named("testsuite")
+                .map(minimum_tests)
+                .sum::<f64>()
+    })
+}
+
 fn check_counts(node: &Node, source: &str, issues: &mut Vec<String>) -> bool {
     let mut ambiguous = node
         .children_named("testcase")
@@ -394,6 +404,11 @@ fn check_counts(node: &Node, source: &str, issues: &mut Vec<String>) -> bool {
     }
     for name in ["failures", "errors", "skipped"] {
         if let Some(declared) = count_attr(node, name) {
+            if count_attr(node, "tests").is_some_and(|tests| declared > tests) {
+                issues.push(format!(
+                    "partial report {source:?}: {name} exceed total tests"
+                ));
+            }
             let (represented, complete) = represented_outcome(node, name);
             if declared < represented || (complete && declared > represented) {
                 issues.push(format!(
@@ -416,8 +431,16 @@ fn check_counts(node: &Node, source: &str, issues: &mut Vec<String>) -> bool {
             if declared > represented {
                 issues.push(format!("partial report {source:?}: declared {} tests, represented {} testcases/aggregate tests", num_string(declared), num_string(represented)));
             } else if declared < represented {
-                // Pytest can emit separate call/teardown records for one test.
-                // Extra records do not prove missing tests or distinct failures.
+                // Pytest can emit call/teardown records for the same test.
+                // Only matching testcase identities can explain extra records.
+                let minimum = node.direct_cases.minimum_tests() as f64
+                    + node
+                        .children_named("testsuite")
+                        .map(minimum_tests)
+                        .sum::<f64>();
+                if declared < minimum {
+                    issues.push(format!("partial report {source:?}: declared {} tests, represented at least {} distinct testcases/aggregate tests", num_string(declared), num_string(minimum)));
+                }
                 ambiguous = true;
             }
         }

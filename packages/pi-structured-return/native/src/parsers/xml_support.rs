@@ -4,7 +4,10 @@ use quick_xml::{
     Reader,
 };
 use regex::Regex;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 // Match literal general entities, skipping comments and quoted DTD text so
 // declarations inside either cannot become entities. SYSTEM/PUBLIC and
@@ -60,6 +63,14 @@ pub struct CaseCounts {
     pub failures: usize,
     pub errors: usize,
     pub skipped: usize,
+    named_records: usize,
+    // Keep (name, classname, file), not the full passing testcase tree.
+    identities: BTreeSet<(String, String, String)>,
+}
+impl CaseCounts {
+    pub fn minimum_tests(&self) -> usize {
+        self.tests - self.named_records + self.identities.len()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -73,17 +84,29 @@ pub struct Node {
 fn append_node(parent: &mut Node, node: Node) {
     if node.name == "testcase" {
         parent.direct_cases.tests += 1;
-        if node.child("failure").is_some() {
+        let failure = node.child("failure").is_some();
+        let error = node.child("error").is_some();
+        let skipped = node.child("skipped").is_some();
+        if let Some(name) = node.attr("name").filter(|name| !name.is_empty()) {
+            let identity = (
+                name.to_owned(),
+                node.attr("classname").unwrap_or("").to_owned(),
+                node.attr("file").unwrap_or("").to_owned(),
+            );
+            parent.direct_cases.named_records += 1;
+            parent.direct_cases.identities.insert(identity);
+        }
+        if failure {
             parent.direct_cases.failures += 1;
         }
-        if node.child("error").is_some() {
+        if error {
             parent.direct_cases.errors += 1;
         }
-        if node.child("failure").is_none() && node.child("error").is_none() {
-            if node.child("skipped").is_some() {
+        if !failure && !error {
+            if skipped {
                 parent.direct_cases.skipped += 1;
             }
-            // Count successful cases without retaining their attributes/tree.
+            // Retain only compact identity counts for successful cases.
             return;
         }
     }
