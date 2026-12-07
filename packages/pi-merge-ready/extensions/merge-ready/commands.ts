@@ -122,7 +122,11 @@ export function registerMergeReadyCommand(
       }
 
       if (parsedArgs.mode === 'stack') {
-        if (ctx.mode !== 'tui' || ctx.hasUI === false || !ctx.ui.custom) {
+        if (
+          (ctx.mode !== undefined && ctx.mode !== 'tui') ||
+          (ctx.mode === undefined ? ctx.hasUI !== true : ctx.hasUI === false) ||
+          !ctx.ui.custom
+        ) {
           ctx.ui.notify(
             'The stack view requires interactive Pi. Use /merge-ready or /merge-ready --url <PR URL> for a single PR.',
             'warning',
@@ -136,7 +140,7 @@ export function registerMergeReadyCommand(
         previous?.abort();
         try {
           if (controller.signal.aborted) return;
-          await showMergeReadyStackPopup({
+          const result = await showMergeReadyStackPopup({
             ui: { custom: ctx.ui.custom.bind(ctx.ui) },
             exec: createCommandExec(pi, ctx),
             cwd: ctx.cwd,
@@ -145,6 +149,12 @@ export function registerMergeReadyCommand(
               dependencies.createUrlStatusReader ?? createMergeReadyUrlStatusReader,
             controller,
           });
+          if (result === 'unavailable' && activePopup === controller) {
+            ctx.ui.notify(
+              'The stack view requires interactive Pi. Use /merge-ready or /merge-ready --url <PR URL> for a single PR.',
+              'warning',
+            );
+          }
         } finally {
           controller.abort();
           if (activePopup === controller) activePopup = undefined;

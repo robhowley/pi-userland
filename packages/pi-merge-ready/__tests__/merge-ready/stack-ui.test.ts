@@ -127,6 +127,34 @@ describe('merge-ready stack popup', () => {
     await popup.completion;
   });
 
+  it.each([false, true])(
+    'reports a noop custom factory only if not cancelled (%s)',
+    async (cancelled) => {
+      const controller = new AbortController();
+      const readSnapshot = vi.fn<SnapshotReader>();
+      let finish!: () => void;
+      const completion = showMergeReadyStackPopup({
+        ui: {
+          custom: (() =>
+            new Promise<void>((resolve) => {
+              finish = resolve;
+            })) as ExtensionContext['ui']['custom'],
+        },
+        controller,
+        cwd: '/repo',
+        exec: vi.fn(),
+        getStatus: vi.fn(),
+        createUrlStatusReader: vi.fn(),
+        readSnapshot,
+      });
+      if (cancelled) controller.abort();
+      finish();
+      expect(await completion).toBe(cancelled ? undefined : 'unavailable');
+      expect(readSnapshot).not.toHaveBeenCalled();
+      expect(controller.signal.aborted).toBe(true);
+    },
+  );
+
   it('does not start a read if dismissed before admission', async () => {
     const reader = vi.fn<SnapshotReader>();
     const popup = openPopup(reader);

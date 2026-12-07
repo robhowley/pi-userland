@@ -1162,7 +1162,7 @@ describe('/merge-ready stack', () => {
     ]);
   });
 
-  it.each(['rpc', 'json', 'print', undefined] as const)(
+  it.each(['rpc', 'json', 'print'] as const)(
     'does no discovery outside interactive mode (%s)',
     async (mode) => {
       const { registerMergeReadyCommand } =
@@ -1172,8 +1172,8 @@ describe('/merge-ready stack', () => {
       const createUrlStatusReader = vi.fn();
       registerMergeReadyCommand(api, { getStatus, createUrlStatusReader });
       const ctx = createCommandContext();
-      if (mode === undefined) delete ctx.mode;
-      else ctx.mode = mode;
+      ctx.mode = mode;
+      ctx.hasUI = true;
       attachPopup(ctx);
       await getCommand(MERGE_READY_COMMAND_NAME)?.('stack', ctx);
       expect(ctx.ui.notify).toHaveBeenCalledWith(
@@ -1189,7 +1189,7 @@ describe('/merge-ready stack', () => {
     },
   );
 
-  it.each(['missing custom', 'no UI'])(
+  it.each(['missing custom', 'no UI', 'legacy missing UI', 'legacy no UI'])(
     'does no reads when interactive UI is unavailable (%s)',
     async (condition) => {
       const { registerMergeReadyCommand } =
@@ -1197,10 +1197,12 @@ describe('/merge-ready stack', () => {
       const { api, getCommand } = createMockAPI();
       registerMergeReadyCommand(api);
       const ctx = createCommandContext();
-      if (condition === 'no UI') {
+      if (condition !== 'missing custom') {
         attachPopup(ctx);
         ctx.hasUI = false;
       }
+      if (condition.startsWith('legacy')) delete ctx.mode;
+      if (condition === 'legacy missing UI') delete ctx.hasUI;
       await getCommand(MERGE_READY_COMMAND_NAME)?.('stack', ctx);
       expect(api.exec).not.toHaveBeenCalled();
       expect(readStackSnapshot).not.toHaveBeenCalled();
@@ -1228,41 +1230,104 @@ describe('/merge-ready stack', () => {
     expect(readStackSnapshot).not.toHaveBeenCalled();
   });
 
-  it('opens loading immediately, passes injected readers, and bypasses ownership, sync, and repairs', async () => {
+  it.each(['tui', 'legacy'])(
+    'opens loading immediately, passes injected readers, and bypasses ownership, sync, and repairs (%s)',
+    async (mode) => {
+      const { registerMergeReadyCommand } =
+        await import('../../extensions/merge-ready/commands.js');
+      const statusBar = await import('../../extensions/merge-ready/status-bar.js');
+      const claim = vi.spyOn(statusBar, 'claimMergeReadyStatusBarOwnership');
+      const sync = vi.spyOn(statusBar, 'syncMergeReadyStatusBar');
+      const auto = vi.spyOn(statusBar, 'toggleMergeReadyAutoRepair');
+      const { api, getCommand } = createMockAPI();
+      const getStatus = vi.fn();
+      const createUrlStatusReader = vi.fn();
+      registerMergeReadyCommand(api, { getStatus, createUrlStatusReader });
+      const ctx = createCommandContext();
+      if (mode === 'legacy') delete ctx.mode;
+      ctx.hasUI = true;
+      const overlays = attachPopup(ctx);
+      const pending = getCommand(MERGE_READY_COMMAND_NAME)!('stack', ctx);
+      expect(overlays[0]?.component.render(80).join('\n')).toContain(
+        'Loading stack through current PR…',
+      );
+      expect(readStackSnapshot).not.toHaveBeenCalled();
+      await Promise.resolve();
+      expect(readStackSnapshot).toHaveBeenCalledWith({
+        exec: expect.any(Function),
+        cwd: '/repo',
+        getStatus,
+        createUrlStatusReader,
+        signal: expect.any(AbortSignal),
+      });
+      overlays[0]?.component.handleInput?.('\u001b');
+      await pending;
+      expect(claim).not.toHaveBeenCalled();
+      expect(sync).not.toHaveBeenCalled();
+      expect(auto).not.toHaveBeenCalled();
+      expect(api.exec).not.toHaveBeenCalled();
+      expect(api.sendUserMessage).not.toHaveBeenCalled();
+      expect(ctx.ui.setStatus).not.toHaveBeenCalled();
+      expect(ctx.ui.notify).not.toHaveBeenCalled();
+    },
+  );
+
+  it('warns for legacy RPC custom noop without starting discovery', async () => {
     const { registerMergeReadyCommand } = await import('../../extensions/merge-ready/commands.js');
-    const statusBar = await import('../../extensions/merge-ready/status-bar.js');
-    const claim = vi.spyOn(statusBar, 'claimMergeReadyStatusBarOwnership');
-    const sync = vi.spyOn(statusBar, 'syncMergeReadyStatusBar');
-    const auto = vi.spyOn(statusBar, 'toggleMergeReadyAutoRepair');
     const { api, getCommand } = createMockAPI();
     const getStatus = vi.fn();
     const createUrlStatusReader = vi.fn();
     registerMergeReadyCommand(api, { getStatus, createUrlStatusReader });
     const ctx = createCommandContext();
-    const overlays = attachPopup(ctx);
-    const pending = getCommand(MERGE_READY_COMMAND_NAME)!('stack', ctx);
-    expect(overlays[0]?.component.render(80).join('\n')).toContain(
-      'Loading stack through current PR…',
+    delete ctx.mode;
+    ctx.hasUI = true;
+    ctx.ui.custom = vi.fn(async () => undefined) as NonNullable<
+      MergeReadyCommandContext['ui']['custom']
+    >;
+    await getCommand(MERGE_READY_COMMAND_NAME)!('stack', ctx);
+    expect(ctx.ui.custom).toHaveBeenCalledOnce();
+    expect(ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('requires interactive Pi'),
+      'warning',
     );
     expect(readStackSnapshot).not.toHaveBeenCalled();
-    await Promise.resolve();
-    expect(readStackSnapshot).toHaveBeenCalledWith({
-      exec: expect.any(Function),
-      cwd: '/repo',
-      getStatus,
-      createUrlStatusReader,
-      signal: expect.any(AbortSignal),
-    });
-    overlays[0]?.component.handleInput?.('\u001b');
-    await pending;
-    expect(claim).not.toHaveBeenCalled();
-    expect(sync).not.toHaveBeenCalled();
-    expect(auto).not.toHaveBeenCalled();
     expect(api.exec).not.toHaveBeenCalled();
-    expect(api.sendUserMessage).not.toHaveBeenCalled();
-    expect(ctx.ui.setStatus).not.toHaveBeenCalled();
-    expect(ctx.ui.notify).not.toHaveBeenCalled();
+    expect(getStatus).not.toHaveBeenCalled();
+    expect(createUrlStatusReader).not.toHaveBeenCalled();
   });
+
+  it.each(['shutdown', 'replacement'])(
+    'does not warn when a noop factory completes after %s',
+    async (trigger) => {
+      const { registerMergeReadyCommand } =
+        await import('../../extensions/merge-ready/commands.js');
+      const { api, getCommand, getHandler } = createMockAPI();
+      registerMergeReadyCommand(api);
+      const ctx = createCommandContext();
+      delete ctx.mode;
+      ctx.hasUI = true;
+      let finish!: () => void;
+      ctx.ui.custom = (() =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        })) as NonNullable<MergeReadyCommandContext['ui']['custom']>;
+      const handler = getCommand(MERGE_READY_COMMAND_NAME)!;
+      const first = handler('stack', ctx);
+      let second: Promise<void> | undefined;
+      if (trigger === 'shutdown') getHandler('session_shutdown')?.({}, ctx);
+      else {
+        const overlays = attachPopup(ctx);
+        second = handler('stack', ctx);
+        overlays[0]?.component.handleInput?.('\u001b');
+      }
+      finish();
+      await first;
+      await second;
+      expect(ctx.ui.notify).not.toHaveBeenCalled();
+      expect(readStackSnapshot).not.toHaveBeenCalled();
+      expect(api.exec).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(['new', 'resume', 'fork', 'reload', 'quit'])(
     'closes in-flight work on session shutdown (%s), safely reopens, and ignores old callbacks',

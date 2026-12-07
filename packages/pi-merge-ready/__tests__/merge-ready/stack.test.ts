@@ -503,6 +503,78 @@ describe('membership and pinned identity gates', () => {
       },
     ],
     [
+      'ambient wrong base',
+      (h) => {
+        h.ambient.pr!.baseRefName = 'wrong';
+      },
+    ],
+    [
+      'absent ambient PR',
+      (h) => {
+        h.ambient.pr = null;
+      },
+    ],
+    [
+      'unparseable ambient URL',
+      (h) => {
+        h.ambient.pr!.url = 'unavailable';
+      },
+    ],
+  ];
+  it.each(cases)('uses only current status for %s', async (_name, change) => {
+    const h = harness();
+    change(h);
+    const result = await h.read();
+    expect(result).toMatchObject({ kind: 'current', status: h.ambient });
+    expect(result?.kind === 'current' && result.reason).toMatch(/^Stack membership unavailable:/);
+    expect(h.rowCalls).toEqual([]);
+  });
+
+  it.each([['owner'], ['repo'], ['branch'], ['owner', 'repo', 'branch']] as const)(
+    'preserves current status without native reads when target fields are missing: %j',
+    async (...fields) => {
+      const h = harness();
+      if (h.ambient.target.mode !== 'current_branch') throw new Error('Expected branch target');
+      for (const field of fields) delete h.ambient.target[field];
+      const result = await h.read();
+      expect(result).toMatchObject({
+        kind: 'current',
+        reason: 'Stack membership unavailable: Current status target incomplete',
+      });
+      expect(result?.kind === 'current' && result.status).toBe(h.ambient);
+      expect(h.apiCalls).toEqual([]);
+      expect(h.rowCalls).toEqual([]);
+    },
+  );
+
+  it.each(['target branch', 'PR head'])(
+    'omits stale status for a known %s contradiction even on an unsupported source',
+    async (field) => {
+      const h = harness({ remote: 'git@gitlab.com:robhowley/pi-userland.git' });
+      if (field === 'target branch' && h.ambient.target.mode === 'current_branch') {
+        h.ambient.target.branch = 'old-branch';
+      } else {
+        h.ambient.pr!.headRefName = 'old-branch';
+      }
+      const result = await h.read();
+      expect(result).toMatchObject({
+        kind: 'current',
+        reason: 'Stack membership unavailable: Current status does not match the checkout branch',
+      });
+      expect(result).not.toHaveProperty('status');
+      expect(h.apiCalls).toEqual([]);
+      expect(h.rowCalls).toEqual([]);
+    },
+  );
+
+  const contradictions: typeof cases = [
+    [
+      'ambient wrong mode',
+      (h) => {
+        h.ambient.target = target(2);
+      },
+    ],
+    [
       'ambient wrong branch',
       (h) => {
         if (h.ambient.target.mode === 'current_branch') h.ambient.target.branch = 'wrong';
@@ -538,27 +610,46 @@ describe('membership and pinned identity gates', () => {
         h.ambient.pr!.headRefName = 'wrong';
       },
     ],
-    [
-      'ambient wrong base',
-      (h) => {
-        h.ambient.pr!.baseRefName = 'wrong';
-      },
-    ],
-    [
-      'absent ambient PR',
-      (h) => {
-        h.ambient.pr = null;
-      },
-    ],
   ];
-  it.each(cases)('uses only current status for %s', async (_name, change) => {
+  it.each(contradictions)('omits current status for proven %s', async (_name, change) => {
     const h = harness();
     change(h);
     const result = await h.read();
-    expect(result).toMatchObject({ kind: 'current', status: h.ambient });
+    expect(result).toMatchObject({ kind: 'current' });
+    expect(result).not.toHaveProperty('status');
     expect(result?.kind === 'current' && result.reason).toMatch(/^Stack membership unavailable:/);
+    expect(h.apiCalls).toEqual([]);
     expect(h.rowCalls).toEqual([]);
   });
+
+  it.each(['branch unavailable', 'no remote', 'remote lookup failed'])(
+    'preserves ambient status when checkout identity is uncertain: %s',
+    async (failure) => {
+      const h = harness();
+      const calls = createGitDiscoveryCalls({ branch: 'layer-2' });
+      h.options.exec = vi.fn(async (command, args) => {
+        expect(command).toBe('git');
+        if (failure === 'branch unavailable' && args[0] === 'branch') {
+          return { exitCode: 1 };
+        }
+        if (failure === 'no remote' && args.length === 1 && args[0] === 'remote') {
+          return { stdout: '' };
+        }
+        if (failure === 'remote lookup failed' && args[1] === 'get-url') {
+          return { exitCode: 1 };
+        }
+        return (
+          calls.find((call) => JSON.stringify(call.args) === JSON.stringify(args))?.result ?? {}
+        );
+      });
+      expect(await h.read()).toMatchObject({
+        kind: 'current',
+        status: h.ambient,
+        reason: `Stack membership unavailable: Checkout ${failure === 'branch unavailable' ? 'branch' : 'remote'} unavailable`,
+      });
+      expect(h.rowCalls).toEqual([]);
+    },
+  );
 
   it.each([
     'target',

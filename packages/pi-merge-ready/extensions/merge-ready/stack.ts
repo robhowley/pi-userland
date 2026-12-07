@@ -100,35 +100,49 @@ export async function readMergeReadyStackSnapshot(options: {
         timeout: remaining(),
       }),
     );
+    const target = currentStatus.target;
+    const pr = currentStatus.pr;
+    if (
+      facts.branch.kind === 'known' &&
+      ((target.mode === 'current_branch' &&
+        target.branch !== undefined &&
+        target.branch !== facts.branch.name) ||
+        (pr && pr.headRefName !== facts.branch.name))
+    ) {
+      currentStatus = undefined;
+      throw new Error('Current status does not match the checkout branch');
+    }
     if (selectedRemote.kind !== 'known') throw new Error('Checkout remote unavailable');
     const repository = parseGitHubRemoteUrl(selectedRemote.url);
     if (!repository) return fallback('Stack source unsupported');
     if (facts.repository.kind !== 'git' || facts.branch.kind !== 'known') {
       throw new Error('Checkout branch unavailable');
     }
-    const target = currentStatus.target;
-    const pr = currentStatus.pr;
     if (
       target.mode !== 'current_branch' ||
-      !same(target.owner, repository.owner) ||
-      !same(target.repo, repository.repo) ||
-      target.branch !== facts.branch.name
+      (target.owner !== undefined && !same(target.owner, repository.owner)) ||
+      (target.repo !== undefined && !same(target.repo, repository.repo))
     ) {
+      currentStatus = undefined;
       throw new Error('Current status does not match the checkout');
     }
     if (!pr) throw new Error('Current pull request unavailable');
     const pinned = parseGitHubPullRequestUrl(pr.url);
     if (
-      !pinned ||
-      !same(pinned.owner, repository.owner) ||
-      !same(pinned.repo, repository.repo) ||
-      pinned.prNumber !== pr.number ||
-      pr.headRefName !== facts.branch.name ||
+      (pinned &&
+        (!same(pinned.owner, repository.owner) ||
+          !same(pinned.repo, repository.repo) ||
+          pinned.prNumber !== pr.number)) ||
       (pr.headRepository &&
         (!same(pr.headRepository.owner, repository.owner) ||
           !same(pr.headRepository.repo, repository.repo)))
     ) {
+      currentStatus = undefined;
       throw new Error('Current pull request does not match the checkout repository and branch');
+    }
+    if (!pinned) throw new Error('Current pull request URL unavailable');
+    if (!target.owner || !target.repo || !target.branch) {
+      throw new Error('Current status target incomplete');
     }
 
     const apiRepo = `https://api.github.com/repos/${pinned.owner}/${pinned.repo}`;

@@ -48,8 +48,9 @@ export async function showMergeReadyStackPopup(options: {
   getStatus: Parameters<typeof readMergeReadyStackSnapshot>[0]['getStatus'];
   createUrlStatusReader: Parameters<typeof readMergeReadyStackSnapshot>[0]['createUrlStatusReader'];
   readSnapshot?: typeof readMergeReadyStackSnapshot;
-}): Promise<void> {
+}): Promise<'unavailable' | void> {
   const { controller } = options;
+  let factoryStarted = false;
   let closed = false;
   let finish: (() => void) | undefined;
   const close = () => {
@@ -65,6 +66,7 @@ export async function showMergeReadyStackPopup(options: {
     if (controller.signal.aborted) return;
     await options.ui.custom<void>(
       (tui, theme, keybindings, done) => {
+        factoryStarted = true;
         finish = () => done(undefined);
         let snapshot: MergeReadyStackSnapshot | undefined;
         let failure: string | undefined;
@@ -147,6 +149,8 @@ export async function showMergeReadyStackPopup(options: {
       },
       { overlay: true, overlayOptions: { width: 80, maxHeight: 24, margin: 1 } },
     );
+    // Older RPC contexts expose custom(), but never invoke its factory.
+    if (!factoryStarted && !controller.signal.aborted) return 'unavailable';
   } finally {
     close();
   }
