@@ -37,6 +37,23 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             );
             out.insert("file".into(), json!(rel));
             copy_field(&mut out, "line", message.get("line"));
+            copy_field(&mut out, "column", message.get("column"));
+            let severity = match message.get("severity").and_then(Value::as_u64) {
+                Some(1) => Some(json!("warning")),
+                Some(2) => Some(json!("error")),
+                _ => None,
+            };
+            copy_field(&mut out, "severity", severity.as_ref());
+            let mut details = Map::new();
+            for key in ["fatal", "endLine", "endColumn", "fix", "suggestions"] {
+                copy_field(&mut details, key, message.get(key).filter(|v| !v.is_null()));
+            }
+            if !details.is_empty() {
+                out.insert(
+                    "details".into(),
+                    json!(serde_json::to_string_pretty(&details).unwrap()),
+                );
+            }
             copy_field(&mut out, "message", message.get("message"));
             copy_field(&mut out, "rule", rule);
             failures.push(Value::Object(out));

@@ -29,6 +29,33 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         );
         out.insert("file".into(), json!(file));
         copy_field(&mut out, "line", item.get("line"));
+        // Pylint columns are zero-based, unlike the displayed locations.
+        if let Some(column) = item.get("column").and_then(Value::as_u64) {
+            out.insert("column".into(), json!(column + 1));
+        }
+        let severity = match item.get("type").and_then(Value::as_str) {
+            Some("fatal" | "error") => Some(json!("error")),
+            Some("warning") => Some(json!("warning")),
+            Some("convention" | "refactor" | "info") => Some(json!("info")),
+            _ => None,
+        };
+        copy_field(&mut out, "severity", severity.as_ref());
+        let mut details = Map::new();
+        copy_field(&mut details, "category", item.get("type"));
+        copy_field(
+            &mut details,
+            "endLine",
+            item.get("endLine").filter(|v| !v.is_null()),
+        );
+        if let Some(column) = item.get("endColumn").and_then(Value::as_u64) {
+            details.insert("endColumn".into(), json!(column + 1));
+        }
+        if !details.is_empty() {
+            out.insert(
+                "details".into(),
+                json!(serde_json::to_string_pretty(&details).unwrap()),
+            );
+        }
         copy_field(&mut out, "message", item.get("message"));
         out.insert(
             "rule".into(),

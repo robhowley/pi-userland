@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/dbt-json";
+import { nativeParser } from "../../extensions/structured-return/native";
+import { formatResult } from "../../extensions/structured-return/index";
+const parser = nativeParser("dbt-json");
 import type { RunContext } from "../../extensions/structured-return/types";
 
 const SAMPLES_DIR = path.resolve(__dirname, "../../benchmarks/pipeline-tools/dbt");
@@ -106,6 +108,49 @@ describe("dbt-json parser", () => {
       expect(warning).toBeDefined();
       expect(warning!.message).toMatch(/^\[warn\]/);
     });
+  });
+
+  it("renders exact node identities and paths while retaining multiple diagnostics and lifecycle filtering", async () => {
+    // Synthetic events, not native dbt parity. No dbt command or database access.
+    const first = { node_name: "model [one]", unique_id: "model.example.one", node_path: "models/a/shared.sql" };
+    const second = { node_name: "model [two]", unique_id: "model.example.two", node_path: "models/b/shared.sql" };
+    const events = [
+      { data: { node_info: first }, info: { name: "NodeFinished", level: "error", msg: "lifecycle event" } },
+      { data: { node_info: first, msg: "first error\nfull detail" }, info: { name: "RunResultError", level: "error" } },
+      { data: { node_info: first, msg: "second distinct error" }, info: { name: "RunResultError", level: "error" } },
+      { data: { node_info: second, msg: "warning detail" }, info: { name: "RunResultWarning", level: "warn" } },
+      { data: { elapsed_time: 1.0 }, info: { name: "EndOfRunSummary", level: "info", msg: "PASS=0 WARN=1 ERROR=2 SKIP=0" } },
+    ];
+    const result = await parser.parse(makeCtx(events.map(e => JSON.stringify(e)).join("\n")));
+    expect(result.failures!.map(f => ({ id: f.id, file: f.file, details: f.details, message: f.message }))).toEqual([
+      { id: first.node_name, file: first.node_path, details: JSON.stringify(first, null, 2), message: "first error\nfull detail" },
+      { id: first.node_name, file: first.node_path, details: JSON.stringify(first, null, 2), message: "second distinct error" },
+      { id: second.node_name, file: second.node_path, details: JSON.stringify(second, null, 2), message: "[warn] warning detail" },
+    ]);
+    const rendered = formatResult({ ...result, exitCode: 1 });
+    for (const node of [first, second]) {
+      expect(rendered).toContain(JSON.stringify(node.node_name));
+      expect(rendered).toContain(JSON.stringify(node.unique_id));
+      expect(rendered).toContain(node.node_path);
+    }
+    expect(rendered).not.toContain("lifecycle event");
+  });
+
+  it("keeps compile-error node identity without changing compiled SQL", async () => {
+    const node = { node_name: "compile [one]", unique_id: "model.example.compile", node_path: "models/compile.sql" };
+    const sql = "select 1 as original_value\n-- complete SQL";
+    const events = [
+      { data: { node_info: node, compiled: sql }, info: { name: "CompiledNode", level: "info" } },
+      { data: { node_info: node }, info: { name: "CompilationError", level: "error", msg: "example compile error" } },
+    ];
+    const result = await parser.parse(makeCtx(events.map(e => JSON.stringify(e)).join("\n")));
+    expect(result.rawTail).toBe(`-- ${node.node_name}\n${sql}`);
+    expect(result.failures![0]).toMatchObject({
+      id: node.node_name, file: node.node_path, details: JSON.stringify(node, null, 2), message: "example compile error",
+    });
+    const rendered = formatResult({ ...result, exitCode: 1 });
+    expect(rendered).toContain(JSON.stringify(node.unique_id));
+    expect(rendered).toContain(result.rawTail!);
   });
 
   describe("dbt compile success", () => {

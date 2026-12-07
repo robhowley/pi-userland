@@ -37,6 +37,38 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             );
             out.insert("file".into(), json!(file));
             copy_field(&mut out, "line", line);
+            copy_field(
+                &mut out,
+                "column",
+                location
+                    .get("column")
+                    .or_else(|| location.get("start_column")),
+            );
+            let severity = match item.get("severity").and_then(Value::as_str) {
+                Some("fatal" | "error") => Some(json!("error")),
+                Some("warning") => Some(json!("warning")),
+                Some("convention" | "refactor" | "info") => Some(json!("info")),
+                _ => None,
+            };
+            copy_field(&mut out, "severity", severity.as_ref());
+            let mut details = Map::new();
+            // 'corrected' records an applied correction, not its availability.
+            for key in ["severity", "corrected", "correctable"] {
+                copy_field(&mut details, key, item.get(key).filter(|v| !v.is_null()));
+            }
+            for key in ["last_line", "last_column", "length"] {
+                copy_field(
+                    &mut details,
+                    key,
+                    location.get(key).filter(|v| !v.is_null()),
+                );
+            }
+            if !details.is_empty() {
+                out.insert(
+                    "details".into(),
+                    json!(serde_json::to_string_pretty(&details).unwrap()),
+                );
+            }
             out.insert("message".into(), json!(message));
             out.insert("rule".into(), json!(rule));
             failures.push(Value::Object(out));

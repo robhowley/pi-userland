@@ -22,6 +22,21 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         );
         out.insert("file".into(), json!(file));
         copy_field(&mut out, "line", line);
+        copy_field(
+            &mut out,
+            "column",
+            item.get("location").and_then(|v| v.get("column")),
+        );
+        let mut details = Map::new();
+        for key in ["end_location", "fix"] {
+            copy_field(&mut details, key, item.get(key).filter(|v| !v.is_null()));
+        }
+        if !details.is_empty() {
+            out.insert(
+                "details".into(),
+                json!(serde_json::to_string_pretty(&details).unwrap()),
+            );
+        }
         copy_field(&mut out, "message", item.get("message"));
         copy_field(&mut out, "rule", item.get("code"));
         failures.push(Value::Object(out));

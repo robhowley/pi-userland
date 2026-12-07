@@ -2,8 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/hadolint-json";
+import { nativeParser } from "../../extensions/structured-return/native";
 import type { RunContext } from "../../extensions/structured-return/types";
+
+// These diagnostics intentionally retain more facts than the legacy parser.
+const parser = nativeParser("hadolint-json");
 
 function makeCtx(stdout: string, cwd = "/project"): RunContext {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hadolint-test-"));
@@ -21,6 +24,17 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("hadolint-json parser", () => {
+  it("retains columns, warning/info levels, and the original style level", async () => {
+    const levels = ["error", "warning", "info", "style"];
+    const result = await parser.parse(makeCtx(JSON.stringify(levels.map((level, i) => ({
+      file: "Dockerfile", code: "DL0001", message: level, line: 2, column: i + 1, level,
+    })))));
+    expect(result.failures).toHaveLength(4);
+    expect(result.failures!.map(f => f.column)).toEqual([1, 2, 3, 4]);
+    expect(result.failures!.map(f => f.severity)).toEqual(["error", "warning", "info", "info"]);
+    expect(JSON.parse(result.failures![3].details!)).toEqual({ level: "style" });
+  });
+
   it("multiple errors → correct file, line, message, rule", async () => {
     const stdout = JSON.stringify([
       {

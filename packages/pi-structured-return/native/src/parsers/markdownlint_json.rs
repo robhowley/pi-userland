@@ -5,8 +5,9 @@ use crate::common::{read_file, result, trim, truthy, Context};
 use serde_json::{json, Map, Value};
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
-    let source = read_file(&ctx.stdout_path)?;
-    if trim(&source).is_empty() {
+    let stdout = read_file(&ctx.stdout_path)?;
+    let stderr = read_file(&ctx.stderr_path)?;
+    if trim(&stdout).is_empty() && trim(&stderr).is_empty() {
         return Ok(result(
             "markdownlint",
             "pass",
@@ -15,9 +16,12 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             ctx,
         ));
     }
-    let report: Value = match super::json_support::parse_json(trim(&source)) {
-        Ok(v) => v,
-        Err(_) => return Ok(parse_error("markdownlint", ctx)),
+    let report = [&stdout, &stderr]
+        .into_iter()
+        .filter_map(|source| super::json_support::parse_json(trim(source)).ok())
+        .find(Value::is_array);
+    let Some(report) = report else {
+        return Ok(parse_error("markdownlint", ctx));
     };
     let mut failures = Vec::new();
     for item in array(&report) {
@@ -44,6 +48,23 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         );
         out.insert("file".into(), json!(file));
         copy_field(&mut out, "line", item.get("lineNumber"));
+        // errorRange is a one-based start column followed by a length.
+        copy_field(
+            &mut out,
+            "column",
+            item.get("errorRange").and_then(|v| v.get(0)),
+        );
+        copy_field(&mut out, "severity", item.get("severity"));
+        let mut details = Map::new();
+        for key in ["errorRange", "fixInfo", "errorContext"] {
+            copy_field(&mut details, key, item.get(key).filter(|v| !v.is_null()));
+        }
+        if !details.is_empty() {
+            out.insert(
+                "details".into(),
+                json!(serde_json::to_string_pretty(&details).unwrap()),
+            );
+        }
         copy_field(&mut out, "message", message.as_ref());
         copy_field(&mut out, "rule", rule);
         failures.push(Value::Object(out));

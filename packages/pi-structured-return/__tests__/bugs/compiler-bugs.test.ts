@@ -125,7 +125,7 @@ describe('documented compiler bug regressions', () => {
     const result = await nativeParse('tidy-text', ctx);
     expect(result.status).toBe('fail');
     expect(result.summary).toBe('1 error');
-    expect(result.failures).toEqual(failures);
+    expect(result.failures).toEqual(failures.map(failure => ({ ...failure, id: 'src/index.html:7:3:unexpected end of file', column: 3, severity: 'error' })));
   });
 
   it('SR-004 counts warnings without a summary while preserving passing status', async () => {
@@ -139,6 +139,6 @@ describe('documented compiler bug regressions', () => {
     const result = await nativeParse('tidy-text', ctx);
     expect(result.status).toBe('pass');
     expect(result.summary).toBe('1 warning');
-    expect(result.failures).toEqual(prior.failures);
+    expect(result.failures).toEqual(prior.failures.map(failure => ({ ...failure, id: 'src/index.html:1:1:missing <!DOCTYPE> declaration', column: 1, severity: 'warning' })));
   });
 });

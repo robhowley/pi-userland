@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
+import { nativeParse } from "../native-parity-helper";
 import parser from "../../extensions/structured-return/parsers/markdownlint-json";
 import type { RunContext } from "../../extensions/structured-return/types";
 
@@ -21,6 +22,39 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("markdownlint-json parser", () => {
+  it("reads stderr JSON and retains one-based ranges, insertion/deletion fixes and multiline replacements", async () => {
+    const entries = [
+      { fileName: "a.md", lineNumber: 1, ruleNames: ["MD018"], ruleDescription: "Heading spacing",
+        errorRange: [1, 2], errorContext: "#Bad heading", fixInfo: { editColumn: 2, insertText: " " }, severity: "error" },
+      { fileName: "a.md", lineNumber: 3, ruleNames: ["MD009"], ruleDescription: "Trailing spaces",
+        errorRange: [31, 3], fixInfo: { editColumn: 31, deleteCount: 3 } },
+      { fileName: "a.md", lineNumber: 4, ruleNames: ["MD032"], ruleDescription: "Blank lines",
+        errorRange: null, fixInfo: { insertText: "\n\n" } },
+      { fileName: "a.md", lineNumber: 5, ruleNames: ["MD041"], ruleDescription: "Heading", errorRange: null, fixInfo: null },
+    ];
+    const ctx = makeCtx("");
+    fs.writeFileSync(ctx.stderrPath, JSON.stringify(entries));
+    const result = await nativeParse("markdownlint-json", ctx);
+    expect(result.failures).toHaveLength(4);
+    expect(result.failures![0]).toMatchObject({ line: 1, column: 1, severity: "error" });
+    expect(JSON.parse(result.failures![0].details!)).toEqual({
+      errorRange: [1, 2], errorContext: "#Bad heading", fixInfo: entries[0].fixInfo,
+    });
+    expect(result.failures![1].column).toBe(31);
+    expect(JSON.parse(result.failures![1].details!).fixInfo).toEqual(entries[1].fixInfo);
+    expect(result.failures![2].column).toBeUndefined();
+    expect(JSON.parse(result.failures![2].details!).fixInfo).toEqual({ insertText: "\n\n" });
+    expect(result.failures![3].details).toBeUndefined();
+  });
+
+  it("accepts a complete stdout report despite stderr chatter, but rejects stderr-only non-JSON", async () => {
+    const ctx = makeCtx("[]");
+    fs.writeFileSync(ctx.stderrPath, "tool chatter");
+    expect((await nativeParse("markdownlint-json", ctx)).status).toBe("pass");
+    fs.writeFileSync(ctx.stdoutPath, "");
+    expect((await nativeParse("markdownlint-json", ctx)).status).toBe("error");
+  });
+
   it("multiple issues → correct relative paths, rule codes, descriptions", async () => {
     const cwd = "/project";
     const stdout = JSON.stringify([

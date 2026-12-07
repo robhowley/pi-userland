@@ -2,8 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/rubocop-json";
+import { nativeParser } from "../../extensions/structured-return/native";
 import type { RunContext } from "../../extensions/structured-return/types";
+
+// These diagnostics intentionally retain more facts than the legacy parser.
+const parser = nativeParser("rubocop-json");
 
 function makeCtx(stdout: string, cwd = "/project"): RunContext {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rubocop-test-"));
@@ -21,6 +24,25 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("rubocop-json parser", () => {
+  it("retains native severity and explicit correction facts without inferring availability from corrected:false", async () => {
+    const severities = ["fatal", "error", "warning", "convention", "refactor", "info"];
+    const result = await parser.parse(makeCtx(JSON.stringify({ files: [{ path: "a.rb", offenses: severities.map((severity, i) => ({
+      severity, cop_name: "Lint/Example", message: "Lint/Example: Keep message",
+      corrected: i === 1, ...(i === 1 ? { correctable: true } : i === 2 ? { correctable: false } : {}),
+      location: { line: 2, column: i + 1, last_line: 3, last_column: 4, length: 8 },
+    })) }] })));
+    expect(result.failures).toHaveLength(6);
+    expect(result.failures!.map(f => f.column)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(result.failures!.map(f => f.severity)).toEqual(["error", "error", "warning", "info", "info", "info"]);
+    expect(JSON.parse(result.failures![0].details!)).toEqual({
+      severity: "fatal", corrected: false, last_line: 3, last_column: 4, length: 8,
+    });
+    expect(JSON.parse(result.failures![0].details!).correctable).toBeUndefined();
+    expect(JSON.parse(result.failures![1].details!)).toMatchObject({ corrected: true, correctable: true });
+    expect(JSON.parse(result.failures![2].details!).correctable).toBe(false);
+    expect(result.failures![0].message).toBe("Keep message");
+  });
+
   it("multiple offenses → correct file, line, message, rule, status fail", async () => {
     const stdout = JSON.stringify({
       metadata: {},
