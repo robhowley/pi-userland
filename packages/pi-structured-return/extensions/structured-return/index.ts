@@ -186,7 +186,9 @@ export function formatResult(result: ParsedResult): string {
   }
   if (
     (result.status === 'fail' || result.status === 'error') &&
-    (result.failures ?? []).length === 0
+    !(result.failures ?? []).some(
+      (f) => f.problemKind !== 'flakyFailure' && f.problemKind !== 'flakyError',
+    )
   ) {
     if (result.rawTail) lines.push(result.rawTail);
   } else if (result.tool === 'dbt' && result.rawTail) {

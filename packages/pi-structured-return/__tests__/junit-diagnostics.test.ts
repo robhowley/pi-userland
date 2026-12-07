@@ -227,6 +227,47 @@ it.each([
   },
 );
 
+it.each(['flakyFailure', 'flakyError'])(
+  'renders command-error tails alongside recovered Surefire %s evidence',
+  async (kind) => {
+    const xml = fs.readFileSync(path.join(fixtures, 'maven', 'recovered.xml'), 'utf8');
+    const result = await parseXml(xml.replaceAll('flakyFailure', kind));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-junit-command-error-'));
+    directories.push(dir);
+    const logPath = path.join(dir, 'run.log');
+    const marker = 'command error: fixture report upload failed';
+    fs.writeFileSync(logPath, `${marker}\n`);
+
+    const failed = finalizeResult(result, 1, logPath, '/fixture');
+    expect(failed.status).toBe('error');
+    expect(failed.rawTail).toContain(marker);
+    const text = formatResult(failed);
+    expect(text).toContain('exit: 1\n');
+    expect(text).toContain(`log: ${logPath}`);
+    expect(text).toContain(`[${kind}]`);
+    expect(text).toContain('retry evidence ==> expected: <1> but was: <0>');
+    expect(text).toContain(marker);
+
+    const passed = finalizeResult(result, 0, logPath, '/fixture');
+    expect(passed.status).toBe('pass');
+    expect(passed.rawTail).toBeUndefined();
+    expect(formatResult(passed)).toContain(`[${kind}]`);
+    expect(formatResult(passed)).not.toContain(marker);
+    expect(formatResult(passed)).not.toContain(`log: ${logPath}`);
+  },
+);
+
+it('keeps final Surefire failure diagnostics sufficient without a log tail', async () => {
+  const result = await parser.parse(context(path.join(fixtures, 'maven', 'report.xml')));
+  const marker = 'fixture console output already covered by final failures';
+  const text = formatResult({ ...result, exitCode: 1, rawTail: marker });
+  expect(result.status).toBe('fail');
+  expect(text).toContain('[failure]');
+  expect(text).toContain('[error]');
+  expect(text).toContain('[flakyFailure]');
+  expect(text).not.toContain(marker);
+});
+
 it('retains distinct problems, full changed values, literal entities and explicit identities exactly', async () => {
   const details =
     'first.py:4: caller\nservice.py:8: AssertionError\nExpected: {"a": [1, 2], "b": null}\nActual: {"a": [3, 4], "b": "🧪"}\n&#x1F9EA;';
