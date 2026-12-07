@@ -6,41 +6,34 @@ use serde_json::{json, Map, Value};
 fn parse_block(name: String, lines: &[&str], ctx: &Context) -> Result<Value, String> {
     let mut failure = Map::new();
     failure.insert("id".to_owned(), json!(name));
+    failure.insert("testName".to_owned(), json!(name));
+    // Keep the producer's complete diagnostic, including one-sided changes,
+    // unchanged diff context, exception objects and stack frames.
+    failure.insert("message".to_owned(), json!(lines.join("\n").trim()));
     if lines
         .iter()
         .any(|line| line.trim() == "Error thrown in test:")
     {
-        let message_re = Regex::new(r"^message:\s*'(.+)',?$").unwrap();
-        if let Some(message) = lines
-            .iter()
-            .find_map(|line| message_re.captures(line.trim()).map(|m| m[1].to_owned()))
-        {
-            failure.insert("message".to_owned(), json!(message));
-        }
+        failure.insert("problemKind".to_owned(), json!("error"));
         let stack = json!(lines.join("\n"));
         if let Some((file, line)) = stack_location(Some(&stack))? {
             failure.insert("file".to_owned(), json!(relative(&ctx.cwd, &file)));
             failure.insert("line".to_owned(), json!(line));
         }
     } else {
-        let location_re = Regex::new(r"^(.+\.[a-z]{1,4}):([0-9]+)$").unwrap();
+        failure.insert("problemKind".to_owned(), json!("failure"));
+        let location_re = Regex::new(r"^(.+\.[a-z]{1,4}):([0-9]+)(?::([0-9]+))?$").unwrap();
         let mut file: Option<String> = None;
         let mut line_number = None;
-        let mut actual = None;
-        let mut expected = None;
+        let mut column_number = None;
         for line in lines {
             let line = line.trim();
             if file.as_ref().is_none_or(String::is_empty) {
                 if let Some(m) = location_re.captures(line) {
                     file = Some(relative(&ctx.cwd, &m[1]));
                     line_number = Some(m[2].parse::<u64>().unwrap_or(0));
-                    continue;
+                    column_number = m.get(3).and_then(|m| m.as_str().parse::<u64>().ok());
                 }
-            }
-            if line.starts_with("- ") && actual.is_none() {
-                actual = Some(line[2..].to_owned());
-            } else if line.starts_with("+ ") && expected.is_none() {
-                expected = Some(line[2..].to_owned());
             }
         }
         if let Some(file) = file {
@@ -49,11 +42,8 @@ fn parse_block(name: String, lines: &[&str], ctx: &Context) -> Result<Value, Str
         if let Some(line) = line_number {
             failure.insert("line".to_owned(), json!(line));
         }
-        if let (Some(actual), Some(expected)) = (actual, expected) {
-            failure.insert(
-                "message".to_owned(),
-                json!(format!("expected {expected}, got {actual}")),
-            );
+        if let Some(column) = column_number {
+            failure.insert("column".to_owned(), json!(column));
         }
     }
     Ok(Value::Object(failure))

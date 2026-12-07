@@ -1,3 +1,3 @@
-import legacy from '../legacy-parsers/minitest-text';
-import { nativeParser } from '../native-parity-helper';
-export default nativeParser('minitest-text', legacy);
+// This parser now retains diagnostic facts the frozen legacy parser discards.
+// The named parser tests cover its intentionally changed contract.
+export { default } from '../../extensions/structured-return/parsers/minitest-text';

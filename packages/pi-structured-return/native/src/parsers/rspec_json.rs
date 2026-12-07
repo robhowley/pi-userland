@@ -1,5 +1,6 @@
 use super::test_helpers::{js_string, number, number_text, optional, text, without_failures};
 use crate::common::{read_file, relative, result, trim, truthy, Context};
+use regex::Regex;
 use serde_json::{json, Map, Value};
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
@@ -18,12 +19,16 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         .and_then(Value::as_array)
         .ok_or("RSpec examples must be an array")?;
     let mut failures = Vec::new();
+    let frame_re = Regex::new(r"^(.+):([0-9]+)(?::|$)").unwrap();
     for example in examples
         .iter()
         .filter(|e| e.get("status").and_then(Value::as_str) == Some("failed"))
     {
         let mut failure = Map::new();
         optional(&mut failure, "id", example.get("id"));
+        optional(&mut failure, "testId", example.get("id"));
+        optional(&mut failure, "testName", example.get("full_description"));
+        failure.insert("problemKind".to_owned(), json!("failure"));
         failure.insert(
             "file".to_owned(),
             json!(relative(
@@ -34,14 +39,24 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         optional(&mut failure, "line", example.get("line_number"));
         if let Some(exception) = example.get("exception").filter(|v| truthy(v)) {
             let message = text(exception.get("message"), "exception.message")?;
-            let paragraph = message
-                .trim()
-                .split('\n')
-                .take_while(|line| !line.trim().is_empty())
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(" / ");
-            failure.insert("message".to_owned(), json!(paragraph));
+            failure.insert("message".to_owned(), json!(message));
+            optional(&mut failure, "rule", exception.get("class"));
+            if let Some(backtrace) = exception.get("backtrace").and_then(Value::as_array) {
+                let frames = backtrace
+                    .iter()
+                    .map(|frame| text(Some(frame), "exception.backtrace entry"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(frame) = frames.iter().find_map(|frame| frame_re.captures(frame)) {
+                    failure.insert(
+                        "origin".to_owned(),
+                        json!({
+                            "file": relative(&ctx.cwd, &frame[1]),
+                            "line": frame[2].parse::<u64>().unwrap_or(0)
+                        }),
+                    );
+                }
+                failure.insert("details".to_owned(), json!(frames.join("\n")));
+            }
         } else {
             optional(&mut failure, "message", example.get("full_description"));
         }

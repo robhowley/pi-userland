@@ -1,0 +1,20 @@
+Run options: --seed 29097
+
+# Running:
+
+FE
+
+Finished in 0.000314s, 6369.4273 runs/s, 3184.7136 assertions/s.
+
+  1) Failure:
+NativeEvidenceTest#test_identity [native_test.rb:4]:
+Expected: {nested: {expected: "right"}}
+  Actual: {nested: {actual: "left"}}
+
+  2) Error:
+NativeEvidenceTest#test_type_and_multiline:
+TypeError: outer
+  detail
+    native_test.rb:7:in 'NativeEvidenceTest#test_type_and_multiline'
+
+2 runs, 1 assertions, 1 failures, 1 errors, 0 skips

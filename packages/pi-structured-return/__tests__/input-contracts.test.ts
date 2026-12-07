@@ -69,6 +69,17 @@ describe('missing and empty input contracts for every built-in parser', () => {
       });
       continue;
     }
+    if (parser.id === 'cargo-test') {
+      it.each([undefined, {}])('cargo-test: missing or empty files (%j)', async (logs) => {
+        const ctx = context(logs);
+        const parsed = await nativeParse(parser.id, ctx);
+        expect(parsed).toEqual({
+          tool: 'cargo', status: 'error', failures: [], logPath: ctx.logPath,
+          summary: 'no test summary; inspect the log, or for ordinary test targets use `cargo test --no-run --message-format=json` with the same package/features/target selection',
+        });
+      });
+      continue;
+    }
     it(`${parser.id}: missing files`, async () => { await expectParity(parser, context()); });
     it(`${parser.id}: empty files`, async () => { await expectParity(parser, context({})); });
   }

@@ -17,7 +17,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let count = |index: usize| summary[index].parse::<i64>().unwrap_or(0);
     let failed = count(2) + count(3);
     let passed = count(1) - failed - count(4);
-    let header_re = Regex::new(r"^\s+[0-9]+\) (Failure|Error):$").unwrap();
+    let header_re = Regex::new(r"^\s+[0-9]+\) (Failure|Error|Skipped):$").unwrap();
     let failure_re = Regex::new(r"^(.+?)\s+\[(.+):([0-9]+)\]:$").unwrap();
     let error_re = Regex::new(r"^(.+):$").unwrap();
     let backtrace_re = Regex::new(r"^\s+(.+\.rb):([0-9]+):").unwrap();
@@ -31,51 +31,62 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         };
         let kind = header[1].to_owned();
         i += 1;
-        if kind == "Failure" {
-            if let Some(m) = lines.get(i).and_then(|line| failure_re.captures(line)) {
-                i += 1;
-                let mut messages = Vec::new();
-                while i < lines.len() && !lines[i].trim().is_empty() {
-                    messages.push(lines[i].trim());
-                    i += 1;
-                }
-                let mut failure = Map::new();
-                failure.insert("id".to_owned(), json!(&m[1]));
-                failure.insert("file".to_owned(), json!(relative(&ctx.cwd, &m[2])));
-                failure.insert("line".to_owned(), json!(m[3].parse::<u64>().unwrap_or(0)));
-                let message = messages
-                    .into_iter()
-                    .filter(|message| !message.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-                if !message.is_empty() {
-                    failure.insert("message".to_owned(), json!(message));
-                }
-                failures.push(Value::Object(failure));
+        if kind == "Skipped" {
+            continue;
+        }
+        let identity = lines.get(i).and_then(|line| {
+            if kind == "Failure" {
+                failure_re.captures(line)
+            } else {
+                error_re.captures(line)
             }
-        } else if let Some(m) = lines.get(i).and_then(|line| error_re.captures(line)) {
-            let id = m[1].to_owned();
+        });
+        let Some(identity) = identity else { continue };
+        let id = identity[1].to_owned();
+        i += 1;
+        let start = i;
+        while i < lines.len() && !header_re.is_match(lines[i]) && !summary_re.is_match(lines[i]) {
             i += 1;
-            let exception = lines.get(i).map(|line| line.trim()).unwrap_or("");
-            let message = exception
-                .split_once(": ")
-                .map(|(_, message)| message)
-                .unwrap_or(exception);
-            i += 1;
-            let mut failure = Map::new();
-            failure.insert("id".to_owned(), json!(id));
-            if let Some(backtrace) = lines.get(i).and_then(|line| backtrace_re.captures(line)) {
+        }
+        let body = &lines[start..i];
+        let mut failure = Map::new();
+        failure.insert("id".to_owned(), json!(id));
+        failure.insert("testId".to_owned(), json!(id));
+        if let Some((class, method)) = id.split_once('#') {
+            failure.insert("className".to_owned(), json!(class));
+            failure.insert("testName".to_owned(), json!(method));
+        }
+        failure.insert(
+            "problemKind".to_owned(),
+            json!(if kind == "Failure" {
+                "failure"
+            } else {
+                "error"
+            }),
+        );
+        if kind == "Failure" {
+            failure.insert("file".to_owned(), json!(relative(&ctx.cwd, &identity[2])));
+            failure.insert(
+                "line".to_owned(),
+                json!(identity[3].parse::<u64>().unwrap_or(0)),
+            );
+        } else {
+            if let Some(backtrace) = body.iter().find_map(|line| backtrace_re.captures(line)) {
                 failure.insert("file".to_owned(), json!(relative(&ctx.cwd, &backtrace[1])));
                 failure.insert(
                     "line".to_owned(),
                     json!(backtrace[2].parse::<u64>().unwrap_or(0)),
                 );
             }
-            if !message.is_empty() {
-                failure.insert("message".to_owned(), json!(message));
+            if let Some((class, _)) = body.first().and_then(|line| line.split_once(':')) {
+                failure.insert("rule".to_owned(), json!(class));
             }
-            failures.push(Value::Object(failure));
         }
+        let message = body.join("\n").trim_end().to_owned();
+        if !message.is_empty() {
+            failure.insert("message".to_owned(), json!(message));
+        }
+        failures.push(Value::Object(failure));
     }
     Ok(result(
         "minitest",

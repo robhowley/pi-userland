@@ -2,7 +2,8 @@ use super::json_support::{
     copy_field, js_string, no_output, number, read_json, relative_input, required_array,
     required_string,
 };
-use crate::common::{result, truthy, Context};
+use super::test_helpers::stack_location;
+use crate::common::{relative, result, truthy, Context};
 use serde_json::{json, Map, Value};
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
@@ -19,19 +20,38 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 continue;
             }
             let messages = required_array(test.get("failureMessages"), "failureMessages")?;
-            let message = match messages.first().filter(|v| !v.is_null()) {
-                Some(v) => required_string(Some(v), "failure message")?
-                    .split('\n')
-                    .next()
-                    .unwrap_or(""),
-                None => "test failed",
+            let fallback = vec![json!("test failed")];
+            let messages = if messages.is_empty() {
+                &fallback
+            } else {
+                messages
             };
             let file = relative_input(&ctx.cwd, required_string(suite.get("name"), "suite name")?);
-            let mut out = Map::new();
-            copy_field(&mut out, "id", test.get("fullName"));
-            out.insert("file".into(), json!(file));
-            out.insert("message".into(), json!(message));
-            failures.push(Value::Object(out));
+            for raw in messages {
+                let message = if raw.is_null() {
+                    "test failed"
+                } else {
+                    required_string(Some(raw), "failure message")?
+                };
+                let mut out = Map::new();
+                copy_field(&mut out, "id", test.get("fullName"));
+                copy_field(&mut out, "testId", test.get("fullName"));
+                copy_field(&mut out, "testName", test.get("title"));
+                out.insert("file".into(), json!(file));
+                if let Some(location) = test.get("location") {
+                    copy_field(&mut out, "line", location.get("line"));
+                    copy_field(&mut out, "column", location.get("column"));
+                }
+                if let Some((origin_file, line)) = stack_location(Some(raw))? {
+                    out.insert(
+                        "origin".into(),
+                        json!({"file":relative(&ctx.cwd, &origin_file),"line":line}),
+                    );
+                }
+                out.insert("message".into(), json!(message));
+                out.insert("details".into(), json!(message));
+                failures.push(Value::Object(out));
+            }
         }
         // A load/setup failure has no failed assertion to carry its message.
         if suite.get("status").and_then(Value::as_str) == Some("failed") && failures.len() == before

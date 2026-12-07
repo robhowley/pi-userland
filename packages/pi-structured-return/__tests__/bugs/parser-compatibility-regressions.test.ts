@@ -46,8 +46,12 @@ describe('R031 JSON diagnostic compatibility', () => {
     expect(result.failures).toEqual([
       {
         id: 'surrogate in user error text',
+        testId: 'surrogate in user error text',
+        testName: 'surrogate in user error text',
         file: 'surrogate.test.js',
-        message: 'Error: \uFFFD',
+        origin: { file: 'surrogate.test.js', line: 1 },
+        message: 'Error: \uFFFD\n    at /project/surrogate.test.js:1:52',
+        details: 'Error: \uFFFD\n    at /project/surrogate.test.js:1:52',
       },
     ]);
     expect(fs.readFileSync(ctx.stdoutPath, 'utf8')).toBe(report);
@@ -66,7 +70,7 @@ describe('R031 JSON diagnostic compatibility', () => {
     const result = await nativeParse('mocha-json', ctx);
     expect(result).toMatchObject({ status: 'fail', summary: '2 failed, 0 passed' });
     expect(result.failures?.map(({ message }) => message)).toEqual([
-      'expected ok, got \uFFFD',
+      'test failed\nexpected "ok", got "\uFFFD"',
       'still broken',
     ]);
   });
@@ -185,9 +189,13 @@ describe('R062 Cargo reporter summary counts', () => {
     expect(result.failures).toEqual([
       {
         id: 'src/lib.rs:4:saved_summary',
+        testId: 'saved_summary',
+        testName: 'saved_summary',
         file: 'src/lib.rs',
         line: 4,
-        message: 'boom',
+        column: 2,
+        message: 'boom\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace',
+        details: 'test result: ok. 7 passed; 0 failed; 0 ignored;\n\nthread \'saved_summary\' (291551084) panicked at src/lib.rs:4:2:\nboom\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace',
       },
     ]);
   });
