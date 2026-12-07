@@ -850,7 +850,8 @@ function waitProgress(rows: WaitPreview[]) {
     .map((row) => {
       const seconds = row.elapsedMs === undefined ? undefined : Math.floor(row.elapsedMs / 1000);
       return {
-        status: row.status === 'completed' ? '✅' : row.status === 'failed' ? '❌' : '⏳',
+        status: row.status === 'completed' ? '✔' : row.status === 'failed' ? '✘' : '⏳\uFE0E',
+        color: row.status === 'completed' ? 32 : row.status === 'failed' ? 31 : 34,
         name:
           plainText(row.agent ?? '')
             .replace(/\s+/g, ' ')
@@ -883,7 +884,7 @@ function waitProgress(rows: WaitPreview[]) {
         fullNameWidth,
         Math.max(1, width - statusWidth - durationWidth - logWidth - 7),
       );
-      return progress.map((row) => {
+      const lines = progress.map((row) => {
         const name = stripVTControlCharacters(truncateToWidth(row.name, nameWidth, '…'));
         const prefix = `${pad(row.status, statusWidth)}  ${pad(name, nameWidth)}  ${pad(row.duration, durationWidth)}  `;
         let used = visibleWidth(prefix);
@@ -902,6 +903,13 @@ function waitProgress(rows: WaitPreview[]) {
         // Only trusted, complete link labels receive escapes, after plain-text clipping.
         const prompt = stripVTControlCharacters(truncateToWidth(row.prompt, width - used, '…'));
         return (line + prompt).trimEnd();
+      });
+      return lines.map((line, index) => {
+        const row = progress[index]!;
+        // Color only complete marks after clipping, without resetting the shell background.
+        return line.startsWith(row.status)
+          ? `\x1b[${row.color}m${row.status}\x1b[39m${line.slice(row.status.length)}`
+          : line;
       });
     },
     invalidate() {},

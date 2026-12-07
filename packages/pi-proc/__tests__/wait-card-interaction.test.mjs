@@ -164,11 +164,11 @@ test('initial public wait partial unlocks native header clicks; settlement repla
     );
     assert.match(
       expanded.join('\n'),
-      /⏳\s+\S+\s+00:0\d\s+stdout\s+stderr\s+Inspect the first file/,
+      /⏳\uFE0E\s+\S+\s+00:0\d\s+stdout\s+stderr\s+Inspect the first file/,
     );
     assert.match(
       expanded.join('\n'),
-      /⏳\s+\S+\s+00:0\d\s+stdout\s+stderr\s+Check the second file/,
+      /⏳\uFE0E\s+\S+\s+00:0\d\s+stdout\s+stderr\s+Check the second file/,
     );
     const firstStderr = expanded.findIndex((line) =>
       line.includes(join(runs[0].dir, 'stderr.log')),
@@ -188,8 +188,8 @@ test('initial public wait partial unlocks native header clicks; settlement repla
     await vi.waitFor(() => {
       assert.ok(updates.length > 1, 'Observed terminal transition refreshes the native card');
       const live = assertRequested(host, runs).join('\n');
-      assert.match(live, /✅\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+Inspect the first file/);
-      assert.match(live, /⏳\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+Check the second file/);
+      assert.match(live, /✔\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+Inspect the first file/);
+      assert.match(live, /⏳\uFE0E\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+Check the second file/);
     });
     assert.equal(isSettled(), false);
     assert.equal(clickHeader(host)?.handled, true);
@@ -259,7 +259,7 @@ test('native expansion preserves terminal targets, request duplicates, safe prev
   await blockingWait(runs, async ({ host, isSettled }) => {
     assert.equal(clickHeader(host)?.handled, true);
     const wide = assertRequested(host, runs);
-    const previews = wide.filter((line) => /^\s*✅/u.test(line));
+    const previews = wide.filter((line) => /^\s*✔/u.test(line));
     assert.equal(previews.length, 2);
     assert.equal(previews[0], previews[1]);
     const preview = previews[0].replace(/^.*\d{2}:\d{2}\s+stdout\s+stderr\s+/, '');
@@ -268,7 +268,7 @@ test('native expansion preserves terminal targets, request duplicates, safe prev
     assert.match(preview, /…$/);
     assert.ok(
       wide.findIndex((line) => /^\s*⏳/u.test(line)) <
-        wide.findIndex((line) => /^\s*✅/u.test(line)),
+        wide.findIndex((line) => /^\s*✔/u.test(line)),
       'An old terminal record without agent or finishedAt follows the pending target',
     );
     const narrow = render(host, 40);
@@ -279,7 +279,7 @@ test('native expansion preserves terminal targets, request duplicates, safe prev
       }
     }
     assert.equal(
-      narrow.filter((line) => /^\s*✅/u.test(line)).length,
+      narrow.filter((line) => /^\s*✔/u.test(line)).length,
       2,
       'Prompt clips instead of wrapping',
     );

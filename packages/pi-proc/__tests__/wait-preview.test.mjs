@@ -153,7 +153,8 @@ function render(...args) {
 }
 function assertLogLinks(text, runs, { complete = false } = {}) {
   const link = /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)(stdout|stderr)\x1b\]8;;(?:\x07|\x1b\\)/g;
-  const rows = text.split('\n').filter((line) => /^\s*[⏳✅❌]/u.test(line));
+  const uncolored = text.replace(/\x1b\[(?:31|32|34|39)m/g, '');
+  const rows = uncolored.split('\n').filter((line) => /^\s*[⏳✔✘]/u.test(line));
   if (complete) assert.equal(rows.length, runs.length);
   for (const row of rows) {
     const links = [...row.matchAll(link)];
@@ -176,7 +177,7 @@ function assertLogLinks(text, runs, { complete = false } = {}) {
         assert.match(match[1], /state%20%23%20artifacts/, 'Space and # are encoded');
       }
       if (complete) {
-        const label = /^\s*[⏳✅❌]\s+(\S+)\s+/u.exec(stripVTControlCharacters(row))?.[1];
+        const label = /^\s*[⏳✔✘]\uFE0E?\s+(\S+)\s+/u.exec(stripVTControlCharacters(row))?.[1];
         assert.equal(
           label,
           run.state.agent ?? run.runId.slice(0, 8) + '...',
@@ -191,7 +192,7 @@ function assertLogLinks(text, runs, { complete = false } = {}) {
     );
   }
   assert.doesNotMatch(
-    text.replace(link, ''),
+    uncolored.replace(link, ''),
     /\x1b|\x07/,
     'Every OSC opener and closer is complete',
   );
@@ -255,10 +256,20 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
   const rows = (update) =>
     render(update, ids, true)
       .split('\n')
-      .filter((line) => /^\s*[⏳✅❌]/u.test(line));
+      .filter((line) => /^\s*[⏳✔✘]/u.test(line));
   const initial = rows(updates[0]);
   assert.equal(initial.length, ids.length);
-  assert.match(initial[0], /⏳\s+reviewer\s+01:0[5-9]\s+stdout\s+stderr\s+Review 界面 code\s*$/);
+  assert.deepEqual(
+    [...renderRaw(updates[0], ids, true).matchAll(/\x1b\[(\d+)m([^\x1b]+)\x1b\[39m/g)].map(
+      (match) => [Number(match[1]), match[2]],
+    ),
+    [...Array(11).fill([34, '\u23F3\uFE0E']), [32, '\u2714'], [31, '\u2718']],
+    'Only status marks receive exact terminal foreground colors and text codepoints',
+  );
+  assert.match(
+    initial[0],
+    /⏳\uFE0E\s+reviewer\s+01:0[5-9]\s+stdout\s+stderr\s+Review 界面 code\s*$/,
+  );
   assertLogLinks(renderRaw(updates[0], ids, true), [...runs, runs[0]], { complete: true });
   assert.ok(
     initial.slice(0, 11).every((line) => line.includes('⏳')),
@@ -274,9 +285,8 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     assert.ok(initial.some((line) => line.includes(label) && line.includes('00:18')));
   }
   const columns = initial.map((line) => {
-    const match = /^(\s*[⏳✅❌]\s+)(\S+)(\s+)(\d{2}:\d{2})(\s+)(stdout)(\s+)(stderr)(\s+)/u.exec(
-      line,
-    );
+    const match =
+      /^(\s*[⏳✔✘]\uFE0E?\s+)(\S+)(\s+)(\d{2}:\d{2})(\s+)(stdout)(\s+)(stderr)(\s+)/u.exec(line);
     assert.ok(match, line);
     return [
       visibleWidth(match[1]),
@@ -310,7 +320,7 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     assert.ok(
       expanded
         .split('\n')
-        .filter((line) => /^\s*[⏳✅❌]/u.test(line))
+        .filter((line) => /^\s*[⏳✔✘]/u.test(line))
         .every((line) => visibleWidth(line) <= Math.min(80, width)),
       'Progress rows obey the 80-column cap',
     );
@@ -348,10 +358,10 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
   writeFileSync(join(runs[0].dir, 'exit'), '0');
   await vi.waitFor(() => {
     assert.ok(updates.length > 1);
-    assert.ok(rows(updates.at(-1)).some((line) => /✅\s+reviewer/.test(line)));
+    assert.ok(rows(updates.at(-1)).some((line) => /✔\s+reviewer/.test(line)));
   });
   const frozen = /\d{2}:\d{2}/.exec(
-    rows(updates.at(-1)).find((line) => /✅\s+reviewer/.test(line)),
+    rows(updates.at(-1)).find((line) => /✔\s+reviewer/.test(line)),
   )[0];
   const updateCount = updates.length;
   await new Promise((resolve) => setTimeout(resolve, 1100));
@@ -360,15 +370,13 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     assert.ok(updates.length > updateCount);
     assert.ok(
       rows(updates.at(-1)).some(
-        (line) => line.includes('❌') && line.includes(runs[3].runId.slice(0, 8) + '...'),
+        (line) => line.includes('✘') && line.includes(runs[3].runId.slice(0, 8) + '...'),
       ),
     );
   });
   const latest = rows(updates.at(-1));
-  assert.equal(/\d{2}:\d{2}/.exec(latest.find((line) => /✅\s+reviewer/.test(line)))[0], frozen);
-  assert.ok(
-    latest.filter((line) => /(?:✅|❌)/u.test(line)).some((line) => line.includes('00:18')),
-  );
+  assert.equal(/\d{2}:\d{2}/.exec(latest.find((line) => /✔\s+reviewer/.test(line)))[0], frozen);
+  assert.ok(latest.filter((line) => /(?:✔|✘)/u.test(line)).some((line) => line.includes('00:18')));
   assert.ok(latest.slice(0, 8).every((line) => line.includes('⏳')));
   assert.ok(
     /\d{2}:\d{2}/.exec(latest.find((line) => line.includes('界面界面界面')))[0] >
