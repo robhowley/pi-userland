@@ -193,9 +193,20 @@ describe('auto repair final dispatch safety', () => {
     expect(r.send).not.toHaveBeenCalled();
     expect(r.controller.presentation()).toMatchObject({ enabled: false, repairing: false });
     expect(r.notify).toHaveBeenCalledWith(
-      expect.stringContaining('Auto-repair disabled:'),
+      change === 'dirty'
+        ? 'Auto-repair disabled: local Git changes are present. No repair was started. Save your work and run /merge-ready auto again from a clean checkout.'
+        : expect.stringContaining('Auto-repair disabled:'),
       'warning',
     );
+    if (change === 'dirty') {
+      r.local.dirty = '';
+      await r.poll();
+      expect(r.send).not.toHaveBeenCalled();
+      expect(r.controller.presentation()).toMatchObject({ enabled: false, repairing: false });
+      r.toggle();
+      await r.poll();
+      expect(r.send).toHaveBeenCalledTimes(1);
+    }
   });
 
   it.each(['initial-checkout', 'auth', 'final-checkout', 'final-dirty'] as const)(

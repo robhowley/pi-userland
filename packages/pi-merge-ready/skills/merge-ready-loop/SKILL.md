@@ -115,6 +115,8 @@ Current-branch `/merge-ready auto` may invoke this skill with a fresh accepted s
 - Confirm the current-branch PR target. If the snapshot is stale or incomplete, call `merge_ready_status({})` before acting.
 - Make one bounded attempt for all authorized actionable blockers together. Work only from `openItems`; details and their URLs are supporting provenance, not separate work.
 - If isolated worker/session/agent contexts are available, prefer one for the bounded attempt and return a compact result. Do not assume a particular delegation framework.
+- Immediately before the first repair write, recheck Git status in the actual repair checkout with `git status --porcelain=v1 --untracked-files=normal` (includes non-ignored untracked files even if configuration hides them).
+- If status cannot be inspected or shows staged, unstaged, or untracked changes, stop and report. Do not stash, reset, clean, or commit local work to bypass this guard.
 - Missing reports never authorize repair, reruns, or workflow/rule/token changes. Running plus missing continues polling; failing plus missing permits only the actual failure.
 - Run relevant local checks, then report each item as addressed locally, cleared remotely, skipped, or waiting on external confirmation.
 - Do not wait indefinitely for CI/review or enable another automatic repair loop. Return control when the bounded attempt ends; the existing status poller handles later observations.
