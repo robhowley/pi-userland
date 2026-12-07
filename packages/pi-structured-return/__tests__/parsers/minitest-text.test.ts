@@ -73,15 +73,85 @@ describe("minitest-text parser", () => {
     const failure = result.failures!.find((f) => f.id?.includes("multiplies"));
     expect(failure?.file).toBe("test/math_test.rb");
     expect(failure?.line).toBe(9);
-    expect(failure?.message).toBe("Expected: 99 / Actual: 12");
+    expect(failure?.message).toBe("Expected: 99\n  Actual: 12");
   });
 
-  it("unexpected error → file, line from backtrace, exception message only", async () => {
+  it("unexpected error → file, line from backtrace, exception type and full diagnostic", async () => {
     const result = await parser.parse(makeCtx(MIXED_OUTPUT, "/project"));
     const error = result.failures!.find((f) => f.id?.includes("divide_by_zero"));
     expect(error?.file).toBe("test/math_test.rb");
     expect(error?.line).toBe(13);
-    expect(error?.message).toBe("divided by 0");
+    expect(error?.message).toBe("ZeroDivisionError: divided by 0\n    /project/test/math_test.rb:13:in 'Integer#/'\n    /project/test/math_test.rb:13:in 'MathTest#test_does_not_divide_by_zero'");
+    expect(error?.rule).toBe("ZeroDivisionError");
+  });
+
+  it("preserves Minitest 6.0.0 native identity, values, type and multiline error location", async () => {
+    // Captured with ruby native_test.rb on Ruby 4.0.10, unchanged producer output.
+    const output = fs.readFileSync(new URL("../fixtures/minitest/diagnostics.txt", import.meta.url), "utf8");
+    const result = await parser.parse(makeCtx(output));
+    expect(result.summary).toBe("2 failed, 0 passed");
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0]).toMatchObject({
+      testId: "NativeEvidenceTest#test_identity",
+      className: "NativeEvidenceTest",
+      file: "native_test.rb",
+      line: 4,
+      message: 'Expected: {nested: {expected: "right"}}\n  Actual: {nested: {actual: "left"}}',
+    });
+    expect(result.failures![1]).toMatchObject({
+      testId: "NativeEvidenceTest#test_type_and_multiline",
+      file: "native_test.rb",
+      line: 7,
+      rule: "TypeError",
+      message: "TypeError: outer\n  detail\n    native_test.rb:7:in 'NativeEvidenceTest#test_type_and_multiline'",
+    });
+  });
+
+  it("retains complete multiline failures and errors without crossing test blocks", async () => {
+    // Minitest 6.0.0 producer format, extended with a blank-line diff,
+    // repeated method names and a skipped block to prove association.
+    const failureBody = "Expected: {first: 3, second: 4}\n  Actual: {first: 1, second: 2}\n\n@@ -1,2 +1,2 @@\n- first: 1\n- second: 2\n+ first: 3\n+ second: 4";
+    const errorBody = "TypeError: outer\n  detail\n\nmore context\n    ./helper.rb:12:in 'call'\n    ./test/native_test.rb:20:in 'test_values'";
+    const result = await parser.parse(makeCtx(`Run options: --seed 1
+
+  1) Failure:
+FirstTest#test_values [./test/native_test.rb:4]:
+${failureBody}
+
+  2) Error:
+SecondTest#test_values:
+${errorBody}
+
+  3) Skipped:
+ThirdTest#test_values [./test/native_test.rb:30]:
+not implemented
+
+3 runs, 1 assertions, 1 failures, 1 errors, 1 skips
+`));
+    expect(result.summary).toBe("2 failed, 0 passed");
+    expect(result.failures).toEqual([
+      {
+        id: "FirstTest#test_values",
+        testId: "FirstTest#test_values",
+        className: "FirstTest",
+        testName: "test_values",
+        problemKind: "failure",
+        file: "test/native_test.rb",
+        line: 4,
+        message: failureBody,
+      },
+      {
+        id: "SecondTest#test_values",
+        testId: "SecondTest#test_values",
+        className: "SecondTest",
+        testName: "test_values",
+        problemKind: "error",
+        rule: "TypeError",
+        file: "helper.rb",
+        line: 12,
+        message: errorBody,
+      },
+    ]);
   });
 
   it("absolute paths in output → made relative to cwd", async () => {

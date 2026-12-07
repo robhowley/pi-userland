@@ -47,8 +47,8 @@ describe('test-runner bugs: frozen prior results and individual native fixes', (
     expect(fixed).toEqual({
       ...prior,
       failures: [
-        { id: 'example/a::TestSave', file: 'a_test.go', line: 10, message: 'A failed' },
-        { id: 'example/b::TestSave', file: 'b_test.go', line: 20, message: 'B failed' },
+        { id: 'example/a::TestSave', testName: 'TestSave', testId: 'TestSave', file: 'a_test.go', line: 10, message: 'A failed', details: 'package: example/a\n    a_test.go:10: A failed\n' },
+        { id: 'example/b::TestSave', testName: 'TestSave', testId: 'TestSave', file: 'b_test.go', line: 20, message: 'B failed', details: 'package: example/b\n    b_test.go:20: B failed\n' },
       ],
     });
     expect(new Set(fixed.failures?.map((failure) => failure.id)).size).toBe(2);
@@ -65,7 +65,7 @@ describe('test-runner bugs: frozen prior results and individual native fixes', (
     expect(await legacyGo.parse(ctx)).toEqual(prior);
     expect(await nativeParse('go-test-json', ctx)).toEqual({
       ...prior, status: 'fail', summary: '1 package failed, 0 passed',
-      failures: [{ id: 'package::example/a', message: 'example/a: build failed' }],
+      failures: [{ id: 'package::example/a', message: 'example/a: build failed', details: 'package: example/a\nFAIL\texample/a [build failed]\n' }],
     });
   });
 
@@ -81,7 +81,9 @@ describe('test-runner bugs: frozen prior results and individual native fixes', (
       failures: [{ id: 'TestSave', file: 'a_test.go', line: 10, message: 'A failed' }],
     };
     expect(await legacyGo.parse(ctx)).toEqual(expected);
-    expect(await nativeParse('go-test-json', ctx)).toEqual(expected);
+    expect(await nativeParse('go-test-json', ctx)).toEqual({
+      ...expected, failures: [{ ...expected.failures[0], testName: 'TestSave', testId: 'TestSave', details: 'package: example/a\n    a_test.go:10: A failed\n' }],
+    });
   });
 
   it('SR-006 retains the result of a passing package with no test-level events', async () => {
@@ -111,7 +113,7 @@ describe('test-runner bugs: frozen prior results and individual native fixes', (
     });
     expect(await nativeParse('go-test-json', ctx)).toEqual({
       tool: 'go test', status: 'fail', summary: '1 package failed, 0 passed',
-      failures: [{ id: 'package::example/a', message }], logPath: ctx.logPath,
+      failures: [{ id: 'package::example/a', message, details: `package: example/a\n${output}FAIL\texample/a 0.01s\n` }], logPath: ctx.logPath,
     });
   });
 
@@ -154,6 +156,11 @@ describe('test-runner bugs: frozen prior results and individual native fixes', (
     expect(await legacyCargo.parse(ctx)).toEqual(prior);
     expect(await nativeParse('cargo-test', ctx)).toEqual({
       ...prior, summary: '2 failed, 3 passed',
+      failures: failures.map((failure, index) => ({
+        ...failure, testName: `suite::${index === 0 ? 'first' : 'second'}`,
+        testId: `suite::${index === 0 ? 'first' : 'second'}`, column: 5,
+        details: `thread 'suite::${index === 0 ? 'first' : 'second'}' panicked at src/lib.rs:${failure.line}:5:\n${failure.message}`,
+      })),
     });
   });
 });

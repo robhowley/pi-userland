@@ -69,8 +69,15 @@ describe('R030 ESM stack locations', () => {
           ].join('\n'),
         ),
       );
-      expect(mocha.failures).toEqual([{ id: 'fails', ...expected }]);
-      expect(ava.failures).toEqual([{ id: 'fails', ...expected }]);
+      expect(mocha.failures).toEqual([{
+        id: 'fails', testId: 'fails', ...expected,
+        origin: { file: expected.file, line: 5 },
+        details: JSON.stringify({ message: 'bad', stack }, null, 2),
+      }]);
+      expect(ava.failures).toEqual([{
+        id: 'fails', testName: 'fails', ...expected, problemKind: 'error',
+        message: `Error thrown in test:\n    message: 'bad',\n${stack}`,
+      }]);
     },
   );
 
@@ -130,6 +137,7 @@ describe('R055-R057 Go build, package and attempt evidence', () => {
         id: 'package::example/repro',
         message:
           'example/repro: ./bad.go:3:30: undefined: missing\n./bad.go:4:30: undefined: other',
+        details: 'package: example/repro\nFAIL\texample/repro [build failed]\n# example/dep\n./bad.go:3:30: undefined: missing\n./bad.go:4:30: undefined: other\n',
       },
     ]);
   });
@@ -183,9 +191,9 @@ describe('R055-R057 Go build, package and attempt evidence', () => {
     const result = await nativeParse('go-test-json', context(ndjson(events)));
     expect(result).toMatchObject({ status: 'fail', summary: '3 failed, 0 passed' });
     expect(result.failures).toEqual([
-      { id: 'TestBad', file: 'bad_test.go', line: 4, message: 'attempt 1' },
-      { id: 'TestBad', file: 'bad_test.go', line: 5, message: 'attempt 2' },
-      { id: 'TestBad', message: 'test failed' },
+      { id: 'TestBad', testName: 'TestBad', testId: 'TestBad', file: 'bad_test.go', line: 4, message: 'attempt 1', details: 'package: example/repro\n    bad_test.go:4: attempt 1\n' },
+      { id: 'TestBad', testName: 'TestBad', testId: 'TestBad', file: 'bad_test.go', line: 5, message: 'attempt 2', details: 'package: example/repro\n    bad_test.go:5: attempt 2\n' },
+      { id: 'TestBad', testName: 'TestBad', testId: 'TestBad', message: 'test failed', details: 'package: example/repro\n' },
     ]);
   });
 });
@@ -423,7 +431,7 @@ describe('R069-R070 unittest footer and method counts', () => {
         ),
       );
       expect(result).toMatchObject({ status: 'fail', summary: `1 failed, ${total - 1} passed` });
-      expect(result.failures?.map(({ message }) => message)).toEqual(['bad 1', 'bad 2']);
+      expect(result.failures?.map(({ message }) => message)).toEqual(['AssertionError: bad 1', 'AssertionError: bad 2']);
     },
   );
 

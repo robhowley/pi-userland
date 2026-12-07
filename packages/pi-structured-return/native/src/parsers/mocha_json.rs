@@ -32,24 +32,38 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         let location = stack_location(err.get("stack"))?;
         let mut failure = Map::new();
         optional(&mut failure, "id", test.get("fullTitle"));
-        if let Some((file, line)) = location {
-            failure.insert("file".to_owned(), json!(relative(&ctx.cwd, &file)));
-            failure.insert("line".to_owned(), json!(line));
+        optional(&mut failure, "testId", test.get("fullTitle"));
+        optional(&mut failure, "testName", test.get("title"));
+        let test_file = test.get("file").and_then(Value::as_str);
+        if let Some(file) = test_file {
+            failure.insert("file".to_owned(), json!(relative(&ctx.cwd, file)));
         }
-        let message = if err.get("actual").is_some() && err.get("expected").is_some() {
-            format!(
-                "expected {}, got {}",
-                js_string(err.get("expected")),
-                js_string(err.get("actual"))
-            )
-        } else {
-            let message = match err.get("message").filter(|v| !v.is_null()) {
-                Some(value) => text(Some(value), "err.message")?,
-                None => "test failed".to_owned(),
-            };
-            message.split('\n').next().unwrap_or("").trim().to_owned()
+        if let Some((file, line)) = location {
+            let file = relative(&ctx.cwd, &file);
+            if test_file.is_none_or(|test_file| relative(&ctx.cwd, test_file) == file) {
+                failure.insert("file".to_owned(), json!(file));
+                failure.insert("line".to_owned(), json!(line));
+            }
+            failure.insert("origin".to_owned(), json!({"file":file,"line":line}));
+        }
+        let mut message = match err.get("message").filter(|v| !v.is_null()) {
+            Some(value) => text(Some(value), "err.message")?,
+            None => "test failed".to_owned(),
         };
+        // JSON keeps object structure, array entries and string/number/null types.
+        match (err.get("expected"), err.get("actual")) {
+            (Some(expected), Some(actual)) => {
+                message.push_str(&format!("\nexpected {expected}, got {actual}"));
+            }
+            (Some(expected), None) => message.push_str(&format!("\nexpected: {expected}")),
+            (None, Some(actual)) => message.push_str(&format!("\nactual: {actual}")),
+            (None, None) => {}
+        }
         failure.insert("message".to_owned(), json!(message));
+        failure.insert(
+            "details".to_owned(),
+            json!(serde_json::to_string_pretty(err).map_err(|e| e.to_string())?),
+        );
         optional(
             &mut failure,
             "rule",
@@ -66,10 +80,13 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let failed = stats.get("failures");
     let passed = stats.get("passes");
     let status = if number(failed) > 0.0 { "fail" } else { "pass" };
-    let summary = if status == "fail" {
+    let mut summary = if status == "fail" {
         format!("{} failed, {} passed", js_string(failed), js_string(passed))
     } else {
         format!("{} passed", js_string(passed))
     };
+    if number(stats.get("pending")) > 0.0 {
+        summary.push_str(&format!(", {} pending", js_string(stats.get("pending"))));
+    }
     Ok(result("mocha", status, summary, failures, ctx))
 }

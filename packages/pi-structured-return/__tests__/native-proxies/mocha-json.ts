@@ -1,3 +1,3 @@
-import legacy from '../legacy-parsers/mocha-json';
-import { nativeParser } from '../native-parity-helper';
-export default nativeParser('mocha-json', legacy);
+// Diagnostic retention intentionally differs from the frozen legacy parser.
+// Keep the independent parser assertions rather than lossy legacy equality.
+export { default } from '../../extensions/structured-return/parsers/mocha-json';
