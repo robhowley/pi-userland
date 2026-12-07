@@ -67,7 +67,7 @@ Supports macOS 11+ and Linux on x64/arm64. Windows is not supported.
 3. A parser converts noisy CLI output into a compact structured result. If no parser matches, a successful command returns only `command completed; no parser matched`, with the log path in tool details. An unsuccessful unmatched command returns the last 200 log lines and the log path in the text.
 4. The agent receives the structured result in context — signal only, no noise.
 
-Full logs remain on disk for the agent and humans to inspect. Run `/sr-stats` to see token savings for the current session, cwd lifetime, and lifetime.
+Full logs remain on disk for the agent and humans to inspect.
 
 ## Supported parsers
 

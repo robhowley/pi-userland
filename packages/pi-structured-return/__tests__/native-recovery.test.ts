@@ -6,12 +6,6 @@ import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-age
 import structuredReturn, { finalizeResult } from '../extensions/structured-return/index';
 import { nativeExecutable, runNative } from '../extensions/structured-return/native';
 
-vi.mock('../extensions/structured-return/storage/session-stats', () => ({
-  appendRun: vi.fn(),
-  readLifetimeStats: vi.fn(),
-  formatStatsBlock: vi.fn(),
-}));
-
 const directories: string[] = [];
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -39,13 +33,12 @@ function tool(cwd: string) {
     ctx: ExtensionContext,
   ) => Promise<{ content: { text: string }[]; details: Record<string, unknown> }>;
   structuredReturn({
-    registerCommand() {},
     registerTool(value: { execute: typeof execute }) {
       execute = value.execute;
     },
   } as unknown as ExtensionAPI);
   return (args: object, signal?: AbortSignal) =>
-    execute('recovery', args, signal, undefined, { cwd, sessionManager: {} } as ExtensionContext);
+    execute('recovery', args, signal, undefined, { cwd } as ExtensionContext);
 }
 function expectLogs(
   result: { content: { text: string }[]; details: Record<string, unknown> },
@@ -224,7 +217,6 @@ it.each(['plain', 'eslint-json', 'dbt-json', 'unicode-eslint'])(
     expect(result.details).toMatchObject({
       exitCode: 0,
       cancelled: false,
-      rawBytes: Buffer.byteLength(output),
     });
     expect(Buffer.byteLength(result.content[0].text)).toBeLessThan(16 * 1024 * 1024);
     expect(fs.statSync(String(result.details.logPath)).size).toBe(Buffer.byteLength(output));

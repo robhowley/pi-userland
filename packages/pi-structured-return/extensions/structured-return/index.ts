@@ -11,63 +11,8 @@ import { runNative } from './native';
 import { resolveParser } from './config/registry';
 import { readTail } from './parsers/utils';
 import tailFallback from './parsers/tail-fallback';
-import {
-  appendRun,
-  readLifetimeStats,
-  formatStatsBlock,
-  type AggregatedStats,
-} from './storage/session-stats';
 
 export default function structuredReturn(pi: ExtensionAPI) {
-  pi.registerCommand('sr-stats', {
-    description:
-      'Show token savings from structured-return (current session + cwd lifetime + lifetime)',
-    handler: async (_args, ctx) => {
-      const currentCwd = ctx.cwd ?? process.cwd();
-
-      // Current session: walk session entries for our tool results
-      const sessionStats: AggregatedStats = { runs: 0, rawBytes: 0, parsedBytes: 0 };
-      try {
-        const entries = ctx.sessionManager?.getEntries?.() ?? [];
-        for (const entry of entries) {
-          if (entry.type !== 'message') continue;
-          const msg = (
-            entry as {
-              message?: {
-                role?: string;
-                toolName?: string;
-                details?: { rawBytes?: number; parsedBytes?: number };
-              };
-            }
-          ).message;
-          if (msg?.role !== 'toolResult' || msg?.toolName !== 'structured_return') continue;
-          const details = msg.details;
-          if (details?.rawBytes !== undefined && details?.parsedBytes !== undefined) {
-            sessionStats.runs++;
-            sessionStats.rawBytes += details.rawBytes;
-            sessionStats.parsedBytes += details.parsedBytes;
-          }
-        }
-      } catch {
-        // session access may fail in some modes
-      }
-
-      const cwdLifetime = readLifetimeStats({ cwd: currentCwd });
-
-      // Lifetime: read all JSONL files
-      const lifetime = readLifetimeStats();
-
-      const lines: string[] = ['structured-return stats', ''];
-      lines.push(...formatStatsBlock('session', sessionStats));
-      lines.push('');
-      lines.push(...formatStatsBlock('cwd lifetime', cwdLifetime));
-      lines.push('');
-      lines.push(...formatStatsBlock('lifetime', lifetime));
-
-      ctx.ui.notify(lines.join('\n'), 'info');
-    },
-  });
-
   pi.registerTool({
     name: 'structured_return',
     label: 'Structured Return',
@@ -96,7 +41,6 @@ export default function structuredReturn(pi: ExtensionAPI) {
       const argv = shellSplit(args.command);
       const {
         exitCode,
-        rawBytes,
         cancelled: captureCancelled,
         ...logs
       } = await runNative(args.command, cwd, runDir, runId, signal);
@@ -158,21 +102,6 @@ export default function structuredReturn(pi: ExtensionAPI) {
       }
       const resultText = formatResult(result);
 
-      const parsedBytes = Buffer.byteLength(resultText, 'utf8');
-      try {
-        appendRun({
-          ts: new Date().toISOString(),
-          session: ctx.sessionManager?.getSessionFile?.() ?? undefined,
-          parser: parserId,
-          rawBytes,
-          parsedBytes,
-          command: stripCdPrefix(args.command),
-          cwd,
-        });
-      } catch {
-        // stats are best-effort — never block the tool result
-      }
-
       return {
         content: [
           { type: 'text' as const, text: `${stripCdPrefix(args.command)} → ${resultText}` },
@@ -181,8 +110,6 @@ export default function structuredReturn(pi: ExtensionAPI) {
           exitCode,
           ...logs,
           parser: parserId,
-          rawBytes,
-          parsedBytes,
           cancelled,
         },
       };
