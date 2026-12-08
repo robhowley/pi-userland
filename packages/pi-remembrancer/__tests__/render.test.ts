@@ -1,11 +1,15 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Component } from '@earendil-works/pi-tui';
 import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui';
+import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import type {
   ExtensionAPI,
   ExtensionContext,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import remembrancer from '../extensions/remembrancer/index.js';
 import type { ReviewResultDetails } from '../extensions/remembrancer/render.js';
 
@@ -27,6 +31,29 @@ type Payload = Record<string, unknown>;
 type Warning = ReviewResultDetails['warnings'][number];
 
 const sourcePath = '/Users/rob/.pi/sessions/2026-11-05_session.jsonl';
+
+let agentDir: string | undefined;
+let cwd: string;
+
+beforeEach(() => {
+  agentDir = mkdtempSync(join(tmpdir(), 'remembrancer-render-'));
+  vi.stubEnv('PI_CODING_AGENT_DIR', agentDir);
+  writeFileSync(
+    join(agentDir, 'settings.json'),
+    JSON.stringify({ 'pi-remembrancer': { disabled: false, autoCapture: false } }),
+  );
+  cwd = join(agentDir, 'work');
+  mkdirSync(cwd);
+});
+
+afterEach(() => {
+  try {
+    if (agentDir) rmSync(agentDir, { recursive: true, force: true });
+  } finally {
+    agentDir = undefined;
+    vi.unstubAllEnvs();
+  }
+});
 
 function details(
   action: ReviewResultDetails['action'],
@@ -134,13 +161,14 @@ function installedRendererTool(): {
     },
   } as unknown as ExtensionAPI;
   let registeredTool: RegisteredTool | undefined;
+  expect(getAgentDir()).toBe(agentDir);
   remembrancer(api);
   const start = handlers.get('session_start');
   const shutdownHandler = handlers.get('session_shutdown');
   if (!start || !shutdownHandler) throw new Error('Remembrancer lifecycle was not registered');
 
   const startupContext = {
-    cwd: '/work',
+    cwd,
     isProjectTrusted: () => true,
     sessionManager: { getSessionFile: () => undefined },
   } as unknown as ExtensionContext;
