@@ -160,13 +160,24 @@ export function formatResult(result: ParsedResult): string {
   if (result.exitCode !== 0 || result.status !== 'pass' || result.cancelled) {
     lines.push(`exit: ${result.exitCode}`);
   }
-  for (const f of result.failures ?? []) {
+  for (const f of [...(result.failures ?? []), ...(result.skipped ?? [])]) {
     const location = [f.file, f.line, f.column].filter(Boolean).join(':');
     const severity = f.severity ? `  [${f.severity}]` : '';
     const rule = f.rule ? `  [${f.rule}]` : '';
+    if (f.testName !== undefined) lines.push(`  test: ${JSON.stringify(f.testName)}`);
+    if (f.className !== undefined) lines.push(`  class: ${JSON.stringify(f.className)}`);
+    if (f.testId !== undefined) lines.push(`  test id: ${JSON.stringify(f.testId)}`);
+    const kind = f.problemKind ? `  [${f.problemKind}]` : '';
     const msgLines = (f.message ?? '').split('\n');
-    lines.push(`  ${location}  ${msgLines[0]}${severity}${rule}`);
+    lines.push(`  ${location}  ${msgLines[0]}${severity}${rule}${kind}`);
     for (const extra of msgLines.slice(1)) lines.push(`    ${extra}`);
+    if (f.origin) {
+      const origin = [f.origin.file, f.origin.line, f.origin.column].filter(Boolean).join(':');
+      lines.push(`    origin: ${origin}`);
+    }
+    if (f.details && f.details !== f.message) {
+      for (const detail of f.details.split('\n')) lines.push(`    ${detail}`);
+    }
   }
   // Reports can contain evidence that was never printed to the console.
   for (const file of result.reportPaths ?? []) lines.push(`report: ${JSON.stringify(file)}`);
@@ -175,7 +186,9 @@ export function formatResult(result: ParsedResult): string {
   }
   if (
     (result.status === 'fail' || result.status === 'error') &&
-    (result.failures ?? []).length === 0
+    !(result.failures ?? []).some(
+      (f) => f.problemKind !== 'flakyFailure' && f.problemKind !== 'flakyError',
+    )
   ) {
     if (result.rawTail) lines.push(result.rawTail);
   } else if (result.tool === 'dbt' && result.rawTail) {

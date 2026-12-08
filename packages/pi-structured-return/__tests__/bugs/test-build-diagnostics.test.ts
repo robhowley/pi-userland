@@ -202,7 +202,7 @@ describe('R061 JUnit bodies are text', () => {
         '<testsuite tests="1" errors="1"><testcase name="first"><error>ordinary failure</error></testcase></testsuite>',
       );
       const result = await nativeParse('junit-xml', context('', '', artifacts));
-      expect(result).toMatchObject({ status: 'fail', summary: '5 failed, 0 passed' });
+      expect(result).toMatchObject({ status: 'fail', summary: 'reported: 5 tests, 4 failures, 1 errors, 0 skipped' });
       expect(result.failures?.map(({ message }) => message)).toEqual([
         'ordinary failure',
         body,

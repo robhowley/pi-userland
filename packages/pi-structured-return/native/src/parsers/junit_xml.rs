@@ -1,6 +1,6 @@
 use super::json_support::{num_string, num_value, number_text, optional_string};
 use super::xml_support::{read_report, Node};
-use crate::common::{basename, relative, result, Context};
+use crate::common::{relative, result, Context};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::LazyLock;
@@ -9,15 +9,16 @@ use std::sync::LazyLock;
 struct Location {
     file: Option<String>,
     line: Option<f64>,
+    column: Option<f64>,
     message: Option<String>,
 }
 static LOCATIONS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
-    r"^at\s+\S+\s+\(([^)]+\.(?:[jt]sx?|mjs|cjs)):([0-9]+):[0-9]+\)",
-    r"^at\s+(.+?\.(?:[jt]sx?|mjs|cjs)):([0-9]+):[0-9]+$",
+    r"^at\s+\S+\s+\(([^)]+\.(?:[jt]sx?|mjs|cjs)):([0-9]+):([0-9]+)\)",
+    r"^at\s+(.+?\.(?:[jt]sx?|mjs|cjs)):([0-9]+):([0-9]+)$",
     r"^at\s+(.+?\.php):([0-9]+)$",
-    r"^([^:\s]+\.[A-Za-z0-9_]+):([0-9]+):\s*(.*)",
-    r"\bin ([^\s]+\.(?:cs|fs|vb)):line ([0-9]+)",
+    r"^(.+?\.[A-Za-z0-9_]+):([0-9]+):\s*(.*)",
+    r"\bin (.+?\.(?:cs|fs|vb)):line ([0-9]+)",
     r"^at (?:[A-Za-z0-9_.$]+/)?([A-Za-z0-9_.$]+)\.[A-Za-z0-9_]+\(([A-Za-z0-9_]+\.(?:java|kt|scala|groovy)):([0-9]+)\)$",
     r"^(.+?\.php):([0-9]+)$",
     r"(?:^#[0-9]+\s+)?(.+?\.php)\(([0-9]+)\)(?::|$)",
@@ -36,35 +37,31 @@ static PHP_SKIP: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static CLASS_FILE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\.(?:[jt]sx?|mjs|cjs|py|rb|go|php|cs|fs|vb|java|kt|scala|groovy)$").unwrap()
 });
-static CLASS_NAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_$]+(?:\.[A-Za-z0-9_$]+)*$").unwrap());
 static PANIC_SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\[.*\]$").unwrap());
 static PANIC_FRAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([^:]+\.go):([0-9]+)").unwrap());
-static ASSERTION_DIFF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(Expected|Received|Actual)\s*:").unwrap());
-static HEX_ENTITY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"&#[xX]([0-9a-fA-F]+);").unwrap());
-static DEC_ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&#([0-9]+);").unwrap());
 
 fn location(file: String, line: &str, message: Option<String>) -> Location {
     Location {
         file: Some(file),
         line: Some(number_text(line)),
+        column: None,
         message,
     }
 }
-fn body_location(text: &str, classname: Option<&str>) -> Option<Location> {
+fn body_location(text: &str, pytest: bool) -> Option<Location> {
     let lines: Vec<_> = text
         .split('\n')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    for regex in &LOCATIONS[0..2] {
-        for line in &lines {
+    for line in &lines {
+        for regex in &LOCATIONS[0..2] {
             if let Some(m) = regex.captures(line) {
                 if !m[1].contains("node_modules") {
-                    return Some(location(basename(&m[1]), &m[2], None));
+                    let mut found = location(m[1].into(), &m[2], None);
+                    found.column = Some(number_text(&m[3]));
+                    return Some(found);
                 }
             }
         }
@@ -74,9 +71,10 @@ fn body_location(text: &str, classname: Option<&str>) -> Option<Location> {
             return Some(location(m[1].into(), &m[2], None));
         }
     }
+    let mut found = None;
     for line in &lines {
         if let Some(m) = LOCATIONS[3].captures(line) {
-            return Some(location(
+            found = Some(location(
                 m[1].into(),
                 &m[2],
                 if m[3].is_empty() {
@@ -85,11 +83,19 @@ fn body_location(text: &str, classname: Option<&str>) -> Option<Location> {
                     Some(m[3].into())
                 },
             ));
+            // Pytest ends with the exception origin. Other producers retain
+            // their existing first diagnostic location.
+            if !pytest {
+                break;
+            }
         }
+    }
+    if found.is_some() {
+        return found;
     }
     for line in &lines {
         if let Some(m) = LOCATIONS[4].captures(line) {
-            return Some(location(basename(&m[1]), &m[2], None));
+            return Some(location(m[1].into(), &m[2], None));
         }
     }
     let prefixes = [
@@ -101,23 +107,12 @@ fn body_location(text: &str, classname: Option<&str>) -> Option<Location> {
         "org.opentest4j.",
         "junit.",
     ];
-    let simple_class = classname.and_then(|s| s.rsplit('.').next());
-    let mut first = None;
     for line in &lines {
         if let Some(m) = LOCATIONS[5].captures(line) {
-            // Prefer the testcase's qualified class; preserve short-name reports.
-            if classname.is_some_and(|name| !name.is_empty() && name == &m[1])
-                || simple_class.is_some_and(|name| !name.is_empty() && name == &m[1])
-            {
+            if !prefixes.iter().any(|p| m[1].starts_with(p)) {
                 return Some(location(m[2].into(), &m[3], None));
             }
-            if first.is_none() && !prefixes.iter().any(|p| m[1].starts_with(p)) {
-                first = Some(location(m[2].into(), &m[3], None));
-            }
         }
-    }
-    if first.is_some() {
-        return first;
     }
     let php_message = || {
         lines
@@ -148,11 +143,7 @@ fn panic_info(text: &str, test_name: &str) -> Option<Location> {
     for pair in lines.windows(2) {
         if pair[0].contains(&marker) {
             if let Some(m) = PANIC_FRAME.captures(pair[1].trim()) {
-                return Some(location(
-                    m[1].rsplit('/').next().unwrap_or("").into(),
-                    &m[2],
-                    Some(message),
-                ));
+                return Some(location(m[1].into(), &m[2], Some(message)));
             }
         }
     }
@@ -167,55 +158,87 @@ fn classname_file(classname: Option<&str>) -> Option<String> {
     if CLASS_FILE.is_match(&normalized) {
         return Some(normalized);
     }
-    if normalized.contains('/') {
-        return None;
-    }
-    CLASS_NAME
-        .is_match(classname)
-        .then(|| format!("{}.java", classname.replace('.', "/")))
+    None
 }
-fn resolve_file(tc: &Node, suite: &Node, cwd: &str) -> Option<String> {
+fn resolve_file(tc: &Node, suite: &Node, cwd: &str, pytest: bool) -> Option<String> {
     let raw = tc
         .attr("file")
         .or_else(|| suite.attr("file"))
         .and_then(|s| s.split("::").next());
     if let Some(raw) = raw.filter(|s| !s.is_empty()) {
         Some(relative(cwd, raw))
+    } else if pytest {
+        None
     } else {
-        classname_file(tc.attr("classname"))
+        classname_file(tc.attr("classname")).map(|f| relative(cwd, &f))
     }
 }
-fn is_php(file: Option<&str>) -> bool {
-    file.is_some_and(|s| {
-        s.split("::")
-            .next()
-            .unwrap_or("")
-            .replace('\\', "/")
-            .ends_with(".php")
-    })
+
+static PYTEST_DEFINITION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:async )?def ([A-Za-z_][A-Za-z0-9_]*)\(").unwrap());
+static PYTEST_FRAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(.+\.py):([0-9]+):(?: .*)?$").unwrap());
+
+fn pytest_test_location(text: &str, name: &str) -> Option<Location> {
+    // Parameter text cannot occur in a Python function identifier. Use only the
+    // source definition and its own footer, never classname-to-path inference.
+    let function = name.split('[').next()?;
+    let mut matches_test = false;
+    for line in text.lines() {
+        if let Some(definition) = PYTEST_DEFINITION.captures(line) {
+            matches_test = &definition[1] == function;
+        }
+        if let Some(frame) = PYTEST_FRAME.captures(line) {
+            if matches_test {
+                return Some(location(frame[1].into(), &frame[2], None));
+            }
+            matches_test = false;
+        }
+    }
+    None
 }
-fn decode_entities(s: &str) -> String {
-    let decode = |digits: &str, radix| {
-        let n = u64::from_str_radix(digits, radix).unwrap_or(0) as u16;
-        char::from_u32(n as u32).unwrap_or('\u{fffd}').to_string()
-    };
-    let hex = HEX_ENTITY.replace_all(s, |c: &regex::Captures<'_>| decode(&c[1], 16));
-    DEC_ENTITY
-        .replace_all(&hex, |c: &regex::Captures<'_>| decode(&c[1], 10))
-        .into_owned()
-}
-fn process_suite(suite: &Node, ctx: &Context, failures: &mut Vec<Value>) -> Result<(), String> {
+
+fn process_suite(
+    suite: &Node,
+    ctx: &Context,
+    pytest: bool,
+    failures: &mut Vec<Value>,
+    skipped: &mut Vec<Value>,
+) -> Result<(), String> {
     for (tc, problem) in suite.children_named("testcase").flat_map(|tc| {
         tc.children
             .iter()
-            .filter(|problem| matches!(problem.name.as_str(), "failure" | "error"))
+            .filter(|problem| {
+                matches!(
+                    problem.name.as_str(),
+                    "failure"
+                        | "error"
+                        | "skipped"
+                        | "flakyFailure"
+                        | "flakyError"
+                        | "rerunFailure"
+                        | "rerunError"
+                )
+            })
             .map(move |problem| (tc, problem))
     }) {
-        // Element presence marks failure independently of its textual content.
-        let empty_problem = problem.body().is_empty();
-        let body = (!empty_problem).then(|| problem.body());
-        let body_loc = body.and_then(|s| body_location(s, tc.attr("classname")));
-        let panic = if body_loc.is_none() {
+        let is_skipped = problem.name == "skipped";
+        // Element presence identifies an outcome even without textual content.
+        let details = std::iter::once(problem.text.clone())
+            .chain(problem.children.iter().map(|child| {
+                if child.name == "stackTrace" {
+                    child.text.clone()
+                } else {
+                    format!("{}:\n{}", child.name, child.text)
+                }
+            }))
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let empty_problem = details.is_empty();
+        let body = (!empty_problem).then_some(details.trim());
+        let body_loc = body.and_then(|text| body_location(text, pytest));
+        let panic = if !is_skipped && body_loc.is_none() {
             suite
                 .child("system-out")
                 .filter(|n| !n.body().is_empty())
@@ -227,30 +250,63 @@ fn process_suite(suite: &Node, ctx: &Context, failures: &mut Vec<Value>) -> Resu
         } else {
             None
         };
-        let file = if tc
-            .attr("file")
-            .or_else(|| suite.attr("file"))
-            .is_some_and(|s| !s.is_empty())
-        {
-            resolve_file(tc, suite, &ctx.cwd)
+        let origin = body_loc.as_ref().or(panic.as_ref());
+        // Java reports can supply both the named test frame and a distinct
+        // throwing frame without an explicit testcase file attribute.
+        let test_frame = body.and_then(|text| {
+            if pytest {
+                return pytest_test_location(text, tc.attr("name")?);
+            }
+            let class = tc.attr("classname")?;
+            let name = tc.attr("name")?;
+            let marker = format!(".{name}(");
+            text.lines()
+                .filter(|line| line.contains(&marker))
+                .find_map(|line| {
+                    let frame = LOCATIONS[5].captures(line.trim())?;
+                    (class == &frame[1] || Some(&frame[1]) == class.rsplit('.').next())
+                        .then(|| location(frame[2].into(), &frame[3], None))
+                })
+        });
+        let declared_file = resolve_file(tc, suite, &ctx.cwd, pytest);
+        let (file, line, column) = if declared_file.is_some() {
+            let tc_line = tc.attr("line").map(number_text).map(|line| {
+                // Pytest's xunit1 line attribute is zero-based. Only use the
+                // producer signature, not a Python-looking classname.
+                if pytest {
+                    line + 1.0
+                } else {
+                    line
+                }
+            });
+            // Only borrow stack coordinates when they identify this same file.
+            let same_file = origin.filter(|l| {
+                l.file
+                    .as_ref()
+                    .is_some_and(|f| Some(relative(&ctx.cwd, f)) == declared_file)
+            });
+            (
+                declared_file,
+                tc_line.or_else(|| same_file.and_then(|l| l.line)),
+                if tc_line.is_none() {
+                    same_file.and_then(|l| l.column)
+                } else {
+                    None
+                },
+            )
         } else {
-            body_loc
+            // An exception frame is not evidence of a pytest test-call site.
+            // A skipped element's own location is an explicit skip site.
+            let primary = test_frame
                 .as_ref()
-                .and_then(|l| l.file.clone())
-                .or_else(|| panic.as_ref().and_then(|l| l.file.clone()))
-                .or_else(|| resolve_file(tc, suite, &ctx.cwd))
-        };
-        let tc_line = tc.attr("line").map(number_text);
-        let body_line = body_loc.as_ref().and_then(|l| l.line);
-        let panic_line = panic.as_ref().and_then(|l| l.line);
-        let prefer_body = is_php(file.as_deref())
-            || is_php(tc.attr("file"))
-            || is_php(suite.attr("file"))
-            || is_php(body_loc.as_ref().and_then(|l| l.file.as_deref()));
-        let line = if prefer_body {
-            body_line.or(panic_line).or(tc_line)
-        } else {
-            tc_line.or(body_line).or(panic_line)
+                .or(if !pytest || is_skipped { origin } else { None });
+            (
+                primary
+                    .and_then(|l| l.file.as_ref())
+                    .map(|f| relative(&ctx.cwd, f)),
+                primary.and_then(|l| l.line),
+                primary.and_then(|l| l.column),
+            )
         };
         let mut id_parts = Vec::new();
         if let Some(file) = file.as_ref().filter(|s| !s.is_empty()) {
@@ -267,8 +323,9 @@ fn process_suite(suite: &Node, ctx: &Context, failures: &mut Vec<Value>) -> Resu
         } else {
             id_parts.join(":")
         };
-        let problem_message = problem.attr("message");
-        let raw = if problem_message.is_some_and(|s| !s.is_empty() && s.to_lowercase() != "failed")
+        let problem_message = problem.raw_attr("message");
+        let raw = if problem_message
+            .is_some_and(|s| !s.is_empty() && (is_skipped || s.to_lowercase() != "failed"))
         {
             problem_message.map(str::to_owned)
         } else {
@@ -281,49 +338,74 @@ fn process_suite(suite: &Node, ctx: &Context, failures: &mut Vec<Value>) -> Resu
         };
         let raw = raw.filter(|s| !s.is_empty()).or_else(|| {
             empty_problem.then(|| {
-                if problem.name == "error" {
+                if is_skipped {
+                    "test skipped".into()
+                } else if matches!(problem.name.as_str(), "error" | "flakyError" | "rerunError") {
                     "test error".into()
                 } else {
                     "test failed".into()
                 }
             })
         });
-        let message = raw.filter(|s| !s.is_empty()).map(|raw| {
-            let raw = tc
-                .attr("name")
-                .filter(|name| !name.is_empty())
-                .and_then(|name| raw.strip_prefix(name))
-                .map(|s| s.trim_start().to_owned())
-                .unwrap_or(raw);
-            let decoded = decode_entities(&raw);
-            if let Some(body) = body.filter(|_| {
-                !decoded.contains("Expected")
-                    && !decoded.contains("Received")
-                    && !decoded.contains("Actual")
-            }) {
-                let diff: Vec<_> = body
-                    .split('\n')
-                    .map(str::trim)
-                    .filter(|l| ASSERTION_DIFF.is_match(l))
-                    .collect();
-                if !diff.is_empty() {
-                    return format!("{decoded}\n{}", diff.join("\n"));
-                }
-            }
-            decoded
-        });
+        // XML text and attributes have already been decoded once. Preserve
+        // messages verbatim, even when they start with the testcase name.
+        let message = raw.filter(|s| !s.is_empty());
         let mut out = Map::new();
         out.insert("id".into(), Value::String(id));
         optional_string(&mut out, "file", file);
         if let Some(line) = line.filter(|n| !n.is_nan()) {
             out.insert("line".into(), num_value(line));
         }
+        if let Some(column) = column {
+            out.insert("column".into(), num_value(column));
+        }
+        if let Some(origin) = origin.filter(|l| !is_skipped && l.file.is_some()) {
+            let mut source = Map::new();
+            optional_string(
+                &mut source,
+                "file",
+                origin.file.as_ref().map(|f| relative(&ctx.cwd, f)),
+            );
+            if let Some(line) = origin.line {
+                source.insert("line".into(), num_value(line));
+            }
+            if let Some(column) = origin.column {
+                source.insert("column".into(), num_value(column));
+            }
+            out.insert("origin".into(), Value::Object(source));
+        }
+        optional_string(&mut out, "testName", tc.raw_attr("name").map(str::to_owned));
+        optional_string(
+            &mut out,
+            "className",
+            tc.raw_attr("classname").map(str::to_owned),
+        );
+        optional_string(&mut out, "testId", tc.raw_attr("id").map(str::to_owned));
+        let kind = if is_skipped {
+            if problem.attr("type") == Some("pytest.xfail") {
+                "xfail"
+            } else {
+                "skipped"
+            }
+        } else {
+            &problem.name
+        };
+        out.insert("problemKind".into(), Value::String(kind.into()));
+        optional_string(&mut out, "details", (!empty_problem).then_some(details));
         optional_string(&mut out, "message", message);
-        optional_string(&mut out, "rule", problem.attr("type").map(str::to_owned));
-        failures.push(Value::Object(out));
+        optional_string(
+            &mut out,
+            "rule",
+            problem.raw_attr("type").map(str::to_owned),
+        );
+        if is_skipped {
+            skipped.push(Value::Object(out));
+        } else {
+            failures.push(Value::Object(out));
+        }
     }
     for child in suite.children_named("testsuite") {
-        process_suite(child, ctx, failures)?;
+        process_suite(child, ctx, pytest, failures, skipped)?;
     }
     Ok(())
 }
@@ -459,6 +541,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut errors = 0.0;
     let mut skipped = 0.0;
     let mut failures = Vec::new();
+    let mut skipped_cases = Vec::new();
     let mut issues = Vec::new();
     let mut valid_reports = 0;
     let mut ambiguous = false;
@@ -521,11 +604,13 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         errors += counts[2];
         skipped += counts[3];
         for suite in suites {
-            process_suite(suite, ctx, &mut failures)?;
+            let pytest =
+                doc.child("testsuites").and_then(|n| n.attr("name")) == Some("pytest tests");
+            process_suite(suite, ctx, pytest, &mut failures, &mut skipped_cases)?;
         }
     }
     let problems = failed + errors;
-    let summary = if !issues.is_empty() || ambiguous || problems + skipped > tests {
+    let summary = if !issues.is_empty() || ambiguous || errors > 0.0 || problems + skipped > tests {
         format!(
             "reported: {} tests, {} failures, {} errors, {} skipped",
             num_string(tests),
@@ -542,7 +627,11 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     } else {
         format!("{} passed", num_string(tests - skipped))
     };
-    let summary = if skipped > 0.0 && issues.is_empty() && !ambiguous && problems + skipped <= tests
+    let summary = if skipped > 0.0
+        && errors == 0.0
+        && issues.is_empty()
+        && !ambiguous
+        && problems + skipped <= tests
     {
         format!("{summary}, {} skipped", num_string(skipped))
     } else {
@@ -555,11 +644,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     } else {
         format!("partial report results; {summary}; {}", issues.join("; "))
     };
-    Ok(result(
+    let mut parsed = result(
         "junit",
         if !issues.is_empty() {
             "error"
-        } else if problems > 0.0 || !failures.is_empty() {
+        } else if problems > 0.0
+            || failures
+                .iter()
+                .any(|f| matches!(f["problemKind"].as_str(), Some("failure" | "error")))
+        {
             "fail"
         } else {
             "pass"
@@ -567,5 +660,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         summary,
         failures,
         ctx,
-    ))
+    );
+    if !skipped_cases.is_empty() {
+        parsed["skipped"] = Value::Array(skipped_cases);
+    }
+    Ok(parsed)
 }

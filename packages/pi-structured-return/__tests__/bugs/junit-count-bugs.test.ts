@@ -71,8 +71,16 @@ const cases = [
 describe('JUnit count regressions with frozen legacy evidence', () => {
   for (const bug of cases) {
     it(`${bug.id}: ${bug.title}`, async () => {
-      await verifySharedFormatBug('junit-xml', legacy, bug.input, bug.prior,
-        bug.fixed ? bug.expectedAfterFix : bug.prior);
+      const expected = bug.fixed ? bug.expectedAfterFix : bug.prior;
+      await verifySharedFormatBug('junit-xml', legacy, bug.input, bug.prior, {
+        ...expected,
+        failures: expected.failures.map((failure) => ({
+          ...failure, testName: failure.id, problemKind: 'failure',
+        })),
+        ...(bug.input.includes('<skipped') ? {
+          skipped: [{ id: 'not_run', testName: 'not_run', problemKind: 'skipped', message: 'test skipped' }],
+        } : {}),
+      });
     });
   }
 });
