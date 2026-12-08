@@ -1101,6 +1101,94 @@ it('formats only visible collapsed summaries in a large Inbox', async () => {
 });
 
 it.each([
+  [80, 68],
+  [120, 80],
+])('sparse Inbox uses an 18-row floor and content-fit review at %ix%i', async (columns, rows) => {
+  const f = setup();
+  await driveUI(
+    f.store,
+    f.execute,
+    async (screen) => {
+      const collapsed = screen.lines();
+      expect(collapsed).toHaveLength(18);
+      expect(collapsed.join('\n')).not.toContain('█');
+      expect(collapsed.join('\n')).toContain('Rows 1-2/2');
+      await screen.press(keys.enter);
+      const expanded = screen.lines();
+      expect(expanded.length).toBeGreaterThanOrEqual(collapsed.length);
+      expect(expanded.length).toBeLessThan(42);
+      expect(expanded.join('\n')).not.toContain('█');
+      const range = expanded.join('\n').match(/Rows (\d+)-(\d+)\/(\d+)/)!;
+      expect(range[1]).toBe('1');
+      expect(range[2]).toBe(range[3]);
+      const detailRows = expanded.filter((line) => line.slice(1, 8) === '     │ ');
+      expect(detailRows).toHaveLength(Number(range[3]));
+      await screen.press(keys.pageDown);
+      expect(screen.lines()).toEqual(expanded);
+      await screen.press(keys.enter);
+      expect(screen.lines()).toEqual(collapsed);
+    },
+    { columns, rows },
+  );
+  expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+});
+
+it.each([
+  [80, 68],
+  [48, 100],
+])(
+  'long Inbox review caps at 42 rows and survives short resize at %ix%i',
+  async (columns, rows) => {
+    const f = setup({
+      change: {
+        operation: 'add',
+        fields: { description: 'Long review', project: 'work' },
+        annotations: Array.from({ length: 90 }, (_, index) => `Review detail ${index}`),
+      },
+      expected: null,
+      question: null,
+    });
+    await driveUI(
+      f.store,
+      f.execute,
+      async (screen) => {
+        await screen.press(keys.enter);
+        const first = screen.lines();
+        expect(first).toHaveLength(42);
+        expect(first.join('\n')).toContain('█');
+        const pin = first.findIndex((line) => line.includes(' > ▾ Long review'));
+        expect(pin).toBeGreaterThan(0);
+        const cue = first.findIndex((line) => line.startsWith('│Rows '));
+        const pageSize = cue - pin - 1;
+        await screen.press(keys.pageDown);
+        const second = screen.lines();
+        expect(second).toHaveLength(42);
+        expect(second.slice(pin - 1, pin + 1)).toEqual(first.slice(pin - 1, pin + 1));
+        expect(second.slice(cue + 1)).toEqual(first.slice(cue + 1));
+        expect(Number(second.join('\n').match(/Rows (\d+)-/)![1])).toBe(pageSize + 1);
+        expect(second.every((line) => visibleWidth(line) <= columns)).toBe(true);
+        for (const [width, height] of [
+          [80, 24],
+          [48, 32],
+        ]) {
+          screen.resize(width!, height!);
+          await screen.press(keys.pageDown, false);
+          const frame = screen.lines();
+          expect(frame.length).toBeLessThanOrEqual(height! - 2);
+          expect(frame.join('\n')).not.toContain('Resize terminal');
+          expect(frame.join('\n')).toContain(' > ▾ Long review');
+          expect(frame.join('\n')).toContain('Enter never applies.');
+          expect(frame.every((line) => visibleWidth(line) <= width!)).toBe(true);
+        }
+        expect(await screen.pages()).toContain('Review detail 89');
+      },
+      { columns, rows },
+    );
+    expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+  },
+);
+
+it.each([
   [80, 24],
   [48, 32],
 ])('grouped Inbox aligns columns and pins the selected draft at %ix%i', async (columns, rows) => {

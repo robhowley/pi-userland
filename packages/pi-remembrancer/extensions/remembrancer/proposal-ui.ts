@@ -610,7 +610,8 @@ export async function openProposals(
             ).length;
             const fixedRows =
               2 + header.length + pinned.length + fixedFeedback.length + footer.length + cueRows;
-            pageSize = Math.max(1, height - fixedRows);
+            const frameHeight = view === 'inbox' && expanded ? Math.min(height, 42) : height;
+            pageSize = Math.max(1, frameHeight - fixedRows);
             viable = width >= 28 && height >= 12 && pageSize >= 4 && fixedRows + 4 <= height;
             if (!viable) {
               return wrapTextWithAnsi(
@@ -618,8 +619,10 @@ export async function openProposals(
                 Math.max(1, width),
               ).slice(0, height);
             }
-            if (view === 'inbox' && !expanded)
-              pageSize = Math.min(pageSize, Math.max(1, bodyLength));
+            if (view === 'inbox') {
+              const minimumBody = Math.max(1, Math.min(18, Math.floor(height / 2)) - fixedRows);
+              pageSize = Math.min(pageSize, Math.max(minimumBody, bodyLength));
+            }
             const maxOffset = Math.max(0, bodyLength - pageSize);
             let offset = Math.max(0, Math.min(offsets[view], maxOffset));
             if (reveal && ((view === 'inbox' && !expanded) || view === 'history')) {
@@ -651,7 +654,7 @@ export async function openProposals(
               const inset = view === 'inbox' && expanded ? theme.fg('dim', '     │ ') : '';
               const line = sliceByColumn(inset + text, 0, bodyWidth, true);
               const track =
-                view === 'inbox' && !expanded && !maxOffset
+                view === 'inbox' && !maxOffset
                   ? ' '
                   : index >= thumbStart && index < thumbStart + thumbSize
                     ? '█'
