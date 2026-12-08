@@ -494,16 +494,15 @@ export async function openProposals(
             }
             let controls: string;
             if (view === 'history')
-              controls =
-                '↑/↓ Select · Enter Inspect · PgUp/PgDn Scroll · Esc Back\nRead-only. No task writes.';
+              controls = '↑/↓ Select · → Inspect · ← Back · Esc Back\nRead-only. No task writes.';
             else if (view === 'source')
               controls =
                 '←/→ Quote page · ↑/↓ Reference · PgUp/PgDn Scroll · Esc Back\nRead-only. No task writes.';
             else if (view === 'inspection')
-              controls = 'PgUp/PgDn Scroll · Esc Back\nRead-only. No task writes.';
+              controls = '↑/↓ Scroll · ← Back · Esc Back\nRead-only. No task writes.';
             else {
               controls = queue.length
-                ? `↑/↓ Focus · Enter ${expanded ? 'Collapse' : 'Expand'} · PgUp/PgDn Scroll · Esc ${expanded ? 'Back' : 'Close'}\nCtrl+A ${!expanded ? 'Review' : loading ? 'Loading review' : !preview ? 'Preview unavailable' : ['applying', 'uncertain'].includes(preview.proposal.state) ? 'Verify only (no replay)' : (preview.proposal.draft ?? preview.proposal).question || ((preview.proposal.draft ?? preview.proposal).change.operation !== 'add' && !preview.task) ? 'Blocked (review details)' : 'Apply'}`
+                ? `${expanded ? '↑/↓ Scroll · ← Back · Esc Back' : '↑/↓ Select · → Expand · Esc Close'}\nCtrl+A ${!expanded ? 'Review' : loading ? 'Loading review' : !preview ? 'Preview unavailable' : ['applying', 'uncertain'].includes(preview.proposal.state) ? 'Verify only (no replay)' : (preview.proposal.draft ?? preview.proposal).question || ((preview.proposal.draft ?? preview.proposal).change.operation !== 'add' && !preview.task) ? 'Blocked (review details)' : 'Apply'}`
                 : 'Inbox empty.';
               if (proposal?.state === 'pending') controls += ' · e Edit · d Dismiss';
               if (proposal) controls += ' · s Source · i Inspect';
@@ -699,7 +698,11 @@ export async function openProposals(
             if (!active || busy) return;
             const queue = inbox();
             const proposal = queue[selected];
-            if (kb.matches(data, 'tui.select.cancel')) {
+            if (
+              kb.matches(data, 'tui.select.cancel') ||
+              (matchesKey(data, 'left') &&
+                (view === 'inspection' || view === 'history' || (view === 'inbox' && expanded)))
+            ) {
               if (view === 'inspection') view = inspectionReturn;
               else if (view !== 'inbox') view = 'inbox';
               else if (expanded) {
@@ -722,7 +725,9 @@ export async function openProposals(
                 moveSource(matchesKey(data, 'left') ? -1 : 1, false);
               else if (kb.matches(data, 'tui.select.up') || kb.matches(data, 'tui.select.down')) {
                 const direction = kb.matches(data, 'tui.select.up') ? -1 : 1;
-                if (view === 'inbox') {
+                if ((view === 'inbox' && expanded) || view === 'inspection')
+                  offsets[view] += direction;
+                else if (view === 'inbox') {
                   const next = Math.max(0, Math.min(queue.length - 1, selected + direction));
                   if (queue.length && next !== selected) {
                     selected = next;
@@ -737,7 +742,11 @@ export async function openProposals(
                   );
                   reveal = true;
                 }
-              } else if (kb.matches(data, 'tui.select.confirm')) {
+              } else if (
+                kb.matches(data, 'tui.select.confirm') ||
+                (matchesKey(data, 'right') &&
+                  (view === 'history' || (view === 'inbox' && !expanded)))
+              ) {
                 if (view === 'history' && historyEntries.length) {
                   inspect(historyEntries[historySelected]!, 'history');
                 } else if (view === 'inbox' && proposal) {

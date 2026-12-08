@@ -1123,8 +1123,10 @@ it.each([
       expect(range[2]).toBe(range[3]);
       const detailRows = expanded.filter((line) => line.slice(1, 8) === '     │ ');
       expect(detailRows).toHaveLength(Number(range[3]));
-      await screen.press(keys.pageDown);
-      expect(screen.lines()).toEqual(expanded);
+      for (const key of [keys.pageDown, keys.down, keys.up, keys.right]) {
+        await screen.press(key);
+        expect(screen.lines()).toEqual(expanded);
+      }
       await screen.press(keys.enter);
       expect(screen.lines()).toEqual(collapsed);
     },
@@ -1298,7 +1300,7 @@ it.each([
         /█|annotation\(s\)|20261210T170000Z|"pending"|"uncertain"/u,
       );
       expect(f.execute).not.toHaveBeenCalled();
-      const nav = inside.findIndex((line) => line.includes('↑/↓ Focus'));
+      const nav = inside.findIndex((line) => line.includes('↑/↓ Select'));
       const actions = inside.findIndex((line) => line.includes('Ctrl+A Review'));
       expect(actions).toBeGreaterThan(nav);
       expect(inside.slice(nav, actions).join(' ')).toContain('Esc Close');
@@ -1375,9 +1377,13 @@ it('empty Inbox still opens an overlay with History and Close', async () => {
     expect(screen.text()).toMatch(/inbox/i);
     expect(screen.text()).toMatch(/history/i);
     expect(screen.text()).toMatch(/close/i);
+    const empty = screen.text();
+    await screen.press(keys.left);
+    await screen.press(keys.right);
+    expect(screen.text()).toBe(empty);
     await screen.press('h');
     expect(screen.text()).toMatch(/history/i);
-    await screen.press(keys.escape);
+    await screen.press(keys.left);
     expect(screen.active()).toBe(true);
   });
   expect(execute).not.toHaveBeenCalled();
@@ -1389,8 +1395,11 @@ it('one item opens collapsed; collapsed Ctrl+A reviews and only another Ctrl+A a
     expect(screen.custom.mock.calls[0]?.[1]).toMatchObject({ overlay: true });
     expect(f.execute).not.toHaveBeenCalled();
     expect(screen.text()).not.toContain(uuid);
+    const collapsed = screen.text();
+    await screen.press(keys.left);
     await screen.press(keys.up);
     await screen.press(keys.down);
+    expect(screen.text()).toBe(collapsed);
     expect(f.execute).not.toHaveBeenCalled();
     await screen.press(keys.apply);
     expect(await screen.pages()).toContain(uuid);
@@ -1407,7 +1416,129 @@ it('one item opens collapsed; collapsed Ctrl+A reviews and only another Ctrl+A a
   expect(f.execute.mock.calls.filter(([, input]) => input)).toHaveLength(1);
 });
 
-it('focus collapses the previous review, resets paging, and boundary arrows do nothing', async () => {
+it('review arrows scroll exactly one visual row without changing the pin, preview or selection', async () => {
+  const f = setup({
+    change: {
+      operation: 'add',
+      fields: { description: 'First review', project: 'a' },
+      annotations: Array.from(
+        { length: 60 },
+        (_, index) => `Detail ${index} with enough text to wrap across narrow review lines.`,
+      ),
+    },
+    expected: null,
+    question: null,
+  });
+  seed(f.store, {
+    change: {
+      operation: 'add',
+      fields: { description: 'Second review', project: 'b' },
+      annotations: [],
+    },
+    expected: null,
+    question: null,
+  });
+  const before = f.store.proposals();
+  await driveUI(
+    f.store,
+    f.execute,
+    async (screen) => {
+      await screen.press(keys.right);
+      const first = screen.lines();
+      const reads = f.execute.mock.calls.length;
+      const pin = first.findIndex((line) => line.includes(' > ▾ First review'));
+      const cue = first.findIndex((line) => line.startsWith('│Rows '));
+      expect(pin).toBeGreaterThan(0);
+      await screen.press(keys.up);
+      await screen.press(keys.right);
+      expect(screen.lines()).toEqual(first);
+      await screen.press(keys.down);
+      const next = screen.lines();
+      expect(next).toHaveLength(first.length);
+      expect(next.slice(0, pin + 1)).toEqual(first.slice(0, pin + 1));
+      expect(next.slice(pin + 1, cue - 1).map((line) => line.slice(0, -2))).toEqual(
+        first.slice(pin + 2, cue).map((line) => line.slice(0, -2)),
+      );
+      expect(next.slice(cue + 1)).toEqual(first.slice(cue + 1));
+      expect(next[cue]).toContain('Rows 2-');
+      await screen.press(keys.up);
+      expect(screen.lines()).toEqual(first);
+      await screen.pages();
+      const end = screen.lines();
+      await screen.press(keys.down);
+      await screen.press(keys.right);
+      expect(screen.lines()).toEqual(end);
+      expect(end.slice(0, pin + 1)).toEqual(first.slice(0, pin + 1));
+      expect(f.execute).toHaveBeenCalledTimes(reads);
+      await screen.press(keys.left);
+      expect(screen.text()).toContain(' > ▸ First review');
+      await screen.press(keys.down);
+      expect(screen.text()).toContain(' > ▸ Second review');
+    },
+    { columns: 48, rows: 32 },
+  );
+  expect(f.store.proposals()).toEqual(before);
+  expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+});
+
+it.each([false, true])(
+  'History and inspection arrows return to their caller (expanded=%s)',
+  async (expanded) => {
+    const f = setup(update);
+    for (const description of ['History first', 'History second']) {
+      const proposal = seed(f.store, {
+        change: { operation: 'add', fields: { description, project: 'history' }, annotations: [] },
+        expected: null,
+        question: null,
+      });
+      f.store.dismissProposal(proposal.id, proposal.revision);
+    }
+    const before = f.store.proposals();
+    await driveUI(
+      f.store,
+      f.execute,
+      async (screen) => {
+        if (expanded) await screen.press(keys.right);
+        const inbox = screen.lines();
+        await screen.press('h');
+        await screen.press(keys.down);
+        const history = screen.lines();
+        expect(history.join('\n')).toMatch(/> revision .*History second/u);
+        await screen.press(keys.right);
+        const inspection = screen.lines();
+        expect(inspection.join('\n')).toContain('Proposal inspection');
+        const cue = inspection.findIndex((line) => line.startsWith('│Rows '));
+        await screen.press(keys.up);
+        await screen.press(keys.right);
+        expect(screen.lines()).toEqual(inspection);
+        await screen.press(keys.down);
+        const next = screen.lines();
+        expect(next[cue]).toContain('Rows 2-');
+        expect(next.slice(2, cue - 1).map((line) => line.slice(0, -2))).toEqual(
+          inspection.slice(3, cue).map((line) => line.slice(0, -2)),
+        );
+        await screen.press(keys.up);
+        expect(screen.lines()).toEqual(inspection);
+        await screen.pages();
+        const end = screen.lines();
+        await screen.press(keys.down);
+        expect(screen.lines()).toEqual(end);
+        await screen.press(keys.left);
+        expect(screen.lines()).toEqual(history);
+        await screen.press(keys.left);
+        expect(screen.lines()).toEqual(inbox);
+        await screen.press('i');
+        await screen.press(keys.left);
+        expect(screen.lines()).toEqual(inbox);
+      },
+      { rows: 24 },
+    );
+    expect(f.store.proposals()).toEqual(before);
+    expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+  },
+);
+
+it('Left collapses before selection changes and resets paging, with selection boundaries clamped', async () => {
   const f = setup({
     ...update,
     change: {
@@ -1434,6 +1565,7 @@ it('focus collapses the previous review, resets paging, and boundary arrows do n
     expect(screen.text()).toBe(first);
     expect(f.execute).toHaveBeenCalledTimes(reads);
     await screen.press(keys.pageDown);
+    await screen.press(keys.left);
     await screen.press(keys.down);
     expect(screen.text()).not.toContain(uuid);
     expect(f.execute).toHaveBeenCalledTimes(reads);
@@ -1444,8 +1576,10 @@ it('focus collapses the previous review, resets paging, and boundary arrows do n
     for (let n = 0; n < 20; n++) await screen.press(keys.pageUp);
     expect(screen.text()).toBe(second);
     const secondReads = f.execute.mock.calls.length;
+    await screen.press(keys.left);
+    const collapsedSecond = screen.text();
     await screen.press(keys.down);
-    expect(screen.text()).toBe(second);
+    expect(screen.text()).toBe(collapsedSecond);
     expect(f.execute).toHaveBeenCalledTimes(secondReads);
     await screen.press(keys.up);
     expect(screen.text()).not.toContain(uuid);
@@ -1752,8 +1886,14 @@ it.each(['different item', 'same item, newer expansion'])(
       try {
         await screen.press(keys.enter);
         expect(execute).toHaveBeenCalledOnce();
+        await screen.press(keys.down);
+        await screen.press(keys.right);
+        await screen.press(keys.up);
+        expect(screen.text()).toContain('Loading current target');
+        expect(screen.text()).toContain(' > ▾ First');
+        expect(execute).toHaveBeenCalledOnce();
+        await screen.press(keys.left);
         if (target === 'different item') await screen.press(keys.down);
-        else await screen.press(keys.escape);
         await screen.press(keys.enter);
         expect(await screen.pages()).toContain('FRESH_CURRENT_TASK');
       } finally {
@@ -2034,7 +2174,7 @@ it.each(['d', keys.apply].flatMap((action) => [false, true].map((last) => ({ act
       f.store.dismissProposal(f.proposal.id, 1);
       await screen.press(action);
       expect(screen.text()).toContain('Successor');
-      expect(screen.text()).toContain('Enter Expand');
+      expect(screen.text()).toContain('→ Expand');
       await screen.press(keys.apply);
       expect(f.store.proposal(next.id)?.state).toBe('pending');
       expect(f.execute).not.toHaveBeenCalled();
@@ -2099,7 +2239,7 @@ it('preview refresh reorders changed projects while retaining the focused expand
     const review = await screen.pages();
     expect(review).toContain('ROW_e');
     expect(review).toContain('Proposal ID: "e"');
-    expect(review).toContain('Enter Collapse');
+    expect(review).toContain('← Back');
     await screen.press(keys.escape);
     const text = screen.text();
     const order = ['a', 'b', 'e', 'c', 'd'];
@@ -2173,7 +2313,7 @@ it.each(['edit', 'claim', 'dismiss'] as const)(
           expect(dismiss).not.toHaveBeenCalled();
         } else {
           expect(screen.text()).toContain(' > ▸ Successor');
-          expect(screen.text()).toContain('Enter Expand');
+          expect(screen.text()).toContain('→ Expand');
           await screen.press(keys.apply);
           expect(f.store.proposal(successor.id)?.state).toBe('pending');
           expect(f.execute).not.toHaveBeenCalled();
