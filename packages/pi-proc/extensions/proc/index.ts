@@ -791,6 +791,7 @@ type WaitPreview = {
   error?: string | undefined;
   stdout?: string | undefined;
   stderr?: string | undefined;
+  promptPath?: string | undefined;
 };
 
 function readWaitPreview(path: string, fromEnd = false): string | undefined {
@@ -859,7 +860,7 @@ function outputPreview(text: string, width = 80): string {
     : `…${sliceByColumn(clean, visibleWidth(clean) - width + 1, width - 1)}`;
 }
 
-function waitSnapshot(state: State): WaitPreview {
+function waitSnapshot(state: State, promptPath: string | undefined): WaitPreview {
   const end = terminal.has(state.status)
     ? typeof state.finishedAt === 'string'
       ? Date.parse(state.finishedAt)
@@ -871,6 +872,7 @@ function waitSnapshot(state: State): WaitPreview {
     agent: state.agent,
     status: state.status,
     elapsedMs: Number.isFinite(elapsed) ? Math.max(0, elapsed) : undefined,
+    promptPath,
     stdout: join(runsDir, state.runId, 'stdout.log'),
     stderr: join(runsDir, state.runId, 'stderr.log'),
     error: state.error,
@@ -898,8 +900,7 @@ function waitProgress(rows: WaitPreview[]) {
         seconds === undefined
           ? '--:--'
           : `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`,
-      stdout: row.stdout,
-      stderr: row.stderr,
+      links: fileLinks(row, row.promptPath),
       prompt: plainText((terminal.has(row.status) ? row.tail || row.error : row.prompt) ?? '')
         .replace(/\s+/g, ' ')
         .trim(),
@@ -907,7 +908,10 @@ function waitProgress(rows: WaitPreview[]) {
   });
   const statusWidth = Math.max(...['✓', '✕', '◷'].map(visibleWidth));
   const durationWidth = Math.max(...progress.map((row) => visibleWidth(row.duration)));
-  const logWidth = visibleWidth('stdout  stderr  ');
+  const linkWidth = Math.max(
+    0,
+    ...progress.map((row) => row.links.reduce((width, link) => width + link.width + 2, 0)),
+  );
   const fullNameWidth = Math.max(...progress.map((row) => visibleWidth(row.name)));
   const pad = (text: string, width: number) =>
     text + ' '.repeat(Math.max(0, width - visibleWidth(text)));
@@ -917,7 +921,7 @@ function waitProgress(rows: WaitPreview[]) {
       if (width <= 0) return [];
       const nameWidth = Math.min(
         fullNameWidth,
-        Math.max(1, width - statusWidth - durationWidth - logWidth - 7),
+        Math.max(1, width - statusWidth - durationWidth - linkWidth - 7),
       );
       const lines = progress.map((row) => {
         const name = stripVTControlCharacters(truncateToWidth(row.name, nameWidth, '…'));
@@ -926,13 +930,10 @@ function waitProgress(rows: WaitPreview[]) {
         if (used > width)
           return stripVTControlCharacters(truncateToWidth(prefix, width, '…')).trimEnd();
         let line = prefix;
-        for (const label of ['stdout', 'stderr'] as const) {
-          const path = row[label];
-          if (!path || !isAbsolute(path)) continue;
-          const labelWidth = visibleWidth(label);
-          if (used + labelWidth > width) return line.trimEnd();
-          line += hyperlink(`\x1b[4m${label}\x1b[24m`, pathToFileURL(path).href);
-          used += labelWidth;
+        for (const link of row.links) {
+          if (used + link.width > width) return line.trimEnd();
+          line += link.text;
+          used += link.width;
           if (used + 2 > width) return line;
           line += '  ';
           used += 2;
@@ -983,21 +984,49 @@ function processText(text: string, expanded = false, style = (line: string) => l
   };
 }
 
-function logLinks(logs: object, padding: number) {
+function fileLinks(logs: unknown, promptPath: unknown) {
+  const paths = logs && typeof logs === 'object' ? (logs as Record<string, unknown>) : {};
+  return [
+    { label: 'prompt', path: promptPath },
+    { label: 'stdout', path: paths['stdout'] },
+    { label: 'stderr', path: paths['stderr'] },
+  ].flatMap(({ label, path }) =>
+    typeof path === 'string' && isAbsolute(path) && !path.includes('\0')
+      ? [
+          {
+            width: visibleWidth(label),
+            text: hyperlink(`\x1b[4m${label}\x1b[24m`, pathToFileURL(path).href),
+          },
+        ]
+      : [],
+  );
+}
+
+function runFiles(logs: unknown, promptPath: unknown, padding: number) {
+  const links = fileLinks(logs, promptPath);
   return {
     render(width: number) {
-      const prefix = `  ${'Logs:'.padEnd(padding)}`;
-      if (width < visibleWidth(prefix)) return [];
+      const prefix = `  ${'Files:'.padEnd(padding)}`;
+      const indent = ' '.repeat(visibleWidth(prefix));
+      const lines: string[] = [];
       let line = prefix;
-      for (const label of ['stdout', 'stderr'] as const) {
-        const path = (logs as Record<string, unknown>)[label];
-        if (typeof path !== 'string' || !isAbsolute(path)) continue;
-        if (visibleWidth(line) + visibleWidth(label) > width) break;
-        line += hyperlink(`\x1b[4m${label}\x1b[24m`, pathToFileURL(path).href);
-        if (visibleWidth(line) + 2 > width) break;
-        line += '  ';
+      let used = visibleWidth(prefix);
+      for (const link of links) {
+        if (indent.length + link.width > width) continue;
+        const gap = used > indent.length ? '  ' : '';
+        if (used + gap.length + link.width > width) {
+          lines.push(line);
+          line = indent;
+          used = indent.length;
+        } else {
+          line += gap;
+          used += gap.length;
+        }
+        line += link.text;
+        used += link.width;
       }
-      return [line.trimEnd()];
+      if (used > indent.length) lines.push(line);
+      return lines;
     },
     invalidate() {},
   };
@@ -1009,6 +1038,7 @@ type RunningPreview = Pick<RunResult, 'runId' | 'sessionId'> & { status: 'runnin
 function runDetails(
   run: Pick<RunResult, 'runId' | 'sessionId' | 'status' | 'exitCode'>,
   logs: unknown,
+  promptPath: unknown,
   padding: number,
 ) {
   const details = new Container();
@@ -1029,7 +1059,7 @@ function runDetails(
       true,
     ),
   );
-  if (logs && typeof logs === 'object') details.addChild(logLinks(logs, padding));
+  details.addChild(runFiles(logs, promptPath, padding));
   return details;
 }
 function isRunResult(value: unknown): value is RunResult {
@@ -1451,7 +1481,11 @@ export default function piProc(pi: ExtensionAPI) {
           if (!expanded) return new Container();
           const logs =
             details && typeof details === 'object' && 'logs' in details ? details.logs : undefined;
-          return runDetails(preview, logs, 9);
+          const promptPath =
+            details && typeof details === 'object' && 'promptPath' in details
+              ? details.promptPath
+              : undefined;
+          return runDetails(preview, logs, promptPath, 9);
         }
       }
       if (isPartial && !context.isError && !raw && context.args?.action === 'wait') {
@@ -1561,6 +1595,7 @@ export default function piProc(pi: ExtensionAPI) {
                 return {
                   ...preview,
                   ...run,
+                  promptPath: preview?.promptPath,
                   stdout: run.logPath ?? preview?.stdout,
                   elapsedMs: preview?.status === run.status ? preview.elapsedMs : undefined,
                   error: run.error,
@@ -1589,6 +1624,9 @@ export default function piProc(pi: ExtensionAPI) {
             runDetails(
               sync ? run : { runId: run.runId, sessionId: run.sessionId, status: run.status },
               logs,
+              supplied && typeof supplied === 'object' && 'promptPath' in supplied
+                ? supplied.promptPath
+                : undefined,
               padding,
             ),
           );
@@ -1659,6 +1697,21 @@ export default function piProc(pi: ExtensionAPI) {
           if (!params.runIds?.length) throw new Error('wait requires runIds');
           const waiting = new Set(params.runIds);
           activeWaits.add(waiting);
+          // Only validated wait states reach artifact discovery. Cache missing/unsafe files too.
+          const promptPaths = new Map<string, string | undefined>();
+          const promptPathFor = (id: string) => {
+            if (!promptPaths.has(id)) {
+              const path = join(runsDir, id, 'prompt.txt');
+              let regular = false;
+              try {
+                regular = lstatSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+              } catch {
+                // Optional link metadata must not fail waiting.
+              }
+              promptPaths.set(id, regular ? path : undefined);
+            }
+            return promptPaths.get(id);
+          };
           // Optional previews are bounded and cached per unique run, never read by rendering.
           const prompts = new Map<string, string | undefined>();
           const promptFor = (id: string) => {
@@ -1676,7 +1729,7 @@ export default function piProc(pi: ExtensionAPI) {
                 ? (states) => {
                     const snapshots = new Map(
                       states.map((state) => {
-                        const row = waitSnapshot(state);
+                        const row = waitSnapshot(state, promptPathFor(state.runId));
                         if (terminal.has(row.status)) {
                           if (!tails.has(row.runId)) {
                             const output = readWaitPreview(row.stdout!, true);
@@ -1709,7 +1762,7 @@ export default function piProc(pi: ExtensionAPI) {
               (states) => {
                 const snapshots = new Map(
                   states.map((state) => {
-                    const row = waitSnapshot(state);
+                    const row = waitSnapshot(state, promptPathFor(state.runId));
                     if (onUpdate && !terminal.has(row.status)) row.prompt = promptFor(row.runId);
                     return [row.runId, row];
                   }),
@@ -1923,7 +1976,10 @@ export default function piProc(pi: ExtensionAPI) {
         }
         const details =
           mode !== 'detached'
-            ? { logs: { stdout: join(dir, 'stdout.log'), stderr: join(dir, 'stderr.log') } }
+            ? {
+                promptPath: join(dir, 'prompt.txt'),
+                logs: { stdout: join(dir, 'stdout.log'), stderr: join(dir, 'stderr.log') },
+              }
             : undefined;
         const runningPreview: RunningPreview = { runId, sessionId, status: 'running' };
         const publishRunning = onUpdate

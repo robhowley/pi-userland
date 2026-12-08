@@ -689,7 +689,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
   assert.equal(result(linked, { args }), result(snapshot, { args }));
   assert.equal(
     unpad(result(linked, { args, expanded: true })),
-    `${old}\n  Logs:    stdout  stderr`,
+    `${old}\n  Files:   stdout  stderr`,
   );
   for (const options of [{ isPartial: true }, { isError: true }]) {
     const ctx = context(args, options);
@@ -697,14 +697,14 @@ test('async launch expansion aligns old snapshots and only links returned log pa
       .renderResult(linked, { expanded: true, isPartial: !!options.isPartial }, theme, ctx)
       .render(120)
       .join('\n');
-    assert.doesNotMatch(raw, /\x1b\]8;|Logs:/);
+    assert.doesNotMatch(raw, /\x1b\]8;|Files:/);
   }
   for (const mode of ['detached', 'sync']) {
     const value = {
       ...linked,
       content: response({ action: 'run', runId, sessionId, status: 'running', mode }).content,
     };
-    assert.doesNotMatch(result(value, { args: { ...args, mode }, expanded: true }), /Logs:/);
+    assert.doesNotMatch(result(value, { args: { ...args, mode }, expanded: true }), /Files:/);
   }
   for (const width of [0, 1, 3, 10, 11, 16, 17, 18, 19, 24, 25, 40, 120]) {
     const ctx = context(args, { expanded: true });
@@ -719,7 +719,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
     const link =
       /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
     const matches = [...raw.matchAll(link)];
-    assert.equal(matches.length, Number(width >= 17) + Number(width >= 25));
+    assert.equal(matches.length, 2 * Number(width >= 17));
     for (const [, url, label] of matches) assert.equal(url, pathToFileURL(logs[label]).href);
     assert.doesNotMatch(raw.replace(link, ''), /\x1b\]8|\x1b\[(?:4|24|0)m/);
     if (width >= 3) {
@@ -779,7 +779,7 @@ test.each([undefined, 'sync'])(
         .split('\n')
         .map((line) => line.trimEnd())
         .join('\n'),
-      `  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running\n  Logs:    stdout  stderr`,
+      `  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running\n  Files:   stdout  stderr`,
     );
     for (const options of [
       { isPartial: false },
@@ -788,7 +788,7 @@ test.each([undefined, 'sync'])(
       { isPartial: true, args: { ...args, mode: 'async' } },
       { isPartial: true, args: { ...args, mode: 'detached' } },
     ]) {
-      assert.doesNotMatch(result(preview, { args, expanded: true, ...options }), /Logs:|Session:/);
+      assert.doesNotMatch(result(preview, { args, expanded: true, ...options }), /Files:|Session:/);
     }
     for (const runningPreview of [
       undefined,
@@ -841,7 +841,7 @@ test.each(
   const text = stripVTControlCharacters(raw);
   const fields = text
     .split('\n')
-    .filter((line) => /^  (Run|Session|Status|Exit code|Logs):/.test(line));
+    .filter((line) => /^  (Run|Session|Status|Exit code|Files):/.test(line));
   assert.deepEqual(
     fields.map((line) => line.trimEnd()),
     [
@@ -849,10 +849,10 @@ test.each(
       `  Session:   ${sessionId}`,
       `  Status:    ${status}`,
       `  Exit code: ${status === 'failed' ? 31 : 0}`,
-      '  Logs:      stdout  stderr',
+      '  Files:     stdout  stderr',
     ],
   );
-  assert.ok(text.indexOf('Logs:') < text.indexOf('Output:'));
+  assert.ok(text.indexOf('Files:') < text.indexOf('Output:'));
   assert.ok(text.includes('OUT_FIRST') && text.includes('OUT_LAST'));
   assert.ok(text.includes('hidden '.repeat(10)), 'Expanded output is not a wait-style tail');
   if (status === 'failed') assert.match(text, /Error:\s*\nERR_FIRST\s*\nERR_LAST/);
@@ -870,7 +870,7 @@ test.each(
     assert.ok(legacy.includes('OUT_LAST'));
   }
   const partial = result(linked, { expanded: true, isPartial: true });
-  assert.doesNotMatch(partial, /Logs:/);
+  assert.doesNotMatch(partial, /Files:/);
 });
 
 test.each([0, 1, 3, 12, 13, 18, 19, 20, 26, 27, 40, 120])(
@@ -892,7 +892,7 @@ test.each([0, 1, 3, 12, 13, 18, 19, 20, 26, 27, 40, 120])(
     const link =
       /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
     const matches = [...raw.matchAll(link)];
-    assert.equal(matches.length, Number(width >= 19) + Number(width >= 27));
+    assert.equal(matches.length, 2 * Number(width >= 19));
     for (const [, url, label] of matches) assert.equal(url, pathToFileURL(logs[label]).href);
     assert.doesNotMatch(raw.replace(link, ''), /\x1b\]8|\x1b\[(?:4|24|0)m/);
     if (width >= 3) {
@@ -1077,6 +1077,231 @@ test('partial results never present final success and retain available text expa
   noSuccess(expanded);
   assert.ok(expanded.includes('STREAM_FRAGMENT'));
 });
+
+const promptPath = '/nonexistent/exact run # 界%/prompt.txt';
+const filePaths = {
+  prompt: promptPath,
+  stdout: entry().logPath,
+  stderr: '/nonexistent/exact run # 界%/stderr.log',
+};
+const fileMetadata = {
+  promptPath,
+  logs: { stdout: filePaths.stdout, stderr: filePaths.stderr },
+};
+const fileLinkPattern =
+  /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(prompt|stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
+
+function fileCard(phase, metadata = fileMetadata) {
+  const args = { ...runArgs, agent: 'named-reviewer' };
+  let value;
+  let isPartial = false;
+  if (phase === 'pending') {
+    isPartial = true;
+    value = {
+      content: [],
+      details: { runningPreview: { runId, sessionId, status: 'running' }, ...metadata },
+    };
+  } else if (phase === 'async') {
+    args.mode = 'async';
+    value = {
+      ...response({ action: 'run', runId, sessionId, status: 'running', mode: 'async' }),
+      details: metadata,
+    };
+  } else {
+    value = {
+      ...runResponse(
+        phase === 'failed' ? { status: 'failed', exitCode: 31, error: 'Process failed' } : {},
+      ),
+      details: metadata,
+    };
+  }
+  return { args, value, isPartial };
+}
+
+test.each(['async', 'pending', 'completed', 'failed'])(
+  '%s expanded card uses exact prompt target and wraps only whole links',
+  (phase) => {
+    const { args, value, isPartial } = fileCard(phase);
+    const ctx = context(args, { expanded: true, isPartial });
+    const component = tool.renderResult(value, { expanded: true, isPartial }, theme, ctx);
+    const indent = phase === 'async' || phase === 'pending' ? 11 : 13;
+    for (const width of [...Array.from({ length: 46 }, (_, i) => i), 120]) {
+      lines(component, width);
+      const rendered = component.render(width);
+      const raw = rendered.join('\n');
+      const links = [...raw.matchAll(fileLinkPattern)];
+      assert.deepEqual(
+        links.map((match) => match[2]),
+        width >= indent + 6 ? ['prompt', 'stdout', 'stderr'] : [],
+      );
+      for (const [, url, label] of links) assert.equal(url, pathToFileURL(filePaths[label]).href);
+      assert.doesNotMatch(raw.replace(fileLinkPattern, ''), /\x1b\]8|\x1b\[(?:4|24)m/);
+      if (width === 25 && indent === 11) {
+        assert.deepEqual(
+          rendered.map(stripVTControlCharacters).filter((line) => /Files:|stderr/.test(line)),
+          ['  Files:   prompt  stdout', '           stderr'],
+        );
+      }
+    }
+    const wide = result(value, { args, isPartial, expanded: true });
+    assert.match(wide, /Files:\s+prompt  stdout  stderr/);
+    if (phase === 'completed' || phase === 'failed')
+      assert.ok(wide.indexOf('Files:') < wide.indexOf('Output:'));
+    const withoutFiles = {
+      ...value,
+      details: { ...value.details, promptPath: undefined, logs: undefined },
+    };
+    assert.equal(result(value, { args, isPartial }), result(withoutFiles, { args, isPartial }));
+    assert.equal(call(args, { expanded: true, isPartial }), call(args, { isPartial }));
+  },
+);
+
+test.each([undefined, null, 7, {}, '', 'relative/prompt.txt', '/bad\0/prompt.txt'])(
+  'invalid or missing prompt path %j preserves existing run and wait links',
+  (invalid) => {
+    for (const phase of ['async', 'pending', 'completed', 'failed']) {
+      const { args, value, isPartial } = fileCard(phase, { ...fileMetadata, promptPath: invalid });
+      const raw = tool
+        .renderResult(value, { expanded: true, isPartial }, theme, context(args, { isPartial }))
+        .render(120)
+        .join('\n');
+      assert.deepEqual(
+        [...raw.matchAll(fileLinkPattern)].map((match) => match[2]),
+        ['stdout', 'stderr'],
+      );
+    }
+    for (const isPartial of [true, false]) {
+      const row = { ...requestedRows[0], promptPath: invalid };
+      const value = isPartial
+        ? waitPreviewResponse([row])
+        : { ...waitResponse([entry()]), details: { waitPreview: [row] } };
+      const raw = tool
+        .renderResult(value, { expanded: true, isPartial }, theme, context(waitArgs, { isPartial }))
+        .render(120)
+        .join('\n');
+      assert.deepEqual(
+        [...raw.matchAll(fileLinkPattern)].map((match) => match[2]),
+        ['stdout', 'stderr'],
+      );
+    }
+  },
+);
+
+test.each([
+  {
+    args: { ...runArgs, mode: 'detached' },
+    value: response({ action: 'run', runId, sessionId, status: 'running', mode: 'detached' }),
+  },
+  {
+    args: { action: 'stop', runIds: [runId] },
+    value: response({ action: 'stop', runs: [{ ...entry(), outcome: 'already_exited' }] }),
+  },
+  {
+    args: runArgs,
+    value: { content: [{ type: 'text', text: 'pi_process: prompt write failed' }] },
+    isError: true,
+  },
+])('file metadata does not change out-of-scope cards: %j', ({ args, value, isError = false }) => {
+  const linked = { ...value, details: fileMetadata };
+  for (const expanded of [true, false]) {
+    const render = (snapshot) =>
+      tool
+        .renderResult(
+          snapshot,
+          { expanded, isPartial: false },
+          theme,
+          context(args, { expanded, isError }),
+        )
+        .render(120)
+        .join('\n');
+    assert.equal(render(linked), render(value));
+    assert.doesNotMatch(render(linked), /\x1b\]8|Files:/);
+  }
+});
+
+test('wait prompt links come only from path metadata, never model fields or prompt text', () => {
+  const untrusted = '/untrusted/not-the-run/prompt.txt';
+  const value = waitResponse([entry({ promptPath: untrusted })]);
+  for (const row of [
+    undefined,
+    { ...requestedRows[0], prompt: untrusted },
+    { ...requestedRows[0], promptPath, prompt: untrusted },
+  ]) {
+    const snapshot = { ...value, details: { waitPreview: row ? [row] : [] } };
+    const raw = tool
+      .renderResult(snapshot, { expanded: true, isPartial: false }, theme, context(waitArgs))
+      .render(120)
+      .join('\n');
+    const promptLinks = [...raw.matchAll(fileLinkPattern)].filter((match) => match[2] === 'prompt');
+    assert.deepEqual(
+      promptLinks.map((match) => match[1]),
+      row?.promptPath ? [pathToFileURL(promptPath).href] : [],
+    );
+    assert.ok(!raw.includes(pathToFileURL(untrusted).href));
+  }
+});
+
+test.each([true, false])(
+  'wait uses three inline links before preview without wrapping (partial: %s)',
+  (isPartial) => {
+    const row = {
+      ...requestedRows[0],
+      ...fileMetadata.logs,
+      promptPath,
+      agent: 'a'.repeat(40),
+      prompt: 'PREVIEW_SENTINEL',
+    };
+    const value = isPartial
+      ? waitPreviewResponse([row])
+      : { ...waitResponse([entry({ result: 'TAIL_SENTINEL' })]), details: { waitPreview: [row] } };
+    const component = tool.renderResult(
+      value,
+      { expanded: true, isPartial },
+      theme,
+      context(waitArgs, { isPartial }),
+    );
+    const baseline = tool.renderResult(
+      { ...value, details: undefined },
+      { expanded: true, isPartial },
+      theme,
+      context(waitArgs, { isPartial }),
+    );
+    for (const width of [...Array.from({ length: 81 }, (_, i) => i), 120]) {
+      lines(component, width);
+      const rendered = component.render(width);
+      if (!width) {
+        assert.equal(rendered.length, 0);
+        continue;
+      }
+      assert.equal(rendered.length, isPartial ? 1 : baseline.render(width).length);
+      const raw = rendered.join('\n');
+      const links = [...raw.matchAll(fileLinkPattern)];
+      assert.deepEqual(
+        links.map((match) => match[2]),
+        ['prompt', 'stdout', 'stderr'].slice(0, links.length),
+      );
+      for (const [, url, label] of links) assert.equal(url, pathToFileURL(filePaths[label]).href);
+      assert.doesNotMatch(raw.replace(fileLinkPattern, ''), /\x1b\]8|\x1b\[(?:4|24)m/);
+      if (width >= 80) {
+        assert.equal(links.length, 3);
+        assert.ok(stripVTControlCharacters(raw).includes('a'.repeat(40)), 'No new fixed name cap');
+      }
+    }
+    const shorterRow = { ...row, agent: 'reviewer' };
+    const shorter = isPartial
+      ? waitPreviewResponse([shorterRow])
+      : { ...value, details: { waitPreview: [shorterRow] } };
+    const text = result(shorter, { args: waitArgs, isPartial, expanded: true });
+    assert.match(
+      text,
+      new RegExp(`prompt  stdout  stderr  ${isPartial ? 'PREVIEW_SENTINEL' : 'TAIL_SENTINEL'}`),
+    );
+    assert.equal(
+      result(value, { args: waitArgs, isPartial }),
+      result({ ...value, details: undefined }, { args: waitArgs, isPartial }),
+    );
+  },
+);
 
 test.each([40, 80, 120])('Unicode, multiline and control text fit %i visible columns', (width) => {
   const task = `Review 界面 👩‍💻 e\u0301\n\tTASK_VISIBLE ${'界👩‍💻 '.repeat(80)}\r\u0007END`;

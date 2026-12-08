@@ -60,7 +60,7 @@ function seed(prompt, { completed = false } = {}) {
   );
   if (prompt !== undefined) writeFileSync(join(dir, 'prompt.txt'), prompt);
   if (completed) writeFileSync(join(dir, 'exit'), '0');
-  return { runId, dir };
+  return { runId, dir, promptPath: prompt === undefined ? undefined : join(dir, 'prompt.txt') };
 }
 
 function render(host, width = 240) {
@@ -147,7 +147,27 @@ function assertRequested(host, runs, width = 240) {
     runs.map((run) => `${run.runId.slice(0, 8)}...`),
     'Active-first stable order and duplicates survive native expansion',
   );
-  for (const run of runs) {
+  const rawRows = host
+    .render(width)
+    .filter((line) =>
+      /^\s*[◷✓✕]\s+\S+\s+(?:\d{2}:\d{2}|--:--)/u.test(stripVTControlCharacters(line)),
+    );
+  assert.equal(rawRows.length, runs.length, 'Every requested run stays on one inline row');
+  const linkPattern =
+    /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(prompt|stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
+  for (const [index, run] of runs.entries()) {
+    const expected = {
+      ...(run.promptPath ? { prompt: run.promptPath } : {}),
+      stdout: join(run.dir, 'stdout.log'),
+      stderr: join(run.dir, 'stderr.log'),
+    };
+    const links = [...rawRows[index].matchAll(linkPattern)];
+    assert.deepEqual(
+      links.map((match) => [match[2], match[1]]),
+      Object.entries(expected).map(([label, path]) => [label, pathToFileURL(path).href]),
+      'Each inline row has exact standalone underlined file links in order',
+    );
+    assert.doesNotMatch(rawRows[index].replace(linkPattern, ''), /\x1b\]8|\x1b\[(?:4|24)m/);
     assert.ok(!text.includes(run.runId), 'No full run ID');
     for (const label of ['stdout', 'stderr']) {
       assert.ok(!text.includes(join(run.dir, `${label}.log`)), 'No plain absolute path');
@@ -175,9 +195,12 @@ test('initial public wait partial unlocks native header clicks; settlement repla
     );
     assert.match(
       expanded.join('\n'),
-      /◷\s+\S+\s+00:0\d\s+stdout\s+stderr\s+Inspect the first file/,
+      /◷\s+\S+\s+00:0\d\s+prompt\s+stdout\s+stderr\s+Inspect the first file/,
     );
-    assert.match(expanded.join('\n'), /◷\s+\S+\s+00:0\d\s+stdout\s+stderr\s+Check the second file/);
+    assert.match(
+      expanded.join('\n'),
+      /◷\s+\S+\s+00:0\d\s+prompt\s+stdout\s+stderr\s+Check the second file/,
+    );
     const firstRow = expanded.findIndex((line) => /^\s*◷/u.test(line));
     assert.match(expanded[firstRow + 1], /^\s*◷/u, 'Compact rows remain adjacent');
     assert.equal(isSettled(), false);
@@ -194,9 +217,12 @@ test('initial public wait partial unlocks native header clicks; settlement repla
     await vi.waitFor(() => {
       assert.ok(updates.length > 1, 'Observed terminal transition refreshes the native card');
       const live = assertRequested(host, [runs[1], runs[0]]).join('\n');
-      assert.match(live, /✓\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+First output tail/);
+      assert.match(live, /✓\s+\S+\s+\d{2}:\d{2}\s+prompt\s+stdout\s+stderr\s+First output tail/);
       assert.doesNotMatch(live, /Inspect the first file/);
-      assert.match(live, /◷\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+Check the second file/);
+      assert.match(
+        live,
+        /◷\s+\S+\s+\d{2}:\d{2}\s+prompt\s+stdout\s+stderr\s+Check the second file/,
+      );
     });
     assert.equal(isSettled(), false);
     assert.equal(clickHeader(host)?.handled, true);
@@ -224,8 +250,8 @@ test('initial public wait partial unlocks native header clicks; settlement repla
       settled,
       /Inspect the first file|Check the second file|Partial result|Output:/,
     );
-    assert.match(settled, /✓\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+First output tail/);
-    assert.match(settled, /✓\s+\S+\s+\d{2}:\d{2}\s+stdout\s+stderr\s+Second output tail/);
+    assert.match(settled, /✓\s+\S+\s+\d{2}:\d{2}\s+prompt\s+stdout\s+stderr\s+First output tail/);
+    assert.match(settled, /✓\s+\S+\s+\d{2}:\d{2}\s+prompt\s+stdout\s+stderr\s+Second output tail/);
     assert.match(settled, /completed/i);
     for (const run of runs)
       assert.ok(!settled.includes(run.runId), 'Expanded final has no full IDs');
@@ -321,7 +347,7 @@ test('native expansion preserves terminal targets, request duplicates and clippe
     const previews = wide.filter((line) => /^\s*✓/u.test(line));
     assert.equal(previews.length, 2);
     assert.equal(previews[0], previews[1]);
-    const preview = previews[0].replace(/^.*\d{2}:\d{2}\s+stdout\s+stderr\s+/, '');
+    const preview = previews[0].replace(/^.*\d{2}:\d{2}\s+prompt\s+stdout\s+stderr\s+/, '');
     assert.match(preview, /^….*👩‍💻 e\u0301/);
     assert.ok(visibleWidth(preview) <= 80, 'Preview cap includes the ellipsis');
     assert.match(preview, /e\u0301$/);
