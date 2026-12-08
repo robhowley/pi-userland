@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.1](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.7.0...pi-remembrancer-v0.7.1) (2026-12-08)
+
+
+### Performance Improvements
+
+* **pi-remembrancer:** skip automatic capture on reload ([#309](https://github.com/robhowley/pi-userland/issues/309)) ([cdcedb8](https://github.com/robhowley/pi-userland/commit/cdcedb8451dadc5a96607040314ecd8806f56972))
+
 ## [0.7.0](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.6.3...pi-remembrancer-v0.7.0) (2026-12-08)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.2.0...pi-proc-v1.3.0) (2026-12-08)
+
+
+### Features
+
+* **pi-proc:** link logs from async launch cards ([#311](https://github.com/robhowley/pi-userland/issues/311)) ([ba86f19](https://github.com/robhowley/pi-userland/commit/ba86f19d40ff5bc7a5c7f195516283c360bd34e3))
+
 ## [1.2.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.1.0...pi-proc-v1.2.0) (2026-12-08)
 
 
