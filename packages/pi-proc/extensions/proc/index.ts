@@ -1091,6 +1091,14 @@ function isRunResult(value: unknown): value is RunResult {
   );
 }
 
+function runDiagnostics(run: RunResult, includeLog = true): string[] {
+  return [
+    ...(run.result !== undefined ? [`Output:\n${run.result || 'No output'}`] : []),
+    ...(run.error !== undefined ? [`Error:\n${run.error}`] : []),
+    ...(includeLog && run.logPath !== undefined ? [`Log: ${run.logPath}`] : []),
+  ];
+}
+
 function expandedRun(run: RunResult): string {
   return [
     `Run: ${run.runId}`,
@@ -1098,9 +1106,7 @@ function expandedRun(run: RunResult): string {
     `Status: ${run.status}`,
     ...('outcome' in run ? [`Stop: ${String(run.outcome)}`] : []),
     ...(typeof run.exitCode === 'number' ? [`Exit code: ${run.exitCode}`] : []),
-    ...(run.result !== undefined ? [`Output:\n${run.result || 'No output'}`] : []),
-    ...(run.error !== undefined ? [`Error:\n${run.error}`] : []),
-    ...(run.logPath !== undefined ? [`Log: ${run.logPath}`] : []),
+    ...runDiagnostics(run),
   ].join('\n');
 }
 
@@ -1611,7 +1617,13 @@ export default function piProc(pi: ExtensionAPI) {
           !isPartial &&
           run &&
           ((!context.isError && run.status !== 'failed' && data?.['mode'] === 'async') ||
-            (terminal.has(run.status) && (data?.['mode'] === undefined || data['mode'] === 'sync')))
+            ((terminal.has(run.status) ||
+              (!context.isError &&
+                run.status === 'running' &&
+                response?.details &&
+                typeof response.details === 'object' &&
+                'logs' in response.details)) &&
+              (data?.['mode'] === undefined || data['mode'] === 'sync')))
         ) {
           const sync = data?.['mode'] !== 'async';
           const padding = sync ? 11 : 9;
@@ -1634,20 +1646,17 @@ export default function piProc(pi: ExtensionAPI) {
             result.addChild(
               processText(
                 plainText(
-                  [
-                    ...(run.result !== undefined ? [`Output:\n${run.result || 'No output'}`] : []),
-                    ...(run.error !== undefined ? [`Error:\n${run.error}`] : []),
-                    ...(run.logPath !== undefined &&
+                  runDiagnostics(
+                    run,
                     !(
+                      run.logPath !== undefined &&
                       logs &&
                       typeof logs === 'object' &&
                       'stdout' in logs &&
                       logs.stdout === run.logPath &&
                       isAbsolute(run.logPath)
-                    )
-                      ? [`Log: ${run.logPath}`]
-                      : []),
-                  ].join('\n'),
+                    ),
+                  ).join('\n'),
                 ),
                 true,
               ),

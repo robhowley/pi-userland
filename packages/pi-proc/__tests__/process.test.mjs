@@ -286,6 +286,10 @@ test.each(['complete', 'abort', 'throw'])(
         ctx,
       );
       order.push('result');
+      if (outcome === 'abort') {
+        assert.equal(existsSync(release), false, 'Process gate remains closed after cancellation');
+        assert.equal(decode(response).status, 'running');
+      }
     } finally {
       writeFileSync(release, 'release');
     }
@@ -304,11 +308,11 @@ test.each(['complete', 'abort', 'throw'])(
       promptPath: join(runs, runId, 'prompt.txt'),
       logs,
     });
-    const render = (expanded) =>
+    const render = (expanded, value = preview, isPartial = true) =>
       tool
         .renderResult(
-          preview,
-          { expanded, isPartial: true },
+          value,
+          { expanded, isPartial },
           { fg: (_color, text) => text },
           { args, isError: false, executionStarted: true },
         )
@@ -326,6 +330,29 @@ test.each(['complete', 'abort', 'throw'])(
     for (const [label, path] of Object.entries({ prompt: response.details.promptPath, ...logs })) {
       assert.ok(raw.includes(pathToFileURL(path).href));
       assert.ok(raw.includes(`\x1b[4m${label}\x1b[24m`));
+    }
+    if (outcome === 'abort') {
+      const final = render(true, response, false);
+      const text = stripVTControlCharacters(final);
+      assert.match(text, /^Still running · /);
+      assert.match(text, /Status:\s+running/);
+      assert.doesNotMatch(text, /Completed|Failed|Exit code:|Status:\s+(?:completed|failed)/);
+      const links = [
+        ...final.matchAll(
+          /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(prompt|stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g,
+        ),
+      ];
+      assert.deepEqual(
+        links.map(([, url, label]) => [label, url]),
+        Object.entries({ prompt: response.details.promptPath, ...logs }).map(([label, path]) => [
+          label,
+          pathToFileURL(path).href,
+        ]),
+      );
+      assert.equal(
+        render(false, response, false).trimEnd(),
+        `Still running · ${runId.slice(0, 8)}`,
+      );
     }
     assert.equal(completed.status, outcome === 'abort' ? 'running' : 'completed');
     assert.equal(completed.mode, undefined);

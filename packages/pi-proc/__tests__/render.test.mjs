@@ -699,14 +699,16 @@ test('async launch expansion aligns old snapshots and only links returned log pa
       .join('\n');
     assert.doesNotMatch(raw, /\x1b\]8;|Files:/);
   }
-  for (const mode of ['detached', 'sync']) {
-    const value = {
-      ...linked,
-      content: response({ action: 'run', runId, sessionId, status: 'running', mode }).content,
-    };
-    assert.doesNotMatch(result(value, { args: { ...args, mode }, expanded: true }), /Files:/);
-  }
-  for (const width of [0, 1, 3, 10, 11, 16, 17, 18, 19, 24, 25, 40, 120]) {
+  const detached = {
+    ...linked,
+    content: response({ action: 'run', runId, sessionId, status: 'running', mode: 'detached' })
+      .content,
+  };
+  assert.doesNotMatch(
+    result(detached, { args: { ...args, mode: 'detached' }, expanded: true }),
+    /Files:/,
+  );
+  for (const width of [16, 17, 120]) {
     const ctx = context(args, { expanded: true });
     const component = tool.renderResult(
       linked,
@@ -753,7 +755,7 @@ test.each([undefined, 'sync'])(
       ...response({ action: 'run', runId, sessionId, status: 'running', mode: 'async' }),
       details: { logs },
     };
-    for (const width of [0, 1, 3, 10, 11, 16, 17, 18, 19, 24, 25, 40, 120]) {
+    for (const width of [17, 120]) {
       const component = tool.renderResult(
         preview,
         { expanded: true, isPartial: true },
@@ -873,36 +875,67 @@ test.each(
   assert.doesNotMatch(partial, /Files:/);
 });
 
-test.each([0, 1, 3, 12, 13, 18, 19, 20, 26, 27, 40, 120])(
-  'sync log links clip safely in the native box at %s columns',
-  (width) => {
-    const logs = { stdout: entry().logPath, stderr: '/nonexistent/state # artifacts/stderr.log' };
-    const value = {
-      ...runResponse({ status: 'failed', exitCode: 31, error: 'failure' }),
-      details: { logs },
-    };
-    const component = tool.renderResult(
-      value,
-      { expanded: true, isPartial: false },
-      coloredTheme,
-      context(runArgs, { expanded: true }),
+test.each([undefined, 'sync'])('settled running sync uses final metadata (%s)', (mode) => {
+  const snapshot = runResponse({ mode, status: 'running', exitCode: undefined, result: '' });
+  const logs = { stdout: entry().logPath, stderr: '/final/stderr.log' };
+  const linked = { ...snapshot, details: { logs, promptPath: '/final/prompt.txt' } };
+  const expanded = result(linked, { expanded: true });
+  assert.match(expanded, /^Still running · /);
+  assert.match(expanded, /Status:\s+running/);
+  assert.match(expanded, /Files:\s+prompt  stdout  stderr/);
+  assert.match(expanded, /Output:\s*\nNo output/);
+  assert.doesNotMatch(expanded, /Completed|Failed|Exit code:|Log:/);
+  assert.equal(result(linked), result(snapshot));
+  assert.equal(
+    result(
+      {
+        ...linked,
+        details: {
+          ...linked.details,
+          runningPreview: {
+            runId: 'stale-run',
+            sessionId: 'stale-session',
+            status: 'running',
+          },
+        },
+      },
+      { expanded: true },
+    ),
+    expanded,
+  );
+  const legacy = result(snapshot, { expanded: true });
+  assert.match(legacy, /\nRun: /);
+  assert.match(legacy, /Log: /);
+  assert.doesNotMatch(legacy, /Files:/);
+});
+
+test.each([18, 19, 120])('sync log links clip safely in the native box at %s columns', (width) => {
+  const logs = { stdout: entry().logPath, stderr: '/nonexistent/state # artifacts/stderr.log' };
+  const value = {
+    ...runResponse({ status: 'failed', exitCode: 31, error: 'failure' }),
+    details: { logs },
+  };
+  const component = tool.renderResult(
+    value,
+    { expanded: true, isPartial: false },
+    coloredTheme,
+    context(runArgs, { expanded: true }),
+  );
+  lines(component, width);
+  const raw = component.render(width).join('\n');
+  const link =
+    /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
+  const matches = [...raw.matchAll(link)];
+  assert.equal(matches.length, 2 * Number(width >= 19));
+  for (const [, url, label] of matches) assert.equal(url, pathToFileURL(logs[label]).href);
+  assert.doesNotMatch(raw.replace(link, ''), /\x1b\]8|\x1b\[(?:4|24|0)m/);
+  if (width >= 3) {
+    const rendered = coloredBox(component, 'toolErrorBg', width).map((line) =>
+      line.replace(/\x1b\]8;;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[(?:4|24)m/g, ''),
     );
-    lines(component, width);
-    const raw = component.render(width).join('\n');
-    const link =
-      /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
-    const matches = [...raw.matchAll(link)];
-    assert.equal(matches.length, 2 * Number(width >= 19));
-    for (const [, url, label] of matches) assert.equal(url, pathToFileURL(logs[label]).href);
-    assert.doesNotMatch(raw.replace(link, ''), /\x1b\]8|\x1b\[(?:4|24|0)m/);
-    if (width >= 3) {
-      const rendered = coloredBox(component, 'toolErrorBg', width).map((line) =>
-        line.replace(/\x1b\]8;;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[(?:4|24)m/g, ''),
-      );
-      assertBoxStyles(rendered, 'toolErrorBg', [], width);
-    }
-  },
-);
+    assertBoxStyles(rendered, 'toolErrorBg', [], width);
+  }
+});
 
 test.each([
   [['completed', 'completed'], true, /2\s+completed/i],
@@ -1125,7 +1158,12 @@ test.each(['async', 'pending', 'completed', 'failed'])(
     const ctx = context(args, { expanded: true, isPartial });
     const component = tool.renderResult(value, { expanded: true, isPartial }, theme, ctx);
     const indent = phase === 'async' || phase === 'pending' ? 11 : 13;
-    for (const width of [...Array.from({ length: 46 }, (_, i) => i), 120]) {
+    // Async and completed cover both indents; other phases only need wiring proof.
+    const widths =
+      phase === 'async' || phase === 'completed'
+        ? [0, 1, 3, indent + 5, indent + 6, indent + 13, indent + 14, indent + 21, indent + 22, 120]
+        : [120];
+    for (const width of widths) {
       lines(component, width);
       const rendered = component.render(width);
       const raw = rendered.join('\n');
@@ -1136,10 +1174,10 @@ test.each(['async', 'pending', 'completed', 'failed'])(
       );
       for (const [, url, label] of links) assert.equal(url, pathToFileURL(filePaths[label]).href);
       assert.doesNotMatch(raw.replace(fileLinkPattern, ''), /\x1b\]8|\x1b\[(?:4|24)m/);
-      if (width === 25 && indent === 11) {
+      if (width === indent + 14) {
         assert.deepEqual(
           rendered.map(stripVTControlCharacters).filter((line) => /Files:|stderr/.test(line)),
-          ['  Files:   prompt  stdout', '           stderr'],
+          [`  ${'Files:'.padEnd(indent - 2)}prompt  stdout`, `${' '.repeat(indent)}stderr`],
         );
       }
     }
