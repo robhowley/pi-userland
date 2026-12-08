@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.1.0...pi-proc-v1.2.0) (2026-12-08)
+
+
+### Features
+
+* **pi-proc:** show live progress in wait cards ([#304](https://github.com/robhowley/pi-userland/issues/304)) ([4d21c5f](https://github.com/robhowley/pi-userland/commit/4d21c5fd9449f457f8e1c74bcfcec813dc83be5e))
+
 ## [1.1.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.0.0...pi-proc-v1.1.0) (2026-12-04)
 
 

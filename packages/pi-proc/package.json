@@ -1,6 +1,6 @@
 {
   "name": "@robhowley/pi-proc",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Burn down the orchestration runtime. One primitive to run, resume, and wait for Pi processes. All the orchestration you need. The rest is just a skill.",
   "type": "module",
   "license": "MIT",

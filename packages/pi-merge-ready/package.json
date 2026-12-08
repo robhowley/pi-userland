@@ -1,6 +1,6 @@
 {
   "name": "@robhowley/pi-merge-ready",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Keep your PR moving without the babysitting. See what’s blocking it and let Pi tackle the fixes automatically.",
   "license": "MIT",
   "type": "module",

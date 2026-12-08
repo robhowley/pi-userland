@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.6.3...pi-remembrancer-v0.7.0) (2026-12-08)
+
+
+### Features
+
+* **pi-remembrancer:** group and align the proposals inbox ([#308](https://github.com/robhowley/pi-userland/issues/308)) ([10c778e](https://github.com/robhowley/pi-userland/commit/10c778e80dfd3075dd54b6427d0bff7bcdd0c6a6))
+* **pi-remembrancer:** summarize capture status ([#306](https://github.com/robhowley/pi-userland/issues/306)) ([5c72923](https://github.com/robhowley/pi-userland/commit/5c729239e660a033d3be2ce6acbc6e0a64202a78))
+
 ## [0.6.3](https://github.com/robhowley/pi-userland/compare/pi-remembrancer-v0.6.2...pi-remembrancer-v0.6.3) (2026-12-06)
 
 

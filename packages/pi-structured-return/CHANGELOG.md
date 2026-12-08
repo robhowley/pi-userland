@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.0.2](https://github.com/robhowley/pi-userland/compare/pi-structured-return-v2.0.1...pi-structured-return-v2.0.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **pi-structured-return:** preserve compiler diagnostics ([#299](https://github.com/robhowley/pi-userland/issues/299)) ([3e0eabc](https://github.com/robhowley/pi-userland/commit/3e0eabc49b8c1109460da31f7cae973457c5196a))
+* **pi-structured-return:** preserve JUnit and pytest diagnostics ([#297](https://github.com/robhowley/pi-userland/issues/297)) ([8285263](https://github.com/robhowley/pi-userland/commit/82852637f1af14151503735649bbb642dc570b43))
+* **pi-structured-return:** report failed and incomplete runs accurately ([#296](https://github.com/robhowley/pi-userland/issues/296)) ([9eb8ed2](https://github.com/robhowley/pi-userland/commit/9eb8ed22aa1e0237e897afae5af45aae441b86b5))
+* **pi-structured-return:** restore lint, audit, and dbt diagnostic details ([#300](https://github.com/robhowley/pi-userland/issues/300)) ([5a8dba6](https://github.com/robhowley/pi-userland/commit/5a8dba6c808a54fd1ea684a1bf89cc429f8acbdc))
+* **pi-structured-return:** restore test parser diagnostics ([#298](https://github.com/robhowley/pi-userland/issues/298)) ([691f6e8](https://github.com/robhowley/pi-userland/commit/691f6e81a6953194c5b8bd60a649635d1c557160))
+
+
+### Performance Improvements
+
+* **pi-structured-return:** shorten output without losing diagnostic facts ([#301](https://github.com/robhowley/pi-userland/issues/301)) ([7dc5a01](https://github.com/robhowley/pi-userland/commit/7dc5a01afa483ee1c0c7f802505786fc9617093c))
+
+
+### Code Refactoring
+
+* **pi-structured-return:** remove sr-stats ([#295](https://github.com/robhowley/pi-userland/issues/295)) ([3be869a](https://github.com/robhowley/pi-userland/commit/3be869a52ae2797238d5f145cee993a429dbb087))
+
 ## [2.0.1](https://github.com/robhowley/pi-userland/compare/pi-structured-return-v2.0.0...pi-structured-return-v2.0.1) (2026-12-01)
 
 
