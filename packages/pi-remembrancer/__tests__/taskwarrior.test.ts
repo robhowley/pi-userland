@@ -1071,33 +1071,268 @@ it('formats only visible collapsed summaries in a large Inbox', async () => {
       formatted = 0;
       const text = screen.text();
       expect(formatted).toBeLessThanOrEqual(32);
-      expect(text).toContain('2000 Inbox');
-      expect(text).toContain('/4000');
+      expect(text).toContain('Inbox (2000)');
+      expect(text).toContain('/2001');
       return text;
     };
-    expect(paint()).toContain('> "Task 0000"');
+    expect(paint()).toContain(' > ▸ Task 0000');
     await screen.press(keys.pageDown);
     expect(paint()).not.toContain('Task 0000');
     await screen.press(keys.down);
-    expect(paint()).toContain('> "Task 0001"');
+    expect(paint()).toContain(' > ▸ Task 0001');
     await screen.press(keys.pageDown);
     await screen.press(keys.pageUp);
     expect(paint()).toContain('Task 0001');
     screen.resize(48, 24);
-    expect(paint()).toContain('> "Task 0001"');
+    expect(paint()).toContain(' > ▸ Task 0001');
     screen.resize(20, 10);
     formatted = 0;
     expect(screen.text()).toContain('Resize terminal');
     expect(formatted).toBe(0);
     screen.resize(100, 40);
-    expect(paint()).toContain('> "Task 0001"');
+    expect(paint()).toContain(' > ▸ Task 0001');
     await screen.press(keys.enter);
     expect(screen.text()).toContain('Proposed changes');
     expect(screen.text()).toContain('Task 0001');
     expect(screen.text()).not.toContain('Task 0002');
     await screen.press(keys.enter);
-    expect(paint()).toContain('> "Task 0001"');
+    expect(paint()).toContain(' > ▸ Task 0001');
   });
+});
+
+it.each([
+  [80, 68],
+  [120, 80],
+])('sparse Inbox uses an 18-row floor and content-fit review at %ix%i', async (columns, rows) => {
+  const f = setup();
+  await driveUI(
+    f.store,
+    f.execute,
+    async (screen) => {
+      const collapsed = screen.lines();
+      expect(collapsed).toHaveLength(18);
+      expect(collapsed.join('\n')).not.toContain('█');
+      expect(collapsed.join('\n')).toContain('Rows 1-2/2');
+      await screen.press(keys.enter);
+      const expanded = screen.lines();
+      expect(expanded.length).toBeGreaterThanOrEqual(collapsed.length);
+      expect(expanded.length).toBeLessThan(42);
+      expect(expanded.join('\n')).not.toContain('█');
+      const range = expanded.join('\n').match(/Rows (\d+)-(\d+)\/(\d+)/)!;
+      expect(range[1]).toBe('1');
+      expect(range[2]).toBe(range[3]);
+      const detailRows = expanded.filter((line) => line.slice(1, 8) === '     │ ');
+      expect(detailRows).toHaveLength(Number(range[3]));
+      for (const key of [keys.pageDown, keys.down, keys.up, keys.right]) {
+        await screen.press(key);
+        expect(screen.lines()).toEqual(expanded);
+      }
+      await screen.press(keys.enter);
+      expect(screen.lines()).toEqual(collapsed);
+    },
+    { columns, rows },
+  );
+  expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+});
+
+it.each([
+  [80, 68],
+  [48, 100],
+])(
+  'long Inbox review caps at 42 rows and survives short resize at %ix%i',
+  async (columns, rows) => {
+    const f = setup({
+      change: {
+        operation: 'add',
+        fields: { description: 'Long review', project: 'work' },
+        annotations: Array.from({ length: 90 }, (_, index) => `Review detail ${index}`),
+      },
+      expected: null,
+      question: null,
+    });
+    await driveUI(
+      f.store,
+      f.execute,
+      async (screen) => {
+        await screen.press(keys.enter);
+        const first = screen.lines();
+        expect(first).toHaveLength(42);
+        expect(first.join('\n')).toContain('█');
+        const pin = first.findIndex((line) => line.includes(' > ▾ Long review'));
+        expect(pin).toBeGreaterThan(0);
+        const cue = first.findIndex((line) => line.startsWith('│Rows '));
+        const pageSize = cue - pin - 1;
+        await screen.press(keys.pageDown);
+        const second = screen.lines();
+        expect(second).toHaveLength(42);
+        expect(second.slice(pin - 1, pin + 1)).toEqual(first.slice(pin - 1, pin + 1));
+        expect(second.slice(cue + 1)).toEqual(first.slice(cue + 1));
+        expect(Number(second.join('\n').match(/Rows (\d+)-/)![1])).toBe(pageSize + 1);
+        expect(second.every((line) => visibleWidth(line) <= columns)).toBe(true);
+        for (const [width, height] of [
+          [80, 24],
+          [48, 32],
+        ]) {
+          screen.resize(width!, height!);
+          await screen.press(keys.pageDown, false);
+          const frame = screen.lines();
+          expect(frame.length).toBeLessThanOrEqual(height! - 2);
+          expect(frame.join('\n')).not.toContain('Resize terminal');
+          expect(frame.join('\n')).toContain(' > ▾ Long review');
+          expect(frame.join('\n')).toContain('Enter never applies.');
+          expect(frame.every((line) => visibleWidth(line) <= width!)).toBe(true);
+        }
+        expect(await screen.pages()).toContain('Review detail 89');
+      },
+      { columns, rows },
+    );
+    expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+  },
+);
+
+it.each([
+  [80, 24],
+  [48, 32],
+])('grouped Inbox aligns columns and pins the selected draft at %ix%i', async (columns, rows) => {
+  const f = setup(update);
+  const savedDraft: ProposalDraft = {
+    ...update,
+    change: {
+      operation: 'update',
+      targetUuid: uuid,
+      fields: {
+        description: 'Send the ranking scorecard',
+        project: 'work.ranking',
+        due: '20261210T170000Z',
+      },
+      annotations: ['Include the results.'],
+    },
+  };
+  const queue: Proposal[] = [
+    { ...f.proposal, id: 'a', draft: savedDraft },
+    {
+      ...f.proposal,
+      id: 'b',
+      change: { operation: 'complete', targetUuid: uuid, annotations: [] },
+      expected: snapshot({
+        ...record,
+        description: 'Close the parity follow-up',
+        project: 'work.ranking',
+      }),
+    },
+    {
+      ...f.proposal,
+      id: 'c',
+      change: {
+        operation: 'add',
+        fields: { description: '界😀 Audit capture retries', project: 'work.remembrancer' },
+        annotations: [],
+      },
+    },
+    {
+      ...f.proposal,
+      id: 'd',
+      state: 'uncertain',
+      change: {
+        operation: 'update',
+        targetUuid: uuid,
+        fields: { tags: ['verified'] },
+        annotations: [],
+      },
+      expected: snapshot({
+        ...record,
+        description: 'Check the task export',
+        project: 'work.remembrancer',
+      }),
+    },
+  ];
+  vi.spyOn(f.store, 'proposals').mockImplementation((_state, offset = 0, limit = 50) =>
+    queue.slice(offset, offset + limit),
+  );
+  vi.spyOn(f.store, 'proposal').mockImplementation((id) => queue.find((item) => item.id === id));
+  f.set({
+    ...record,
+    id: 42,
+    description: 'Send the ranking scorecard',
+    project: 'work.ranking',
+    due: '20261208T170000Z',
+  });
+  await driveUI(
+    f.store,
+    f.execute,
+    async (screen) => {
+      const lines = screen.lines();
+      const inside = lines.map((line) => line.slice(1, -1).trimEnd());
+      const heading = inside.findIndex(
+        (line) => line.includes('Proposal') && line.includes('Change'),
+      );
+      const attentionHeading = inside.findIndex((line) => line.includes('Attention'));
+      const group = attentionHeading + 2;
+      expect(inside[heading - 1]).toContain('Task proposals');
+      expect(inside[attentionHeading + 1]).toBe('');
+      expect(inside[group]).toBe('   work.ranking');
+      expect(inside[group + 1]).toMatch(/^ > ▸ /u);
+      expect(inside[group + 2]).toMatch(/^ {3}▸ /u);
+      expect(inside[group + 3]).toBe('');
+      expect(inside[group + 4]).toBe('   work.remembrancer');
+      expect(inside.filter((line) => line.includes('work.ranking'))).toHaveLength(1);
+      expect(inside.filter((line) => line.includes('work.remembrancer'))).toHaveLength(1);
+      for (const [offset, label] of [
+        [1, 'Update'],
+        [2, 'Complete'],
+        [5, 'Add'],
+        [6, 'Update'],
+      ] as const) {
+        const line = inside[group + offset]!;
+        expect(visibleWidth(line.slice(0, line.indexOf(label)))).toBe(
+          visibleWidth(inside[heading]!.split('Change')[0]!),
+        );
+      }
+      const attention = inside[group + (columns === 80 ? 6 : 7)]!;
+      expect(visibleWidth(attention.split('Verify only')[0]!)).toBe(
+        visibleWidth(inside[attentionHeading]!.split('Attention')[0]!),
+      );
+      expect(inside[group + 1]).toContain(' > ▸ Send the ranking scorecard');
+      expect(inside[group + 2]).toContain('   ▸ Close the parity follow-up');
+      expect(lines.length).toBeLessThan(rows - 2);
+      expect(lines.every((line) => visibleWidth(line) <= columns)).toBe(true);
+      expect(lines.join('\n')).not.toMatch(
+        /█|annotation\(s\)|20261210T170000Z|"pending"|"uncertain"/u,
+      );
+      expect(f.execute).not.toHaveBeenCalled();
+      const nav = inside.findIndex((line) => line.includes('↑/↓ Select'));
+      const actions = inside.findIndex((line) => line.includes('Ctrl+A Review'));
+      expect(actions).toBeGreaterThan(nav);
+      expect(inside.slice(nav, actions).join(' ')).toContain('Esc Close');
+      expect(inside.at(-2)).toBe('Enter never applies.');
+
+      await screen.press(keys.enter);
+      const expanded = screen.lines();
+      const pinned = expanded.findIndex((line) => line.includes(' > ▾ '));
+      expect(expanded[pinned - 1]?.slice(1, -1).trimEnd()).toBe('   work.ranking');
+      expect(expanded[pinned]?.replace('▾', '▸')).toBe(lines[group + 1]);
+      for (let page = 0; page < 3; page++) {
+        const frame = screen.lines();
+        expect(frame[pinned]).toBe(expanded[pinned]);
+        expect(frame[pinned - 1]).toBe(expanded[pinned - 1]);
+        expect(frame.join('\n')).not.toMatch(
+          /work.remembrancer|Audit|Close the parity|Check the task|▸/u,
+        );
+        expect(
+          frame
+            .filter((line) => /[█│]│$/u.test(line))
+            .every((line) => line.slice(1, 8) === '     │ '),
+        ).toBe(true);
+        expect(frame.length).toBeLessThanOrEqual(rows - 2);
+        expect(frame.every((line) => visibleWidth(line) <= columns)).toBe(true);
+        await screen.press(keys.pageDown);
+      }
+      await screen.press(keys.enter);
+      expect(screen.lines()).toEqual(lines);
+    },
+    { columns, rows },
+  );
+  expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
 });
 
 it.each([
@@ -1142,9 +1377,13 @@ it('empty Inbox still opens an overlay with History and Close', async () => {
     expect(screen.text()).toMatch(/inbox/i);
     expect(screen.text()).toMatch(/history/i);
     expect(screen.text()).toMatch(/close/i);
+    const empty = screen.text();
+    await screen.press(keys.left);
+    await screen.press(keys.right);
+    expect(screen.text()).toBe(empty);
     await screen.press('h');
     expect(screen.text()).toMatch(/history/i);
-    await screen.press(keys.escape);
+    await screen.press(keys.left);
     expect(screen.active()).toBe(true);
   });
   expect(execute).not.toHaveBeenCalled();
@@ -1156,8 +1395,11 @@ it('one item opens collapsed; collapsed Ctrl+A reviews and only another Ctrl+A a
     expect(screen.custom.mock.calls[0]?.[1]).toMatchObject({ overlay: true });
     expect(f.execute).not.toHaveBeenCalled();
     expect(screen.text()).not.toContain(uuid);
+    const collapsed = screen.text();
+    await screen.press(keys.left);
     await screen.press(keys.up);
     await screen.press(keys.down);
+    expect(screen.text()).toBe(collapsed);
     expect(f.execute).not.toHaveBeenCalled();
     await screen.press(keys.apply);
     expect(await screen.pages()).toContain(uuid);
@@ -1174,7 +1416,129 @@ it('one item opens collapsed; collapsed Ctrl+A reviews and only another Ctrl+A a
   expect(f.execute.mock.calls.filter(([, input]) => input)).toHaveLength(1);
 });
 
-it('focus collapses the previous review, resets paging, and boundary arrows do nothing', async () => {
+it('review arrows scroll exactly one visual row without changing the pin, preview or selection', async () => {
+  const f = setup({
+    change: {
+      operation: 'add',
+      fields: { description: 'First review', project: 'a' },
+      annotations: Array.from(
+        { length: 60 },
+        (_, index) => `Detail ${index} with enough text to wrap across narrow review lines.`,
+      ),
+    },
+    expected: null,
+    question: null,
+  });
+  seed(f.store, {
+    change: {
+      operation: 'add',
+      fields: { description: 'Second review', project: 'b' },
+      annotations: [],
+    },
+    expected: null,
+    question: null,
+  });
+  const before = f.store.proposals();
+  await driveUI(
+    f.store,
+    f.execute,
+    async (screen) => {
+      await screen.press(keys.right);
+      const first = screen.lines();
+      const reads = f.execute.mock.calls.length;
+      const pin = first.findIndex((line) => line.includes(' > ▾ First review'));
+      const cue = first.findIndex((line) => line.startsWith('│Rows '));
+      expect(pin).toBeGreaterThan(0);
+      await screen.press(keys.up);
+      await screen.press(keys.right);
+      expect(screen.lines()).toEqual(first);
+      await screen.press(keys.down);
+      const next = screen.lines();
+      expect(next).toHaveLength(first.length);
+      expect(next.slice(0, pin + 1)).toEqual(first.slice(0, pin + 1));
+      expect(next.slice(pin + 1, cue - 1).map((line) => line.slice(0, -2))).toEqual(
+        first.slice(pin + 2, cue).map((line) => line.slice(0, -2)),
+      );
+      expect(next.slice(cue + 1)).toEqual(first.slice(cue + 1));
+      expect(next[cue]).toContain('Rows 2-');
+      await screen.press(keys.up);
+      expect(screen.lines()).toEqual(first);
+      await screen.pages();
+      const end = screen.lines();
+      await screen.press(keys.down);
+      await screen.press(keys.right);
+      expect(screen.lines()).toEqual(end);
+      expect(end.slice(0, pin + 1)).toEqual(first.slice(0, pin + 1));
+      expect(f.execute).toHaveBeenCalledTimes(reads);
+      await screen.press(keys.left);
+      expect(screen.text()).toContain(' > ▸ First review');
+      await screen.press(keys.down);
+      expect(screen.text()).toContain(' > ▸ Second review');
+    },
+    { columns: 48, rows: 32 },
+  );
+  expect(f.store.proposals()).toEqual(before);
+  expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+});
+
+it.each([false, true])(
+  'History and inspection arrows return to their caller (expanded=%s)',
+  async (expanded) => {
+    const f = setup(update);
+    for (const description of ['History first', 'History second']) {
+      const proposal = seed(f.store, {
+        change: { operation: 'add', fields: { description, project: 'history' }, annotations: [] },
+        expected: null,
+        question: null,
+      });
+      f.store.dismissProposal(proposal.id, proposal.revision);
+    }
+    const before = f.store.proposals();
+    await driveUI(
+      f.store,
+      f.execute,
+      async (screen) => {
+        if (expanded) await screen.press(keys.right);
+        const inbox = screen.lines();
+        await screen.press('h');
+        await screen.press(keys.down);
+        const history = screen.lines();
+        expect(history.join('\n')).toMatch(/> revision .*History second/u);
+        await screen.press(keys.right);
+        const inspection = screen.lines();
+        expect(inspection.join('\n')).toContain('Proposal inspection');
+        const cue = inspection.findIndex((line) => line.startsWith('│Rows '));
+        await screen.press(keys.up);
+        await screen.press(keys.right);
+        expect(screen.lines()).toEqual(inspection);
+        await screen.press(keys.down);
+        const next = screen.lines();
+        expect(next[cue]).toContain('Rows 2-');
+        expect(next.slice(2, cue - 1).map((line) => line.slice(0, -2))).toEqual(
+          inspection.slice(3, cue).map((line) => line.slice(0, -2)),
+        );
+        await screen.press(keys.up);
+        expect(screen.lines()).toEqual(inspection);
+        await screen.pages();
+        const end = screen.lines();
+        await screen.press(keys.down);
+        expect(screen.lines()).toEqual(end);
+        await screen.press(keys.left);
+        expect(screen.lines()).toEqual(history);
+        await screen.press(keys.left);
+        expect(screen.lines()).toEqual(inbox);
+        await screen.press('i');
+        await screen.press(keys.left);
+        expect(screen.lines()).toEqual(inbox);
+      },
+      { rows: 24 },
+    );
+    expect(f.store.proposals()).toEqual(before);
+    expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+  },
+);
+
+it('Left collapses before selection changes and resets paging, with selection boundaries clamped', async () => {
   const f = setup({
     ...update,
     change: {
@@ -1201,6 +1565,7 @@ it('focus collapses the previous review, resets paging, and boundary arrows do n
     expect(screen.text()).toBe(first);
     expect(f.execute).toHaveBeenCalledTimes(reads);
     await screen.press(keys.pageDown);
+    await screen.press(keys.left);
     await screen.press(keys.down);
     expect(screen.text()).not.toContain(uuid);
     expect(f.execute).toHaveBeenCalledTimes(reads);
@@ -1211,8 +1576,10 @@ it('focus collapses the previous review, resets paging, and boundary arrows do n
     for (let n = 0; n < 20; n++) await screen.press(keys.pageUp);
     expect(screen.text()).toBe(second);
     const secondReads = f.execute.mock.calls.length;
+    await screen.press(keys.left);
+    const collapsedSecond = screen.text();
     await screen.press(keys.down);
-    expect(screen.text()).toBe(second);
+    expect(screen.text()).toBe(collapsedSecond);
     expect(f.execute).toHaveBeenCalledTimes(secondReads);
     await screen.press(keys.up);
     expect(screen.text()).not.toContain(uuid);
@@ -1222,7 +1589,7 @@ it('focus collapses the previous review, resets paging, and boundary arrows do n
   expect(f.execute.mock.calls.filter(([, input]) => input)).toHaveLength(0);
 });
 
-it('Inbox partitions every durable state from decided History and uses two-line collapsed rows', async () => {
+it('Inbox partitions every durable state from History and reserves attention for unresolved writes', async () => {
   const draft = (state: string): ProposalDraft => ({
     change: {
       operation: 'add',
@@ -1257,9 +1624,12 @@ it('Inbox partitions every durable state from decided History and uses two-line 
     for (const state of ['pending', 'applying', 'uncertain']) {
       const row = lines.findIndex((line) => line.includes('TITLE_' + state));
       expect(row, lines.join('\n')).toBeGreaterThanOrEqual(0);
-      expect(lines[row + 1]).toContain('work');
-      expect(lines[row + 1]).toMatch(/add|create/i);
+      expect(lines[row]).toContain('Add');
+      expect(lines[row]?.includes('Verify only')).toBe(state !== 'pending');
     }
+    expect(lines.filter((line) => line.includes('work'))).toHaveLength(1);
+    expect(lines.filter((line) => line.includes('TITLE_'))).toHaveLength(3);
+    expect(screen.text()).not.toContain('annotation(s)');
     for (const state of ['dismissed', 'applied', 'already_satisfied'])
       expect(screen.text()).not.toContain('TITLE_' + state);
     await screen.press('h');
@@ -1342,6 +1712,47 @@ it('collapsed navigation reveals the focused row in a queue taller than the over
   expect(f.execute).not.toHaveBeenCalled();
 });
 
+it('narrow Inbox reveals the complete Verify only continuation when focus crosses project gaps', async () => {
+  const f = setup();
+  const queue: Proposal[] = Array.from({ length: 24 }, (_, index) => ({
+    ...f.proposal,
+    id: String(index).padStart(2, '0'),
+    state: index % 2 ? 'applying' : 'uncertain',
+    change: {
+      operation: 'add',
+      fields: {
+        description: 'ROW_' + String(index).padStart(2, '0'),
+        project: 'group-' + Math.floor(index / 3),
+      },
+      annotations: [],
+    },
+  }));
+  vi.spyOn(f.store, 'proposals').mockImplementation((_state, offset = 0, limit = 50) =>
+    queue.slice(offset, offset + limit),
+  );
+  await driveUI(
+    f.store,
+    f.execute,
+    async (screen) => {
+      for (const [index, item] of queue.entries()) {
+        const lines = screen.lines();
+        const row = lines.findIndex((line) => line.includes(' > ▸ ROW_' + item.id));
+        expect(row).toBeGreaterThanOrEqual(0);
+        expect(lines[row + 1]?.slice(1, -2).trimEnd()).toBe('     Verify only');
+        expect(lines.every((line) => visibleWidth(line) <= 40)).toBe(true);
+        expect(lines.length).toBeLessThanOrEqual(22);
+        expect(lines.join('\n')).not.toMatch(/e Edit|d Dismiss/u);
+        if (index < queue.length - 1) await screen.press(keys.down);
+      }
+      const last = screen.text();
+      await screen.press(keys.down);
+      expect(screen.text()).toBe(last);
+    },
+    { columns: 40, rows: 24 },
+  );
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
 it.each([
   {
     position: 'above viewport',
@@ -1372,13 +1783,13 @@ it.each([
     columns: 48,
     selectedIndex: 0,
     page: keys.pageDown,
-    resize: { columns: 48, rows: 80 },
+    resize: { columns: 48, rows: 100 },
     reveal: false,
   },
   {
     position: 'visible after widening',
     columns: 40,
-    selectedIndex: 6,
+    selectedIndex: 3,
     page: keys.pageUp,
     resize: { columns: 100, rows: 24 },
     reveal: false,
@@ -1426,7 +1837,8 @@ it.each([
         const lines = screen.lines();
         const row = lines.findIndex((line) => line.includes(title));
         expect(row).toBeGreaterThanOrEqual(0);
-        expect(lines[row + 1]).toMatch(/[█│]│$/u);
+        expect(lines[row]).toContain(' > ▸ ' + title);
+        expect(lines[row]).toMatch(/[█│]│$/u);
         expect(f.store.proposal(selected.id)?.state).toBe('pending');
         expect(f.execute).not.toHaveBeenCalled();
 
@@ -1474,8 +1886,14 @@ it.each(['different item', 'same item, newer expansion'])(
       try {
         await screen.press(keys.enter);
         expect(execute).toHaveBeenCalledOnce();
+        await screen.press(keys.down);
+        await screen.press(keys.right);
+        await screen.press(keys.up);
+        expect(screen.text()).toContain('Loading current target');
+        expect(screen.text()).toContain(' > ▾ First');
+        expect(execute).toHaveBeenCalledOnce();
+        await screen.press(keys.left);
         if (target === 'different item') await screen.press(keys.down);
-        else await screen.press(keys.escape);
         await screen.press(keys.enter);
         expect(await screen.pages()).toContain('FRESH_CURRENT_TASK');
       } finally {
@@ -1530,7 +1948,9 @@ it.each([false, true])(
       if (expanded) {
         screen.resize(80, 24);
         await screen.press(keys.enter);
-        expect(screen.text().match(/First/g)).toHaveLength(1);
+        expect(screen.text()).toContain(' > ▾ First');
+        expect(screen.text()).toContain('description: "First"');
+        expect(screen.text()).not.toContain('Successor');
         const before = screen.text();
         await screen.press(keys.pageDown);
         expect(screen.text()).not.toBe(before);
@@ -1754,7 +2174,7 @@ it.each(['d', keys.apply].flatMap((action) => [false, true].map((last) => ({ act
       f.store.dismissProposal(f.proposal.id, 1);
       await screen.press(action);
       expect(screen.text()).toContain('Successor');
-      expect(screen.text()).toContain('Enter Expand');
+      expect(screen.text()).toContain('→ Expand');
       await screen.press(keys.apply);
       expect(f.store.proposal(next.id)?.state).toBe('pending');
       expect(f.execute).not.toHaveBeenCalled();
@@ -1819,16 +2239,16 @@ it('preview refresh reorders changed projects while retaining the focused expand
     const review = await screen.pages();
     expect(review).toContain('ROW_e');
     expect(review).toContain('Proposal ID: "e"');
-    expect(review).toContain('Enter Collapse');
+    expect(review).toContain('← Back');
     await screen.press(keys.escape);
     const text = screen.text();
     const order = ['a', 'b', 'e', 'c', 'd'];
     const positions = order.map((id) => text.indexOf('ROW_' + id));
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
-    expect(text).toContain('> "ROW_e"');
+    expect(text).toContain(' > ▸ ROW_e');
     await screen.press(keys.down);
-    expect(screen.text()).toContain('> "ROW_c"');
+    expect(screen.text()).toContain(' > ▸ ROW_c');
   });
   expect(f.execute).not.toHaveBeenCalled();
 });
@@ -1892,8 +2312,8 @@ it.each(['edit', 'claim', 'dismiss'] as const)(
           expect(editor).toHaveBeenCalledOnce();
           expect(dismiss).not.toHaveBeenCalled();
         } else {
-          expect(screen.text()).toContain('> "Successor"');
-          expect(screen.text()).toContain('Enter Expand');
+          expect(screen.text()).toContain(' > ▸ Successor');
+          expect(screen.text()).toContain('→ Expand');
           await screen.press(keys.apply);
           expect(f.store.proposal(successor.id)?.state).toBe('pending');
           expect(f.execute).not.toHaveBeenCalled();
@@ -1988,7 +2408,10 @@ it.each(['dismiss', 'preview freshness', 'partial task write'])(
         for (const action of [/ctrl\+a/i, /dismiss/i, /history/i, /esc/i])
           expect(screen.text()).toMatch(action);
         const body = lines
-          .filter((line) => /[█│]│$/u.test(line))
+          .slice(
+            lines.findIndex((line) => line.includes('Full feedback:')),
+            lines.findIndex((line) => line.startsWith('│Rows ')),
+          )
           .map((line) => line.slice(1, -2))
           .join('')
           .replace(/\s/gu, '');
@@ -2064,6 +2487,61 @@ it.each([
       { columns, rows },
     );
     expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+  },
+);
+
+it.each([80, 48])(
+  'pinned title elision preserves clipped titles, saved renames and exact description changes at %i columns',
+  async (columns) => {
+    for (const kind of ['matching', 'clipped', 'renamed'] as const) {
+      const current = kind === 'clipped' ? 'Current-' + '界😀'.repeat(18) : 'Before';
+      const proposed = kind === 'renamed' ? 'Saved rename' : current;
+      const f = setup({
+        ...update,
+        change: {
+          operation: 'update',
+          targetUuid: uuid,
+          fields: { description: proposed },
+          annotations: [],
+        },
+      });
+      f.set({ ...record, description: current });
+      await driveUI(
+        f.store,
+        f.execute,
+        async (screen) => {
+          await screen.press(keys.enter);
+          const renderedRows: string[] = [];
+          for (let page = 0; page < 100; page++) {
+            const lines = screen.lines();
+            const text = lines.join('\n');
+            const start = Number(text.match(/Rows (\d+)-/)?.[1]) - 1;
+            lines
+              .filter((line) => /[█│]│$/u.test(line))
+              .forEach((line, index) => {
+                expect(line.slice(1, 8)).toBe('     │ ');
+                renderedRows[start + index] = line.slice(8, -2).trimEnd();
+              });
+            await screen.press(keys.pageDown);
+            if (screen.text() === text) break;
+          }
+          const unwrapped = renderedRows.join('').replace(/\s/gu, '');
+          expect(
+            unwrapped.startsWith(kind === 'matching' ? 'UPDATE' : current.replace(/\s/gu, '')),
+          ).toBe(true);
+          expect(unwrapped).toContain(
+            `description: ${JSON.stringify(current)} → ${JSON.stringify(proposed)}`.replace(
+              /\s/gu,
+              '',
+            ),
+          );
+          if (kind === 'matching')
+            expect(renderedRows.filter((line) => line === current)).toEqual([]);
+        },
+        { columns, rows: 32 },
+      );
+      expect(f.execute.mock.calls.every(([, input]) => input === undefined)).toBe(true);
+    }
   },
 );
 
@@ -2154,7 +2632,8 @@ it.each([
           lines
             .filter((line) => /[█│]│$/u.test(line))
             .forEach((line, index) => {
-              renderedRows[start + index] = line.slice(1, -2).trimEnd();
+              expect(line.slice(1, 8)).toBe('     │ ');
+              renderedRows[start + index] = line.slice(8, -2).trimEnd();
             });
           await screen.press(keys.pageDown);
           if (screen.text() === text) break;
@@ -2387,7 +2866,8 @@ it.each([
           frame
             .filter((line) => /[█│]│$/u.test(line))
             .forEach((line, index) => {
-              renderedRows[start + index] = line.slice(1, -2);
+              expect(line.slice(1, 8)).toBe('     │ ');
+              renderedRows[start + index] = line.slice(8, -2);
             });
         }
         const unwrapped = renderedRows.join('').replace(/\s/gu, '');
