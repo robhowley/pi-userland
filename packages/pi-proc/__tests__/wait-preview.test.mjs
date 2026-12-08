@@ -72,7 +72,12 @@ function seed(prompt, status = 'starting', metadata = {}) {
   };
   writeFileSync(join(dir, 'status.json'), JSON.stringify(state));
   if (prompt !== undefined) writeFileSync(join(dir, 'prompt.txt'), prompt);
-  return { runId, dir, state };
+  return {
+    runId,
+    dir,
+    state,
+    promptPath: prompt === undefined ? undefined : join(dir, 'prompt.txt'),
+  };
 }
 function execute(runIds, { timeoutMs, signal, onUpdate } = {}) {
   const controller = new AbortController();
@@ -162,7 +167,9 @@ function render(...args) {
 }
 function assertLogLinks(text, runs, { complete = false } = {}) {
   const link =
-    /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
+    /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(prompt|stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
+  const target = (run, label) =>
+    pathToFileURL(label === 'prompt' ? run.promptPath : join(run.dir, `${label}.log`)).href;
   const uncolored = text.replace(/\x1b\[(?:31|32|34|39)m/g, '');
   const rows = uncolored
     .split('\n')
@@ -170,21 +177,25 @@ function assertLogLinks(text, runs, { complete = false } = {}) {
   if (complete) assert.equal(rows.length, runs.length);
   for (const row of rows) {
     const links = [...row.matchAll(link)];
-    assert.deepEqual(
-      links.map((match) => match[2]),
-      ['stdout', 'stderr'].slice(0, links.length),
-    );
-    if (complete) assert.equal(links.length, 2, 'Both log links survive before prompt truncation');
+    if (complete) assert.ok(links.length >= 2, 'File links survive before preview truncation');
     if (links.length) {
       const run = runs.find(
-        (run) => pathToFileURL(join(run.dir, links[0][2] + '.log')).href === links[0][1],
+        (run) =>
+          (links[0][2] !== 'prompt' || run.promptPath) && target(run, links[0][2]) === links[0][1],
       );
       assert.ok(run, 'Link points to a requested run');
+      const labels = [...(run.promptPath ? ['prompt'] : []), 'stdout', 'stderr'];
+      assert.deepEqual(
+        links.map((match) => match[2]),
+        labels.slice(0, links.length),
+      );
+      if (complete)
+        assert.equal(links.length, labels.length, 'All known files have complete links');
       for (const match of links) {
         assert.equal(
           match[1],
-          pathToFileURL(join(run.dir, match[2] + '.log')).href,
-          'Exact encoded file destination, with both links belonging to the same run',
+          target(run, match[2]),
+          'Exact encoded file destination, with every link belonging to the same run',
         );
         assert.match(match[1], /state%20%23%20artifacts/, 'Space and # are encoded');
       }
@@ -199,7 +210,7 @@ function assertLogLinks(text, runs, { complete = false } = {}) {
     }
     assert.doesNotMatch(
       row.replace(link, ''),
-      /\x1b|\x07|\b(?:s|st|std|stdo|stdou|stde|stder)(?:…|\.\.\.|\s*$)/,
+      /\x1b|\x07|\b(?:p|pr|pro|prom|promp|s|st|std|stdo|stdou|stde|stder)(?:…|\.\.\.|\s*$)/,
       'Tiny rows never leave an OSC fragment or a truncated link label',
     );
   }
@@ -278,7 +289,10 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     [...Array(11).fill([34, '\u25F7']), [32, '\u2713'], [31, '\u2715']],
     'Only status marks receive exact terminal foreground colors and text codepoints',
   );
-  assert.match(initial[0], /◷\s+reviewer\s+01:0[5-9]\s+stdout\s+stderr\s+Review 界面 code\s*$/);
+  assert.match(
+    initial[0],
+    /◷\s+reviewer\s+01:0[5-9]\s+prompt\s+stdout\s+stderr\s+Review 界面 code\s*$/,
+  );
   assertLogLinks(renderRaw(updates[0], ids, true), [...runs, runs[0]], { complete: true });
   assert.ok(
     initial.slice(0, 11).every((line) => line.includes('◷')),
@@ -294,15 +308,17 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
     assert.ok(initial.some((line) => line.includes(label) && line.includes('00:18')));
   }
   const columns = initial.map((line) => {
-    const match = /^(\s*[◷✓✕]\s+)(\S+)(\s+)(\d{2}:\d{2})(\s+)(stdout)(\s+)(stderr)(\s*|$)/u.exec(
-      line,
-    );
+    const match =
+      /^(\s*[◷✓✕]\s+)(\S+)(\s+)(\d{2}:\d{2})(\s+)(prompt)(\s+)(stdout)(\s+)(stderr)(\s*|$)/u.exec(
+        line,
+      );
     assert.ok(match, line);
     return [
       match[1].replace(/[◷✓✕]/u, '').length,
       visibleWidth(match[2] + match[3]),
       visibleWidth(match.slice(2, 6).join('')),
       visibleWidth(match.slice(2, 8).join('')),
+      visibleWidth(match.slice(2, 10).join('')),
     ];
   });
   assert.deepEqual(
@@ -400,6 +416,11 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
   );
   controller.abort();
   const output = decode(await execution);
+  assert.deepEqual(
+    artifacts.prompts.filter(([operation]) => operation === 'lstatSync'),
+    runs.map((run) => ['lstatSync', join(run.dir, 'prompt.txt')]),
+    'Each unique run gets one no-follow metadata check across updates and settlement',
+  );
   assert.equal(output.timedOut, true);
   assert.deepEqual(
     output.runs.map((run) => run.runId),
@@ -456,7 +477,17 @@ test('mixed waits read bounded terminal tails once, retain the end on resize, an
     assertLogLinks(raw, [finished, pending, failed, stderr]);
     assert.ok(raw.split('\n').every((line) => visibleWidth(line) <= width));
     assert.doesNotMatch(stripVTControlCharacters(raw), /\ufffd|\x1b|\x07/);
-    if (width >= 60) assert.match(stripVTControlCharacters(raw), /Actual output end/);
+    if (width >= 80) assert.match(stripVTControlCharacters(raw), /Actual output end/);
+    else if (width === 60) {
+      const tailRow = stripVTControlCharacters(raw)
+        .split('\n')
+        .find((line) => /✓\s+worker/.test(line));
+      assert.match(
+        tailRow,
+        /prompt  stdout  stderr  ….*output end$/,
+        'Three links leave only the end-clipped tail at 60 columns',
+      );
+    }
   }
   assert.equal(artifacts.accesses.length, accesses, 'Rerenders do not reread tails');
   controller.abort();
@@ -548,7 +579,7 @@ test.each([
   const rows = expanded.split('\n').filter((line) => /^\s*◷/u.test(line));
   assert.equal(rows.length, 2, 'Duplicate requests retain two rows');
   assert.equal(rows[0], rows[1]);
-  const preview = rows[0].replace(/^.*\d{2}:\d{2}\s+stdout\s+stderr\s*/, '').trim();
+  const preview = rows[0].replace(/^.*\d{2}:\d{2}\s+prompt\s+stdout\s+stderr\s*/, '').trim();
   if (expected instanceof RegExp) assert.match(preview, expected);
   else assert.equal(preview, expected ?? '');
   assert.ok(visibleWidth(rows[0]) <= 80);
@@ -609,7 +640,14 @@ test.each([
     const expanded = render(updates[0], [saved.runId], true);
     const row = expanded.split('\n').find((line) => /^\s*◷/u.test(line));
     assert.ok(row, 'Missing or unsafe prompt still renders a progress row');
-    assert.match(row, /\d{2}:\d{2}\s+stdout\s+stderr\s*$/);
+    const regular = kind.endsWith('failure');
+    saved.promptPath = regular ? promptPath : undefined;
+    assert.equal(updates[0].details.waitPreview[0].promptPath, saved.promptPath);
+    assert.match(
+      row,
+      regular ? /\d{2}:\d{2}\s+prompt\s+stdout\s+stderr\s*$/ : /\d{2}:\d{2}\s+stdout\s+stderr\s*$/,
+    );
+    assertLogLinks(renderRaw(updates[0], [saved.runId], true), [saved], { complete: true });
     assert.doesNotMatch(expanded, /Task|Must not follow this target/);
     assert.doesNotMatch(expanded, /Requested runs:|stdout\s*:|stderr\s*:/);
     assert.deepEqual(
@@ -652,15 +690,22 @@ test.each(['poll', 'initially aborted'])(
     assert.equal(Object.hasOwn(response.details.waitPreview[1], 'prompt'), false);
     assert.deepEqual(
       artifacts.prompts,
-      [['openSync', join(pending.dir, 'prompt.txt')]],
-      'One bounded-reader open for the duplicated pending run, none for the terminal run',
+      [
+        ['lstatSync', join(pending.dir, 'prompt.txt')],
+        ['openSync', join(pending.dir, 'prompt.txt')],
+        ['lstatSync', join(finished.dir, 'prompt.txt')],
+      ],
+      'One no-follow metadata check per run, one bounded content open only for the pending run',
     );
+    assertLogLinks(renderRaw(response, ids, true, false), [pending, finished, pending], {
+      complete: true,
+    });
     assert.match(render(response, ids, true, false), /Working/);
   },
 );
 
 test.each(['completed', 'malformed ID', 'missing run', 'corrupt state'])(
-  '%s wait publishes nothing and never accesses prompt artifacts',
+  '%s wait publishes nothing and checks prompt metadata only after validation',
   async (kind) => {
     const saved = seed('Never read this prompt', kind === 'completed' ? 'completed' : 'starting');
     if (kind === 'corrupt state') writeFileSync(join(saved.dir, 'status.json'), '{');
@@ -671,14 +716,72 @@ test.each(['completed', 'malformed ID', 'missing run', 'corrupt state'])(
     ]);
     const response = await execution;
     assert.deepEqual(updates, []);
-    assert.deepEqual(artifacts.prompts, []);
+    assert.deepEqual(
+      artifacts.prompts,
+      kind === 'completed' ? [['lstatSync', join(saved.dir, 'prompt.txt')]] : [],
+      'Invalid requests never access prompts; valid completed waits only check metadata',
+    );
+    assert.deepEqual(artifacts.opened, []);
+    assert.deepEqual(artifacts.reads, []);
     if (['malformed ID', 'missing run', 'corrupt state'].includes(kind)) {
       assert.equal(response.isError, true);
     } else {
       const output = decode(response);
       assert.equal(output.timedOut, kind !== 'completed');
       assert.equal(output.runs[0].status, kind === 'completed' ? 'completed' : 'starting');
+      assertLogLinks(renderRaw(response, [saved.runId], true, false), [saved], { complete: true });
+      assert.doesNotMatch(render(response, [saved.runId], true, false), /Never read this prompt/);
     }
+  },
+);
+
+test.each(['regular', 'missing', 'directory', 'fifo', 'symlink', 'metadata failure'])(
+  'settled waits discover %s prompt metadata once without reading contents',
+  async (kind) => {
+    const saved = seed(undefined, 'completed');
+    const path = join(saved.dir, 'prompt.txt');
+    if (kind === 'directory') mkdirSync(path);
+    else if (kind === 'fifo') execFileSync('/usr/bin/mkfifo', [path]);
+    else if (kind === 'symlink') {
+      const target = join(saved.dir, 'target');
+      writeFileSync(target, 'SECRET_PROMPT_BODY');
+      symlinkSync(target, path);
+    } else if (kind !== 'missing') writeFileSync(path, 'SECRET_PROMPT_BODY');
+    saved.promptPath = kind === 'regular' ? path : undefined;
+    const artifacts = trackArtifacts({
+      failingOperation: kind === 'metadata failure' ? 'lstatSync' : undefined,
+      failingPath: path,
+    });
+    const response = await tool.execute(
+      'settled-files',
+      { action: 'wait', runIds: [saved.runId, saved.runId] },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(decode(response).timedOut, false);
+    assert.deepEqual(
+      artifacts.prompts,
+      [['lstatSync', path]],
+      'One check, including duplicate and failed checks',
+    );
+    assert.deepEqual(artifacts.opened, [], 'Metadata discovery never opens prompt contents');
+    assert.deepEqual(artifacts.reads, []);
+    assert.ok(response.details.waitPreview.every((row) => row.promptPath === saved.promptPath));
+    assertLogLinks(renderRaw(response, [saved.runId, saved.runId], true, false), [saved, saved], {
+      complete: true,
+    });
+    assert.doesNotMatch(
+      render(response, [saved.runId, saved.runId], true, false),
+      /SECRET_PROMPT_BODY/,
+    );
+    const accesses = artifacts.accesses.length;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(
+      artifacts.accesses.length,
+      accesses,
+      'No artifact work continues after settlement',
+    );
   },
 );
 
@@ -695,13 +798,13 @@ test('invalid optional terminal timestamps do not break preview publication or f
     [response, false],
   ]) {
     const card = render(value, ids, true, partial);
-    assert.match(card, /✓\s+\S+\s+--:--\s+stdout\s+stderr/);
+    assert.match(card, /✓\s+\S+\s+--:--\s+prompt\s+stdout\s+stderr/);
     assert.doesNotMatch(card, /NaN|NEVER_SHOW_PROMPT/);
   }
 });
 
 test.each(['timeout', 'poll', 'initially aborted'])(
-  '%s wait without an update consumer skips optional enrichment',
+  '%s wait without an update consumer discovers files without reading prompt contents',
   async (kind) => {
     const saved = seed('Never read this prompt');
     const artifacts = trackArtifacts();
@@ -713,7 +816,10 @@ test.each(['timeout', 'poll', 'initially aborted'])(
       ctx,
     );
     assert.equal(decode(response).timedOut, true);
-    assert.deepEqual(artifacts.prompts, []);
+    assert.deepEqual(artifacts.prompts, [['lstatSync', join(saved.dir, 'prompt.txt')]]);
+    assert.equal(response.details.waitPreview[0].promptPath, saved.promptPath);
+    assertLogLinks(renderRaw(response, [saved.runId], true, false), [saved], { complete: true });
+    assert.doesNotMatch(render(response, [saved.runId], true, false), /Never read this prompt/);
     assert.deepEqual(artifacts.opened, []);
     assert.deepEqual(artifacts.reads, []);
   },

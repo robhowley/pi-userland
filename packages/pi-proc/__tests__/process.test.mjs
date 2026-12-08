@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { stripVTControlCharacters } from 'node:util';
 import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
@@ -203,11 +204,290 @@ test('relative PI_PROC_HOME supports a different child cwd and later run access'
   assert.equal(waited.runs[0].logPath, result.logPath);
 });
 
+test.each(['TASK', 'LARGE_FAIL'])(
+  'real sync %s retains JSON diagnostics and adds display-only log paths',
+  async (prompt) => {
+    const args = { action: 'run', prompt };
+    const response = await execute(args);
+    const completed = decode(response);
+    const failed = prompt === 'LARGE_FAIL';
+    const logs = {
+      stdout: join(runs, completed.runId, 'stdout.log'),
+      stderr: join(runs, completed.runId, 'stderr.log'),
+    };
+    assert.equal(completed.status, failed ? 'failed' : 'completed');
+    assert.equal(completed.exitCode, failed ? 31 : 0);
+    const waited = await call({ action: 'wait', runIds: [completed.runId] });
+    assert.equal(
+      response.content[0].text,
+      JSON.stringify({ action: 'run', ...waited.runs[0] }),
+      'Sync model JSON keeps the original wait result shape and key order',
+    );
+    assert.equal(completed.mode, undefined);
+    assert.deepEqual(response.details, {
+      promptPath: join(runs, completed.runId, 'prompt.txt'),
+      logs,
+    });
+    assert.equal(readFileSync(response.details.promptPath, 'utf8'), args.prompt);
+    const render = (value, expanded) =>
+      tool
+        .renderResult(
+          value,
+          { expanded, isPartial: false },
+          { fg: (_color, text) => text },
+          { args, isError: false },
+        )
+        .render(120)
+        .join('\n');
+    assert.equal(render(response, false), render({ ...response, details: undefined }, false));
+    const expanded = render(response, true);
+    const text = stripVTControlCharacters(expanded);
+    assert.ok(text.indexOf('Files:') < text.indexOf('Output:'));
+    assert.ok(text.includes(`  Exit code: ${completed.exitCode}`));
+    for (const [label, path] of Object.entries({ prompt: response.details.promptPath, ...logs })) {
+      assert.ok(existsSync(path));
+      assert.ok(expanded.includes(pathToFileURL(path).href));
+      assert.ok(expanded.includes(`\x1b[4m${label}\x1b[24m`));
+    }
+    if (failed) {
+      assert.match(text, /✕ Failed · exit 31/);
+      assert.match(text, /OUT_END/);
+      assert.match(text, /Error:/);
+      assert.match(text, /ERR_END/);
+      assert.ok(completed.error.includes('ERR_END'));
+    } else {
+      assert.match(text, /✓ Completed/);
+      assert.match(text, /TASK/);
+    }
+  },
+);
+
+test.each(['complete', 'abort', 'throw'])(
+  'real sync publishes one display-only running snapshot before %s',
+  async (outcome) => {
+    const release = gate();
+    const args = { action: 'run', prompt: `GATE:${release}` };
+    const controller = new AbortController();
+    const updates = [];
+    const order = [];
+    let response;
+    try {
+      response = await tool.execute(
+        'preview',
+        args,
+        controller.signal,
+        (update) => {
+          updates.push(update);
+          order.push('preview');
+          if (outcome === 'abort') controller.abort();
+          else writeFileSync(release, 'release');
+          if (outcome === 'throw') throw new Error('UI failed');
+        },
+        ctx,
+      );
+      order.push('result');
+      if (outcome === 'abort') {
+        assert.equal(existsSync(release), false, 'Process gate remains closed after cancellation');
+        assert.equal(decode(response).status, 'running');
+      }
+    } finally {
+      writeFileSync(release, 'release');
+    }
+    assert.deepEqual(order, ['preview', 'result']);
+    assert.equal(updates.length, 1);
+    const [preview] = updates;
+    assert.deepEqual(preview.content, []);
+    const completed = decode(response);
+    const { runId, sessionId } = completed;
+    const logs = {
+      stdout: join(runs, runId, 'stdout.log'),
+      stderr: join(runs, runId, 'stderr.log'),
+    };
+    assert.deepEqual(preview.details, {
+      runningPreview: { runId, sessionId, status: 'running' },
+      promptPath: join(runs, runId, 'prompt.txt'),
+      logs,
+    });
+    const render = (expanded, value = preview, isPartial = true) =>
+      tool
+        .renderResult(
+          value,
+          { expanded, isPartial },
+          { fg: (_color, text) => text },
+          { args, isError: false, executionStarted: true },
+        )
+        .render(120)
+        .join('\n');
+    assert.equal(render(false), '');
+    const raw = render(true);
+    assert.equal(
+      stripVTControlCharacters(raw)
+        .split('\n')
+        .map((line) => line.trimEnd())
+        .join('\n'),
+      `  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running\n  Files:   prompt  stdout  stderr`,
+    );
+    for (const [label, path] of Object.entries({ prompt: response.details.promptPath, ...logs })) {
+      assert.ok(raw.includes(pathToFileURL(path).href));
+      assert.ok(raw.includes(`\x1b[4m${label}\x1b[24m`));
+    }
+    if (outcome === 'abort') {
+      const final = render(true, response, false);
+      const text = stripVTControlCharacters(final);
+      assert.match(text, /^Still running · /);
+      assert.match(text, /Status:\s+running/);
+      assert.doesNotMatch(text, /Completed|Failed|Exit code:|Status:\s+(?:completed|failed)/);
+      const links = [
+        ...final.matchAll(
+          /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(prompt|stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g,
+        ),
+      ];
+      assert.deepEqual(
+        links.map(([, url, label]) => [label, url]),
+        Object.entries({ prompt: response.details.promptPath, ...logs }).map(([label, path]) => [
+          label,
+          pathToFileURL(path).href,
+        ]),
+      );
+      assert.equal(
+        render(false, response, false).trimEnd(),
+        `Still running · ${runId.slice(0, 8)}`,
+      );
+    }
+    assert.equal(completed.status, outcome === 'abort' ? 'running' : 'completed');
+    assert.equal(completed.mode, undefined);
+    assert.deepEqual(response.details, {
+      promptPath: join(runs, completed.runId, 'prompt.txt'),
+      logs,
+    });
+    assert.equal(readFileSync(response.details.promptPath, 'utf8'), args.prompt);
+    assert.equal(notifications.length, 0);
+    const final = await call({ action: 'wait', runIds: [runId] });
+    assert.equal(final.runs[0].status, 'completed');
+  },
+);
+
+test('real wait snapshots link the exact written prompt without adding model fields', async () => {
+  const release = gate();
+  const prompt = `GATE:${release}`;
+  const launchedResponse = await execute({ action: 'run', mode: 'async', prompt });
+  const launched = decode(launchedResponse);
+  const promptPath = join(runs, launched.runId, 'prompt.txt');
+  const updates = [];
+  let response;
+  try {
+    response = await tool.execute(
+      'wait-links',
+      { action: 'wait', runIds: [launched.runId] },
+      new AbortController().signal,
+      (update) => {
+        updates.push(update);
+        writeFileSync(release, 'release');
+      },
+      ctx,
+    );
+  } finally {
+    writeFileSync(release, 'release');
+  }
+  assert.ok(updates.length > 0);
+  assert.ok(updates.every((update) => update.content.length === 0));
+  for (const update of updates) {
+    assert.equal(update.details.waitPreview[0].promptPath, promptPath);
+    assert.equal(readFileSync(update.details.waitPreview[0].promptPath, 'utf8'), prompt);
+  }
+  const [row] = response.details.waitPreview;
+  assert.equal(row.promptPath, promptPath);
+  assert.equal(readFileSync(row.promptPath, 'utf8'), prompt);
+  const output = decode(response);
+  assert.equal(output.runs[0].status, 'completed');
+  assert.equal(
+    response.content[0].text,
+    JSON.stringify(await call({ action: 'wait', runIds: [launched.runId], timeoutMs: 0 })),
+  );
+  assert.ok(!response.content[0].text.includes('promptPath'));
+  for (const snapshot of [updates[0], response]) {
+    const raw = tool
+      .renderResult(
+        snapshot,
+        { expanded: true, isPartial: snapshot !== response },
+        { fg: (_color, text) => text },
+        { args: { action: 'wait' } },
+      )
+      .render(120)
+      .join('\n');
+    assert.ok(raw.includes(pathToFileURL(promptPath).href));
+    assert.match(stripVTControlCharacters(raw), /prompt  stdout  stderr/);
+  }
+});
+
+test('wait without a written prompt keeps log metadata but invents no prompt link', async () => {
+  const { runId } = syntheticRun();
+  const response = await execute({ action: 'wait', runIds: [runId], timeoutMs: 0 });
+  const [row] = response.details.waitPreview;
+  assert.equal(row.promptPath, undefined);
+  assert.equal(existsSync(join(runs, runId, 'prompt.txt')), false);
+  const raw = tool
+    .renderResult(
+      response,
+      { expanded: true, isPartial: false },
+      { fg: (_color, text) => text },
+      { args: { action: 'wait' } },
+    )
+    .render(120)
+    .join('\n');
+  assert.ok(!raw.includes('\x1b[4mprompt'));
+  assert.ok(raw.includes(pathToFileURL(join(runs, runId, 'stdout.log')).href));
+});
+
 test('real async exits persist and notify without wait, including failure diagnostics', async () => {
   for (const prompt of ['TASK', 'LARGE_FAIL']) {
     const before = notifications.length;
-    const launched = await run({ mode: 'async', prompt });
-    assert.equal(launched.status, 'running');
+    const args = { action: 'run', mode: 'async', prompt };
+    const response = await execute(args);
+    const launched = decode(response);
+    assert.deepEqual(launched, {
+      action: 'run',
+      runId: launched.runId,
+      sessionId: launched.sessionId,
+      status: 'running',
+      mode: 'async',
+    });
+    assert.equal(response.content[0].text, JSON.stringify(launched));
+    const logs = {
+      stdout: join(runs, launched.runId, 'stdout.log'),
+      stderr: join(runs, launched.runId, 'stderr.log'),
+    };
+    assert.deepEqual(response.details, {
+      promptPath: join(runs, launched.runId, 'prompt.txt'),
+      logs,
+    });
+    assert.equal(readFileSync(response.details.promptPath, 'utf8'), args.prompt);
+    const render = (expanded) =>
+      tool
+        .renderResult(
+          response,
+          { expanded, isPartial: false },
+          { fg: (_color, text) => text },
+          {
+            args,
+            isError: false,
+          },
+        )
+        .render(120)
+        .join('\n');
+    const expanded = render(true);
+    assert.equal(
+      stripVTControlCharacters(expanded)
+        .split('\n')
+        .map((line) => line.trimEnd())
+        .join('\n'),
+      `↗ Launched · ${launched.runId.slice(0, 8)}\n  Run:     ${launched.runId}\n  Session: ${launched.sessionId}\n  Status:  running\n  Files:   prompt  stdout  stderr`,
+    );
+    for (const [label, path] of Object.entries({ prompt: response.details.promptPath, ...logs })) {
+      assert.ok(expanded.includes(pathToFileURL(path).href));
+      assert.ok(expanded.includes(`\x1b[4m${label}\x1b[24m`));
+    }
+    assert.equal(render(false), `↗ Launched · ${launched.runId.slice(0, 8)}`);
     assert.equal(notifications.length, before);
     const deadline = Date.now() + 3000;
     while (notifications.length === before && Date.now() < deadline) await pause();
