@@ -672,7 +672,8 @@ export default function remembrancer(pi: ExtensionAPI) {
       try {
         // Abandon unfinished manual coverage; the worker never inherits that lock.
         release();
-        const source = ctx.mode === 'tui' ? currentSource(ctx) : undefined;
+        const source =
+          ctx.mode === 'tui' && event.reason !== 'reload' ? currentSource(ctx) : undefined;
         if (source) {
           phase = 'admission-configuration';
           const config = loadRemembrancerConfig(ctx.cwd, ctx.isProjectTrusted());
