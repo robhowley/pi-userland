@@ -1,0 +1,17 @@
+test_separator (test_separator.Cases.test_separator) ... FAIL
+
+======================================================================
+FAIL: test_separator (test_separator.Cases.test_separator)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/project/test_separator.py", line 4, in test_separator
+    self.fail("before\n" + "=" * 70 + "\nafter separator")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: before
+======================================================================
+after separator
+
+----------------------------------------------------------------------
+Ran 1 test in 0.001s
+
+FAILED (failures=1)

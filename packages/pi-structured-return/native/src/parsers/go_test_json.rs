@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader};
 
 #[derive(Default)]
 struct TestState {
+    output: String,
     assertion: Option<(String, u64, String)>,
     panic: Option<String>,
     frame: Option<(String, u64)>,
@@ -18,6 +19,7 @@ struct TestState {
 
 #[derive(Default)]
 struct PackageState {
+    output: String,
     test_failed: bool,
     terminal_failed: bool,
     build_failed: bool,
@@ -26,16 +28,8 @@ struct PackageState {
     diagnostic: Option<String>,
 }
 
-fn compact(line: &str) -> String {
-    let mut chars = line.chars();
-    let mut text: String = chars.by_ref().take(500).collect();
-    if chars.next().is_some() {
-        text.push('…');
-    }
-    text
-}
-
 fn observe_package(state: &mut PackageState, output: &str) {
+    state.output.push_str(output);
     for line in output
         .lines()
         .map(str::trim)
@@ -43,7 +37,7 @@ fn observe_package(state: &mut PackageState, output: &str) {
     {
         if line.starts_with("panic:") || line.starts_with("fatal error:") {
             if state.panic.is_none() {
-                state.panic = Some(compact(line));
+                state.panic = Some(line.to_owned());
             }
         } else if line.contains("[build failed]") {
             state.build_failed = true;
@@ -57,7 +51,7 @@ fn observe_package(state: &mut PackageState, output: &str) {
             && !line.starts_with("?\t")
             && !line.starts_with("=== ")
         {
-            state.diagnostic = Some(compact(line));
+            state.diagnostic = Some(line.to_owned());
         }
     }
 }
@@ -78,29 +72,21 @@ struct GoEvent<'a> {
     failed_build: Cow<'a, str>,
 }
 
-fn observe(
-    state: &mut TestState,
-    test: &str,
-    output: &str,
-    assertion: &Regex,
-    frame: &Regex,
-    suffix: &Regex,
-) {
-    // The first source-prefixed diagnostic wins over a panic, including t.Log output.
-    if state.assertion.is_some() {
-        return;
-    }
-    if let Some(m) = assertion.captures(output) {
-        state.assertion = Some((
-            m[1].to_owned(),
-            m[2].parse().unwrap_or(0),
-            m[3].trim().to_owned(),
-        ));
-        return;
+fn observe(state: &mut TestState, test: &str, output: &str, assertion: &Regex, frame: &Regex) {
+    // Keep all output, even when an earlier t.Log supplied the primary location.
+    state.output.push_str(output);
+    if state.assertion.is_none() {
+        if let Some(m) = assertion.captures(output) {
+            state.assertion = Some((
+                m[1].to_owned(),
+                m[2].parse().unwrap_or(0),
+                m[3].trim().to_owned(),
+            ));
+        }
     }
     if state.panic.is_none() {
         if let Some(message) = output.trim().strip_prefix("panic:") {
-            state.panic = Some(suffix.replace(message.trim_start(), "").trim().to_owned());
+            state.panic = Some(message.trim_start().to_owned());
         }
     }
     if state.frame.is_none() && state.previous_was_frame {
@@ -150,9 +136,8 @@ fn records(
 }
 
 pub fn parse(ctx: &Context) -> Result<Value, String> {
-    let assertion = Regex::new(r"^\s+(\S+\.go):([0-9]+):\s+(.+)").unwrap();
+    let assertion = Regex::new(r"(?m)^[ \t]+([^\r\n]+\.go):([0-9]+):[ \t]*(.*)").unwrap();
     let frame = Regex::new(r"\t([^\t]+\.go):([0-9]+)").unwrap();
-    let suffix = Regex::new(r"\s*\[.*\]$").unwrap();
     let mut reader = BufReader::with_capacity(
         64 * 1024,
         File::open(&ctx.stdout_path).map_err(|e| e.to_string())?,
@@ -162,7 +147,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut states: HashMap<String, HashMap<String, TestState>> = HashMap::new();
     let mut failed_names = Vec::new();
     let mut packages: HashMap<String, PackageState> = HashMap::new();
-    let mut build_output: HashMap<String, Vec<String>> = HashMap::new();
+    let mut build_output: HashMap<String, String> = HashMap::new();
     let mut failed_packages = Vec::new();
     let mut passed = 0;
     let has_content = records(&mut reader, |line| {
@@ -183,14 +168,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             let diagnostics = build_output
                 .entry(event.import_path.into_owned())
                 .or_default();
-            diagnostics.extend(
-                event
-                    .output
-                    .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty() && !line.starts_with("# "))
-                    .map(compact),
-            );
+            diagnostics.push_str(&event.output);
             return Ok(());
         }
         let package = event.package.as_ref();
@@ -223,7 +201,11 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         }
         match event.action.as_ref() {
             "run" => *by_package.get_mut(package).unwrap() = TestState::default(),
-            "pass" => passed += 1,
+            "pass" => {
+                passed += 1;
+                // Passing output is not needed after its terminal event.
+                *by_package.get_mut(package).unwrap() = TestState::default();
+            }
             "fail" => {
                 packages.entry(package.to_owned()).or_default().test_failed = true;
                 let snapshot = std::mem::take(by_package.get_mut(package).unwrap());
@@ -240,7 +222,6 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                     &event.output,
                     &assertion,
                     &frame,
-                    &suffix,
                 );
             }
             _ => {}
@@ -267,6 +248,12 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             test.clone()
         };
         failure.insert("id".to_owned(), json!(id));
+        failure.insert("testName".to_owned(), json!(test));
+        failure.insert("testId".to_owned(), json!(test));
+        failure.insert(
+            "details".to_owned(),
+            json!(format!("package: {package}\n{}", state.output)),
+        );
         if let Some((file, line, message)) = state.assertion.as_ref() {
             failure.insert(
                 "file".to_owned(),
@@ -306,11 +293,18 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             .failed_build
             .as_ref()
             .and_then(|import| build_output.get(import))
-            .filter(|lines| !lines.is_empty())
-            .map(|lines| lines.join("\n"));
+            .filter(|output| !output.is_empty());
+        let build_summary = build_diagnostic.map(|output| {
+            output
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with("# "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
         let diagnostic = state.panic.as_deref().unwrap_or_else(|| {
             if state.build_failed {
-                build_diagnostic.as_deref().unwrap_or("build failed")
+                build_summary.as_deref().unwrap_or("build failed")
             } else {
                 state.diagnostic.as_deref().unwrap_or("package failed")
             }
@@ -318,6 +312,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         failures.push(json!({
             "id": format!("package::{label}"),
             "message": format!("{label}: {diagnostic}"),
+            "details": format!("package: {package}\n{}{}", state.output, build_diagnostic.map(String::as_str).unwrap_or("")),
         }));
     }
     let failed = failed_names.len();

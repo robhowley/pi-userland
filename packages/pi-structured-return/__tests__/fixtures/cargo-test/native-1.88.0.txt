@@ -1,0 +1,28 @@
+   Compiling evidence103a v0.1.0 (/project)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.51s
+     Running unittests src/lib.rs (/private/var/folders/lq/vl_wg6_50zl2fhwyqt5yx2mm0000gn/T/sr-pr-stack.lm1YuNMr/worktree-103a/packages/pi-structured-return/native/target/103a/cargo-target/debug/deps/evidence103a-c5ffb57efe81ef65)
+
+running 2 tests
+test ignored_case ... ignored, requires service
+test multiline_values ... FAILED
+
+failures:
+
+---- multiline_values stdout ----
+before assertion
+  context
+
+thread 'multiline_values' panicked at src/lib.rs:4:5:
+assertion `left == right` failed: custom
+  detail
+  left: ["left\nline2", "extra-left"]
+ right: ["right\nline2", "extra-right"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    multiline_values
+
+test result: FAILED. 0 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

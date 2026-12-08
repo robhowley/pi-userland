@@ -83,13 +83,54 @@ describe("rspec-json parser", () => {
     expect(result.failures).toHaveLength(0);
   });
 
-  it("failure message → expected/got pair joined, stops at blank line", async () => {
+  it("failure message retains whitespace and later paragraphs", async () => {
     const stdout = report(
       [failing("Foo blows up", "./spec/foo_spec.rb", 10, "\nexpected: 2\n     got: 1\n\n(compared using ==)\n")],
       1
     );
     const result = await parser.parse(makeCtx(stdout));
-    expect(result.failures![0].message).toBe("expected: 2 / got: 1");
+    expect(result.failures![0].message).toBe("\nexpected: 2\n     got: 1\n\n(compared using ==)\n");
+  });
+
+  it("retains every changed value, exception type, exact ID and separate origin", async () => {
+    // Synthetic RSpec JSON schema fixture. No local RSpec producer is installed.
+    const message = "expected nested values\n\nDiff:\n@@ -1,2 +1,2 @@\n- first: old\n- second: left\n+ first: new\n+ second: right\n";
+    const backtrace = [
+      "./lib/check.rb:12:in 'check'",
+      "./spec/detail_spec.rb:8:in 'block (2 levels) in <top (required)>'",
+    ];
+    const first = {
+      id: "./spec/detail_spec.rb[1:2]",
+      full_description: "values [x,y] differ",
+      status: "failed",
+      file_path: "./spec/detail_spec.rb",
+      line_number: 3,
+      exception: { class: "Custom::Mismatch", message, backtrace },
+    };
+    const result = await parser.parse(makeCtx(report([
+      first,
+      { ...first, id: "./spec/detail_spec.rb[1:3]", exception: { class: "TypeError", message: "outer\n  detail", backtrace: [] } },
+    ], 2)));
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0]).toEqual({
+      id: first.id,
+      testId: first.id,
+      testName: first.full_description,
+      file: "spec/detail_spec.rb",
+      line: 3,
+      message,
+      rule: "Custom::Mismatch",
+      problemKind: "failure",
+      origin: { file: "lib/check.rb", line: 12 },
+      details: backtrace.join("\n"),
+    });
+    expect(result.failures![1]).toMatchObject({
+      testId: "./spec/detail_spec.rb[1:3]",
+      rule: "TypeError",
+      message: "outer\n  detail",
+      details: "",
+    });
+    expect(result.failures![1].origin).toBeUndefined();
   });
 
   it("file_path with ./ prefix → stripped in relative path output", async () => {

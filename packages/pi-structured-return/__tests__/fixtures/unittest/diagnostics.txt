@@ -1,0 +1,27 @@
+test_identity (test_native.NativeEvidence.test_identity) ... FAIL
+test_type_and_multiline (test_native.NativeEvidence.test_type_and_multiline) ... ERROR
+
+======================================================================
+ERROR: test_type_and_multiline (test_native.NativeEvidence.test_type_and_multiline)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/project/test_native.py", line 6, in test_type_and_multiline
+    raise TypeError('outer\n  detail')
+TypeError: outer
+  detail
+
+======================================================================
+FAIL: test_identity (test_native.NativeEvidence.test_identity)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/project/test_native.py", line 4, in test_identity
+    self.assertEqual({'nested': {'actual': 'left'}}, {'nested': {'expected': 'right'}})
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: {'nested': {'actual': 'left'}} != {'nested': {'expected': 'right'}}
+- {'nested': {'actual': 'left'}}
++ {'nested': {'expected': 'right'}}
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (failures=1, errors=1)

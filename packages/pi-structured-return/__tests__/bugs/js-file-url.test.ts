@@ -38,9 +38,13 @@ describe('SR-011 decodes local JavaScript file URLs before relativizing paths', 
       failures: [{ id: 'fails', file: `file:/project/${filename}`, line: 5, message: 'bad' }],
     };
     expect(JSON.parse(JSON.stringify(await legacyMocha.parse(ctx)))).toEqual(prior);
-    expect(await nativeParse('mocha-json', ctx)).toEqual({
-      ...prior, failures: [{ id: 'fails', file: decodeURIComponent(filename), line: 5, message: 'bad' }],
+    const parsed = await nativeParse('mocha-json', ctx);
+    expect(parsed).toMatchObject({
+      ...prior, failures: [{ id: 'fails', testId: 'fails', file: filename,
+        origin: { file: decodeURIComponent(filename), line: 5 }, message: 'bad' }],
     });
+    expect(parsed.failures![0].line).toBe(filename === decodeURIComponent(filename) ? 5 : undefined);
+    expect(JSON.parse(parsed.failures![0].details!)).toEqual(JSON.parse(fs.readFileSync(ctx.stdoutPath, 'utf8')).failures[0].err);
   });
 
   it('AVA uses the same file URL stack handling', async () => {
@@ -56,8 +60,9 @@ describe('SR-011 decodes local JavaScript file URLs before relativizing paths', 
       failures: [{ id: 'fails', file: 'file:/project/foo.mjs', line: 5, message: 'bad' }],
     };
     expect(await legacyAva.parse(ctx)).toEqual(prior);
-    expect(await nativeParse('ava-text', ctx)).toEqual({
-      ...prior, failures: [{ id: 'fails', file: 'foo.mjs', line: 5, message: 'bad' }],
+    expect(await nativeParse('ava-text', ctx)).toMatchObject({
+      ...prior, failures: [{ id: 'fails', file: 'foo.mjs', line: 5,
+        message: "Error thrown in test:\n    message: 'bad',\n    at Context.<anonymous> (file:///project/foo.mjs:5:3)" }],
     });
   });
 
@@ -71,8 +76,8 @@ describe('SR-011 decodes local JavaScript file URLs before relativizing paths', 
       failures: [{ id: 'fails', file: 'file:/localhost/project/foo.mjs', line: 5, message: 'bad' }],
     };
     expect(JSON.parse(JSON.stringify(await legacyMocha.parse(ctx)))).toEqual(prior);
-    expect(await nativeParse('mocha-json', ctx)).toEqual({
-      ...prior, failures: [{ id: 'fails', file: 'foo.mjs', line: 5, message: 'bad' }],
+    expect(await nativeParse('mocha-json', ctx)).toMatchObject({
+      ...prior, failures: [{ id: 'fails', file: 'foo.mjs', line: 5, origin: { file: 'foo.mjs', line: 5 }, message: 'bad' }],
     });
   });
 
@@ -90,8 +95,8 @@ describe('SR-011 decodes local JavaScript file URLs before relativizing paths', 
       failures: [{ id: 'fails', file: 'file:/remote.example/project/foo.mjs', line: 5, message: 'bad' }],
     };
     expect(JSON.parse(JSON.stringify(await legacyMocha.parse(ctx)))).toEqual(prior);
-    expect(await nativeParse('mocha-json', ctx)).toEqual({
-      ...prior, failures: [{ id: 'fails', file: 'local.mjs', line: 8, message: 'bad' }],
+    expect(await nativeParse('mocha-json', ctx)).toMatchObject({
+      ...prior, failures: [{ id: 'fails', file: 'local.mjs', line: 8, origin: { file: 'local.mjs', line: 8 }, message: 'bad' }],
     });
   });
 });

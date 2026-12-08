@@ -23,6 +23,51 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("node-test-text parser", () => {
+  // Node v24.22.3: node --test --test-reporter=spec. Paths normalized to /project.
+  it("retains the real spec reporter's complete object diff and nested exception", async () => {
+    const output = fs.readFileSync(new URL("../fixtures/node-test-text/native-24.22.3.txt", import.meta.url), "utf8");
+    const result = await parser.parse(makeCtx(output));
+    expect(result.summary).toBe("2 failed");
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0]).toMatchObject({ testName: "identity [x,y], nested diff", line: 3, column: 1, rule: "ERR_ASSERTION" });
+    expect(result.failures![0].details).toContain("operator: 'deepStrictEqual'");
+    expect(result.failures![0].details).toContain("expected: { nested: { expected: 'right' } }");
+    expect(result.failures![1].details).toContain("cause: RangeError [Error]: inner");
+    expect(result.failures![1].message).toContain("TypeError [Error]: outer\n    detail");
+    expect(result.failures![0].origin).toEqual({ file: "failures.test.cjs", line: 3 });
+  });
+
+  it("retains names, columns, full diff, operand metadata and nested causes", async () => {
+    const first = [
+      "  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:",
+      "  + actual - expected", "    {", "  +   first: 'left',", "  -   first: 'right',",
+      "  +   second: null", "  -   second: false", "    }",
+      "      at TestContext.<anonymous> (/project/test.cjs:4:50) {",
+      "    actual: { first: 'left', second: null },",
+      "    expected: { first: 'right', second: false },", "    operator: 'deepStrictEqual'", "  }",
+    ].join("\n");
+    const second = [
+      "  TypeError [Error]: outer", "    detail",
+      "      at TestContext.<anonymous> (/project/test.cjs:8:49) {",
+      "    cause: RangeError [Error]: inner", "        at inner (/project/helper.cjs:2:7)", "  }",
+    ].join("\n");
+    const output = "ℹ pass 0\nℹ fail 2\n\n✖ failing tests:\n\n" +
+      "test at /project/test.cjs:3:1\n✖ identity (x,y), diff (1ms)\n" + first + "\n\n" +
+      "test at /project/test.cjs:7:2\n✖ identity [x,y], throws (2ms)\n" + second;
+    const result = await parser.parse(makeCtx(output));
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0]).toMatchObject({
+      testName: "identity (x,y), diff", file: "test.cjs", line: 3, column: 1,
+      rule: "ERR_ASSERTION", details: first,
+    });
+    expect(result.failures![1]).toMatchObject({
+      testName: "identity [x,y], throws", file: "test.cjs", line: 7, column: 2,
+      rule: "TypeError", details: second,
+    });
+    expect(result.failures![0].message).toContain("-   second: false");
+    expect(result.failures![1].details).toContain("RangeError [Error]: inner");
+  });
+
   it("mixed pass/fail → correct summary, file:line, and assertion messages", async () => {
     const cwd = "/project";
     const stdout = `▶ math
@@ -65,7 +110,7 @@ test at /project/src/test_math.mjs:13:3
     expect(result.failures![0].line).toBe(9);
     expect(result.failures![0].message).toContain("12 !== 99");
     expect(result.failures![1].message).toContain("assert.ok(isFinite(result))");
-    // No stack traces in output
+    // The primary message excludes frames; details retain the complete block.
     expect(result.failures![0].message).not.toContain("at Test");
   });
 
