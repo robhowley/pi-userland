@@ -1,6 +1,6 @@
 use super::json_support::{num_string, num_value, number_text, optional_string};
-use super::xml_support::parse_xml;
-use crate::common::{read_file, relative, result, Context};
+use super::xml_support::read_report;
+use crate::common::{relative, result, Context};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::{path::Path, sync::LazyLock};
@@ -33,22 +33,33 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         ctx.artifact_paths.iter().map(String::as_str).collect()
     };
     let mut failures = Vec::new();
-    let mut invalid_report = false;
+    let mut issues = Vec::new();
     let (mut errors, mut warnings, mut info) = (0, 0, 0);
     for source in sources {
-        let doc = match read_file(source).and_then(|xml| parse_xml(&xml)) {
-            Ok(doc) => doc,
-            Err(_) => {
-                invalid_report = true;
+        let (doc, error) = match read_report(source) {
+            Ok(report) => report,
+            Err(error) => {
+                issues.push(error);
                 continue;
             }
         };
-        let Some(report) = doc.child("checkstyle") else {
-            invalid_report = true;
-            continue;
+        if let Some(error) = error {
+            issues.push(error);
+        }
+        let report = match doc.child("checkstyle") {
+            Some(report) if doc.children.len() == 1 && doc.text.trim().is_empty() => report,
+            _ => {
+                issues.push(format!(
+                    "wrong-format checkstyle report {source:?}: expected checkstyle root"
+                ));
+                continue;
+            }
         };
         for file in report.children_named("file") {
             let Some(name) = file.attr("name").filter(|s| !s.is_empty()) else {
+                issues.push(format!(
+                    "partial checkstyle report {source:?}: file without name"
+                ));
                 continue;
             };
             let file_name = if Path::new(name).is_absolute() {
@@ -104,11 +115,14 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             }
         }
     }
-    if invalid_report {
+    if !issues.is_empty() {
         return Ok(result(
             "checkstyle",
             "error",
-            "failed to parse checkstyle XML output",
+            format!(
+                "failed to parse checkstyle XML output (partial results); {}",
+                issues.join("; ")
+            ),
             failures,
             ctx,
         ));

@@ -239,14 +239,22 @@ fn run_command(request: &RunRequest) -> Result<Value, String> {
     .map_err(|e| e.to_string())?;
     combined.flush().map_err(|e| e.to_string())?;
     let cancelled = cancel_started.is_some();
-    let exit_code = if cancelled {
-        130
-    } else {
-        exit.and_then(|s| s.code()).unwrap_or(1)
+    let exit = exit.ok_or("command exit status unavailable")?;
+    #[cfg(unix)]
+    let termination_signal = {
+        use std::os::unix::process::ExitStatusExt;
+        exit.signal()
     };
+    #[cfg(not(unix))]
+    let termination_signal: Option<i32> = None;
+    // Keep the conventional numeric code for callers, but also return the
+    // observed signal. Cancellation need not change an already observed exit.
+    let exit_code = exit
+        .code()
+        .unwrap_or_else(|| 128 + termination_signal.unwrap_or(0));
     guard.armed = false;
     Ok(
         json!({"stdoutPath":stdout_path,"stderrPath":stderr_path,"logPath":log_path,
-        "exitCode":exit_code,"cancelled":cancelled}),
+        "exitCode":exit_code,"cancelled":cancelled,"terminationSignal":termination_signal}),
     )
 }

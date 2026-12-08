@@ -172,7 +172,8 @@ it.skipIf(process.platform === 'win32')('cancels a TERM-resistant descendant aft
     signal.abort();
     const result = await running;
     expect(result.cancelled).toBe(true);
-    expect(result.exitCode).toBe(130);
+    expect(result.exitCode).toBe(0);
+    expect(result.terminationSignal).toBeNull();
     expect(fs.readFileSync(result.logPath, 'utf8')).toContain('background descendant started');
     const stopped = fs.readFileSync(heartbeat, 'utf8');
     await pause(80);

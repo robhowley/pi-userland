@@ -4,7 +4,10 @@ use quick_xml::{
     Reader,
 };
 use regex::Regex;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 // Match literal general entities, skipping comments and quoted DTD text so
 // declarations inside either cannot become entities. SYSTEM/PUBLIC and
@@ -60,6 +63,14 @@ pub struct CaseCounts {
     pub failures: usize,
     pub errors: usize,
     pub skipped: usize,
+    named_records: usize,
+    // Keep (name, classname, file), not the full passing testcase tree.
+    identities: BTreeSet<(String, String, String)>,
+}
+impl CaseCounts {
+    pub fn minimum_tests(&self) -> usize {
+        self.tests - self.named_records + self.identities.len()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -73,15 +84,29 @@ pub struct Node {
 fn append_node(parent: &mut Node, node: Node) {
     if node.name == "testcase" {
         parent.direct_cases.tests += 1;
-        if node.child("failure").is_some() {
+        let failure = node.child("failure").is_some();
+        let error = node.child("error").is_some();
+        let skipped = node.child("skipped").is_some();
+        if let Some(name) = node.attr("name").filter(|name| !name.is_empty()) {
+            let identity = (
+                name.to_owned(),
+                node.attr("classname").unwrap_or("").to_owned(),
+                node.attr("file").unwrap_or("").to_owned(),
+            );
+            parent.direct_cases.named_records += 1;
+            parent.direct_cases.identities.insert(identity);
+        }
+        if failure {
             parent.direct_cases.failures += 1;
-        } else if node.child("error").is_some() {
+        }
+        if error {
             parent.direct_cases.errors += 1;
-        } else {
-            if node.child("skipped").is_some() {
+        }
+        if !failure && !error {
+            if skipped {
                 parent.direct_cases.skipped += 1;
             }
-            // Count successful cases without retaining their attributes/tree.
+            // Retain only compact identity counts for successful cases.
             return;
         }
     }
@@ -125,46 +150,87 @@ fn start(
 }
 /// Retain structured XML nodes; unlike the legacy JSON-like tree, passing test
 /// cases are discarded as soon as their closing tag is seen.
+#[cfg(test)]
 pub fn parse_xml(source: &str) -> Result<Node, String> {
+    let (doc, error) = parse_report_xml(source);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(doc),
+    }
+}
+
+// Keep completed records on malformed/truncated reports. Open records are
+// discarded; only their containing suites/files are retained for navigation.
+fn parse_report_xml(source: &str) -> (Node, Option<String>) {
     let mut reader = Reader::from_str(source);
     let mut stack = vec![Node::default()];
     let mut entities = BTreeMap::new();
     let mut remaining = MAX_ENTITY_EXPANSION;
-    loop {
-        match reader.read_event() {
-            Ok(Event::DocType(e)) => {
-                let doctype = std::str::from_utf8(e.as_ref()).map_err(|e| e.to_string())?;
-                entities = internal_entities(doctype)?;
-            }
-            Ok(Event::Start(e)) => stack.push(start(&reader, &e, &entities, &mut remaining)?),
-            Ok(Event::Empty(e)) => {
-                let node = start(&reader, &e, &entities, &mut remaining)?;
-                append_node(stack.last_mut().unwrap(), node);
-            }
-            Ok(Event::Text(e)) => stack.last_mut().unwrap().text.push_str(
-                &e.unescape_with(|name| resolve_entity(name, &entities, &mut remaining))
-                    .map_err(|e| e.to_string())?,
-            ),
-            Ok(Event::CData(e)) => stack
-                .last_mut()
-                .unwrap()
-                .text
-                .push_str(&e.decode().map_err(|e| e.to_string())?),
-            Ok(Event::End(_)) => {
-                if stack.len() > 1 {
-                    let node = stack.pop().unwrap();
+    let parsed = (|| -> Result<(), String> {
+        loop {
+            match reader.read_event() {
+                Ok(Event::DocType(e)) => {
+                    let doctype = std::str::from_utf8(e.as_ref()).map_err(|e| e.to_string())?;
+                    entities = internal_entities(doctype)?;
+                }
+                Ok(Event::Start(e)) => stack.push(start(&reader, &e, &entities, &mut remaining)?),
+                Ok(Event::Empty(e)) => {
+                    let node = start(&reader, &e, &entities, &mut remaining)?;
                     append_node(stack.last_mut().unwrap(), node);
                 }
+                Ok(Event::Text(e)) => stack.last_mut().unwrap().text.push_str(
+                    &e.unescape_with(|name| resolve_entity(name, &entities, &mut remaining))
+                        .map_err(|e| e.to_string())?,
+                ),
+                Ok(Event::CData(e)) => stack
+                    .last_mut()
+                    .unwrap()
+                    .text
+                    .push_str(&e.decode().map_err(|e| e.to_string())?),
+                Ok(Event::End(_)) => {
+                    if stack.len() > 1 {
+                        let node = stack.pop().unwrap();
+                        append_node(stack.last_mut().unwrap(), node);
+                    }
+                }
+                Ok(Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => return Err(e.to_string()),
             }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(e) => return Err(e.to_string()),
+        }
+        if stack.len() != 1 {
+            return Err("XML ended before all elements were closed".into());
+        }
+        Ok(())
+    })();
+    while stack.len() > 1 {
+        let node = stack.pop().unwrap();
+        if matches!(
+            node.name.as_str(),
+            "testsuite" | "testsuites" | "checkstyle" | "file"
+        ) {
+            append_node(stack.last_mut().unwrap(), node);
         }
     }
-    if stack.len() != 1 {
-        return Err("XML ended before all elements were closed".into());
+    (stack.pop().unwrap(), parsed.err())
+}
+
+pub fn read_report(source: &str) -> Result<(Node, Option<String>), String> {
+    let xml = std::fs::read_to_string(source).map_err(|error| {
+        let kind = if error.kind() == std::io::ErrorKind::NotFound {
+            "missing report"
+        } else {
+            "unreadable report"
+        };
+        format!("{kind} {source:?}: {error}")
+    })?;
+    if xml.trim().is_empty() {
+        return Err(format!("empty report {source:?}"));
     }
-    Ok(stack.pop().unwrap())
+    let (doc, error) = parse_report_xml(&xml);
+    let error =
+        error.map(|error| format!("malformed XML report {source:?} (partial results): {error}"));
+    Ok((doc, error))
 }
 
 #[cfg(test)]

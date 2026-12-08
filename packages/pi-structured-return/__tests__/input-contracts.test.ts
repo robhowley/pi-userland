@@ -60,12 +60,12 @@ async function expectParity(parser: ParserModule, ctx: RunContext, legacyCtx = c
 
 describe('missing and empty input contracts for every built-in parser', () => {
   for (const parser of parsers) {
-    if (parser.id === 'checkstyle-xml') {
-      // R099: absent XML is not a valid clean Checkstyle report.
+    if (parser.id === 'checkstyle-xml' || parser.id === 'junit-xml') {
+      // Absent XML is not a valid clean report.
       it.each([undefined, {}])(`${parser.id}: missing or empty files (%j)`, async (logs) => {
-        expect(await nativeParse(parser.id, context(logs))).toMatchObject({
-          status: 'error', summary: 'failed to parse checkstyle XML output', failures: [],
-        });
+        const parsed = await nativeParse(parser.id, context(logs));
+        expect(parsed).toMatchObject({ status: 'error', failures: [] });
+        expect(parsed.summary).toContain(logs ? 'empty report' : 'missing report');
       });
       continue;
     }

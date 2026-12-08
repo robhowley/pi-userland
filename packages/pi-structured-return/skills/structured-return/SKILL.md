@@ -96,6 +96,8 @@ Use `parseAs: "junit-xml"` and the corresponding `artifactPaths`. Globs aggregat
 
 For Gradle/Maven modules, prefix the artifact pattern with the selected module directory, or `*/` when running across modules. Preserve selectors such as `--tests`, `-Dtest`, and `-pl`.
 
+Gradle/Maven may reuse unchanged reports; those cannot prove current results, even when the command exits 0.
+
 .NET needs `JunitXml.TestLogger`; Jest needs `jest-junit`; Xcode needs `xcbeautify`. Use these when available; otherwise choose an existing reporter or plain fallback. .NET test namespaces improve reported class names.
 
 For Xcode, preserve the project's scheme and destination; use `xcodebuild -showdestinations -scheme <scheme>` if needed. Run the pipeline through Bash with `pipefail` so a failed build remains a failure. For Swift packages, `--xunit-output` requires Swift 5.7+.
