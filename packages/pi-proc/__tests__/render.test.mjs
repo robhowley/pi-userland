@@ -641,7 +641,7 @@ test.each([0, null, undefined])(
       /✓ 1 completed/,
     );
     const expanded = result(response({ action: 'run', ...completed }), { expanded: true });
-    if (exitCode === 0) assert.match(expanded, /Exit code: 0/);
+    if (exitCode === 0) assert.match(expanded, /Exit code: +0/);
     else assert.doesNotMatch(expanded, /Exit code:/);
   },
 );
@@ -731,6 +731,178 @@ test('async launch expansion aligns old snapshots and only links returned log pa
     }
   }
 });
+
+test.each([undefined, 'sync'])(
+  'pending sync expansion reuses async details without a second summary (%s)',
+  (mode) => {
+    const args = { ...runArgs, mode };
+    const logs = {
+      stdout: '/nonexistent/state # artifacts/stdout.log',
+      stderr: '/nonexistent/state # artifacts/stderr.log',
+    };
+    const preview = {
+      content: [],
+      details: { runningPreview: { runId, sessionId, status: 'running' }, logs },
+    };
+    assert.equal(result(preview, { args, isPartial: true }), '');
+    assert.equal(
+      call(args, { isPartial: true }),
+      'pi_process · run sync · Running…\nInspect the code',
+    );
+    const launched = {
+      ...response({ action: 'run', runId, sessionId, status: 'running', mode: 'async' }),
+      details: { logs },
+    };
+    for (const width of [0, 1, 3, 10, 11, 16, 17, 18, 19, 24, 25, 40, 120]) {
+      const component = tool.renderResult(
+        preview,
+        { expanded: true, isPartial: true },
+        coloredTheme,
+        context(args, { expanded: true, isPartial: true }),
+      );
+      lines(component, width);
+      const asyncComponent = tool.renderResult(
+        launched,
+        { expanded: true, isPartial: false },
+        coloredTheme,
+        context({ ...args, mode: 'async' }, { expanded: true }),
+      );
+      const rendered = component.render(width);
+      assert.deepEqual(
+        rendered,
+        rendered.length ? asyncComponent.render(width).slice(-rendered.length) : [],
+      );
+    }
+    const text = result(preview, { args, expanded: true, isPartial: true });
+    assert.equal(
+      text
+        .split('\n')
+        .map((line) => line.trimEnd())
+        .join('\n'),
+      `  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running\n  Logs:    stdout  stderr`,
+    );
+    for (const options of [
+      { isPartial: false },
+      { isPartial: true, isError: true },
+      { isPartial: true, executionStarted: false },
+      { isPartial: true, args: { ...args, mode: 'async' } },
+      { isPartial: true, args: { ...args, mode: 'detached' } },
+    ]) {
+      assert.doesNotMatch(result(preview, { args, expanded: true, ...options }), /Logs:|Session:/);
+    }
+    for (const runningPreview of [
+      undefined,
+      {},
+      { runId, status: 'running' },
+      { runId, sessionId, status: 'completed' },
+      { runId, sessionId, status: 'starting' },
+    ]) {
+      assert.equal(
+        result(
+          { content: [], details: { runningPreview, logs } },
+          { args, expanded: true, isPartial: true },
+        ),
+        result({ content: [], details: undefined }, { args, expanded: true, isPartial: true }),
+      );
+    }
+    const final = runResponse();
+    assert.equal(
+      result({ ...final, details: preview.details }, { args, expanded: true }),
+      result({ ...final, details: { logs } }, { args, expanded: true }),
+      'Final rendering does not use the running preview',
+    );
+  },
+);
+
+test.each(
+  [undefined, 'sync'].flatMap((mode) =>
+    [false, true].flatMap((isError) =>
+      ['completed', 'failed'].map((status) => ({ mode, isError, status })),
+    ),
+  ),
+)('expanded terminal sync preserves full diagnostics and links before output: %j', (options) => {
+  const { mode, status, isError } = options;
+  const snapshot = runResponse({
+    mode,
+    status,
+    exitCode: status === 'failed' ? 31 : 0,
+    result: 'OUT_FIRST\n' + 'hidden '.repeat(80) + '\nOUT_LAST',
+    ...(status === 'failed' ? { error: 'ERR_FIRST\nERR_LAST' } : {}),
+  });
+  const logs = { stdout: entry().logPath, stderr: '/nonexistent/recorded profile/stderr.log' };
+  const linked = { ...snapshot, details: { logs } };
+  const before = JSON.stringify(linked);
+  assert.equal(result(linked, { isError }), result(snapshot, { isError }));
+  const ctx = context(runArgs, { expanded: true, isError });
+  const raw = tool
+    .renderResult(linked, { expanded: true, isPartial: false }, theme, ctx)
+    .render(120)
+    .join('\n');
+  const text = stripVTControlCharacters(raw);
+  const fields = text
+    .split('\n')
+    .filter((line) => /^  (Run|Session|Status|Exit code|Logs):/.test(line));
+  assert.deepEqual(
+    fields.map((line) => line.trimEnd()),
+    [
+      `  Run:       ${runId}`,
+      `  Session:   ${sessionId}`,
+      `  Status:    ${status}`,
+      `  Exit code: ${status === 'failed' ? 31 : 0}`,
+      '  Logs:      stdout  stderr',
+    ],
+  );
+  assert.ok(text.indexOf('Logs:') < text.indexOf('Output:'));
+  assert.ok(text.includes('OUT_FIRST') && text.includes('OUT_LAST'));
+  assert.ok(text.includes('hidden '.repeat(10)), 'Expanded output is not a wait-style tail');
+  if (status === 'failed') assert.match(text, /Error:\s*\nERR_FIRST\s*\nERR_LAST/);
+  for (const [label, path] of Object.entries(logs)) {
+    assert.ok(raw.includes(pathToFileURL(path).href));
+    assert.ok(raw.includes(`\x1b[4m${label}\x1b[24m`));
+  }
+  assert.equal(JSON.stringify(linked), before, 'Snapshot rendering is read-only');
+  for (const details of [undefined, {}, { logs: {} }, { logs: { stdout: 'relative.log' } }]) {
+    const legacy = result({ ...snapshot, details }, { expanded: true, isError });
+    assert.ok(
+      legacy.includes(`Log: ${entry().logPath}`),
+      'Recorded path survives without a usable link',
+    );
+    assert.ok(legacy.includes('OUT_LAST'));
+  }
+  const partial = result(linked, { expanded: true, isPartial: true });
+  assert.doesNotMatch(partial, /Logs:/);
+});
+
+test.each([0, 1, 3, 12, 13, 18, 19, 20, 26, 27, 40, 120])(
+  'sync log links clip safely in the native box at %s columns',
+  (width) => {
+    const logs = { stdout: entry().logPath, stderr: '/nonexistent/state # artifacts/stderr.log' };
+    const value = {
+      ...runResponse({ status: 'failed', exitCode: 31, error: 'failure' }),
+      details: { logs },
+    };
+    const component = tool.renderResult(
+      value,
+      { expanded: true, isPartial: false },
+      coloredTheme,
+      context(runArgs, { expanded: true }),
+    );
+    lines(component, width);
+    const raw = component.render(width).join('\n');
+    const link =
+      /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
+    const matches = [...raw.matchAll(link)];
+    assert.equal(matches.length, Number(width >= 19) + Number(width >= 27));
+    for (const [, url, label] of matches) assert.equal(url, pathToFileURL(logs[label]).href);
+    assert.doesNotMatch(raw.replace(link, ''), /\x1b\]8|\x1b\[(?:4|24|0)m/);
+    if (width >= 3) {
+      const rendered = coloredBox(component, 'toolErrorBg', width).map((line) =>
+        line.replace(/\x1b\]8;;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[(?:4|24)m/g, ''),
+      );
+      assertBoxStyles(rendered, 'toolErrorBg', [], width);
+    }
+  },
+);
 
 test.each([
   [['completed', 'completed'], true, /2\s+completed/i],

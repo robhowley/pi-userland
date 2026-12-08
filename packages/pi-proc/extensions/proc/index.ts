@@ -983,7 +983,55 @@ function processText(text: string, expanded = false, style = (line: string) => l
   };
 }
 
+function logLinks(logs: object, padding: number) {
+  return {
+    render(width: number) {
+      const prefix = `  ${'Logs:'.padEnd(padding)}`;
+      if (width < visibleWidth(prefix)) return [];
+      let line = prefix;
+      for (const label of ['stdout', 'stderr'] as const) {
+        const path = (logs as Record<string, unknown>)[label];
+        if (typeof path !== 'string' || !isAbsolute(path)) continue;
+        if (visibleWidth(line) + visibleWidth(label) > width) break;
+        line += hyperlink(`\x1b[4m${label}\x1b[24m`, pathToFileURL(path).href);
+        if (visibleWidth(line) + 2 > width) break;
+        line += '  ';
+      }
+      return [line.trimEnd()];
+    },
+    invalidate() {},
+  };
+}
+
 type RunResult = ReturnType<typeof result>;
+type RunningPreview = Pick<RunResult, 'runId' | 'sessionId'> & { status: 'running' };
+
+function runDetails(
+  run: Pick<RunResult, 'runId' | 'sessionId' | 'status' | 'exitCode'>,
+  logs: unknown,
+  padding: number,
+) {
+  const details = new Container();
+  details.addChild(
+    processText(
+      plainText(
+        [
+          `${'Run:'.padEnd(padding)}${run.runId}`,
+          `${'Session:'.padEnd(padding)}${run.sessionId}`,
+          `${'Status:'.padEnd(padding)}${run.status}`,
+          ...(typeof run.exitCode === 'number'
+            ? [`${'Exit code:'.padEnd(padding)}${run.exitCode}`]
+            : []),
+        ]
+          .map((line) => `  ${line}`)
+          .join('\n'),
+      ),
+      true,
+    ),
+  );
+  if (logs && typeof logs === 'object') details.addChild(logLinks(logs, padding));
+  return details;
+}
 function isRunResult(value: unknown): value is RunResult {
   if (!value || typeof value !== 'object') return false;
   const run = value as Record<string, unknown>;
@@ -1386,6 +1434,26 @@ export default function piProc(pi: ExtensionAPI) {
         .filter((block) => block?.type === 'text' && typeof block.text === 'string')
         .map((block) => (block.type === 'text' ? block.text : ''))
         .join('\n');
+      if (
+        isPartial &&
+        !context.isError &&
+        !raw &&
+        context.executionStarted &&
+        context.args?.action === 'run' &&
+        (context.args.mode === undefined || context.args.mode === 'sync')
+      ) {
+        const details = response?.details;
+        const preview =
+          details && typeof details === 'object' && 'runningPreview' in details
+            ? details.runningPreview
+            : undefined;
+        if (isRunResult(preview) && preview.status === 'running') {
+          if (!expanded) return new Container();
+          const logs =
+            details && typeof details === 'object' && 'logs' in details ? details.logs : undefined;
+          return runDetails(preview, logs, 9);
+        }
+      }
       if (isPartial && !context.isError && !raw && context.args?.action === 'wait') {
         if (!expanded) return new Container();
         const details = response?.details;
@@ -1506,42 +1574,46 @@ export default function piProc(pi: ExtensionAPI) {
           );
         } else if (
           !isPartial &&
-          !context.isError &&
           run &&
-          run.status !== 'failed' &&
-          data?.['mode'] === 'async'
+          ((!context.isError && run.status !== 'failed' && data?.['mode'] === 'async') ||
+            (terminal.has(run.status) && (data?.['mode'] === undefined || data['mode'] === 'sync')))
         ) {
-          result.addChild(
-            processText(
-              plainText(
-                `  Run:     ${run.runId}\n  Session: ${run.sessionId}\n  Status:  ${run.status}`,
-              ),
-              true,
-            ),
-          );
+          const sync = data?.['mode'] !== 'async';
+          const padding = sync ? 11 : 9;
           const supplied = response?.details;
           const logs =
             supplied && typeof supplied === 'object' && 'logs' in supplied
               ? supplied.logs
               : undefined;
-          if (logs && typeof logs === 'object') {
-            result.addChild({
-              render(width: number) {
-                const prefix = '  Logs:    ';
-                if (width < visibleWidth(prefix)) return [];
-                let line = prefix;
-                for (const label of ['stdout', 'stderr'] as const) {
-                  const path = (logs as Record<string, unknown>)[label];
-                  if (typeof path !== 'string' || !isAbsolute(path)) continue;
-                  if (visibleWidth(line) + visibleWidth(label) > width) break;
-                  line += hyperlink(`\x1b[4m${label}\x1b[24m`, pathToFileURL(path).href);
-                  if (visibleWidth(line) + 2 > width) break;
-                  line += '  ';
-                }
-                return [line.trimEnd()];
-              },
-              invalidate() {},
-            });
+          result.addChild(
+            runDetails(
+              sync ? run : { runId: run.runId, sessionId: run.sessionId, status: run.status },
+              logs,
+              padding,
+            ),
+          );
+          if (sync) {
+            result.addChild(
+              processText(
+                plainText(
+                  [
+                    ...(run.result !== undefined ? [`Output:\n${run.result || 'No output'}`] : []),
+                    ...(run.error !== undefined ? [`Error:\n${run.error}`] : []),
+                    ...(run.logPath !== undefined &&
+                    !(
+                      logs &&
+                      typeof logs === 'object' &&
+                      'stdout' in logs &&
+                      logs.stdout === run.logPath &&
+                      isAbsolute(run.logPath)
+                    )
+                      ? [`Log: ${run.logPath}`]
+                      : []),
+                  ].join('\n'),
+                ),
+                true,
+              ),
+            );
           }
         } else {
           const details =
@@ -1849,16 +1921,27 @@ export default function piProc(pi: ExtensionAPI) {
           saveState(state);
           throw error;
         }
+        const details =
+          mode !== 'detached'
+            ? { logs: { stdout: join(dir, 'stdout.log'), stderr: join(dir, 'stderr.log') } }
+            : undefined;
+        const runningPreview: RunningPreview = { runId, sessionId, status: 'running' };
+        const publishRunning = onUpdate
+          ? () => {
+              try {
+                onUpdate({ content: [], details: { runningPreview, ...details } });
+              } catch {
+                // Display-only updates must not interrupt waiting or change the result.
+              }
+            }
+          : undefined;
         const output =
           mode === 'sync'
-            ? { action: 'run', ...(await wait([runId], undefined, signal)).runs[0] }
+            ? { action: 'run', ...(await wait([runId], undefined, signal, publishRunning)).runs[0] }
             : { action: 'run', runId, sessionId, status: 'running', mode };
         return {
           content: [{ type: 'text', text: JSON.stringify(output) }],
-          details:
-            mode === 'async'
-              ? { logs: { stdout: join(dir, 'stdout.log'), stderr: join(dir, 'stderr.log') } }
-              : undefined,
+          details,
         };
       } catch (error) {
         return {
