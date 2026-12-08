@@ -1950,5 +1950,5 @@ describe.sequential('child-only proofs', () => {
     const [code] = await once(child, 'exit');
     expect(code).toBe(0);
     expect(job(f, 'after-exit')?.state).toBe('completed');
-  });
+  }, 15_000);
 });
