@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
+import { nativeParse } from "../native-parity-helper";
 import parser from "../../extensions/structured-return/parsers/ruff-json";
 import type { RunContext } from "../../extensions/structured-return/types";
 
@@ -21,6 +22,36 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("ruff-json parser", () => {
+  it("retains one-based source ranges and every fix edit with its actual applicability", async () => {
+    const fix = {
+      applicability: "unsafe",
+      message: "Remove assignment",
+      edits: [
+        { content: "", location: { row: 2, column: 1 }, end_location: { row: 3, column: 1 } },
+        { content: "use(1)\nuse(2)\n", location: { row: 4, column: 1 }, end_location: { row: 4, column: 1 } },
+      ],
+    };
+    const result = await nativeParse("ruff-json", makeCtx(JSON.stringify([
+      { filename: "/project/a.py", code: "F841", message: "Unused variable", location: { row: 2, column: 5 }, end_location: { row: 2, column: 13 }, fix },
+      { filename: "/project/a.py", code: "F841", message: "Another variable", location: { row: 2, column: 20 }, end_location: { row: 2, column: 25 }, fix: null },
+    ])));
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0]).toMatchObject({ file: "a.py", line: 2, column: 5 });
+    expect(JSON.parse(result.failures![0].details!)).toEqual({ end_location: { row: 2, column: 13 }, fix });
+    expect(result.failures![1].column).toBe(20);
+    expect(JSON.parse(result.failures![1].details!)).toEqual({ end_location: { row: 2, column: 25 } });
+    expect(result.failures![0].severity).toBeUndefined();
+  });
+
+  it("does not invent a fix or severity when the report supplies neither", async () => {
+    const result = await nativeParse("ruff-json", makeCtx(JSON.stringify([
+      { filename: "a.py", code: "F841", message: "Unused", location: { row: 1 } },
+    ])));
+    expect(result.failures![0].details).toBeUndefined();
+    expect(result.failures![0].column).toBeUndefined();
+    expect(result.failures![0].severity).toBeUndefined();
+  });
+
   it("multiple errors across multiple files → correct relative paths, rule code mapped to rule, status fail", async () => {
     const cwd = "/project";
     const stdout = JSON.stringify([

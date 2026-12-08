@@ -2,8 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/htmlhint-json";
+import { nativeParser } from "../../extensions/structured-return/native";
 import type { RunContext } from "../../extensions/structured-return/types";
+
+// These diagnostics intentionally retain more facts than the legacy parser.
+const parser = nativeParser("htmlhint-json");
 
 function makeCtx(stderr: string, cwd = "/project"): RunContext {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "htmlhint-test-"));
@@ -23,6 +26,21 @@ function makeCtx(stderr: string, cwd = "/project"): RunContext {
 }
 
 describe("htmlhint-json parser", () => {
+  it("retains each finding's type and one-based column on either report stream", async () => {
+    const report = JSON.stringify([{ file: "/project/a.html", messages: [
+      { type: "warning", line: 2, col: 3, message: "Warning", rule: { id: "one" } },
+      { type: "error", line: 2, col: 9, message: "Error", rule: { id: "two" } },
+    ] }]);
+    for (const stream of ["stdout", "stderr"]) {
+      const ctx = makeCtx(stream === "stderr" ? report : "tool chatter");
+      if (stream === "stdout") fs.writeFileSync(ctx.stdoutPath, report);
+      const result = await parser.parse(ctx);
+      expect(result.failures).toHaveLength(2);
+      expect(result.failures![0]).toMatchObject({ file: "a.html", line: 2, column: 3, severity: "warning", rule: "one" });
+      expect(result.failures![1]).toMatchObject({ line: 2, column: 9, severity: "error", rule: "two" });
+    }
+  });
+
   it("multiple errors → correct relative paths, rule IDs, messages", async () => {
     const cwd = "/project";
     const stderr = JSON.stringify([

@@ -2,8 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/shellcheck-json";
+import { nativeParser } from "../../extensions/structured-return/native";
 import type { RunContext } from "../../extensions/structured-return/types";
+
+// These diagnostics intentionally retain more facts than the legacy parser.
+const parser = nativeParser("shellcheck-json");
 
 function makeCtx(stdout: string, cwd = "/project"): RunContext {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shellcheck-test-"));
@@ -21,6 +24,25 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("shellcheck-json parser", () => {
+  it("retains severity, multi-line ranges and full replacement data without claiming absent fixes", async () => {
+    const fix = { replacements: [
+      { line: 4, endLine: 4, column: 6, endColumn: 6, insertionPoint: "afterEnd", precedence: 7, replacement: "\"" },
+      { line: 5, endLine: 5, column: 15, endColumn: 15, insertionPoint: "beforeStart", precedence: 7, replacement: "\"" },
+    ] };
+    const result = await parser.parse(makeCtx(JSON.stringify([
+      { file: "a.sh", line: 4, column: 6, endLine: 5, endColumn: 15, level: "info", code: 2086, message: "Quote", fix },
+      { file: "a.sh", line: 4, column: 20, level: "warning", code: 2034, message: "Unused", fix: null },
+      { file: "a.sh", line: 6, column: 1, level: "style", code: 2006, message: "Use $(...)" },
+    ])));
+    expect(result.failures).toHaveLength(3);
+    expect(result.failures![0]).toMatchObject({ line: 4, column: 6, severity: "info" });
+    expect(JSON.parse(result.failures![0].details!)).toEqual({ endLine: 5, endColumn: 15, fix });
+    expect(result.failures![1]).toMatchObject({ line: 4, column: 20, severity: "warning" });
+    expect(result.failures![1].details).toBeUndefined();
+    expect(result.failures![2].severity).toBe("info");
+    expect(JSON.parse(result.failures![2].details!)).toEqual({ level: "style" });
+  });
+
   it("multiple lint errors → correct file, line, message, rule, status fail", async () => {
     const stdout = JSON.stringify([
       {

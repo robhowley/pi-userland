@@ -2,7 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/bandit-json";
+import { nativeParser } from "../../extensions/structured-return/native";
+import { formatResult } from "../../extensions/structured-return/index";
+const parser = nativeParser("bandit-json");
 import type { RunContext } from "../../extensions/structured-return/types";
 
 function makeCtx(stdout: string, cwd = "/project"): RunContext {
@@ -52,6 +54,24 @@ describe("bandit-json parser", () => {
     expect(result.failures![0].file).toBe("src/app.py");
     expect(result.failures![0].rule).toBe("B404:blacklist");
     expect(result.failures![1].rule).toBe("B602:subprocess_popen_with_shell_equals_true");
+  });
+
+  it("keeps each result's supplied severity and confidence without mapping confidence to severity", async () => {
+    // Benign synthetic report only. Bandit and source examples are not executed.
+    const results = [
+      { filename: "/project/one.py", line_number: 4, test_id: "B001", test_name: "example_one", issue_text: "Example one", issue_severity: "HIGH", issue_confidence: "LOW" },
+      { filename: "/project/two.py", line_number: 7, test_id: "B002", test_name: "example_two", issue_text: "Example two", issue_severity: "LOW", issue_confidence: "HIGH" },
+    ];
+    const result = await parser.parse(makeCtx(JSON.stringify({ results })));
+    expect(result.failures!.map(f => ({ file: f.file, rule: f.rule, details: f.details }))).toEqual([
+      { file: "one.py", rule: "B001:example_one", details: "severity: HIGH\nconfidence: LOW" },
+      { file: "two.py", rule: "B002:example_two", details: "severity: LOW\nconfidence: HIGH" },
+    ]);
+    const rendered = formatResult({ ...result, exitCode: 1 });
+    expect(rendered).toContain("    severity: HIGH\n    confidence: LOW");
+    expect(rendered).toContain("    severity: LOW\n    confidence: HIGH");
+    const missing = await parser.parse(makeCtx(JSON.stringify({ results: [{ ...results[0], issue_confidence: undefined }] })));
+    expect(missing.failures![0].details).toBe("severity: HIGH");
   });
 
   it("no issues → status pass, empty failures", async () => {

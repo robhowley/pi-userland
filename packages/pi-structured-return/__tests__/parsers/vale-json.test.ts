@@ -2,8 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/vale-json";
+import { nativeParser } from "../../extensions/structured-return/native";
 import type { RunContext } from "../../extensions/structured-return/types";
+
+// These diagnostics intentionally retain more facts than the legacy parser.
+const parser = nativeParser("vale-json");
 
 function makeCtx(stdout: string, cwd = "/project"): RunContext {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vale-test-"));
@@ -21,6 +24,21 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("vale-json parser", () => {
+  it("retains spans, native suggestion severity and replacement actions without changing warnings-only status", async () => {
+    const Action = { Name: "replace", Params: ["basically", "actually"] };
+    const result = await parser.parse(makeCtx(JSON.stringify({ "/project/a.md": [
+      { Line: 5, Span: [46, 52], Check: "Local.Terms", Severity: "suggestion", Message: "Use basically.", Action },
+      { Line: 5, Span: [60, 62], Check: "Local.Terms", Severity: "warning", Message: "Another word." },
+    ] })));
+    expect(result.status).toBe("pass");
+    expect(result.summary).toBe("1 warning, 1 suggestion");
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0]).toMatchObject({ file: "a.md", line: 5, column: 46, severity: "info" });
+    expect(JSON.parse(result.failures![0].details!)).toEqual({ Severity: "suggestion", Span: [46, 52], Action });
+    expect(result.failures![1]).toMatchObject({ line: 5, column: 60, severity: "warning" });
+    expect(JSON.parse(result.failures![1].details!).Action).toBeUndefined();
+  });
+
   it("multiple errors across files → correct relative paths, rule names, severity summary", async () => {
     const cwd = "/project";
     const stdout = JSON.stringify({

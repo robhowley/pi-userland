@@ -2,8 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import parser from "../../extensions/structured-return/parsers/pylint-json";
+import { nativeParser } from "../../extensions/structured-return/native";
 import type { RunContext } from "../../extensions/structured-return/types";
+
+// These diagnostics intentionally retain more facts than the legacy parser.
+const parser = nativeParser("pylint-json");
 
 function makeCtx(stdout: string, cwd = "/project"): RunContext {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pylint-test-"));
@@ -21,6 +24,32 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 }
 
 describe("pylint-json parser", () => {
+  it("normalizes zero-based columns and retains each diagnostic category", async () => {
+    const categories = ["fatal", "error", "warning", "convention", "refactor", "info"];
+    const result = await parser.parse(makeCtx(JSON.stringify(categories.map((type, i) => ({
+      type, path: "a.py", line: 2, column: i, endLine: 2, endColumn: i + 3,
+      message: type, "message-id": "X0001", symbol: "example",
+    })))));
+    expect(result.failures).toHaveLength(6);
+    expect(result.failures!.map(f => f.column)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(result.failures!.map(f => f.severity)).toEqual(["error", "error", "warning", "info", "info", "info"]);
+    expect(result.failures!.map(f => JSON.parse(f.details!))).toEqual(categories.map((category, i) => ({
+      category, endLine: 2, endColumn: i + 4,
+    })));
+  });
+
+  it("does not invent unknown severity or null/missing columns", async () => {
+    const result = await parser.parse(makeCtx(JSON.stringify([
+      { type: "future", path: "a.py", line: 1, column: null, endColumn: null, message: "Unknown category", "message-id": "X", symbol: "x" },
+      { path: "a.py", line: 2, message: "No category", "message-id": "X", symbol: "x" },
+    ])));
+    expect(result.failures![0].severity).toBeUndefined();
+    expect(result.failures![0].column).toBeUndefined();
+    expect(JSON.parse(result.failures![0].details!)).toEqual({ category: "future" });
+    expect(result.failures![1].column).toBeUndefined();
+    expect(result.failures![1].details).toBeUndefined();
+  });
+
   it("multiple lint errors → correct file, line, message, rule, status fail", async () => {
     const stdout = JSON.stringify([
       {
