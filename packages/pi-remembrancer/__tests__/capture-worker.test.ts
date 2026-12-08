@@ -1504,6 +1504,7 @@ describe.sequential('in-process drains', () => {
 // Each proof creates competing processes itself. Avoid overlapping unrelated
 // worker startups on the smaller native CI runners.
 describe.sequential('child-only proofs', () => {
+  // Keep the existing 30 s lifecycle budget plus 15 s for fixture readiness.
   it('runs relocated lifecycle admission through real detached review, capture-off crash recovery and committed TUI notice', async ({
     resources,
   }) => {
@@ -1574,16 +1575,25 @@ describe.sequential('child-only proofs', () => {
     child.stderr!.on('data', (chunk) => {
       stderr = (stderr + String(chunk)).slice(-8_192);
     });
-    // Natural exit must happen while the detached provider is still blocked.
+    // Exclude fixture cold boot from the natural-exit budget, not shutdown admission.
+    let stage = 'reach shutdown readiness within 15 s';
     try {
+      await waitFor(() => {
+        if (existsSync(noticeFile + '.ready')) return true;
+        if (child.exitCode !== null || child.signalCode !== null)
+          throw Error('Child exited before shutdown readiness');
+        return false;
+      });
+      // Natural exit must happen while the detached provider is still blocked.
+      stage = 'exit naturally within 8 s after shutdown readiness';
       await waitFor(() => child.exitCode !== null || child.signalCode !== null, 8_000);
+      expect(child.exitCode, stderr).toBe(0);
     } catch (cause) {
       throw new Error(
-        `Detached admission child did not exit within 8 s (pid=${child.pid}, exitCode=${child.exitCode}, signalCode=${child.signalCode})\nstderr (last 8192 characters):\n${stderr}`,
+        `Detached admission child failed to ${stage} (pid=${child.pid}, exitCode=${child.exitCode}, signalCode=${child.signalCode})\nstderr (last 8192 characters):\n${stderr}`,
         { cause },
       );
     }
-    expect(child.exitCode, stderr).toBe(0);
     const workerPid = Number(readFileSync(noticeFile + '.workers', 'utf8').trim());
     expect(workerPid).toBeGreaterThan(0);
     await waitFor(() => p.requests.length === 1);
@@ -1665,7 +1675,7 @@ describe.sequential('child-only proofs', () => {
     expect(store.reviewed()).toHaveLength(1);
     store.close();
     expect(readFileSync(f.database).includes(Buffer.from('fixture-key'))).toBe(false);
-  }, 30_000);
+  }, 45_000);
 
   it('persists two actual worker deaths across competing launches and repeated restart wakes', async ({
     resources,
