@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.1.0](https://github.com/robhowley/pi-userland/compare/pi-cmux-junction-v1.0.0...pi-cmux-junction-v1.1.0) (2026-12-08)
+
+
+### Features
+
+* **pi-cmux-junction:** show dialog titles in the Needs input pill ([#294](https://github.com/robhowley/pi-userland/issues/294)) ([013d5d5](https://github.com/robhowley/pi-userland/commit/013d5d565c48b319266120b600a11920e8a829ae))
+
+
+### Bug Fixes
+
+* **pi-cmux-junction:** replace native builds atomically ([#303](https://github.com/robhowley/pi-userland/issues/303)) ([18fcbe0](https://github.com/robhowley/pi-userland/commit/18fcbe07aba893645a903c1643a05e272779120b))
+
 ## [1.0.0](https://github.com/robhowley/pi-userland/compare/pi-cmux-junction-v0.5.0...pi-cmux-junction-v1.0.0) (2026-12-04)
 
 

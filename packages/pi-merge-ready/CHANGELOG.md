@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.1.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v2.0.0...pi-merge-ready-v2.1.0) (2026-12-08)
+
+
+### Features
+
+* **pi-merge-ready:** show the current PR stack in a popup ([#305](https://github.com/robhowley/pi-userland/issues/305)) ([404935d](https://github.com/robhowley/pi-userland/commit/404935de40403ed7c312760a4d9c030beb21ab0e))
+
+
+### Bug Fixes
+
+* **pi-merge-ready:** guide recovery when auto-repair finds local changes ([#292](https://github.com/robhowley/pi-userland/issues/292)) ([4af845f](https://github.com/robhowley/pi-userland/commit/4af845f8d608ac3e5d56441fa32cc3430deeaa38))
+
 ## [2.0.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v1.0.0...pi-merge-ready-v2.0.0) (2026-12-05)
 
 
