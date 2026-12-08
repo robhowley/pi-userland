@@ -1504,6 +1504,45 @@ export default function piProc(pi: ExtensionAPI) {
               }),
             ),
           );
+        } else if (
+          !isPartial &&
+          !context.isError &&
+          run &&
+          run.status !== 'failed' &&
+          data?.['mode'] === 'async'
+        ) {
+          result.addChild(
+            processText(
+              plainText(
+                `  Run:     ${run.runId}\n  Session: ${run.sessionId}\n  Status:  ${run.status}`,
+              ),
+              true,
+            ),
+          );
+          const supplied = response?.details;
+          const logs =
+            supplied && typeof supplied === 'object' && 'logs' in supplied
+              ? supplied.logs
+              : undefined;
+          if (logs && typeof logs === 'object') {
+            result.addChild({
+              render(width: number) {
+                const prefix = '  Logs:    ';
+                if (width < visibleWidth(prefix)) return [];
+                let line = prefix;
+                for (const label of ['stdout', 'stderr'] as const) {
+                  const path = (logs as Record<string, unknown>)[label];
+                  if (typeof path !== 'string' || !isAbsolute(path)) continue;
+                  if (visibleWidth(line) + visibleWidth(label) > width) break;
+                  line += hyperlink(`\x1b[4m${label}\x1b[24m`, pathToFileURL(path).href);
+                  if (visibleWidth(line) + 2 > width) break;
+                  line += '  ';
+                }
+                return [line.trimEnd()];
+              },
+              invalidate() {},
+            });
+          }
         } else {
           const details =
             !isPartial && (run || runs) ? (runs ?? [run!]).map(expandedRun).join('\n\n') : raw;
@@ -1814,7 +1853,13 @@ export default function piProc(pi: ExtensionAPI) {
           mode === 'sync'
             ? { action: 'run', ...(await wait([runId], undefined, signal)).runs[0] }
             : { action: 'run', runId, sessionId, status: 'running', mode };
-        return { content: [{ type: 'text', text: JSON.stringify(output) }], details: undefined };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(output) }],
+          details:
+            mode === 'async'
+              ? { logs: { stdout: join(dir, 'stdout.log'), stderr: join(dir, 'stderr.log') } }
+              : undefined,
+        };
       } catch (error) {
         return {
           content: [

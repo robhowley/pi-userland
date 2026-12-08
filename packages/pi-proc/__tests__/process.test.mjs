@@ -17,6 +17,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { stripVTControlCharacters } from 'node:util';
 import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
@@ -206,8 +207,48 @@ test('relative PI_PROC_HOME supports a different child cwd and later run access'
 test('real async exits persist and notify without wait, including failure diagnostics', async () => {
   for (const prompt of ['TASK', 'LARGE_FAIL']) {
     const before = notifications.length;
-    const launched = await run({ mode: 'async', prompt });
-    assert.equal(launched.status, 'running');
+    const args = { action: 'run', mode: 'async', prompt };
+    const response = await execute(args);
+    const launched = decode(response);
+    assert.deepEqual(launched, {
+      action: 'run',
+      runId: launched.runId,
+      sessionId: launched.sessionId,
+      status: 'running',
+      mode: 'async',
+    });
+    assert.equal(response.content[0].text, JSON.stringify(launched));
+    const logs = {
+      stdout: join(runs, launched.runId, 'stdout.log'),
+      stderr: join(runs, launched.runId, 'stderr.log'),
+    };
+    assert.deepEqual(response.details, { logs });
+    const render = (expanded) =>
+      tool
+        .renderResult(
+          response,
+          { expanded, isPartial: false },
+          { fg: (_color, text) => text },
+          {
+            args,
+            isError: false,
+          },
+        )
+        .render(120)
+        .join('\n');
+    const expanded = render(true);
+    assert.equal(
+      stripVTControlCharacters(expanded)
+        .split('\n')
+        .map((line) => line.trimEnd())
+        .join('\n'),
+      `↗ Launched · ${launched.runId.slice(0, 8)}\n  Run:     ${launched.runId}\n  Session: ${launched.sessionId}\n  Status:  running\n  Logs:    stdout  stderr`,
+    );
+    for (const [label, path] of Object.entries(logs)) {
+      assert.ok(expanded.includes(pathToFileURL(path).href));
+      assert.ok(expanded.includes(`\x1b[4m${label}\x1b[24m`));
+    }
+    assert.equal(render(false), `↗ Launched · ${launched.runId.slice(0, 8)}`);
     assert.equal(notifications.length, before);
     const deadline = Date.now() + 3000;
     while (notifications.length === before && Date.now() < deadline) await pause();

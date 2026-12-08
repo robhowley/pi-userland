@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { stripVTControlCharacters } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { test } from 'vitest';
 import piProc from '../extensions/proc/index.ts';
 
@@ -665,6 +666,70 @@ test.each([
   assert.doesNotMatch(first, /✓|Completed|exit\s+\d/);
   // A restored row needs only content and native context, not process state or session_start.
   assert.equal(result(snapshot, options), first);
+});
+
+test('async launch expansion aligns old snapshots and only links returned log paths', () => {
+  const args = { ...runArgs, mode: 'async' };
+  const snapshot = response({ action: 'run', runId, sessionId, status: 'running', mode: 'async' });
+  const unpad = (text) =>
+    text
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .join('\n');
+  const old = unpad(result(snapshot, { args, expanded: true }));
+  assert.equal(
+    old,
+    `↗ Launched · 12345678\n  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running`,
+  );
+  const logs = {
+    stdout: '/nonexistent/state # artifacts/stdout.log',
+    stderr: '/nonexistent/state # artifacts/stderr.log',
+  };
+  const linked = { ...snapshot, details: { logs } };
+  assert.equal(result(linked, { args }), result(snapshot, { args }));
+  assert.equal(
+    unpad(result(linked, { args, expanded: true })),
+    `${old}\n  Logs:    stdout  stderr`,
+  );
+  for (const options of [{ isPartial: true }, { isError: true }]) {
+    const ctx = context(args, options);
+    const raw = tool
+      .renderResult(linked, { expanded: true, isPartial: !!options.isPartial }, theme, ctx)
+      .render(120)
+      .join('\n');
+    assert.doesNotMatch(raw, /\x1b\]8;|Logs:/);
+  }
+  for (const mode of ['detached', 'sync']) {
+    const value = {
+      ...linked,
+      content: response({ action: 'run', runId, sessionId, status: 'running', mode }).content,
+    };
+    assert.doesNotMatch(result(value, { args: { ...args, mode }, expanded: true }), /Logs:/);
+  }
+  for (const width of [0, 1, 3, 10, 11, 16, 17, 18, 19, 24, 25, 40, 120]) {
+    const ctx = context(args, { expanded: true });
+    const component = tool.renderResult(
+      linked,
+      { expanded: true, isPartial: false },
+      coloredTheme,
+      ctx,
+    );
+    lines(component, width);
+    const raw = component.render(width).join('\n');
+    const link =
+      /\x1b\]8;;([^\x07\x1b]*)(?:\x07|\x1b\\)\x1b\[4m(stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
+    const matches = [...raw.matchAll(link)];
+    assert.equal(matches.length, Number(width >= 17) + Number(width >= 25));
+    for (const [, url, label] of matches) assert.equal(url, pathToFileURL(logs[label]).href);
+    assert.doesNotMatch(raw.replace(link, ''), /\x1b\]8|\x1b\[(?:4|24|0)m/);
+    if (width >= 3) {
+      // Remove only the link and underline escapes, leaving background/color resets observable.
+      const rendered = coloredBox(component, 'toolSuccessBg', width).map((line) =>
+        line.replace(/\x1b\]8;;[^\x07\x1b]*(?:\x07|\x1b\\)/g, '').replace(/\x1b\[(?:4|24)m/g, ''),
+      );
+      assertBoxStyles(rendered, 'toolSuccessBg', [], width);
+    }
+  }
 });
 
 test.each([
