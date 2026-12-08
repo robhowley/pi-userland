@@ -148,7 +148,12 @@ it('commits count and identity before preparation, and rejects an unclaimed or c
   expect(Object.isFrozen(unclaimed)).toBe(true);
   expect(() => f.store.prepareCaptureJob(f.owner, unclaimed)).toThrow('durable capture attempt');
   f.owner.abandon(unclaimed);
-  expect(child(f.path, 'claim').status).not.toBe(0);
+  const denied = child(f.path, 'claim');
+  expect(denied.error, denied.stderr).toBeUndefined();
+  expect(denied.signal, denied.stderr).toBeNull();
+  expect(denied.status, denied.stderr).toBe(1);
+  expect(denied.stderr).toMatch(/^Error: database is locked$/m);
+  expect(denied.stderr).toMatch(/at CaptureWorkerOwnership\.claim\b/);
   expect(f.store.captureJob('first')?.attemptCount).toBe(0);
   const attempt = f.store.claimCaptureAttempt(f.owner, 'first', 10)!;
   const peer = open(f.path);
