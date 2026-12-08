@@ -1088,6 +1088,8 @@ describe.sequential('in-process drains', () => {
   }) => {
     const f = await fixture(resources);
     const saved = await preserveHandoff(f.input);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
     let deadlineRejections = 0;
     let validationRejections = 0;
     let earlyAborts = 0;
@@ -1096,8 +1098,7 @@ describe.sequential('in-process drains', () => {
       budgetMs: 25,
       review: async (current, _db, input, check) => {
         readAll(current);
-        const now = performance.now();
-        vi.spyOn(performance, 'now').mockReturnValue(now + 60);
+        clock.mockReturnValue(60);
         if (input.signal!.aborted) earlyAborts++;
         try {
           check();
@@ -1113,6 +1114,7 @@ describe.sequential('in-process drains', () => {
         return [];
       },
     });
+    vi.useRealTimers();
     expect(earlyAborts).toBe(0);
     expect(deadlineRejections).toBe(1);
     expect(validationRejections).toBe(1);
