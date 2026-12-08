@@ -187,7 +187,11 @@ export function formatResult(result: ParsedResult): string {
   if (
     (result.status === 'fail' || result.status === 'error') &&
     !(result.failures ?? []).some(
-      (f) => f.problemKind !== 'flakyFailure' && f.problemKind !== 'flakyError',
+      (f) =>
+        f.problemKind !== 'flakyFailure' &&
+        f.problemKind !== 'flakyError' &&
+        f.severity !== 'warning' &&
+        f.severity !== 'info',
     )
   ) {
     if (result.rawTail) lines.push(result.rawTail);

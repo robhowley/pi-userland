@@ -208,6 +208,22 @@ describe("expandArtifactPaths", () => {
 });
 
 describe("formatResult safety net", () => {
+  it.each(['fail', 'error'] as const)("only suppresses %s tails for actual failure diagnostics", (status) => {
+    for (const severity of ['warning', 'info', 'error', undefined] as const) {
+      const result = formatResult({
+        tool: "compiler",
+        exitCode: 1,
+        status,
+        summary: "command failed",
+        failures: [{ id: "diagnostic", message: "parsed diagnostic", severity }],
+        rawTail: "unparsed failure cause",
+      });
+      expect(result.includes("unparsed failure cause"), String(severity)).toBe(
+        severity === 'warning' || severity === 'info',
+      );
+    }
+  });
+
   it("surfaces log path and rawTail when failures detected but no details parsed", () => {
     const result = formatResult({
       tool: "ava",
