@@ -1570,10 +1570,17 @@ describe.sequential('child-only proofs', () => {
     const child = lifecycle('admit');
     let stderr = '';
     child.stderr!.on('data', (chunk) => {
-      stderr += String(chunk);
+      stderr = (stderr + String(chunk)).slice(-8_192);
     });
     // Natural exit must happen while the detached provider is still blocked.
-    await waitFor(() => child.exitCode !== null || child.signalCode !== null, 8_000);
+    try {
+      await waitFor(() => child.exitCode !== null || child.signalCode !== null, 8_000);
+    } catch (cause) {
+      throw new Error(
+        `Detached admission child did not exit within 8 s (pid=${child.pid}, exitCode=${child.exitCode}, signalCode=${child.signalCode})\nstderr (last 8192 characters):\n${stderr}`,
+        { cause },
+      );
+    }
     expect(child.exitCode, stderr).toBe(0);
     const workerPid = Number(readFileSync(noticeFile + '.workers', 'utf8').trim());
     expect(workerPid).toBeGreaterThan(0);
@@ -1613,7 +1620,7 @@ describe.sequential('child-only proofs', () => {
     // A capture-off terminal uses the actual recovery launch and asynchronous notice tick.
     const observer = lifecycle('observe');
     observer.stderr!.on('data', (chunk) => {
-      stderr += String(chunk);
+      stderr = (stderr + String(chunk)).slice(-8_192);
     });
     const observed = once(observer, 'exit');
     await waitFor(() => existsSync(noticeFile + '.started'));
