@@ -939,7 +939,7 @@ it.each(['capture', 'release', 'close'])(
         throw error;
       });
     }
-    await handlers.get('session_shutdown')!({ reason: 'reload' }, ctx);
+    await handlers.get('session_shutdown')!({ reason: 'quit' }, ctx);
     const expectedPhase = {
       capture: 'worker-launch',
       release: 'manual-release',
@@ -963,7 +963,7 @@ it.each(['SECRET non-Error provider failure', { code: 'ENOSPC', message: 'SECRET
   'does not expose arbitrary rejected values in shutdown diagnostics: %j',
   async (failure) => {
     vi.mocked(launchCaptureWorker).mockRejectedValue(failure);
-    await handlers.get('session_shutdown')!({ reason: 'reload' }, ctx);
+    await handlers.get('session_shutdown')!({ reason: 'quit' }, ctx);
     expect(ctx.ui.notify).toHaveBeenCalledExactlyOnceWith(
       expect.stringContaining('Capture worker-launch: shutdown-failed'),
       'warning',

@@ -81,6 +81,30 @@ it('durably admits the outgoing identity/model/trust, not the resume destination
   db.close();
   expect(send).not.toHaveBeenCalled();
 });
+it('skips capture on reload and captures the same session on quit after rebinding', async () => {
+  settings({ autoCapture: true });
+  await start();
+  await vi.waitFor(() => expect(launch).toHaveBeenCalledOnce());
+  launch.mockClear();
+  await stop('reload');
+  expectNoCapture();
+  expect(launch).not.toHaveBeenCalled();
+
+  bind();
+  await start();
+  await vi.waitFor(() => expect(launch).toHaveBeenCalledOnce());
+  launch.mockClear();
+  await stop('quit');
+  expect(ready()).toHaveLength(1);
+  const manifest = JSON.parse(readFileSync(join(inbox(), ready()[0]!), 'utf8'));
+  expect(manifest.source).toMatchObject({ file: fixture.file, sessionId: 'outgoing' });
+  expect(readFileSync(manifest.snapshot, 'utf8')).toBe(readFileSync(fixture.file, 'utf8'));
+  expect(launch).toHaveBeenCalledExactlyOnceWith(
+    defaultCheckpointFile(),
+    inbox(),
+    manifest.execution.host,
+  );
+});
 it.each(['rpc', 'print', 'json', undefined])('does not admit non-TUI mode %s', async (mode) => {
   settings({ autoCapture: true });
   ctx = { ...ctx, mode } as ExtensionContext;
