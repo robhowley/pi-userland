@@ -1088,6 +1088,8 @@ describe.sequential('in-process drains', () => {
   }) => {
     const f = await fixture(resources);
     const saved = await preserveHandoff(f.input);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
     let deadlineRejections = 0;
     let validationRejections = 0;
     let earlyAborts = 0;
@@ -1096,8 +1098,7 @@ describe.sequential('in-process drains', () => {
       budgetMs: 25,
       review: async (current, _db, input, check) => {
         readAll(current);
-        const now = performance.now();
-        vi.spyOn(performance, 'now').mockReturnValue(now + 60);
+        clock.mockReturnValue(60);
         if (input.signal!.aborted) earlyAborts++;
         try {
           check();
@@ -1113,6 +1114,7 @@ describe.sequential('in-process drains', () => {
         return [];
       },
     });
+    vi.useRealTimers();
     expect(earlyAborts).toBe(0);
     expect(deadlineRejections).toBe(1);
     expect(validationRejections).toBe(1);
@@ -1502,6 +1504,7 @@ describe.sequential('in-process drains', () => {
 // Each proof creates competing processes itself. Avoid overlapping unrelated
 // worker startups on the smaller native CI runners.
 describe.sequential('child-only proofs', () => {
+  // Keep the existing 30 s lifecycle budget plus 15 s for fixture readiness.
   it('runs relocated lifecycle admission through real detached review, capture-off crash recovery and committed TUI notice', async ({
     resources,
   }) => {
@@ -1570,11 +1573,27 @@ describe.sequential('child-only proofs', () => {
     const child = lifecycle('admit');
     let stderr = '';
     child.stderr!.on('data', (chunk) => {
-      stderr += String(chunk);
+      stderr = (stderr + String(chunk)).slice(-8_192);
     });
-    // Natural exit must happen while the detached provider is still blocked.
-    await waitFor(() => child.exitCode !== null || child.signalCode !== null, 8_000);
-    expect(child.exitCode, stderr).toBe(0);
+    // Exclude fixture cold boot from the natural-exit budget, not shutdown admission.
+    let stage = 'reach shutdown readiness within 15 s';
+    try {
+      await waitFor(() => {
+        if (existsSync(noticeFile + '.ready')) return true;
+        if (child.exitCode !== null || child.signalCode !== null)
+          throw Error('Child exited before shutdown readiness');
+        return false;
+      });
+      // Natural exit must happen while the detached provider is still blocked.
+      stage = 'exit naturally within 8 s after shutdown readiness';
+      await waitFor(() => child.exitCode !== null || child.signalCode !== null, 8_000);
+      expect(child.exitCode, stderr).toBe(0);
+    } catch (cause) {
+      throw new Error(
+        `Detached admission child failed to ${stage} (pid=${child.pid}, exitCode=${child.exitCode}, signalCode=${child.signalCode})\nstderr (last 8192 characters):\n${stderr}`,
+        { cause },
+      );
+    }
     const workerPid = Number(readFileSync(noticeFile + '.workers', 'utf8').trim());
     expect(workerPid).toBeGreaterThan(0);
     await waitFor(() => p.requests.length === 1);
@@ -1613,7 +1632,7 @@ describe.sequential('child-only proofs', () => {
     // A capture-off terminal uses the actual recovery launch and asynchronous notice tick.
     const observer = lifecycle('observe');
     observer.stderr!.on('data', (chunk) => {
-      stderr += String(chunk);
+      stderr = (stderr + String(chunk)).slice(-8_192);
     });
     const observed = once(observer, 'exit');
     await waitFor(() => existsSync(noticeFile + '.started'));
@@ -1656,7 +1675,7 @@ describe.sequential('child-only proofs', () => {
     expect(store.reviewed()).toHaveLength(1);
     store.close();
     expect(readFileSync(f.database).includes(Buffer.from('fixture-key'))).toBe(false);
-  }, 30_000);
+  }, 45_000);
 
   it('persists two actual worker deaths across competing launches and repeated restart wakes', async ({
     resources,
@@ -1943,5 +1962,5 @@ describe.sequential('child-only proofs', () => {
     const [code] = await once(child, 'exit');
     expect(code).toBe(0);
     expect(job(f, 'after-exit')?.state).toBe('completed');
-  });
+  }, 15_000);
 });

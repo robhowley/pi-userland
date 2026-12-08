@@ -87,9 +87,11 @@ jobs:
           cargo clippy --locked --all-targets --manifest-path native/session-reader/Cargo.toml -- -D warnings
       - name: TypeScript differential and regression tests
         working-directory: packages/pi-remembrancer
+        env:
+          VITEST_WORKERS: ${{ github.event_name == 'pull_request' && matrix.key == 'darwin-arm64' && '2' || '1' }}
         run: |
           node --test scripts/native-build.test.mjs
-          pnpm test --maxWorkers=1 --minWorkers=1
+          pnpm test --maxWorkers="$VITEST_WORKERS" --minWorkers="$VITEST_WORKERS"
       - name: Packed relocated consumer
         working-directory: packages/pi-remembrancer
         run: node scripts/pack-smoke.mjs --host

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { afterEach, expect, it } from 'vitest';
+import { afterAll, afterEach, expect, it } from 'vitest';
 import { CheckpointStore } from '../extensions/remembrancer/checkpoints.js';
 import {
   CAPTURE_MAX_ATTEMPTS,
@@ -36,6 +36,8 @@ function submission(): ProposalSubmission {
   };
 }
 
+const typescriptCache = mkdtempSync(join(tmpdir(), 'capture-limits-typescript-'));
+afterAll(() => rmSync(typescriptCache, { recursive: true, force: true }));
 const dirs: string[] = [];
 const stores: CheckpointStore[] = [];
 const owners: CaptureWorkerOwnership[] = [];
@@ -114,15 +116,19 @@ function child(path: string, action: string, id = 'first', value = 0) {
   return spawnSync(
     process.execPath,
     [
-      '--loader',
-      fileURLToPath(new URL('./fixtures/typescript-loader.mjs', import.meta.url)),
+      '--import',
+      fileURLToPath(new URL('./fixtures/typescript-register.mjs', import.meta.url)),
       fileURLToPath(new URL('./fixtures/capture-jobs-child.mjs', import.meta.url)),
       path,
       id,
       `control-${action}`,
       String(value),
     ],
-    { encoding: 'utf8', env: { NODE_NO_WARNINGS: '1' }, timeout: 8000 },
+    {
+      encoding: 'utf8',
+      env: { NODE_NO_WARNINGS: '1', PI_REMEMBRANCER_TEST_TS_CACHE: typescriptCache },
+      timeout: 8000,
+    },
   );
 }
 function childOK(path: string, action: string, id = 'first', value = 0) {
@@ -142,7 +148,12 @@ it('commits count and identity before preparation, and rejects an unclaimed or c
   expect(Object.isFrozen(unclaimed)).toBe(true);
   expect(() => f.store.prepareCaptureJob(f.owner, unclaimed)).toThrow('durable capture attempt');
   f.owner.abandon(unclaimed);
-  expect(child(f.path, 'claim').status).not.toBe(0);
+  const denied = child(f.path, 'claim');
+  expect(denied.error, denied.stderr).toBeUndefined();
+  expect(denied.signal, denied.stderr).toBeNull();
+  expect(denied.status, denied.stderr).toBe(1);
+  expect(denied.stderr).toMatch(/^Error: database is locked$/m);
+  expect(denied.stderr).toMatch(/at CaptureWorkerOwnership\.claim\b/);
   expect(f.store.captureJob('first')?.attemptCount).toBe(0);
   const attempt = f.store.claimCaptureAttempt(f.owner, 'first', 10)!;
   const peer = open(f.path);

@@ -64,6 +64,7 @@ async function emit(name, event) {
   for (const handler of handlers.get(name) ?? []) await handler(event, ctx);
 }
 if (action === 'admit') {
+  writeFileSync(marker + '.ready', 'yes');
   await emit('session_shutdown', { reason: 'quit' });
   if (notifications.length) throw Error(JSON.stringify(notifications));
 } else {
