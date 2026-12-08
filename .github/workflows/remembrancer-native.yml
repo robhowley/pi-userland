@@ -89,7 +89,18 @@ jobs:
         working-directory: packages/pi-remembrancer
         run: |
           node --test scripts/native-build.test.mjs
-          pnpm test --maxWorkers=1 --minWorkers=1
+          if [[ "${{ github.event_name }}" == pull_request && "${{ matrix.key }}" == darwin-arm64 ]]; then
+            # Temporary Todo 102 trial: keep scoped 2 workers if hosted results justify it, otherwise revert.
+            trial=0
+            for workers in 1 2 2 1; do
+              trial=$((trial + 1))
+              echo "Todo 102 trial $trial: workers=$workers"
+              TIMEFORMAT="Todo 102 trial $trial: workers=$workers wall=%3R seconds"
+              time pnpm test --maxWorkers="$workers" --minWorkers="$workers"
+            done
+          else
+            pnpm test --maxWorkers=1 --minWorkers=1
+          fi
       - name: Packed relocated consumer
         working-directory: packages/pi-remembrancer
         run: node scripts/pack-smoke.mjs --host
