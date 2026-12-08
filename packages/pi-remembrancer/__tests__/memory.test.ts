@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   createMemoryArchive,
@@ -12,54 +13,30 @@ import {
 } from './fixtures/memory-archive.js';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const repoRoot = resolve(packageRoot, '../..');
-const tsc = join(repoRoot, 'node_modules/.bin/tsc');
 const child = join(packageRoot, '__tests__/fixtures/memory-child.mjs');
 const workRoot = mkdtempSync(join(tmpdir(), 'remembrancer-memory-test-'));
 let archive: MemoryArchive;
 let evidenceModule: string;
 let discoveryModule: string;
 
-// Archive creation plus compilation can exceed Vitest's 10-second hook default on CI.
+// Archive creation can exceed Vitest's 10-second hook default on CI.
 beforeAll(() => {
   archive = createMemoryArchive(join(workRoot, 'archive'));
   expect(archive.diskBytes).toBeLessThanOrEqual(MAX_ARCHIVE_BYTES);
 
-  // Keep the installed package layout when compiling a relocation fixture.
+  // Keep the installed package layout and .js imports in the relocated runtime closure.
   const compiledPackage = join(workRoot, 'package');
   const output = join(compiledPackage, 'extensions');
-  const result = spawnSync(
-    tsc,
-    [
-      '--module',
-      'NodeNext',
-      '--moduleResolution',
-      'NodeNext',
-      '--target',
-      'ES2022',
-      '--outDir',
-      output,
-      '--rootDir',
-      join(packageRoot, 'extensions'),
-      '--skipLibCheck',
-      // Package typecheck runs separately. This only emits the relocated memory fixture.
-      '--noCheck',
-      '--declaration',
-      'false',
-      '--sourceMap',
-      'false',
-      '--pretty',
-      'false',
-      join(packageRoot, 'extensions/remembrancer/checkpoints.ts'),
-      join(packageRoot, 'extensions/remembrancer/discovery.ts'),
-      join(packageRoot, 'extensions/remembrancer/evidence.ts'),
-    ],
-    { cwd: repoRoot, encoding: 'utf8', timeout: 60_000 },
-  );
-  if (result.status !== 0)
-    throw new Error(
-      `TypeScript compilation failed (${result.status ?? result.signal}): ${result.stdout}${result.stderr}`,
+  mkdirSync(join(output, 'remembrancer'), { recursive: true });
+  for (const name of ['evidence', 'discovery', 'native-reader', 'warnings']) {
+    const source = readFileSync(join(packageRoot, `extensions/remembrancer/${name}.ts`), 'utf8');
+    writeFileSync(
+      join(output, `remembrancer/${name}.js`),
+      ts.transpileModule(source, {
+        compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+      }).outputText,
     );
+  }
 
   const nativeTarget = `${process.platform}-${process.arch}`;
   writeFileSync(join(compiledPackage, 'package.json'), '{"type":"module"}\n');
