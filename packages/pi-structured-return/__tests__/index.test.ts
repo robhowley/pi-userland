@@ -2,21 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
-import { stripCdPrefix, formatResult, finalizeResult, expandArtifactPaths } from "../extensions/structured-return";
-
-describe("stripCdPrefix", () => {
-  it("strips cd /path && prefix", () => {
-    expect(stripCdPrefix("cd /some/path && npx eslint . -f json")).toBe("npx eslint . -f json");
-  });
-
-  it("leaves commands without cd unchanged", () => {
-    expect(stripCdPrefix("npx eslint . -f json")).toBe("npx eslint . -f json");
-  });
-
-  it("handles paths with no trailing space variations", () => {
-    expect(stripCdPrefix("cd /a/b/c &&npx eslint .")).toBe("npx eslint .");
-  });
-});
+import { formatResult, finalizeResult, expandArtifactPaths } from "../extensions/structured-return";
 
 describe("formatResult", () => {
   it("includes cwd when set", () => {

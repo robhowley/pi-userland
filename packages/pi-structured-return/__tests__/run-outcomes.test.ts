@@ -286,7 +286,7 @@ it.each([0, 2])(
     });
     expect(result.content[0].text).toBe(
       [
-        `${command} → cwd: ${cwd}`,
+        `cwd: ${cwd}`,
         `partial report results; reported: 0 tests, 0 failures, 0 errors, 0 skipped; partial report ${JSON.stringify(file)}: declared 0 tests, represented at least 1 distinct testcases/aggregate tests`,
         `exit: ${exitCode}`,
         `report: ${JSON.stringify(file)}`,
@@ -426,7 +426,7 @@ it.each(['junit-xml', 'checkstyle-xml'])(
           )
         : 'true';
       const result = await tool(cwd)({ command, parseAs: parser, artifactPaths: [file] });
-      const text = result.content[0].text.split(' → ')[1];
+      const text = result.content[0].text;
       expect(result.details.exitCode).toBe(0);
       expect(text).toContain('exit: 0');
       expect(text).not.toContain('command failed');

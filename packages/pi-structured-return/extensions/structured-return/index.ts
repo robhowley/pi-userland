@@ -5,7 +5,13 @@ import { globSync } from 'glob';
 import { Type } from '@sinclair/typebox';
 import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
 import { Text } from '@mariozechner/pi-tui';
-import type { ObservedRunArgs, ParsedResult, RunContext } from './types';
+import type {
+  ObservedRunArgs,
+  ParsedFailure,
+  ParsedResult,
+  ParsedSkipped,
+  RunContext,
+} from './types';
 import { ensureRunDir } from './storage/log-store';
 import { runNative } from './native';
 import { resolveParser } from './config/registry';
@@ -127,9 +133,8 @@ export default function structuredReturn(pi: ExtensionAPI) {
       const resultText = formatResult(result);
 
       return {
-        content: [
-          { type: 'text' as const, text: `${stripCdPrefix(args.command)} → ${resultText}` },
-        ],
+        // The tool call (and renderCall) already retains the full invocation.
+        content: [{ type: 'text' as const, text: resultText }],
         details: {
           exitCode,
           ...logs,
@@ -160,24 +165,24 @@ export function formatResult(result: ParsedResult): string {
   if (result.exitCode !== 0 || result.status !== 'pass' || result.cancelled) {
     lines.push(`exit: ${result.exitCode}`);
   }
-  for (const f of [...(result.failures ?? []), ...(result.skipped ?? [])]) {
-    const location = [f.file, f.line, f.column].filter(Boolean).join(':');
-    const severity = f.severity ? `  [${f.severity}]` : '';
-    const rule = f.rule ? `  [${f.rule}]` : '';
-    if (f.testName !== undefined) lines.push(`  test: ${JSON.stringify(f.testName)}`);
-    if (f.className !== undefined) lines.push(`  class: ${JSON.stringify(f.className)}`);
-    if (f.testId !== undefined) lines.push(`  test id: ${JSON.stringify(f.testId)}`);
-    const kind = f.problemKind ? `  [${f.problemKind}]` : '';
-    const msgLines = (f.message ?? '').split('\n');
-    lines.push(`  ${location}  ${msgLines[0]}${severity}${rule}${kind}`);
-    for (const extra of msgLines.slice(1)) lines.push(`    ${extra}`);
-    if (f.origin) {
-      const origin = [f.origin.file, f.origin.line, f.origin.column].filter(Boolean).join(':');
-      lines.push(`    origin: ${origin}`);
+  const findings = [...(result.failures ?? []), ...(result.skipped ?? [])];
+  for (let start = 0; start < findings.length; ) {
+    const file = findings[start].file;
+    let end = start + 1;
+    while (file && end < findings.length && findings[end].file === file) end++;
+    const group = findings.slice(start, end);
+    const flat = group.map((f) => formatFailure(f)).join('\n');
+    if (file && group.length > 1) {
+      const grouped = [
+        `  file: ${JSON.stringify(file)}`,
+        ...group.map((f) => formatFailure(f, false)),
+      ].join('\n');
+      // All other returned text is identical. Compare UTF-8, not JS code units.
+      lines.push(Buffer.byteLength(grouped) <= Buffer.byteLength(flat) ? grouped : flat);
+    } else {
+      lines.push(flat);
     }
-    if (f.details && f.details !== f.message) {
-      for (const detail of f.details.split('\n')) lines.push(`    ${detail}`);
-    }
+    start = end;
   }
   // Reports can contain evidence that was never printed to the console.
   for (const file of result.reportPaths ?? []) lines.push(`report: ${JSON.stringify(file)}`);
@@ -200,6 +205,49 @@ export function formatResult(result: ParsedResult): string {
     lines.push(result.rawTail);
   }
   return lines.join('\n');
+}
+
+function formatFailure(f: ParsedFailure | ParsedSkipped, includeFile = true): string {
+  const lines: string[] = [];
+  const location = [includeFile ? f.file : undefined, f.line, f.column].filter(Boolean).join(':');
+  const severity = f.severity ? `  [${f.severity}]` : '';
+  const rule = f.rule ? `  [${f.rule}]` : '';
+  if (f.testName !== undefined) lines.push(`  test: ${JSON.stringify(f.testName)}`);
+  if (f.className !== undefined) lines.push(`  class: ${JSON.stringify(f.className)}`);
+  if (f.testId !== undefined) lines.push(`  test id: ${JSON.stringify(f.testId)}`);
+  const kind = f.problemKind ? `  [${f.problemKind}]` : '';
+  const msgLines = (f.message ?? '').split('\n');
+  const message = [
+    `  ${location}  ${msgLines[0]}${severity}${rule}${kind}`,
+    ...msgLines.slice(1).map((line) => `    ${line}`),
+  ];
+  const origin = f.origin
+    ? [`    origin: ${[f.origin.file, f.origin.line, f.origin.column].filter(Boolean).join(':')}`]
+    : [];
+  const details =
+    f.details && f.details !== f.message ? f.details.split('\n').map((line) => `    ${line}`) : [];
+  const render = (parts: string[]) => {
+    const text = parts.join('\n');
+    return includeFile ? text : text.replace(/^/gm, '  ');
+  };
+  const full = render([...lines, ...message, ...origin, ...details]);
+  // Reuse only exact complete lines, and name which part is the primary message.
+  const offset =
+    f.message && f.details && details.length > 0
+      ? `\n${f.details}\n`.indexOf(`\n${f.message}\n`)
+      : -1;
+  if (offset < 0) return full;
+  const first = f.details!.slice(0, offset).split('\n').length;
+  const last = first + msgLines.length - 1;
+  const range = first === last ? `line ${first}` : `lines ${first}-${last}`;
+  const referenced = render([
+    ...lines,
+    `  ${location}  message: detail ${range}${severity}${rule}${kind}`,
+    ...origin,
+    '  details:',
+    ...details,
+  ]);
+  return Buffer.byteLength(referenced) <= Buffer.byteLength(full) ? referenced : full;
 }
 
 // Metadata detects unchanged reports and identical rewrites with observable
@@ -239,10 +287,6 @@ export function expandArtifactPaths(raw: string[], cwd: string): string[] {
       }),
     ),
   ];
-}
-
-export function stripCdPrefix(command: string): string {
-  return command.replace(/^cd\s+\S+\s*&&\s*/, '');
 }
 
 function shellSplit(command: string): string[] {
