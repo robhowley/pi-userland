@@ -16,6 +16,34 @@ pi install npm:@robhowley/pi-proc
 
 _Requirement_: `pi` must be configured and on PATH
 
+## Examples
+
+Here are five common orchestration patterns you can pull off with `pi_process` and a few lines of Markdown.
+
+| Workflow                                                          | Flow                                                      | Payoff                                                             |
+| ----------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
+| [Fan-out / fan-in](examples/proc-fanout/SKILL.md)                 | `Goal → [A ∥ B ∥ C] → Wait → Integrate`                   | Split independent work, then verify the combined result.           |
+| [Parallel review](examples/proc-parallel-review/SKILL.md)         | `Implement → [Verify ∥ Review] → Assess`                  | Run checks and an independent review at the same time.             |
+| [Review loop](examples/proc-review-loop/SKILL.md)                 | `Implement → Review → Fix ↺ → Approved`                   | Keep worker and reviewer context through bounded fix rounds.       |
+| [Background director](examples/proc-background-director/SKILL.md) | `Parent → Director(async) → Workers → Reviewers → Result` | Hand off implementation and review while the parent keeps working. |
+| [Speculative race](examples/proc-race/SKILL.md)                   | `[Approach A ∥ B ∥ C] → First passing → Stop others`      | Take the first passing approach and stop unfinished alternatives.  |
+
+The orchestration belongs to the agent. `pi-proc` just runs processes.
+
+<details>
+<summary>Try them out</summary>
+
+These examples live in the repo and aren't installed with `pi-proc`. To try one, run this from your project, replacing `/path/to/pi-userland` with your repo checkout:
+
+```sh
+mkdir -p .agents/skills
+cp -R /path/to/pi-userland/packages/pi-proc/examples/proc-fanout .agents/skills/
+```
+
+Then run `/reload` in Pi, followed by `/skill:proc-fanout <goal>`.
+
+</details>
+
 ## API
 
 One tool, `pi_process`:
