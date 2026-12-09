@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.1](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.3.0...pi-proc-v1.3.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **pi-proc:** show async workers in the README ([#315](https://github.com/robhowley/pi-userland/issues/315)) ([65318ea](https://github.com/robhowley/pi-userland/commit/65318ea58a10354db4afd568809a39df6b69389f))
+* **pi-proc:** show orchestration workflows in the README ([#313](https://github.com/robhowley/pi-userland/issues/313)) ([9b71a25](https://github.com/robhowley/pi-userland/commit/9b71a259e9b90094a18abad476a48b4e299d730c))
+
 ## [1.3.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.2.0...pi-proc-v1.3.0) (2026-12-08)
 
 
