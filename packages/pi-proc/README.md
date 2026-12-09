@@ -16,17 +16,30 @@ pi install npm:@robhowley/pi-proc
 
 _Requirement_: `pi` must be configured and on PATH
 
+## Async in action
+
+Give Pi this prompt:
+
+> Use `pi_process` to launch two async workers. Have one summarize pi-proc’s README in one sentence and the other find the command to run its tests. Don't wait for either.
+
+<details>
+<summary>See what happens next</summary>
+
+<img src="https://raw.githubusercontent.com/robhowley/pi-userland/main/packages/pi-proc/img/async-workers.png" alt="Pi launches two async workers, answers a question before either finishes, and receives each completion separately" width="800">
+
+</details>
+
 ## Examples
 
 Here are five common orchestration patterns you can pull off with `pi_process` and a few lines of Markdown.
 
-| Workflow                                                          | Flow                                                      | Payoff                                                             |
-| ----------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
-| [Fan-out / fan-in](examples/proc-fanout/SKILL.md)                 | `Goal → [A ∥ B ∥ C] → Wait → Integrate`                   | Split independent work, then verify the combined result.           |
-| [Parallel review](examples/proc-parallel-review/SKILL.md)         | `Implement → [Verify ∥ Review] → Assess`                  | Run checks and an independent review at the same time.             |
-| [Review loop](examples/proc-review-loop/SKILL.md)                 | `Implement → Review → Fix ↺ → Approved`                   | Keep worker and reviewer context through bounded fix rounds.       |
-| [Background director](examples/proc-background-director/SKILL.md) | `Parent → Director(async) → Workers → Reviewers → Result` | Hand off implementation and review while the parent keeps working. |
-| [Speculative race](examples/proc-race/SKILL.md)                   | `[Approach A ∥ B ∥ C] → First passing → Stop others`      | Take the first passing approach and stop unfinished alternatives.  |
+| Workflow                                                                                                                              | Flow                                                      | Payoff                                                             |
+| ------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
+| [Fan-out / fan-in](https://github.com/robhowley/pi-userland/blob/main/packages/pi-proc/examples/proc-fanout/SKILL.md)                 | `Goal → [A ∥ B ∥ C] → Wait → Integrate`                   | Split independent work, then verify the combined result.           |
+| [Parallel review](https://github.com/robhowley/pi-userland/blob/main/packages/pi-proc/examples/proc-parallel-review/SKILL.md)         | `Implement → [Verify ∥ Review] → Assess`                  | Run checks and an independent review at the same time.             |
+| [Review loop](https://github.com/robhowley/pi-userland/blob/main/packages/pi-proc/examples/proc-review-loop/SKILL.md)                 | `Implement → Review → Fix ↺ → Approved`                   | Keep worker and reviewer context through bounded fix rounds.       |
+| [Background director](https://github.com/robhowley/pi-userland/blob/main/packages/pi-proc/examples/proc-background-director/SKILL.md) | `Parent → Director(async) → Workers → Reviewers → Result` | Hand off implementation and review while the parent keeps working. |
+| [Speculative race](https://github.com/robhowley/pi-userland/blob/main/packages/pi-proc/examples/proc-race/SKILL.md)                   | `[Approach A ∥ B ∥ C] → First passing → Stop others`      | Take the first passing approach and stop unfinished alternatives.  |
 
 The orchestration belongs to the agent. `pi-proc` just runs processes.
 
@@ -77,23 +90,22 @@ type PiProcessInput =
 | `async`    | Nonblocking. Return immediately; notify on completion; stop the child on normal parent exit. |
 | `detached` | Fire and forget. Return immediately; survive parent exit.                                    |
 
-`run` returns `runId`, `sessionId`, and `status`. `wait` returns `{ runs, timedOut }`; `timedOut` means some runs remain pending.
+Press Ctrl+O during a `wait` to see which workers are still running and open their logs.
 
-`stop` reports each run as stopped, already exited, refused, or failed. Refusals and failures include errors. Repeating it is harmless.
+<img src="https://raw.githubusercontent.com/robhowley/pi-userland/main/packages/pi-proc/img/live-wait-card.png" alt="Expanded wait card with one running worker and one completed worker, elapsed times, and links to each prompt and log" width="800">
 
-On macOS/Linux, it requests graceful shutdown, then forcibly stops the original process group if needed. Separately detached descendants are unaffected. It refuses to signal when process identity cannot be verified.
-
-A `wait` timeout or cancellation never stops children. Use `stop` for that. Only async runs notify the originating session.
-
-During parent tool work, terminal `wait`/`stop` results suppress pending completion notices before final settlement. Idle completions still wake the parent, including after interrupted turns. This reduces redundant turns, not exactly-once delivery: a notice queued during parent preparation, before its agent loop starts, cannot be retracted.
-
-Resume with `sessionId`, keeping `cwd` and session-storage flags unchanged. Parallel runs do not isolate files.
-
-`args` tokens are forwarded unchanged, in order. Use separate option/value tokens for built-ins, for example `['--model', 'provider/model']`, not `['--model=provider/model']`. Extension assignments such as `--custom=@note` are not rewritten. Pi's native `--` ends option parsing. Print mode and session selection belong to `pi_process`; use `sessionId` to resume.
+- **Wait or keep going.** Ask Pi to wait for the results or to keep going and tell you when they’re ready.
+- **Stop or resume a worker.** Ask Pi to stop it or resume it with more work once it finishes. Canceling a wait does not stop the worker.
+- **Close Pi.** If a worker needs to outlive the session, ask Pi to run it detached. It won’t send a completion notice back.
 
 ## Agent files are just configuration
 
-Yes, `agent: "reviewer"` works and loads `<cwd>/.pi/agents/reviewer.md`, falling back to `<agentDir>/agents/reviewer.md` only if absent. An agent is just named Pi process configuration. Nothing more.
+Want a different model, a named agent, or a specific working directory for a worker? Just ask Pi.
+
+- “Run a worker with `provider/model` to summarize this diff.”
+- “Use the `reviewer` agent to check this diff, but run it with `provider/other-model` and high thinking.”
+
+You don’t need an agent file to pick a model. If you name an agent, `pi-proc` loads `<cwd>/.pi/agents/reviewer.md` for `reviewer`, falling back to `<agentDir>/agents/reviewer.md` only if the project file is absent.
 
 ```md
 ---
