@@ -517,6 +517,86 @@ function result(state: State) {
   };
 }
 
+const runIdentity = { runId: Type.String(), sessionId: Type.String() };
+const terminalOutput = {
+  exitCode: Type.Unknown({
+    description: 'Normally a number or null; persisted values pass through.',
+  }),
+  result: Type.String(),
+  logPath: Type.String(),
+};
+const runSnapshots = [
+  {
+    ...runIdentity,
+    status: Type.Union([Type.Literal('starting'), Type.Literal('running')]),
+  },
+  { ...runIdentity, status: Type.Literal('completed'), ...terminalOutput },
+  {
+    ...runIdentity,
+    status: Type.Literal('failed'),
+    ...terminalOutput,
+    error: Type.Unknown({
+      description: 'Normally a string; persisted worker errors may be other JSON values.',
+    }),
+  },
+];
+const successfulStop = Type.Union([Type.Literal('stopped'), Type.Literal('already_exited')]);
+const unsuccessfulStop = Type.Union([Type.Literal('refused'), Type.Literal('failed')]);
+const processOutputSchema = Type.Union([
+  // Sync saves running before waiting, but wait can reread a replaced starting record.
+  ...runSnapshots.map((snapshot) =>
+    Type.Object({ action: Type.Literal('run'), ...snapshot }, { additionalProperties: false }),
+  ),
+  Type.Object(
+    {
+      action: Type.Literal('run'),
+      ...runIdentity,
+      status: Type.Literal('running'),
+      mode: Type.Union([Type.Literal('async'), Type.Literal('detached')]),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      runs: Type.Array(
+        Type.Union(
+          runSnapshots.map((snapshot) => Type.Object(snapshot, { additionalProperties: false })),
+        ),
+        { minItems: 1 },
+      ),
+      timedOut: Type.Boolean(),
+    },
+    { additionalProperties: false },
+  ),
+  Type.Object(
+    {
+      action: Type.Literal('stop'),
+      runs: Type.Array(
+        Type.Union([
+          ...runSnapshots.map((snapshot) =>
+            Type.Object({ ...snapshot, outcome: successfulStop }, { additionalProperties: false }),
+          ),
+          // A stop diagnostic overrides any persisted worker error, including on snapshot failure.
+          ...runSnapshots.map((snapshot) =>
+            Type.Object(
+              { ...snapshot, outcome: unsuccessfulStop, error: Type.String({ minLength: 1 }) },
+              { additionalProperties: false },
+            ),
+          ),
+        ]),
+        { minItems: 1 },
+      ),
+    },
+    { additionalProperties: false },
+  ),
+]);
+
+function encodeOutput(output: object) {
+  const text = JSON.stringify(output);
+  // Use the legacy JSON representation for both channels (including nonfinite persisted numbers).
+  return { content: [{ type: 'text' as const, text }], structuredContent: JSON.parse(text) };
+}
+
 function nativePath(path: string, cwd: string): string {
   if (path.startsWith('file://')) return fileURLToPath(path);
   return resolve(
@@ -1376,6 +1456,7 @@ export default function piProc(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'pi_process',
     label: 'Pi Process',
+    outputSchema: processOutputSchema,
     description: [
       'Run an isolated Pi process, wait for existing runs, or stop their process groups.',
       'Use for delegation, parallel work, and background execution.',
@@ -1692,10 +1773,7 @@ export default function piProc(pi: ExtensionAPI) {
                 completions.delete(run.runId);
               }
             }
-            return {
-              content: [{ type: 'text', text: JSON.stringify({ action: 'stop', runs }) }],
-              details: undefined,
-            };
+            return { ...encodeOutput({ action: 'stop', runs }), details: undefined };
           } finally {
             activeWaits.delete(stopping);
             scheduleCompletions(origin);
@@ -1787,7 +1865,7 @@ export default function piProc(pi: ExtensionAPI) {
               }
             }
             return {
-              content: [{ type: 'text', text: JSON.stringify(output) }],
+              ...encodeOutput(output),
               details: { waitPreview: settled },
             };
           } finally {
@@ -2004,10 +2082,7 @@ export default function piProc(pi: ExtensionAPI) {
           mode === 'sync'
             ? { action: 'run', ...(await wait([runId], undefined, signal, publishRunning)).runs[0] }
             : { action: 'run', runId, sessionId, status: 'running', mode };
-        return {
-          content: [{ type: 'text', text: JSON.stringify(output) }],
-          details,
-        };
+        return { ...encodeOutput(output), details };
       } catch (error) {
         return {
           content: [
