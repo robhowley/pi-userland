@@ -113,6 +113,10 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
     for (const run of Object.values(final)) {
       assert.equal(run.status, 'completed');
       assert.equal(readFileSync(file(run, 'exit'), 'utf8'), '0');
+      assert.ok(
+        existsSync(file(run, 'tracking-ready')),
+        `No startup acknowledgement for ${run.runId}`,
+      );
     }
     assert.equal(final['worker A'].cwd, join(root, 'worker'));
     assert.equal(final['worker A'].mode, 'async');

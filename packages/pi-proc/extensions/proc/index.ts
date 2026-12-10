@@ -44,7 +44,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
-import { scanRunTree, type RunTree } from './run-tree.ts';
+import { scanRunTree, trackingReadyFile, type RunTree } from './run-tree.ts';
 import { registerRunsCommand } from './runs-panel.ts';
 
 const managedRunEnv = 'PI_PROC_MANAGED_RUN';
@@ -349,18 +349,19 @@ function findManagedParent(): { runId: string; homeBase: string } | null {
     )
       return null;
     const parent = readRunState(join(store, 'runs'), runId);
-    // The runner starts exactly one invocation with this handoff, after saving
-    // its running state. Inheriting the handoff through a Pi or a shell is not enough.
+    // The runner starts one direct child with this handoff, after saving its PID
+    // and running state. A live parent holds its PID; if it exits, the OS reparents
+    // its child to a reaper, not to the next process to use that PID. Inheriting
+    // the handoff through another Pi or shell does not make it a direct child.
+    // Probing a PID to establish liveness or signal a group still requires stronger evidence.
     if (
       parent.parentRunId !== undefined &&
       parent.status === 'running' &&
-      parent.pid === process.ppid &&
-      parent.processIdentity &&
-      processIdentity(parent) === parent.processIdentity
+      parent.pid === process.ppid
     )
       return { runId, homeBase };
   } catch {
-    // Unreadable state or missing OS evidence cannot establish ancestry.
+    // Invalid handoff or unreadable run record. Leave startup unconfirmed.
   }
   return null;
 }
@@ -1462,6 +1463,16 @@ export default function piProc(pi: ExtensionAPI) {
   };
 
   pi.on('session_start', async (_event, ctx) => {
+    if (managedParent && resolve(getAgentDir()) === profile) {
+      try {
+        writeFileSync(join(runsDir, managedParent.runId, trackingReadyFile), '', {
+          flag: 'wx',
+          mode: 0o600,
+        });
+      } catch {
+        // An existing acknowledgement is enough; if the write failed, lookup stays partial.
+      }
+    }
     clearCompletions();
     session = {
       id: ctx.sessionManager.getSessionId(),

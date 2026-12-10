@@ -25,7 +25,7 @@ beforeEach(() => {
 });
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 
-function run(fields = {}) {
+function run(fields = {}, trackingReady = true) {
   const record = {
     runId: randomUUID(),
     parentRunId: null,
@@ -36,8 +36,11 @@ function run(fields = {}) {
     status: 'completed',
     ...fields,
   };
-  mkdirSync(join(runs, record.runId), { recursive: true });
-  writeFileSync(join(runs, record.runId, 'status.json'), JSON.stringify(record));
+  const dir = join(runs, record.runId);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'status.json'), JSON.stringify(record));
+  if (record.parentRunId !== undefined && trackingReady)
+    writeFileSync(join(dir, 'tracking-ready'), '');
   return record.runId;
 }
 
@@ -83,6 +86,26 @@ test('distinguishes no tracked descendants, legacy metadata, and a missing root'
   assert.deepEqual([tracked.partial, legacy.partial, absent.partial], [false, false, false]);
   assert.ok(legacy.root);
   assert.equal(absent.root, undefined);
+});
+
+test('a reachable run without a startup acknowledgement leaves coverage partial, not its status', async () => {
+  const root = run();
+  const child = run({ parentRunId: root }, false);
+  const grandchild = run({ parentRunId: child });
+  const unrelated = run({}, false);
+
+  const tree = await readRunTree(root);
+  assert.equal(tree.partial, true);
+  assert.deepEqual(
+    tree.rows.map((row) => [row.runId, row.depth, row.status]),
+    [
+      [child, 0, 'finished'],
+      [grandchild, 1, 'finished'],
+    ],
+  );
+  writeFileSync(join(runs, child, 'tracking-ready'), '');
+  assert.equal((await readRunTree(root)).partial, false);
+  assert.equal((await readRunTree(unrelated)).partial, true);
 });
 
 test('projects valid exit evidence without reading outputs or changing any run files', async () => {

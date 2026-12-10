@@ -25,6 +25,8 @@ type RunRecord = Omit<RunTreeRun, 'status'> & {
   processIdentity?: string;
 };
 
+export const trackingReadyFile = 'tracking-ready';
+
 const runIdPattern = /^[0-9a-f-]{36}$/;
 const maxEntries = 2048;
 const maxStatusBytes = 64 * 1024;
@@ -133,6 +135,15 @@ export async function scanRunTree<State extends RunRecord>(
   let probeMs = 0;
   const project = async (state: State): Promise<RunTreeRun> => {
     const { runId, mode, agent } = state;
+    const dir = join(runsDir, runId);
+    if (state.parentRunId !== undefined) {
+      try {
+        if (!(await lstat(join(dir, trackingReadyFile))).isFile()) tree.partial = true;
+      } catch {
+        // A missing or unreadable acknowledgement leaves a coverage gap, not a status change.
+        tree.partial = true;
+      }
+    }
     const row = { runId, mode, ...(agent === undefined ? {} : { agent }) };
     if (state.status === 'completed' || state.status === 'failed')
       return {
@@ -141,7 +152,7 @@ export async function scanRunTree<State extends RunRecord>(
         exitCode: Number.isSafeInteger(state.exitCode) ? state.exitCode! : null,
       };
     try {
-      const exitCode = await readExit(join(runsDir, runId));
+      const exitCode = await readExit(dir);
       if (exitCode !== undefined)
         return { ...row, status: exitCode === 0 ? 'finished' : 'failed', exitCode };
     } catch {
