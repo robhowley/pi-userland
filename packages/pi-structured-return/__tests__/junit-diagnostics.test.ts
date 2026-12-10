@@ -88,6 +88,167 @@ function reportedProblems(file: string, skipped = false) {
     ),
   );
 }
+function ordinaryPytestAssertion(name: string, file: string, expected: number) {
+  const call = `check_value(100, ${expected})`;
+  const args = `actual = 100, expected = ${expected}`;
+  const source = [
+    '>       assert actual == expected, f"expected {expected}, got {actual}"',
+    '               ^^^^^^^^^^^^^^^^^^',
+  ];
+  const message = `AssertionError: expected ${expected}, got 100`;
+  // Pytest's normal long traceback when the assertion is in an imported helper.
+  const details = [
+    `def ${name}():`,
+    `>       ${call}`,
+    '',
+    `${file}:4: `,
+    '_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ ',
+    '',
+    args,
+    '',
+    '    def check_value(actual, expected):',
+    ...source,
+    `E       ${message}`,
+    '',
+    'helpers.py:2: AssertionError',
+  ].join('\n');
+  return { message, details, call, args, source };
+}
+
+it('compacts five ordinary pytest assertions without losing evidence or report and log links', async () => {
+  const findings = [101, 102, 103, 101, 102].map((expected, i) => {
+    const name = `test_contract_${i}00`;
+    const className = `test_contract_${i}`;
+    const file = `${className}.py`;
+    return { name, className, file, ...ordinaryPytestAssertion(name, file, expected) };
+  });
+  const cases = findings.map(
+    ({ name, className, message, details }) =>
+      `<testcase name="${name}" classname="${className}"><failure message="${message}"><![CDATA[${details}]]></failure></testcase>`,
+  );
+  const xml = `<testsuites name="pytest tests"><testsuite name="pytest">${cases.join('')}</testsuite></testsuites>`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-junit-diagnostics-'));
+  directories.push(dir);
+  const report = path.join(dir, 'report.xml');
+  fs.writeFileSync(report, xml);
+  const parsed = await parser.parse(context(report));
+  const result = finalizeResult({ ...parsed, reportPaths: [report] }, 1, '/run.log', '/fixture');
+  expect(result.status).toBe('fail');
+  expect(formatResult(result)).toBe(
+    [
+      'cwd: /fixture',
+      '5 failed, 0 passed',
+      'exit: 1',
+      ...findings.flatMap(({ name, className, file, message, call, args, source }) => [
+        `  test: "${name}"`,
+        `  class: "${className}"`,
+        `  ${file}:4  ${message}  [failure]`,
+        '    origin: helpers.py:2',
+        `    ${call}`,
+        `    ${args}`,
+        ...source.map((line) => `    ${line}`),
+      ]),
+      `report: ${JSON.stringify(report)}`,
+      'log: /run.log',
+    ].join('\n'),
+  );
+  expect(fs.readFileSync(report, 'utf8')).toBe(xml);
+});
+
+it.each([
+  ['assert 100 == 101, "explicit reason"', 'assert 100 == 101', ''],
+  [
+    'assert (x := x - 1); assert (x := x - 1)',
+    'assert (x := x - 1); assert (x := x - 1)',
+    '                             ^^^^^^^^^^^^^^^^^^^',
+  ],
+])(
+  'keeps the message and source for a direct pytest assertion: %s',
+  async (assertion, comparison, caret) => {
+    const source = `>       ${assertion}`;
+    const details = [
+      'def test_case():',
+      source,
+      ...(caret ? [caret] : []),
+      'E       AssertionError: explicit reason',
+      `E       ${comparison}`,
+      '',
+      'test_case.py:4: AssertionError',
+    ].join('\n');
+    const result = await parseXml(`<testsuites name="pytest tests"><testsuite name="pytest">
+    <testcase name="test_case" classname="test_case">
+      <failure message="AssertionError: explicit reason&#10;${comparison}"><![CDATA[${details}]]></failure>
+    </testcase>
+  </testsuite></testsuites>`);
+    const text = formatResult({ ...result, exitCode: 1 });
+    expect(text).toContain(
+      `  test_case.py:4  AssertionError: explicit reason  [failure]\n    ${comparison}`,
+    );
+    expect(text).toContain(
+      `    origin: test_case.py:4\n    ${caret ? `${source}\n    ${caret}` : assertion}`,
+    );
+    expect(text).not.toContain('def test_case');
+    expect(text).not.toContain('E       ');
+  },
+);
+
+it.each([
+  'non-pytest',
+  'chained',
+  'multiple',
+  'split call and teardown',
+  'call and teardown in sibling suites',
+  'mixed producers',
+  'nested suite',
+  'diff',
+  'extra diagnostic',
+  'different call site',
+  'origin path with leading whitespace',
+])('leaves a similar assertion body intact for %s', async (variant) => {
+  let { details, message } = ordinaryPytestAssertion('test_case', 'test_case.py', 101);
+  if (variant === 'chained') {
+    details = `ValueError: original problem\n\nThe above exception was the direct cause of the following exception:\n\n${details}`;
+  } else if (variant === 'diff') {
+    details = details.replace(
+      '\n\nhelpers.py',
+      '\nE       Full diff:\nE         - 101\nE         + 100\n\nhelpers.py',
+    );
+    message += '&#10;Full diff:&#10;  - 101&#10;  + 100';
+  } else if (variant === 'extra diagnostic') {
+    details = details.replace('\n\nhelpers.py', '\nE       extra assertion note\n\nhelpers.py');
+  } else if (variant === 'origin path with leading whitespace') {
+    details = details.replace('helpers.py:2', ' leading/test_leading.py:2');
+  }
+  const attrs = variant === 'different call site' ? 'file="test_case.py" line="1"' : '';
+  const testcase = (problems: string, className = 'test_case') =>
+    `<testcase name="test_case" classname="${className}" ${attrs}>${problems}</testcase>`;
+  const failure = `<failure message="${message}"><![CDATA[${details}]]></failure>`;
+  const teardown = '<error message="failed on teardown">teardown evidence</error>';
+  const cases = testcase(failure + (variant === 'multiple' ? teardown : ''));
+  let suite = `<testsuite name="pytest">${cases}${variant === 'split call and teardown' ? testcase(teardown) : ''}</testsuite>`;
+  if (variant === 'call and teardown in sibling suites') {
+    suite += `<testsuite name="pytest">${testcase(teardown)}</testsuite>`;
+  } else if (variant === 'mixed producers') {
+    suite += `<testsuite name="custom junit">${testcase(failure, 'custom.test_case')}</testsuite>`;
+  } else if (variant === 'nested suite') {
+    suite = `<testsuite name="pytest">${suite}</testsuite>`;
+  }
+  const result = await parseXml(
+    variant === 'non-pytest' ? suite : `<testsuites name="pytest tests">${suite}</testsuites>`,
+  );
+  expect(result.failures?.[0].details).toBe(details);
+  if (variant === 'mixed producers') expect(result.failures?.[1].details).toBe(details);
+  if (variant.includes('teardown') || variant === 'multiple') {
+    expect(result.failures?.[1].details).toBe('teardown evidence');
+  }
+  expect(formatResult({ ...result, exitCode: 1 })).toContain(
+    details
+      .split('\n')
+      .map((line) => `    ${line}`)
+      .join('\n'),
+  );
+});
+
 function diagnosticFacts(f: ParsedFailure | ParsedSkipped) {
   return {
     testName: f.testName,

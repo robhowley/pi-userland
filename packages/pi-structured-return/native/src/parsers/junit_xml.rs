@@ -198,10 +198,66 @@ fn pytest_test_location(text: &str, name: &str) -> Option<Location> {
     None
 }
 
+// Only the usual long traceback with one test frame and at most one helper.
+// Any additional frame, source context, locals block, or diagnostic lines
+// outside this shape leave the whole body inline.
+static PYTEST_ASSERTION_BODY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\A(?:async )?def (?P<test>[A-Za-z_][A-Za-z0-9_]*)\([^\n]*\):\n",
+        r"(?:> +(?P<call>[^\n]+)\n\n(?P<call_site>[^:\n]+\.py:[1-9][0-9]*): *\n_(?: _)+ *\n\n",
+        r"(?P<args>[A-Za-z_][A-Za-z0-9_]* = [^\n]+)\n\n",
+        r"    def [A-Za-z_][A-Za-z0-9_]*\([^\n]*\):\n)?",
+        r"(?P<source>> +(?P<assertion>assert [^\n]+)(?:\n +\^+)?)\n",
+        r"(?P<exception>E +(?:assert [^\n]+|AssertionError: [^\n]+(?:\nE +assert [^\n]+)?))\n\n",
+        r"(?P<origin_site>[^:\n]+\.py:[1-9][0-9]*): AssertionError\z",
+    ))
+    .unwrap()
+});
+
+fn compact_pytest_assertion(
+    body: &str,
+    name: &str,
+    message: &str,
+    site: &str,
+    origin_site: &str,
+) -> Option<String> {
+    let trace = PYTEST_ASSERTION_BODY.captures(body)?;
+    let footer = &trace["origin_site"];
+    // Drop footers only when the displayed locations match their raw coordinates.
+    if Some(&trace["test"]) != name.split('[').next()
+        || footer != origin_site
+        || trace.name("call_site").map_or(footer, |m| m.as_str()) != site
+        || !trace["exception"]
+            .split('\n')
+            .map(|line| line[1..].trim_start_matches(' '))
+            .eq(message.split('\n'))
+    {
+        return None;
+    }
+    // A caret needs its original source and indentation, even when the
+    // message already includes the assertion text.
+    let source = &trace["source"];
+    let assertion = if source.contains('\n') {
+        source
+    } else {
+        &trace["assertion"]
+    };
+    Some(
+        ["call", "args"]
+            .iter()
+            .filter_map(|key| trace.name(key).map(|part| part.as_str()))
+            .chain([assertion])
+            .filter(|part| !message.split('\n').any(|line| line == *part))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 fn process_suite(
     suite: &Node,
     ctx: &Context,
     pytest: bool,
+    compact_assertions: bool,
     failures: &mut Vec<Value>,
     skipped: &mut Vec<Value>,
 ) -> Result<(), String> {
@@ -251,6 +307,10 @@ fn process_suite(
             None
         };
         let origin = body_loc.as_ref().or(panic.as_ref());
+        let origin_file = origin
+            .filter(|_| !is_skipped)
+            .and_then(|l| l.file.as_ref())
+            .map(|f| relative(&ctx.cwd, f));
         // Java reports can supply both the named test frame and a distinct
         // throwing frame without an explicit testcase file attribute.
         let test_frame = body.and_then(|text| {
@@ -350,6 +410,30 @@ fn process_suite(
         // XML text and attributes have already been decoded once. Preserve
         // messages verbatim, even when they start with the testcase name.
         let message = raw.filter(|s| !s.is_empty());
+        let compact_details = if compact_assertions
+            && problem.name == "failure"
+            && tc.children.len() == 1
+            && problem.children.is_empty()
+            && problem
+                .attr("type")
+                .is_none_or(|kind| kind == "AssertionError")
+            && origin.is_some_and(|origin| origin.message.as_deref() == Some("AssertionError"))
+        {
+            (|| {
+                let site = format!("{}:{}", file.as_deref()?, num_string(line?));
+                let origin_site =
+                    format!("{}:{}", origin_file.as_deref()?, num_string(origin?.line?));
+                compact_pytest_assertion(
+                    &details,
+                    tc.attr("name")?,
+                    problem_message?,
+                    &site,
+                    &origin_site,
+                )
+            })()
+        } else {
+            None
+        };
         let mut out = Map::new();
         out.insert("id".into(), Value::String(id));
         optional_string(&mut out, "file", file);
@@ -361,11 +445,7 @@ fn process_suite(
         }
         if let Some(origin) = origin.filter(|l| !is_skipped && l.file.is_some()) {
             let mut source = Map::new();
-            optional_string(
-                &mut source,
-                "file",
-                origin.file.as_ref().map(|f| relative(&ctx.cwd, f)),
-            );
+            optional_string(&mut source, "file", origin_file);
             if let Some(line) = origin.line {
                 source.insert("line".into(), num_value(line));
             }
@@ -391,7 +471,13 @@ fn process_suite(
             &problem.name
         };
         out.insert("problemKind".into(), Value::String(kind.into()));
-        optional_string(&mut out, "details", (!empty_problem).then_some(details));
+        optional_string(
+            &mut out,
+            "details",
+            compact_details
+                .or_else(|| (!empty_problem).then_some(details))
+                .filter(|details| !details.is_empty()),
+        );
         optional_string(&mut out, "message", message);
         optional_string(
             &mut out,
@@ -405,7 +491,7 @@ fn process_suite(
         }
     }
     for child in suite.children_named("testsuite") {
-        process_suite(child, ctx, pytest, failures, skipped)?;
+        process_suite(child, ctx, pytest, false, failures, skipped)?;
     }
     Ok(())
 }
@@ -553,6 +639,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 continue;
             }
         };
+        let complete = error.is_none();
         if let Some(error) = error {
             issues.push(error);
         }
@@ -603,10 +690,28 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         failed += counts[1];
         errors += counts[2];
         skipped += counts[3];
+        let root = &doc.children[0];
+        let pytest = root.name == "testsuites" && root.attr("name") == Some("pytest tests");
+        // A default pytest report has one immediate leaf suite. Keep full
+        // bodies if the report may mix producers or split call/teardown records.
+        let compact_assertions = complete
+            && pytest
+            && root.direct_cases.tests == 0
+            && root.text.trim().is_empty()
+            && matches!(root.children.as_slice(), [suite]
+                if suite.name == "testsuite"
+                    && suite.raw_attr("name") == Some("pytest")
+                    && suite.child("testsuite").is_none()
+                    && suite.direct_cases.tests == suite.direct_cases.minimum_tests());
         for suite in suites {
-            let pytest =
-                doc.child("testsuites").and_then(|n| n.attr("name")) == Some("pytest tests");
-            process_suite(suite, ctx, pytest, &mut failures, &mut skipped_cases)?;
+            process_suite(
+                suite,
+                ctx,
+                pytest,
+                compact_assertions,
+                &mut failures,
+                &mut skipped_cases,
+            )?;
         }
     }
     let problems = failed + errors;
