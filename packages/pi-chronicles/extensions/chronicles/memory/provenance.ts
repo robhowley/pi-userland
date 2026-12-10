@@ -1,0 +1,91 @@
+import { parseDocument } from 'yaml';
+
+/** A followable OKF `sources[].resource` that resolves to one archived Pi entry. */
+export interface HistoryCitation {
+  id?: string;
+  title?: string;
+  resource: string;
+  sourceId: string;
+  entryId: string;
+}
+
+// The source ID identifies the indexed session file, not a user-facing session
+// label. The entry ID identifies a specific record in that exact file.
+const RESOURCE_PREFIX = 'pi-chronicles://entry/';
+const MAX_CITATIONS = 64;
+
+export function historyResource(sourceId: string, entryId: string): string {
+  if (!validId(sourceId) || !validId(entryId)) {
+    throw new Error(
+      'History citations require nonempty sourceId and entryId without path separators.',
+    );
+  }
+  return `${RESOURCE_PREFIX}${encodeURIComponent(sourceId)}/${encodeURIComponent(entryId)}`;
+}
+
+function validId(id: string): boolean {
+  return id.length > 0 && id.length <= 256 && !/[\\/\p{Cc}\u2028\u2029]/u.test(id);
+}
+
+export function parseHistoryResource(
+  value: string,
+): { sourceId: string; entryId: string } | undefined {
+  if (!value.startsWith(RESOURCE_PREFIX)) return undefined;
+  const segments = value.slice(RESOURCE_PREFIX.length).split('/');
+  if (segments.length !== 2 || segments.some((part) => part.length === 0)) return undefined;
+  try {
+    const sourceId = decodeURIComponent(segments[0]!);
+    const entryId = decodeURIComponent(segments[1]!);
+    if (!validId(sourceId) || !validId(entryId)) return undefined;
+    // Accept only canonical percent encoding to avoid ambiguous or spoofed refs.
+    if (historyResource(sourceId, entryId) !== value) return undefined;
+    return { sourceId, entryId };
+  } catch {
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Read only explicit OKF provenance. Never infer a relationship from similar
+ * words, paths, Markdown links, or search-result proximity.
+ *
+ * Other valid OKF source URLs/paths are ignored by this history adapter.
+ */
+export function historyCitations(markdown: string): HistoryCitation[] {
+  const normalized = markdown.replace(/^\uFEFF/u, '');
+  const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/u.exec(
+    normalized,
+  );
+  if (!frontmatter) return [];
+  const document = parseDocument(frontmatter[1]!, { uniqueKeys: true });
+  if (document.errors.length) {
+    throw new Error(`Cannot inspect OKF sources: ${document.errors[0]!.message}`);
+  }
+  const metadata: unknown = document.toJS({ maxAliasCount: 20 });
+  if (!isRecord(metadata) || !Array.isArray(metadata['sources'])) return [];
+  const unique = new Set<string>();
+  const result: HistoryCitation[] = [];
+  for (const candidate of metadata['sources']) {
+    if (!isRecord(candidate) || typeof candidate['resource'] !== 'string') continue;
+    const resource = candidate['resource'];
+    const locator = parseHistoryResource(resource);
+    if (!locator) continue;
+    const key = `${locator.sourceId}\0${locator.entryId}`;
+    if (unique.has(key)) continue;
+    unique.add(key);
+    const id = candidate['id'];
+    const title = candidate['title'];
+    result.push({
+      ...locator,
+      resource,
+      ...(typeof id === 'string' && id.length <= 200 ? { id } : {}),
+      ...(typeof title === 'string' && title.length <= 240 ? { title } : {}),
+    });
+    if (result.length === MAX_CITATIONS) break;
+  }
+  return result;
+}

@@ -1,0 +1,5 @@
+{"type":"session","id":"chronicles-fixture-v1","timestamp":"2026-12-04T00:00:00.000Z","cwd":"/synthetic/projects/π-chronicles"}
+{"type":"model_change","timestamp":"2026-12-04T00:00:01.000Z","provider":"synthetic","modelId":"legacy-model"}
+{"type":"message","timestamp":"2026-12-04T00:00:02.000Z","message":{"role":"user","content":"zzchroniclelegacyv1user","timestamp":1796342402000}}
+{"type":"message","timestamp":"2026-12-04T00:00:03.000Z","message":{"role":"assistant","timestamp":1796342444000,"content":[{"type":"text","text":"zzchroniclelegacyv1assistant"}],"api":"openai-responses","provider":"synthetic","model":"fixture-model","usage":{"input":120,"output":30,"cacheRead":50,"cacheWrite":10,"cacheWrite1h":4,"reasoning":5,"totalTokens":210,"cost":{"input":0.00012,"output":9e-05,"cacheRead":5e-06,"cacheWrite":1.25e-05,"total":0.0002275,"totalFromProvider":true}},"stopReason":"stop"}}
+{"type":"compaction","timestamp":"2026-12-04T00:00:04.000Z","summary":"zzchroniclelegacyv1compaction","firstKeptEntryIndex":2,"tokensBefore":400}

@@ -1,0 +1,263 @@
+import { randomUUID } from 'node:crypto';
+import { constants, type Stats } from 'node:fs';
+import {
+  lstat,
+  mkdir,
+  open,
+  realpath,
+  rename,
+  rmdir,
+  unlink,
+  type FileHandle,
+} from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { OkfDiagnostic } from 'okf-search-native';
+import type { MemoryConfig } from './config.js';
+import { isSearchableMemoryPath, MAX_DOCUMENT_BYTES } from './limits.js';
+
+export interface MemoryWriteArgs {
+  action?: 'save' | 'delete';
+  bundle: string;
+  path: string;
+  markdown?: string;
+}
+
+export interface MemoryWriteResult {
+  action: 'save' | 'delete';
+  bundle: string;
+  path: string;
+  file: string;
+  bytes?: number;
+  conformance?: 'strict';
+  changed: boolean;
+}
+
+function contains(root: string, target: string): boolean {
+  const path = relative(root, target);
+  return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path));
+}
+
+async function inspect(path: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+// Resolve existing ancestors too, so a new folder under a root alias has the same owner.
+async function canonical(path: string): Promise<string> {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if ((await inspect(path))?.isSymbolicLink()) {
+      throw new Error(`Cannot use a dangling symbolic link as a memory folder: ${path}`);
+    }
+    const parent = dirname(path);
+    if (parent === path) throw error;
+    return join(await canonical(parent), basename(path));
+  }
+}
+
+function validatePath(path: string): string[] {
+  if (
+    typeof path !== 'string' ||
+    !path ||
+    path.startsWith('/') ||
+    /^[a-z]:/iu.test(path) ||
+    path.includes('\\') ||
+    /[\p{Cc}\u2028\u2029]/u.test(path) ||
+    Buffer.from(path, 'utf8').toString('utf8') !== path
+  ) {
+    throw new Error(
+      'Memory path must be a relative POSIX .md path without control characters or backslashes.',
+    );
+  }
+  const parts = path.split('/');
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) {
+    throw new Error('Memory path must not contain empty, . or .. segments.');
+  }
+  if (!isSearchableMemoryPath(path)) {
+    throw new Error(
+      'Memory documents must use lowercase .md files outside hidden folders and node_modules; index.md and log.md are reserved.',
+    );
+  }
+  return parts;
+}
+
+async function checkTarget(
+  root: string,
+  parts: string[],
+  signal?: AbortSignal,
+): Promise<Stats | undefined> {
+  let path = root;
+  const rootInfo = await inspect(root);
+  if (rootInfo && !rootInfo.isDirectory())
+    throw new Error(`Memory folder is not a directory: ${root}`);
+  let info: Stats | undefined;
+  for (const [index, part] of parts.entries()) {
+    signal?.throwIfAborted();
+    path = join(path, part);
+    info = await inspect(path);
+    if (info?.isSymbolicLink())
+      throw new Error(`Memory writes cannot follow a descendant symbolic link: ${path}`);
+    if (info && (index === parts.length - 1 ? !info.isFile() : !info.isDirectory())) {
+      throw new Error(`Memory path has the wrong file type: ${path}`);
+    }
+  }
+  signal?.throwIfAborted();
+  return info;
+}
+
+function validationMessage(errors: readonly OkfDiagnostic[]): string {
+  const compact = (value: string, length: number) =>
+    value.replace(/[\p{Cc}\u2028\u2029]/gu, ' ').slice(0, length);
+  const messages = errors
+    .slice(0, 5)
+    .map(
+      (error) =>
+        `${error.code}${error.field ? ` (${compact(error.field, 80)})` : ''}: ${compact(error.message, 240)}`,
+    );
+  if (errors.length > 5) messages.push(`${errors.length - 5} additional diagnostics omitted.`);
+  return `Memory document must pass strict OKF validation. ${messages.join(' ')} No file was changed.`;
+}
+
+async function removeCreatedDirectories(
+  parent: string,
+  firstCreated: string | undefined,
+): Promise<void> {
+  if (!firstCreated) return;
+  for (let path = parent; contains(firstCreated, path); path = dirname(path)) {
+    try {
+      await rmdir(path);
+    } catch {
+      break;
+    } // Preserve directories another writer has used.
+    if (path === firstCreated) break;
+  }
+}
+
+/** Validate the exact full document before creating directories or publishing any bytes. */
+export async function writeMemory(
+  config: MemoryConfig,
+  args: MemoryWriteArgs,
+  signal?: AbortSignal,
+): Promise<MemoryWriteResult> {
+  const { action: requestedAction, bundle: bundleName, path: documentPath, markdown } = args;
+  signal?.throwIfAborted();
+  if (config.disabled) throw new Error('pi-chronicles memory is disabled.');
+  const bundle = config.bundles.find((candidate) => candidate.name === bundleName);
+  if (!bundle)
+    throw new Error(
+      'Choose one registered folder bundle for memory writes; groups are search selections.',
+    );
+  if (config.readOnly || bundle.readOnly)
+    throw new Error(`Memory bundle ${JSON.stringify(bundle.name)} is read-only.`);
+  const parts = validatePath(documentPath);
+  const action = requestedAction ?? 'save';
+  if (action !== 'save' && action !== 'delete')
+    throw new Error('Memory action must be save or delete.');
+  let bytes: Buffer | undefined;
+  if (action === 'delete') {
+    if (markdown !== undefined) throw new Error('Delete does not accept Markdown content.');
+  } else {
+    if (typeof markdown !== 'string')
+      throw new Error('Save requires the complete Markdown document.');
+    if (Buffer.byteLength(markdown, 'utf8') > MAX_DOCUMENT_BYTES) {
+      throw new Error(`Memory document exceeds the ${MAX_DOCUMENT_BYTES}-byte file limit.`);
+    }
+    bytes = Buffer.from(markdown, 'utf8');
+    if (bytes.toString('utf8') !== markdown)
+      throw new Error(
+        'Memory Markdown must be representable as valid UTF-8 without replacement characters.',
+      );
+    const { validateOkfDocument } = await import('okf-search-native');
+    signal?.throwIfAborted();
+    const validation = validateOkfDocument({ path: documentPath, markdown });
+    if (!validation.isValid) throw new Error(validationMessage(validation.errors));
+  }
+  signal?.throwIfAborted();
+  const configuredRoot = resolve(bundle.path);
+  const configuredFile = resolve(configuredRoot, ...parts);
+  const root = await canonical(configuredRoot);
+  const file = join(root, ...parts);
+  for (const other of config.bundles) {
+    signal?.throwIfAborted();
+    if (other.name === bundle.name) continue;
+    const configuredOtherRoot = resolve(other.path);
+    // Retain lexical ownership checks when an unrelated registration is inaccessible.
+    const otherRoot = await canonical(configuredOtherRoot).catch(() => configuredOtherRoot);
+    if (
+      (contains(configuredRoot, configuredOtherRoot) &&
+        contains(configuredOtherRoot, configuredFile)) ||
+      (contains(root, otherRoot) && contains(otherRoot, file))
+    ) {
+      throw new Error(
+        `This path belongs to bundle ${JSON.stringify(other.name)}. Select that bundle explicitly.`,
+      );
+    }
+  }
+  const existing = await checkTarget(root, parts, signal);
+  const result = {
+    action,
+    bundle: bundle.name,
+    path: documentPath,
+    file: configuredFile,
+  };
+  if (action === 'delete') {
+    signal?.throwIfAborted();
+    if (!existing) return { ...result, changed: false };
+    try {
+      await unlink(file);
+      return { ...result, changed: true };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      signal?.throwIfAborted();
+      return { ...result, changed: false };
+    }
+  }
+
+  const parent = dirname(file);
+  let firstCreated: string | undefined;
+  let temporary: string | undefined;
+  let handle: FileHandle | undefined;
+  let published = false;
+  try {
+    signal?.throwIfAborted();
+    firstCreated = await mkdir(parent, { recursive: true });
+    await checkTarget(root, parts, signal);
+    const candidate = join(parent, `.okf-memory-${randomUUID()}.tmp`);
+    handle = await open(
+      candidate,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
+      existing ? existing.mode & 0o777 : 0o666,
+    );
+    temporary = candidate; // Cleanup owns the path only after the exclusive create succeeds.
+    signal?.throwIfAborted();
+    await handle.writeFile(bytes!);
+    if (existing) await handle.chmod(existing.mode & 0o777);
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await checkTarget(root, parts, signal);
+    signal?.throwIfAborted();
+    await rename(temporary, file);
+    // Once publication succeeds, report success even if cancellation arrives concurrently.
+    published = true;
+    temporary = undefined;
+    return { ...result, bytes: bytes!.length, conformance: 'strict', changed: true };
+  } finally {
+    try {
+      await handle?.close();
+    } finally {
+      if (temporary) {
+        await unlink(temporary).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+      }
+      if (!published) await removeCreatedDirectories(parent, firstCreated);
+    }
+  }
+}

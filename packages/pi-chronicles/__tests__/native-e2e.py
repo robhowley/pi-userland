@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Black-box native verification. Uses only synthetic logs and temporary indexes."""
+from __future__ import annotations
+
+import concurrent.futures
+import base64
+import json
+import os
+import platform
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "__tests__" / "fixtures"
+MANIFEST = json.loads((FIXTURES / "expected.json").read_text())
+PLATFORM = {"Linux": "linux", "Darwin": "darwin", "Windows": "win32"}.get(platform.system(), platform.system().lower())
+ARCH = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+BINARY_NAME = "pi-chronicles.exe" if PLATFORM == "win32" else "pi-chronicles"
+DEFAULT_BIN = ROOT / "native" / "bin" / f"{PLATFORM}-{ARCH}" / BINARY_NAME
+BINARY = Path(os.environ.get("PI_CHRONICLES_BIN", str(DEFAULT_BIN)))
+if not BINARY.exists():
+    BINARY = ROOT / "native" / "target" / "debug" / BINARY_NAME
+
+
+def encoded(record: dict) -> bytes:
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+
+
+def header(session: str = "synthetic-e2e") -> dict:
+    return {"type": "session", "version": 3, "id": session,
+            "timestamp": "2026-12-04T00:00:00.000Z", "cwd": "/synthetic/project"}
+
+
+def user(identifier: str, content: str, parent: str | None = None) -> dict:
+    return {"type": "message", "id": identifier, "parentId": parent,
+            "timestamp": "2026-12-04T00:00:01.000Z",
+            "message": {"role": "user", "content": content, "timestamp": 1796342401000}}
+
+
+class Client:
+    def __init__(self, index: Path):
+        self.process = subprocess.Popen([str(BINARY), "--index-dir", str(index)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1)
+        self.responses: queue.Queue = queue.Queue()
+        self.errors: list[str] = []
+        self.sequence = 0
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+        self._stderr = threading.Thread(target=self._read_errors, daemon=True)
+        self._stderr.start()
+
+    def _read(self):
+        try:
+            for line in self.process.stdout:
+                self.responses.put(json.loads(line))
+        except Exception as error:
+            self.responses.put(error)
+        finally:
+            self.responses.put(EOFError("native helper exited"))
+
+    def _read_errors(self):
+        for line in self.process.stderr:
+            self.errors.append(line)
+
+    def send(self, op: str, **args):
+        self.sequence += 1
+        self.process.stdin.write(json.dumps({"id": self.sequence, "op": op, **args}) + "\n")
+        self.process.stdin.flush()
+        return self.sequence
+
+    def receive(self, timeout: float = 120):
+        try:
+            value = self.responses.get(timeout=timeout)
+        except queue.Empty:
+            raise AssertionError("native request timed out: " + "".join(self.errors)[-4000:])
+        if isinstance(value, Exception):
+            raise AssertionError(f"{value}: {''.join(self.errors)[-4000:]}")
+        return value
+
+    def request(self, op: str, **args):
+        identifier = self.send(op, **args)
+        value = self.receive()
+        assert value.get("id") == identifier, value
+        return value
+
+    def call(self, op: str, **args):
+        value = self.request(op, **args)
+        assert value.get("ok") is True, value
+        return value["result"]
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.stdin.close()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+        for stream in [self.process.stdout, self.process.stderr]:
+            stream.close()
+
+    def kill(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=10)
+        self.process.stdin.close()
+
+
+class NativeE2E(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="pi-chronicles-e2e-")
+        self.base = Path(self.temp.name)
+        self.index = self.base / "index"
+        self.logs = self.base / "sessions"
+        self.logs.mkdir()
+        self.clients: list[Client] = []
+        self.client = self.open_client()
+
+    def tearDown(self):
+        for client in reversed(self.clients):
+            client.close()
+        self.temp.cleanup()
+
+    def open_client(self):
+        client = Client(self.index)
+        self.clients.append(client)
+        return client
+
+    def make_log(self, name="one", records=None):
+        path = self.logs / f"{name}.jsonl"
+        path.write_bytes(b"".join(encoded(item) for item in (records or [header(name)])))
+        return path
+
+    def search(self, query, **kwargs):
+        return self.client.call("search", query=query, **kwargs)
+
+    def read_all(self, hit, limit=127):
+        parts = []
+        offset = 0
+        while True:
+            record = self.client.call("read", sourceId=hit["sourceId"], entryId=hit["entryId"],
+                                      rawOffset=offset, rawLimit=limit)
+            self.assertEqual(record["rawEncoding"], "utf8")
+            parts.append(record["raw"])
+            if record.get("nextRawOffset") is None:
+                break
+            self.assertGreater(record["nextRawOffset"], offset)
+            offset = record["nextRawOffset"]
+        joined = "".join(parts)
+        self.assertEqual(len(joined.encode()), record["totalRawBytes"])
+        return joined
+
+    def test_complete_schema_search_and_lossless_raw(self):
+        for source in FIXTURES.glob("*.jsonl"):
+            shutil.copyfile(source, self.logs / source.name)
+        self.client.call("scan", roots=[str(self.logs)])
+        count = sum(len(path.read_bytes().splitlines()) for path in self.logs.glob("*.jsonl"))
+        self.assertEqual(self.client.call("status")["entryCount"], count)
+        for marker in MANIFEST["searchMarkers"]:
+            with self.subTest(category=marker["category"]):
+                result = self.search(marker["token"], limit=50)
+                if marker["searchable"]:
+                    self.assertGreater(result["total"], 0, marker)
+                else:
+                    self.assertEqual(result["total"], 0, marker)
+        self.assertEqual(self.search(MANIFEST["opaqueImageData"])["total"], 0)
+        # Every physical record, including unknowns and legacy records, must round-trip.
+        for path in self.logs.glob("*.jsonl"):
+            expected = [line.decode() for line in path.read_bytes().splitlines()]
+            session_id = json.loads(expected[0])["id"]
+            hits = self.search("", filters={"sessionId": session_id}, limit=50)["hits"]
+            self.assertEqual(len(hits), len(expected))
+            for hit in hits:
+                self.assertEqual(self.read_all(hit), expected[hit["line"] - 1])
+
+    def test_incremental_append_partial_utf8_restart_and_idempotency(self):
+        path = self.make_log(records=[header(), user("one", "zzfirstentry")])
+        self.client.call("sync", paths=[str(path)])
+        payload = encoded(user("two", "zzsecondentry 東京 🦀", "one"))
+        with path.open("ab") as stream:
+            stream.write(payload[:-4])
+        self.client.call("sync", paths=[str(path)])
+        self.assertEqual(self.search("zzsecondentry")["total"], 0)
+        self.client.close()
+        self.client = self.open_client()
+        with path.open("ab") as stream:
+            stream.write(payload[-4:])
+        for _ in range(3):
+            self.client.call("sync", paths=[str(path)])
+        self.assertEqual(self.client.call("status")["entryCount"], 3)
+        hit = self.search("zzsecondentry")["hits"][0]
+        self.assertEqual(self.read_all(hit, 7), payload[:-1].decode())
+
+    def test_parallel_writers_and_already_open_readers(self):
+        path = self.make_log(records=[header(), user("one", "zzparallelfirst")])
+        self.client.call("sync", paths=[str(path)])
+        others = [self.open_client() for _ in range(7)]
+        for client in others:
+            self.assertEqual(client.call("search", query="zzparallelsecond")["total"], 0)
+        with path.open("ab") as stream:
+            stream.write(encoded(user("two", "zzparallelsecond", "one")))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = [pool.submit(client.call, "sync", paths=[str(path)]) for client in [self.client, *others]]
+            for job in jobs:
+                job.result(timeout=120)
+        for client in [self.client, *others]:
+            self.assertEqual(client.call("status")["entryCount"], 3)
+            self.assertEqual(client.call("search", query="zzparallelsecond")["total"], 1)
+        more = [self.make_log(f"independent-{i}", [header(f"parallel-{i}"), user("same", f"zzsource{i}")]) for i in range(8)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = [pool.submit(client.call, "sync", paths=[str(source)]) for client, source in zip([self.client, *others], more)]
+            for job in jobs:
+                job.result(timeout=120)
+        self.assertEqual(self.client.call("status")["entryCount"], 19)
+
+    def test_empty_rewrite_retains_archive_then_reconciles(self):
+        path = self.make_log(records=[header(), user("old", "zzbeforeoverwrite")])
+        self.client.call("sync", paths=[str(path)])
+        path.write_bytes(b"")
+        self.client.call("sync", paths=[str(path)])
+        self.assertEqual(self.search("zzbeforeoverwrite")["total"], 1)
+        path.write_bytes(encoded(header()) + encoded(user("new", "zzafteroverwrite")))
+        for _ in range(20):
+            self.client.call("sync", paths=[str(path)])
+            if self.search("zzafteroverwrite")["total"] == 1:
+                break
+            time.sleep(0.2)
+        self.assertEqual(self.search("zzafteroverwrite")["total"], 1)
+        self.assertEqual(self.search("zzbeforeoverwrite")["total"], 0)
+        self.assertEqual(self.client.call("status")["entryCount"], 2)
+
+    def test_forced_scan_detects_preserved_stat_middle_edit(self):
+        rows = [header(), user("first", "a" * 6000), user("middle", "zzoldmiddlevalue"), user("last", "b" * 6000)]
+        path = self.make_log(records=rows)
+        self.client.call("sync", paths=[str(path)])
+        original = path.stat()
+        raw = path.read_bytes().replace(b"zzoldmiddlevalue", b"zznewmiddlevalue")
+        path.write_bytes(raw)
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        for _ in range(20):
+            self.client.call("scan", roots=[str(self.logs)], force=True)
+            if self.search("zznewmiddlevalue")["total"] == 1:
+                break
+            time.sleep(0.2)
+        self.assertEqual(self.search("zznewmiddlevalue")["total"], 1)
+        self.assertEqual(self.search("zzoldmiddlevalue")["total"], 0)
+
+    def test_missing_sources_and_explicit_forget(self):
+        path = self.make_log(records=[header(), user("one", "zzpreserveafterdelete")])
+        self.client.call("sync", paths=[str(path)])
+        hit = self.search("zzpreserveafterdelete")["hits"][0]
+        path.unlink()
+        self.client.call("sync", paths=[str(path)])
+        self.client.call("scan", roots=[str(self.logs)])
+        self.assertEqual(self.search("zzpreserveafterdelete")["total"], 1)
+        self.client.call("forget", sourceId=hit["sourceId"])
+        self.assertEqual(self.search("zzpreserveafterdelete")["total"], 0)
+        self.assertEqual(self.client.call("status")["entryCount"], 0)
+
+    def test_filters_ancestry_and_json_field(self):
+        shutil.copyfile(FIXTURES / "full-v3.jsonl", self.logs / "full.jsonl")
+        self.client.call("scan", roots=[str(self.logs)])
+        result = self.search("zzchroniclenestedarguments", filters={"role": "toolResult", "tool": "fixture_read"})
+        self.assertEqual(result["total"], 1)
+        hit = result["hits"][0]
+        read = self.client.call("read", sourceId=hit["sourceId"], entryId=hit["entryId"], ancestors=50)
+        self.assertTrue(read["ancestors"])
+        self.assertTrue(all(a["sourceId"] == hit["sourceId"] for a in read["ancestors"]))
+        self.assertGreater(self.search("data.message.usage.input:120")["total"], 0)
+        self.assertEqual(self.search("zzchroniclenestedarguments", filters={"role": "user"})["total"], 0)
+
+    def test_bounded_pages_and_invalid_requests_leave_helper_usable(self):
+        text = "zzlargepage " + ("東京 🦀" * 30000)
+        path = self.make_log(records=[header(), user("big", text)])
+        self.client.call("sync", paths=[str(path)])
+        hit = self.search("zzlargepage")["hits"][0]
+        self.assertLess(len(hit["snippet"].encode()), 10000)
+        page = self.client.call("read", sourceId=hit["sourceId"], entryId=hit["entryId"], rawLimit=64)
+        self.assertLessEqual(len(page["raw"].encode()), 64)
+        self.assertIsNotNone(page.get("nextRawOffset"))
+        for op, args in [
+            ("search", {"query": "unclosed\"quote"}),
+            ("search", {"query": "x", "filters": {"bogus": "x"}}),
+            ("search", {"query": "x" * 10000}),
+            ("invalid_operation", {}),
+        ]:
+            with self.subTest(op=op, args=str(args)[:100]):
+                self.assertFalse(self.client.request(op, **args)["ok"])
+        self.assertEqual(self.client.call("status")["entryCount"], 2)
+
+    def test_process_kill_mid_ingest_and_replay_is_exactly_once(self):
+        path = self.make_log(records=[header(), user("existing", "zzprecrash")])
+        self.client.call("sync", paths=[str(path)])
+        with path.open("ab") as stream:
+            for number in range(6000):
+                stream.write(encoded(user(f"crash-{number}", f"zzcrashreplay payload {number} " + "a " * 30)))
+        self.client.send("sync", paths=[str(path)])
+        time.sleep(0.05)
+        self.client.kill()
+        self.client = self.open_client()
+        self.client.call("sync", paths=[str(path)])
+        self.client.call("sync", paths=[str(path)])
+        self.assertEqual(self.client.call("status")["entryCount"], 6002)
+        self.assertEqual(self.search("zzcrashreplay")["total"], 6000)
+        self.assertEqual(self.search("zzprecrash")["total"], 1)
+
+    def test_raw_chunk_boundaries_and_non_utf8_records(self):
+        # The UTF-8 text and opaque bytes span several independently stored64KiB chunks.
+        payload = user("image", "")
+        payload["message"]["content"] = [
+            {"type": "text", "text": "zzchunkedimage " + "東京🦀" * 9000},
+            {"type": "image", "mimeType": "image/png", "data": base64.b64encode(bytes(range(256)) * 1500).decode()},
+        ]
+        path = self.make_log(records=[header(), payload])
+        malformed = b"zzmalformedraw \xff\xfe " + b"payload " * 15000
+        with path.open("ab") as stream:
+            stream.write(malformed + b"\n")
+            stream.write(encoded(user("after-bad", "zzvalidafterbadrecord")))
+        self.client.call("sync", paths=[str(path)])
+        image_hit = self.search("zzchunkedimage")["hits"][0]
+        self.assertEqual(self.read_all(image_hit, 65521), encoded(payload)[:-1].decode())
+        bad_hit = self.search("zzmalformedraw")["hits"][0]
+        pieces = []
+        offset = 0
+        while True:
+            page = self.client.call("read", sourceId=bad_hit["sourceId"], entryId=bad_hit["entryId"], rawOffset=offset, rawLimit=65521)
+            self.assertEqual(page["rawEncoding"], "base64")
+            pieces.append(base64.b64decode(page["raw"]))
+            if page.get("nextRawOffset") is None:
+                break
+            offset = page["nextRawOffset"]
+        self.assertEqual(b"".join(pieces), malformed)
+        self.assertEqual(self.search("zzvalidafterbadrecord")["total"], 1)
+        self.assertEqual(self.client.call("status")["entryCount"], 4)
+
+
+if __name__ == "__main__":
+    if not BINARY.is_file():
+        raise SystemExit("Build the helper first with npm run build:native or set PI_CHRONICLES_BIN.")
+    unittest.main(verbosity=2)

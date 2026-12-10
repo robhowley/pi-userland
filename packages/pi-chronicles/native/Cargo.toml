@@ -1,0 +1,31 @@
+[package]
+name = "pi-chronicles"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Local, lossless Pi session archive and Tantivy search"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+blake3 = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+fs2 = "0.4"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tantivy = "=0.26.1"
+tempfile = "3"
+walkdir = "2"
+
+[dev-dependencies]
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+codegen-units = 1
+
+[profile.release.build-override]
+strip = "none"

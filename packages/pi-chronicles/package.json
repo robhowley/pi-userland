@@ -1,0 +1,82 @@
+{
+  "name": "@robhowley/pi-chronicles",
+  "version": "0.1.0",
+  "private": true,
+  "description": "One Pi memory package with a single shared writer daemon for Tantivy history and mmap-backed OKF knowledge.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "license": "MIT",
+  "author": "Rob Howley",
+  "keywords": [
+    "pi-package",
+    "pi-userland",
+    "pi-extension",
+    "memory",
+    "tantivy",
+    "session-search",
+    "open-knowledge-format"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/robhowley/pi-userland.git",
+    "directory": "packages/pi-chronicles"
+  },
+  "homepage": "https://github.com/robhowley/pi-userland/tree/main/packages/pi-chronicles",
+  "ci": {
+    "testJob": "chronicles-native"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/chronicles"
+    ]
+  },
+  "bin": {
+    "pi-chronicles": "scripts/cli.mjs"
+  },
+  "files": [
+    "extensions",
+    "native/src",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "native/bin",
+    "native/THIRD-PARTY-LICENSES.txt",
+    "scripts/build-native.mjs",
+    "scripts/native-artifacts.mjs",
+    "scripts/cli.mjs",
+    "README.md",
+    "docs",
+    "LICENSE",
+    "defaults",
+    "scripts/daemon.mjs",
+    "scripts/build-service.mjs",
+    "dist"
+  ],
+  "scripts": {
+    "lint": "eslint extensions/ __tests__/ --no-warn-ignored",
+    "format:check": "prettier --check extensions/ '__tests__/*.{ts,mjs}' scripts/ package.json tsconfig.json vitest.config.ts",
+    "format:write": "prettier --write extensions/ '__tests__/*.{ts,mjs}' scripts/ package.json tsconfig.json vitest.config.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run __tests__",
+    "build": "npm run build:service && npm run build:native",
+    "build:native": "node scripts/build-native.mjs",
+    "test:native": "cargo test --locked --manifest-path native/Cargo.toml",
+    "test:integration": "python3 __tests__/native-e2e.py && node --test __tests__/daemon-e2e.test.mjs && node --test __tests__/branch-context-smoke.mjs",
+    "check:native": "node scripts/native-artifacts.mjs --host",
+    "build:service": "node scripts/build-service.mjs",
+    "test:daemon": "node --test __tests__/daemon-e2e.test.mjs",
+    "test:context": "npm run build:service && npm run check:native && node --test __tests__/branch-context-smoke.mjs"
+  },
+  "dependencies": {
+    "@sinclair/typebox": "^0.34.41",
+    "okf-search-native": "^0.9.0",
+    "yaml": "^2.8.1"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.6.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.17"
+  }
+}

@@ -1,0 +1,1042 @@
+{
+  "synthetic": true,
+  "generatedBy": "generate.py",
+  "inspectedPiVersion": "1.6.1",
+  "sessionVersion": 3,
+  "fixtures": {
+    "full-v3.jsonl": {
+      "lineCount": 44,
+      "entryCount": 43,
+      "bytes": 16187,
+      "sha256": "1c07fdbde724ac000db2e093a3125dc8353ca4f7714ef8a9f6071ca3e1881736",
+      "sessionId": "chronicles-fixture-v3",
+      "version": 3,
+      "types": [
+        "branch_summary",
+        "compaction",
+        "context_edit",
+        "custom",
+        "custom_message",
+        "future_entry",
+        "label",
+        "message",
+        "model_change",
+        "session",
+        "session_info",
+        "thinking_level_change",
+        "usage"
+      ],
+      "roles": [
+        "assistant",
+        "bashExecution",
+        "branchSummary",
+        "compactionSummary",
+        "custom",
+        "futureRole",
+        "system",
+        "toolResult",
+        "user"
+      ],
+      "rootEntryIds": [
+        "00000001",
+        "00000020"
+      ]
+    },
+    "legacy-v1.jsonl": {
+      "lineCount": 5,
+      "entryCount": 4,
+      "bytes": 1042,
+      "sha256": "13dbfc2cf8fda54231895cfc3e310d61debfa8439963b28c29d4febad25a7e1d",
+      "sessionId": "chronicles-fixture-v1",
+      "version": 1,
+      "types": [
+        "compaction",
+        "message",
+        "model_change",
+        "session"
+      ],
+      "roles": [
+        "assistant",
+        "user"
+      ],
+      "rootEntryIds": []
+    },
+    "legacy-v2.jsonl": {
+      "lineCount": 3,
+      "entryCount": 2,
+      "bytes": 612,
+      "sha256": "15572421a515ec27ad394d52563f4441a2d1d47265dcc62a365d06662fc1d0f4",
+      "sessionId": "chronicles-fixture-v2",
+      "version": 2,
+      "types": [
+        "message",
+        "session"
+      ],
+      "roles": [
+        "hookMessage",
+        "user"
+      ],
+      "rootEntryIds": [
+        "b0000001"
+      ]
+    },
+    "fork-v3.jsonl": {
+      "lineCount": 4,
+      "entryCount": 3,
+      "bytes": 1096,
+      "sha256": "3ee2c67c9ee0433111f58d39a38052291f2a6c9f78c49d6fa943d8a3ae9e52f2",
+      "sessionId": "chronicles-fixture-fork",
+      "version": 3,
+      "types": [
+        "message",
+        "session"
+      ],
+      "roles": [
+        "system",
+        "user"
+      ],
+      "rootEntryIds": [
+        "00000001"
+      ]
+    }
+  },
+  "searchMarkers": [
+    {
+      "category": "system_content",
+      "token": "zzchroniclesystemcontent",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 2,
+          "entryId": "00000001"
+        },
+        {
+          "file": "fork-v3.jsonl",
+          "line": 2,
+          "entryId": "00000001"
+        }
+      ]
+    },
+    {
+      "category": "text_signature",
+      "token": "zzchronicletextsignature",
+      "searchable": false,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 2,
+          "entryId": "00000001"
+        },
+        {
+          "file": "fork-v3.jsonl",
+          "line": 2,
+          "entryId": "00000001"
+        }
+      ]
+    },
+    {
+      "category": "system_section",
+      "token": "zzchroniclesystemsection",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 2,
+          "entryId": "00000001"
+        },
+        {
+          "file": "fork-v3.jsonl",
+          "line": 2,
+          "entryId": "00000001"
+        }
+      ]
+    },
+    {
+      "category": "tool_declaration",
+      "token": "zzchronicletooldeclaration",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 2,
+          "entryId": "00000001"
+        },
+        {
+          "file": "fork-v3.jsonl",
+          "line": 2,
+          "entryId": "00000001"
+        }
+      ]
+    },
+    {
+      "category": "selected_model",
+      "token": "zzchronicleselectedmodel",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 3,
+          "entryId": "00000002"
+        }
+      ]
+    },
+    {
+      "category": "user_string",
+      "token": "zzchronicleuserstring",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 5,
+          "entryId": "00000004"
+        },
+        {
+          "file": "fork-v3.jsonl",
+          "line": 3,
+          "entryId": "00000004"
+        }
+      ]
+    },
+    {
+      "category": "thinking",
+      "token": "zzchroniclethinking",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "thinking_signature",
+      "token": "zzchroniclethinkingsignature",
+      "searchable": false,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "assistant_text",
+      "token": "zzchronicleassistanttext",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "tool_arguments",
+      "token": "zzchronicletoolarguments",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "tool_signature",
+      "token": "zzchronicletoolsignature",
+      "searchable": false,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "arguments_error",
+      "token": "zzchronicleargumentserror",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "diagnostic_error",
+      "token": "zzchroniclediagnosticerror",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "diagnostic_details",
+      "token": "zzchroniclediagnosticdetails",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "future_assistant_field",
+      "token": "zzchroniclefutureassistantfield",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 6,
+          "entryId": "00000005"
+        }
+      ]
+    },
+    {
+      "category": "tool_result",
+      "token": "zzchronicletoolresult",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 7,
+          "entryId": "00000006"
+        }
+      ]
+    },
+    {
+      "category": "tool_details",
+      "token": "zzchronicletooldetails",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 7,
+          "entryId": "00000006"
+        }
+      ]
+    },
+    {
+      "category": "nested_arguments",
+      "token": "zzchroniclenestedarguments",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 7,
+          "entryId": "00000006"
+        }
+      ]
+    },
+    {
+      "category": "nested_error",
+      "token": "zzchroniclenestederror",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 7,
+          "entryId": "00000006"
+        }
+      ]
+    },
+    {
+      "category": "tool_error",
+      "token": "zzchronicletoolerror",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 8,
+          "entryId": "00000007"
+        }
+      ]
+    },
+    {
+      "category": "user_blocks",
+      "token": "zzchronicleuserblocks",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 9,
+          "entryId": "00000008"
+        }
+      ]
+    },
+    {
+      "category": "tool_image_text",
+      "token": "zzchronicletoolimagetext",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 10,
+          "entryId": "00000009"
+        }
+      ]
+    },
+    {
+      "category": "system_patch_content",
+      "token": "zzchroniclesystempatchcontent",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 11,
+          "entryId": "0000000a"
+        }
+      ]
+    },
+    {
+      "category": "system_patch_section",
+      "token": "zzchroniclesystempatchsection",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 11,
+          "entryId": "0000000a"
+        }
+      ]
+    },
+    {
+      "category": "usage_note",
+      "token": "zzchronicleusagenote",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 12,
+          "entryId": "0000000b"
+        }
+      ]
+    },
+    {
+      "category": "future_usage",
+      "token": "zzchroniclefutureusage",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 13,
+          "entryId": "0000000c"
+        }
+      ]
+    },
+    {
+      "category": "bash_command",
+      "token": "zzchroniclebashcommand",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 14,
+          "entryId": "0000000d"
+        }
+      ]
+    },
+    {
+      "category": "bash_output",
+      "token": "zzchroniclebashoutput",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 14,
+          "entryId": "0000000d"
+        },
+        {
+          "file": "full-v3.jsonl",
+          "line": 15,
+          "entryId": "0000000e"
+        }
+      ]
+    },
+    {
+      "category": "excluded_bash_command",
+      "token": "zzchronicleexcludedbashcommand",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 15,
+          "entryId": "0000000e"
+        }
+      ]
+    },
+    {
+      "category": "excluded_bash_output",
+      "token": "zzchronicleexcludedbashoutput",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 15,
+          "entryId": "0000000e"
+        }
+      ]
+    },
+    {
+      "category": "bash_output_path",
+      "token": "zzchroniclebashoutputpath",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 15,
+          "entryId": "0000000e"
+        }
+      ]
+    },
+    {
+      "category": "bash_output_error",
+      "token": "zzchroniclebashoutputerror",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 15,
+          "entryId": "0000000e"
+        }
+      ]
+    },
+    {
+      "category": "custom_data",
+      "token": "zzchroniclecustomdata",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 16,
+          "entryId": "0000000f"
+        }
+      ]
+    },
+    {
+      "category": "nested_plain_data",
+      "token": "zzchroniclenestedplaindata",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 16,
+          "entryId": "0000000f"
+        }
+      ]
+    },
+    {
+      "category": "custom_message_string",
+      "token": "zzchroniclecustommessagestring",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 17,
+          "entryId": "00000010"
+        }
+      ]
+    },
+    {
+      "category": "custom_message_details",
+      "token": "zzchroniclecustommessagedetails",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 17,
+          "entryId": "00000010"
+        }
+      ]
+    },
+    {
+      "category": "hidden_custom_message",
+      "token": "zzchroniclehiddencustommessage",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 18,
+          "entryId": "00000011"
+        }
+      ]
+    },
+    {
+      "category": "original_before_edit",
+      "token": "zzchronicleoriginalbeforeedit",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 19,
+          "entryId": "00000012"
+        }
+      ]
+    },
+    {
+      "category": "replacement_content",
+      "token": "zzchroniclereplacementcontent",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 20,
+          "entryId": "00000013"
+        }
+      ]
+    },
+    {
+      "category": "replacement_block",
+      "token": "zzchroniclereplacementblock",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 21,
+          "entryId": "00000014"
+        }
+      ]
+    },
+    {
+      "category": "compaction_summary",
+      "token": "zzchroniclecompactionsummary",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 24,
+          "entryId": "00000017"
+        }
+      ]
+    },
+    {
+      "category": "compaction_details",
+      "token": "zzchroniclecompactiondetails",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 24,
+          "entryId": "00000017"
+        }
+      ]
+    },
+    {
+      "category": "compaction_system",
+      "token": "zzchroniclecompactionsystem",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 24,
+          "entryId": "00000017"
+        }
+      ]
+    },
+    {
+      "category": "checkpoint_section",
+      "token": "zzchroniclecheckpointsection",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 24,
+          "entryId": "00000017"
+        }
+      ]
+    },
+    {
+      "category": "abandoned_branch",
+      "token": "zzchronicleabandonedbranch",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 25,
+          "entryId": "00000018"
+        }
+      ]
+    },
+    {
+      "category": "branch_summary",
+      "token": "zzchroniclebranchsummary",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 26,
+          "entryId": "00000019"
+        }
+      ]
+    },
+    {
+      "category": "branch_details",
+      "token": "zzchroniclebranchdetails",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 26,
+          "entryId": "00000019"
+        }
+      ]
+    },
+    {
+      "category": "alternate_branch",
+      "token": "zzchroniclealternatebranch",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 27,
+          "entryId": "0000001a"
+        }
+      ]
+    },
+    {
+      "category": "label_set",
+      "token": "zzchroniclelabelset",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 28,
+          "entryId": "0000001b"
+        }
+      ]
+    },
+    {
+      "category": "name_set",
+      "token": "zzchroniclenameset",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 30,
+          "entryId": "0000001d"
+        }
+      ]
+    },
+    {
+      "category": "second_root",
+      "token": "zzchroniclesecondroot",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 33,
+          "entryId": "00000020"
+        }
+      ]
+    },
+    {
+      "category": "custom_role",
+      "token": "zzchroniclecustomrole",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 34,
+          "entryId": "00000021"
+        }
+      ]
+    },
+    {
+      "category": "legacy_branch_role",
+      "token": "zzchroniclelegacybranchrole",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 35,
+          "entryId": "00000022"
+        }
+      ]
+    },
+    {
+      "category": "legacy_compaction_role",
+      "token": "zzchroniclelegacycompactionrole",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 36,
+          "entryId": "00000023"
+        }
+      ]
+    },
+    {
+      "category": "future_role",
+      "token": "zzchroniclefuturerole",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 37,
+          "entryId": "00000024"
+        }
+      ]
+    },
+    {
+      "category": "future_role_data",
+      "token": "zzchroniclefutureroledata",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 37,
+          "entryId": "00000024"
+        }
+      ]
+    },
+    {
+      "category": "future_entry",
+      "token": "zzchroniclefutureentry",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 38,
+          "entryId": "00000025"
+        }
+      ]
+    },
+    {
+      "category": "future_entry_data",
+      "token": "zzchroniclefutureentrydata",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 38,
+          "entryId": "00000025"
+        }
+      ]
+    },
+    {
+      "category": "redacted_signature",
+      "token": "zzchronicleredactedsignature",
+      "searchable": false,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 39,
+          "entryId": "00000026"
+        }
+      ]
+    },
+    {
+      "category": "assistant_deferred",
+      "token": "zzchronicleassistantdeferred",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 39,
+          "entryId": "00000026"
+        }
+      ]
+    },
+    {
+      "category": "deferred_data",
+      "token": "zzchronicledeferreddata",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 39,
+          "entryId": "00000026"
+        }
+      ]
+    },
+    {
+      "category": "stop_pending",
+      "token": "zzchroniclestoppending",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 40,
+          "entryId": "00000027"
+        }
+      ]
+    },
+    {
+      "category": "stop_stop",
+      "token": "zzchroniclestopstop",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 41,
+          "entryId": "00000028"
+        }
+      ]
+    },
+    {
+      "category": "stop_length",
+      "token": "zzchroniclestoplength",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 42,
+          "entryId": "00000029"
+        }
+      ]
+    },
+    {
+      "category": "assistant_error",
+      "token": "zzchronicleassistanterror",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 43,
+          "entryId": "0000002a"
+        }
+      ]
+    },
+    {
+      "category": "stop_error",
+      "token": "zzchroniclestoperror",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 43,
+          "entryId": "0000002a"
+        }
+      ]
+    },
+    {
+      "category": "stop_aborted",
+      "token": "zzchroniclestopaborted",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "full-v3.jsonl",
+          "line": 44,
+          "entryId": "00000000-0000-4000-8000-000000000044"
+        }
+      ]
+    },
+    {
+      "category": "legacy_v1_user",
+      "token": "zzchroniclelegacyv1user",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "legacy-v1.jsonl",
+          "line": 3,
+          "entryId": null
+        }
+      ]
+    },
+    {
+      "category": "legacy_v1_assistant",
+      "token": "zzchroniclelegacyv1assistant",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "legacy-v1.jsonl",
+          "line": 4,
+          "entryId": null
+        }
+      ]
+    },
+    {
+      "category": "legacy_v1_compaction",
+      "token": "zzchroniclelegacyv1compaction",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "legacy-v1.jsonl",
+          "line": 5,
+          "entryId": null
+        }
+      ]
+    },
+    {
+      "category": "legacy_v2_user",
+      "token": "zzchroniclelegacyv2user",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "legacy-v2.jsonl",
+          "line": 2,
+          "entryId": "b0000001"
+        }
+      ]
+    },
+    {
+      "category": "legacy_hook_role",
+      "token": "zzchroniclelegacyhookrole",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "legacy-v2.jsonl",
+          "line": 3,
+          "entryId": "b0000002"
+        }
+      ]
+    },
+    {
+      "category": "legacy_hook_details",
+      "token": "zzchroniclelegacyhookdetails",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "legacy-v2.jsonl",
+          "line": 3,
+          "entryId": "b0000002"
+        }
+      ]
+    },
+    {
+      "category": "fork_unique",
+      "token": "zzchronicleforkunique",
+      "searchable": true,
+      "occurrences": [
+        {
+          "file": "fork-v3.jsonl",
+          "line": 4,
+          "entryId": "f0000001"
+        }
+      ]
+    }
+  ],
+  "opaqueImageData": "c3ludGhldGljLWltYWdlLXBheWxvYWQtbm90LWEtcmVhbC1pbWFnZQ==",
+  "importantRefs": {
+    "system": "00000001",
+    "user": "00000004",
+    "assistantToolCall": "00000005",
+    "toolResult": "00000006",
+    "originalBeforeEdit": "00000012",
+    "compaction": "00000017",
+    "abandonedBranch": "00000018"
+  },
+  "expectations": {
+    "allBranchesRemainSearchable": true,
+    "originalsSurviveContextEdits": true,
+    "forkedEntryIdsAreSourceScoped": true,
+    "legacyRawRecordsRemainUnmodified": true,
+    "imageDataAndSignaturesAreRawOnly": true,
+    "ordinaryDataPropertiesAreSearchable": true,
+    "activeLeafCannotBeInferredAfterUnrecordedTreeNavigation": true
+  }
+}

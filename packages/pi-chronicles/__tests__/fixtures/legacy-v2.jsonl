@@ -1,0 +1,3 @@
+{"type":"session","id":"chronicles-fixture-v2","timestamp":"2026-12-04T00:00:00.000Z","cwd":"/synthetic/projects/π-chronicles","version":2}
+{"type":"message","id":"b0000001","parentId":null,"timestamp":"2026-12-04T00:00:01.000Z","message":{"role":"user","content":"zzchroniclelegacyv2user","timestamp":1796342401000}}
+{"type":"message","id":"b0000002","parentId":"b0000001","timestamp":"2026-12-04T00:00:02.000Z","message":{"role":"hookMessage","customType":"fixture.legacy-hook","content":"zzchroniclelegacyhookrole","display":true,"details":{"note":"zzchroniclelegacyhookdetails"},"timestamp":1796342402000}}

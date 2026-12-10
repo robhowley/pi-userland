@@ -71,6 +71,30 @@ jobs:
       ref: ${{ github.sha }}
       artifact-prefix: remembrancer-ci
 
+  chronicles-native:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.test-plan).jobs, 'chronicles-native')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19'
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: pnpm install --frozen-lockfile
+      - name: Build Chronicles from locked source
+        run: pnpm --filter @robhowley/pi-chronicles build
+      - name: Test Chronicles native backend and integrations
+        working-directory: packages/pi-chronicles
+        run: |
+          pnpm test:native
+          pnpm test:integration
+          pnpm test --maxWorkers=1 --minWorkers=1
+
   package-checks:
     needs: changes
     runs-on: ubuntu-latest
@@ -86,7 +110,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '22.19'
           cache: 'pnpm'
 
       - uses: dtolnay/rust-toolchain@1.88.0
@@ -105,9 +129,10 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer')
+          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --filter '!./packages/pi-chronicles')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
+          pnpm --filter @robhowley/pi-chronicles build:service
 
       - name: Run package lint
         run: pnpm lint
@@ -119,7 +144,8 @@ jobs:
         run: pnpm typecheck
 
   package-tests:
-    needs: [changes, structured-return-native, junction-native, remembrancer-native]
+    needs:
+      [changes, structured-return-native, junction-native, remembrancer-native, chronicles-native]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -153,7 +179,7 @@ jobs:
         env:
           NATIVE: ${{ needs.changes.outputs.native }}
         run: |
-          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer')
+          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --filter '!./packages/pi-chronicles')
           if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
 
