@@ -1,10 +1,6 @@
-cwd: @cwd@
-5 failed, 495 passed
-exit: 1
-package: example.com/contracts
-  TestContract000  contract0_test.go:3: expected 101, got 100
-  TestContract100  contract1_test.go:3: expected 102, got 100
-  TestContract200  contract2_test.go:3: expected 103, got 100
-  TestContract300  contract3_test.go:3: expected 101, got 100
-  TestContract400  contract4_test.go:3: expected 102, got 100
-log: @log@
+5 failed
+TestContract000 contract0_test.go:3: expected 101, got 100
+TestContract100 contract1_test.go:3: expected 102, got 100
+TestContract200 contract2_test.go:3: expected 103, got 100
+TestContract300 contract3_test.go:3: expected 101, got 100
+TestContract400 contract4_test.go:3: expected 102, got 100

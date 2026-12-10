@@ -130,7 +130,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
       result.terminationSignal = terminationSignal;
       result.cancelled = cancelled;
       result.reportPaths = reportPaths;
-      const resultText = formatResult(result, parserId);
+      const resultText = formatResult(result, parserId, args.cwd);
 
       return {
         // The tool call (and renderCall) already retains the full invocation.
@@ -155,7 +155,11 @@ export default function structuredReturn(pi: ExtensionAPI) {
   });
 }
 
-export function formatResult(result: ParsedResult, parserId?: string): string {
+export function formatResult(
+  result: ParsedResult,
+  parserId?: string,
+  invocationCwd?: string,
+): string {
   if (
     parserId === 'junit-xml' &&
     result.tool === 'junit' &&
@@ -219,7 +223,7 @@ export function formatResult(result: ParsedResult, parserId?: string): string {
   }
   const detailed = lines.join('\n');
   if (parserId === 'go-test-json') {
-    const compact = formatCompactGo(result);
+    const compact = formatCompactGo(result, invocationCwd);
     if (compact !== undefined && Buffer.byteLength(compact) < Buffer.byteLength(detailed))
       return compact;
   }
@@ -334,7 +338,7 @@ function ordinaryGoTime(f: ParsedFailure | ParsedSkipped, rows: string[]): strin
   return time && rows[3] === `--- FAIL: ${f.testName} ${time}` ? time : undefined;
 }
 
-function formatCompactGo(result: ParsedResult): string | undefined {
+function formatCompactGo(result: ParsedResult, invocationCwd?: string): string | undefined {
   const { goDisplay: proof, failures, summary, cwd, logPath } = result;
   if (
     !proof ||
@@ -360,7 +364,9 @@ function formatCompactGo(result: ParsedResult): string | undefined {
   )
     return;
   const heading = `package: ${proof.package}`;
-  const lines = [`cwd: ${cwd}`, summary, 'exit: 1', heading];
+  // Only omit the cwd when the invocation names the exact resolved absolute path.
+  const lines = invocationCwd === cwd ? [] : [`cwd: ${cwd}`];
+  lines.push(`${proof.failed} failed`);
   for (const f of failures) {
     const rows = f.details?.split('\n');
     if (
@@ -372,9 +378,9 @@ function formatCompactGo(result: ParsedResult): string | undefined {
       ordinaryGoTime(f, rows) !== '(0.00s)'
     )
       return;
-    lines.push(`  ${f.testName}  ${f.file}:${f.line}: ${f.message}`);
+    lines.push(`${f.testName} ${f.file}:${f.line}: ${f.message}`);
   }
-  return [...lines, `log: ${logPath}`].join('\n');
+  return lines.join('\n');
 }
 
 // Limit this to spec's generated assertion inspection. Custom error messages,

@@ -49,7 +49,14 @@ async function replay(
     exitCode = 1,
     report = false,
     cwd = makeDirectory(),
-  }: { err?: string; exitCode?: number; report?: boolean; cwd?: string } = {},
+    invocationCwd = cwd,
+  }: {
+    err?: string;
+    exitCode?: number;
+    report?: boolean;
+    cwd?: string;
+    invocationCwd?: string | null;
+  } = {},
 ) {
   fs.writeFileSync(path.join(cwd, 'stdout'), out);
   fs.writeFileSync(path.join(cwd, 'stderr'), err);
@@ -73,7 +80,12 @@ async function replay(
   } as unknown as ExtensionAPI);
   const { content, details } = await execute(
     'capture',
-    { cwd, command, parseAs: parser.id, artifactPaths },
+    {
+      ...(invocationCwd === null ? {} : { cwd: invocationCwd }),
+      command,
+      parseAs: parser.id,
+      artifactPaths,
+    },
     undefined,
     undefined,
     { cwd } as ExtensionContext,
@@ -117,11 +129,10 @@ async function replay(
 }
 
 it('renders the exact five-row transcript from the real handler without changing native facts', async () => {
-  const { cwd, parsed, goDisplay, details, text, detailed, result } =
-    await replay(expandPassingTests());
+  const { parsed, goDisplay, details, text, detailed, result } = await replay(expandPassingTests());
   expect(goDisplay).toEqual({ package: packageName, failed: 5, passed: 495 });
-  expect(text).toBe(golden('five', cwd, details.logPath));
-  expect(Buffer.byteLength(detailed) - Buffer.byteLength(text)).toBe(229);
+  expect(text).toBe(fixture('five.expected'));
+  expect(Buffer.byteLength(text)).toBeLessThan(Buffer.byteLength(detailed));
   expect(parsed).toEqual({
     tool: 'go test',
     status: 'fail',
@@ -157,6 +168,23 @@ it('renders the exact five-row transcript from the real handler without changing
       formatResult(updated, parser.id),
     );
   }
+});
+
+it.each([
+  ['implicit', () => null],
+  ['relative', (cwd: string) => path.relative(process.cwd(), cwd)],
+  [
+    'absolute symlink',
+    (cwd: string) => {
+      const alias = path.join(cwd, 'alias');
+      fs.symlinkSync(cwd, alias);
+      return alias;
+    },
+  ],
+] as const)('keeps the resolved cwd when invocation cwd is %s', async (_label, requestedCwd) => {
+  const cwd = makeDirectory();
+  const { text } = await replay(five, { cwd, invocationCwd: requestedCwd(cwd) });
+  expect(text).toBe(`cwd: ${cwd}\n${fixture('five.expected')}`);
 });
 
 it('keeps the complete detailed response at the 16 MiB native frame limit', async () => {
@@ -200,9 +228,9 @@ it('checks the whole concatenated output, not event chunk boundaries', async () 
       );
     })
     .join('\n');
-  const { goDisplay, text, detailed } = await replay(stdout);
+  const { goDisplay, text } = await replay(stdout);
   expect(goDisplay).toEqual({ package: packageName, failed: 5, passed: 1 });
-  expect(Buffer.byteLength(detailed) - Buffer.byteLength(text)).toBe(229);
+  expect(text).toBe(fixture('five.expected'));
 });
 
 it.each(['diff', 'side-output'])('keeps the exact captured detailed %s response', async (name) => {
