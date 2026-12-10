@@ -35,6 +35,8 @@ export type ParsedResult = {
   pytestDisplay?: string;
   /** Native proof that the complete unittest transcript is ordinary and shares one origin. */
   unittestDisplay?: true;
+  /** Native proof of a complete, ordinary single-package Go failure stream. */
+  goDisplay?: { package: string; failed: number; passed: number };
 };
 
 export type ObservedRunArgs = {

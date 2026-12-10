@@ -218,6 +218,11 @@ export function formatResult(result: ParsedResult, parserId?: string): string {
     lines.push(result.rawTail);
   }
   const detailed = lines.join('\n');
+  if (parserId === 'go-test-json') {
+    const compact = formatCompactGo(result);
+    if (compact !== undefined && Buffer.byteLength(compact) < Buffer.byteLength(detailed))
+      return compact;
+  }
   if (
     parserId === 'unittest-text' &&
     result.tool === 'unittest' &&
@@ -327,6 +332,49 @@ function ordinaryGoTime(f: ParsedFailure | ParsedSkipped, rows: string[]): strin
     return undefined;
   const time = rows[3].match(/\(\d+\.\d{2}s\)$/)?.[0];
   return time && rows[3] === `--- FAIL: ${f.testName} ${time}` ? time : undefined;
+}
+
+function formatCompactGo(result: ParsedResult): string | undefined {
+  const { goDisplay: proof, failures, summary, cwd, logPath } = result;
+  if (
+    !proof ||
+    typeof proof.package !== 'string' ||
+    result.tool !== 'go test' ||
+    result.status !== 'fail' ||
+    result.exitCode !== 1 ||
+    result.cancelled ||
+    (result.terminationSignal !== null && result.terminationSignal !== undefined) ||
+    !failures?.length ||
+    proof.failed !== failures.length ||
+    !Number.isSafeInteger(proof.passed) ||
+    proof.passed < 0 ||
+    summary !== `${proof.failed} failed, ${proof.passed} passed` ||
+    result.skipped?.length ||
+    result.reportPaths?.length ||
+    result.rawTail !== undefined ||
+    typeof cwd !== 'string' ||
+    !path.isAbsolute(cwd) ||
+    typeof logPath !== 'string' ||
+    !path.isAbsolute(logPath) ||
+    /[\p{Cc}\u2028\u2029\ufffd]/u.test(cwd + logPath)
+  )
+    return;
+  const heading = `package: ${proof.package}`;
+  const lines = [`cwd: ${cwd}`, summary, 'exit: 1', heading];
+  for (const f of failures) {
+    const rows = f.details?.split('\n');
+    if (
+      Object.keys(f).length !== 7 || // No fields beyond the ordinary envelope.
+      f.id !== f.testName ||
+      !rows ||
+      rows.pop() !== '' ||
+      rows[0] !== heading ||
+      ordinaryGoTime(f, rows) !== '(0.00s)'
+    )
+      return;
+    lines.push(`  ${f.testName}  ${f.file}:${f.line}: ${f.message}`);
+  }
+  return [...lines, `log: ${logPath}`].join('\n');
 }
 
 // Limit this to spec's generated assertion inspection. Custom error messages,

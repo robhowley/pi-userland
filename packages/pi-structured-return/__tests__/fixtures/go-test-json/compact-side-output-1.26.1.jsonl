@@ -1,0 +1,13 @@
+{"Time":"2026-12-10T14:48:47.409901-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:47.632182-05:00","Action":"output","Package":"example.com/contracts","Output":"TestMain stdout: seed workspace green before running tests\n"}
+{"Time":"2026-12-10T14:48:47.63227-05:00","Action":"output","Package":"example.com/contracts","Output":"TestMain stderr: loaded stale policy set 3\n"}
+{"Time":"2026-12-10T14:48:47.632371-05:00","Action":"run","Package":"example.com/contracts","Test":"TestPolicy"}
+{"Time":"2026-12-10T14:48:47.632384-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPolicy","Output":"=== RUN   TestPolicy\n"}
+{"Time":"2026-12-10T14:48:47.632558-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPolicy","Output":"    probe_test.go:11: expected policy 4, got 3\n"}
+{"Time":"2026-12-10T14:48:47.632577-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPolicy","Output":"--- FAIL: TestPolicy (0.00s)\n"}
+{"Time":"2026-12-10T14:48:47.63258-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestPolicy","Elapsed":0}
+{"Time":"2026-12-10T14:48:47.632587-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\n"}
+{"Time":"2026-12-10T14:48:47.63259-05:00","Action":"output","Package":"example.com/contracts","Output":"TestMain stderr: retained policy dump at fixture/policy.json\n"}
+{"Time":"2026-12-10T14:48:47.633355-05:00","Action":"output","Package":"example.com/contracts","Output":"exit status 1\n"}
+{"Time":"2026-12-10T14:48:47.633368-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\texample.com/contracts\t0.223s\n"}
+{"Time":"2026-12-10T14:48:47.63339-05:00","Action":"fail","Package":"example.com/contracts","Elapsed":0.223}

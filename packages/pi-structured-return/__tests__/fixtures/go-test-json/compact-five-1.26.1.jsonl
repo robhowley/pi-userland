@@ -1,0 +1,34 @@
+{"Time":"2026-12-10T14:48:08.939825-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:09.146682-05:00","Action":"run","Package":"example.com/contracts","Test":"TestContract000"}
+{"Time":"2026-12-10T14:48:09.146731-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract000","Output":"=== RUN   TestContract000\n"}
+{"Time":"2026-12-10T14:48:09.146766-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract000","Output":"    contract0_test.go:3: expected 101, got 100\n"}
+{"Time":"2026-12-10T14:48:09.146784-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract000","Output":"--- FAIL: TestContract000 (0.00s)\n"}
+{"Time":"2026-12-10T14:48:09.14679-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestContract000","Elapsed":0}
+{"Time":"2026-12-10T14:48:09.146795-05:00","Action":"run","Package":"example.com/contracts","Test":"TestContract001"}
+{"Time":"2026-12-10T14:48:09.146797-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract001","Output":"=== RUN   TestContract001\n"}
+{"Time":"2026-12-10T14:48:09.1468-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract001","Output":"--- PASS: TestContract001 (0.00s)\n"}
+{"Time":"2026-12-10T14:48:09.146802-05:00","Action":"pass","Package":"example.com/contracts","Test":"TestContract001","Elapsed":0}
+{"Time":"2026-12-10T14:48:09.147793-05:00","Action":"run","Package":"example.com/contracts","Test":"TestContract100"}
+{"Time":"2026-12-10T14:48:09.147794-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract100","Output":"=== RUN   TestContract100\n"}
+{"Time":"2026-12-10T14:48:09.147804-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract100","Output":"    contract1_test.go:3: expected 102, got 100\n"}
+{"Time":"2026-12-10T14:48:09.147807-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract100","Output":"--- FAIL: TestContract100 (0.00s)\n"}
+{"Time":"2026-12-10T14:48:09.14781-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestContract100","Elapsed":0}
+{"Time":"2026-12-10T14:48:09.149191-05:00","Action":"run","Package":"example.com/contracts","Test":"TestContract200"}
+{"Time":"2026-12-10T14:48:09.149193-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract200","Output":"=== RUN   TestContract200\n"}
+{"Time":"2026-12-10T14:48:09.149195-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract200","Output":"    contract2_test.go:3: expected 103, got 100\n"}
+{"Time":"2026-12-10T14:48:09.149198-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract200","Output":"--- FAIL: TestContract200 (0.00s)\n"}
+{"Time":"2026-12-10T14:48:09.1492-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestContract200","Elapsed":0}
+{"Time":"2026-12-10T14:48:09.150919-05:00","Action":"run","Package":"example.com/contracts","Test":"TestContract300"}
+{"Time":"2026-12-10T14:48:09.150921-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract300","Output":"=== RUN   TestContract300\n"}
+{"Time":"2026-12-10T14:48:09.150923-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract300","Output":"    contract3_test.go:3: expected 101, got 100\n"}
+{"Time":"2026-12-10T14:48:09.150925-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract300","Output":"--- FAIL: TestContract300 (0.00s)\n"}
+{"Time":"2026-12-10T14:48:09.150927-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestContract300","Elapsed":0}
+{"Time":"2026-12-10T14:48:09.151784-05:00","Action":"run","Package":"example.com/contracts","Test":"TestContract400"}
+{"Time":"2026-12-10T14:48:09.151786-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract400","Output":"=== RUN   TestContract400\n"}
+{"Time":"2026-12-10T14:48:09.151787-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract400","Output":"    contract4_test.go:3: expected 102, got 100\n"}
+{"Time":"2026-12-10T14:48:09.151789-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract400","Output":"--- FAIL: TestContract400 (0.00s)\n"}
+{"Time":"2026-12-10T14:48:09.151791-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestContract400","Elapsed":0}
+{"Time":"2026-12-10T14:48:09.152791-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\n"}
+{"Time":"2026-12-10T14:48:09.153442-05:00","Action":"output","Package":"example.com/contracts","Output":"exit status 1\n"}
+{"Time":"2026-12-10T14:48:09.153448-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\texample.com/contracts\t0.213s\n"}
+{"Time":"2026-12-10T14:48:09.153454-05:00","Action":"fail","Package":"example.com/contracts","Elapsed":0.214}

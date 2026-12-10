@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
+mod compact;
+
 #[derive(Default)]
 struct TestState {
     output: String,
@@ -91,12 +93,13 @@ fn observe(state: &mut TestState, test: &str, output: &str, frame: &Regex) {
 // One-record lookahead distinguishes a final BOM from an internal invalid BOM.
 fn records(
     reader: &mut impl BufRead,
-    mut consume: impl FnMut(&str) -> Result<(), String>,
+    mut consume: impl FnMut(&str, bool) -> Result<(), String>,
 ) -> Result<bool, String> {
     let mut raw = Vec::new();
     let mut pending = Vec::new();
     let mut has_pending = false;
     let mut first = true;
+    let mut exact = true;
     loop {
         raw.clear();
         if reader
@@ -106,12 +109,17 @@ fn records(
         {
             break;
         }
+        // The display proof cannot use the detailed parser's whitespace recovery.
+        exact &= raw.starts_with(b"{") && raw.ends_with(b"}\n");
         if trim(&String::from_utf8_lossy(&raw)).is_empty() {
             continue;
         }
         if has_pending {
             let text = String::from_utf8_lossy(&pending);
-            consume(if first { trim_start(&text) } else { &text })?;
+            consume(
+                if first { trim_start(&text) } else { &text },
+                exact && matches!(text, Cow::Borrowed(_)),
+            )?;
             first = false;
         }
         std::mem::swap(&mut raw, &mut pending);
@@ -119,7 +127,10 @@ fn records(
     }
     if has_pending {
         let text = String::from_utf8_lossy(&pending);
-        consume(if first { trim(&text) } else { trim_end(&text) })?;
+        consume(
+            if first { trim(&text) } else { trim_end(&text) },
+            exact && matches!(text, Cow::Borrowed(_)),
+        )?;
     }
     Ok(has_pending)
 }
@@ -139,10 +150,19 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut build_output: HashMap<String, String> = HashMap::new();
     let mut failed_packages = Vec::new();
     let mut passed = 0;
-    let has_content = records(&mut reader, |line| {
+    let mut proof = (ctx.artifact_paths.is_empty()
+        && std::fs::metadata(&ctx.stderr_path).is_ok_and(|m| m.is_file() && m.len() == 0))
+    .then(compact::Run::default);
+    let has_content = records(&mut reader, |line, exact| {
         let source = super::json_support::json_source(line);
         let line = source.as_ref();
-        let event = match serde_json::from_str::<GoEvent<'_>>(line) {
+        let event = match compact::event(
+            &mut proof,
+            line,
+            exact && matches!(source, Cow::Borrowed(_)),
+            &states,
+            &packages,
+        ) {
             Ok(event) => event,
             Err(_) => {
                 // Invalid JSON lines are ignored. JSON null is valid JSON but
@@ -219,6 +239,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     if !has_content {
         return Ok(without_failures("go test", "error", "no output", ctx));
     }
+    let mut proof = proof.filter(|run| run.finished);
     let mut failures = Vec::with_capacity(failed_names.len());
     for (package, test, state) in &failed_names {
         let mut failure = Map::new();
@@ -262,6 +283,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             }
         } else {
             failure.insert("message".to_owned(), json!("test failed"));
+        }
+        if proof.is_some() && !compact::failure_matches(package, test, &state.output, &failure) {
+            proof = None;
         }
         failures.push(Value::Object(failure));
     }
@@ -317,7 +341,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         ));
     }
     parts.push(format!("{passed} passed"));
-    Ok(result(
+    let mut parsed = result(
         "go test",
         if failed > 0 || package_count > 0 {
             "fail"
@@ -327,5 +351,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         parts.join(", "),
         failures,
         ctx,
-    ))
+    );
+    if let Some(run) = proof.filter(|_| failed > 0 && package_count == 0) {
+        parsed["goDisplay"] = json!({"package": run.package, "failed": failed, "passed": passed});
+    }
+    Ok(parsed)
 }

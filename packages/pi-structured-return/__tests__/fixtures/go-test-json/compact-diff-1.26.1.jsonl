@@ -1,0 +1,13 @@
+{"Time":"2026-12-10T14:48:42.589196-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:42.770216-05:00","Action":"run","Package":"example.com/contracts","Test":"TestDiff"}
+{"Time":"2026-12-10T14:48:42.770243-05:00","Action":"output","Package":"example.com/contracts","Test":"TestDiff","Output":"=== RUN   TestDiff\n"}
+{"Time":"2026-12-10T14:48:42.77027-05:00","Action":"output","Package":"example.com/contracts","Test":"TestDiff","Output":"    probe_test.go:6: config mismatch (-want +got):\n"}
+{"Time":"2026-12-10T14:48:42.770278-05:00","Action":"output","Package":"example.com/contracts","Test":"TestDiff","Output":"        - enabled=true\n"}
+{"Time":"2026-12-10T14:48:42.770279-05:00","Action":"output","Package":"example.com/contracts","Test":"TestDiff","Output":"        + enabled=false\n"}
+{"Time":"2026-12-10T14:48:42.77028-05:00","Action":"output","Package":"example.com/contracts","Test":"TestDiff","Output":"        reason: résumé worker toggle\n"}
+{"Time":"2026-12-10T14:48:42.770284-05:00","Action":"output","Package":"example.com/contracts","Test":"TestDiff","Output":"--- FAIL: TestDiff (0.00s)\n"}
+{"Time":"2026-12-10T14:48:42.770286-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestDiff","Elapsed":0}
+{"Time":"2026-12-10T14:48:42.770288-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\n"}
+{"Time":"2026-12-10T14:48:42.770615-05:00","Action":"output","Package":"example.com/contracts","Output":"exit status 1\n"}
+{"Time":"2026-12-10T14:48:42.77062-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\texample.com/contracts\t0.181s\n"}
+{"Time":"2026-12-10T14:48:42.770625-05:00","Action":"fail","Package":"example.com/contracts","Elapsed":0.181}

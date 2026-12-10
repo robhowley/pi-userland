@@ -1,0 +1,7 @@
+cwd: @cwd@
+1 failed, 0 passed
+exit: 1
+  test: "TestPolicy" (0.00s)
+  probe_test.go:11  expected policy 4, got 3
+    package: example.com/contracts
+log: @log@
