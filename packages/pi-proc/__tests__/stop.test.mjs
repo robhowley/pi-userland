@@ -16,6 +16,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, test, vi } from 'vitest';
+import { Value } from '@sinclair/typebox/value';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-stop-'));
 process.env.PI_PROC_HOME = join(root, 'state');
@@ -44,7 +45,13 @@ const execute = (params, signal = new AbortController().signal) =>
   tool.execute('stop-test', params, signal, () => {}, ctx);
 const decode = (response) => {
   assert.notEqual(response.isError, true, response.content[0].text);
-  return JSON.parse(response.content[0].text);
+  const output = JSON.parse(response.content[0].text);
+  assert.deepEqual(response.structuredContent, output);
+  assert.ok(
+    Value.Check(tool.outputSchema, output),
+    JSON.stringify([...Value.Errors(tool.outputSchema, output)]),
+  );
+  return output;
 };
 const call = async (params, signal) => decode(await execute(params, signal));
 const stop = (...runIds) => call({ action: 'stop', runIds });

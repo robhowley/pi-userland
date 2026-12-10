@@ -22,6 +22,7 @@ import { join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterAll, test, vi } from 'vitest';
+import { Value } from '@sinclair/typebox/value';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-process-'));
 const home = join(root, 'state');
@@ -97,7 +98,13 @@ const execute = (params, signal = new AbortController().signal) =>
   tool.execute('test', params, signal, () => {}, ctx);
 const decode = (response) => {
   assert.notEqual(response.isError, true, response.content[0].text);
-  return JSON.parse(response.content[0].text);
+  const output = JSON.parse(response.content[0].text);
+  assert.deepEqual(response.structuredContent, output);
+  assert.ok(
+    Value.Check(tool.outputSchema, output),
+    JSON.stringify([...Value.Errors(tool.outputSchema, output)]),
+  );
+  return output;
 };
 const call = async (params) => decode(await execute(params));
 const run = (params = {}) => call({ action: 'run', prompt: 'TASK', ...params });
@@ -366,6 +373,33 @@ test.each(['complete', 'abort', 'throw'])(
     assert.equal(final.runs[0].status, 'completed');
   },
 );
+
+test('aborted sync returns a starting status if the final read sees that persisted status', async () => {
+  const release = gate();
+  const controller = new AbortController();
+  try {
+    const response = await tool.execute(
+      'reread-starting',
+      { action: 'run', prompt: `GATE:${release}` },
+      controller.signal,
+      ({ details: { runningPreview } }) => {
+        controller.abort();
+        const path = join(runs, runningPreview.runId, 'status.json');
+        const state = JSON.parse(readFileSync(path, 'utf8'));
+        writeFileSync(path, JSON.stringify({ ...state, status: 'starting' }));
+      },
+      ctx,
+    );
+    const output = decode(response);
+    const { runId, sessionId } = output;
+    assert.deepEqual(output, { action: 'run', runId, sessionId, status: 'starting' });
+    writeFileSync(release, 'release');
+    await call({ action: 'wait', runIds: [runId] });
+  } finally {
+    writeFileSync(release, 'release');
+    controller.abort();
+  }
+});
 
 test('real wait snapshots link the exact written prompt without adding model fields', async () => {
   const release = gate();
