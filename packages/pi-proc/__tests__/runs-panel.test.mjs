@@ -26,8 +26,10 @@ const root = {
   agent: 'Director',
   mode: 'async',
   status: 'finished',
+  depth: 0,
 };
-const empty = { root, rows: [], partial: false, trackingAvailable: true };
+const conversation = 'current-conversation';
+const snapshot = { rows: [root], partial: false, legacyLaunches: false };
 
 function harness(readTree) {
   const host = {
@@ -57,6 +59,7 @@ function harness(readTree) {
   );
   const ctx = {
     mode: 'tui',
+    sessionManager: { getSessionId: vi.fn(() => conversation) },
     ui: {
       custom: (...args) => InteractiveMode.prototype.showExtensionCustom.call(host, ...args),
     },
@@ -64,7 +67,7 @@ function harness(readTree) {
   return {
     host,
     ctx,
-    open: (runId = root.runId) => handlers.proc(runId, ctx),
+    open: (args = 'ls') => handlers.proc(args, ctx),
     shutdown: () => handlers.session_shutdown(),
     view(width = 76) {
       const lines = host.panel.render(width);
@@ -82,27 +85,29 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   const worker = {
     runId: 'bbbbbbbb-0000-0000-0000-000000000000',
     agent: 'Implementer',
-    depth: 0,
+    depth: 1,
     status: 'running',
     mode: 'detached',
   };
   const grandchild = {
     runId: 'cccccccc-0000-0000-0000-000000000000',
     agent: 'Reviewer',
-    depth: 1,
+    depth: 2,
     status: 'failed',
     exitCode: 31,
     mode: 'sync',
   };
   const readTree = vi
     .fn()
-    .mockResolvedValueOnce(empty)
+    .mockResolvedValueOnce(snapshot)
     .mockResolvedValue({
-      ...empty,
+      ...snapshot,
       partial: true,
       rows: [
+        root,
         worker,
         grandchild,
+        { ...root, runId: 'eeeeeeee-0000-0000-0000-000000000000', agent: undefined },
         ...Array.from({ length: 15 }, (_, i) => ({
           runId: `ddd${String(i).padStart(5, '0')}-0000-0000-0000-000000000000`,
           agent: '長'.repeat(80),
@@ -113,16 +118,19 @@ test('the host keeps one panel open while statuses change, and all rows can be r
       ],
     });
   const h = harness(readTree);
-  const open = h.open();
+  const open = h.open(' \tls \t');
   await tick();
   const panel = h.host.panel;
-  assert.match(h.view(), /Director aaaaaaaa · Finished\n +No tracked descendants/);
-  await advance();
-  assert.equal(h.host.panel, panel);
-  assert.match(h.view(), /Workers: 1 running · 1 failed · 15 unknown\n +Partial results/);
   assert.match(
     h.view(),
-    /↳ Implementer bbbbbbbb · Running · detached\n {3}↳ Reviewer cccccccc · Failed · exit 31/,
+    /Runs for this conversation\n +Runs: 1 finished\n Director aaaaaaaa · Finished/,
+  );
+  await advance();
+  assert.equal(h.host.panel, panel);
+  assert.match(h.view(), /Runs: 1 running · 1 failed · 2 finished · 15 unknown\n +Partial results/);
+  assert.match(
+    h.view(),
+    /\n Director aaaaaaaa · Finished\n {3}↳ Implementer bbbbbbbb · Running · detached\n {5}↳ Reviewer cccccccc · Failed · exit 31\n Run eeeeeeee · Finished/,
   );
   assert.match(h.view(35), /bbbbbbbb · Running/);
   h.view(8);
@@ -134,7 +142,7 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   await open;
   assert.equal(h.host.panel, undefined);
   await advance();
-  assert.deepEqual(readTree.mock.calls, [[root.runId], [root.runId]]);
+  assert.deepEqual(readTree.mock.calls, [[conversation], [conversation]]);
 });
 
 test('a reopened panel waits for the previous read, then reads fresh without repainting the old panel', async () => {
@@ -142,61 +150,70 @@ test('a reopened panel waits for the previous read, then reads fresh without rep
   const readTree = vi
     .fn()
     .mockReturnValueOnce(promise)
-    .mockResolvedValue({ ...empty, trackingAvailable: false });
+    .mockResolvedValue({ rows: [], partial: false, legacyLaunches: true });
   const h = harness(readTree);
   const first = h.open();
   await tick();
   await advance();
   h.host.panel.handleInput('\x1b');
   await first;
+  h.ctx.sessionManager.getSessionId.mockReturnValue('new-conversation');
   const second = h.open();
   await tick();
   await advance();
-  assert.equal(readTree.mock.calls.length, 1);
-  resolve(empty);
+  assert.deepEqual(readTree.mock.calls, [[conversation]]);
+  resolve(snapshot);
   await tick();
   assert.equal(h.host.ui.requestRender.mock.calls.length, 1);
-  assert.equal(readTree.mock.calls.length, 2);
-  assert.match(h.view(), /Descendant tracking unavailable/);
-  assert.doesNotMatch(h.view(), /No tracked descendants/);
+  assert.deepEqual(readTree.mock.calls, [[conversation], ['new-conversation']]);
+  assert.match(h.view(), /No tracked launches for this conversation/);
+  assert.match(h.view(), /Older launches without a recorded conversation may be missing/);
+  assert.doesNotMatch(h.view(), /Director|Partial results/);
   h.shutdown();
   await second;
   await advance();
   assert.equal(readTree.mock.calls.length, 2);
 });
 
-test('unconfirmed and missing lookups are distinct', async () => {
+test('incomplete discovery is distinct from unknown run status', async () => {
   const readTree = vi
     .fn()
     .mockRejectedValueOnce(new Error('store inaccessible'))
-    .mockResolvedValue({
-      rows: [],
-      partial: false,
-      trackingAvailable: false,
-    });
+    .mockResolvedValue({ ...snapshot, rows: [{ ...root, status: 'unknown' }] });
   const h = harness(readTree);
   const open = h.open();
   await tick();
-  assert.match(h.view(), /Run aaaaaaaa · unavailable\n +Partial results/);
+  assert.match(h.view(), /Runs for this conversation\n +Partial results/);
+  assert.doesNotMatch(h.view(), /No tracked launches|Unknown/);
   await advance();
-  assert.match(h.view(), /Run aaaaaaaa · not found/);
-  assert.doesNotMatch(h.view(), /Partial results|No tracked descendants/);
+  assert.match(h.view(), /Director aaaaaaaa · Unknown/);
+  assert.doesNotMatch(h.view(), /Partial results|No tracked launches/);
   h.host.panel.handleInput('\x1b');
   await open;
 });
 
-test('usage errors stay in the panel, and non-TUI calls do nothing', async () => {
+test.each(['', '   ', root.runId, 'list', 'LS', 'ls anything'])(
+  'rejects /proc arguments %j without reading storage',
+  async (args) => {
+    const readTree = vi.fn();
+    const h = harness(readTree);
+    const open = h.open(args);
+    await advance();
+    assert.equal(h.view(), ' Usage: /proc ls\n Esc close');
+    h.host.panel.handleInput('\x1b');
+    await open;
+    assert.equal(readTree.mock.calls.length, 0);
+    assert.equal(h.ctx.sessionManager.getSessionId.mock.calls.length, 0);
+  },
+);
+
+test('non-TUI calls do nothing', async () => {
   const readTree = vi.fn();
   const h = harness(readTree);
   h.ctx.mode = 'rpc';
   await h.open();
+  await advance();
   assert.equal(h.host.panel, undefined);
-  h.ctx.mode = 'tui';
-  const open = h.open('');
-  await tick();
-  assert.match(h.view(), /Usage: \/proc <run-id>/);
-  h.host.panel.handleInput('\x1b');
-  await open;
   assert.equal(readTree.mock.calls.length, 0);
 });
 

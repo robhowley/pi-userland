@@ -678,7 +678,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
       .map((line) => line.trimEnd())
       .join('\n');
   const receipt = `↗ Launched · 12345678\n  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running`;
-  assert.equal(unpad(result(snapshot, { args, expanded: true })), `${receipt}\n  /proc ${runId}`);
+  assert.equal(unpad(result(snapshot, { args, expanded: true })), `${receipt}\n  /proc ls`);
   const logs = {
     stdout: '/nonexistent/state # artifacts/stdout.log',
     stderr: '/nonexistent/state # artifacts/stderr.log',
@@ -687,7 +687,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
   assert.equal(result(linked, { args }), result(snapshot, { args }));
   assert.equal(
     unpad(result(linked, { args, expanded: true })),
-    `${receipt}\n  Files:   stdout  stderr\n  /proc ${runId}`,
+    `${receipt}\n  Files:   stdout  stderr\n  /proc ls`,
   );
   for (const options of [{ isPartial: true }, { isError: true }]) {
     const ctx = context(args, options);
@@ -769,7 +769,7 @@ test.each([undefined, 'sync'])(
       );
       const rendered = component.render(width);
       const launch = asyncComponent.render(width);
-      const hint = launch.findIndex((line) => line.includes('/proc '));
+      const hint = launch.findIndex((line) => stripVTControlCharacters(line).trim() === '/proc ls');
       assert.ok(hint >= 0);
       assert.deepEqual(rendered, launch.slice(hint - rendered.length, hint));
     }

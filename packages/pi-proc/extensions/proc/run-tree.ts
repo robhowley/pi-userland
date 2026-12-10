@@ -12,16 +12,16 @@ export type RunTreeRun = {
 };
 
 export type RunTree = {
-  root?: RunTreeRun;
   rows: Array<RunTreeRun & { depth: number }>;
   partial: boolean;
-  trackingAvailable: boolean;
+  legacyLaunches: boolean;
 };
 
 type RunRecord = Omit<RunTreeRun, 'status'> & {
   status: 'starting' | 'running' | 'completed' | 'failed';
   startedAt: string;
   parentRunId?: string | null;
+  launcherSessionId?: unknown;
   processIdentity?: string;
 };
 
@@ -94,12 +94,11 @@ async function sortSiblings<State extends RunRecord>(siblings: State[]): Promise
 
 export async function scanRunTree<State extends RunRecord>(
   runsDir: string,
-  rootId: string,
+  launcherSessionId: string,
   readState: (id: string) => State,
   verifyLive: (state: State) => boolean,
 ): Promise<RunTree> {
-  const tree: RunTree = { rows: [], partial: false, trackingAvailable: false };
-  if (!runIdPattern.test(rootId)) return tree;
+  const tree: RunTree = { rows: [], partial: false, legacyLaunches: false };
 
   const readRecord = async (id: string) => {
     // The writer only replaces status.json with regular files via rename. Skip malformed
@@ -109,43 +108,37 @@ export async function scanRunTree<State extends RunRecord>(
     return readState(id);
   };
 
-  let root: State;
+  let dir;
   try {
-    if (!(await lstat(join(runsDir, rootId))).isDirectory())
-      throw new Error('Invalid run directory');
+    dir = await opendir(runsDir);
   } catch (error) {
     tree.partial = !missing(error);
     return tree;
   }
-  try {
-    root = await readRecord(rootId);
-  } catch {
-    tree.partial = true;
-    return tree;
-  }
-  tree.trackingAvailable = root.parentRunId !== undefined;
 
   const readIds = new Set<string>();
+  const launches: State[] = [];
   const children = new Map<string, State[]>();
-  const addRecord = (record: State) => {
-    readIds.add(record.runId);
-    const parent = record.parentRunId;
-    if (parent === undefined || parent === null) return;
-    const siblings = children.get(parent);
-    if (siblings) siblings.push(record);
-    else children.set(parent, [record]);
-  };
-  addRecord(root);
   try {
     let entries = 0;
     // Keep advancing this directory stream past unrelated records without taking
     // over the event loop, even in batches with no status reads.
-    for await (const entry of await opendir(runsDir)) {
+    for await (const entry of dir) {
       if (++entries % batchSize === 0) await setImmediate();
-      if (entry.name === rootId || !runIdPattern.test(entry.name)) continue;
+      if (!runIdPattern.test(entry.name)) continue;
       try {
         if (!entry.isDirectory()) throw new Error('Invalid run directory');
-        addRecord(await readRecord(entry.name));
+        const record = await readRecord(entry.name);
+        readIds.add(record.runId);
+        const launcher = record.launcherSessionId;
+        if (launcher === undefined) tree.legacyLaunches = true;
+        else if (typeof launcher !== 'string' || !launcher.trim()) tree.partial = true;
+        else if (launcher === launcherSessionId) launches.push(record);
+        const parent = record.parentRunId;
+        if (parent === undefined || parent === null) continue;
+        const siblings = children.get(parent);
+        if (siblings) siblings.push(record);
+        else children.set(parent, [record]);
       } catch {
         tree.partial = true;
       }
@@ -160,18 +153,41 @@ export async function scanRunTree<State extends RunRecord>(
     if (!readIds.has(parent)) tree.partial = true;
   }
 
+  // Remove nested matches before projecting, even if they sort before an ancestor.
+  const orderedLaunches = await sortSiblings(launches);
+  const roots = new Set(orderedLaunches);
+  const visited = new Set<State>();
+  let steps = 0;
+  for (const launch of orderedLaunches) {
+    if (++steps % batchSize === 0) await setImmediate();
+    if (visited.has(launch)) continue;
+    visited.add(launch);
+    const pending = [launch];
+    while (pending.length) {
+      for (const child of children.get(pending.pop()!.runId) ?? []) {
+        if (++steps % batchSize === 0) await setImmediate();
+        // A run has one parent, so a cycle cannot be entered from outside it.
+        // Keep this launch as its root; projection will flag the back edge.
+        if (child === launch) continue;
+        roots.delete(child);
+        if (visited.has(child)) continue;
+        visited.add(child);
+        pending.push(child);
+      }
+    }
+  }
+
   let probes = 0;
   let probeMs = 0;
   const project = async (state: State): Promise<RunTreeRun> => {
     const { runId, mode, agent } = state;
     const dir = join(runsDir, runId);
-    if (state.parentRunId !== undefined) {
-      try {
-        if (!(await lstat(join(dir, trackingReadyFile))).isFile()) tree.partial = true;
-      } catch {
-        // A missing or unreadable acknowledgement leaves a coverage gap, not a status change.
+    try {
+      if (state.parentRunId === undefined || !(await lstat(join(dir, trackingReadyFile))).isFile())
         tree.partial = true;
-      }
+    } catch {
+      // A missing or unreadable acknowledgement leaves a coverage gap, not a status change.
+      tree.partial = true;
     }
     const row = { runId, mode, ...(agent === undefined ? {} : { agent }) };
     if (state.status === 'completed' || state.status === 'failed')
@@ -208,8 +224,7 @@ export async function scanRunTree<State extends RunRecord>(
     return { ...row, status: 'unknown' };
   };
 
-  tree.root = await project(root);
-  const seen = new Set([rootId]);
+  const seen = new Set<State>();
   const pending: Array<{ state: State; depth: number }> = [];
   const pushChildren = async (id: string, depth: number) => {
     const siblings = children.get(id);
@@ -220,16 +235,18 @@ export async function scanRunTree<State extends RunRecord>(
       pending.push({ state: ordered[i]!, depth });
     }
   };
-  await pushChildren(rootId, 0);
-  while (pending.length) {
-    const { state, depth } = pending.pop()!;
-    if (seen.has(state.runId)) {
-      tree.partial = true;
-      continue;
+  for (const root of roots) {
+    pending.push({ state: root, depth: 0 });
+    while (pending.length) {
+      const { state, depth } = pending.pop()!;
+      if (seen.has(state)) {
+        tree.partial = true;
+        continue;
+      }
+      seen.add(state);
+      tree.rows.push({ ...(await project(state)), depth });
+      await pushChildren(state.runId, depth + 1);
     }
-    seen.add(state.runId);
-    tree.rows.push({ ...(await project(state)), depth });
-    await pushChildren(state.runId, depth + 1);
   }
   return tree;
 }

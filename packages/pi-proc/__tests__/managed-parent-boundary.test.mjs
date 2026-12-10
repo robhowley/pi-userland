@@ -27,7 +27,8 @@ test.each([
     mkdirSync(other);
     writeFileSync(
       fixture,
-      `import fs from 'node:fs';
+      `import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { stripVTControlCharacters } from 'node:util';
@@ -47,6 +48,7 @@ if (${scenario === 'no process identity'}) {
 }
 const { default: piProc } = await import(${JSON.stringify(new URL('../extensions/proc/index.ts', import.meta.url).href)});
 const prompt = fs.readFileSync(0, 'utf8');
+assert.equal(JSON.parse(process.env.PI_PROC_MANAGED_RUN ?? '{}').launcherSessionId, undefined);
 let tool, runs, start;
 piProc({
   registerCommand(name, value) { if (name === 'proc') runs = value; },
@@ -54,19 +56,26 @@ piProc({
   on(event, handler) { if (event === 'session_start') start = handler; },
   registerTool(value) { tool = value; },
 });
-const ctx = { cwd: process.cwd(), hasUI: false, sessionManager: { getSessionId: () => 'fixture' } };
+let conversation = 'session-at-start';
+const ctx = { cwd: process.cwd(), hasUI: false, sessionManager: { getSessionId: () => conversation } };
 await start({}, ctx);
+conversation = prompt;
 if (prompt !== 'leaf') {
-  const response = await tool.execute('test', {
+  const launched = tool.execute('test', {
     action: 'run', prompt: prompt === 'outer' ? 'child' : 'leaf',
     cwd: ${JSON.stringify(other)},
+    ...(prompt === 'outer' ? { sessionId: './director.jsonl' } : {}),
   }, undefined, undefined, ctx);
+  // Resume admission yields. The recorded launcher must still be the original tool context.
+  conversation = 'session-after-launch';
+  const response = await launched;
   if (response.isError) throw new Error(response.content[0].text);
   const run = response.structuredContent;
   let panel;
   if (prompt === 'outer') {
-    await runs.handler(run.runId, {
-      mode: 'tui', ui: { custom: (factory) => new Promise((done) => {
+    await runs.handler('ls', {
+      mode: 'tui', sessionManager: { getSessionId: () => prompt },
+      ui: { custom: (factory) => new Promise((done) => {
         const tui = { terminal: { rows: 10 }, requestRender() {
           panel = stripVTControlCharacters(view.render(76).join('\\n'));
           view.handleInput('\\x1b');
@@ -105,15 +114,23 @@ if (prompt !== 'leaf') {
       }),
     );
     assert.equal(run.status, 'completed', JSON.stringify(run));
-    assert.equal(stateOf(run).parentRunId, null);
+    const directorState = stateOf(run);
+    assert.equal(directorState.parentRunId, null);
+    assert.equal(directorState.sessionId, './director.jsonl');
+    assert.equal(directorState.launcherSessionId, 'outer');
     const { run: leaf, setting } = JSON.parse(run.result);
     const childStore = scenario === 'changed store' ? otherStore : store;
     assert.equal(leaf.logPath, join(childStore, 'runs', leaf.runId, 'stdout.log'));
     assert.equal(setting, scenario === 'changed store' ? otherStore : homeSetting);
     const linked = scenario === 'relative store' || scenario === 'no process identity';
-    if (scenario === 'no process identity') assert.equal(stateOf(run).processIdentity, undefined);
-    assert.equal(stateOf(leaf).parentRunId, linked ? run.runId : null);
-    assert.doesNotMatch(panel, /No tracked descendants/);
+    if (scenario === 'no process identity') assert.equal(directorState.processIdentity, undefined);
+    const leafState = stateOf(leaf);
+    assert.equal(leafState.parentRunId, linked ? run.runId : null);
+    assert.equal(leafState.launcherSessionId, 'child');
+    assert.notEqual(leafState.sessionId, leafState.launcherSessionId);
+    assert.match(panel, /Runs for this conversation/);
+    assert.match(panel, new RegExp(`Run ${run.runId.slice(0, 8)} · Finished`));
+    assert.doesNotMatch(panel, /No tracked launches for this conversation/);
     if (linked) {
       assert.match(panel, new RegExp(`${leaf.runId.slice(0, 8)} · Finished`));
       assert.doesNotMatch(panel, /Partial results/);

@@ -204,6 +204,7 @@ const reserved = {
 interface State {
   runId: string;
   parentRunId?: string | null; // Absent on legacy records only.
+  launcherSessionId?: string; // Absent on legacy records only.
   sessionId: string;
   cwd: string;
   mode: 'sync' | 'async' | 'detached';
@@ -487,11 +488,11 @@ async function stopRun(initial: State) {
   }
 }
 
-export function readRunTree(runId: string): Promise<RunTree> {
+export function readRunTree(launcherSessionId: string): Promise<RunTree> {
   // Unlike inspect(), require the recorded private wrapper and don't infer exit or save state.
   return scanRunTree(
     runsDir,
-    runId,
+    launcherSessionId,
     readState,
     (state) => processIdentity(state) === state.processIdentity,
   );
@@ -1792,7 +1793,7 @@ export default function piProc(pi: ExtensionAPI) {
               padding,
             ),
           );
-          if (!sync) result.addChild(processText(plainText(`  /proc ${run.runId}`), true));
+          if (!sync) result.addChild(processText('  /proc ls', true));
           if (sync) {
             result.addChild(
               processText(
@@ -1985,6 +1986,7 @@ export default function piProc(pi: ExtensionAPI) {
             ? agent.instructions
             : undefined;
         const sessionId = params.sessionId ?? randomUUID();
+        const launcherSessionId = ctx.sessionManager.getSessionId();
         const conflicts =
           params.sessionId === undefined
             ? undefined
@@ -1999,6 +2001,7 @@ export default function piProc(pi: ExtensionAPI) {
         const state: State = {
           runId,
           parentRunId: resolve(getAgentDir()) === profile ? (managedParent?.runId ?? null) : null,
+          launcherSessionId,
           sessionId,
           cwd,
           mode,

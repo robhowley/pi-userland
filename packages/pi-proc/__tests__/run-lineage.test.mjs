@@ -98,7 +98,9 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
   const { root, cwd, invoke, file, records } = lineageFixture();
   const release = join(root, 'release-detached');
   try {
-    await invoke('launch');
+    const { stdout: launchOutput } = await invoke('launch');
+    const launcherSessionId = launchOutput.trim();
+    assert.ok(launcherSessionId);
     const original = records();
     const a = original['director A'];
     const b = original['director B'];
@@ -118,7 +120,11 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
     assert.equal(existsSync(file(detached, 'exit')), false);
     process.kill(detached.pid, 0);
 
-    await invoke(`resume ${a.sessionId}`);
+    const { stdout: resumeOutput } = await invoke(`resume ${a.sessionId}`);
+    const resumerSessionId = resumeOutput.trim();
+    assert.ok(resumerSessionId);
+    assert.notEqual(resumerSessionId, a.sessionId);
+    assert.notEqual(resumerSessionId, launcherSessionId);
     const resumed = records()['resumed director'];
     assert.notEqual(resumed.runId, a.runId);
     // Compare the real Pi session IDs, not just pi-proc's original resume selector.
@@ -156,6 +162,19 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
       detached: a.runId,
       'detached before release': a.runId,
     });
+    expect(
+      Object.fromEntries(Object.entries(final).map(([step, run]) => [step, run.launcherSessionId])),
+    ).toStrictEqual({
+      'director A': launcherSessionId,
+      'director B': launcherSessionId,
+      'resumed director': resumerSessionId,
+      'worker A': a.sessionId,
+      'worker B': b.sessionId,
+      'resumed worker': a.sessionId,
+      grandchild: final['worker A'].sessionId,
+      unrelated: a.sessionId, // Same session ID as director A, but not launched by its execution.
+      detached: a.sessionId,
+    });
   } finally {
     try {
       writeFileSync(release, '');
@@ -170,9 +189,10 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
   }
 }, 45000);
 
-async function startRunsTui({ cwd, profile }) {
+async function startRunsTui({ cwd, profile }, sessionManager = SessionManager.create(cwd)) {
   let input;
   let output = '';
+  const plainOutput = () => stripVTControlCharacters(output).slice(-8000);
   let turns = 0;
   const noop = () => {};
   // Pi's Terminal injection runs the real TUI without depending on a system PTY.
@@ -185,7 +205,7 @@ async function startRunsTui({ cwd, profile }) {
       output += data;
     },
     rows: 28,
-    columns: 110,
+    columns: 76, // The panel fills the width, so its rows do not mix with history.
     kittyProtocolActive: false,
     hideCursor: noop,
     showCursor: noop,
@@ -230,7 +250,7 @@ async function startRunsTui({ cwd, profile }) {
       const result = await createAgentSessionFromServices({ services, sessionManager, model });
       return { ...result, services, diagnostics: services.diagnostics };
     },
-    { cwd, agentDir: profile, sessionManager: SessionManager.create(cwd) },
+    { cwd, agentDir: profile, sessionManager },
   );
   const { session } = runtime;
   const tui = new InteractiveMode(runtime, { terminal, tuiMode: 'regular' });
@@ -250,20 +270,27 @@ async function startRunsTui({ cwd, profile }) {
     clearOutput: () => {
       output = '';
     },
+    output: plainOutput,
     see: async (pattern) => {
-      await expect
-        .poll(() => stripVTControlCharacters(output).slice(-8000), { timeout: 8000 })
-        .toMatch(pattern);
+      await expect.poll(plainOutput, { timeout: 8000 }).toMatch(pattern);
     },
-    conversation: () =>
-      structuredClone({
+    conversation: () => {
+      const path = session.sessionManager.getSessionFile();
+      return structuredClone({
         entries: session.sessionManager.getEntries(),
         messages: session.messages,
+        persisted: path && existsSync(path) ? fileSnapshot(path) : undefined,
         turns,
-      }),
+      });
+    },
     stop,
   };
 }
+
+const fileSnapshot = (path) => ({
+  text: readFileSync(path, 'utf8'),
+  mtime: statSync(path).mtimeMs,
+});
 
 function storeSnapshot(store) {
   return Object.fromEntries(
@@ -271,7 +298,7 @@ function storeSnapshot(store) {
       .filter((entry) => entry.isFile())
       .map(({ parentPath, name }) => {
         const path = join(parentPath, name);
-        return [path, { text: readFileSync(path, 'utf8'), mtime: statSync(path).mtimeMs }];
+        return [path, fileSnapshot(path)];
       }),
   );
 }
@@ -279,9 +306,9 @@ function storeSnapshot(store) {
 const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
 const short = (run) => run.runId.slice(0, 8);
 
-test('real /proc follows a detached grandchild across fresh Pi sessions', async () => {
+test('real /proc ls isolates conversations and follows a detached grandchild after reopen', async () => {
   const fixture = lineageFixture();
-  const { root, profile, env, file, records } = fixture;
+  const { cwd, root, profile, env, file, records } = fixture;
   const store = join(profile, 'pi-proc');
   for (const [key, value] of Object.entries(env)) {
     if (key !== 'PATH') vi.stubEnv(key, value);
@@ -289,7 +316,24 @@ test('real /proc follows a detached grandchild across fresh Pi sessions', async 
   vi.stubEnv('PI_PROC_HOME', undefined);
   vi.stubEnv('PI_PROC_MANAGED_RUN', undefined);
   const release = (gate) => writeFileSync(join(root, gate), '');
+  const command = '/proc ls';
+  const heading = /Runs for this conversation/;
+  const empty = /No tracked launches for this conversation/;
   let ui;
+  const checkPanel = async (...patterns) => {
+    const conversation = ui.conversation();
+    const before = storeSnapshot(store);
+    ui.clearOutput();
+    const opened = ui.session.prompt(command);
+    await ui.see(heading);
+    for (const pattern of patterns) await ui.see(pattern);
+    const panel = ui.output();
+    ui.input('\x1b');
+    await opened;
+    assert.deepEqual(ui.conversation(), conversation);
+    assert.deepEqual(storeSnapshot(store), before);
+    return panel;
+  };
   try {
     ui = await startRunsTui(fixture);
     await ui.session.prompt('lineage runs launch');
@@ -299,23 +343,32 @@ test('real /proc follows a detached grandchild across fresh Pi sessions', async 
     await expect
       .poll(() => existsSync(file(director, 'tracking-ready')), { timeout: 8000 })
       .toBe(true);
-    const command = `/proc ${director.runId}`;
+    ui.clearOutput();
     ui.input('\x0f'); // Expand the production launch card.
-    await ui.see(new RegExp(command));
+    await ui.see(/\/proc ls *$/m);
+    const originalSessionId = ui.session.sessionManager.getSessionId();
+    const sessionFile = ui.session.sessionManager.getSessionFile();
+    assert.ok(sessionFile && existsSync(sessionFile));
+    assert.equal(director.launcherSessionId, originalSessionId);
+    const directorRow = `^ Run ${short(director)} · `;
     const originalSession = ui.conversation();
     const beforeOpen = storeSnapshot(store);
 
     ui.clearOutput();
     const firstPanel = ui.session.prompt(command);
-    await ui.see(new RegExp(`Run ${short(director)} · Running`));
-    await ui.see(/No tracked descendants/);
+    await ui.see(heading);
+    await ui.see(/^ *Runs: 1 running *$/m);
+    await ui.see(new RegExp(`${directorRow}Running *$`, 'm'));
     assert.deepEqual(storeSnapshot(store), beforeOpen);
 
     release('start-runs-worker');
-    await ui.see(/Workers: 2 running/);
+    await ui.see(/^ *Runs: 3 running *$/m);
     const { 'runs worker': worker, 'runs grandchild': grandchild } = records();
     assert.equal(worker.parentRunId, director.runId);
+    assert.equal(worker.launcherSessionId, director.sessionId);
     assert.equal(grandchild.parentRunId, worker.runId);
+    assert.equal(grandchild.launcherSessionId, worker.sessionId);
+    assert.notEqual(grandchild.launcherSessionId, originalSessionId);
     assert.equal(grandchild.mode, 'detached');
     await ui.see(
       new RegExp(
@@ -330,7 +383,6 @@ test('real /proc follows a detached grandchild across fresh Pi sessions', async 
     await firstPanel;
     assert.deepEqual(ui.conversation(), originalSession);
     // Quit the launching context before the director's normal async completion notice.
-    const originalSessionId = ui.session.sessionManager.getSessionId();
     await ui.stop();
     ui = undefined;
     release('finish-runs-director');
@@ -338,27 +390,70 @@ test('real /proc follows a detached grandchild across fresh Pi sessions', async 
     assert.equal(exitOf(file(director, 'exit')), '0');
     assert.equal(exitOf(file(grandchild, 'exit')), undefined);
 
-    const freshCwd = join(root, 'observer');
-    mkdirSync(freshCwd);
-    ui = await startRunsTui({ cwd: freshCwd, profile });
-    assert.notEqual(ui.session.sessionManager.getSessionId(), originalSessionId);
-    const freshSession = ui.conversation();
+    // Same cwd and store, but a fresh conversation with its own direct launch.
+    ui = await startRunsTui(fixture);
+    const otherSessionId = ui.session.sessionManager.getSessionId();
+    assert.notEqual(otherSessionId, originalSessionId);
+    assert.doesNotMatch(await checkPanel(empty), new RegExp(directorRow, 'm'));
+    const agents = join(cwd, '.pi', 'agents');
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, 'other.md'), '---\nname: other\n---\n');
+    await ui.session.prompt('lineage runs other');
+    const other = records()['runs leaf'];
+    assert.ok(other, 'The second conversation must also launch a run');
+    assert.equal(other.launcherSessionId, otherSessionId);
+    assert.equal(other.parentRunId, null);
+    const otherRow = `^ other ${short(other)} · `;
+    assert.doesNotMatch(
+      await checkPanel(/^ *Runs: 1 finished *$/m, new RegExp(`${otherRow}Finished *$`, 'm')),
+      new RegExp(directorRow, 'm'),
+    );
+    await ui.stop();
+    ui = undefined;
+
+    ui = await startRunsTui(fixture, SessionManager.open(sessionFile));
+    assert.equal(ui.session.sessionManager.getSessionId(), originalSessionId);
+    assert.equal(ui.session.sessionManager.getSessionFile(), sessionFile);
+    const reopenedSession = ui.conversation();
     const beforeReopen = storeSnapshot(store);
+    ui.clearOutput();
     const reopened = ui.session.prompt(command);
-    await ui.see(new RegExp(`Run ${short(director)} · Finished`));
-    await ui.see(/Workers: 1 running · 1 finished/);
+    await ui.see(heading);
+    await ui.see(/^ *Runs: 1 running · 2 finished *$/m);
+    await ui.see(new RegExp(`${directorRow}Finished *$`, 'm'));
     await ui.see(new RegExp(`↳ ${short(worker)} · Finished`));
     await ui.see(new RegExp(`↳ ${short(grandchild)} · Running · detached`));
+    assert.doesNotMatch(ui.output(), new RegExp(otherRow, 'm'));
     assert.deepEqual(storeSnapshot(store), beforeReopen);
 
     ui.clearOutput();
     release('finish-runs-grandchild');
+    await ui.see(/^ *Runs: 3 finished *$/m);
     await ui.see(new RegExp(`↳ ${short(grandchild)} · Finished · detached`));
     assert.equal(exitOf(file(grandchild, 'exit')), '0');
     assert.deepEqual(records()['runs grandchild'], grandchild);
+    const afterExit = storeSnapshot(store);
     ui.input('\x1b');
     await reopened;
-    assert.deepEqual(ui.conversation(), freshSession);
+    assert.deepEqual(ui.conversation(), reopenedSession);
+    assert.deepEqual(storeSnapshot(store), afterExit);
+    await ui.stop();
+    ui = undefined;
+
+    ui = await startRunsTui(fixture, SessionManager.forkFrom(sessionFile, cwd));
+    assert.notEqual(ui.session.sessionManager.getSessionId(), originalSessionId);
+    assert.ok(
+      ui.session.messages.some(
+        (message) =>
+          message.role === 'toolResult' &&
+          message.toolName === 'pi_process' &&
+          message.content.some(
+            (item) => item.type === 'text' && item.text.includes(director.runId),
+          ),
+      ),
+      'The fork contains the original launch receipt',
+    );
+    assert.doesNotMatch(await checkPanel(empty), new RegExp(directorRow, 'm'));
   } finally {
     try {
       await ui?.stop();

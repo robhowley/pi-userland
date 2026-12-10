@@ -516,7 +516,7 @@ test('real async exits persist and notify without wait, including failure diagno
         .split('\n')
         .map((line) => line.trimEnd())
         .join('\n'),
-      `↗ Launched · ${launched.runId.slice(0, 8)}\n  Run:     ${launched.runId}\n  Session: ${launched.sessionId}\n  Status:  running\n  Files:   prompt  stdout  stderr\n  /proc ${launched.runId}`,
+      `↗ Launched · ${launched.runId.slice(0, 8)}\n  Run:     ${launched.runId}\n  Session: ${launched.sessionId}\n  Status:  running\n  Files:   prompt  stdout  stderr\n  /proc ls`,
     );
     for (const [label, path] of Object.entries({ prompt: response.details.promptPath, ...logs })) {
       assert.ok(expanded.includes(pathToFileURL(path).href));

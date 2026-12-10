@@ -49,7 +49,12 @@ export default function runLineageFixture(pi) {
       assert.notEqual(prompt, -1, 'Expected a lineage fixture prompt');
       const result = messages.slice(prompt + 1).find((message) => message.role === 'toolResult');
       const step = text(messages[prompt]).trim().slice('lineage '.length);
-      const launchFromConversation = step === 'runs launch';
+      const launch =
+        step === 'runs launch'
+          ? { action: 'run', mode: 'async', prompt: 'lineage runs director' }
+          : step === 'runs other'
+            ? { action: 'run', agent: 'other', prompt: 'lineage runs leaf' }
+            : undefined;
       const stream = createAssistantMessageEventStream();
       stream.end({
         role: 'assistant',
@@ -65,10 +70,8 @@ export default function runLineageFixture(pi) {
               {
                 type: 'toolCall',
                 id: randomUUID(),
-                name: launchFromConversation ? 'pi_process' : 'lineage_fixture',
-                arguments: launchFromConversation
-                  ? { action: 'run', mode: 'async', prompt: 'lineage runs director' }
-                  : { step },
+                name: launch ? 'pi_process' : 'lineage_fixture',
+                arguments: launch ?? { step },
               },
             ],
         usage: {
@@ -169,6 +172,7 @@ export default function runLineageFixture(pi) {
         case 'resumed director':
           await run('resumed worker');
           break;
+        case 'runs leaf':
         case 'grandchild':
         case 'worker B':
         case 'unrelated':

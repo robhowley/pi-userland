@@ -31,33 +31,33 @@ function shortId(runId: string, width: number): string {
   return singleLine(runId).slice(0, width < 22 ? 4 : 8);
 }
 
-function runLabel(run: RunTreeRun, width: number, depth?: number): string {
+function runLabel(run: RunTreeRun, width: number, depth: number): string {
   const status = `${shortId(run.runId, width)} · ${statusLabels[run.status]}`;
   const exit =
     run.status === 'failed' && typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : '';
   const detached = run.mode === 'detached' ? ' · detached' : '';
   const info = status + exit + detached;
   const maxDepth = Math.max(0, Math.floor((width - visibleWidth(status) - 2) / 2));
-  const indent = depth === undefined ? '' : `${'  '.repeat(Math.min(depth, maxDepth))}↳ `;
-  const name = singleLine(run.agent ?? (depth === undefined ? 'Run' : ''));
+  const indent = depth === 0 ? '' : `${'  '.repeat(Math.min(depth, maxDepth))}↳ `;
+  const name = singleLine(run.agent ?? (depth === 0 ? 'Run' : ''));
   const nameWidth = width - visibleWidth(indent + info) - 1;
   return fit(`${indent}${name && nameWidth >= 2 ? `${fit(name, nameWidth)} ` : ''}${info}`, width);
 }
 
 export function registerRunsCommand(
   pi: ExtensionAPI,
-  readTree: (runId: string) => Promise<RunTree>,
+  readTree: (launcherSessionId: string) => Promise<RunTree>,
 ) {
   let closePanel: (() => void) | undefined;
   let reading: Promise<RunTree> | undefined;
   pi.on('session_shutdown', () => closePanel?.());
 
   pi.registerCommand('proc', {
-    description: 'Show tracked descendants of a pi-proc run: /proc <run-id>',
+    description: 'Show runs for this conversation: /proc ls',
     handler: async (args, ctx) => {
       if (ctx.mode !== 'tui' || closePanel) return;
-      const runId = args.trim();
-      const validArgs = runId.length > 0 && !/\s/.test(runId);
+      const launcherSessionId =
+        args.trim() === 'ls' ? ctx.sessionManager.getSessionId() : undefined;
       let closed = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const dispose = () => {
@@ -86,13 +86,13 @@ export function registerRunsCommand(
               // Closing leaves any outstanding read alone. A reopened panel waits for it,
               // then reads a fresh snapshot rather than displaying the old one's result.
               while (reading && !closed) await reading.catch(() => undefined);
-              if (closed) return;
+              if (closed || launcherSessionId === undefined) return;
               let snapshot: RunTree;
               try {
-                reading = readTree(runId);
+                reading = readTree(launcherSessionId);
                 snapshot = await reading;
               } catch {
-                snapshot = { rows: [], partial: true, trackingAvailable: false };
+                snapshot = { rows: [], partial: true, legacyLaunches: false };
               } finally {
                 reading = undefined;
               }
@@ -114,7 +114,7 @@ export function registerRunsCommand(
               tui.requestRender();
               schedule(1000);
             };
-            if (validArgs) schedule(0);
+            if (launcherSessionId !== undefined) schedule(0);
 
             return {
               invalidate() {},
@@ -139,26 +139,24 @@ export function registerRunsCommand(
                 const padding = width >= 24 ? ' ' : '';
                 const cols = width - 2 * padding.length;
                 const rows = tree?.rows ?? [];
-                const lookup = tree ? (tree.partial ? ' · unavailable' : ' · not found') : '';
-                const rootLabel = tree?.root
-                  ? runLabel(tree.root, cols)
-                  : `Run ${shortId(runId, cols)}${lookup}`;
-                const title = validArgs ? rootLabel : 'Usage: /proc <run-id>';
+                const title =
+                  launcherSessionId === undefined
+                    ? 'Usage: /proc ls'
+                    : 'Runs for this conversation';
                 const header = [theme.fg('accent', fit(title, cols))];
-                if (summary) {
+                const addMuted = (text: string) =>
                   header.push(
-                    ...wrapTextWithAnsi(`Workers: ${summary}`, cols).map((line) =>
+                    ...wrapTextWithAnsi(text, cols).map((line) =>
                       theme.fg('muted', fit(line, cols)),
                     ),
                   );
-                }
-                if (validArgs && !tree) header.push(theme.fg('muted', fit('Reading runs…', cols)));
+                if (summary) addMuted(`Runs: ${summary}`);
+                if (launcherSessionId !== undefined && !tree) addMuted('Reading runs…');
                 if (tree) {
                   if (tree.partial) header.push(theme.fg('warning', fit('Partial results', cols)));
-                  if (tree.root && !tree.trackingAvailable)
-                    header.push(theme.fg('muted', fit('Descendant tracking unavailable', cols)));
-                  else if (tree.root && !tree.partial && !rows.length)
-                    header.push(theme.fg('muted', fit('No tracked descendants', cols)));
+                  else if (!rows.length) addMuted('No tracked launches for this conversation');
+                  if (tree.legacyLaunches)
+                    addMuted('Older launches without a recorded conversation may be missing');
                 }
 
                 const height = Math.max(1, Math.min(18, tui.terminal.rows - 2));
