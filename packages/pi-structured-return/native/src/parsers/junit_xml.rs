@@ -5,6 +5,8 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::LazyLock;
 
+mod pytest_display;
+
 #[derive(Clone, Default)]
 struct Location {
     file: Option<String>,
@@ -262,7 +264,7 @@ static PYTEST_ASSERTION_BODY: LazyLock<Regex> = LazyLock::new(|| {
         r"\A(?:async )?def (?P<test>[A-Za-z_][A-Za-z0-9_]*)\([^\n]*\):\n",
         r"(?:> +(?P<call>[^\n]+)\n\n(?P<call_site>[^:\n]+\.py:[1-9][0-9]*): *\n_(?: _)+ *\n\n",
         r"(?P<args>[A-Za-z_][A-Za-z0-9_]* = [^\n]+)\n\n",
-        r"    def [A-Za-z_][A-Za-z0-9_]*\([^\n]*\):\n)?",
+        r"    def (?P<helper>[A-Za-z_][A-Za-z0-9_]*)\((?P<parameters>[^\n]*)\):\n)?",
         r"(?P<source>> +(?P<assertion>assert [^\n]+)(?:\n +\^+)?)\n",
         r"(?P<exception>E +(?:assert [^\n]+|AssertionError: [^\n]+(?:\nE +assert [^\n]+)?))\n\n",
         r"(?P<origin_site>[^:\n]+\.py:[1-9][0-9]*): AssertionError\z",
@@ -698,6 +700,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut issues = Vec::new();
     let mut valid_reports = 0;
     let mut ambiguous = false;
+    let mut pytest_display = None;
     for source in sources {
         let (doc, error) = match read_report(source) {
             Ok(report) => report,
@@ -780,6 +783,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 &mut skipped_cases,
             )?;
         }
+        if complete && pytest && issues.is_empty() && ctx.artifact_paths.len() == 1 {
+            pytest_display = pytest_display::display(root, source, ctx, &failures);
+        }
     }
     let problems = failed + errors;
     let summary = if !issues.is_empty() || ambiguous || errors > 0.0 || problems + skipped > tests {
@@ -835,6 +841,9 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     );
     if !skipped_cases.is_empty() {
         parsed["skipped"] = Value::Array(skipped_cases);
+    }
+    if let Some(display) = pytest_display {
+        parsed["pytestDisplay"] = Value::String(display);
     }
     Ok(parsed)
 }

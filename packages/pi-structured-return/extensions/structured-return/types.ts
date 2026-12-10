@@ -31,6 +31,8 @@ export type ParsedResult = {
   skipped?: ParsedSkipped[];
   logPath?: string;
   rawTail?: string;
+  /** Private renderer handoff for a pytest console/report pair checked by the native parser. */
+  pytestDisplay?: string;
 };
 
 export type ObservedRunArgs = {

@@ -156,6 +156,19 @@ export default function structuredReturn(pi: ExtensionAPI) {
 }
 
 export function formatResult(result: ParsedResult, parserId?: string): string {
+  if (
+    parserId === 'junit-xml' &&
+    result.tool === 'junit' &&
+    typeof result.pytestDisplay === 'string' &&
+    result.status === 'fail' &&
+    result.exitCode === 1 &&
+    !result.cancelled &&
+    (result.terminationSignal === null || result.terminationSignal === undefined) &&
+    result.reportPaths?.length === 1 &&
+    result.cwd
+  ) {
+    return `${result.cwd}\n${result.pytestDisplay}; exit: ${result.exitCode}`;
+  }
   const lines: string[] = [];
   if (result.cwd) lines.push(`cwd: ${result.cwd}`);
   lines.push(result.summary);

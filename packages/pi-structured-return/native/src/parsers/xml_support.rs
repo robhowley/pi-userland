@@ -63,6 +63,7 @@ pub struct CaseCounts {
     pub failures: usize,
     pub errors: usize,
     pub skipped: usize,
+    pub plain_passes_by_class: BTreeMap<String, usize>,
     named_records: usize,
     // Keep (name, classname, file), not the full passing testcase tree.
     identities: BTreeSet<(String, String, String)>,
@@ -115,6 +116,14 @@ fn append_node(parent: &mut Node, node: Node) {
                 )
             }) {
                 // Count successful cases without retaining their attributes/tree.
+                if node.children.is_empty() && node.has_plain_case_attributes() {
+                    let class = node.raw_attr("classname").unwrap();
+                    *parent
+                        .direct_cases
+                        .plain_passes_by_class
+                        .entry(class.to_owned())
+                        .or_default() += 1;
+                }
                 return;
             }
         }
@@ -122,6 +131,20 @@ fn append_node(parent: &mut Node, node: Node) {
     parent.children.push(node);
 }
 impl Node {
+    // Default xunit2 records have no testcase content outside outcome children.
+    pub fn has_plain_case_attributes(&self) -> bool {
+        self.text.is_empty()
+            && self.attrs.len() == 3
+            && ["name", "classname"].iter().all(|key| {
+                self.raw_attr(key)
+                    .is_some_and(|value| !value.is_empty() && value == value.trim())
+            })
+            && self
+                .raw_attr("time")
+                .and_then(|time| time.parse::<f64>().ok())
+                .is_some_and(|time| time.is_finite() && time >= 0.0)
+    }
+
     pub fn attr(&self, name: &str) -> Option<&str> {
         self.raw_attr(name).map(str::trim)
     }
