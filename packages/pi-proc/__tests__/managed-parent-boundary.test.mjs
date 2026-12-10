@@ -128,7 +128,7 @@ if (prompt !== 'leaf') {
     assert.equal(leafState.parentRunId, linked ? run.runId : null);
     assert.equal(leafState.launcherSessionId, 'child');
     assert.notEqual(leafState.sessionId, leafState.launcherSessionId);
-    assert.match(panel, /Runs for this conversation/);
+    assert.match(panel, /Pi process ledger/);
     assert.match(panel, new RegExp(`Run ${run.runId.slice(0, 8)} · Finished`));
     assert.doesNotMatch(panel, /No tracked launches for this conversation/);
     if (linked) {

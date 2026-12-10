@@ -93,7 +93,6 @@ test('scopes by launcher, keeps attempts separate, and follows edges across mode
       { runId: resumedChild, depth: 1, mode: 'async', status: 'finished', exitCode: null },
     ],
     partial: false,
-    legacyLaunches: false,
   });
   assert.deepEqual(
     (await readRunTree(otherSession)).rows.map(({ runId, depth }) => [runId, depth]),
@@ -104,21 +103,22 @@ test('scopes by launcher, keeps attempts separate, and follows edges across mode
   );
 });
 
-test('reports legacy launches without inferring ownership or losing known edges', async () => {
+test('does not infer ownership but follows known edges through unattributed runs', async () => {
   run({ launcherSessionId: undefined, parentRunId: undefined, sessionId: session });
-  assert.deepEqual(await readRunTree(session), { rows: [], partial: false, legacyLaunches: true });
+  assert.deepEqual(await readRunTree(session), { rows: [], partial: false });
 
   const root = run();
   const child = run({ parentRunId: root, launcherSessionId: undefined });
+  const grandchild = run({ parentRunId: child, launcherSessionId: otherSession });
   const tree = await readRunTree(session);
   assert.deepEqual(
     tree.rows.map(({ runId, depth }) => [runId, depth]),
     [
       [root, 0],
       [child, 1],
+      [grandchild, 2],
     ],
   );
-  assert.equal(tree.legacyLaunches, true);
   assert.equal(tree.partial, false);
 });
 
@@ -131,7 +131,6 @@ test.each([null, '', ' \t', 42])(
     assert.deepEqual(await readRunTree(session), {
       rows: [],
       partial: true,
-      legacyLaunches: false,
     });
     assert.deepEqual(
       (await readRunTree(otherSession)).rows.map(({ runId, depth }) => [runId, depth]),
@@ -145,7 +144,7 @@ test.each([null, '', ' \t', 42])(
 
 test('distinguishes a complete empty lookup from a directory failure', async () => {
   run({ launcherSessionId: otherSession });
-  const empty = { rows: [], partial: false, legacyLaunches: false };
+  const empty = { rows: [], partial: false };
   assert.deepEqual(await readRunTree(session), empty);
   rmSync(runs, { recursive: true });
   assert.deepEqual(await readRunTree(session), empty);
@@ -223,14 +222,13 @@ test('keeps cycle members and descendants visible, without lifting an earlier ma
   );
 });
 
-test('an unreadable record makes discovery partial without counting as a legacy launch', async () => {
+test('an unreadable record makes discovery partial', async () => {
   const root = run();
   const broken = run({ parentRunId: root, launcherSessionId: undefined });
   const statusPath = join(runs, broken, 'status.json');
   const partial = {
     rows: [{ runId: root, depth: 0, mode: 'async', status: 'finished', exitCode: null }],
     partial: true,
-    legacyLaunches: false,
   };
   writeFileSync(statusPath, '{');
   assert.deepEqual(await readRunTree(session), partial);

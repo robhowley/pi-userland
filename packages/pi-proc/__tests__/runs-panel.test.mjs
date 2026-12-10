@@ -14,7 +14,9 @@ const hostPackage = pathToFileURL(
 const { InteractiveMode } = await import(
   new URL('./dist/modes/interactive/interactive-mode.js', hostPackage)
 );
-const { initTheme } = await import(new URL('./dist/modes/interactive/theme/theme.js', hostPackage));
+const { initTheme, theme } = await import(
+  new URL('./dist/modes/interactive/theme/theme.js', hostPackage)
+);
 const { visibleWidth } = await import(createRequire(hostPackage).resolve('@earendil-works/pi-tui'));
 initTheme('dark', false);
 
@@ -29,7 +31,7 @@ const root = {
   depth: 0,
 };
 const conversation = 'current-conversation';
-const snapshot = { rows: [root], partial: false, legacyLaunches: false };
+const snapshot = { rows: [root], partial: false };
 
 function harness(readTree) {
   const host = {
@@ -72,7 +74,12 @@ function harness(readTree) {
     view(width = 76) {
       const lines = host.panel.render(width);
       assert.ok(lines.length <= host.ui.terminal.rows);
-      assert.ok(lines.every((line) => visibleWidth(line) <= width));
+      for (const line of lines) {
+        assert.equal(visibleWidth(line), width);
+        assert.ok(line.startsWith(theme.getBgAnsi('toolPendingBg')));
+        assert.ok(line.endsWith('\x1b[49m'));
+        assert.doesNotMatch(line.slice(0, -5), /\x1b\[(?:0?m|49m|41m)/);
+      }
       return lines.map((line) => stripVTControlCharacters(line).trimEnd()).join('\n');
     },
   };
@@ -110,7 +117,7 @@ test('the host keeps one panel open while statuses change, and all rows can be r
         { ...root, runId: 'eeeeeeee-0000-0000-0000-000000000000', agent: undefined },
         ...Array.from({ length: 15 }, (_, i) => ({
           runId: `ddd${String(i).padStart(5, '0')}-0000-0000-0000-000000000000`,
-          agent: '長'.repeat(80),
+          agent: `\x1b[41m${'長'.repeat(80)}\x1b[0m`,
           depth: 20,
           status: 'unknown',
           mode: 'async',
@@ -121,23 +128,33 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   const open = h.open(' \tls \t');
   await tick();
   const panel = h.host.panel;
-  assert.match(
+  assert.equal(
     h.view(),
-    /Runs for this conversation\n +Runs: 1 finished\n Director aaaaaaaa · Finished/,
+    ' Pi process ledger\n Runs: 1 finished\n ✓  Director aaaaaaaa · Finished\n Esc close',
   );
+  const [title, summary] = panel.render(76);
+  assert.ok(title.includes(theme.fg('toolTitle', 'Pi process ledger')));
+  assert.ok(summary.includes(theme.fg('toolOutput', 'Runs: 1 finished')));
   await advance();
   assert.equal(h.host.panel, panel);
   assert.match(h.view(), /Runs: 1 running · 1 failed · 2 finished · 15 unknown\n +Partial results/);
   assert.match(
     h.view(),
-    /\n Director aaaaaaaa · Finished\n {3}↳ Implementer bbbbbbbb · Running · detached\n {5}↳ Reviewer cccccccc · Failed · exit 31\n Run eeeeeeee · Finished/,
+    /\n ✓  Director aaaaaaaa · Finished\n ◷ {4}↳ Implementer bbbbbbbb · Running · detached\n ✕ {6}↳ Reviewer cccccccc · Failed · exit 31\n ✓  Run eeeeeeee · Finished/,
   );
+  const [, , , finished, running, failed] = panel.render(76);
+  assert.ok(finished.includes(theme.fg('success', '✓')));
+  assert.ok(running.includes('\x1b[34m◷\x1b[39m'));
+  assert.ok(running.includes(theme.fg('toolOutput', ' · Running · detached')));
+  assert.ok(failed.includes(theme.fg('error', '✕')));
+  assert.ok(failed.includes(theme.fg('toolOutput', ' · Failed · exit 31')));
   assert.match(h.view(35), /bbbbbbbb · Running/);
   h.view(8);
+  h.view(1);
   h.host.ui.terminal.rows = 4;
   h.view();
   for (let i = 0; i < 25; i++) panel.handleInput('\x1b[6~'); // PageDown
-  assert.match(h.view(), /ddd00014 · Unknown/);
+  assert.match(h.view(), /^ \? +↳ 長+\.\.\. ddd00014 · Unknown$/m);
   panel.handleInput('\x1b');
   await open;
   assert.equal(h.host.panel, undefined);
@@ -150,7 +167,7 @@ test('a reopened panel waits for the previous read, then reads fresh without rep
   const readTree = vi
     .fn()
     .mockReturnValueOnce(promise)
-    .mockResolvedValue({ rows: [], partial: false, legacyLaunches: true });
+    .mockResolvedValue({ rows: [], partial: false });
   const h = harness(readTree);
   const first = h.open();
   await tick();
@@ -167,8 +184,7 @@ test('a reopened panel waits for the previous read, then reads fresh without rep
   assert.equal(h.host.ui.requestRender.mock.calls.length, 1);
   assert.deepEqual(readTree.mock.calls, [[conversation], ['new-conversation']]);
   assert.match(h.view(), /No tracked launches for this conversation/);
-  assert.match(h.view(), /Older launches without a recorded conversation may be missing/);
-  assert.doesNotMatch(h.view(), /Director|Partial results/);
+  assert.doesNotMatch(h.view(), /Director|Partial results|Older launches/);
   h.shutdown();
   await second;
   await advance();
@@ -183,10 +199,11 @@ test('incomplete discovery is distinct from unknown run status', async () => {
   const h = harness(readTree);
   const open = h.open();
   await tick();
-  assert.match(h.view(), /Runs for this conversation\n +Partial results/);
+  assert.match(h.view(), /Pi process ledger\n +Partial results/);
   assert.doesNotMatch(h.view(), /No tracked launches|Unknown/);
   await advance();
-  assert.match(h.view(), /Director aaaaaaaa · Unknown/);
+  assert.match(h.view(), /\n \?  Director aaaaaaaa · Unknown/);
+  assert.ok(h.host.panel.render(76)[2].includes(theme.fg('toolOutput', '?')));
   assert.doesNotMatch(h.view(), /Partial results|No tracked launches/);
   h.host.panel.handleInput('\x1b');
   await open;

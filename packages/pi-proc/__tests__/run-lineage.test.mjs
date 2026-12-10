@@ -317,7 +317,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
   vi.stubEnv('PI_PROC_MANAGED_RUN', undefined);
   const release = (gate) => writeFileSync(join(root, gate), '');
   const command = '/proc ls';
-  const heading = /Runs for this conversation/;
+  const heading = /^ *Pi process ledger *$/m;
   const empty = /No tracked launches for this conversation/;
   let ui;
   const checkPanel = async (...patterns) => {
@@ -350,7 +350,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     const sessionFile = ui.session.sessionManager.getSessionFile();
     assert.ok(sessionFile && existsSync(sessionFile));
     assert.equal(director.launcherSessionId, originalSessionId);
-    const directorRow = `^ Run ${short(director)} · `;
+    const directorRow = `^ [◷✓]  Run ${short(director)} · `;
     const originalSession = ui.conversation();
     const beforeOpen = storeSnapshot(store);
 
@@ -372,7 +372,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.equal(grandchild.mode, 'detached');
     await ui.see(
       new RegExp(
-        `^( *)↳ ${short(worker)} · Running[^\\n]*\\n\\1  ↳ ${short(grandchild)} · Running · detached`,
+        `^ ◷ {4}↳ ${short(worker)} · Running[^\\n]*\\n ◷ {6}↳ ${short(grandchild)} · Running · detached`,
         'm',
       ),
     );
@@ -403,7 +403,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.ok(other, 'The second conversation must also launch a run');
     assert.equal(other.launcherSessionId, otherSessionId);
     assert.equal(other.parentRunId, null);
-    const otherRow = `^ other ${short(other)} · `;
+    const otherRow = `^ ✓  other ${short(other)} · `;
     assert.doesNotMatch(
       await checkPanel(/^ *Runs: 1 finished *$/m, new RegExp(`${otherRow}Finished *$`, 'm')),
       new RegExp(directorRow, 'm'),

@@ -14,7 +14,6 @@ export type RunTreeRun = {
 export type RunTree = {
   rows: Array<RunTreeRun & { depth: number }>;
   partial: boolean;
-  legacyLaunches: boolean;
 };
 
 type RunRecord = Omit<RunTreeRun, 'status'> & {
@@ -98,7 +97,7 @@ export async function scanRunTree<State extends RunRecord>(
   readState: (id: string) => State,
   verifyLive: (state: State) => boolean,
 ): Promise<RunTree> {
-  const tree: RunTree = { rows: [], partial: false, legacyLaunches: false };
+  const tree: RunTree = { rows: [], partial: false };
 
   const readRecord = async (id: string) => {
     // The writer only replaces status.json with regular files via rename. Skip malformed
@@ -131,9 +130,10 @@ export async function scanRunTree<State extends RunRecord>(
         const record = await readRecord(entry.name);
         readIds.add(record.runId);
         const launcher = record.launcherSessionId;
-        if (launcher === undefined) tree.legacyLaunches = true;
-        else if (typeof launcher !== 'string' || !launcher.trim()) tree.partial = true;
-        else if (launcher === launcherSessionId) launches.push(record);
+        if (launcher !== undefined) {
+          if (typeof launcher !== 'string' || !launcher.trim()) tree.partial = true;
+          else if (launcher === launcherSessionId) launches.push(record);
+        }
         const parent = record.parentRunId;
         if (parent === undefined || parent === null) continue;
         const siblings = children.get(parent);

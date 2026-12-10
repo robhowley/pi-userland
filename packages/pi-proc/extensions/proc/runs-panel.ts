@@ -1,20 +1,20 @@
 import { setImmediate } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
 import {
   matchesKey,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui';
-import type { RunTree, RunTreeRun } from './run-tree.js';
+import type { RunTree } from './run-tree.js';
 
-const statusLabels = {
-  running: 'Running',
-  failed: 'Failed',
-  finished: 'Finished',
-  unknown: 'Unknown',
-} satisfies Record<RunTreeRun['status'], string>;
+const statuses = {
+  running: { label: 'Running', mark: '◷', color: 34 },
+  failed: { label: 'Failed', mark: '✕', color: 'error' },
+  finished: { label: 'Finished', mark: '✓', color: 'success' },
+  unknown: { label: 'Unknown', mark: '?', color: 'toolOutput' },
+} as const;
 
 function singleLine(text: string): string {
   return stripVTControlCharacters(text)
@@ -31,17 +31,33 @@ function shortId(runId: string, width: number): string {
   return singleLine(runId).slice(0, width < 22 ? 4 : 8);
 }
 
-function runLabel(run: RunTreeRun, width: number, depth: number): string {
-  const status = `${shortId(run.runId, width)} · ${statusLabels[run.status]}`;
+function renderRun(run: RunTree['rows'][number], width: number, theme: Theme): string {
+  const { label, mark, color } = statuses[run.status];
+  const markWidth = visibleWidth(mark);
+  if (width < markWidth) return '';
+  // Match the wait card's blue clock. Reset only the foreground inside the card.
+  const indicator =
+    typeof color === 'number' ? `\x1b[${color}m${mark}\x1b[39m` : theme.fg(color, mark);
+  const cols = width - markWidth - 2;
+  if (cols <= 0) return indicator;
+
+  const id = shortId(run.runId, cols);
+  const status = ` · ${label}`;
   const exit =
     run.status === 'failed' && typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : '';
   const detached = run.mode === 'detached' ? ' · detached' : '';
   const info = status + exit + detached;
-  const maxDepth = Math.max(0, Math.floor((width - visibleWidth(status) - 2) / 2));
-  const indent = depth === 0 ? '' : `${'  '.repeat(Math.min(depth, maxDepth))}↳ `;
-  const name = singleLine(run.agent ?? (depth === 0 ? 'Run' : ''));
-  const nameWidth = width - visibleWidth(indent + info) - 1;
-  return fit(`${indent}${name && nameWidth >= 2 ? `${fit(name, nameWidth)} ` : ''}${info}`, width);
+  const maxDepth = Math.max(0, Math.floor((cols - visibleWidth(id + status) - 2) / 2));
+  const indent = run.depth === 0 ? '' : `${'  '.repeat(Math.min(run.depth, maxDepth))}↳ `;
+  const name = singleLine(run.agent ?? (run.depth === 0 ? 'Run' : ''));
+  const nameWidth = cols - visibleWidth(indent + id + info) - 1;
+  // Clip plain text before coloring so truncation cannot reset the card background.
+  const identity = fit(
+    `${indent}${name && nameWidth >= 2 ? `${fit(name, nameWidth)} ` : ''}${id}`,
+    cols,
+  );
+  const metadata = fit(info, cols - visibleWidth(identity));
+  return `${indicator}  ${theme.fg('text', identity)}${theme.fg('toolOutput', metadata)}`;
 }
 
 export function registerRunsCommand(
@@ -92,7 +108,7 @@ export function registerRunsCommand(
                 reading = readTree(launcherSessionId);
                 snapshot = await reading;
               } catch {
-                snapshot = { rows: [], partial: true, legacyLaunches: false };
+                snapshot = { rows: [], partial: true };
               } finally {
                 reading = undefined;
               }
@@ -140,23 +156,19 @@ export function registerRunsCommand(
                 const cols = width - 2 * padding.length;
                 const rows = tree?.rows ?? [];
                 const title =
-                  launcherSessionId === undefined
-                    ? 'Usage: /proc ls'
-                    : 'Runs for this conversation';
-                const header = [theme.fg('accent', fit(title, cols))];
-                const addMuted = (text: string) =>
+                  launcherSessionId === undefined ? 'Usage: /proc ls' : 'Pi process ledger';
+                const header = [theme.fg('toolTitle', fit(title, cols))];
+                const addOutput = (text: string) =>
                   header.push(
                     ...wrapTextWithAnsi(text, cols).map((line) =>
-                      theme.fg('muted', fit(line, cols)),
+                      theme.fg('toolOutput', fit(line, cols)),
                     ),
                   );
-                if (summary) addMuted(`Runs: ${summary}`);
-                if (launcherSessionId !== undefined && !tree) addMuted('Reading runs…');
+                if (summary) addOutput(`Runs: ${summary}`);
+                if (launcherSessionId !== undefined && !tree) addOutput('Reading runs…');
                 if (tree) {
                   if (tree.partial) header.push(theme.fg('warning', fit('Partial results', cols)));
-                  else if (!rows.length) addMuted('No tracked launches for this conversation');
-                  if (tree.legacyLaunches)
-                    addMuted('Older launches without a recorded conversation may be missing');
+                  else if (!rows.length) addOutput('No tracked launches for this conversation');
                 }
 
                 const height = Math.max(1, Math.min(18, tui.terminal.rows - 2));
@@ -170,15 +182,15 @@ export function registerRunsCommand(
                 const lines = [...pinned];
                 for (let i = offset; i < Math.min(total, offset + pageSize); i++) {
                   const row = rows[i - header.length];
-                  lines.push(row ? runLabel(row, cols, row.depth) : header[i]!);
+                  lines.push(row ? renderRun(row, cols, theme) : header[i]!);
                 }
                 if (height > 1) {
                   const help = lastOffset ? 'Esc close · ↑↓ scroll · PgUp/PgDn' : 'Esc close';
-                  lines.push(theme.fg('muted', fit(help, cols)));
+                  lines.push(theme.fg('toolOutput', fit(help, cols)));
                 }
                 return lines.map((line) =>
                   theme.bg(
-                    'selectedBg',
+                    'toolPendingBg',
                     padding + line + ' '.repeat(width - padding.length - visibleWidth(line)),
                   ),
                 );
