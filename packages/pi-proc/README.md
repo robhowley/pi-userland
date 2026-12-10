@@ -98,33 +98,6 @@ Press Ctrl+O during a `wait` to see which workers are still running and open the
 - **Stop or resume a worker.** Ask Pi to stop it or resume it with more work once it finishes. Canceling a wait does not stop the worker.
 - **Close Pi.** If a worker needs to outlive the session, ask Pi to run it detached. It won’t send a completion notice back.
 
-## Code Mode results and migration
-
-`await tools.pi_process(...)` now returns an object in Code Mode. Replace `JSON.parse(await tools.pi_process(...))` with the bare `await` call:
-
-```js
-const { runId } = await tools.pi_process({
-  action: 'run', mode: 'async', prompt: 'Review this diff',
-});
-const { runs } = await tools.pi_process({ action: 'wait', runIds: [runId] });
-return runs[0].result;
-```
-
-To stop the worker instead of waiting, call `tools.pi_process({ action: 'stop', runIds: [runId] })`.
-
-This applies to all supported Pi versions, including the minimum **1.2.0**, whose native Code Mode already uses `outputSchema` and `structuredContent`. It was also verified on Pi 1.8.0. Older supported Pi does not need a string-parsing fallback. Scripts shared with older **pi-proc releases** that returned strings can temporarily normalize at the call boundary:
-
-```js
-const response = await tools.pi_process({ action: 'wait', runIds });
-const waited = typeof response === 'string' ? JSON.parse(response) : response;
-```
-
-`wait` returns `{ runs, timedOut }` (no `action`), and `stop` returns `{ action: 'stop', runs }`. Worker stdout in `result` remains free-form text. A terminal worker's `exitCode` is normally a number or `null`, and its failure `error` is normally a string. The schema allows other JSON values in those fields because legacy records may contain them. Diagnostics for a refused or failed stop are always strings.
-
-Check worker `status` and stop `outcome`; a failed worker or refused stop is still a normal tool payload. Wrapper errors, such as missing `runIds`, remain text-only errors and reject in Code Mode.
-
-Direct tool calls and the TUI keep the same JSON text, details, rendering, and progress updates. The same final payload is additionally available as `structuredContent`. No flag enables this behavior.
-
 ## Agent files are just configuration
 
 Want a different model, a named agent, or a specific working directory for a worker? Just ask Pi.
