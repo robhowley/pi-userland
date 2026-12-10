@@ -1,0 +1,37 @@
+✖ retains a cause without assigning it as the origin (0.328125ms)
+✖ does not assign an origin to a non-local outer stack (0.052125ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 0
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 48.372792
+
+✖ failing tests:
+
+test at missing-stack.test.cjs:3:1
+✖ retains a cause without assigning it as the origin (0.328125ms)
+  [TypeError [Error]: outer] {
+    [cause]: Error: inner
+        at TestContext.<anonymous> (/project/missing-stack.test.cjs:4:17)
+        at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+        at Test.run (node:internal/test_runner/test:1432:25)
+        at Test.start (node:internal/test_runner/test:1292:17)
+        at startSubtestAfterBootstrap (node:internal/test_runner/harness:358:17)
+  }
+
+test at missing-stack.test.cjs:12:1
+✖ does not assign an origin to a non-local outer stack (0.052125ms)
+  TypeError [Error]: outer
+      at Test.run (node:internal/test_runner/test:1432:25) {
+    [cause]: Error: inner
+        at TestContext.<anonymous> (/project/missing-stack.test.cjs:13:49)
+        at Test.runInAsyncScope (node:internal/test_runner/test:882:14)
+        at Test.run (node:internal/test_runner/test:1432:25)
+        at Test.processPendingSubtests (node:internal/test_runner/test:1004:18)
+        at Test.postRun (node:internal/test_runner/test:1572:19)
+        at Test.run (node:internal/test_runner/test:1497:12)
+        at async startSubtestAfterBootstrap (node:internal/test_runner/harness:358:3)
+  }

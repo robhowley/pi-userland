@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
+import { formatResult } from "../../extensions/structured-return/index";
 import parser from "../../extensions/structured-return/parsers/mypy-json";
 import type { RunContext } from "../../extensions/structured-return/types";
 
@@ -9,7 +10,7 @@ function makeCtx(stderr: string, cwd = "/project"): RunContext {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mypy-test-"));
   const stderrPath = path.join(dir, "stderr");
   fs.writeFileSync(stderrPath, stderr);
-  // mypy JSON goes to stderr; stdout is empty
+  // Feed the captured JSON to the parser's stderr input.
   const stdoutPath = path.join(dir, "stdout");
   fs.writeFileSync(stdoutPath, "");
   return {
@@ -24,6 +25,28 @@ function makeCtx(stderr: string, cwd = "/project"): RunContext {
 }
 
 describe("mypy-json parser", () => {
+  it("renders pinned mypy 1.19.0 JSON columns at their native text locations", async () => {
+    const stderr = [
+      '{"file": "column-zero.py", "line": 1, "column": 0, "message": "Name \\"missing_top_level\\" is not defined", "hint": null, "code": "name-defined", "severity": "error"}',
+      '{"file": "contract_4.py", "line": 2, "column": 11, "message": "Name \\"missing_cause_2\\" is not defined", "hint": null, "code": "name-defined", "severity": "error"}',
+    ].join("\n");
+    const result = await parser.parse(makeCtx(stderr));
+    const rows = formatResult({ ...result, exitCode: 1 }).split("\n");
+    expect(rows).toContain('  column-zero.py:1:1  Name "missing_top_level" is not defined  [error]  [name-defined]');
+    expect(rows).toContain('  contract_4.py:2:12  Name "missing_cause_2" is not defined  [error]  [name-defined]');
+  });
+
+  it.each([undefined, -1, null, "11", 1.5, true])("omits an unknown or invalid column (%j)", async (column) => {
+    const result = await parser.parse(makeCtx(JSON.stringify({
+      file: "a.py", line: 5, column, severity: "warning", message: "Warning without a known column",
+    })));
+    expect(result.status).toBe("pass");
+    expect(result.summary).toBe("no type errors, 1 warning");
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures![0]).toMatchObject({ line: 5, severity: "warning" });
+    expect(result.failures![0]).not.toHaveProperty("column");
+  });
+
   it("preserves hints and all notes without joining same-line errors or dropping orphan notes", async () => {
     const result = await parser.parse(makeCtx([
       { file: "/project/a.py", line: 4, column: 2, severity: "error", code: "assignment", message: "First error", hint: "First hint" },
@@ -35,12 +58,14 @@ describe("mypy-json parser", () => {
     expect(result.status).toBe("fail");
     expect(result.summary).toBe("2 type errors");
     expect(result.failures).toHaveLength(5);
-    expect(result.failures![0]).toMatchObject({ file: "a.py", line: 4, column: 2, severity: "error", message: "First error (First hint)" });
-    expect(result.failures![1]).toMatchObject({ severity: "info", message: "Unassigned note one" });
-    expect(result.failures![2]).toMatchObject({ file: "a.py", line: 4, column: 12, severity: "error", message: "Second error (Second hint)" });
-    expect(result.failures![3]).toMatchObject({ severity: "info", message: "Unassigned note two\n  extra context" });
-    expect(result.failures![4]).toMatchObject({ file: "b.py", line: 9, column: 1, severity: "info", message: "Related definition in another file" });
-    expect(new Set(result.failures!.map(f => f.id)).size).toBe(5);
+    expect(result.failures![0]).toMatchObject({ file: "a.py", line: 4, column: 3, severity: "error", message: "First error (First hint)" });
+    expect(result.failures![1]).toMatchObject({ file: "a.py", line: 4, column: 3, severity: "info", message: "Unassigned note one" });
+    expect(result.failures![2]).toMatchObject({ file: "a.py", line: 4, column: 13, severity: "error", message: "Second error (Second hint)" });
+    expect(result.failures![3]).toMatchObject({ file: "a.py", line: 4, column: 13, severity: "info", message: "Unassigned note two\n  extra context" });
+    expect(result.failures![4]).toMatchObject({ file: "b.py", line: 9, column: 2, severity: "info", message: "Related definition in another file" });
+    expect(result.failures!.map(f => f.id)).toEqual([
+      "a.py:4:2:assignment:0", "a.py:4:2:info:1", "a.py:4:12:assignment:2", "a.py:4:12:info:3", "b.py:9:1:info:4",
+    ]);
   });
 
   it("note-only output preserves information without failing the type check", async () => {
@@ -97,7 +122,7 @@ describe("mypy-json parser", () => {
     const result = await parser.parse(makeCtx(stderr));
     expect(result.failures).toHaveLength(2);
     expect(result.failures![0].rule).toBe("return");
-    expect(result.failures![1]).toMatchObject({ severity: "info", file: "foo.py", line: 5, column: 1, message: "See https://mypy.readthedocs.io/..." });
+    expect(result.failures![1]).toMatchObject({ severity: "info", file: "foo.py", line: 5, column: 2, message: "See https://mypy.readthedocs.io/..." });
   });
 
   it("does not invent a parent for a note on the same line as an error", async () => {

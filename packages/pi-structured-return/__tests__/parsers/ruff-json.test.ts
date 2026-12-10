@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it, expect } from "vitest";
 import { nativeParse } from "../native-parity-helper";
+import { formatResult } from "../../extensions/structured-return";
 import parser from "../../extensions/structured-return/parsers/ruff-json";
 import type { RunContext } from "../../extensions/structured-return/types";
 
@@ -28,19 +29,46 @@ describe("ruff-json parser", () => {
       message: "Remove assignment",
       edits: [
         { content: "", location: { row: 2, column: 1 }, end_location: { row: 3, column: 1 } },
-        { content: "use(1)\nuse(2)\n", location: { row: 4, column: 1 }, end_location: { row: 4, column: 1 } },
+        { content: 'use("café\\name")\r\nuse(2)\n', location: { row: 4, column: 1 }, end_location: { row: 4, column: 1 } },
       ],
     };
     const result = await nativeParse("ruff-json", makeCtx(JSON.stringify([
-      { filename: "/project/a.py", code: "F841", message: "Unused variable", location: { row: 2, column: 5 }, end_location: { row: 2, column: 13 }, fix },
+      { filename: "/project/a.py", code: "F841", message: "Unused variable", location: { row: 2, column: 5 }, end_location: { row: 3, column: 13 }, fix },
       { filename: "/project/a.py", code: "F841", message: "Another variable", location: { row: 2, column: 20 }, end_location: { row: 2, column: 25 }, fix: null },
     ])));
-    expect(result.failures).toHaveLength(2);
-    expect(result.failures![0]).toMatchObject({ file: "a.py", line: 2, column: 5 });
-    expect(JSON.parse(result.failures![0].details!)).toEqual({ end_location: { row: 2, column: 13 }, fix });
-    expect(result.failures![1].column).toBe(20);
-    expect(JSON.parse(result.failures![1].details!)).toEqual({ end_location: { row: 2, column: 25 } });
+    const fixDetails = JSON.stringify({ fix }, null, 2);
+    expect(result.failures).toMatchObject([
+      { id: "a.py:2:F841", file: "a.py", line: 2, column: 5, details: `end: 3:13\n${fixDetails}` },
+      { id: "a.py:2:F841", file: "a.py", line: 2, column: 20, details: "end: 2:25" },
+    ]);
     expect(result.failures![0].severity).toBeUndefined();
+    const rendered = formatResult({ ...result, exitCode: 1, logPath: "/log" });
+    expect(rendered).toContain([
+      "  a.py:2:5  Unused variable  [F841]",
+      "    end: 3:13",
+      ...fixDetails.split("\n").map((line) => `    ${line}`),
+      "  a.py:2:20  Another variable  [F841]",
+      "    end: 2:25",
+      "log: /log",
+    ].join("\n"));
+  });
+
+  it("preserves the full end object when it cannot be expressed as two coordinates", async () => {
+    const ends = [
+      { row: 2 },
+      { column: 3 },
+      { row: 2, column: null },
+      { row: "2", column: 3 },
+      { row: 2, column: 0 },
+      { row: 2, column: 3, offset: 42 },
+      "unknown",
+    ];
+    const result = await nativeParse("ruff-json", makeCtx(JSON.stringify(ends.map((end_location) => ({
+      filename: "a.py", code: "F841", message: "Unused variable", location: { row: 1, column: 1 }, end_location,
+    })))));
+    expect(result.failures!.map((f) => f.details)).toEqual(
+      ends.map((end_location) => JSON.stringify({ end_location }, null, 2)),
+    );
   });
 
   it("does not invent a fix or severity when the report supplies neither", async () => {

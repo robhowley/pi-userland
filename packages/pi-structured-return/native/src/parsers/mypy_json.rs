@@ -28,7 +28,8 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         let file = relative_if_absolute(&ctx.cwd, file);
         let code = item.get("code").filter(|value| !value.is_null());
         let mut failure = Map::new();
-        let position = [item.get("line"), item.get("column")]
+        let column = item.get("column");
+        let position = [item.get("line"), column]
             .into_iter()
             .map(|v| v.map(string).unwrap_or_else(|| "undefined".into()))
             .collect::<Vec<_>>()
@@ -43,10 +44,17 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         );
         failure.insert("file".into(), Value::String(file));
         failure.insert("severity".into(), Value::String(severity.into()));
-        for field in ["line", "column", "message"] {
+        for field in ["line", "message"] {
             if let Some(value) = item.get(field) {
                 failure.insert(field.into(), value.clone());
             }
+        }
+        // mypy JSON columns are zero-based. Keep the raw offset in the ID.
+        if let Some(column) = column
+            .and_then(Value::as_u64)
+            .and_then(|offset| offset.checked_add(1))
+        {
+            failure.insert("column".into(), Value::from(column));
         }
         if let Some(hint) = item.get("hint").filter(|hint| truthy(hint)) {
             let message = item

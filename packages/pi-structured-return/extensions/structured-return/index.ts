@@ -130,7 +130,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
       result.terminationSignal = terminationSignal;
       result.cancelled = cancelled;
       result.reportPaths = reportPaths;
-      const resultText = formatResult(result);
+      const resultText = formatResult(result, parserId);
 
       return {
         // The tool call (and renderCall) already retains the full invocation.
@@ -155,7 +155,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
   });
 }
 
-export function formatResult(result: ParsedResult): string {
+export function formatResult(result: ParsedResult, parserId?: string): string {
   const lines: string[] = [];
   if (result.cwd) lines.push(`cwd: ${result.cwd}`);
   lines.push(result.summary);
@@ -171,11 +171,11 @@ export function formatResult(result: ParsedResult): string {
     let end = start + 1;
     while (file && end < findings.length && findings[end].file === file) end++;
     const group = findings.slice(start, end);
-    const flat = group.map((f) => formatFailure(f)).join('\n');
+    const flat = group.map((f) => formatFailure(f, parserId, result.cwd)).join('\n');
     if (file && group.length > 1) {
       const grouped = [
         `  file: ${JSON.stringify(file)}`,
-        ...group.map((f) => formatFailure(f, false)),
+        ...group.map((f) => formatFailure(f, parserId, result.cwd, false)),
       ].join('\n');
       // All other returned text is identical. Compare UTF-8, not JS code units.
       lines.push(Buffer.byteLength(grouped) <= Buffer.byteLength(flat) ? grouped : flat);
@@ -207,14 +207,116 @@ export function formatResult(result: ParsedResult): string {
   return lines.join('\n');
 }
 
-function formatFailure(f: ParsedFailure | ParsedSkipped, includeFile = true): string {
+// Go's ordinary top-level failure repeats the name twice and the entire located
+// message. Only fold the complete envelope, never filter marker-like user output.
+function ordinaryGoTime(f: ParsedFailure | ParsedSkipped, rows: string[]): string | undefined {
+  if (
+    rows.length !== 4 ||
+    !f.details?.endsWith('\n') ||
+    !/^package: \S+$/.test(rows[0]) ||
+    !f.testName ||
+    f.testName.includes('/') ||
+    f.testName !== f.testId ||
+    (f.id !== f.testId && f.id !== `${rows[0].slice('package: '.length)}::${f.testId}`) ||
+    !f.file ||
+    !f.line ||
+    f.column !== undefined ||
+    !f.message ||
+    rows[1] !== `=== RUN   ${f.testName}` ||
+    rows[2] !== `    ${f.file}:${f.line}: ${f.message}`
+  )
+    return undefined;
+  const time = rows[3].match(/\(\d+\.\d{2}s\)$/)?.[0];
+  return time && rows[3] === `--- FAIL: ${f.testName} ${time}` ? time : undefined;
+}
+
+// Limit this to spec's generated assertion inspection. Custom error messages,
+// diffs and inspected properties can themselves contain stack-shaped text.
+function shortenNodeStack(rows: string[], msgLines: string[], cwd: string) {
+  if (
+    !cwd.startsWith('/') ||
+    cwd.endsWith('/') ||
+    !msgLines[0].startsWith('  AssertionError [ERR_ASSERTION]: ') ||
+    !msgLines.every((line, i) => rows[i] === line)
+  )
+    return;
+  let start = msgLines.length;
+  while (rows[start] === '' || rows[start] === '  ') start++;
+  let end = start;
+  while (rows[end]?.startsWith('      at ')) end++;
+  if (
+    end === start ||
+    !rows[end - 1].endsWith(' {') ||
+    rows[end] !== '    generatedMessage: true,' ||
+    rows[end + 1] !== "    code: 'ERR_ASSERTION',"
+  )
+    return;
+  for (let i = start; i < end; i++) {
+    const frame =
+      /^ {6}at (?:[\w.$<>]+ \((\/[^()\r\n]+):\d+:\d+\)|(\/[^()\r\n]+):\d+:\d+)(?: \{)?$/.exec(
+        rows[i],
+      );
+    const file = frame?.[1] ?? frame?.[2];
+    if (file?.startsWith(cwd + '/') && path.posix.normalize(file) === file) {
+      rows[i] = rows[i].replace(cwd + '/', './');
+    }
+  }
+}
+
+function shortenSwiftAnnotation(rows: string[], f: ParsedFailure | ParsedSkipped) {
+  if (
+    !f.file ||
+    !f.line ||
+    !f.column ||
+    !f.message ||
+    (f.severity !== 'error' && f.severity !== 'warning')
+  )
+    return;
+  // Only the leading numbered excerpt belongs to this header, not a later note.
+  for (let i = 0; i + 1 < rows.length; i++) {
+    const source = /^ *(\d+) \| /.exec(rows[i]);
+    if (!source) return;
+    if (source[1] !== String(f.line)) continue;
+    const marker = /^( *)\|( +)`-/.exec(rows[i + 1]);
+    if (
+      marker &&
+      marker[1].length === source[0].indexOf('|') &&
+      marker[2].length === f.column &&
+      rows[i + 1] === `${marker[0]} ${f.severity}: ${f.message}`
+    )
+      rows[i + 1] = marker[0];
+    return;
+  }
+}
+
+function formatFailure(
+  f: ParsedFailure | ParsedSkipped,
+  parserId?: string,
+  cwd?: string,
+  includeFile = true,
+): string {
   const lines: string[] = [];
   const location = [includeFile ? f.file : undefined, f.line, f.column].filter(Boolean).join(':');
   const severity = f.severity ? `  [${f.severity}]` : '';
   const rule = f.rule ? `  [${f.rule}]` : '';
-  if (f.testName !== undefined) lines.push(`  test: ${JSON.stringify(f.testName)}`);
-  if (f.className !== undefined) lines.push(`  class: ${JSON.stringify(f.className)}`);
-  if (f.testId !== undefined) lines.push(`  test id: ${JSON.stringify(f.testId)}`);
+  const rows = f.details && f.details !== f.message ? f.details.split('\n') : [];
+  if (rows.at(-1) === '') rows.pop(); // A final LF terminates the last row.
+  const goTime = parserId === 'go-test-json' ? ordinaryGoTime(f, rows) : undefined;
+  if (goTime) rows.length = 1; // Keep the package under this test, even when grouped by file.
+  const idIncludesClassAndTest =
+    f.testName &&
+    f.className &&
+    ((parserId === 'minitest-text' &&
+      !f.className.includes('#') &&
+      f.testId === `${f.className}#${f.testName}`) ||
+      (parserId === 'unittest-text' &&
+        !f.testName.includes('.') &&
+        f.testId === `${f.className}.${f.testName}`));
+  if (f.testName !== undefined && !idIncludesClassAndTest)
+    lines.push(`  test: ${JSON.stringify(f.testName)}${goTime ? ` ${goTime}` : ''}`);
+  if (f.className !== undefined && !idIncludesClassAndTest)
+    lines.push(`  class: ${JSON.stringify(f.className)}`);
+  if (f.testId !== undefined && !goTime) lines.push(`  test id: ${JSON.stringify(f.testId)}`);
   const kind = f.problemKind ? `  [${f.problemKind}]` : '';
   const msgLines = (f.message ?? '').split('\n');
   const message = [
@@ -224,20 +326,20 @@ function formatFailure(f: ParsedFailure | ParsedSkipped, includeFile = true): st
   const origin = f.origin
     ? [`    origin: ${[f.origin.file, f.origin.line, f.origin.column].filter(Boolean).join(':')}`]
     : [];
-  const details =
-    f.details && f.details !== f.message ? f.details.split('\n').map((line) => `    ${line}`) : [];
+  if (parserId === 'node-test-text' && cwd && f.rule === 'ERR_ASSERTION')
+    shortenNodeStack(rows, msgLines, cwd);
+  if (parserId === 'swiftc-text') shortenSwiftAnnotation(rows, f);
+  const detailBody = rows.join('\n');
+  const details = rows.map((line) => `    ${line}`);
   const render = (parts: string[]) => {
     const text = parts.join('\n');
     return includeFile ? text : text.replace(/^/gm, '  ');
   };
   const full = render([...lines, ...message, ...origin, ...details]);
   // Reuse only exact complete lines, and name which part is the primary message.
-  const offset =
-    f.message && f.details && details.length > 0
-      ? `\n${f.details}\n`.indexOf(`\n${f.message}\n`)
-      : -1;
+  const offset = f.message && detailBody ? `\n${detailBody}\n`.indexOf(`\n${f.message}\n`) : -1;
   if (offset < 0) return full;
-  const first = f.details!.slice(0, offset).split('\n').length;
+  const first = detailBody.slice(0, offset).split('\n').length;
   const last = first + msgLines.length - 1;
   const range = first === last ? `line ${first}` : `lines ${first}-${last}`;
   const referenced = render([

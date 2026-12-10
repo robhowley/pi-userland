@@ -44,15 +44,27 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 _ => None,
             };
             copy_field(&mut out, "severity", severity.as_ref());
+            let end = message
+                .get("endLine")
+                .and_then(Value::as_u64)
+                .zip(message.get("endColumn").and_then(Value::as_u64))
+                .filter(|&(line, column)| line > 0 && column > 0);
+            let mut detail_parts = Vec::new();
+            if let Some((line, column)) = end {
+                detail_parts.push(format!("end: {line}:{column}"));
+            }
             let mut details = Map::new();
             for key in ["fatal", "endLine", "endColumn", "fix", "suggestions"] {
+                if end.is_some() && matches!(key, "endLine" | "endColumn") {
+                    continue;
+                }
                 copy_field(&mut details, key, message.get(key).filter(|v| !v.is_null()));
             }
             if !details.is_empty() {
-                out.insert(
-                    "details".into(),
-                    json!(serde_json::to_string_pretty(&details).unwrap()),
-                );
+                detail_parts.push(serde_json::to_string_pretty(&details).unwrap());
+            }
+            if !detail_parts.is_empty() {
+                out.insert("details".into(), json!(detail_parts.join("\n")));
             }
             copy_field(&mut out, "message", message.get("message"));
             copy_field(&mut out, "rule", rule);

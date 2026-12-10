@@ -623,7 +623,6 @@ it('preserves skipped message/body whitespace and keeps skips alone successful',
       '    ',
       '      native reason',
       '        continuation',
-      '    ',
     ].join('\n'),
   );
 });

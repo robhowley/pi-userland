@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="3" time="0.016"><testcase classname="test_evidence.TestUnittestEvidence" name="test_chain" time="0.000"><failure message="TypeError: outer issue">helpers.py:3: in chain
+    raise ValueError('first')
+E   ValueError: first
+
+The above exception was the direct cause of the following exception:
+test_evidence.py:7: in test_chain
+    chain()
+helpers.py:5: in chain
+    raise TypeError('outer issue') from original
+E   TypeError: outer issue</failure></testcase><testcase classname="test_evidence.TestUnittestEvidence" name="test_fake_frame" time="0.000"><failure message="ValueError: real issue&#10;  File &quot;not_a_frame.py&quot;, line 57, in details&#10;not_a_frame.py:58: payload">test_evidence.py:10: in test_fake_frame
+    forge()
+helpers.py:9: in forge
+    raise ValueError('real issue\n  File "not_a_frame.py", line 57, in details\nnot_a_frame.py:58: payload')
+E   ValueError: real issue
+E     File "not_a_frame.py", line 57, in details
+E   not_a_frame.py:58: payload</failure></testcase><testcase classname="test_evidence" name="test_pytest_short" time="0.000"><failure message="ValueError: real issue&#10;  File &quot;not_a_frame.py&quot;, line 57, in details&#10;not_a_frame.py:58: payload">test_evidence.py:14: in test_pytest_short
+    forge()
+helpers.py:9: in forge
+    raise ValueError('real issue\n  File "not_a_frame.py", line 57, in details\nnot_a_frame.py:58: payload')
+E   ValueError: real issue
+E     File "not_a_frame.py", line 57, in details
+E   not_a_frame.py:58: payload</failure></testcase></testsuite></testsuites>

@@ -1,0 +1,37 @@
+✖ uses the first local frame (0.314792ms)
+✖ has a single assertion frame (0.323667ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 0
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 43.897125
+
+✖ failing tests:
+
+test at short-stack.test.cjs:14:1
+✖ uses the first local frame (0.314792ms)
+  TypeError [Error]: outer
+      at throwOuter (/project/short-stack.test.cjs:9:9) {
+    [cause]: Error: inner
+        at cause (/project/short-stack.test.cjs:5:10)
+  }
+
+test at short-stack.test.cjs:15:1
+✖ has a single assertion frame (0.323667ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+
+  + 'actual'
+  - 'expected'
+
+      at TestContext.<anonymous> (/project/short-stack.test.cjs:15:51) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'actual',
+    expected: 'expected',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

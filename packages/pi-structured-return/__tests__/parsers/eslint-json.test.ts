@@ -24,35 +24,63 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
 
 describe("eslint-json parser", () => {
   it("retains warning/error severity, fatal syntax errors, end positions and complete fixes/suggestions", async () => {
-    const fix = { range: [0, 14], text: "const unused = 1\n// keep this line" };
+    const fix = { range: [0, 14], text: 'const unused = "café\\name";\r\n// keep this line' };
     const suggestions = [
       { desc: "Remove unused variable.", messageId: "removeVar", fix: { range: [0, 14], text: "" } },
-      { desc: "Keep both lines.", fix: { range: [0, 14], text: "use(1);\nuse(2);" } },
+      { desc: "Keep both lines.", fix: { range: [2, 14], text: "use(1);\nuse(2);" } },
     ];
     const result = await nativeParse("eslint-json", makeCtx(JSON.stringify([{
       filePath: "/project/src/a.js",
       messages: [
-        { line: 1, column: 5, endLine: 1, endColumn: 11, severity: 1, fatal: false,
+        { line: 1, column: 5, endLine: 2, endColumn: 11, severity: 1, fatal: false,
           ruleId: "prefer-const", message: "Use const.", fix, suggestions },
-        { line: 1, column: 15, severity: 2, ruleId: "semi", message: "Missing semicolon.", fix: null },
+        { line: 1, column: 15, endLine: 1, endColumn: 16, severity: 2,
+          ruleId: "semi", message: "Missing semicolon.", fix: null },
         { line: 3, column: 7, severity: 2, fatal: true, ruleId: null, message: "Parsing error: Unexpected token =" },
       ],
     }])));
 
-    expect(result.failures).toHaveLength(3);
-    expect(result.failures![0]).toMatchObject({ file: "src/a.js", line: 1, column: 5, severity: "warning", rule: "prefer-const" });
-    expect(JSON.parse(result.failures![0].details!)).toEqual({ fatal: false, endLine: 1, endColumn: 11, fix, suggestions });
-    expect(result.failures![1]).toMatchObject({ line: 1, column: 15, severity: "error", rule: "semi" });
-    expect(result.failures![1].details).toBeUndefined();
-    expect(result.failures![2]).toMatchObject({ line: 3, column: 7, severity: "error", message: "Parsing error: Unexpected token =" });
+    const fixDetails = JSON.stringify({ fatal: false, fix, suggestions }, null, 2);
+    expect(result.failures).toMatchObject([
+      { file: "src/a.js", line: 1, column: 5, severity: "warning", rule: "prefer-const", details: `end: 2:11\n${fixDetails}` },
+      { file: "src/a.js", line: 1, column: 15, severity: "error", rule: "semi", details: "end: 1:16" },
+      { file: "src/a.js", line: 3, column: 7, severity: "error", message: "Parsing error: Unexpected token =" },
+    ]);
     expect(result.failures![2].rule).toBeUndefined();
-    expect(JSON.parse(result.failures![2].details!)).toEqual({ fatal: true });
+    const fatalDetails = JSON.stringify({ fatal: true }, null, 2);
+    expect(result.failures![2].details).toBe(fatalDetails);
     const rendered = formatResult({ ...result, exitCode: 1, logPath: "/log" });
-    expect(rendered).toContain("src/a.js:1:5  Use const.  [warning]  [prefer-const]");
-    expect(rendered).toContain('"fatal": true');
-    expect(rendered).toContain(JSON.stringify(fix.text));
-    expect(rendered).toContain(JSON.stringify(suggestions[1].fix.text));
-    expect(rendered).toContain("log: /log");
+    expect(rendered).toContain([
+      "  src/a.js:1:5  Use const.  [warning]  [prefer-const]",
+      "    end: 2:11",
+      ...fixDetails.split("\n").map((line) => `    ${line}`),
+      "  src/a.js:1:15  Missing semicolon.  [error]  [semi]",
+      "    end: 1:16",
+      "  src/a.js:3:7  Parsing error: Unexpected token =  [error]",
+      ...fatalDetails.split("\n").map((line) => `    ${line}`),
+      "log: /log",
+    ].join("\n"));
+  });
+
+  it("keeps partial and invalid coordinates in JSON and omits absent fields", async () => {
+    const fix = { range: [0, 1], text: "" };
+    const cases = [
+      { endLine: 2, fix },
+      { endColumn: 3 },
+      { endLine: "2", endColumn: 3 },
+      { endLine: 2, endColumn: 0 },
+      { endLine: 2.5, endColumn: 3 },
+    ];
+    const result = await nativeParse("eslint-json", makeCtx(JSON.stringify([{
+      filePath: "/project/a.js",
+      messages: [...cases, { fix: null, endLine: null }].map((details) => ({
+        line: 1, column: 1, message: "Lint error.", ...details,
+      })),
+    }])));
+    expect(result.failures!.map((f) => f.details)).toEqual([
+      ...cases.map((details) => JSON.stringify(details, null, 2)),
+      undefined,
+    ]);
   });
 
   it("multiple errors across multiple files → correct relative paths, correct failure count, status fail", async () => {

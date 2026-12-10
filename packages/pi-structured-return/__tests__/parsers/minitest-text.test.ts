@@ -154,6 +154,76 @@ not implemented
     ]);
   });
 
+  it("keeps all 100 failures when Minitest stops padding the ordinal", async () => {
+    const expected = Array.from({ length: 100 }, (_, i) => ({
+      id: `StressTest#test_value_${i + 1}`,
+      testId: `StressTest#test_value_${i + 1}`,
+      className: "StressTest",
+      testName: `test_value_${i + 1}`,
+      problemKind: "failure",
+      file: "test/stress_test.rb",
+      line: i + 4,
+      message: `Expected: ${i + 1}\n  Actual: ${i}`,
+    }));
+    const blocks = expected.map((failure, i) =>
+      `${String(i + 1).padStart(3)}) Failure:\n${failure.id} [./${failure.file}:${failure.line}]:\n${failure.message}`,
+    );
+    const result = await parser.parse(makeCtx(
+      `${blocks.join("\n\n")}\n\n500 runs, 500 assertions, 100 failures, 0 errors, 0 skips\n`,
+    ));
+    expect(result.summary).toBe("100 failed, 400 passed");
+    expect(result.failures).toHaveLength(100);
+    expect(result.failures).toEqual(expected);
+  });
+
+  it("keeps header-like text in diagnostics and recognizes real unpadded errors and skips", async () => {
+    const failureBody = `Expected: a multiline diagnostic
+100) Failure:
+QuotedTest#test_value [quoted_test.rb:9]:
+
+100) Error:
+More context:
+  This is still part of the assertion.`;
+    const errorBody = "TypeError: outer\n    ./test/stress_test.rb:13:in 'test_error'";
+    const result = await parser.parse(makeCtx(` 99) Failure:
+StressTest#test_value [./test/stress_test.rb:8]:
+${failureBody}
+
+100) Error:
+Stress spec#test_error:
+${errorBody}
+
+101) Skipped:
+StressTest#test_skip [./test/stress_test.rb:18]:
+not implemented
+
+101 runs, 100 assertions, 99 failures, 1 errors, 1 skips
+`));
+    expect(result.failures).toEqual([
+      {
+        id: "StressTest#test_value",
+        testId: "StressTest#test_value",
+        className: "StressTest",
+        testName: "test_value",
+        problemKind: "failure",
+        file: "test/stress_test.rb",
+        line: 8,
+        message: failureBody,
+      },
+      {
+        id: "Stress spec#test_error",
+        testId: "Stress spec#test_error",
+        className: "Stress spec",
+        testName: "test_error",
+        problemKind: "error",
+        rule: "TypeError",
+        file: "test/stress_test.rb",
+        line: 13,
+        message: errorBody,
+      },
+    ]);
+  });
+
   it("absolute paths in output → made relative to cwd", async () => {
     const result = await parser.parse(makeCtx(MIXED_OUTPUT, "/project"));
     for (const f of result.failures!) {

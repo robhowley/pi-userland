@@ -10,27 +10,30 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let driver_issue = regex(
         r"^(?:clang(?:\+\+)?(?:-[0-9.]+)?|gcc|g\+\+|cc|c\+\+): (fatal error|error|warning|note): (.+)$",
     );
+    let include_pattern = regex(r"^In file included from .+:\d+:$");
     let summary_pattern =
         regex(r"^\d+ (?:warnings?|errors?)(?: and \d+ (?:warnings?|errors?))? generated\.$");
     let mut failures: Vec<Value> = Vec::new();
-    let mut leading = Vec::new();
+    let mut leading = String::new();
+    let mut pending = String::new();
     let mut summaries = Vec::new();
     let mut error_count = 0;
     let mut warning_count = 0;
     for line in stderr.lines() {
-        if summary_pattern.is_match(line) {
-            summaries.push(line);
+        if include_pattern.is_match(line) {
+            pending.push_str(line);
+            pending.push('\n');
             continue;
         }
-        let diagnostic = if let Some(m) = issue.captures(line) {
-            // Located notes belong to the preceding diagnostic. Keep their full
-            // headers, locations and bodies together rather than guessing a new origin.
-            if &m[4] == "note" && !failures.is_empty() {
-                let previous = failures.last_mut().unwrap();
-                let details = previous["details"].as_str().unwrap_or("");
-                previous["details"] = json!(format!("{details}{line}\n"));
-                continue;
-            }
+        let is_summary = summary_pattern.is_match(line);
+        // A related note stays in the previous finding, with its own preamble and header.
+        let diagnostic = if is_summary {
+            summaries.push(line);
+            None
+        } else if let Some(m) = issue
+            .captures(line)
+            .filter(|m| &m[4] != "note" || failures.is_empty())
+        {
             let file = node_relative(&ctx.cwd, &m[1])?;
             let severity = match &m[4] {
                 "warning" => "warning",
@@ -66,21 +69,44 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 Some("warning") => warning_count += 1,
                 _ => {}
             }
+            leading.push_str(&pending);
             if !leading.is_empty() {
-                diagnostic["details"] =
-                    json!(leading.join("\n") + "\n" + diagnostic["details"].as_str().unwrap_or(""));
-                leading.clear();
+                leading.push_str(diagnostic["details"].as_str().unwrap_or(""));
+                diagnostic["details"] = Value::String(std::mem::take(&mut leading));
             }
             failures.push(diagnostic);
-        } else if let Some(previous) = failures.last_mut() {
-            let details = previous["details"].as_str().unwrap_or("");
-            previous["details"] = json!(format!("{details}{line}\n"));
         } else {
-            leading.push(line);
+            // A footer or other context ends an unpaired include preamble.
+            if !is_summary {
+                pending.push_str(line);
+                pending.push('\n');
+            }
+            if let Some(previous) = failures.last_mut() {
+                append_details(previous, &pending);
+            } else {
+                leading.push_str(&pending);
+            }
         }
+        pending.clear();
     }
-    let summary = if !summaries.is_empty() {
-        summaries.join("\n")
+    if let Some(previous) = failures.last_mut() {
+        append_details(previous, &pending);
+    } else {
+        leading.push_str(&pending);
+    }
+    let mut summary = if !summaries.is_empty() {
+        summaries
+            .chunk_by(|a, b| a == b)
+            .map(|run| {
+                let line = run[0];
+                if run.len() == 1 {
+                    line.to_owned()
+                } else {
+                    format!("{} summaries: {line}", run.len())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     } else if warning_count > 0 {
         format!(
             "{}, {warning_count} warning{}",
@@ -90,6 +116,10 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     } else {
         errors(error_count, "compilation successful")
     };
+    if failures.is_empty() && leading.lines().any(|line| include_pattern.is_match(line)) {
+        summary.push('\n');
+        summary.push_str(leading.strip_suffix('\n').unwrap_or(&leading));
+    }
     Ok(result(
         "clang",
         if error_count > 0 { "fail" } else { "pass" },
@@ -97,4 +127,11 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         failures,
         ctx,
     ))
+}
+
+fn append_details(diagnostic: &mut Value, extra: &str) {
+    if !extra.is_empty() {
+        let details = diagnostic["details"].as_str().unwrap_or("");
+        diagnostic["details"] = Value::String(format!("{details}{extra}"));
+    }
 }

@@ -83,6 +83,42 @@ describe("go-test-json parser", () => {
     expect(result.failures![0].details).toContain("package: example.test/native103\n");
   });
 
+  it("extracts the full assertion split across real Go 1.26.1 output events", async () => {
+    const output = fs.readFileSync(new URL("../fixtures/go-test-json/split-assertion-native-1.26.1.json", import.meta.url), "utf8");
+    const message = "X".repeat(1300) + "UNIQUE_END";
+    const result = await parser.parse(makeCtx(output));
+    expect(result).toMatchObject({ status: "fail", summary: "1 failed, 0 passed" });
+    expect(result.failures).toEqual([{
+      id: "TestChunk", testName: "TestChunk", testId: "TestChunk",
+      file: "producer_test.go", line: 24, message,
+      details: "package: example.test/replay\n=== RUN   TestChunk\n" +
+        `    producer_test.go:24: ${message}\n--- FAIL: TestChunk (0.00s)\n`,
+    }]);
+  });
+
+  it("honors real newlines and keeps fragments within each failed occurrence", async () => {
+    const attempts = [
+      ["earlier output\r\n    split_", "test.go:7: first", " message\r\n\r\n    next_test.go:9: later\n"],
+      ["    repeat_test.go:12: last", " message"],
+      ["unrelated tail\n"],
+    ];
+    const test = { Package: "p", Test: "TestRepeated" };
+    const result = await parser.parse(makeCtx(ndjson(...attempts.flatMap((chunks) => [
+      { ...test, Action: "run" },
+      ...chunks.map((Output) => ({ ...test, Action: "output", Output })),
+      { ...test, Action: "fail" },
+    ]))));
+    expect(result.summary).toBe("3 failed, 0 passed");
+    expect(result.failures?.map(({ file, line, message }) => [file, line, message])).toEqual([
+      ["split_test.go", 7, "first message"],
+      ["repeat_test.go", 12, "last message"],
+      [undefined, undefined, "test failed"],
+    ]);
+    expect(result.failures?.map(({ details }) => details)).toEqual(
+      attempts.map((chunks) => "package: p\n" + chunks.join("")),
+    );
+  });
+
   it("retains every source message, continuation and panic after earlier logging", async () => {
     const output = [
       "=== RUN   TestIdentity/case_[x,y]\n",

@@ -1,0 +1,10 @@
+first.c:1:26: error: use of undeclared identifier 'missing_first'
+    1 | int first(void) { return missing_first; }
+      |                          ^
+1 error generated.
+In file included from second.c:1:
+In file included from ./middle.h:1:
+./broken.h:1:27: error: use of undeclared identifier 'missing_second'
+    1 | int second(void) { return missing_second; }
+      |                           ^
+1 error generated.

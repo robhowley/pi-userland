@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="3" time="0.015"><testcase classname="test_evidence.TestUnittestEvidence" name="test_chain" time="0.000"><failure message="TypeError: outer issue">def chain():
+        try:
+&gt;           raise ValueError('first')
+E           ValueError: first
+
+helpers.py:3: ValueError
+
+The above exception was the direct cause of the following exception:
+
+self = &lt;test_evidence.TestUnittestEvidence testMethod=test_chain&gt;
+
+    def test_chain(self):
+&gt;       chain()
+
+test_evidence.py:7:&#32;
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _&#32;
+
+    def chain():
+        try:
+            raise ValueError('first')
+        except ValueError as original:
+&gt;           raise TypeError('outer issue') from original
+E           TypeError: outer issue
+
+helpers.py:5: TypeError</failure></testcase><testcase classname="test_evidence.TestUnittestEvidence" name="test_fake_frame" time="0.000"><failure message="ValueError: real issue&#10;  File &quot;not_a_frame.py&quot;, line 57, in details&#10;not_a_frame.py:58: payload">self = &lt;test_evidence.TestUnittestEvidence testMethod=test_fake_frame&gt;
+
+    def test_fake_frame(self):
+&gt;       forge()
+
+test_evidence.py:10:&#32;
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _&#32;
+
+    def forge():
+&gt;       raise ValueError('real issue\n  File "not_a_frame.py", line 57, in details\nnot_a_frame.py:58: payload')
+E       ValueError: real issue
+E         File "not_a_frame.py", line 57, in details
+E       not_a_frame.py:58: payload
+
+helpers.py:9: ValueError</failure></testcase><testcase classname="test_evidence" name="test_pytest_short" time="0.000"><failure message="ValueError: real issue&#10;  File &quot;not_a_frame.py&quot;, line 57, in details&#10;not_a_frame.py:58: payload">def test_pytest_short():
+&gt;       forge()
+
+test_evidence.py:14:&#32;
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _&#32;
+
+    def forge():
+&gt;       raise ValueError('real issue\n  File "not_a_frame.py", line 57, in details\nnot_a_frame.py:58: payload')
+E       ValueError: real issue
+E         File "not_a_frame.py", line 57, in details
+E       not_a_frame.py:58: payload
+
+helpers.py:9: ValueError</failure></testcase></testsuite></testsuites>

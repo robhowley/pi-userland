@@ -98,6 +98,65 @@ describe("unittest-text parser", () => {
     });
   });
 
+  it("locates only real frames in the last traceback from Python 3.13.18 unittest -v", async () => {
+    // Captured with python3 -m unittest -v; only the scratch root is normalized.
+    const output = fs.readFileSync(new URL("../fixtures/unittest/chained-locations.txt", import.meta.url), "utf8");
+    const result = await parser.parse(makeCtx(output));
+    expect(result).toMatchObject({ status: "fail", summary: "2 failed, 0 passed" });
+    expect(result.failures).toHaveLength(2);
+    const [chain, fake] = result.failures!;
+    expect(chain).toMatchObject({
+      id: "test_evidence.TestUnittestEvidence.test_chain",
+      testId: "test_evidence.TestUnittestEvidence.test_chain",
+      testName: "test_chain",
+      className: "test_evidence.TestUnittestEvidence",
+      file: "test_evidence.py",
+      line: 7,
+      origin: { file: "helpers.py", line: 5 },
+      message: "TypeError: outer issue",
+    });
+    expect(fake).toMatchObject({
+      id: "test_evidence.TestUnittestEvidence.test_fake_frame",
+      testId: "test_evidence.TestUnittestEvidence.test_fake_frame",
+      testName: "test_fake_frame",
+      className: "test_evidence.TestUnittestEvidence",
+      file: "test_evidence.py",
+      line: 10,
+      origin: { file: "helpers.py", line: 9 },
+      message: 'ValueError: real issue\n  File "not_a_frame.py", line 57, in details\nnot_a_frame.py:58: payload',
+    });
+    expect([chain.details, fake.details]).toEqual(
+      output.split("----------------------------------------------------------------------\n").slice(1, 3)
+        .map((block) => block.split(/\n\n={70}/)[0].trimEnd()),
+    );
+  });
+
+  it.each([false, true])("ignores a traceback heading embedded in a bare exception's notes (real trace=%s)", async (hasTrace) => {
+    const realTrace = 'Traceback (most recent call last):\n  File "/project/test_native.py", line 4, in test_value\n';
+    const message = 'AssertionError\nTraceback (most recent call last):\n  File "fake.py", line 12, in fake\nValueError: user text';
+    const result = await parser.parse(makeCtx(`F
+======================================================================
+FAIL: test_value (test_native.Cases.test_value)
+----------------------------------------------------------------------
+${hasTrace ? realTrace : ""}${message}
+
+----------------------------------------------------------------------
+Ran 1 test in 0.001s
+
+FAILED (failures=1)`));
+    expect(result.failures).toHaveLength(1);
+    const [failure] = result.failures!;
+    expect(failure.message).toBe(message);
+    expect(failure.details).toBe((hasTrace ? realTrace : "") + message);
+    if (hasTrace) {
+      expect(failure).toMatchObject({ file: "test_native.py", line: 4, origin: { file: "test_native.py", line: 4 } });
+    } else {
+      expect(failure.file).toBeUndefined();
+      expect(failure.line).toBeUndefined();
+      expect(failure.origin).toBeUndefined();
+    }
+  });
+
   it("keeps class-qualified identity, paired locations and full multiline diagnostics", async () => {
     // Python unittest traceback/diff format, extended with a helper frame and
     // two classes sharing a method name to prove association.

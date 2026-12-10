@@ -54,6 +54,7 @@ fn body_location(text: &str, pytest: bool) -> Option<Location> {
         .split('\n')
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .filter(|s| !pytest || !s.starts_with("E   ") && !PYTEST_SHORT_FRAME.is_match(s))
         .collect();
     for line in &lines {
         for regex in &LOCATIONS[0..2] {
@@ -178,6 +179,61 @@ static PYTEST_DEFINITION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*(?:async )?def ([A-Za-z_][A-Za-z0-9_]*)\(").unwrap());
 static PYTEST_FRAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(.+\.py):([0-9]+):(?: .*)?$").unwrap());
+static PYTEST_SHORT_FRAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^([^:\s<>][^:\r\n]*\.py):([1-9][0-9]*): in ",
+        r"([_\p{XID_Start}]\p{XID_Continue}*|<[a-z_]+>)$",
+    ))
+    .unwrap()
+});
+static PYTEST_CHAIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\r?\n\r?\n(?:The above exception was the direct cause of the following exception:",
+        r"|During handling of the above exception, another exception occurred:)\r?\n",
+    ))
+    .unwrap()
+});
+
+// Short tracebacks put each frame before its indented source, with E rows on
+// the last frame. Once recognized, an ambiguous run must not use loose footers.
+fn pytest_short_locations(
+    text: &str,
+    name: Option<&str>,
+) -> Option<(Option<Location>, Option<Location>)> {
+    let mut lines = PYTEST_CHAIN.split(text).last()?.lines().peekable();
+    let first = lines.peek()?;
+    if first.starts_with("E   ") || !PYTEST_SHORT_FRAME.is_match(first) {
+        return None;
+    }
+    let function = name.and_then(|name| name.split('[').next());
+    let mut origin = None;
+    let mut test = None;
+    let mut named_frames = 0;
+    while let Some(line) = lines.next() {
+        if line.starts_with("E   ") {
+            if lines.all(|line| line.starts_with("E   ")) {
+                return Some((origin, test.filter(|_| named_frames == 1)));
+            }
+            break;
+        }
+        if line.starts_with("    ") {
+            continue;
+        }
+        let Some(frame) = PYTEST_SHORT_FRAME.captures(line) else {
+            break;
+        };
+        if !lines.peek().is_some_and(|line| line.starts_with("    ")) {
+            break;
+        }
+        let site = location(frame[1].into(), &frame[2], None);
+        if Some(&frame[3]) == function {
+            named_frames += 1;
+            test = Some(site.clone());
+        }
+        origin = Some(site);
+    }
+    Some((None, None))
+}
 
 fn pytest_test_location(text: &str, name: &str) -> Option<Location> {
     // Parameter text cannot occur in a Python function identifier. Use only the
@@ -189,7 +245,7 @@ fn pytest_test_location(text: &str, name: &str) -> Option<Location> {
             matches_test = &definition[1] == function;
         }
         if let Some(frame) = PYTEST_FRAME.captures(line) {
-            if matches_test {
+            if matches_test && !line.starts_with("E   ") && !PYTEST_SHORT_FRAME.is_match(line) {
                 return Some(location(frame[1].into(), &frame[2], None));
             }
             matches_test = false;
@@ -293,7 +349,35 @@ fn process_suite(
             .join("\n");
         let empty_problem = details.is_empty();
         let body = (!empty_problem).then_some(details.trim());
-        let body_loc = body.and_then(|text| body_location(text, pytest));
+        let (body_loc, test_frame) = body.map_or((None, None), |text| {
+            if pytest {
+                let name = tc.attr("name");
+                if !is_skipped {
+                    if let Some(sites) = pytest_short_locations(&details, name) {
+                        return sites;
+                    }
+                }
+                return (
+                    body_location(text, true),
+                    name.and_then(|name| pytest_test_location(text, name)),
+                );
+            }
+            // Java reports can supply both the named test frame and a distinct
+            // throwing frame without an explicit testcase file attribute.
+            let test = (|| {
+                let class = tc.attr("classname")?;
+                let name = tc.attr("name")?;
+                let marker = format!(".{name}(");
+                text.lines()
+                    .filter(|line| line.contains(&marker))
+                    .find_map(|line| {
+                        let frame = LOCATIONS[5].captures(line.trim())?;
+                        (class == &frame[1] || Some(&frame[1]) == class.rsplit('.').next())
+                            .then(|| location(frame[2].into(), &frame[3], None))
+                    })
+            })();
+            (body_location(text, false), test)
+        });
         let panic = if !is_skipped && body_loc.is_none() {
             suite
                 .child("system-out")
@@ -311,23 +395,6 @@ fn process_suite(
             .filter(|_| !is_skipped)
             .and_then(|l| l.file.as_ref())
             .map(|f| relative(&ctx.cwd, f));
-        // Java reports can supply both the named test frame and a distinct
-        // throwing frame without an explicit testcase file attribute.
-        let test_frame = body.and_then(|text| {
-            if pytest {
-                return pytest_test_location(text, tc.attr("name")?);
-            }
-            let class = tc.attr("classname")?;
-            let name = tc.attr("name")?;
-            let marker = format!(".{name}(");
-            text.lines()
-                .filter(|line| line.contains(&marker))
-                .find_map(|line| {
-                    let frame = LOCATIONS[5].captures(line.trim())?;
-                    (class == &frame[1] || Some(&frame[1]) == class.rsplit('.').next())
-                        .then(|| location(frame[2].into(), &frame[3], None))
-                })
-        });
         let declared_file = resolve_file(tc, suite, &ctx.cwd, pytest);
         let (file, line, column) = if declared_file.is_some() {
             let tc_line = tc.attr("line").map(number_text).map(|line| {

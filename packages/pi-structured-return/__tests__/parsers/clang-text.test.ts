@@ -42,6 +42,137 @@ describe("clang-text parser", () => {
     expect(result.failures![1].rule).toBeUndefined();
   });
 
+  it.each([
+    ["two-units", "first.c", "second.c:1", "2 summaries: 1 error generated."],
+    ["one-unit", "same-tu.c", "same-tu.c:2", "2 errors generated."],
+  ])(
+    "attaches the Apple Clang 17 include stack to its diagnostic (%s)",
+    async (fixture, first, includedFrom, summary) => {
+      const stderr = fs.readFileSync(
+        new URL(`../fixtures/clang-text/apple-clang-17-${fixture}.txt`, import.meta.url),
+        "utf8",
+      );
+      const result = await parser.parse(makeCtx(stderr));
+      expect(result.status).toBe("fail");
+      expect(result.failures).toEqual([
+        {
+          id: `${first}:1:26:error:use of undeclared identifier 'missing_first'`,
+          file: first,
+          line: 1,
+          column: 26,
+          message: "use of undeclared identifier 'missing_first'",
+          severity: "error",
+          details:
+            "    1 | int first(void) { return missing_first; }\n      |                          ^\n",
+        },
+        {
+          id: "broken.h:1:27:error:use of undeclared identifier 'missing_second'",
+          file: "broken.h",
+          line: 1,
+          column: 27,
+          message: "use of undeclared identifier 'missing_second'",
+          severity: "error",
+          details:
+            `In file included from ${includedFrom}:\nIn file included from ./middle.h:1:\n` +
+            "    1 | int second(void) { return missing_second; }\n      |                           ^\n",
+        },
+      ]);
+      expect(result.summary).toBe(summary);
+    },
+  );
+
+  it("keeps an include stack on a related note rather than the next finding", async () => {
+    const note =
+      "In file included from main.c:1:\nIn file included from ./middle.h:1:\n" +
+      "./old.h:3:5: note: declaration is here\n    3 | int old(void);\n      |     ^\n";
+    const result = await parser.parse(
+      makeCtx(
+        "main.c:2:7: error: conflicting types for 'old'\n" +
+          note +
+          "main.c:3:10: warning: unused parameter 'value' [-Wunused-parameter]\n" +
+          "1 warning and 1 error generated.\n",
+      ),
+    );
+    expect(result.failures).toMatchObject([
+      { file: "main.c", line: 2, column: 7, severity: "error", details: note },
+      { file: "main.c", line: 3, column: 10, severity: "warning", rule: "-Wunused-parameter" },
+    ]);
+    expect(result.failures![1].details).toBeUndefined();
+  });
+
+  const unpaired = "In file included from main.c:2:\n";
+  const next = "other.c:1:1: error: second\n";
+  it.each([
+    ["EOF", "", [unpaired]],
+    ["a footer", "1 error generated.\n" + next, [unpaired, undefined]],
+    ["other context", "compiler context\n" + next, [unpaired + "compiler context\n", undefined]],
+  ])(
+    "keeps an unpaired include line before %s in its original details",
+    async (_, tail, details) => {
+      const result = await parser.parse(makeCtx("main.c:1:1: error: first\n" + unpaired + tail));
+      expect(result.failures!.map((f) => f.details)).toEqual(details);
+    },
+  );
+
+  it("preserves include-only stderr without inventing a diagnostic", async () => {
+    const include = "In file included from main.c:2:";
+    const result = await parser.parse(makeCtx(include));
+    expect(result.failures).toEqual([]);
+    expect(result.summary).toContain(include);
+  });
+
+  it("compacts only runs of exact footer lines in extracted order", async () => {
+    const result = await parser.parse(
+      makeCtx(
+        [
+          "main.c:1:1: warning: first [-Wexample]",
+          "1 warning generated.",
+          "other.c:2:3: warning: second [-Wexample]",
+          "1 warning generated.",
+          "2 warnings generated.",
+          "1 warning generated.",
+          "1 warning and 1 error generated.",
+          "1 error and 1 warning generated.",
+          "1 error generated.",
+          "1 error generated.",
+          "1 error generated.",
+          "1 error generated. (not a Clang footer)",
+          "1 error generated. (not a Clang footer)",
+        ].join("\n"),
+      ),
+    );
+    expect(result.summary).toBe(
+      [
+        "2 summaries: 1 warning generated.",
+        "2 warnings generated.",
+        "1 warning generated.",
+        "1 warning and 1 error generated.",
+        "1 error and 1 warning generated.",
+        "3 summaries: 1 error generated.",
+      ].join("\n"),
+    );
+    expect(result.failures).toMatchObject([
+      {
+        file: "main.c",
+        line: 1,
+        column: 1,
+        severity: "warning",
+        rule: "-Wexample",
+        message: "first",
+      },
+      {
+        file: "other.c",
+        line: 2,
+        column: 3,
+        severity: "warning",
+        rule: "-Wexample",
+        message: "second",
+        details:
+          "1 error generated. (not a Clang footer)\n1 error generated. (not a Clang footer)\n",
+      },
+    ]);
+  });
+
   it("fatal error → captured as failure", async () => {
     const stderr = `/project/src/main.c:1:10: fatal error: 'nonexistent.h' file not found
     1 | #include <nonexistent.h>

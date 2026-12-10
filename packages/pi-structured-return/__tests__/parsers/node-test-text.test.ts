@@ -22,10 +22,18 @@ function makeCtx(stdout: string, cwd = "/project"): RunContext {
   };
 }
 
+function readCapture(name: string): string {
+  return fs.readFileSync(new URL(`../fixtures/node-test-text/${name}.txt`, import.meta.url), "utf8");
+}
+
+function capturedDetails(output: string): string[] {
+  return output.split(/\r?\n\r?\ntest at [^\n]+\n✖ [^\n]+\n/).slice(1).map((body) => body.trimEnd());
+}
+
 describe("node-test-text parser", () => {
   // Node v24.22.3: node --test --test-reporter=spec. Paths normalized to /project.
   it("retains the real spec reporter's complete object diff and nested exception", async () => {
-    const output = fs.readFileSync(new URL("../fixtures/node-test-text/native-24.22.3.txt", import.meta.url), "utf8");
+    const output = readCapture("native-24.22.3");
     const result = await parser.parse(makeCtx(output));
     expect(result.summary).toBe("2 failed");
     expect(result.failures).toHaveLength(2);
@@ -35,6 +43,86 @@ describe("node-test-text parser", () => {
     expect(result.failures![1].details).toContain("cause: RangeError [Error]: inner");
     expect(result.failures![1].message).toContain("TypeError [Error]: outer\n    detail");
     expect(result.failures![0].origin).toEqual({ file: "failures.test.cjs", line: 3 });
+    expect(result.failures!.map((failure) => failure.details)).toEqual(capturedDetails(output));
+  });
+
+  // Node v24.24.0: node --test --test-reporter=spec. Paths and blank-line padding normalized.
+  it.each(["LF", "CRLF"])("keeps the literal heading text and both declaration positions (%s)", async (lineEnding) => {
+    const capture = readCapture("literal-marker-24.24.0");
+    const output = lineEnding === "CRLF" ? capture.replaceAll("\n", "\r\n") : capture;
+    const result = await parser.parse(makeCtx(output));
+    expect(result.summary).toBe("2 failed");
+    expect(result.failures).toMatchObject([
+      {
+        id: "literal-marker.test.cjs:3:1:reports literal marker",
+        testName: "reports literal marker", file: "literal-marker.test.cjs", line: 3, column: 1,
+        rule: "Error", message: "  Error: text before ✖ failing tests: text after",
+        origin: { file: "literal-marker.test.cjs", line: 4 },
+      },
+      {
+        id: "literal-marker.test.cjs:7:1:keeps the following independent failure",
+        testName: "keeps the following independent failure", file: "literal-marker.test.cjs", line: 7, column: 1,
+        rule: "TypeError", message: "  TypeError [Error]: unrelated failure",
+        origin: { file: "literal-marker.test.cjs", line: 8 },
+      },
+    ]);
+    expect(result.failures!.map((failure) => failure.details)).toEqual(capturedDetails(output));
+  });
+
+  it.each(["✖ failing tests: (1ms)", "✖ failing tests: ", "  ✖ failing tests:"])(
+    "does not treat %j as the section heading",
+    async (lookalike) => {
+      const output = readCapture("literal-marker-24.24.0").replace("\n✖ failing tests:\n", `\n${lookalike}\n`);
+      const result = await parser.parse(makeCtx(output));
+      expect(result.summary).toBe("2 failed");
+      expect(result.failures).toEqual([]);
+    },
+  );
+
+  it("splits only at the first complete heading line", async () => {
+    const output = readCapture("literal-marker-24.24.0").replace(
+      "test at literal-marker.test.cjs:7:1",
+      "✖ failing tests:\n\ntest at literal-marker.test.cjs:7:1",
+    );
+    const result = await parser.parse(makeCtx(output));
+    expect(result.failures).toHaveLength(2);
+    expect(result.failures![0].details?.endsWith("✖ failing tests:")).toBe(true);
+    expect(result.failures![1].testName).toBe("keeps the following independent failure");
+  });
+
+  // Error.stackTraceLimit = 1: both sole outer frames carry inspect's opening brace.
+  it("uses the short outer stacks rather than the nested cause", async () => {
+    const output = readCapture("short-stack-24.24.0");
+    const result = await parser.parse(makeCtx(output));
+    expect(result.summary).toBe("2 failed");
+    expect(result.failures).toMatchObject([
+      {
+        id: "short-stack.test.cjs:14:1:uses the first local frame",
+        file: "short-stack.test.cjs", line: 14, column: 1,
+        rule: "TypeError", message: "  TypeError [Error]: outer",
+        origin: { file: "short-stack.test.cjs", line: 9 },
+      },
+      {
+        id: "short-stack.test.cjs:15:1:has a single assertion frame",
+        file: "short-stack.test.cjs", line: 15, column: 1,
+        rule: "ERR_ASSERTION", message: expect.stringContaining("- 'expected'"),
+        origin: { file: "short-stack.test.cjs", line: 15 },
+      },
+    ]);
+    expect(result.failures!.map((failure) => failure.details)).toEqual(capturedDetails(output));
+  });
+
+  // The outer error was created with stackTraceLimit = 0 or has only an internal frame.
+  it("retains cause stacks even when there is no eligible outer frame", async () => {
+    const output = readCapture("missing-stack-24.24.0");
+    const result = await parser.parse(makeCtx(output));
+    expect(result.summary).toBe("2 failed");
+    expect(result.failures).toMatchObject([
+      { testName: "retains a cause without assigning it as the origin", file: "missing-stack.test.cjs", line: 3, column: 1 },
+      { testName: "does not assign an origin to a non-local outer stack", file: "missing-stack.test.cjs", line: 12, column: 1 },
+    ]);
+    expect(result.failures!.map((failure) => failure.origin)).toEqual([undefined, undefined]);
+    expect(result.failures!.map((failure) => failure.details)).toEqual(capturedDetails(output));
   });
 
   it("retains names, columns, full diff, operand metadata and nested causes", async () => {
@@ -108,6 +196,7 @@ test at /project/src/test_math.mjs:13:3
     expect(result.failures).toHaveLength(2);
     expect(result.failures![0].file).toBe("src/test_math.mjs");
     expect(result.failures![0].line).toBe(9);
+    expect(result.failures![0].origin).toEqual({ file: "src/test_math.mjs", line: 10 });
     expect(result.failures![0].message).toContain("12 !== 99");
     expect(result.failures![1].message).toContain("assert.ok(isFinite(result))");
     // The primary message excludes frames; details retain the complete block.

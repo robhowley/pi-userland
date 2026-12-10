@@ -47,14 +47,40 @@ it('renders the complete native Cargo body once under its exact identity and coo
   ].join('\n'));
 });
 
-it('preserves both complete unittest diagnostics and their primary-message ranges when shorter', async () => {
+it('rewrites only the generated assertion frame in native Node spec output', async () => {
+  const parsed = await parseFixture('node-test-text', 'node-test-text/native-24.22.3.txt');
+  const result = { ...parsed, exitCode: 1, cwd: '/project', logPath: '/run.log' };
+  const before = formatResult(result);
+  const frame = '          at TestContext.<anonymous> (/project/failures.test.cjs:3:50)';
+  expect(before).toContain(frame);
+  expect(formatResult(result, 'node-test-text')).toBe(before.replace(frame, frame.replace('/project/', './')));
+});
+
+it.each(['native-1.26.1.json', 'build-native-1.26.1.json'])('keeps the complete nested/build Go evidence (%s)', async (file) => {
+  const parsed = await parseFixture('go-test-json', `go-test-json/${file}`);
+  const result = { ...parsed, exitCode: 1, cwd: '/project', logPath: '/run.log' };
+  expect(formatResult(result, 'go-test-json')).toBe(formatResult(result));
+});
+
+it('uses the full Minitest identity once without changing its exception, diff, or frame', async () => {
+  const parsed = await parseFixture('minitest-text', 'minitest/diagnostics.txt');
+  expect(formatResult({ ...parsed, cwd: '/project', exitCode: 1, logPath: '/run.log' }, 'minitest-text')).toBe([
+    'cwd: /project', '2 failed, 0 passed', 'exit: 1',
+    '  test id: "NativeEvidenceTest#test_identity"',
+    '  native_test.rb:4  Expected: {nested: {expected: "right"}}  [failure]',
+    '      Actual: {nested: {actual: "left"}}',
+    '  test id: "NativeEvidenceTest#test_type_and_multiline"',
+    '  native_test.rb:7  TypeError: outer  [TypeError]  [error]', '      detail',
+    "        native_test.rb:7:in 'NativeEvidenceTest#test_type_and_multiline'", 'log: /run.log',
+  ].join('\n'));
+});
+
+it('renders qualified unittest IDs once, preserving both tracebacks and primary-message ranges', async () => {
   const parsed = await parseFixture('unittest-text', 'unittest/diagnostics.txt', true);
-  expect(formatResult({ ...parsed, exitCode: 1, cwd: '/project', logPath: '/run.log' })).toBe([
+  expect(formatResult({ ...parsed, exitCode: 1, cwd: '/project', logPath: '/run.log' }, 'unittest-text')).toBe([
     'cwd: /project',
     '2 failed, 0 passed',
     'exit: 1',
-    '  test: "test_type_and_multiline"',
-    '  class: "test_native.NativeEvidence"',
     '  test id: "test_native.NativeEvidence.test_type_and_multiline"',
     '  test_native.py:6  TypeError: outer  [error]  [error]',
     '      detail',
@@ -64,8 +90,6 @@ it('preserves both complete unittest diagnostics and their primary-message range
     "        raise TypeError('outer\\n  detail')",
     '    TypeError: outer',
     '      detail',
-    '  test: "test_identity"',
-    '  class: "test_native.NativeEvidence"',
     '  test id: "test_native.NativeEvidence.test_identity"',
     '  test_native.py:4  message: detail lines 5-7  [assertion]  [failure]',
     '    origin: test_native.py:4',
@@ -93,6 +117,25 @@ it.each([
     tool: 'fixture', exitCode: 1, status: 'fail', summary: '1 failed',
     failures: [{ id: 'a', file: 'f', line: 1, message, details }],
   })).toBe(`1 failed\nexit: 1\n${expected}`);
+});
+
+it('drops only the LF split sentinel, keeping whitespace and references within displayed rows', () => {
+  const primary = 'a long primary message at the end of the evidence';
+  const render = (message: string, details: string) => formatResult({
+    tool: 'fixture', status: 'fail', exitCode: 1, summary: '1 failed',
+    failures: [{ id: 'a', file: 'f', line: 1, message, details }],
+  });
+  expect(render(primary, `  source  \r\n  ^\r\n\n${primary}\n`)).toBe([
+    '1 failed', 'exit: 1', '  f:1  message: detail line 4', '  details:',
+    '      source  \r', '      ^\r', '    ', `    ${primary}`,
+  ].join('\n'));
+  expect(render(`${primary}\n`, `prefix\n${primary}\n`)).toBe([
+    '1 failed', 'exit: 1', `  f:1  ${primary}`, '    ', '    prefix', `    ${primary}`,
+  ].join('\n'));
+  expect(render(`${primary}\n`, `prefix\n${primary}\n\n`)).toBe([
+    '1 failed', 'exit: 1', '  f:1  message: detail lines 2-3', '  details:',
+    '    prefix', `    ${primary}`, '    ',
+  ].join('\n'));
 });
 
 it('does not reuse a message from another finding or collapse repeated occurrences in a body', () => {

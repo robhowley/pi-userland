@@ -24,7 +24,8 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         .captures(&combined)
         .map(|m| m[1].parse::<u64>().unwrap_or(0))
         .unwrap_or(0);
-    let section = combined.split("✖ failing tests:").nth(1).unwrap_or("");
+    let heading_re = Regex::new(r"(?m)^✖ failing tests:\r?$").unwrap();
+    let section = heading_re.splitn(&combined, 2).nth(1).unwrap_or("");
     let split_re = Regex::new(r"(?m)^test at ").unwrap();
     let at_re = Regex::new(r"^test at (.+):([0-9]+):([0-9]+)").unwrap();
     let name_re = Regex::new(r"(?m)^✖ (.+) \([^\n]*\)\r?$").unwrap();
@@ -90,7 +91,7 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 .unwrap_or(&m[1]);
             failure.insert("rule".to_owned(), json!(rule));
         }
-        if let Some((file, line)) = stack_location(Some(&json!(details)))? {
+        if let Some((file, line)) = stack_location(Some(&json!(origin_stack(details))))? {
             failure.insert(
                 "origin".to_owned(),
                 json!({"file":relative_direct(&ctx.cwd, &file),"line":line}),
@@ -128,4 +129,31 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         failures,
         ctx,
     ))
+}
+
+fn origin_stack(details: &str) -> String {
+    // Inspect brackets errors with no frames. Their properties may have nested stacks.
+    if details.starts_with("  [") {
+        return String::new();
+    }
+
+    // Spec adds two spaces to V8's four. Nested stacks are indented further.
+    const FRAME: &str = "      at ";
+    let mut stack = String::new();
+    for line in details.lines().skip_while(|line| !line.starts_with(FRAME)) {
+        if line.starts_with("      ... ") {
+            continue;
+        }
+        if !line.starts_with(FRAME) {
+            break;
+        }
+        if let Some(frame) = line.strip_suffix(" {") {
+            // Inspect opens its properties on the last outer frame.
+            stack.push_str(frame);
+            break;
+        }
+        stack.push_str(line);
+        stack.push('\n');
+    }
+    stack
 }

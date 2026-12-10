@@ -1,0 +1,38 @@
+test_chain (test_evidence.TestUnittestEvidence.test_chain) ... ERROR
+test_fake_frame (test_evidence.TestUnittestEvidence.test_fake_frame) ... ERROR
+
+======================================================================
+ERROR: test_chain (test_evidence.TestUnittestEvidence.test_chain)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/project/helpers.py", line 3, in chain
+    raise ValueError('first')
+ValueError: first
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/project/test_evidence.py", line 7, in test_chain
+    chain()
+    ~~~~~^^
+  File "/project/helpers.py", line 5, in chain
+    raise TypeError('outer issue') from original
+TypeError: outer issue
+
+======================================================================
+ERROR: test_fake_frame (test_evidence.TestUnittestEvidence.test_fake_frame)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/project/test_evidence.py", line 10, in test_fake_frame
+    forge()
+    ~~~~~^^
+  File "/project/helpers.py", line 9, in forge
+    raise ValueError('real issue\n  File "not_a_frame.py", line 57, in details\nnot_a_frame.py:58: payload')
+ValueError: real issue
+  File "not_a_frame.py", line 57, in details
+not_a_frame.py:58: payload
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (errors=2)

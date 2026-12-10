@@ -11,7 +11,6 @@ use std::io::{BufRead, BufReader};
 #[derive(Default)]
 struct TestState {
     output: String,
-    assertion: Option<(String, u64, String)>,
     panic: Option<String>,
     frame: Option<(String, u64)>,
     previous_was_frame: bool,
@@ -72,18 +71,8 @@ struct GoEvent<'a> {
     failed_build: Cow<'a, str>,
 }
 
-fn observe(state: &mut TestState, test: &str, output: &str, assertion: &Regex, frame: &Regex) {
-    // Keep all output, even when an earlier t.Log supplied the primary location.
+fn observe(state: &mut TestState, test: &str, output: &str, frame: &Regex) {
     state.output.push_str(output);
-    if state.assertion.is_none() {
-        if let Some(m) = assertion.captures(output) {
-            state.assertion = Some((
-                m[1].to_owned(),
-                m[2].parse().unwrap_or(0),
-                m[3].trim().to_owned(),
-            ));
-        }
-    }
     if state.panic.is_none() {
         if let Some(message) = output.trim().strip_prefix("panic:") {
             state.panic = Some(message.trim_start().to_owned());
@@ -220,7 +209,6 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                     by_package.get_mut(package).unwrap(),
                     test,
                     &event.output,
-                    &assertion,
                     &frame,
                 );
             }
@@ -254,13 +242,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             "details".to_owned(),
             json!(format!("package: {package}\n{}", state.output)),
         );
-        if let Some((file, line, message)) = state.assertion.as_ref() {
+        // Output events can split a line. Find the first source line in this
+        // failed occurrence's output, without treating chunk boundaries as newlines.
+        if let Some(m) = assertion.captures(&state.output) {
             failure.insert(
                 "file".to_owned(),
-                json!(relative_if_absolute(&ctx.cwd, file)),
+                json!(relative_if_absolute(&ctx.cwd, &m[1])),
             );
-            failure.insert("line".to_owned(), json!(line));
-            failure.insert("message".to_owned(), json!(message));
+            failure.insert("line".to_owned(), json!(m[2].parse::<u64>().unwrap_or(0)));
+            failure.insert("message".to_owned(), json!(m[3].trim()));
         } else if let Some(message) = state.panic.as_ref() {
             failure.insert("message".to_owned(), json!(message));
             if let Some((file, line)) = state.frame.as_ref() {

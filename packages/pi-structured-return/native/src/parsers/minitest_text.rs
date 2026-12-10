@@ -17,37 +17,51 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let count = |index: usize| summary[index].parse::<i64>().unwrap_or(0);
     let failed = count(2) + count(3);
     let passed = count(1) - failed - count(4);
-    let header_re = Regex::new(r"^\s+[0-9]+\) (Failure|Error|Skipped):$").unwrap();
+    // Minitest formats ordinals with %3d, so 100 and above have no padding.
+    let header_re = Regex::new(r"^(?:\s+[0-9]+|[0-9]{3,})\) (Failure|Error|Skipped):$").unwrap();
     let failure_re = Regex::new(r"^(.+?)\s+\[(.+):([0-9]+)\]:$").unwrap();
     let error_re = Regex::new(r"^(.+):$").unwrap();
     let backtrace_re = Regex::new(r"^\s+(.+\.rb):([0-9]+):").unwrap();
     let lines: Vec<_> = output.lines().collect();
+    let block_at = |i: usize| {
+        // A numbered line alone can be part of a multiline diagnostic.
+        if i > 0 && !lines[i - 1].is_empty() {
+            return None;
+        }
+        let kind = header_re.captures(lines[i])?.get(1)?.as_str();
+        let identity_line = lines.get(i + 1)?;
+        let identity = if kind == "Failure" {
+            failure_re.captures(identity_line)
+        } else {
+            error_re.captures(identity_line)
+        }?;
+        // Keep accepting plain names on padded headers, but require the native identity
+        // on unpadded headers to avoid treating diagnostic prose as a new test.
+        if !lines[i].starts_with(char::is_whitespace)
+            && identity[1]
+                .split_once('#')
+                .is_none_or(|(_, method)| method.trim().is_empty())
+        {
+            return None;
+        }
+        Some((kind, identity))
+    };
     let mut i = 0;
     let mut failures = Vec::new();
     while i < lines.len() {
-        let Some(header) = header_re.captures(lines[i]) else {
+        let Some((kind, identity)) = block_at(i) else {
             i += 1;
             continue;
         };
-        let kind = header[1].to_owned();
-        i += 1;
+        i += 2;
+        let start = i;
+        while i < lines.len() && block_at(i).is_none() && !summary_re.is_match(lines[i]) {
+            i += 1;
+        }
         if kind == "Skipped" {
             continue;
         }
-        let identity = lines.get(i).and_then(|line| {
-            if kind == "Failure" {
-                failure_re.captures(line)
-            } else {
-                error_re.captures(line)
-            }
-        });
-        let Some(identity) = identity else { continue };
         let id = identity[1].to_owned();
-        i += 1;
-        let start = i;
-        while i < lines.len() && !header_re.is_match(lines[i]) && !summary_re.is_match(lines[i]) {
-            i += 1;
-        }
         let body = &lines[start..i];
         let mut failure = Map::new();
         failure.insert("id".to_owned(), json!(id));

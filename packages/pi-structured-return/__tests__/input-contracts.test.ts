@@ -146,7 +146,7 @@ describe('valid JSON report encoding contracts', () => {
           const failure = id === 'cargo-build'
             ? { id: ':0', severity: 'error', message: 'input contract diagnostic' }
             : {
-              id: 'src/types.py:1:1:return:0', file: 'src/types.py', line: 1, column: 1,
+              id: 'src/types.py:1:1:return:0', file: 'src/types.py', line: 1, column: 2,
               severity: 'error', message: 'Missing return statement', rule: 'return',
             };
           expect(await nativeParse(id, ctx)).toEqual({
