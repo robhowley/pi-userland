@@ -11,6 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { opendir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeEach, test, vi } from 'vitest';
 
@@ -173,14 +174,57 @@ test('malformed atomic markers are not terminal evidence', async () => {
   }
 });
 
-test('archive cap is visible, and the requested root is read independently of directory order', async () => {
+test('repeated scans find descendants past the first 2,048 archived entries', async () => {
   const root = run();
-  for (let i = 0; i < 2047; i++) writeFileSync(join(runs, `other-${i}`), '');
-  assert.equal((await readRunTree(root)).partial, false);
-  writeFileSync(join(runs, 'one-more'), '');
+  for (let i = 0; i < 2050; i++) run();
+
+  // Use the actual scan order, not filename or creation order. Updating the fixture
+  // records below changes no entries in the runs directory.
+  const lateIds = [];
+  let entries = 0;
+  for await (const { name } of await opendir(runs)) {
+    if (++entries > 2048 && name !== root) lateIds.push(name);
+  }
+  assert.ok(lateIds.length >= 2);
+  const [child, grandchild] = lateIds;
+  run({ runId: child, parentRunId: root });
+
+  const first = await readRunTree(root);
+  assert.equal(first.root.runId, root);
+  assert.deepEqual(
+    first.rows.map(({ runId, depth }) => [runId, depth]),
+    [[child, 0]],
+  );
+  assert.equal(first.partial, false);
+
+  run({ runId: grandchild, parentRunId: child, mode: 'detached', status: 'failed', exitCode: 31 });
+  const next = await readRunTree(root);
+  assert.deepEqual(
+    next.rows.map(({ runId, depth, status }) => [runId, depth, status]),
+    [
+      [child, 0, 'finished'],
+      [grandchild, 1, 'failed'],
+    ],
+  );
+  assert.equal(next.partial, false);
+}, 15_000);
+
+test('orders wide sibling lists by start time, then run ID', async () => {
+  const root = run();
+  const early = [];
+  const late = [];
+  for (let i = 0; i < 513; i++) {
+    const runId = `${i.toString(16).padStart(8, '0')}-0000-0000-0000-000000000000`;
+    const startedAt = i % 2 ? '2026-12-10T12:00:00.000Z' : '2026-12-10T13:00:00.000Z';
+    run({ runId, parentRunId: root, startedAt });
+    (i % 2 ? early : late).push(runId);
+  }
   const tree = await readRunTree(root);
-  assert.equal(tree.root.runId, root);
-  assert.equal(tree.partial, true);
+  assert.equal(tree.partial, false);
+  assert.deepEqual(
+    tree.rows.map((row) => row.runId),
+    [...early, ...late],
+  );
 });
 
 test.skipIf(!['darwin', 'linux'].includes(process.platform))(

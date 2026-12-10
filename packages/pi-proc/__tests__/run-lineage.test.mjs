@@ -8,6 +8,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { findPackageJSON } from 'node:module';
@@ -15,28 +16,36 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { promisify } from 'node:util';
-import { expect, test } from 'vitest';
+import { promisify, stripVTControlCharacters } from 'node:util';
+import {
+  InteractiveMode,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+  createAgentSessionFromServices,
+  createAgentSessionRuntime,
+  createAgentSessionServices,
+} from '@earendil-works/pi-coding-agent';
+import { expect, test, vi } from 'vitest';
 
 const exec = promisify(execFile);
 const pi = pathToFileURL(findPackageJSON('@earendil-works/pi-coding-agent', import.meta.url));
+const extensionPaths = ['../extensions/proc/index.ts', './run-lineage-fixture.mjs'].map((path) =>
+  fileURLToPath(new URL(path, import.meta.url)),
+);
 
-test('real Pi launches persist their immediate execution parent across cwd, mode and resume', async () => {
+function lineageFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pi-proc-lineage-')));
   const profile = join(root, 'profile');
   const runs = join(profile, 'pi-proc', 'runs');
   const cwd = join(root, 'checkout');
   const binary = join(root, 'pi');
-  const release = join(root, 'release-detached');
   const quote = (arg) => `'${arg.replaceAll("'", "'\\''")}'`;
   const cli = [
     process.execPath,
     fileURLToPath(new URL('./dist/cli.js', pi)),
     '-ne',
-    '-e',
-    fileURLToPath(new URL('../extensions/proc/index.ts', import.meta.url)),
-    '-e',
-    fileURLToPath(new URL('./run-lineage-fixture.mjs', import.meta.url)),
+    ...extensionPaths.flatMap((path) => ['-e', path]),
     '--provider',
     'run-lineage',
     '--model',
@@ -50,7 +59,10 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
   const env = {
     PATH: '/usr/bin:/bin',
     HOME: root,
+    TMPDIR: root,
+    JITI_FS_CACHE: '0',
     PI_CODING_AGENT_DIR: profile,
+    PI_OFFLINE: '1',
     PI_PROC_BIN: binary,
     PI_TELEMETRY: '0',
     RUN_LINEAGE_ROOT: root,
@@ -75,11 +87,17 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
     return Object.fromEntries(entries);
   }
 
+  mkdirSync(cwd);
+  mkdirSync(join(root, 'worker'));
+  mkdirSync(join(root, 'grandchild'));
+  writeFileSync(binary, `#!/bin/sh\nexec ${cli.map(quote).join(' ')} "$@"\n`, { mode: 0o700 });
+  return { root, profile, cwd, env, invoke, file, records };
+}
+
+test('real Pi launches persist their immediate execution parent across cwd, mode and resume', async () => {
+  const { root, cwd, invoke, file, records } = lineageFixture();
+  const release = join(root, 'release-detached');
   try {
-    mkdirSync(cwd);
-    mkdirSync(join(root, 'worker'));
-    mkdirSync(join(root, 'grandchild'));
-    writeFileSync(binary, `#!/bin/sh\nexec ${cli.map(quote).join(' ')} "$@"\n`, { mode: 0o700 });
     await invoke('launch');
     const original = records();
     const a = original['director A'];
@@ -148,6 +166,219 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
       }
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  }
+}, 45000);
+
+async function startRunsTui({ cwd, profile }) {
+  let input;
+  let output = '';
+  let turns = 0;
+  const noop = () => {};
+  // Pi's Terminal injection runs the real TUI without depending on a system PTY.
+  const terminal = {
+    start(onInput) {
+      input = onInput;
+    },
+    stop: noop,
+    write(data) {
+      output += data;
+    },
+    rows: 28,
+    columns: 110,
+    kittyProtocolActive: false,
+    hideCursor: noop,
+    showCursor: noop,
+    moveBy: noop,
+    clearLine: noop,
+    clearFromCursor: noop,
+    clearScreen: noop,
+    setTitle: noop,
+    setProgress: noop,
+    setProgramStatus: noop,
+  };
+  const runtime = await createAgentSessionRuntime(
+    async ({ sessionManager }) => {
+      const services = await createAgentSessionServices({
+        cwd,
+        agentDir: profile,
+        settingsManager: SettingsManager.inMemory({ quietStartup: true }),
+        modelRuntime: await ModelRuntime.create({
+          authPath: join(profile, 'auth.json'),
+          modelsPath: join(profile, 'models.json'),
+          refreshOnCreate: false,
+        }),
+        resourceLoaderOptions: {
+          noExtensions: true,
+          noSkills: true,
+          noThemes: true,
+          noPromptTemplates: true,
+          noContextFiles: true,
+          additionalExtensionPaths: extensionPaths,
+          extensionFactories: [
+            (pi) =>
+              pi.on('turn_start', () => {
+                turns++;
+              }),
+          ],
+        },
+      });
+      assert.deepEqual(services.resourceLoader.getExtensions().errors, []);
+      assert.deepEqual(services.diagnostics, []);
+      const model = services.modelRuntime.getModel('run-lineage', 'fixture');
+      assert.ok(model);
+      const result = await createAgentSessionFromServices({ services, sessionManager, model });
+      return { ...result, services, diagnostics: services.diagnostics };
+    },
+    { cwd, agentDir: profile, sessionManager: SessionManager.create(cwd) },
+  );
+  const { session } = runtime;
+  const tui = new InteractiveMode(runtime, { terminal, tuiMode: 'regular' });
+  const stop = async () => {
+    tui.stop();
+    await runtime.dispose();
+  };
+  try {
+    await tui.init();
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return {
+    session,
+    input: (key) => input(key),
+    clearOutput: () => {
+      output = '';
+    },
+    see: async (pattern) => {
+      await expect
+        .poll(() => stripVTControlCharacters(output).slice(-8000), { timeout: 8000 })
+        .toMatch(pattern);
+    },
+    conversation: () =>
+      structuredClone({
+        entries: session.sessionManager.getEntries(),
+        messages: session.messages,
+        turns,
+      }),
+    stop,
+  };
+}
+
+function storeSnapshot(store) {
+  return Object.fromEntries(
+    readdirSync(store, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map(({ parentPath, name }) => {
+        const path = join(parentPath, name);
+        return [path, { text: readFileSync(path, 'utf8'), mtime: statSync(path).mtimeMs }];
+      }),
+  );
+}
+
+const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
+const short = (run) => run.runId.slice(0, 8);
+
+test('real /runs follows a detached grandchild across fresh Pi sessions', async () => {
+  const fixture = lineageFixture();
+  const { root, profile, env, file, records } = fixture;
+  const store = join(profile, 'pi-proc');
+  for (const [key, value] of Object.entries(env)) {
+    if (key !== 'PATH') vi.stubEnv(key, value);
+  }
+  vi.stubEnv('PI_PROC_HOME', undefined);
+  vi.stubEnv('PI_PROC_MANAGED_RUN', undefined);
+  const release = (gate) => writeFileSync(join(root, gate), '');
+  let ui;
+  try {
+    ui = await startRunsTui(fixture);
+    await ui.session.prompt('lineage runs launch');
+    const director = records()['runs director'];
+    assert.ok(director, 'The conversation must launch the director');
+    assert.equal(director.mode, 'async');
+    await expect
+      .poll(() => existsSync(file(director, 'tracking-ready')), { timeout: 8000 })
+      .toBe(true);
+    const command = `/runs ${director.runId}`;
+    ui.input('\x0f'); // Expand the production launch card.
+    await ui.see(new RegExp(command));
+    const originalSession = ui.conversation();
+    const beforeOpen = storeSnapshot(store);
+
+    ui.clearOutput();
+    const firstPanel = ui.session.prompt(command);
+    await ui.see(new RegExp(`Run ${short(director)} · Running`));
+    await ui.see(/No tracked descendants/);
+    assert.deepEqual(storeSnapshot(store), beforeOpen);
+
+    release('start-runs-worker');
+    await ui.see(/Workers: 2 running/);
+    const { 'runs worker': worker, 'runs grandchild': grandchild } = records();
+    assert.equal(worker.parentRunId, director.runId);
+    assert.equal(grandchild.parentRunId, worker.runId);
+    assert.equal(grandchild.mode, 'detached');
+    await ui.see(
+      new RegExp(
+        `^( *)↳ ${short(worker)} · Running[^\\n]*\\n\\1  ↳ ${short(grandchild)} · Running · detached`,
+        'm',
+      ),
+    );
+    ui.clearOutput();
+    release('finish-runs-worker');
+    await ui.see(new RegExp(`↳ ${short(worker)} · Finished`));
+    ui.input('\x1b');
+    await firstPanel;
+    assert.deepEqual(ui.conversation(), originalSession);
+    // Quit the launching context before the director's normal async completion notice.
+    const originalSessionId = ui.session.sessionManager.getSessionId();
+    await ui.stop();
+    ui = undefined;
+    release('finish-runs-director');
+    await expect.poll(() => records()['runs director'].status, { timeout: 8000 }).toBe('completed');
+    assert.equal(exitOf(file(director, 'exit')), '0');
+    assert.equal(exitOf(file(grandchild, 'exit')), undefined);
+
+    const freshCwd = join(root, 'observer');
+    mkdirSync(freshCwd);
+    ui = await startRunsTui({ cwd: freshCwd, profile });
+    assert.notEqual(ui.session.sessionManager.getSessionId(), originalSessionId);
+    const freshSession = ui.conversation();
+    const beforeReopen = storeSnapshot(store);
+    const reopened = ui.session.prompt(command);
+    await ui.see(new RegExp(`Run ${short(director)} · Finished`));
+    await ui.see(/Workers: 1 running · 1 finished/);
+    await ui.see(new RegExp(`↳ ${short(worker)} · Finished`));
+    await ui.see(new RegExp(`↳ ${short(grandchild)} · Running · detached`));
+    assert.deepEqual(storeSnapshot(store), beforeReopen);
+
+    ui.clearOutput();
+    release('finish-runs-grandchild');
+    await ui.see(new RegExp(`↳ ${short(grandchild)} · Finished · detached`));
+    assert.equal(exitOf(file(grandchild, 'exit')), '0');
+    assert.deepEqual(records()['runs grandchild'], grandchild);
+    ui.input('\x1b');
+    await reopened;
+    assert.deepEqual(ui.conversation(), freshSession);
+  } finally {
+    try {
+      await ui?.stop();
+    } finally {
+      try {
+        release('start-runs-worker');
+        release('finish-runs-worker');
+        release('finish-runs-director');
+        release('finish-runs-grandchild');
+        const deadline = Date.now() + 8000;
+        while (
+          Date.now() < deadline &&
+          Object.values(records()).some((run) => !existsSync(file(run, 'exit')))
+        ) {
+          await setTimeout(20);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+        rmSync(root, { recursive: true, force: true });
+      }
     }
   }
 }, 45000);

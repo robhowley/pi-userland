@@ -1,4 +1,4 @@
-// Run one scripted tool call in the real Pi CLI without a network provider.
+// Script tool calls in real Pi without a network provider.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -46,7 +46,10 @@ export default function runLineageFixture(pi) {
       const prompt = messages.findLastIndex(
         (message) => message.role === 'user' && text(message)?.startsWith('lineage '),
       );
+      assert.notEqual(prompt, -1, 'Expected a lineage fixture prompt');
       const result = messages.slice(prompt + 1).find((message) => message.role === 'toolResult');
+      const step = text(messages[prompt]).trim().slice('lineage '.length);
+      const launchFromConversation = step === 'runs launch';
       const stream = createAssistantMessageEventStream();
       stream.end({
         role: 'assistant',
@@ -62,8 +65,10 @@ export default function runLineageFixture(pi) {
               {
                 type: 'toolCall',
                 id: randomUUID(),
-                name: 'lineage_fixture',
-                arguments: { step: text(messages[prompt]).trim().slice('lineage '.length) },
+                name: launchFromConversation ? 'pi_process' : 'lineage_fixture',
+                arguments: launchFromConversation
+                  ? { action: 'run', mode: 'async', prompt: 'lineage runs director' }
+                  : { step },
               },
             ],
         usage: {
@@ -104,6 +109,18 @@ export default function runLineageFixture(pi) {
 
       const sessionId = ctx.sessionManager.getSessionId();
       switch (step) {
+        case 'runs director':
+          await waitForGate('start-runs-worker', 25000);
+          await run('runs worker', { cwd: '../worker' });
+          await waitForGate('finish-runs-director', 25000);
+          break;
+        case 'runs worker':
+          await run('runs grandchild', { mode: 'detached', cwd: '../grandchild' });
+          await waitForGate('finish-runs-worker', 25000);
+          break;
+        case 'runs grandchild':
+          await waitForGate('finish-runs-grandchild', 25000);
+          break;
         case 'launch': {
           const a = await run('director A', { mode: 'async' });
           const b = await run('director B', { mode: 'async' });

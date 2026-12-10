@@ -28,7 +28,7 @@ type RunRecord = Omit<RunTreeRun, 'status'> & {
 export const trackingReadyFile = 'tracking-ready';
 
 const runIdPattern = /^[0-9a-f-]{36}$/;
-const maxEntries = 2048;
+const batchSize = 256;
 const maxStatusBytes = 64 * 1024;
 const maxProbes = 64;
 const probeBudgetMs = 100;
@@ -57,6 +57,39 @@ async function readExit(dir: string): Promise<number | undefined> {
   } finally {
     await file.close();
   }
+}
+
+async function sortSiblings<State extends RunRecord>(siblings: State[]): Promise<State[]> {
+  const compare = (a: State, b: State) =>
+    Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.runId.localeCompare(b.runId);
+  if (siblings.length <= batchSize) return siblings.sort(compare);
+
+  // A wide tree can have an entire archive's worth of siblings. Sort bounded
+  // chunks, then merge them with the same limit on work between yields.
+  let sorted: State[] = [];
+  let merged = siblings;
+  const length = siblings.length;
+  for (let start = 0; start < length; start += batchSize) {
+    sorted.push(...siblings.slice(start, start + batchSize).sort(compare));
+    await setImmediate();
+  }
+  for (let width = batchSize; width < length; width *= 2) {
+    for (let start = 0; start < length; start += 2 * width) {
+      const middle = Math.min(start + width, length);
+      const end = Math.min(middle + width, length);
+      let left = start;
+      let right = middle;
+      for (let i = start; i < end; i++) {
+        merged[i] =
+          right === end || (left < middle && compare(sorted[left]!, sorted[right]!) <= 0)
+            ? sorted[left++]!
+            : sorted[right++]!;
+        if ((i + 1) % batchSize === 0) await setImmediate();
+      }
+    }
+    [sorted, merged] = [merged, sorted];
+  }
+  return sorted;
 }
 
 export async function scanRunTree<State extends RunRecord>(
@@ -92,20 +125,27 @@ export async function scanRunTree<State extends RunRecord>(
   }
   tree.trackingAvailable = root.parentRunId !== undefined;
 
-  const records = new Map([[rootId, root]]);
+  const readIds = new Set<string>();
+  const children = new Map<string, State[]>();
+  const addRecord = (record: State) => {
+    readIds.add(record.runId);
+    const parent = record.parentRunId;
+    if (parent === undefined || parent === null) return;
+    const siblings = children.get(parent);
+    if (siblings) siblings.push(record);
+    else children.set(parent, [record]);
+  };
+  addRecord(root);
   try {
     let entries = 0;
-    // Read the directory in batches rather than loading the entire archive. Read one
-    // extra entry to distinguish exactly at the cap from a truncated scan.
+    // Keep advancing this directory stream past unrelated records without taking
+    // over the event loop, even in batches with no status reads.
     for await (const entry of await opendir(runsDir)) {
-      if (++entries > maxEntries) {
-        tree.partial = true;
-        break;
-      }
+      if (++entries % batchSize === 0) await setImmediate();
       if (entry.name === rootId || !runIdPattern.test(entry.name)) continue;
       try {
         if (!entry.isDirectory()) throw new Error('Invalid run directory');
-        records.set(entry.name, await readRecord(entry.name));
+        addRecord(await readRecord(entry.name));
       } catch {
         tree.partial = true;
       }
@@ -114,22 +154,11 @@ export async function scanRunTree<State extends RunRecord>(
     tree.partial = true;
   }
 
-  const children = new Map<string, State[]>();
-  for (const record of records.values()) {
-    const parent = record.parentRunId;
-    if (parent === undefined || parent === null) continue;
-    if (!records.has(parent)) {
-      tree.partial = true;
-      continue;
-    }
-    const siblings = children.get(parent);
-    if (siblings) siblings.push(record);
-    else children.set(parent, [record]);
+  let parents = 0;
+  for (const parent of children.keys()) {
+    if (++parents % batchSize === 0) await setImmediate();
+    if (!readIds.has(parent)) tree.partial = true;
   }
-  for (const siblings of children.values())
-    siblings.sort(
-      (a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.runId.localeCompare(b.runId),
-    );
 
   let probes = 0;
   let probeMs = 0;
@@ -182,11 +211,16 @@ export async function scanRunTree<State extends RunRecord>(
   tree.root = await project(root);
   const seen = new Set([rootId]);
   const pending: Array<{ state: State; depth: number }> = [];
-  const pushChildren = (id: string, depth: number) => {
-    const siblings = children.get(id) ?? [];
-    for (let i = siblings.length - 1; i >= 0; i--) pending.push({ state: siblings[i]!, depth });
+  const pushChildren = async (id: string, depth: number) => {
+    const siblings = children.get(id);
+    if (!siblings) return;
+    const ordered = await sortSiblings(siblings);
+    for (let i = ordered.length - 1; i >= 0; i--) {
+      if ((ordered.length - i) % batchSize === 0) await setImmediate();
+      pending.push({ state: ordered[i]!, depth });
+    }
   };
-  pushChildren(rootId, 0);
+  await pushChildren(rootId, 0);
   while (pending.length) {
     const { state, depth } = pending.pop()!;
     if (seen.has(state.runId)) {
@@ -195,7 +229,7 @@ export async function scanRunTree<State extends RunRecord>(
     }
     seen.add(state.runId);
     tree.rows.push({ ...(await project(state)), depth });
-    pushChildren(state.runId, depth + 1);
+    await pushChildren(state.runId, depth + 1);
   }
   return tree;
 }

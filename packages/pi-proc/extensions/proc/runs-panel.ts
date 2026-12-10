@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import {
@@ -68,6 +69,7 @@ export function registerRunsCommand(
         await ctx.ui.custom<void>(
           (tui, theme, _kb, done) => {
             let tree: RunTree | undefined;
+            let summary = '';
             let offset = 0;
             let pageSize = 1;
             let lastOffset = 0;
@@ -85,15 +87,30 @@ export function registerRunsCommand(
               // then reads a fresh snapshot rather than displaying the old one's result.
               while (reading && !closed) await reading.catch(() => undefined);
               if (closed) return;
+              let snapshot: RunTree;
               try {
                 reading = readTree(runId);
-                tree = await reading;
+                snapshot = await reading;
               } catch {
-                tree = { rows: [], partial: true, trackingAvailable: false };
+                snapshot = { rows: [], partial: true, trackingAvailable: false };
               } finally {
                 reading = undefined;
               }
               if (closed) return;
+              const counts = { running: 0, failed: 0, finished: 0, unknown: 0 };
+              // Count once per refresh, not on every keypress for a wide tree.
+              for (const [i, row] of snapshot.rows.entries()) {
+                if (i > 0 && i % 1024 === 0) {
+                  await setImmediate();
+                  if (closed) return;
+                }
+                counts[row.status]++;
+              }
+              summary = Object.entries(counts)
+                .filter(([, count]) => count > 0)
+                .map(([status, count]) => `${count} ${status}`)
+                .join(' · ');
+              tree = snapshot;
               tui.requestRender();
               schedule(1000);
             };
@@ -128,13 +145,7 @@ export function registerRunsCommand(
                   : `Run ${shortId(runId, cols)}${lookup}`;
                 const title = validArgs ? rootLabel : 'Usage: /runs <run-id>';
                 const header = [theme.fg('accent', fit(title, cols))];
-                if (rows.length) {
-                  const counts = { running: 0, failed: 0, finished: 0, unknown: 0 };
-                  for (const row of rows) counts[row.status]++;
-                  const summary = Object.entries(counts)
-                    .filter(([, count]) => count > 0)
-                    .map(([status, count]) => `${count} ${status}`)
-                    .join(' · ');
+                if (summary) {
                   header.push(
                     ...wrapTextWithAnsi(`Workers: ${summary}`, cols).map((line) =>
                       theme.fg('muted', fit(line, cols)),
