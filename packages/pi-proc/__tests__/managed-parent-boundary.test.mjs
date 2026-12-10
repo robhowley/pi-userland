@@ -49,7 +49,7 @@ const { default: piProc } = await import(${JSON.stringify(new URL('../extensions
 const prompt = fs.readFileSync(0, 'utf8');
 let tool, runs, start;
 piProc({
-  registerCommand(name, value) { if (name === 'runs') runs = value; },
+  registerCommand(name, value) { if (name === 'proc') runs = value; },
   registerMessageRenderer() {},
   on(event, handler) { if (event === 'session_start') start = handler; },
   registerTool(value) { tool = value; },

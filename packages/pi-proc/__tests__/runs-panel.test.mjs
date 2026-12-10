@@ -64,7 +64,7 @@ function harness(readTree) {
   return {
     host,
     ctx,
-    open: (runId = root.runId) => handlers.runs(runId, ctx),
+    open: (runId = root.runId) => handlers.proc(runId, ctx),
     shutdown: () => handlers.session_shutdown(),
     view(width = 76) {
       const lines = host.panel.render(width);
@@ -194,7 +194,7 @@ test('usage errors stay in the panel, and non-TUI calls do nothing', async () =>
   h.ctx.mode = 'tui';
   const open = h.open('');
   await tick();
-  assert.match(h.view(), /Usage: \/runs <run-id>/);
+  assert.match(h.view(), /Usage: \/proc <run-id>/);
   h.host.panel.handleInput('\x1b');
   await open;
   assert.equal(readTree.mock.calls.length, 0);

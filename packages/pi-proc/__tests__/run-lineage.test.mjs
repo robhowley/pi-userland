@@ -279,7 +279,7 @@ function storeSnapshot(store) {
 const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
 const short = (run) => run.runId.slice(0, 8);
 
-test('real /runs follows a detached grandchild across fresh Pi sessions', async () => {
+test('real /proc follows a detached grandchild across fresh Pi sessions', async () => {
   const fixture = lineageFixture();
   const { root, profile, env, file, records } = fixture;
   const store = join(profile, 'pi-proc');
@@ -299,7 +299,7 @@ test('real /runs follows a detached grandchild across fresh Pi sessions', async 
     await expect
       .poll(() => existsSync(file(director, 'tracking-ready')), { timeout: 8000 })
       .toBe(true);
-    const command = `/runs ${director.runId}`;
+    const command = `/proc ${director.runId}`;
     ui.input('\x0f'); // Expand the production launch card.
     await ui.see(new RegExp(command));
     const originalSession = ui.conversation();

@@ -52,8 +52,8 @@ export function registerRunsCommand(
   let reading: Promise<RunTree> | undefined;
   pi.on('session_shutdown', () => closePanel?.());
 
-  pi.registerCommand('runs', {
-    description: 'Show tracked descendants of a pi-proc run: /runs <run-id>',
+  pi.registerCommand('proc', {
+    description: 'Show tracked descendants of a pi-proc run: /proc <run-id>',
     handler: async (args, ctx) => {
       if (ctx.mode !== 'tui' || closePanel) return;
       const runId = args.trim();
@@ -143,7 +143,7 @@ export function registerRunsCommand(
                 const rootLabel = tree?.root
                   ? runLabel(tree.root, cols)
                   : `Run ${shortId(runId, cols)}${lookup}`;
-                const title = validArgs ? rootLabel : 'Usage: /runs <run-id>';
+                const title = validArgs ? rootLabel : 'Usage: /proc <run-id>';
                 const header = [theme.fg('accent', fit(title, cols))];
                 if (summary) {
                   header.push(

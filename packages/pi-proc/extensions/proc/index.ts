@@ -1792,7 +1792,7 @@ export default function piProc(pi: ExtensionAPI) {
               padding,
             ),
           );
-          if (!sync) result.addChild(processText(plainText(`  /runs ${run.runId}`), true));
+          if (!sync) result.addChild(processText(plainText(`  /proc ${run.runId}`), true));
           if (sync) {
             result.addChild(
               processText(

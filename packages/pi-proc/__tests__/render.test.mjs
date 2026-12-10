@@ -664,7 +664,7 @@ test.each([
   const first = result(snapshot, options);
   assert.ok(first.includes(label));
   assert.ok(first.includes(runId.slice(0, 8)));
-  assert.doesNotMatch(first, /✓|Completed|exit\s+\d|\/runs/);
+  assert.doesNotMatch(first, /✓|Completed|exit\s+\d|\/proc /);
   // A restored row needs only content and native context, not process state or session_start.
   assert.equal(result(snapshot, options), first);
 });
@@ -678,7 +678,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
       .map((line) => line.trimEnd())
       .join('\n');
   const receipt = `↗ Launched · 12345678\n  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running`;
-  assert.equal(unpad(result(snapshot, { args, expanded: true })), `${receipt}\n  /runs ${runId}`);
+  assert.equal(unpad(result(snapshot, { args, expanded: true })), `${receipt}\n  /proc ${runId}`);
   const logs = {
     stdout: '/nonexistent/state # artifacts/stdout.log',
     stderr: '/nonexistent/state # artifacts/stderr.log',
@@ -687,7 +687,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
   assert.equal(result(linked, { args }), result(snapshot, { args }));
   assert.equal(
     unpad(result(linked, { args, expanded: true })),
-    `${receipt}\n  Files:   stdout  stderr\n  /runs ${runId}`,
+    `${receipt}\n  Files:   stdout  stderr\n  /proc ${runId}`,
   );
   for (const options of [{ isPartial: true }, { isError: true }]) {
     const ctx = context(args, options);
@@ -695,7 +695,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
       .renderResult(linked, { expanded: true, isPartial: !!options.isPartial }, theme, ctx)
       .render(120)
       .join('\n');
-    assert.doesNotMatch(raw, /\x1b\]8;|Files:|\/runs/);
+    assert.doesNotMatch(raw, /\x1b\]8;|Files:|\/proc /);
   }
   const detached = {
     ...linked,
@@ -704,7 +704,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
   };
   assert.doesNotMatch(
     result(detached, { args: { ...args, mode: 'detached' }, expanded: true }),
-    /Files:|\/runs/,
+    /Files:|\/proc /,
   );
   for (const width of [16, 17, 120]) {
     const ctx = context(args, { expanded: true });
@@ -769,7 +769,7 @@ test.each([undefined, 'sync'])(
       );
       const rendered = component.render(width);
       const launch = asyncComponent.render(width);
-      const hint = launch.findIndex((line) => line.includes('/runs'));
+      const hint = launch.findIndex((line) => line.includes('/proc '));
       assert.ok(hint >= 0);
       assert.deepEqual(rendered, launch.slice(hint - rendered.length, hint));
     }
