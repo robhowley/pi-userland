@@ -1,0 +1,111 @@
+{
+  "synthetic": true,
+  "instructions": "Apply in a temporary directory. The caller chooses sync/scan operations and asserts committed state; fixture never mutates real sessions.",
+  "scenarios": [
+    {
+      "name": "first-write-and-idempotent-append",
+      "path": "active.jsonl",
+      "steps": [
+        {
+          "action": "missing",
+          "expectedCompleteRecords": 0,
+          "note": "Path can precede file creation."
+        },
+        {
+          "action": "write",
+          "text": "{\"type\":\"session\",\"id\":\"chronicles-lifecycle\",\"timestamp\":\"2026-12-04T00:00:00.000Z\",\"cwd\":\"/synthetic/projects/π-chronicles\",\"version\":3}\n{\"type\":\"message\",\"id\":\"a0000001\",\"parentId\":null,\"timestamp\":\"2026-12-04T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"zzlifecycleoriginal\",\"timestamp\":1796342401000}}\n",
+          "expectedCompleteRecords": 2
+        },
+        {
+          "action": "unchanged",
+          "expectedCompleteRecords": 2
+        },
+        {
+          "action": "append",
+          "text": "{\"type\":\"message\",\"id\":\"a0000002\",\"parentId\":\"a0000001\",\"timestamp\":\"2026-12-04T00:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"zzlifecycleappended\"}],\"api\":\"openai-responses\",\"provider\":\"synthetic\",\"model\":\"fixture-model\",\"usage\":{\"input\":120,\"output\":30,\"cacheRead\":50,\"cacheWrite\":10,\"cacheWrite1h\":4,\"reasoning\":5,\"totalTokens\":210,\"cost\":{\"input\":0.00012,\"output\":9e-05,\"cacheRead\":5e-06,\"cacheWrite\":1.25e-05,\"total\":0.0002275,\"totalFromProvider\":true}},\"stopReason\":\"stop\",\"timestamp\":1796342402000}}\n",
+          "expectedCompleteRecords": 3
+        },
+        {
+          "action": "unchanged",
+          "expectedCompleteRecords": 3
+        }
+      ]
+    },
+    {
+      "name": "incomplete-final-record-across-restart",
+      "path": "partial.jsonl",
+      "steps": [
+        {
+          "action": "write",
+          "text": "{\"type\":\"session\",\"id\":\"chronicles-lifecycle\",\"timestamp\":\"2026-12-04T00:00:00.000Z\",\"cwd\":\"/synthetic/projects/π-chronicles\",\"version\":3}\n{\"type\":\"message\",\"id\":\"a0000001\",\"parentId\":null,\"timestamp\":\"2026-12-04T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"zzlifecycleoriginal\",\"timestamp\":1796342401000}}\n{\"type\":\"message\",\"id\":\"a0000002\",\"parentId\":\"a0000001\",\"timestamp\":\"2026-12-04T00:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"zzlifecycle",
+          "expectedCompleteRecords": 2
+        },
+        {
+          "action": "restart",
+          "note": "Checkpoint must stop before incomplete bytes."
+        },
+        {
+          "action": "append",
+          "text": "appended\"}],\"api\":\"openai-responses\",\"provider\":\"synthetic\",\"model\":\"fixture-model\",\"usage\":{\"input\":120,\"output\":30,\"cacheRead\":50,\"cacheWrite\":10,\"cacheWrite1h\":4,\"reasoning\":5,\"totalTokens\":210,\"cost\":{\"input\":0.00012,\"output\":9e-05,\"cacheRead\":5e-06,\"cacheWrite\":1.25e-05,\"total\":0.0002275,\"totalFromProvider\":true}},\"stopReason\":\"stop\",\"timestamp\":1796342402000}}\n",
+          "expectedCompleteRecords": 3
+        }
+      ]
+    },
+    {
+      "name": "same-size-source-edit",
+      "path": "rewrite.jsonl",
+      "steps": [
+        {
+          "action": "write",
+          "text": "{\"type\":\"session\",\"id\":\"chronicles-lifecycle\",\"timestamp\":\"2026-12-04T00:00:00.000Z\",\"cwd\":\"/synthetic/projects/π-chronicles\",\"version\":3}\n{\"type\":\"message\",\"id\":\"a0000001\",\"parentId\":null,\"timestamp\":\"2026-12-04T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"zzlifecycleoriginal\",\"timestamp\":1796342401000}}\n{\"type\":\"message\",\"id\":\"a0000002\",\"parentId\":\"a0000001\",\"timestamp\":\"2026-12-04T00:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"zzlifecycleappended\"}],\"api\":\"openai-responses\",\"provider\":\"synthetic\",\"model\":\"fixture-model\",\"usage\":{\"input\":120,\"output\":30,\"cacheRead\":50,\"cacheWrite\":10,\"cacheWrite1h\":4,\"reasoning\":5,\"totalTokens\":210,\"cost\":{\"input\":0.00012,\"output\":9e-05,\"cacheRead\":5e-06,\"cacheWrite\":1.25e-05,\"total\":0.0002275,\"totalFromProvider\":true}},\"stopReason\":\"stop\",\"timestamp\":1796342402000}}\n",
+          "expectedCompleteRecords": 3
+        },
+        {
+          "action": "rewrite-preserving-size-and-mtime",
+          "text": "{\"type\":\"session\",\"id\":\"chronicles-lifecycle\",\"timestamp\":\"2026-12-04T00:00:00.000Z\",\"cwd\":\"/synthetic/projects/π-chronicles\",\"version\":3}\n{\"type\":\"message\",\"id\":\"a0000001\",\"parentId\":null,\"timestamp\":\"2026-12-04T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"zzlifecyclerevisedx\",\"timestamp\":1796342401000}}\n{\"type\":\"message\",\"id\":\"a0000002\",\"parentId\":\"a0000001\",\"timestamp\":\"2026-12-04T00:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"zzlifecycleappended\"}],\"api\":\"openai-responses\",\"provider\":\"synthetic\",\"model\":\"fixture-model\",\"usage\":{\"input\":120,\"output\":30,\"cacheRead\":50,\"cacheWrite\":10,\"cacheWrite1h\":4,\"reasoning\":5,\"totalTokens\":210,\"cost\":{\"input\":0.00012,\"output\":9e-05,\"cacheRead\":5e-06,\"cacheWrite\":1.25e-05,\"total\":0.0002275,\"totalFromProvider\":true}},\"stopReason\":\"stop\",\"timestamp\":1796342402000}}\n",
+          "force": true,
+          "expectedCompleteRecords": 3,
+          "note": "Detect with force reconciliation even when the stat fast path is unchanged."
+        }
+      ]
+    },
+    {
+      "name": "source-truncation-and-replacement",
+      "path": "replace.jsonl",
+      "steps": [
+        {
+          "action": "write",
+          "text": "{\"type\":\"session\",\"id\":\"chronicles-lifecycle\",\"timestamp\":\"2026-12-04T00:00:00.000Z\",\"cwd\":\"/synthetic/projects/π-chronicles\",\"version\":3}\n{\"type\":\"message\",\"id\":\"a0000001\",\"parentId\":null,\"timestamp\":\"2026-12-04T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"zzlifecycleoriginal\",\"timestamp\":1796342401000}}\n{\"type\":\"message\",\"id\":\"a0000002\",\"parentId\":\"a0000001\",\"timestamp\":\"2026-12-04T00:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"zzlifecycleappended\"}],\"api\":\"openai-responses\",\"provider\":\"synthetic\",\"model\":\"fixture-model\",\"usage\":{\"input\":120,\"output\":30,\"cacheRead\":50,\"cacheWrite\":10,\"cacheWrite1h\":4,\"reasoning\":5,\"totalTokens\":210,\"cost\":{\"input\":0.00012,\"output\":9e-05,\"cacheRead\":5e-06,\"cacheWrite\":1.25e-05,\"total\":0.0002275,\"totalFromProvider\":true}},\"stopReason\":\"stop\",\"timestamp\":1796342402000}}\n",
+          "expectedCompleteRecords": 3
+        },
+        {
+          "action": "write",
+          "text": "",
+          "note": "Transient migration rewrite; do not permanently destroy the last usable committed source."
+        },
+        {
+          "action": "write",
+          "text": "{\"type\":\"session\",\"id\":\"chronicles-lifecycle\",\"timestamp\":\"2026-12-04T00:00:00.000Z\",\"cwd\":\"/synthetic/projects/π-chronicles\",\"version\":3}\n{\"type\":\"message\",\"id\":\"a0000001\",\"parentId\":null,\"timestamp\":\"2026-12-04T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"zzlifecycleoriginal\",\"timestamp\":1796342401000}}\n",
+          "expectedCompleteRecords": 2
+        },
+        {
+          "action": "replace-inode",
+          "text": "{\"type\":\"session\",\"id\":\"chronicles-lifecycle\",\"timestamp\":\"2026-12-04T00:00:00.000Z\",\"cwd\":\"/synthetic/projects/π-chronicles\",\"version\":3}\n{\"type\":\"message\",\"id\":\"a0000001\",\"parentId\":null,\"timestamp\":\"2026-12-04T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"zzlifecycleoriginal\",\"timestamp\":1796342401000}}\n{\"type\":\"message\",\"id\":\"a0000002\",\"parentId\":\"a0000001\",\"timestamp\":\"2026-12-04T00:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"zzlifecycleappended\"}],\"api\":\"openai-responses\",\"provider\":\"synthetic\",\"model\":\"fixture-model\",\"usage\":{\"input\":120,\"output\":30,\"cacheRead\":50,\"cacheWrite\":10,\"cacheWrite1h\":4,\"reasoning\":5,\"totalTokens\":210,\"cost\":{\"input\":0.00012,\"output\":9e-05,\"cacheRead\":5e-06,\"cacheWrite\":1.25e-05,\"total\":0.0002275,\"totalFromProvider\":true}},\"stopReason\":\"stop\",\"timestamp\":1796342402000}}\n",
+          "expectedCompleteRecords": 3
+        }
+      ]
+    },
+    {
+      "name": "malformed-complete-record",
+      "path": "damaged.jsonl",
+      "steps": [
+        {
+          "action": "write",
+          "text": "{\"type\":\"session\",\"id\":\"chronicles-lifecycle\",\"timestamp\":\"2026-12-04T00:00:00.000Z\",\"cwd\":\"/synthetic/projects/π-chronicles\",\"version\":3}\n{\"type\":\"message\",\"id\":\"a0000001\",\"parentId\":null,\"timestamp\":\"2026-12-04T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"zzlifecycleoriginal\",\"timestamp\":1796342401000}}\n{\"type\":\"message\",BROKEN}\n{\"type\":\"message\",\"id\":\"a0000002\",\"parentId\":\"a0000001\",\"timestamp\":\"2026-12-04T00:00:02.000Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"zzlifecycleappended\"}],\"api\":\"openai-responses\",\"provider\":\"synthetic\",\"model\":\"fixture-model\",\"usage\":{\"input\":120,\"output\":30,\"cacheRead\":50,\"cacheWrite\":10,\"cacheWrite1h\":4,\"reasoning\":5,\"totalTokens\":210,\"cost\":{\"input\":0.00012,\"output\":9e-05,\"cacheRead\":5e-06,\"cacheWrite\":1.25e-05,\"total\":0.0002275,\"totalFromProvider\":true}},\"stopReason\":\"stop\",\"timestamp\":1796342402000}}\n",
+          "expectedCompleteRecords": 3,
+          "note": "Report malformed physical line; do not invent a record or lose preceding valid entries."
+        }
+      ]
+    }
+  ]
+}

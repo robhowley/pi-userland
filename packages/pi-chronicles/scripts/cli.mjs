@@ -1,0 +1,81 @@
+#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DaemonClient } from '../dist/extensions/chronicles/daemon-client.js';
+
+const args = process.argv.slice(2);
+const indexArg = args.indexOf('--index-dir');
+const indexDir =
+  indexArg >= 0
+    ? args[indexArg + 1]
+    : (process.env.PI_CHRONICLES_DIR ?? join(homedir(), '.pi', 'chronicles'));
+if (!indexDir || (indexArg >= 0 && !args[indexArg + 1]))
+  throw new Error('--index-dir requires PATH');
+const command = args[0] === 'daemon' ? args[1] : undefined;
+const help = args.includes('--help') || args.includes('-h') || command === 'help';
+if (help) {
+  console.log(`pi-chronicles: shared writer daemon and JSONL request proxy
+
+  pi-chronicles daemon start    Start or connect to the shared writer
+  pi-chronicles daemon status   Check daemon without starting it
+  pi-chronicles daemon stop     Gracefully stop shared writer
+  pi-chronicles --index-dir PATH  Proxy JSONL requests from stdin
+
+The index defaults to ~/.pi/chronicles (or PI_CHRONICLES_DIR).
+The daemon owns both the historical writer and the persistent OKF index writers.
+See docs/protocol.md for history operations and README.md for curated-memory tools.`);
+  process.exit(0);
+}
+const script = fileURLToPath(new URL('./daemon.mjs', import.meta.url));
+const client = new DaemonClient({
+  indexDir,
+  daemonScript: script,
+  autoStart: command !== 'status' && command !== 'stop',
+});
+try {
+  if (command) {
+    if (!['start', 'status', 'stop'].includes(command))
+      throw new Error(`Unknown daemon command ${command}.`);
+    const response = await client.request(command === 'stop' ? 'shutdown' : 'ping');
+    console.log(JSON.stringify(response));
+  } else {
+    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      if (!line.trim()) continue;
+      let id = null;
+      let response;
+      try {
+        const request = JSON.parse(line);
+        id = request.id ?? null;
+        if (typeof request.op !== 'string') throw new Error('Request must have op.');
+        response = {
+          id,
+          ok: true,
+          result: await client.request(
+            request.op,
+            Object.fromEntries(
+              Object.entries(request).filter(([key]) => !['id', 'op'].includes(key)),
+            ),
+          ),
+        };
+      } catch (error) {
+        response = {
+          id,
+          ok: false,
+          error: { code: error.code ?? 'REQUEST_ERROR', message: error.message ?? String(error) },
+        };
+      }
+      process.stdout.write(`${JSON.stringify(response)}\n`);
+    }
+  }
+} catch (error) {
+  if (['status', 'stop'].includes(command) && ['ENOENT', 'ECONNREFUSED'].includes(error?.code)) {
+    console.log(JSON.stringify({ running: false }));
+  } else {
+    console.error(`pi-chronicles: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
+} finally {
+  await client.close();
+}

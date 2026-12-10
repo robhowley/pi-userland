@@ -1,0 +1,301 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
+
+const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_QUEUED_REQUESTS = 32;
+
+export function expandPath(path: string): string {
+  return resolve(
+    path === '~' ? homedir() : path.startsWith('~/') ? join(homedir(), path.slice(2)) : path,
+  );
+}
+
+export function nativeBinary(): string {
+  const override = process.env['PI_CHRONICLES_BIN'];
+  if (override) return expandPath(override);
+  const name = `native/bin/${process.platform}-${process.arch}/pi-chronicles${process.platform === 'win32' ? '.exe' : ''}`;
+  // Pi loads this module from extensions/chronicles/. The standalone daemon
+  // loads its compiled copy from dist/extensions/chronicles/. Support both,
+  // without requiring PI_CHRONICLES_BIN on normal installs.
+  const sourcePath = fileURLToPath(new URL(`../../${name}`, import.meta.url));
+  if (existsSync(sourcePath)) return sourcePath;
+  return fileURLToPath(new URL(`../../../${name}`, import.meta.url));
+}
+
+export interface RpcClient {
+  request(op: string, args?: Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
+  close(timeoutMs?: number): Promise<void>;
+}
+
+export class NativeError extends Error {
+  readonly code: string;
+  readonly retryable: boolean;
+
+  constructor(code: string, message: string, retryable = false) {
+    super(message);
+    this.name = 'NativeError';
+    this.code = code;
+    this.retryable = retryable;
+  }
+}
+
+interface Pending {
+  id: number;
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+  dispose(): void;
+}
+
+export interface NativeClientOptions {
+  indexDir: string;
+  binary?: string;
+  /** Used by tests and wrappers; these precede --index-dir. */
+  binaryArgs?: string[];
+  timeoutMs?: number;
+}
+
+/** One warm native reader. Requests are serialized, with one retry after a process crash. */
+export class NativeClient implements RpcClient {
+  private child: ChildProcessWithoutNullStreams | undefined;
+  private pending: Pending | undefined;
+  private sequence = 0;
+  private queued = 0;
+  private tail: Promise<unknown> = Promise.resolve();
+  private closing = false;
+  private closingPromise: Promise<void> | undefined;
+  private exitHookInstalled = false;
+  private readonly options: NativeClientOptions;
+  private readonly onParentExit = (): void => {
+    this.child?.kill('SIGTERM');
+  };
+
+  constructor(options: NativeClientOptions) {
+    this.options = options;
+  }
+
+  request(op: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<unknown> {
+    if (this.closing)
+      return Promise.reject(new NativeError('CLOSED', 'Chronicles is shutting down.'));
+    if (signal?.aborted)
+      return Promise.reject(new NativeError('ABORTED', 'Chronicles request cancelled.'));
+    if (this.queued >= MAX_QUEUED_REQUESTS)
+      return Promise.reject(
+        new NativeError('BUSY', 'Chronicles request queue is full; retry shortly.'),
+      );
+    this.queued++;
+    const operation = this.tail.then(async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this.perform(op, args, signal);
+        } catch (error) {
+          if (
+            !(error instanceof NativeError) ||
+            !error.retryable ||
+            attempt ||
+            this.closing ||
+            signal?.aborted
+          )
+            throw error;
+        }
+      }
+    });
+    this.tail = operation.catch(() => undefined);
+    const settled = operation.finally(() => this.queued--);
+    if (!signal) return settled;
+    // Cancellation while queued should return immediately, without disturbing another request.
+    return new Promise((resolvePromise, reject) => {
+      const onAbort = (): void =>
+        reject(new NativeError('ABORTED', 'Chronicles request cancelled.'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      settled
+        .then(resolvePromise, reject)
+        .finally(() => signal.removeEventListener('abort', onAbort));
+      if (signal.aborted) onAbort();
+    });
+  }
+
+  private perform(
+    op: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    if (this.closing)
+      return Promise.reject(new NativeError('CLOSED', 'Chronicles is shutting down.'));
+    if (signal?.aborted)
+      return Promise.reject(new NativeError('ABORTED', 'Chronicles request cancelled.'));
+    const child = this.ensureChild();
+    const id = ++this.sequence;
+    const timeoutMs =
+      this.options.timeoutMs ?? (op === 'scan' ? 15 * 60_000 : op === 'sync' ? 120_000 : 30_000);
+    return new Promise((resolvePromise, reject) => {
+      const timeout = setTimeout(() => {
+        this.fail(
+          child,
+          new NativeError(
+            'TIMEOUT',
+            `Chronicles ${op} exceeded ${timeoutMs} ms. Source logs remain available for retry.`,
+          ),
+        );
+      }, timeoutMs);
+      const onAbort = (): void =>
+        this.fail(child, new NativeError('ABORTED', 'Chronicles request cancelled.'));
+      this.pending = {
+        id,
+        resolve: resolvePromise,
+        reject,
+        dispose: () => {
+          clearTimeout(timeout);
+          signal?.removeEventListener('abort', onAbort);
+        },
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      child.stdin.write(`${JSON.stringify({ ...args, id, op })}\n`, (error) => {
+        if (error)
+          this.fail(
+            child,
+            new NativeError('TRANSPORT', `Chronicles pipe failed: ${error.message}`, true),
+          );
+      });
+      if (signal?.aborted) onAbort();
+    });
+  }
+
+  private ensureChild(): ChildProcessWithoutNullStreams {
+    if (this.child) return this.child;
+    const child = spawn(
+      this.options.binary ?? nativeBinary(),
+      [...(this.options.binaryArgs ?? []), '--index-dir', this.options.indexDir],
+      { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+    );
+    this.child = child;
+    if (!this.exitHookInstalled) {
+      process.on('exit', this.onParentExit);
+      this.exitHookInstalled = true;
+    }
+    let buffer = '';
+    let stderr = '';
+    const decoder = new StringDecoder('utf8');
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (this.child !== child) return;
+      buffer += decoder.write(chunk);
+      if (Buffer.byteLength(buffer, 'utf8') > MAX_RESPONSE_BYTES) {
+        this.fail(
+          child,
+          new NativeError('PROTOCOL', 'Chronicles response exceeded the 2 MiB transport limit.'),
+        );
+        return;
+      }
+      for (let newline = buffer.indexOf('\n'); newline >= 0; newline = buffer.indexOf('\n')) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        if (!line.trim()) continue;
+        try {
+          const response = JSON.parse(line) as {
+            id?: unknown;
+            ok?: unknown;
+            result?: unknown;
+            error?: { code?: unknown; message?: unknown };
+          };
+          const pending = this.pending;
+          if (!pending || response.id !== pending.id || typeof response.ok !== 'boolean')
+            throw new Error('unexpected response id or envelope');
+          pending.dispose();
+          this.pending = undefined;
+          if (response.ok) pending.resolve(response.result);
+          else
+            pending.reject(
+              new NativeError(
+                String(response.error?.code ?? 'NATIVE'),
+                String(response.error?.message ?? 'Native request failed.'),
+              ),
+            );
+        } catch (error) {
+          this.fail(
+            child,
+            new NativeError(
+              'PROTOCOL',
+              `Invalid Chronicles response: ${error instanceof Error ? error.message : String(error)}`,
+            ),
+          );
+          return;
+        }
+      }
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr = (stderr + chunk.toString('utf8')).slice(-8192);
+    });
+    child.stdin.on('error', (error) =>
+      this.fail(child, new NativeError('TRANSPORT', error.message, true)),
+    );
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      const message =
+        error.code === 'ENOENT'
+          ? 'Chronicles native binary is missing. Run npm run build:native in the pi-chronicles package, or set PI_CHRONICLES_BIN.'
+          : `Cannot start Chronicles: ${error.message}`;
+      this.fail(child, new NativeError('SPAWN', message));
+    });
+    child.on('close', (code, signal) => {
+      this.fail(
+        child,
+        new NativeError(
+          'EXIT',
+          `Chronicles exited (${signal ?? code ?? 'unknown'})${stderr.trim() ? `: ${stderr.trim()}` : '.'}`,
+          true,
+        ),
+      );
+    });
+    return child;
+  }
+
+  private fail(child: ChildProcessWithoutNullStreams, error: NativeError): void {
+    if (this.child !== child) return;
+    this.child = undefined;
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    const pending = this.pending;
+    this.pending = undefined;
+    pending?.dispose();
+    pending?.reject(error);
+  }
+
+  close(timeoutMs = 3000): Promise<void> {
+    if (this.closingPromise) return this.closingPromise;
+    this.closing = true;
+    this.closingPromise = (async () => {
+      const child = this.child;
+      if (child) {
+        await new Promise<void>((resolvePromise) => {
+          let done = false;
+          const finish = (): void => {
+            if (done) return;
+            done = true;
+            clearTimeout(timeout);
+            child.off('close', finish);
+            resolvePromise();
+          };
+          const timeout = setTimeout(() => {
+            this.fail(
+              child,
+              new NativeError(
+                'CLOSED',
+                'Chronicles shutdown timed out; persisted logs will be reconciled on restart.',
+              ),
+            );
+            child.kill('SIGKILL');
+            finish();
+          }, timeoutMs);
+          child.once('close', finish);
+          child.stdin.end();
+        });
+      }
+      if (this.exitHookInstalled) {
+        process.off('exit', this.onParentExit);
+        this.exitHookInstalled = false;
+      }
+    })();
+    return this.closingPromise;
+  }
+}
