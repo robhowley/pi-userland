@@ -284,7 +284,10 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         } else {
             failure.insert("message".to_owned(), json!("test failed"));
         }
-        if proof.is_some() && !compact::failure_matches(package, test, &state.output, &failure) {
+        if proof
+            .as_ref()
+            .is_some_and(|run| !run.failure_matches(package, test, &state.output, &failure))
+        {
             proof = None;
         }
         failures.push(Value::Object(failure));
@@ -353,7 +356,93 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         ctx,
     );
     if let Some(run) = proof.filter(|_| failed > 0 && package_count == 0) {
-        parsed["goDisplay"] = json!({"package": run.package, "failed": failed, "passed": passed});
+        parsed["goDisplay"] = run.display(failed, passed);
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn nested_proof_uses_the_complete_wire_stream_without_changing_findings() {
+        let nested =
+            include_str!("../../../__tests__/fixtures/go-test-json/compact-nested-1.26.1.jsonl");
+        let interleaved = include_str!(
+            "../../../__tests__/fixtures/go-test-json/compact-interleaved-1.26.1.jsonl"
+        );
+        let dir = std::env::temp_dir().join(format!("sr-rust-go-tree-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut ctx = Context {
+            command: String::new(),
+            argv: vec![],
+            cwd: dir.to_str().unwrap().into(),
+            artifact_paths: vec![],
+            stdout_path: dir.join("stdout").to_str().unwrap().into(),
+            stderr_path: dir.join("stderr").to_str().unwrap().into(),
+            log_path: dir.join("combined").to_str().unwrap().into(),
+        };
+        fs::write(&ctx.stderr_path, "").unwrap();
+        fs::write(&ctx.stdout_path, nested).unwrap();
+        let mut result = parse(&ctx).unwrap();
+        let proof = result.as_object_mut().unwrap().remove("goDisplay").unwrap();
+        assert_eq!(proof["failed"], 4);
+        assert_eq!(proof["passed"], 0);
+        assert_eq!(proof["tree"]["file"], "probe_test.go");
+        let body = proof["tree"]["body"].as_str().unwrap();
+        assert_eq!(body.matches(" [parallel]").count(), 2);
+        assert!(body.contains("\n      10 denied restart, want allowed\n"));
+        assert!(body.ends_with("\n  17 parent: refill cache before next policy lookup"));
+        ctx.artifact_paths.push("report".into());
+        assert_eq!(result, parse(&ctx).unwrap());
+        ctx.artifact_paths.clear();
+
+        fs::write(&ctx.stdout_path, interleaved).unwrap();
+        assert!(parse(&ctx).unwrap().get("goDisplay").is_none());
+        let pause = nested
+            .split_inclusive('\n')
+            .find(|row| row.contains(r#""Action":"pause""#))
+            .unwrap();
+        for (before, after) in [
+            (pause, ""), // A CONT-like output without a complete lifecycle proves nothing.
+            (
+                "=== CONT  TestTree/group/parallel_leaf",
+                "=== CONT  TestTree/group/parallel_peer",
+            ),
+            (
+                r"denied restart, want allowed\n",
+                r"denied restart, want allowed\n        continuation\n",
+            ),
+            ("probe_test.go:10", "other_test.go:10"),
+            (
+                r"    probe_test.go:10: denied restart, want allowed\n",
+                r"extra output\n",
+            ),
+            (
+                "TestTree/group/parallel_peer",
+                "TestTree/group/parallel_leaf",
+            ),
+            (
+                "TestTree/group/parallel_peer",
+                "TestTree/group//parallel_peer",
+            ),
+            ("TestTree", "Testtree"),
+            (r#""Elapsed":0}"#, r#""Elapsed":0.01}"#),
+            ("(0.00s)", "(0.01s)"),
+            ("exit status 1", "exit status 2"),
+            (r#""Action":"pause""#, r#""Action":"pause","Extra":true"#),
+            (r#""Action":"fail""#, r#""Action":"skip""#),
+        ] {
+            let stdout = nested.replace(before, after);
+            assert_ne!(nested, stdout, "{before}");
+            fs::write(&ctx.stdout_path, stdout).unwrap();
+            assert!(
+                parse(&ctx).unwrap().get("goDisplay").is_none(),
+                "{before} -> {after}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

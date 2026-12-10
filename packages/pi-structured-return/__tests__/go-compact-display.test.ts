@@ -13,6 +13,18 @@ const fixture = (name: string) =>
 const golden = (name: string, cwd: string, logPath: string) =>
   fixture(`${name}.expected`).replace('@cwd@', cwd).replace('@log@', logPath);
 const five = fixture('five-1.26.1.jsonl');
+const nested = fixture('nested-1.26.1.jsonl');
+const nestedTree = `4 failed, probe_test.go
+TestTree
+  4 parent: building policy for workspace red
+  /group
+    6 group: enabled policy A
+    /parallel_leaf [parallel]
+      9 leaf: fixture comes from staging
+      10 denied restart, want allowed
+    /parallel_peer [parallel]
+      14 allowed delete, want denied
+  17 parent: refill cache before next policy lookup`;
 const packageName = 'example.com/contracts';
 const operands = [101, 102, 103, 101, 102];
 const directories: string[] = [];
@@ -187,35 +199,77 @@ it.each([
   expect(text).toBe(`cwd: ${cwd}\n${fixture('five.expected')}`);
 });
 
-it('keeps the complete detailed response at the 16 MiB native frame limit', async () => {
-  const normal = await replay(five);
-  expect(normal.goDisplay).toEqual({ package: packageName, failed: 5, passed: 1 });
-  const { version } = JSON.parse(
-    fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
-  );
-  const wireBytes = (result: unknown) =>
-    Buffer.byteLength(JSON.stringify({ result, protocol: 1, version }) + '\n');
-  const limit = 16 * 1024 * 1024;
-  const bytes = wireBytes(normal.parsed);
-  // Pad in a child directory so the required growth is even: each diagnostic
-  // byte is serialized twice, in message and details. The UUID has fixed width.
-  const directory = bytes % 2 === 0 ? 'b' : 'bb';
-  const cwd = path.join(normal.cwd, directory);
-  fs.mkdirSync(cwd);
-  const padding = (limit - bytes - Buffer.byteLength(path.sep + directory)) / 2;
-  const needle = 'expected 101, got 100';
-  const message = needle + 'é'.repeat(Math.floor(padding / 2)) + 'x'.repeat(padding % 2);
-  const { text, detailed, parsed, goDisplay } = await replay(five.replace(needle, message), {
-    cwd,
-  });
-  expect(wireBytes(parsed)).toBe(limit);
+it('renders the approved nested tree from frozen Go 1.26.1 events', async () => {
+  const { text, parsed, goDisplay } = await replay(nested);
+  expect(text).toBe(nestedTree);
+  expect(Buffer.byteLength(text)).toBe(345);
+  expect(goDisplay?.tree?.file).toBe('probe_test.go');
+  expect(parsed.failures?.map(({ testId }) => testId)).toEqual([
+    'TestTree/group/parallel_leaf',
+    'TestTree/group/parallel_peer',
+    'TestTree/group',
+    'TestTree',
+  ]);
+  const implicit = await replay(nested, { invocationCwd: null });
+  expect(implicit.text).toBe(`cwd: ${implicit.cwd}\n${nestedTree}`);
+});
+
+it('keeps detailed output when two resumed siblings interleave useful diagnostics', async () => {
+  // Captured with Go 1.26.1 -parallel 2. Channels force left, right, left
+  // in the wire stream; one heading per child cannot preserve that order.
+  const { text, goDisplay, detailed } = await replay(fixture('interleaved-1.26.1.jsonl'));
   expect(goDisplay).toBeUndefined();
-  expect(text === detailed).toBe(true);
-  expect(text.includes('5 failed, 1 passed\nexit: 1\n  test: "TestContract000" (0.00s)')).toBe(
-    true,
-  );
-  expect(text.includes(`  contract0_test.go:3  ${message}\n`)).toBe(true);
-}, 30000);
+  expect(text).toBe(detailed);
+  expect(text).toContain('probe_test.go:10: left started with generation 1');
+  expect(text).toContain('probe_test.go:18: right now sees generation 2');
+  expect(text).toContain('probe_test.go:13: left still sees generation 1');
+});
+
+it.each([
+  [
+    'flat',
+    five,
+    'expected 101, got 100',
+    'contract0_test.go:3',
+    '5 failed, 1 passed\nexit: 1\n  test: "TestContract000" (0.00s)',
+  ],
+  [
+    'nested',
+    nested,
+    'leaf: fixture comes from staging',
+    'probe_test.go:9',
+    '4 failed, 0 passed\nexit: 1\n  test: "TestTree/group/parallel_leaf"',
+  ],
+])(
+  'keeps %s details at the 16 MiB native frame limit',
+  async (_name, stdout, needle, location, header) => {
+    const normal = await replay(stdout);
+    expect(normal.goDisplay).toBeDefined();
+    const { version } = JSON.parse(
+      fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+    );
+    const wireBytes = (result: unknown) =>
+      Buffer.byteLength(JSON.stringify({ result, protocol: 1, version }) + '\n');
+    const limit = 16 * 1024 * 1024;
+    const bytes = wireBytes(normal.parsed);
+    // Pad in a child directory so the required growth is even: each diagnostic
+    // byte is serialized twice, in message and details. The UUID has fixed width.
+    const directory = bytes % 2 === 0 ? 'b' : 'bb';
+    const cwd = path.join(normal.cwd, directory);
+    fs.mkdirSync(cwd);
+    const padding = (limit - bytes - Buffer.byteLength(path.sep + directory)) / 2;
+    const message = needle + 'é'.repeat(Math.floor(padding / 2)) + 'x'.repeat(padding % 2);
+    const { text, detailed, parsed, goDisplay } = await replay(stdout.replace(needle, message), {
+      cwd,
+    });
+    expect(wireBytes(parsed)).toBe(limit);
+    expect(goDisplay).toBeUndefined();
+    expect(text === detailed).toBe(true);
+    expect(text.includes(header)).toBe(true);
+    expect(text.includes(`  ${location}  ${message}\n`)).toBe(true);
+  },
+  30000,
+);
 
 it('checks the whole concatenated output, not event chunk boundaries', async () => {
   const stdout = five
@@ -284,7 +338,9 @@ it.each([
   { report: true },
   { exitCode: 2 },
 ])('keeps detailed fallback with %j', async (options) => {
-  const { goDisplay, text, detailed } = await replay(five, options);
-  expect(Boolean(goDisplay)).toBe('exitCode' in options);
-  expect(text).toBe(detailed);
+  for (const stdout of [five, nested]) {
+    const { goDisplay, text, detailed } = await replay(stdout, options);
+    expect(Boolean(goDisplay)).toBe('exitCode' in options);
+    expect(text).toBe(detailed);
+  }
 });

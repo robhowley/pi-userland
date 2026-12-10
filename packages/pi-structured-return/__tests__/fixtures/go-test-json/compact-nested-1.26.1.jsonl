@@ -1,0 +1,35 @@
+{"Time":"2026-12-10T14:48:43.91436-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:44.096-05:00","Action":"run","Package":"example.com/contracts","Test":"TestTree"}
+{"Time":"2026-12-10T14:48:44.096023-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree","Output":"=== RUN   TestTree\n"}
+{"Time":"2026-12-10T14:48:44.096063-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree","Output":"    probe_test.go:4: parent: building policy for workspace red\n"}
+{"Time":"2026-12-10T14:48:44.096068-05:00","Action":"run","Package":"example.com/contracts","Test":"TestTree/group"}
+{"Time":"2026-12-10T14:48:44.09607-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group","Output":"=== RUN   TestTree/group\n"}
+{"Time":"2026-12-10T14:48:44.096071-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group","Output":"    probe_test.go:6: group: enabled policy A\n"}
+{"Time":"2026-12-10T14:48:44.096072-05:00","Action":"run","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf"}
+{"Time":"2026-12-10T14:48:44.096074-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf","Output":"=== RUN   TestTree/group/parallel_leaf\n"}
+{"Time":"2026-12-10T14:48:44.096075-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf","Output":"=== PAUSE TestTree/group/parallel_leaf\n"}
+{"Time":"2026-12-10T14:48:44.096076-05:00","Action":"pause","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf"}
+{"Time":"2026-12-10T14:48:44.096077-05:00","Action":"run","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer"}
+{"Time":"2026-12-10T14:48:44.096078-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer","Output":"=== RUN   TestTree/group/parallel_peer\n"}
+{"Time":"2026-12-10T14:48:44.096082-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer","Output":"=== PAUSE TestTree/group/parallel_peer\n"}
+{"Time":"2026-12-10T14:48:44.096083-05:00","Action":"pause","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer"}
+{"Time":"2026-12-10T14:48:44.096084-05:00","Action":"cont","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf"}
+{"Time":"2026-12-10T14:48:44.096085-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf","Output":"=== CONT  TestTree/group/parallel_leaf\n"}
+{"Time":"2026-12-10T14:48:44.096087-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf","Output":"    probe_test.go:9: leaf: fixture comes from staging\n"}
+{"Time":"2026-12-10T14:48:44.096091-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf","Output":"    probe_test.go:10: denied restart, want allowed\n"}
+{"Time":"2026-12-10T14:48:44.096096-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf","Output":"--- FAIL: TestTree/group/parallel_leaf (0.00s)\n"}
+{"Time":"2026-12-10T14:48:44.096098-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestTree/group/parallel_leaf","Elapsed":0}
+{"Time":"2026-12-10T14:48:44.0961-05:00","Action":"cont","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer"}
+{"Time":"2026-12-10T14:48:44.096101-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer","Output":"=== CONT  TestTree/group/parallel_peer\n"}
+{"Time":"2026-12-10T14:48:44.09611-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer","Output":"    probe_test.go:14: allowed delete, want denied\n"}
+{"Time":"2026-12-10T14:48:44.096113-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer","Output":"--- FAIL: TestTree/group/parallel_peer (0.00s)\n"}
+{"Time":"2026-12-10T14:48:44.096118-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestTree/group/parallel_peer","Elapsed":0}
+{"Time":"2026-12-10T14:48:44.09612-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree/group","Output":"--- FAIL: TestTree/group (0.00s)\n"}
+{"Time":"2026-12-10T14:48:44.096123-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestTree/group","Elapsed":0}
+{"Time":"2026-12-10T14:48:44.096124-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree","Output":"    probe_test.go:17: parent: refill cache before next policy lookup\n"}
+{"Time":"2026-12-10T14:48:44.096125-05:00","Action":"output","Package":"example.com/contracts","Test":"TestTree","Output":"--- FAIL: TestTree (0.00s)\n"}
+{"Time":"2026-12-10T14:48:44.096127-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestTree","Elapsed":0}
+{"Time":"2026-12-10T14:48:44.096128-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\n"}
+{"Time":"2026-12-10T14:48:44.096576-05:00","Action":"output","Package":"example.com/contracts","Output":"exit status 1\n"}
+{"Time":"2026-12-10T14:48:44.096579-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\texample.com/contracts\t0.182s\n"}
+{"Time":"2026-12-10T14:48:44.096587-05:00","Action":"fail","Package":"example.com/contracts","Elapsed":0.182}

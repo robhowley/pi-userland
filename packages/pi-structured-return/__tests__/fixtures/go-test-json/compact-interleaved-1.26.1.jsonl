@@ -1,0 +1,29 @@
+{"Time":"2026-12-10T17:32:35.516031-05:00","Action":"start","Package":"example.com/ordering"}
+{"Time":"2026-12-10T17:32:35.71318-05:00","Action":"run","Package":"example.com/ordering","Test":"TestPolicy"}
+{"Time":"2026-12-10T17:32:35.713237-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy","Output":"=== RUN   TestPolicy\n"}
+{"Time":"2026-12-10T17:32:35.713279-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy","Output":"    probe_test.go:7: preparing policy\n"}
+{"Time":"2026-12-10T17:32:35.713292-05:00","Action":"run","Package":"example.com/ordering","Test":"TestPolicy/left"}
+{"Time":"2026-12-10T17:32:35.713298-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/left","Output":"=== RUN   TestPolicy/left\n"}
+{"Time":"2026-12-10T17:32:35.713305-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/left","Output":"=== PAUSE TestPolicy/left\n"}
+{"Time":"2026-12-10T17:32:35.71331-05:00","Action":"pause","Package":"example.com/ordering","Test":"TestPolicy/left"}
+{"Time":"2026-12-10T17:32:35.713316-05:00","Action":"run","Package":"example.com/ordering","Test":"TestPolicy/right"}
+{"Time":"2026-12-10T17:32:35.713321-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/right","Output":"=== RUN   TestPolicy/right\n"}
+{"Time":"2026-12-10T17:32:35.713335-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/right","Output":"=== PAUSE TestPolicy/right\n"}
+{"Time":"2026-12-10T17:32:35.71334-05:00","Action":"pause","Package":"example.com/ordering","Test":"TestPolicy/right"}
+{"Time":"2026-12-10T17:32:35.713345-05:00","Action":"cont","Package":"example.com/ordering","Test":"TestPolicy/left"}
+{"Time":"2026-12-10T17:32:35.713359-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/left","Output":"=== CONT  TestPolicy/left\n"}
+{"Time":"2026-12-10T17:32:35.713364-05:00","Action":"cont","Package":"example.com/ordering","Test":"TestPolicy/right"}
+{"Time":"2026-12-10T17:32:35.713369-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/right","Output":"=== CONT  TestPolicy/right\n"}
+{"Time":"2026-12-10T17:32:35.713375-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/left","Output":"    probe_test.go:10: left started with generation 1\n"}
+{"Time":"2026-12-10T17:32:35.713385-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/right","Output":"    probe_test.go:18: right now sees generation 2\n"}
+{"Time":"2026-12-10T17:32:35.713395-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/right","Output":"--- FAIL: TestPolicy/right (0.00s)\n"}
+{"Time":"2026-12-10T17:32:35.7134-05:00","Action":"fail","Package":"example.com/ordering","Test":"TestPolicy/right","Elapsed":0}
+{"Time":"2026-12-10T17:32:35.713407-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/left","Output":"    probe_test.go:13: left still sees generation 1\n"}
+{"Time":"2026-12-10T17:32:35.713412-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy/left","Output":"--- FAIL: TestPolicy/left (0.00s)\n"}
+{"Time":"2026-12-10T17:32:35.713418-05:00","Action":"fail","Package":"example.com/ordering","Test":"TestPolicy/left","Elapsed":0}
+{"Time":"2026-12-10T17:32:35.713423-05:00","Action":"output","Package":"example.com/ordering","Test":"TestPolicy","Output":"--- FAIL: TestPolicy (0.00s)\n"}
+{"Time":"2026-12-10T17:32:35.713427-05:00","Action":"fail","Package":"example.com/ordering","Test":"TestPolicy","Elapsed":0}
+{"Time":"2026-12-10T17:32:35.713432-05:00","Action":"output","Package":"example.com/ordering","Output":"FAIL\n"}
+{"Time":"2026-12-10T17:32:35.714004-05:00","Action":"output","Package":"example.com/ordering","Output":"exit status 1\n"}
+{"Time":"2026-12-10T17:32:35.714024-05:00","Action":"output","Package":"example.com/ordering","Output":"FAIL\texample.com/ordering\t0.198s\n"}
+{"Time":"2026-12-10T17:32:35.714041-05:00","Action":"fail","Package":"example.com/ordering","Elapsed":0.198}

@@ -363,9 +363,22 @@ function formatCompactGo(result: ParsedResult, invocationCwd?: string): string |
     /[\p{Cc}\u2028\u2029\ufffd]/u.test(cwd + logPath)
   )
     return;
-  const heading = `package: ${proof.package}`;
   // Only omit the cwd when the invocation names the exact resolved absolute path.
   const lines = invocationCwd === cwd ? [] : [`cwd: ${cwd}`];
+  if (proof.tree !== undefined) {
+    // Native checked the entire stream and derived the body in wire order.
+    const { file, body } = proof.tree ?? {};
+    if (
+      proof.passed !== 0 ||
+      !file ||
+      typeof body !== 'string' ||
+      !body ||
+      !failures.every((f) => f.file === file)
+    )
+      return;
+    return [...lines, `${proof.failed} failed, ${file}`, body].join('\n');
+  }
+  const heading = `package: ${proof.package}`;
   lines.push(`${proof.failed} failed`);
   for (const f of failures) {
     const rows = f.details?.split('\n');
