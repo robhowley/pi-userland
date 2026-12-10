@@ -4,9 +4,11 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
+mod display;
+
 pub fn parse(ctx: &Context) -> Result<Value, String> {
-    let stderr = read_file(&ctx.stderr_path)?;
-    let stderr = stderr.trim();
+    let raw_stderr = read_file(&ctx.stderr_path)?;
+    let stderr = raw_stderr.trim();
     if stderr.is_empty() {
         return Ok(result("unittest", "pass", "no output", Vec::new(), ctx));
     }
@@ -137,15 +139,22 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let failed = failed_methods.len() as i64;
     let passed = (total - failed - skipped).max(0);
     let is_failure = failed > 0 || footer.as_ref().is_some_and(|m| &m[2] == "FAILED");
-    Ok(result(
+    let summary = if is_failure {
+        format!("{failed} failed, {passed} passed")
+    } else {
+        format!("{passed} passed")
+    };
+    let shared_origin =
+        display::prove_shared_origin(&raw_stderr, ctx, &failures, &summary).is_some();
+    let mut parsed = result(
         "unittest",
         if is_failure { "fail" } else { "pass" },
-        if is_failure {
-            format!("{failed} failed, {passed} passed")
-        } else {
-            format!("{passed} passed")
-        },
+        summary,
         failures,
         ctx,
-    ))
+    );
+    if shared_origin {
+        parsed["unittestDisplay"] = Value::Bool(true);
+    }
+    Ok(parsed)
 }

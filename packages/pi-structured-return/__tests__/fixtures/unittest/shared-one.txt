@@ -1,0 +1,16 @@
+======================================================================
+FAIL: test_contract_000 (test_contract_0.ContractTests.test_contract_000)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_contract_0.py", line 6, in test_contract_000
+    check_value(100, 101)
+    ~~~~~~~~~~~^^^^^^^^^^
+  File "@cwd@/helpers.py", line 2, in check_value
+    assert actual == expected, f"expected {expected}, got {actual}"
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: expected 101, got 100
+
+----------------------------------------------------------------------
+Ran 500 tests in 0.003s
+
+FAILED (failures=1)

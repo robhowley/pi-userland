@@ -33,6 +33,8 @@ export type ParsedResult = {
   rawTail?: string;
   /** Private renderer handoff for a pytest console/report pair checked by the native parser. */
   pytestDisplay?: string;
+  /** Native proof that the complete unittest transcript is ordinary and shares one origin. */
+  unittestDisplay?: true;
 };
 
 export type ObservedRunArgs = {

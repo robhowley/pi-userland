@@ -1,0 +1,14 @@
+cwd: @cwd@
+unittest: 1 failed, 499 passed
+exit: 1
+
+Origin for 1 [assertion] [failure] finding: helpers.py:2 in check_value
+  assert actual == expected, f"expected {expected}, got {actual}"
+         ^^^^^^^^^^^^^^^^^^
+
+  test id: "test_contract_0.ContractTests.test_contract_000"
+  test_contract_0.py:6  AssertionError: expected 101, got 100
+    check_value(100, 101)
+    ~~~~~~~~~~~^^^^^^^^^^
+
+log: @log@

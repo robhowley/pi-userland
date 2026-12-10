@@ -1,0 +1,65 @@
+F...................................................................................................F...................................................................................................F...................................................................................................F...................................................................................................F...................................................................................................
+======================================================================
+FAIL: test_contract_000 (test_contract_0.ContractTests.test_contract_000)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_contract_0.py", line 6, in test_contract_000
+    check_value(100, 101)
+    ~~~~~~~~~~~^^^^^^^^^^
+  File "@cwd@/helpers.py", line 2, in check_value
+    assert actual == expected, f"expected {expected}, got {actual}"
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: expected 101, got 100
+
+======================================================================
+FAIL: test_contract_100 (test_contract_1.ContractTests.test_contract_100)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_contract_1.py", line 6, in test_contract_100
+    check_value(100, 102)
+    ~~~~~~~~~~~^^^^^^^^^^
+  File "@cwd@/helpers.py", line 2, in check_value
+    assert actual == expected, f"expected {expected}, got {actual}"
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: expected 102, got 100
+
+======================================================================
+FAIL: test_contract_200 (test_contract_2.ContractTests.test_contract_200)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_contract_2.py", line 6, in test_contract_200
+    check_value(100, 103)
+    ~~~~~~~~~~~^^^^^^^^^^
+  File "@cwd@/helpers.py", line 2, in check_value
+    assert actual == expected, f"expected {expected}, got {actual}"
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: expected 103, got 100
+
+======================================================================
+FAIL: test_contract_300 (test_contract_3.ContractTests.test_contract_300)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_contract_3.py", line 6, in test_contract_300
+    check_value(100, 101)
+    ~~~~~~~~~~~^^^^^^^^^^
+  File "@cwd@/helpers.py", line 2, in check_value
+    assert actual == expected, f"expected {expected}, got {actual}"
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: expected 101, got 100
+
+======================================================================
+FAIL: test_contract_400 (test_contract_4.ContractTests.test_contract_400)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_contract_4.py", line 6, in test_contract_400
+    check_value(100, 102)
+    ~~~~~~~~~~~^^^^^^^^^^
+  File "@cwd@/helpers.py", line 2, in check_value
+    assert actual == expected, f"expected {expected}, got {actual}"
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: expected 102, got 100
+
+----------------------------------------------------------------------
+Ran 500 tests in 0.004s
+
+FAILED (failures=5)

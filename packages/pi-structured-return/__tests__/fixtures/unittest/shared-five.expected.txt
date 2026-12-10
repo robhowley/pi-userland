@@ -1,0 +1,34 @@
+cwd: @cwd@
+unittest: 5 failed, 495 passed
+exit: 1
+
+Origin for all 5 [assertion] [failure] findings: helpers.py:2 in check_value
+  assert actual == expected, f"expected {expected}, got {actual}"
+         ^^^^^^^^^^^^^^^^^^
+
+  test id: "test_contract_0.ContractTests.test_contract_000"
+  test_contract_0.py:6  AssertionError: expected 101, got 100
+    check_value(100, 101)
+    ~~~~~~~~~~~^^^^^^^^^^
+
+  test id: "test_contract_1.ContractTests.test_contract_100"
+  test_contract_1.py:6  AssertionError: expected 102, got 100
+    check_value(100, 102)
+    ~~~~~~~~~~~^^^^^^^^^^
+
+  test id: "test_contract_2.ContractTests.test_contract_200"
+  test_contract_2.py:6  AssertionError: expected 103, got 100
+    check_value(100, 103)
+    ~~~~~~~~~~~^^^^^^^^^^
+
+  test id: "test_contract_3.ContractTests.test_contract_300"
+  test_contract_3.py:6  AssertionError: expected 101, got 100
+    check_value(100, 101)
+    ~~~~~~~~~~~^^^^^^^^^^
+
+  test id: "test_contract_4.ContractTests.test_contract_400"
+  test_contract_4.py:6  AssertionError: expected 102, got 100
+    check_value(100, 102)
+    ~~~~~~~~~~~^^^^^^^^^^
+
+log: @log@

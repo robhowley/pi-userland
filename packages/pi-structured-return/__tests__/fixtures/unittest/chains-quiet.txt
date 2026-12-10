@@ -1,0 +1,44 @@
+======================================================================
+ERROR: test_explicit (test_chain.ChainCases.test_explicit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/chain_helpers.py", line 3, in explicit
+    return payload['refund_id']
+           ~~~~~~~^^^^^^^^^^^^^
+KeyError: 'refund_id'
+received keys: other
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "@cwd@/test_chain.py", line 7, in test_explicit
+    explicit({'other': 7})
+    ~~~~~~~~^^^^^^^^^^^^^^
+  File "@cwd@/chain_helpers.py", line 6, in explicit
+    raise ValueError('refund payload is invalid') from cause
+ValueError: refund payload is invalid
+
+======================================================================
+ERROR: test_implicit (test_chain.ChainCases.test_implicit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/chain_helpers.py", line 11, in implicit
+    return payload['refund_id']
+           ~~~~~~~^^^^^^^^^^^^^
+KeyError: 'refund_id'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "@cwd@/test_chain.py", line 10, in test_implicit
+    implicit({'other': 7})
+    ~~~~~~~~^^^^^^^^^^^^^^
+  File "@cwd@/chain_helpers.py", line 15, in implicit
+    return fallback.sanitize()
+           ^^^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'sanitize'
+
+----------------------------------------------------------------------
+Ran 2 tests in 0.001s
+
+FAILED (errors=2)

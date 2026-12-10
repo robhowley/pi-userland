@@ -1,0 +1,101 @@
+======================================================================
+ERROR: test_chain (test_rich.TestRich.test_chain)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 23, in test_chain
+    raise ValueError('original bad payload')
+ValueError: original bad payload
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 25, in test_chain
+    raise RuntimeError('routing failed') from exc
+RuntimeError: routing failed
+
+======================================================================
+ERROR: test_same_id_two_problems (test_rich.TestTeardown.test_same_id_two_problems)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 54, in tearDown
+    raise OSError('cannot close worker')
+OSError: cannot close worker
+
+======================================================================
+FAIL: test_extra_frame (test_rich.TestRich.test_extra_frame)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 28, in test_extra_frame
+    intermediate()
+    ~~~~~~~~~~~~^^
+  File "@cwd@/test_rich.py", line 17, in intermediate
+    deepest()
+    ~~~~~~~^^
+  File "@cwd@/test_rich.py", line 13, in deepest
+    assert False, 'deep assertion'
+           ^^^^^
+AssertionError: deep assertion
+
+======================================================================
+FAIL: test_mapping_diff (test_rich.TestRich.test_mapping_diff)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 31, in test_mapping_diff
+    self.assertEqual({'region': 'us', 'retries': 3}, {'region': 'eu', 'retries': 2})
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: {'region': 'us', 'retries': 3} != {'region': 'eu', 'retries': 2}
+- {'region': 'us', 'retries': 3}
+?              -              ^
+
++ {'region': 'eu', 'retries': 2}
+?             +               ^
+
+
+======================================================================
+FAIL: test_note (test_rich.TestRich.test_note)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 34, in test_note
+    fail_with_note()
+    ~~~~~~~~~~~~~~^^
+  File "@cwd@/test_rich.py", line 6, in fail_with_note
+    assert False, 'note assertion'
+           ^^^^^
+AssertionError: note assertion
+Retain this note verbatim.
+  File "not_a_frame.py", line 91, in fake
+
+======================================================================
+FAIL: test_subtest (test_rich.TestRich.test_subtest) (value=1)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 46, in test_subtest
+    self.assertEqual(value, 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^
+AssertionError: 1 != 0
+
+======================================================================
+FAIL: test_subtest (test_rich.TestRich.test_subtest) (value=2)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 46, in test_subtest
+    self.assertEqual(value, 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^
+AssertionError: 2 != 0
+
+======================================================================
+FAIL: test_same_id_two_problems (test_rich.TestTeardown.test_same_id_two_problems)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "@cwd@/test_rich.py", line 51, in test_same_id_two_problems
+    self.assertEqual('configured', 'actual')
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'configured' != 'actual'
+- configured
++ actual
+
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.001s
+
+FAILED (failures=6, errors=2, skipped=1)

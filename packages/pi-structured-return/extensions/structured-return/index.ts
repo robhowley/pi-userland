@@ -217,7 +217,93 @@ export function formatResult(result: ParsedResult, parserId?: string): string {
     // DBT returns compiled SQL (and test diffs) here even when diagnostics exist.
     lines.push(result.rawTail);
   }
-  return lines.join('\n');
+  const detailed = lines.join('\n');
+  if (
+    parserId === 'unittest-text' &&
+    result.tool === 'unittest' &&
+    result.unittestDisplay === true &&
+    result.status === 'fail' &&
+    result.exitCode === 1 &&
+    !result.cancelled &&
+    (result.terminationSignal === null || result.terminationSignal === undefined) &&
+    result.failures?.length &&
+    /^([1-9]\d*) failed, (?:0|[1-9]\d*) passed$/.exec(result.summary)?.[1] ===
+      String(result.failures.length) &&
+    !result.skipped?.length &&
+    !result.reportPaths?.length &&
+    !result.rawTail &&
+    typeof result.cwd === 'string' &&
+    path.isAbsolute(result.cwd) &&
+    typeof result.logPath === 'string' &&
+    path.isAbsolute(result.logPath)
+  ) {
+    const findings = formatUnittestFindings(result.failures, result.cwd);
+    if (findings !== undefined) {
+      const compact = `cwd: ${result.cwd}\nunittest: ${result.summary}\nexit: ${result.exitCode}\n\n${findings}\n\nlog: ${result.logPath}`;
+      if (Buffer.byteLength(compact) < Buffer.byteLength(detailed)) return compact;
+    }
+  }
+  return detailed;
+}
+
+// Native proves the raw envelope. Render only from the exact surviving facts,
+// not from a replacement string that could drop or substitute a finding.
+function formatUnittestFindings(failures: ParsedFailure[], cwd: string): string | undefined {
+  const entries: string[] = [];
+  const span = /^ {4} *(?=[~^]*\^)[~^]+$/;
+  let sharedOrigin: string | undefined;
+  for (const f of failures) {
+    const rows = f.details?.split('\n');
+    if (
+      rows?.length !== 8 ||
+      !f.testName ||
+      !f.className ||
+      f.testId !== `${f.className}.${f.testName}` ||
+      f.id !== f.testId ||
+      typeof f.file !== 'string' ||
+      !f.file ||
+      typeof f.line !== 'number' ||
+      !f.line ||
+      typeof f.origin?.file !== 'string' ||
+      !f.origin.file ||
+      typeof f.origin.line !== 'number' ||
+      !f.origin.line ||
+      f.column !== undefined ||
+      f.origin.column !== undefined ||
+      f.severity !== undefined ||
+      f.rule !== 'assertion' ||
+      f.problemKind !== 'failure'
+    )
+      return;
+    const [trace, call, callSource, callSpan, origin, originSource, originSpan, message] = rows;
+    const originPrefix = `  File "${path.join(cwd, f.origin.file)}", line ${f.origin.line}, in `;
+    const originFunction = origin.startsWith(originPrefix) && origin.slice(originPrefix.length);
+    if (
+      trace !== 'Traceback (most recent call last):' ||
+      call !== `  File "${path.join(cwd, f.file)}", line ${f.line}, in ${f.testName}` ||
+      !originFunction ||
+      !/^\w+$/.test(originFunction) ||
+      !/^ {4}\S/.test(callSource) ||
+      !/^ {4}\S/.test(originSource) ||
+      !span.test(callSpan) ||
+      !span.test(originSpan) ||
+      message !== f.message ||
+      !message.startsWith('AssertionError: ')
+    )
+      return;
+    const originText = `${f.origin.file}:${f.origin.line} in ${originFunction}\n${originSource.slice(2)}\n${originSpan.slice(2)}`;
+    if (sharedOrigin !== undefined && sharedOrigin !== originText) return;
+    sharedOrigin = originText;
+    entries.push(
+      `  test id: ${JSON.stringify(f.testId)}\n  ${f.file}:${f.line}  ${message}\n${callSource}\n${callSpan}`,
+    );
+  }
+  if (sharedOrigin === undefined) return;
+  const scope =
+    failures.length === 1
+      ? '1 [assertion] [failure] finding'
+      : `all ${failures.length} [assertion] [failure] findings`;
+  return [`Origin for ${scope}: ${sharedOrigin}`, ...entries].join('\n\n');
 }
 
 // Go's ordinary top-level failure repeats the name twice and the entire located
