@@ -44,8 +44,17 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
+import { scanRunTree, type RunTree } from './run-tree.ts';
+import { registerRunsCommand } from './runs-panel.ts';
 
-const home = resolve(process.env['PI_PROC_HOME'] || join(getAgentDir(), 'pi-proc'));
+const managedRunEnv = 'PI_PROC_MANAGED_RUN';
+const runIdPattern = /^[0-9a-f-]{36}$/;
+const profile = resolve(getAgentDir());
+const homeSetting = process.env['PI_PROC_HOME'] || join(profile, 'pi-proc');
+const managedParent = findManagedParent();
+// Only the verified invocation inherits the original base of a relative override.
+const homeBase = managedParent?.homeBase ?? process.cwd();
+const home = resolve(homeBase, homeSetting);
 const runsDir = join(home, 'runs');
 const locksDir = join(home, 'locks');
 // Execute through POSIX sh: almost no overhead, and a detached process can record its exit after Pi exits.
@@ -194,6 +203,7 @@ const reserved = {
 
 interface State {
   runId: string;
+  parentRunId?: string | null; // Absent on legacy records only.
   sessionId: string;
   cwd: string;
   mode: 'sync' | 'async' | 'detached';
@@ -208,11 +218,20 @@ interface State {
 }
 
 function readState(id: string): State {
-  if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error(`Invalid run ID: ${id}`);
-  const state = JSON.parse(readFileSync(join(runsDir, id, 'status.json'), 'utf8')) as State;
+  return readRunState(runsDir, id);
+}
+
+function readRunState(directory: string, id: string): State {
+  if (!runIdPattern.test(id)) throw new Error(`Invalid run ID: ${id}`);
+  const state = JSON.parse(readFileSync(join(directory, id, 'status.json'), 'utf8')) as State;
   if (
     !state ||
     state.runId !== id ||
+    (state.parentRunId !== undefined &&
+      state.parentRunId !== null &&
+      (typeof state.parentRunId !== 'string' ||
+        !runIdPattern.test(state.parentRunId) ||
+        state.parentRunId === id)) ||
     typeof state.sessionId !== 'string' ||
     !state.sessionId ||
     typeof state.cwd !== 'string' ||
@@ -314,6 +333,36 @@ function processIdentity(state: State): string {
   const evidence = processEvidence(state);
   if (!evidence.matches) throw new Error('Process is not the recorded private shell group leader');
   return evidence.identity;
+}
+
+function findManagedParent(): { runId: string; homeBase: string } | null {
+  const handoff = process.env[managedRunEnv];
+  if (!handoff) return null;
+  try {
+    const { runId, store, agentDir, homeBase } = JSON.parse(handoff);
+    if (
+      typeof runId !== 'string' ||
+      agentDir !== profile ||
+      typeof homeBase !== 'string' ||
+      !isAbsolute(homeBase) ||
+      resolve(homeBase, homeSetting) !== store
+    )
+      return null;
+    const parent = readRunState(join(store, 'runs'), runId);
+    // The runner starts exactly one invocation with this handoff, after saving
+    // its running state. Inheriting the handoff through a Pi or a shell is not enough.
+    if (
+      parent.parentRunId !== undefined &&
+      parent.status === 'running' &&
+      parent.pid === process.ppid &&
+      parent.processIdentity &&
+      processIdentity(parent) === parent.processIdentity
+    )
+      return { runId, homeBase };
+  } catch {
+    // Unreadable state or missing OS evidence cannot establish ancestry.
+  }
+  return null;
 }
 
 function processAlive(pid?: number): boolean {
@@ -435,6 +484,16 @@ async function stopRun(initial: State) {
       error: `Cannot read run snapshot after stop: ${String(cause)}`,
     };
   }
+}
+
+export function readRunTree(runId: string): Promise<RunTree> {
+  // Unlike inspect(), require the recorded private wrapper and don't infer exit or save state.
+  return scanRunTree(
+    runsDir,
+    runId,
+    readState,
+    (state) => processIdentity(state) === state.processIdentity,
+  );
 }
 
 function inspect(id: string): State {
@@ -715,12 +774,7 @@ function lockedRun(path: string): State | undefined {
 }
 
 // Serialize admission across Pi processes. No awaited work may hold this transaction.
-function admit(
-  cwd: string,
-  sessionId: string,
-  runId: string,
-  conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => boolean,
-): void {
+function admit(state: State, conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => boolean): void {
   const path = join(home, 'admission.sqlite');
   try {
     closeSync(openSync(path, 'wx', 0o600));
@@ -731,16 +785,17 @@ function admit(
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
     if (activeCount(conflicts) >= 64) throw new Error('Pi process limit reached (64 active runs)');
-    ensureLock(cwd, sessionId, runId);
+    ensureLock(state);
     db.exec('COMMIT');
   } finally {
     db.close();
   }
 }
 
-// Keep pointer filenames and state unchanged. Admission compares normalized references
-// across existing pointers; completion and wait never replace them.
-function ensureLock(cwd: string, sessionId: string, runId: string): void {
+// Admission compares normalized references across existing pointers.
+// Completion and wait never replace them.
+function ensureLock(state: State): void {
+  const { cwd, sessionId, runId } = state;
   const identity =
     isAbsolute(sessionId) || sessionId.includes('/')
       ? resolve(cwd, sessionId)
@@ -749,6 +804,8 @@ function ensureLock(cwd: string, sessionId: string, runId: string): void {
   const previous = lockedRun(path);
   if (previous && ownsSession(previous))
     throw new Error(`Session ${sessionId} is already running (${previous.runId})`);
+  // Publish the edge only after admission checks, and the full state before its pointer.
+  saveState(state);
   writeFileSync(path, runId, { mode: 0o600 });
 }
 
@@ -1215,6 +1272,7 @@ function isCompletionRun(value: unknown): value is CompletionRun {
 }
 
 export default function piProc(pi: ExtensionAPI) {
+  registerRunsCommand(pi, readRunTree);
   pi.registerMessageRenderer('pi-proc-completion', (message, { expanded, outputPad }, theme) => {
     const details = message.details;
     const supplied =
@@ -1723,6 +1781,7 @@ export default function piProc(pi: ExtensionAPI) {
               padding,
             ),
           );
+          if (!sync) result.addChild(processText(plainText(`  /runs ${run.runId}`), true));
           if (sync) {
             result.addChild(
               processText(
@@ -1928,6 +1987,7 @@ export default function piProc(pi: ExtensionAPI) {
         mkdirSync(dir, { mode: 0o700 });
         const state: State = {
           runId,
+          parentRunId: resolve(getAgentDir()) === profile ? (managedParent?.runId ?? null) : null,
           sessionId,
           cwd,
           mode,
@@ -1935,9 +1995,8 @@ export default function piProc(pi: ExtensionAPI) {
           startedAt: new Date().toISOString(),
           ...(params.agent === undefined ? {} : { agent: params.agent }),
         };
-        saveState(state);
         try {
-          admit(cwd, sessionId, runId, conflicts);
+          admit(state, conflicts);
         } catch (error) {
           rmSync(dir, { force: true, recursive: true });
           throw error;
@@ -1971,7 +2030,20 @@ export default function piProc(pi: ExtensionAPI) {
               process.env['PI_PROC_BIN'] || 'pi',
               ...cli,
             ],
-            { cwd, detached: true, stdio: ['ignore', 'ignore', 'ignore', 'pipe'] },
+            {
+              cwd,
+              detached: true,
+              stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+              env: {
+                ...process.env,
+                [managedRunEnv]: JSON.stringify({
+                  runId,
+                  store: home,
+                  agentDir: profile,
+                  homeBase,
+                }),
+              },
+            },
           );
           spawned = child;
           // A private process group lets a parent's exit stop Pi and its tool children.

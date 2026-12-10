@@ -29,6 +29,8 @@ Give Pi this prompt:
 
 </details>
 
+Expand an async launch card with Ctrl+O and run its `/runs <run-id>` command to see the run and its tracked descendants. The panel refreshes while open. Scroll with ↑/↓ or PgUp/PgDn and press Esc to close. Reopen it from the same Pi profile by run ID, even after the parent exits. The panel does not wait for workers or add updates to the conversation. Older launches may not have descendant tracking.
+
 ## Examples
 
 Here are five common orchestration patterns you can pull off with `pi_process` and a few lines of Markdown.
@@ -123,7 +125,7 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 
 - Everything is saved, nothing is pruned. Recover any run at `<agentDir>/pi-proc/runs/<runId>/`
 - `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile. Old runs stay where they are, with no migration or cross-profile lookup.
-- Override run storage only with `PI_PROC_HOME`; agent lookup still uses `<agentDir>`. Choose another executable with `PI_PROC_BIN`.
+- Override run storage only with `PI_PROC_HOME`; agent lookup still uses `<agentDir>`. Choose another executable with `PI_PROC_BIN`. A wrapper must `exec` Pi to preserve ancestry. Wrappers that launch Pi without `exec` can still run, but their descendants may not attach to the launch.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
 - You cannot resume a session while its previous process group is still running.

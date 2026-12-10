@@ -111,7 +111,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import piProc from ${JSON.stringify(pathToFileURL(join(extension, 'index.ts')).href)};
 let tool;
-piProc({ registerMessageRenderer() {}, on() {}, registerTool(value) { tool = value; } });
+piProc({ registerCommand() {}, registerMessageRenderer() {}, on() {}, registerTool(value) { tool = value; } });
 const response = await tool.execute('runner', { action: 'run', prompt: 'path spaces' },
   new AbortController().signal, () => {}, { cwd: process.cwd(), hasUI: false });
 assert.notEqual(response.isError, true, response.content[0].text);

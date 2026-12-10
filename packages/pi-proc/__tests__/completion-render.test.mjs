@@ -22,6 +22,7 @@ const { initTheme } = await import(new URL('./modes/interactive/theme/theme.js',
 const renderers = new Map();
 piProc({
   on() {}, // No session_start, process execution, or artifact setup.
+  registerCommand() {},
   registerTool() {},
   registerMessageRenderer(type, callback) {
     assert.ok(!renderers.has(type), 'Register each custom type once');

@@ -23,6 +23,7 @@ const coloredTheme = getThemeByName('dark');
 
 let tool;
 piProc({
+  registerCommand() {},
   registerMessageRenderer() {},
   on() {},
   registerTool(value) {
@@ -663,7 +664,7 @@ test.each([
   const first = result(snapshot, options);
   assert.ok(first.includes(label));
   assert.ok(first.includes(runId.slice(0, 8)));
-  assert.doesNotMatch(first, /✓|Completed|exit\s+\d/);
+  assert.doesNotMatch(first, /✓|Completed|exit\s+\d|\/runs/);
   // A restored row needs only content and native context, not process state or session_start.
   assert.equal(result(snapshot, options), first);
 });
@@ -676,11 +677,8 @@ test('async launch expansion aligns old snapshots and only links returned log pa
       .split('\n')
       .map((line) => line.trimEnd())
       .join('\n');
-  const old = unpad(result(snapshot, { args, expanded: true }));
-  assert.equal(
-    old,
-    `↗ Launched · 12345678\n  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running`,
-  );
+  const receipt = `↗ Launched · 12345678\n  Run:     ${runId}\n  Session: ${sessionId}\n  Status:  running`;
+  assert.equal(unpad(result(snapshot, { args, expanded: true })), `${receipt}\n  /runs ${runId}`);
   const logs = {
     stdout: '/nonexistent/state # artifacts/stdout.log',
     stderr: '/nonexistent/state # artifacts/stderr.log',
@@ -689,7 +687,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
   assert.equal(result(linked, { args }), result(snapshot, { args }));
   assert.equal(
     unpad(result(linked, { args, expanded: true })),
-    `${old}\n  Files:   stdout  stderr`,
+    `${receipt}\n  Files:   stdout  stderr\n  /runs ${runId}`,
   );
   for (const options of [{ isPartial: true }, { isError: true }]) {
     const ctx = context(args, options);
@@ -697,7 +695,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
       .renderResult(linked, { expanded: true, isPartial: !!options.isPartial }, theme, ctx)
       .render(120)
       .join('\n');
-    assert.doesNotMatch(raw, /\x1b\]8;|Files:/);
+    assert.doesNotMatch(raw, /\x1b\]8;|Files:|\/runs/);
   }
   const detached = {
     ...linked,
@@ -706,7 +704,7 @@ test('async launch expansion aligns old snapshots and only links returned log pa
   };
   assert.doesNotMatch(
     result(detached, { args: { ...args, mode: 'detached' }, expanded: true }),
-    /Files:/,
+    /Files:|\/runs/,
   );
   for (const width of [16, 17, 120]) {
     const ctx = context(args, { expanded: true });
@@ -770,10 +768,10 @@ test.each([undefined, 'sync'])(
         context({ ...args, mode: 'async' }, { expanded: true }),
       );
       const rendered = component.render(width);
-      assert.deepEqual(
-        rendered,
-        rendered.length ? asyncComponent.render(width).slice(-rendered.length) : [],
-      );
+      const launch = asyncComponent.render(width);
+      const hint = launch.findIndex((line) => line.includes('/runs'));
+      assert.ok(hint >= 0);
+      assert.deepEqual(rendered, launch.slice(hint - rendered.length, hint));
     }
     const text = result(preview, { args, expanded: true, isPartial: true });
     assert.equal(

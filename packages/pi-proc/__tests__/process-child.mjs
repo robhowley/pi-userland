@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 
 let tool;
 piProc({
+  registerCommand() {},
   registerMessageRenderer() {},
   on() {},
   registerTool(value) {

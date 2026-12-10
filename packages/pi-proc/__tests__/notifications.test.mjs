@@ -83,6 +83,7 @@ function parent(id = 'origin') {
     }
   });
   piProc({
+    registerCommand() {},
     registerMessageRenderer() {},
     on: (name, callback) => handlers.set(name, callback),
     registerTool: (value) => (tool = value),
