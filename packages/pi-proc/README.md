@@ -34,7 +34,7 @@ Run `/proc ls` to see launches from this conversation and their tracked descenda
 <details>
 <summary>See the process ledger</summary>
 
-![Process ledger showing agent names, nested runs, durations, and links to prompts and logs](img/proc-ls.png)
+![Process ledger showing agent names, nested runs, durations, and links to prompts and logs](https://raw.githubusercontent.com/robhowley/pi-userland/55874cefa0623df905265a149e3c9789a9e7fc85/packages/pi-proc/img/proc-ls.png)
 
 </details>
 
