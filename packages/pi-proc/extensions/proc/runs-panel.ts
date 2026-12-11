@@ -3,6 +3,8 @@ import { stripVTControlCharacters } from 'node:util';
 import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
 import {
   matchesKey,
+  rgbColor,
+  type Terminal,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
@@ -10,11 +12,22 @@ import {
 import type { RunTree } from './run-tree.js';
 
 const statuses = {
-  running: { label: 'Running', mark: '◷', color: 34 },
-  failed: { label: 'Failed', mark: '✕', color: 'error' },
-  finished: { label: 'Finished', mark: '✓', color: 'success' },
-  unknown: { label: 'Unknown', mark: '?', color: 'toolOutput' },
+  running: { mark: '◷', color: 34 },
+  failed: { mark: '✕', color: 'error' },
+  finished: { mark: '✓', color: 'success' },
+  unknown: { mark: '?', color: 'toolOutput' },
 } as const;
+
+const overlayWidth = 78;
+const maxVisibleRuns = 24;
+const rowsPerYield = 1024;
+const idWidth = 8;
+const markWidth = Math.max(...Object.values(statuses).map(({ mark }) => visibleWidth(mark)));
+const agentHeading = 'Agent';
+const durationHeading = 'Duration';
+const runLinksWidth = visibleWidth('prompt  stdout  stderr');
+const darkInlay = rgbColor(25, 40, 64);
+const lightInlay = rgbColor(229, 233, 240); // Nord Snow Storm
 
 function singleLine(text: string): string {
   return stripVTControlCharacters(text)
@@ -23,58 +36,133 @@ function singleLine(text: string): string {
     .trim();
 }
 
-function fit(text: string, width: number): string {
-  return stripVTControlCharacters(truncateToWidth(text, width));
+function fit(text: string, width: number, ellipsis = '…'): string {
+  return stripVTControlCharacters(truncateToWidth(text, width, ellipsis));
 }
 
-function shortId(runId: string, width: number): string {
-  return singleLine(runId).slice(0, width < 22 ? 4 : 8);
+function pad(text: string, width: number): string {
+  return text + ' '.repeat(width - visibleWidth(text));
 }
 
-function renderRun(run: RunTree['rows'][number], width: number, theme: Theme): string {
-  const { label, mark, color } = statuses[run.status];
-  const markWidth = visibleWidth(mark);
-  if (width < markWidth) return '';
+function center(text: string, width: number): string {
+  const spare = width - visibleWidth(text);
+  const left = Math.floor(spare / 2);
+  return ' '.repeat(left) + text + ' '.repeat(spare - left);
+}
+
+function runName(run: RunTree['rows'][number]): string {
+  return singleLine(run.agent ?? '') || 'anon';
+}
+
+function formatDuration(ms: number): string {
+  const seconds = Math.floor(ms / 1000);
+  return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function runDetails(run: RunTree['rows'][number]): string {
+  return [
+    run.status === 'failed' && typeof run.exitCode === 'number' ? `exit ${run.exitCode}` : '',
+    run.mode === 'detached' ? 'detached' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function runColumns(width: number, widths: { agent: number; duration: number; details: number }) {
+  const afterMark = width - markWidth;
+  const markGap = afterMark >= 12 ? '  ' : afterMark >= 3 ? ' ' : '';
+  const cols = afterMark - markGap.length;
+  const preferredAgent = Math.max(widths.agent, visibleWidth(agentHeading));
+  // Reserve the whole link group alongside a full ID and room for the agent.
+  const links = cols >= idWidth + Math.min(preferredAgent, 20) + runLinksWidth + 2;
+  const gap = !links && cols >= 52 ? '   ' : ' ';
+  const id = cols >= idWidth + gap.length + 3 ? idWidth : Math.min(4, cols);
+  const nameRoom = cols - id - gap.length - (links ? gap.length + runLinksWidth : 0);
+  // In the linked layout, shorten names first but keep room for the ancestry arrow.
+  const minAgent = Math.min(preferredAgent, links ? 4 : 20);
+  const duration = nameRoom - gap.length - widths.duration >= minAgent ? widths.duration : 0;
+  let agentRoom = nameRoom - (duration ? gap.length + duration : 0);
+  const detailSpace = widths.details ? gap.length + widths.details : 0;
+  if (agentRoom - detailSpace >= minAgent) agentRoom -= detailSpace;
+  const agent = Math.max(0, Math.min(preferredAgent, agentRoom));
+  return { width, markGap, gap, agent, id, duration, links };
+}
+
+function renderColumns(
+  { markGap, gap, agent, id, duration }: ReturnType<typeof runColumns>,
+  mark: string,
+  name: string,
+  runId: string,
+  elapsed: string,
+): string {
+  return (
+    pad(mark, markWidth) +
+    markGap +
+    (agent ? pad(name, agent) + gap : '') +
+    pad(runId, id) +
+    (duration ? gap + center(elapsed, duration) : '')
+  );
+}
+
+function renderRun(
+  run: RunTree['rows'][number],
+  theme: Theme,
+  columns: ReturnType<typeof runColumns>,
+  runLinks: (runId: string) => string,
+): string {
+  const { mark, color } = statuses[run.status];
   // Match the wait card's blue clock. Reset only the foreground inside the card.
   const indicator =
     typeof color === 'number' ? `\x1b[${color}m${mark}\x1b[39m` : theme.fg(color, mark);
-  const cols = width - markWidth - 2;
-  if (cols <= 0) return indicator;
-
-  const id = shortId(run.runId, cols);
-  const status = ` · ${label}`;
-  const exit =
-    run.status === 'failed' && typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : '';
-  const detached = run.mode === 'detached' ? ' · detached' : '';
-  const info = status + exit + detached;
-  const maxDepth = Math.max(0, Math.floor((cols - visibleWidth(id + status) - 2) / 2));
-  const indent = run.depth === 0 ? '' : `${'  '.repeat(Math.min(run.depth, maxDepth))}↳ `;
-  const name = singleLine(run.agent ?? (run.depth === 0 ? 'Run' : ''));
-  const nameWidth = cols - visibleWidth(indent + id + info) - 1;
+  const name = runName(run);
+  const arrow = run.depth && columns.agent >= visibleWidth('↳ ') ? '↳ ' : '';
+  // Leave room for a wide grapheme and an ellipsis before adding depth spacing.
+  const nameReserve = visibleWidth(fit(name, 3));
+  const maxDepth = Math.max(0, Math.floor((columns.agent - visibleWidth(arrow) - nameReserve) / 2));
+  const indent = '  '.repeat(Math.min(run.depth, maxDepth)) + arrow;
+  const nameWidth = columns.agent - visibleWidth(indent);
   // Clip plain text before coloring so truncation cannot reset the card background.
-  const identity = fit(
-    `${indent}${name && nameWidth >= 2 ? `${fit(name, nameWidth)} ` : ''}${id}`,
-    cols,
+  const shownName = nameWidth > 0 ? fit(name, nameWidth) : '';
+  const id = fit(singleLine(run.runId).slice(0, idWidth), columns.id, '');
+  const elapsed = run.durationMs === undefined ? '-' : formatDuration(run.durationMs);
+  let line = renderColumns(
+    columns,
+    indicator,
+    theme.fg('muted', indent) + theme.fg('text', shownName),
+    theme.fg('muted', id),
+    theme.fg('toolOutput', elapsed),
   );
-  const metadata = fit(info, cols - visibleWidth(identity));
-  return `${indicator}  ${theme.fg('text', identity)}${theme.fg('toolOutput', metadata)}`;
+  if (columns.links) line += columns.gap + theme.fg('muted', runLinks(run.runId));
+  const details = runDetails(run);
+  const suffix = columns.gap + details;
+  return details && visibleWidth(line + suffix) <= columns.width
+    ? line + theme.fg('toolOutput', suffix)
+    : line;
 }
 
 export function registerRunsCommand(
   pi: ExtensionAPI,
   readTree: (launcherSessionId: string) => Promise<RunTree>,
+  runLinks: (runId: string) => string,
 ) {
   let closePanel: (() => void) | undefined;
   let reading: Promise<RunTree> | undefined;
   pi.on('session_shutdown', () => closePanel?.());
 
   pi.registerCommand('proc', {
-    description: 'Show runs for this conversation: /proc ls',
+    description: 'Show runs for this conversation: /proc ls or /proc ps',
+    getArgumentCompletions: (prefix) => {
+      const matches = ['ls', 'ps'].filter((command) => command.startsWith(prefix));
+      return matches.length ? matches.map((value) => ({ value, label: value })) : null;
+    },
     handler: async (args, ctx) => {
       if (ctx.mode !== 'tui' || closePanel) return;
+      const command = args.trim();
+      const liveOnly = command === 'ps';
       const launcherSessionId =
-        args.trim() === 'ls' ? ctx.sessionManager.getSessionId() : undefined;
+        liveOnly || command === 'ls' ? ctx.sessionManager.getSessionId() : undefined;
       let closed = false;
+      let terminal: Terminal | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const dispose = () => {
         closed = true;
@@ -84,8 +172,10 @@ export function registerRunsCommand(
       try {
         await ctx.ui.custom<void>(
           (tui, theme, _kb, done) => {
+            terminal = tui.terminal;
             let tree: RunTree | undefined;
             let summary = '';
+            let widths = { agent: 0, duration: 0, details: 0 };
             let offset = 0;
             let pageSize = 1;
             let lastOffset = 0;
@@ -113,20 +203,57 @@ export function registerRunsCommand(
                 reading = undefined;
               }
               if (closed) return;
+              const liveBranchRows = liveOnly ? new Set<number>() : undefined;
+              if (liveBranchRows) {
+                // In reverse preorder, keep each running row and then its parents,
+                // skipping siblings that are deeper than the next parent we need.
+                let parentDepth = -1;
+                for (let i = snapshot.rows.length - 1; i >= 0; i--) {
+                  if ((snapshot.rows.length - i) % rowsPerYield === 0) {
+                    await setImmediate();
+                    if (closed) return;
+                  }
+                  const row = snapshot.rows[i]!;
+                  if (row.status !== 'running' && row.depth !== parentDepth) continue;
+                  liveBranchRows.add(i);
+                  parentDepth = row.depth - 1;
+                }
+              }
+              const shownRows: RunTree['rows'] | undefined = liveOnly ? [] : undefined;
               const counts = { running: 0, failed: 0, finished: 0, unknown: 0 };
-              // Count once per refresh, not on every keypress for a wide tree.
+              const nextWidths = { agent: 0, duration: 0, details: 0 };
+              // Count and size all shown runs once, so scrolling cannot shift columns.
               for (const [i, row] of snapshot.rows.entries()) {
-                if (i > 0 && i % 1024 === 0) {
+                if (i > 0 && i % rowsPerYield === 0) {
                   await setImmediate();
                   if (closed) return;
                 }
+                if (liveBranchRows && !liveBranchRows.has(i)) continue;
+                shownRows?.push(row);
                 counts[row.status]++;
+                nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
+                if (nextWidths.agent < overlayWidth) {
+                  const indentWidth = row.depth ? 2 * row.depth + visibleWidth('↳ ') : 0;
+                  const nameWidth = visibleWidth(fit(runName(row), overlayWidth));
+                  nextWidths.agent = Math.min(
+                    overlayWidth,
+                    Math.max(nextWidths.agent, indentWidth + nameWidth),
+                  );
+                }
+                if (row.durationMs !== undefined) {
+                  nextWidths.duration = Math.max(
+                    nextWidths.duration,
+                    visibleWidth(durationHeading),
+                    visibleWidth(formatDuration(row.durationMs)),
+                  );
+                }
               }
+              widths = nextWidths;
               summary = Object.entries(counts)
                 .filter(([, count]) => count > 0)
                 .map(([status, count]) => `${count} ${status}`)
                 .join(' · ');
-              tree = snapshot;
+              tree = shownRows ? { rows: shownRows, partial: snapshot.partial } : snapshot;
               tui.requestRender();
               schedule(1000);
             };
@@ -152,52 +279,165 @@ export function registerRunsCommand(
               },
               render(width: number) {
                 if (width <= 0) return [];
-                const padding = width >= 24 ? ' ' : '';
-                const cols = width - 2 * padding.length;
+                const roomForFrame = width >= 24;
+                const inset = width >= 54 ? '  ' : width >= 30 ? ' ' : '';
+                const cols = width - 2 * (Number(roomForFrame) + inset.length);
+                const cardInset = width >= 54 ? '  ' : width >= 38 ? ' ' : '';
+                const cardCols = cols - 2 * cardInset.length;
                 const rows = tree?.rows ?? [];
-                const title =
-                  launcherSessionId === undefined ? 'Usage: /proc ls' : 'Pi process ledger';
-                const header = [theme.fg('toolTitle', fit(title, cols))];
-                const addOutput = (text: string) =>
-                  header.push(
-                    ...wrapTextWithAnsi(text, cols).map((line) =>
-                      theme.fg('toolOutput', fit(line, cols)),
-                    ),
+                const usage = launcherSessionId === undefined;
+                const title = usage ? 'Usage: /proc ls | /proc ps' : 'Pi process ledger';
+                const partialInBody = tree?.partial && !rows.length && !liveOnly;
+                const cardHeader: string[] = [];
+                if (!usage) {
+                  const label = theme.style(fit('Current session', cardCols), {
+                    fg: 'muted',
+                    bold: true,
+                  });
+                  const inlineSummary = summary && visibleWidth(label + '  ' + summary) <= cardCols;
+                  cardHeader.push(
+                    inlineSummary
+                      ? pad(label, cardCols - visibleWidth(summary)) + theme.fg('text', summary)
+                      : label,
                   );
-                if (summary) addOutput(`Runs: ${summary}`);
-                if (launcherSessionId !== undefined && !tree) addOutput('Reading runs…');
-                if (tree) {
-                  if (tree.partial) header.push(theme.fg('warning', fit('Partial results', cols)));
-                  else if (!rows.length) addOutput('No tracked launches for this conversation');
+                  if (tree?.partial && !partialInBody) {
+                    for (const warning of wrapTextWithAnsi('Partial results', cardCols)) {
+                      cardHeader.push(theme.fg('warning', warning));
+                    }
+                  }
+                  if (summary && !inlineSummary) {
+                    for (const count of wrapTextWithAnsi(summary, cardCols)) {
+                      cardHeader.push(
+                        ' '.repeat(cardCols - visibleWidth(count)) + theme.fg('text', count),
+                      );
+                    }
+                  }
                 }
 
-                const height = Math.max(1, Math.min(18, tui.terminal.rows - 2));
-                const bodyHeight = height - Number(height > 1);
-                // Keep the header in view unless the terminal is too short to show it and a row.
-                const pinned = header.length < bodyHeight ? header.splice(0) : [];
-                pageSize = bodyHeight - pinned.length;
-                const total = header.length + rows.length;
-                lastOffset = Math.max(0, total - pageSize);
+                const emptyMessage = liveOnly
+                  ? 'No running runs'
+                  : 'No tracked launches for this conversation';
+                const message =
+                  usage || rows.length
+                    ? ''
+                    : !tree
+                      ? 'Reading runs…'
+                      : partialInBody
+                        ? 'Partial results'
+                        : emptyMessage;
+                const messages = message ? wrapTextWithAnsi(message, cardCols) : [];
+                const bodyLength = rows.length + messages.length;
+                const height = Math.max(1, tui.terminal.rows - 2);
+                const showFooter = height > 1 && cols >= 3;
+                const bodySpace = height - Number(showFooter) - 1 - cardHeader.length;
+                // Drop spacing, then the frame, before taking rows from a small viewport.
+                const framed = roomForFrame && bodySpace - 2 >= Math.min(bodyLength, 3);
+                const columns = runColumns(cardCols, widths);
+                const runSpace = bodySpace - (framed ? 2 : 0);
+                // Keep headings only if there's room for all runs or at least six underneath.
+                const showHeadings =
+                  rows.length > 0 &&
+                  columns.id === idWidth &&
+                  columns.agent >= visibleWidth(agentHeading) &&
+                  runSpace > Math.min(rows.length, 6);
+                if (showHeadings) {
+                  const headings = renderColumns(
+                    columns,
+                    '',
+                    agentHeading,
+                    center('Run ID', columns.id),
+                    durationHeading,
+                  );
+                  cardHeader.push(theme.fg('dim', headings));
+                }
+                const spare =
+                  runSpace -
+                  Number(showHeadings) -
+                  Math.min(rows.length, maxVisibleRuns) -
+                  messages.length;
+                const cardPadding = framed && rows.length > 0 && spare >= 1;
+                const bottomGap = cardPadding && spare >= 2;
+                const viewport =
+                  height -
+                  Number(showFooter) -
+                  (framed ? 2 : 0) -
+                  Number(cardPadding) -
+                  Number(bottomGap);
+                const edge = framed ? theme.fg('border', '│') : roomForFrame ? ' ' : '';
+                const line = (content: string) => edge + inset + pad(content, cols) + inset + edge;
+                const bg = theme.appearance === 'light' ? lightInlay : darkInlay;
+                const card = (content: string) =>
+                  line(theme.style(cardInset + pad(content, cardCols) + cardInset, { bg }));
+                const header = [
+                  line(theme.style(fit(title, cols), { fg: 'accent', bold: true })),
+                  ...cardHeader.map(card),
+                ];
+                // On very short terminals, let the header scroll too so every row is reachable.
+                const lines = header.length < viewport ? header.splice(0) : [];
+                const space = viewport - lines.length;
+                const total = header.length + bodyLength;
+                // Even when a wrapped header scrolls, only runs count toward the cap.
+                const capRuns = rows.length > maxVisibleRuns;
+                lastOffset = Math.max(0, total - space, capRuns ? total - maxVisibleRuns : 0);
                 offset = Math.min(offset, lastOffset);
-                const lines = [...pinned];
-                for (let i = offset; i < Math.min(total, offset + pageSize); i++) {
-                  const row = rows[i - header.length];
-                  lines.push(row ? renderRun(row, cols, theme) : header[i]!);
+                pageSize = capRuns
+                  ? Math.min(space, Math.max(0, header.length - offset) + maxVisibleRuns)
+                  : space;
+                const pageEnd = Math.min(total, offset + pageSize);
+                for (let i = offset; i < pageEnd; i++) {
+                  const index = i - header.length;
+                  const row = rows[index];
+                  if (index < 0) lines.push(header[i]!);
+                  else if (row) lines.push(card(renderRun(row, theme, columns, runLinks)));
+                  else
+                    lines.push(
+                      card(theme.fg(partialInBody ? 'warning' : 'muted', messages[index]!)),
+                    );
                 }
-                if (height > 1) {
-                  const help = lastOffset ? 'Esc close · ↑↓ scroll · PgUp/PgDn' : 'Esc close';
-                  lines.push(theme.fg('toolOutput', fit(help, cols)));
+                if (cardPadding) lines.push(card(''));
+                if (bottomGap) lines.push(line(''));
+                if (showFooter) {
+                  const hints = lastOffset
+                    ? ['Esc close · ↑↓ scroll · PgUp/PgDn', 'Esc · ↑↓ · PgUp/PgDn', 'Esc · ↑↓']
+                    : ['Esc close'];
+                  const firstRun = Math.max(0, offset - header.length);
+                  const afterLastRun = Math.min(rows.length, pageEnd - header.length);
+                  const range =
+                    lastOffset && firstRun < afterLastRun
+                      ? `${firstRun + 1}–${afterLastRun} of ${rows.length}`
+                      : '';
+                  const helpSpace = cols - visibleWidth(range);
+                  const helpWithRange = range
+                    ? hints.find((hint) => visibleWidth(hint) + 2 <= helpSpace)
+                    : undefined;
+                  const footer = helpWithRange
+                    ? pad(helpWithRange, helpSpace) + range
+                    : (hints.find((hint) => visibleWidth(hint) <= cols) ?? 'Esc');
+                  lines.push(line(theme.fg('dim', footer)));
                 }
-                return lines.map((line) =>
-                  theme.bg(
-                    'toolPendingBg',
-                    padding + line + ' '.repeat(width - padding.length - visibleWidth(line)),
-                  ),
-                );
+                if (!framed) return lines;
+                const rule = '─'.repeat(width - 2);
+                return [theme.fg('border', `╭${rule}╮`), ...lines, theme.fg('border', `╰${rule}╯`)];
               },
             };
           },
-          { overlay: true, overlayOptions: { width: 76 } },
+          {
+            overlay: true,
+            overlayOptions: {
+              width: overlayWidth,
+              margin: {
+                // With a single row or column, a leading margin would hide the panel.
+                get top() {
+                  return Number((terminal?.rows ?? 0) >= 3);
+                },
+                get left() {
+                  return Number((terminal?.columns ?? 0) >= 3);
+                },
+                bottom: 1,
+                right: 1,
+              },
+            },
+          },
         );
       } finally {
         dispose();

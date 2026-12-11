@@ -81,7 +81,7 @@ if (prompt !== 'leaf') {
           view.handleInput('\\x1b');
         } };
         const tint = (_, text) => text;
-        const view = factory(tui, { fg: tint, bg: tint }, undefined, done);
+        const view = factory(tui, { fg: tint, bg: tint, style: (text) => text }, undefined, done);
       }) },
     });
   }
@@ -129,9 +129,9 @@ if (prompt !== 'leaf') {
     assert.equal(leafState.launcherSessionId, 'child');
     assert.notEqual(leafState.sessionId, leafState.launcherSessionId);
     assert.match(panel, /Pi process ledger/);
-    assert.match(panel, new RegExp(`Run ${run.runId.slice(0, 8)} · Finished`));
+    assert.match(panel, new RegExp(`✓ +anon +${run.runId.slice(0, 8)} +\\d+:\\d{2}`));
     if (linked) {
-      assert.match(panel, new RegExp(`${leaf.runId.slice(0, 8)} · Finished`));
+      assert.match(panel, new RegExp(`✓ +↳ +anon +${leaf.runId.slice(0, 8)} +\\d+:\\d{2}`));
       assert.doesNotMatch(panel, /Partial results/);
     } else {
       assert.match(panel, /Partial results/);

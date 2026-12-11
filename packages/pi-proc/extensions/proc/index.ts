@@ -1274,7 +1274,15 @@ function isCompletionRun(value: unknown): value is CompletionRun {
 }
 
 export default function piProc(pi: ExtensionAPI) {
-  registerRunsCommand(pi, readRunTree);
+  registerRunsCommand(pi, readRunTree, (runId) => {
+    const dir = join(runsDir, runId);
+    return fileLinks(
+      { stdout: join(dir, 'stdout.log'), stderr: join(dir, 'stderr.log') },
+      join(dir, 'prompt.txt'),
+    )
+      .map(({ text }) => text)
+      .join('  ');
+  });
   pi.registerMessageRenderer('pi-proc-completion', (message, { expanded, outputPad }, theme) => {
     const details = message.details;
     const supplied =
