@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.4.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.3.1...pi-proc-v1.4.0) (2026-12-11)
+
+
+### Features
+
+* **pi-proc:** return native structured results in Code Mode ([#317](https://github.com/robhowley/pi-userland/issues/317)) ([dd635eb](https://github.com/robhowley/pi-userland/commit/dd635eb281bbe909efc7182ccc567801e8e044e1))
+* **pi-proc:** show live descendant runs ([#319](https://github.com/robhowley/pi-userland/issues/319)) ([db9ceb3](https://github.com/robhowley/pi-userland/commit/db9ceb31edca45f618200aa9a8e5f6a8206f5389))
+
+
+### Bug Fixes
+
+* **pi-proc:** polish process list rows and height ([#323](https://github.com/robhowley/pi-userland/issues/323)) ([d50758f](https://github.com/robhowley/pi-userland/commit/d50758ff0000bc438d31aa323f2398a77546a609))
+* **pi-proc:** polish the /proc ls overlay ([#320](https://github.com/robhowley/pi-userland/issues/320)) ([cb97bf2](https://github.com/robhowley/pi-userland/commit/cb97bf211bd9ab83f387ce6cdbd4d3bae3784feb))
+
+
+### Code Refactoring
+
+* **pi-proc:** replace process metadata with a SQLite ledger ([#321](https://github.com/robhowley/pi-userland/issues/321)) ([709f83f](https://github.com/robhowley/pi-userland/commit/709f83fbe528f823846c7eb334e5a1708d098bce))
+
 ## [1.3.1](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.3.0...pi-proc-v1.3.1) (2026-12-09)
 
 
