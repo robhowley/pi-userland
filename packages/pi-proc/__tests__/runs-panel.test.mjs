@@ -39,8 +39,11 @@ const root = {
 };
 const conversation = 'current-conversation';
 const snapshot = { rows: [root], partial: false };
+const links = 'prompt  stdout  stderr';
+const inlayBg = '\x1b[48;2;25;40;64m';
+const runRange = /\b\d+–\d+ of \d+\b/;
 
-function harness(readTree) {
+function harness(readTree, runLinks = vi.fn(() => links)) {
   const host = {
     editor: { getText: () => '' },
     ui: {
@@ -67,6 +70,7 @@ function harness(readTree) {
       },
     },
     readTree,
+    runLinks,
   );
   const ctx = {
     mode: 'tui',
@@ -146,13 +150,12 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
   assert.equal(top, theme.fg('border', `╭${'─'.repeat(76)}╮`));
   assert.equal(bottom, theme.fg('border', `╰${'─'.repeat(76)}╯`));
   assert.ok(title.includes(theme.style('Pi process ledger', { fg: 'accent', bold: true })));
-  const pending = theme.getBgAnsi('toolPendingBg');
   assert.equal(
-    lines.find((line) => line.includes(pending)),
+    lines.find((line) => line.includes(inlayBg)),
     header,
   );
   assert.ok(
-    header.includes(`${pending}  ${theme.style('Current session', { fg: 'muted', bold: true })}`),
+    header.includes(`${inlayBg}  ${theme.style('Current session', { fg: 'muted', bold: true })}`),
   );
   assert.doesNotMatch(header, /\x1b\[36m/);
   assert.match(stripVTControlCharacters(header), /^│ {4}Current session +3 running {4}│$/);
@@ -160,11 +163,21 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
   assert.ok(headings.includes(theme.getFgAnsi('dim')));
   assert.doesNotMatch(h.view(), /This conversation/);
   assert.ok(footer.includes(theme.fg('dim', 'Esc close')));
-  assert.match(stripVTControlCharacters(first), /^│ {4}◷  verifier +01234567 +│$/);
+  assert.match(
+    stripVTControlCharacters(first),
+    /^│ {4}◷  verifier +01234567 prompt  stdout  stderr +│$/,
+  );
   assert.ok(first.includes(theme.fg('text', 'verifier')));
   assert.ok(first.includes(theme.fg('muted', '01234567')));
-  assert.match(stripVTControlCharacters(second), /^│ +◷  0123456789\d*… {3}11234567 +│$/);
-  assert.match(stripVTControlCharacters(third), /^│ +◷  長+… {3,4}21234567 +│$/);
+  assert.ok(first.includes(theme.fg('muted', links)));
+  assert.match(
+    stripVTControlCharacters(second),
+    /^│ +◷  0123456789\d*… 11234567 prompt  stdout  stderr +│$/,
+  );
+  assert.match(
+    stripVTControlCharacters(third),
+    /^│ +◷  長+… {1,2}21234567 prompt  stdout  stderr +│$/,
+  );
 
   const transcript = '\x1b[41m\x1b[32m' + 'x'.repeat(80);
   for (const [i, line] of lines.entries()) {
@@ -172,10 +185,10 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
     const composed = compositeTuiLine(transcript, line, 1, 78, 80);
     assert.equal(stripVTControlCharacters(composed), `x${stripVTControlCharacters(line)}x`);
     if (i < 2 || i > 7) {
-      assert.ok(!composed.includes(pending));
+      assert.ok(!composed.includes(inlayBg));
       continue;
     }
-    const segments = composed.split(pending);
+    const segments = composed.split(inlayBg);
     assert.equal(segments.length, 2);
     const [before, paint] = segments;
     const [surface, after] = paint.split('\x1b[49m');
@@ -204,16 +217,19 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
   await tick();
   const { panel } = h.host;
 
-  function columns(view, indexes) {
-    return indexes.map((i) => {
+  function assertColumns(view, indexes, idColumn, durationCenter) {
+    for (const i of indexes) {
       const id = rows[i].runId.slice(0, 8);
       const line = view.split('\n').find((line) => line.includes(id));
       assert.ok(line, `Missing ${id}: ${view}`);
       const idStart = line.indexOf(id);
-      const durationStart = line.indexOf(durations[i], idStart + id.length);
-      assert.ok(durationStart > idStart, `Missing ${durations[i]}: ${line}`);
-      return [visibleWidth(line.slice(0, idStart)), visibleWidth(line.slice(0, durationStart))];
-    });
+      const duration = durations[i];
+      const durationStart = line.indexOf(duration, idStart + id.length);
+      assert.ok(durationStart > idStart, `Missing ${duration}: ${line}`);
+      assert.equal(visibleWidth(line.slice(0, idStart)), idColumn);
+      const center = visibleWidth(line.slice(0, durationStart)) + visibleWidth(duration) / 2;
+      assert.ok(Math.abs(center - durationCenter) <= 0.5, `Off-center ${duration}: ${line}`);
+    }
   }
 
   for (const width of [78, 60]) {
@@ -223,20 +239,19 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
     assert.ok(headings);
     assert.match(headings, /^│ +Agent +Run ID +Duration +│$/);
     assert.doesNotMatch(full, /\b(?:Status|Finished|Running|Failed|Unknown)\b/);
-    assert.match(full, /11234567 +- +detached/);
-    assert.match(full, /31234567 +00:00 +exit 31/);
-    const headingColumns = ['Agent', 'Run ID', 'Duration'].map((label) =>
-      visibleWidth(headings.slice(0, headings.indexOf(label))),
-    );
+    const fileColumn = width === 78 ? ` +${links}` : '';
+    assert.match(full, new RegExp(`11234567 +-${fileColumn} +detached`));
+    assert.match(full, new RegExp(`31234567 +00:00${fileColumn} +exit 31`));
+    const headingColumn = (label) => visibleWidth(headings.slice(0, headings.indexOf(label)));
+    const idStart = headingColumn('Run ID') - 1; // One blank cell on either side of Run ID.
+    const durationCenter = headingColumn('Duration') + visibleWidth('Duration') / 2;
     const firstRun = full.split('\n').find((line) => line.includes('scout-luna'));
     assert.ok(firstRun);
     assert.equal(
-      headingColumns[0],
+      headingColumn('Agent'),
       visibleWidth(firstRun.slice(0, firstRun.indexOf('scout-luna'))),
     );
-    for (const position of columns(full, [0, 1, 2, 3, 4])) {
-      assert.deepEqual(position, headingColumns.slice(1));
-    }
+    assertColumns(full, [0, 1, 2, 3, 4], idStart, durationCenter);
 
     h.host.ui.terminal.rows = 10;
     const top = h.view(width);
@@ -247,18 +262,58 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
     panel.handleInput('\x1b[6~'); // PageDown
     const bottom = h.view(width);
     assert.doesNotMatch(bottom, /01234567/);
-    assert.match(bottom, /✕ {6}↳ second-opini/);
-    assert.match(bottom, width === 78 ? /✓ {14}↳ 長{9} +41234567/ : /✓ {14}↳ 長+… +41234567/);
-    const [first, ...rest] = [...columns(top, [0, 1, 2]), ...columns(bottom, [2, 3, 4])];
-    for (const position of rest) assert.deepEqual(position, first);
+    assert.match(bottom, /✕ {6}↳ second-o/);
+    assert.match(bottom, /✓ {12,14}↳ 長+… +41234567/);
+    assertColumns(top, [0, 1, 2], idStart, durationCenter);
+    assertColumns(bottom, [2, 3, 4], idStart, durationCenter);
     panel.handleInput('\x1b[5~'); // PageUp
   }
   h.host.ui.terminal.rows = 14;
   const narrow = h.view(36);
-  assert.doesNotMatch(narrow, /Duration|01:05|00:00|100:05|detached|exit 31/);
+  assert.doesNotMatch(narrow, /Duration|01:05|00:00|100:05|detached|exit 31|prompt|stdout|stderr/);
   assert.match(narrow, /scout-luna +01234567/);
   assert.match(narrow, /↳ second-opinion +31234567/);
   panel.handleInput('\x1b');
+  await open;
+});
+
+test('the duration heading stays centered when a value widens its column', async () => {
+  const rows = [{ ...root, durationMs: 60_000_005_000 }];
+  const duration = '1000000:05';
+  const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
+  const open = h.open();
+  await tick();
+  const view = h.view();
+  const heading = view.split('\n').find((line) => line.includes('Duration'));
+  const row = view.split('\n').find((line) => line.includes(duration));
+  assert.ok(heading && row);
+  assert.equal(
+    visibleWidth(heading.slice(0, heading.indexOf('Duration'))) + visibleWidth('Duration') / 2,
+    visibleWidth(row.slice(0, row.indexOf(duration))) + visibleWidth(duration) / 2,
+  );
+  h.host.panel.handleInput('\x1b');
+  await open;
+});
+
+test('an 80-column terminal fits links, duration, and both details with a long agent', async () => {
+  const rows = [
+    root,
+    {
+      ...root,
+      runId: 'bbbbbbbb' + root.runId.slice(8),
+      agent: 'worker'.repeat(40),
+      depth: 1,
+      status: 'failed',
+      durationMs: 60_000,
+      exitCode: 255,
+      mode: 'detached',
+    },
+  ];
+  const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
+  const open = h.open();
+  await tick();
+  assert.match(h.view(), /✕  ↳ w… bbbbbbbb +01:00 {2,3}prompt  stdout  stderr exit 255 · detached/);
+  h.host.panel.handleInput('\x1b');
   await open;
 });
 
@@ -296,19 +351,31 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.match(first, /Current session +2 running · 1 finished · 1 unknown/);
   assert.match(
     first,
-    /✓  Director +00000000 +│\n│ +\? {4}↳ Intermediate +00000002 +│\n│ +◷ {6}↳ Worker +00000003 +│\n│ +◷  Live root +00000005 +│/,
+    /✓  Director +00000000 prompt  stdout  stderr +│\n│ +\? {4}↳ Intermediate +00000002 prompt  stdout  stderr +│\n│ +◷ {6}↳ Worker +00000003 prompt  stdout  stderr +│\n│ +◷  Live root +00000005 prompt  stdout  stderr +│/,
   );
   assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll/);
+  assert.doesNotMatch(first, runRange);
+
+  h.host.ui.terminal.rows = 6;
+  const firstAncestor = h.view();
+  assert.match(firstAncestor, /Director +00000000/);
+  assert.match(firstAncestor, /1–1 of 4$/);
+  panel.handleInput('\x1b[6~'); // PageDown onto the next ancestor, not an omitted sibling.
+  const secondAncestor = h.view();
+  assert.match(secondAncestor, /Intermediate +00000002/);
+  assert.match(secondAncestor, /2–2 of 4$/);
 
   await advance();
   assert.equal(h.host.panel, panel);
   const refreshed = h.view();
-  assert.match(refreshed, /Current session +1 running +│/);
+  assert.match(refreshed, /Current session +1 running$/m);
   assert.match(refreshed, /◷  Live root +00000005/);
   assert.doesNotMatch(refreshed, /Director|Intermediate|Worker/);
+  assert.doesNotMatch(refreshed, runRange);
   panel.handleInput('\x1b');
   await live;
 
+  h.host.ui.terminal.rows = 40;
   const history = h.open();
   await tick();
   const full = h.view();
@@ -330,6 +397,9 @@ test.each([false, true])('ps reports no running runs (partial: %s)', async (part
   assert.match(h.view(), /No running runs/);
   assert.equal(h.view().includes('Partial results'), partial);
   assert.doesNotMatch(h.view(), /Director|1 unknown|1 finished|Run ID/);
+  h.host.ui.terminal.rows = 4;
+  assert.match(h.view(12), /Esc · ↑↓$/);
+  assert.doesNotMatch(h.view(12), runRange);
   h.host.panel.handleInput('\x1b');
   await open;
 });
@@ -351,6 +421,8 @@ test('sixteen runs and headings fit at 80×24 without adding blank rows on tall 
       /Pi process ledger +│\n│ +Current session +16 finished +│\n│ +Agent +Run ID +│/,
     );
     assert.deepEqual(visibleRuns(view), shortIds(rows.slice(0, expected)));
+    if (height === 23) assert.match(view, /1–15 of 16 {2}│$/m);
+    else assert.doesNotMatch(view, runRange);
     assert.equal(view.split('\n').length, expected + (height > 24 ? 8 : 6));
   }
   h.host.panel.handleInput('\x1b');
@@ -364,12 +436,23 @@ test.each([
   '80×%i fits 24 actual runs and pages through overflow (partial: %s)',
   async (height, partial) => {
     const rows = finishedRows(51);
-    const h = harness(vi.fn().mockResolvedValue({ rows, partial }));
+    const runLinks = vi.fn(() => links);
+    const h = harness(vi.fn().mockResolvedValue({ rows, partial }), runLinks);
     const open = h.open();
     await tick();
     const { panel, ui } = h.host;
     ui.terminal.rows = height;
+    assert.deepEqual(runLinks.mock.calls, []);
     const first = h.view();
+    assert.deepEqual(
+      runLinks.mock.calls.flat(),
+      rows.slice(0, 24).map(({ runId }) => runId),
+    );
+    runLinks.mockClear();
+    const narrow = h.view(40);
+    assert.doesNotMatch(narrow, /prompt|stdout|stderr/);
+    assert.match(narrow, /^│ Esc · ↑↓ · PgUp\/PgDn +1–24 of 51 │$/m);
+    assert.deepEqual(runLinks.mock.calls, []);
     assert.match(
       first,
       partial
@@ -378,25 +461,44 @@ test.each([
     );
     assert.equal([...first.matchAll(/Partial results/g)].length, Number(partial));
     const [, title, session, following] = panel.render(78);
-    const graphite = theme.getBgAnsi('toolPendingBg');
-    assert.ok(!title.includes(graphite));
-    assert.ok(session.includes(graphite));
-    assert.ok(following.includes(graphite));
+    assert.ok(!title.includes(inlayBg));
+    assert.ok(session.includes(inlayBg));
+    assert.ok(following.includes(inlayBg));
     if (partial) assert.ok(following.includes(theme.fg('warning', 'Partial results')));
     assert.equal(first.split('\n').length, height - 2);
+    assert.match(first, /^│ {2}Esc close · ↑↓ scroll · PgUp\/PgDn +1–24 of 51 {2}│$/m);
     assert.deepEqual(visibleRuns(first), shortIds(rows.slice(0, 24)));
+    const checkPage = (from, to) => {
+      const view = h.view();
+      assert.deepEqual(visibleRuns(view), shortIds(rows.slice(from - 1, to)));
+      assert.match(view, new RegExp(`${from}–${to} of 51 {2}│$`, 'm'));
+    };
     panel.handleInput('\x1b[6~'); // PageDown advances by 24 runs, not panel height.
-    assert.deepEqual(visibleRuns(h.view()), shortIds(rows.slice(24, 48)));
+    checkPage(25, 48);
     panel.handleInput('\x1b[6~');
-    assert.deepEqual(visibleRuns(h.view()), shortIds(rows.slice(-24)));
+    checkPage(28, 51);
     panel.handleInput('\x1b[5~'); // PageUp uses the same run budget from the clamped offset.
-    assert.deepEqual(visibleRuns(h.view()), shortIds(rows.slice(3, 27)));
+    checkPage(4, 27);
     ui.terminal.rows = 80;
-    assert.deepEqual(visibleRuns(h.view()), shortIds(rows.slice(3, 27)));
+    checkPage(4, 27);
     panel.handleInput('\x1b[5~');
-    assert.deepEqual(visibleRuns(h.view()), shortIds(rows.slice(0, 24)));
+    checkPage(1, 24);
     if (partial) {
-      assert.match(h.view(12), /^Pi process …\nCurrent ses…\nPartial\nresults\n 51 finished\n/);
+      const cramped = h.view(12);
+      assert.match(cramped, /^Pi process …\nCurrent ses…\nPartial\nresults\n 51 finished\n/);
+      assert.match(cramped, /Esc · ↑↓$/);
+      assert.doesNotMatch(cramped, runRange);
+
+      ui.terminal.rows = 5;
+      const headerOnly = h.view();
+      assert.deepEqual(visibleRuns(headerOnly), []);
+      assert.match(headerOnly, /Esc close · ↑↓ scroll · PgUp\/PgDn$/);
+      assert.doesNotMatch(headerOnly, runRange);
+      panel.handleInput('\x1b[6~');
+      const warningAndRun = h.view();
+      assert.match(warningAndRun, /Partial results/);
+      assert.deepEqual(visibleRuns(warningAndRun), shortIds(rows.slice(0, 1)));
+      assert.match(warningAndRun, /1–1 of 51$/);
     }
     panel.handleInput('\x1b');
     await open;
@@ -454,7 +556,7 @@ test('compact dimensions keep old keys, wrapped counts and the last run reachabl
     const [row, footer] = view.split('\n');
     assert.match(footer, /Esc.*↑↓/);
     if (/Current session|\b1 (running|failed|finished|unknown)/.test(row)) {
-      assert.ok(panel.render(32)[0].includes(theme.getBgAnsi('toolPendingBg')));
+      assert.ok(panel.render(32)[0].includes(inlayBg));
     }
     visited.push(row.trim());
     panel.handleInput('\x1b[B');
@@ -527,7 +629,7 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   );
   assert.match(
     h.view(),
-    /\n│ +✓  Director +aaaaaaaa +│\n│ +◷ {4}↳ Implementer +bbbbbbbb +detached +│\n│ +✕ {6}↳ Reviewer +cccccccc +exit 31 +│\n│ +✓  anon +eeeeeeee +│/,
+    /\n│ +✓  Director +aaaaaaaa prompt  stdout  stderr +│\n│ +◷ {4}↳ Implementer +bbbbbbbb prompt  stdout  stderr detached +│\n│ +✕ {6}↳ Reviewer +cccccccc prompt  stdout  stderr exit 31 +│\n│ +✓  anon +eeeeeeee prompt  stdout  stderr +│/,
   );
   const [, , , , finished, running, failed] = panel.render(78);
   assert.ok(finished.includes(theme.fg('success', '✓')));
@@ -550,7 +652,7 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   h.host.ui.terminal.rows = 4;
   h.view();
   for (let i = 0; i < 25; i++) panel.handleInput('\x1b[6~'); // PageDown
-  assert.match(h.view(), /^ +\? +↳ 長+… +ddd00014$/m);
+  assert.match(h.view(), /^ +\? +↳ 長+… +ddd00014 prompt  stdout  stderr$/m);
   h.host.ui.terminal.rows = 28;
   const resized = h.view().split('\n');
   assert.equal(resized.length, 26);
@@ -610,7 +712,7 @@ test('incomplete discovery is distinct from unknown run status', async () => {
   assert.match(h.view(), /Pi process ledger +│\n│ +Current session +│\n│ +Partial results +│/);
   assert.doesNotMatch(h.view(), /No tracked launches|Unknown|Reading runs|Run ID/);
   await advance();
-  assert.match(h.view(), /\?  Director +aaaaaaaa +│/);
+  assert.match(h.view(), /\?  Director +aaaaaaaa prompt  stdout  stderr +│/);
   assert.ok(h.host.panel.render(78).some((line) => line.includes(theme.fg('toolOutput', '?'))));
   assert.doesNotMatch(h.view(), /Partial results|No tracked launches/);
   h.host.panel.handleInput('\x1b');

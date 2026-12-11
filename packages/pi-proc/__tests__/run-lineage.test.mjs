@@ -26,17 +26,19 @@ import {
   createAgentSessionRuntime,
   createAgentSessionServices,
 } from '@earendil-works/pi-coding-agent';
+import { getOsc8LinkAtColumn, visibleWidth } from '@earendil-works/pi-tui';
 import { expect, test, vi } from 'vitest';
 
 const exec = promisify(execFile);
 const pi = pathToFileURL(findPackageJSON('@earendil-works/pi-coding-agent', import.meta.url));
+const { theme } = await import(new URL('./dist/modes/interactive/theme/theme.js', pi));
 const extensionPaths = ['../extensions/proc/index.ts', './run-lineage-fixture.mjs'].map((path) =>
   fileURLToPath(new URL(path, import.meta.url)),
 );
 
 function lineageFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pi-proc-lineage-')));
-  const profile = join(root, 'profile');
+  const profile = join(root, 'profile #');
   const runs = join(profile, 'pi-proc', 'runs');
   const cwd = join(root, 'checkout');
   const binary = join(root, 'pi');
@@ -294,6 +296,7 @@ async function startRunsTui({ cwd, profile }, sessionManager = SessionManager.cr
       output = '';
     },
     output: plainOutput,
+    rawOutput: () => output,
     see: async (pattern) => {
       await expect.poll(plainOutput, { timeout: 8000 }).toMatch(pattern);
     },
@@ -330,8 +333,39 @@ const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefi
 const short = (run) => run.runId.slice(0, 8);
 const rootRow = (run, glyph = '[◷✓]') => `^.│ +${glyph}( +)anon +${short(run)} +`;
 const scopeCount = (count) => new RegExp(`^.│ +Current session +${count} +│.$`, 'm');
+const fileLabels = 'prompt  stdout  stderr';
 
-test('real /proc ls isolates conversations and follows a detached grandchild after reopen', async () => {
+function assertRunLinks(output, run, file) {
+  const row = output.split('\n').findLast((line) => {
+    const plain = stripVTControlCharacters(line);
+    return plain.includes('│') && plain.includes(`${short(run)} `) && plain.includes(fileLabels);
+  });
+  assert.ok(row, `Missing linked ledger row for ${run.runId}`);
+  const osc =
+    /\x1b\]8;;([^\x07\x1b]+)(?:\x07|\x1b\\)\x1b\[4m(prompt|stdout|stderr)\x1b\[24m\x1b\]8;;(?:\x07|\x1b\\)/g;
+  const expected = [
+    ['prompt', 'prompt.txt'],
+    ['stdout', 'stdout.log'],
+    ['stderr', 'stderr.log'],
+  ].map(([label, name]) => [label, pathToFileURL(file(run, name)).href]);
+  const matches = [...row.matchAll(osc)];
+  assert.deepEqual(
+    matches.map(([, url, label]) => [label, url]),
+    expected,
+  );
+  assert.ok(row.includes(theme.fg('muted', matches.map(([link]) => link).join('  '))));
+  const plain = stripVTControlCharacters(row);
+  const filesStart = plain.indexOf(fileLabels);
+  for (const [label, url] of expected) {
+    assert.match(url, /\/profile%20%23\//);
+    const start = visibleWidth(plain.slice(0, plain.indexOf(label, filesStart)));
+    for (let i = 0; i < label.length; i++) assert.equal(getOsc8LinkAtColumn(row, start + i), url);
+    assert.equal(getOsc8LinkAtColumn(row, start - 1), undefined);
+    assert.equal(getOsc8LinkAtColumn(row, start + label.length), undefined);
+  }
+}
+
+test('real /proc ls and ps link tracked runs and ls follows a detached grandchild after reopen', async () => {
   const fixture = lineageFixture();
   const { cwd, profile, env, file, records, release, cleanup } = fixture;
   const store = join(profile, 'pi-proc');
@@ -344,7 +378,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
   const heading = /^.│ +Pi process ledger +│.$/m;
   const empty = /No tracked launches for this conversation/;
   let ui;
-  const checkPanel = async (...patterns) => {
+  const checkPanel = async (command, ...patterns) => {
     const conversation = ui.conversation();
     const before = storeSnapshot(store);
     ui.clearOutput();
@@ -375,7 +409,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.ok(sessionFile && existsSync(sessionFile));
     assert.equal(director.launcherSessionId, originalSessionId);
     const directorRow = rootRow(director);
-    const runningDirector = new RegExp(`${rootRow(director, '◷')}│.$`, 'm');
+    const runningDirector = new RegExp(`${rootRow(director, '◷')}${fileLabels} +│.$`, 'm');
     const originalSession = ui.conversation();
     const beforeOpen = storeSnapshot(store);
 
@@ -384,6 +418,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     await ui.see(heading);
     await ui.see(scopeCount('1 running'));
     await ui.see(runningDirector);
+    assertRunLinks(ui.rawOutput(), director, file);
     assert.deepEqual(storeSnapshot(store), beforeOpen);
 
     release('start-runs-worker');
@@ -396,8 +431,11 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.equal(grandchild.launcherSessionId, worker.sessionId);
     assert.notEqual(grandchild.launcherSessionId, originalSessionId);
     assert.equal(grandchild.mode, 'detached');
-    const workerRow = new RegExp(`^.│ +◷( +)↳ +anon +${short(worker)} +│.$`, 'm');
-    const grandchildRow = new RegExp(`^.│ +◷( +)↳ +anon +${short(grandchild)} +detached +│.$`, 'm');
+    const workerRow = new RegExp(`^.│ +◷( +)↳ +anon +${short(worker)} +${fileLabels} +│.$`, 'm');
+    const grandchildRow = new RegExp(
+      `^.│ +◷( +)↳ +anon +${short(grandchild)} +${fileLabels} +detached +│.$`,
+      'm',
+    );
     // Ignore earlier terminal updates that may have shown only the director or worker.
     const [, rows] = ui.output().split(threeRunning);
     const directorMatch = rows.match(runningDirector);
@@ -428,7 +466,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     ui = await startRunsTui(fixture);
     const otherSessionId = ui.session.sessionManager.getSessionId();
     assert.notEqual(otherSessionId, originalSessionId);
-    assert.doesNotMatch(await checkPanel(empty), new RegExp(directorRow, 'm'));
+    assert.doesNotMatch(await checkPanel(command, empty), new RegExp(directorRow, 'm'));
     await ui.session.prompt('lineage runs other');
     const other = records()['runs leaf'];
     assert.ok(other, 'The second conversation must also launch a run');
@@ -436,7 +474,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.equal(other.parentRunId, null);
     const otherRow = rootRow(other);
     assert.doesNotMatch(
-      await checkPanel(scopeCount('1 finished'), new RegExp(rootRow(other, '✓'), 'm')),
+      await checkPanel(command, scopeCount('1 finished'), new RegExp(rootRow(other, '✓'), 'm')),
       new RegExp(directorRow, 'm'),
     );
     await ui.stop();
@@ -447,20 +485,31 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.equal(ui.session.sessionManager.getSessionFile(), sessionFile);
     const reopenedSession = ui.conversation();
     const beforeReopen = storeSnapshot(store);
+    const directorHistory = new RegExp(`${rootRow(director, '✓')}\\d+:\\d{2} +${fileLabels}`, 'm');
+    const detachedRow = (mark) =>
+      new RegExp(
+        `^.│ +${mark} +↳ +anon +${short(grandchild)} +- +${fileLabels} +detached +│.$`,
+        'm',
+      );
+    const counts = scopeCount('1 running · 2 finished');
+    await checkPanel('/proc ps', counts, directorHistory, finishedWorker, detachedRow('◷'));
+    for (const run of [director, worker, grandchild]) assertRunLinks(ui.rawOutput(), run, file);
+
     ui.clearOutput();
     const reopened = ui.session.prompt(command);
     await ui.see(heading);
-    await ui.see(scopeCount('1 running · 2 finished'));
-    await ui.see(new RegExp(`${rootRow(director, '✓')}\\d+:\\d{2} +│.$`, 'm'));
+    await ui.see(counts);
+    await ui.see(directorHistory);
     await ui.see(finishedWorker);
-    await ui.see(new RegExp(`^.│ +◷ +↳ +anon +${short(grandchild)} +- +detached +│.$`, 'm'));
+    await ui.see(detachedRow('◷'));
     assert.doesNotMatch(ui.output(), new RegExp(otherRow, 'm'));
     assert.deepEqual(storeSnapshot(store), beforeReopen);
 
     ui.clearOutput();
     release('finish-runs-grandchild');
     await ui.see(scopeCount('3 finished'));
-    await ui.see(new RegExp(`^.│ +✓ +↳ +anon +${short(grandchild)} +- +detached +│.$`, 'm'));
+    await ui.see(detachedRow('✓'));
+    assertRunLinks(ui.rawOutput(), grandchild, file);
     assert.equal(exitOf(file(grandchild, 'exit')), '0');
     assert.deepEqual(records()['runs grandchild'], grandchild);
     const afterExit = storeSnapshot(store);
@@ -484,7 +533,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
       ),
       'The fork contains the original launch receipt',
     );
-    assert.doesNotMatch(await checkPanel(empty), new RegExp(directorRow, 'm'));
+    assert.doesNotMatch(await checkPanel(command, empty), new RegExp(directorRow, 'm'));
   } finally {
     try {
       release('release-all-gates');

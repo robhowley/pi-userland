@@ -3,6 +3,7 @@ import { stripVTControlCharacters } from 'node:util';
 import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
 import {
   matchesKey,
+  rgbColor,
   type Terminal,
   truncateToWidth,
   visibleWidth,
@@ -24,6 +25,9 @@ const idWidth = 8;
 const markWidth = Math.max(...Object.values(statuses).map(({ mark }) => visibleWidth(mark)));
 const agentHeading = 'Agent';
 const durationHeading = 'Duration';
+const runLinksWidth = visibleWidth('prompt  stdout  stderr');
+const darkInlay = rgbColor(25, 40, 64);
+const lightInlay = rgbColor(229, 233, 240); // Nord Snow Storm
 
 function singleLine(text: string): string {
   return stripVTControlCharacters(text)
@@ -38,6 +42,12 @@ function fit(text: string, width: number, ellipsis = '…'): string {
 
 function pad(text: string, width: number): string {
   return text + ' '.repeat(width - visibleWidth(text));
+}
+
+function center(text: string, width: number): string {
+  const spare = width - visibleWidth(text);
+  const left = Math.floor(spare / 2);
+  return ' '.repeat(left) + text + ' '.repeat(spare - left);
 }
 
 function runName(run: RunTree['rows'][number]): string {
@@ -62,18 +72,20 @@ function runColumns(width: number, widths: { agent: number; duration: number; de
   const afterMark = width - markWidth;
   const markGap = afterMark >= 12 ? '  ' : afterMark >= 3 ? ' ' : '';
   const cols = afterMark - markGap.length;
-  const gap = cols >= 52 ? '   ' : ' ';
-  const id = cols >= idWidth + gap.length + 3 ? idWidth : Math.min(4, cols);
   const preferredAgent = Math.max(widths.agent, visibleWidth(agentHeading));
-  const nameRoom = cols - id - gap.length;
-  // Keep room for names and ancestry before adding duration or optional details.
-  const minAgent = Math.min(preferredAgent, 20);
+  // Reserve the whole link group alongside a full ID and room for the agent.
+  const links = cols >= idWidth + Math.min(preferredAgent, 20) + runLinksWidth + 2;
+  const gap = !links && cols >= 52 ? '   ' : ' ';
+  const id = cols >= idWidth + gap.length + 3 ? idWidth : Math.min(4, cols);
+  const nameRoom = cols - id - gap.length - (links ? gap.length + runLinksWidth : 0);
+  // In the linked layout, shorten names first but keep room for the ancestry arrow.
+  const minAgent = Math.min(preferredAgent, links ? 4 : 20);
   const duration = nameRoom - gap.length - widths.duration >= minAgent ? widths.duration : 0;
   let agentRoom = nameRoom - (duration ? gap.length + duration : 0);
   const detailSpace = widths.details ? gap.length + widths.details : 0;
   if (agentRoom - detailSpace >= minAgent) agentRoom -= detailSpace;
   const agent = Math.max(0, Math.min(preferredAgent, agentRoom));
-  return { width, markGap, gap, agent, id, duration };
+  return { width, markGap, gap, agent, id, duration, links };
 }
 
 function renderColumns(
@@ -88,7 +100,7 @@ function renderColumns(
     markGap +
     (agent ? pad(name, agent) + gap : '') +
     pad(runId, id) +
-    (duration ? gap + pad(elapsed, duration) : '')
+    (duration ? gap + center(elapsed, duration) : '')
   );
 }
 
@@ -96,6 +108,7 @@ function renderRun(
   run: RunTree['rows'][number],
   theme: Theme,
   columns: ReturnType<typeof runColumns>,
+  runLinks: (runId: string) => string,
 ): string {
   const { mark, color } = statuses[run.status];
   // Match the wait card's blue clock. Reset only the foreground inside the card.
@@ -112,13 +125,14 @@ function renderRun(
   const shownName = nameWidth > 0 ? fit(name, nameWidth) : '';
   const id = fit(singleLine(run.runId).slice(0, idWidth), columns.id, '');
   const elapsed = run.durationMs === undefined ? '-' : formatDuration(run.durationMs);
-  const line = renderColumns(
+  let line = renderColumns(
     columns,
     indicator,
     theme.fg('muted', indent) + theme.fg('text', shownName),
     theme.fg('muted', id),
     theme.fg('toolOutput', elapsed),
   );
+  if (columns.links) line += columns.gap + theme.fg('muted', runLinks(run.runId));
   const details = runDetails(run);
   const suffix = columns.gap + details;
   return details && visibleWidth(line + suffix) <= columns.width
@@ -129,6 +143,7 @@ function renderRun(
 export function registerRunsCommand(
   pi: ExtensionAPI,
   readTree: (launcherSessionId: string) => Promise<RunTree>,
+  runLinks: (runId: string) => string,
 ) {
   let closePanel: (() => void) | undefined;
   let reading: Promise<RunTree> | undefined;
@@ -330,7 +345,7 @@ export function registerRunsCommand(
                     columns,
                     '',
                     agentHeading,
-                    'Run ID',
+                    center('Run ID', columns.id),
                     durationHeading,
                   );
                   cardHeader.push(theme.fg('dim', headings));
@@ -350,8 +365,9 @@ export function registerRunsCommand(
                   Number(bottomGap);
                 const edge = framed ? theme.fg('border', '│') : roomForFrame ? ' ' : '';
                 const line = (content: string) => edge + inset + pad(content, cols) + inset + edge;
+                const bg = theme.appearance === 'light' ? lightInlay : darkInlay;
                 const card = (content: string) =>
-                  line(theme.bg('toolPendingBg', cardInset + pad(content, cardCols) + cardInset));
+                  line(theme.style(cardInset + pad(content, cardCols) + cardInset, { bg }));
                 const header = [
                   line(theme.style(fit(title, cols), { fg: 'accent', bold: true })),
                   ...cardHeader.map(card),
@@ -367,11 +383,12 @@ export function registerRunsCommand(
                 pageSize = capRuns
                   ? Math.min(space, Math.max(0, header.length - offset) + maxVisibleRuns)
                   : space;
-                for (let i = offset; i < Math.min(total, offset + pageSize); i++) {
+                const pageEnd = Math.min(total, offset + pageSize);
+                for (let i = offset; i < pageEnd; i++) {
                   const index = i - header.length;
                   const row = rows[index];
                   if (index < 0) lines.push(header[i]!);
-                  else if (row) lines.push(card(renderRun(row, theme, columns)));
+                  else if (row) lines.push(card(renderRun(row, theme, columns, runLinks)));
                   else
                     lines.push(
                       card(theme.fg(partialInBody ? 'warning' : 'muted', messages[index]!)),
@@ -383,8 +400,20 @@ export function registerRunsCommand(
                   const hints = lastOffset
                     ? ['Esc close · ↑↓ scroll · PgUp/PgDn', 'Esc · ↑↓ · PgUp/PgDn', 'Esc · ↑↓']
                     : ['Esc close'];
-                  const help = hints.find((hint) => visibleWidth(hint) <= cols) ?? 'Esc';
-                  lines.push(line(theme.fg('dim', help)));
+                  const firstRun = Math.max(0, offset - header.length);
+                  const afterLastRun = Math.min(rows.length, pageEnd - header.length);
+                  const range =
+                    lastOffset && firstRun < afterLastRun
+                      ? `${firstRun + 1}–${afterLastRun} of ${rows.length}`
+                      : '';
+                  const helpSpace = cols - visibleWidth(range);
+                  const helpWithRange = range
+                    ? hints.find((hint) => visibleWidth(hint) + 2 <= helpSpace)
+                    : undefined;
+                  const footer = helpWithRange
+                    ? pad(helpWithRange, helpSpace) + range
+                    : (hints.find((hint) => visibleWidth(hint) <= cols) ?? 'Esc');
+                  lines.push(line(theme.fg('dim', footer)));
                 }
                 if (!framed) return lines;
                 const rule = '─'.repeat(width - 2);
