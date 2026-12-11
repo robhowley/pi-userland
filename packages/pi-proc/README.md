@@ -14,7 +14,7 @@ Run Pi. Resume Pi. Wait for Pi. Stop Pi. Fan-out? Review loops? Write a skill. P
 pi install npm:@robhowley/pi-proc
 ```
 
-_Requirements_: `pi` must be configured and on PATH. Use Node.js 22.22.3 or newer on the 22.x line, or 24.15.0 or newer. Official Node.js binaries at those minimum versions include SQLite 3.51.3. Other builds must also include SQLite 3.51.3 or later.
+_Requirements_: `pi` must be configured and on PATH. Node.js >= 22.22.3 for 22.x or >= 24.15.0. SQLite >= 3.51.3.
 
 ## Async in action
 
@@ -124,12 +124,6 @@ Review the implementation. Report concrete defects.
 ```
 
 Frontmatter sets defaults; the body appends system instructions. Explicit parameters and CLI arguments override frontmatter defaults.
-
-## Storage and upgrades
-
-No storage changes are needed when upgrading. Keep the same `PI_PROC_HOME` (or leave it unset). The first run creates the SQLite store in a new `ledger/` directory under that root. The old top-level `runs/`, `locks/`, and `admission.sqlite` are ignored and left untouched. Old run IDs and history are not imported. The tool's input and output schemas are unchanged.
-
-Old and new clients can launch fresh Pi sessions side by side, but they cannot coordinate resuming the same live Pi session. Wait for that session's old worker to finish before resuming it with the new version.
 
 ## Under the hood
 
