@@ -19,13 +19,15 @@ import {
   type MergeReadyExecResult,
 } from './git.js';
 import { BADGE_ICON_BY_ID } from './badge-icon.js';
+import { verifyGitHubStackRoute } from './github-stack-route.js';
 import { getMergeReadyStatus, type MergeReadyStatusReader } from './merge-ready.js';
-import { selectMergeReadyBadgeId } from './status.js';
+import { deriveMergeReadySummary, selectMergeReadyBadgeId } from './status.js';
 import type { MergeReadyBadgeId, MergeReadyOpenItemId, MergeReadyStatus } from './types.js';
 
 export const MERGE_READY_STATUS_BAR_KEY = 'merge-ready';
 export const MERGE_READY_STATUS_BAR_TIMEOUT_MS = 8_000;
 export const MERGE_READY_STATUS_BAR_TTL_MS = 60_000;
+const GITHUB_STACK_ROUTE_TIMEOUT_MS = 1_500;
 
 export type MergeReadyStatusBarEventName =
   | 'session_start'
@@ -97,6 +99,9 @@ type MergeReadyStatusBarCacheEntry = {
   cwd: string;
   text: string;
   branchIdentity: string | null;
+  gitHubStackRoute?: true;
+  ownerSeq: number;
+  branchProbe?: { ownerSeq: number; stackRouteExpiresAtMs?: number };
   refreshedAtMs: number;
   ttlMs: number;
 };
@@ -369,11 +374,25 @@ export function getMergeReadyStatusBarLabel(badgeId: MergeReadyBadgeId): string 
 }
 
 export function renderMergeReadyStatusBar(status: MergeReadyStatus, owner?: object): string {
-  const runtime = getMergeReadyStatusBarRuntime(owner);
+  return renderStatusBar(status, getMergeReadyStatusBarRuntime(owner));
+}
+
+function renderStatusBar(
+  status: MergeReadyStatus,
+  runtime: MergeReadyStatusBarRuntime,
+  gitHubStackRoute = false,
+): string {
   const badgeId = selectMergeReadyBadgeId(status);
-  const specialCase = renderStatusBarSpecialCase(status, badgeId);
+  let stackCaption = status.pr?.mergeRoute === 'stack' ? status.summary : undefined;
+  if (gitHubStackRoute && badgeId === 'ready' && status.pr) {
+    stackCaption = deriveMergeReadySummary({
+      pr: { ...status.pr, mergeRoute: 'stack' },
+      openItems: status.openItems,
+    });
+  }
+  const specialCase = renderStatusBarSpecialCase(status, badgeId, stackCaption);
   const icon = specialCase?.icon ?? BADGE_ICON_BY_ID[badgeId];
-  const caption = specialCase?.caption ?? renderStatusBarText(status, badgeId);
+  const caption = specialCase?.caption ?? renderStatusBarText(status, badgeId, stackCaption);
   const prPrefix = status.pr ? `#${String(status.pr.number)} ` : '';
 
   const auto =
@@ -385,6 +404,7 @@ export function renderMergeReadyStatusBar(status: MergeReadyStatus, owner?: obje
 function renderStatusBarSpecialCase(
   status: MergeReadyStatus,
   badgeId: MergeReadyBadgeId,
+  stackCaption: string | undefined,
 ): { icon: string; caption: string } | null {
   if (badgeId === 'unresolved_conversations') {
     return {
@@ -398,17 +418,20 @@ function renderStatusBarSpecialCase(
     status.signals.unresolvedConversations &&
     status.signals.unresolvedConversationRequirement === 'optional'
   ) {
-    const caption = status.pr?.mergeRoute === 'stack' ? status.summary : 'Mergeable';
     return {
       icon: BADGE_ICON_BY_ID.ready,
-      caption: `${caption} · 💬 ${formatOptionalUnresolvedConversationText(status)}`,
+      caption: `${stackCaption ?? 'Mergeable'} · 💬 ${formatOptionalUnresolvedConversationText(status)}`,
     };
   }
 
   return null;
 }
 
-function renderStatusBarText(status: MergeReadyStatus, badgeId: MergeReadyBadgeId): string {
+function renderStatusBarText(
+  status: MergeReadyStatus,
+  badgeId: MergeReadyBadgeId,
+  stackCaption: string | undefined,
+): string {
   const topOpenItemId = status.openItems[0]?.id;
   if (topOpenItemId) {
     return (
@@ -417,7 +440,7 @@ function renderStatusBarText(status: MergeReadyStatus, badgeId: MergeReadyBadgeI
     );
   }
 
-  if (badgeId === 'ready' && status.pr?.mergeRoute === 'stack') return status.summary;
+  if (badgeId === 'ready' && stackCaption !== undefined) return stackCaption;
   return getMergeReadyStatusBarLabel(badgeId);
 }
 
@@ -476,7 +499,7 @@ function repaintMergeReadyStatusBar(runtime: MergeReadyStatusBarRuntime): void {
   const text =
     runtime.unknown || !status
       ? renderMergeReadyUnknownStatus(runtime)
-      : renderMergeReadyStatusBar(status, runtime.owner);
+      : renderStatusBar(status, runtime, runtime.cache?.gitHubStackRoute);
   if (runtime.cache) runtime.cache.text = text;
   renderMergeReadyStatusBarKey(createMergeReadyStatusBarContext(ctx), text);
   runtime.cmuxPublisher?.enqueue(
@@ -509,6 +532,7 @@ function applyMergeReadyStatusBarText(
     cwd: options.ctx.cwd,
     text: options.text,
     branchIdentity: options.branchIdentity,
+    ownerSeq: runtime.ownerSeq,
     refreshedAtMs,
     ttlMs: options.ttlMs,
   };
@@ -531,24 +555,46 @@ async function refreshMergeReadyStatusBarInternal(
 ): Promise<MergeReadyStatusBarRefreshResult | null> {
   const nowMs = resolveNowMs(options.now);
   const timeout = options.timeout ?? MERGE_READY_STATUS_BAR_TIMEOUT_MS;
-  const cachedEntry = await getReusableMergeReadyStatusBarCacheEntry(runtime, {
-    exec: options.exec,
-    cwd: options.ctx.cwd,
-    force: options.force,
-    nowMs,
-    timeout,
-  });
-
-  if (cachedEntry) {
-    if (!isMergeReadyStatusBarOwnershipCurrent(runtime, options.ownership)) {
-      return null;
-    }
-
-    renderMergeReadyStatusBarKey(options.ctx, cachedEntry.text);
-    return {
-      text: cachedEntry.text,
-      cached: true,
+  const cachedEntry = runtime.cache;
+  if (
+    !options.force &&
+    cachedEntry &&
+    cachedEntry.cwd === options.ctx.cwd &&
+    cachedEntry.branchIdentity !== null &&
+    nowMs - cachedEntry.refreshedAtMs < cachedEntry.ttlMs
+  ) {
+    const branchProbe: NonNullable<MergeReadyStatusBarCacheEntry['branchProbe']> = {
+      ownerSeq: runtime.ownerSeq,
     };
+    cachedEntry.branchProbe = branchProbe;
+    const currentBranch = await probeCurrentBranchIdentity({
+      exec: options.exec,
+      cwd: options.ctx.cwd,
+      timeout,
+    });
+    if (cachedEntry.branchProbe === branchProbe) delete cachedEntry.branchProbe;
+
+    if (currentBranch === cachedEntry.branchIdentity) {
+      if (
+        !isMergeReadyStatusBarOwnershipCurrent(runtime, options.ownership) ||
+        runtime.cache !== cachedEntry
+      ) {
+        return null;
+      }
+
+      // Only a confirmed hit transfers the same baseline to the new owner.
+      cachedEntry.ownerSeq = runtime.ownerSeq;
+      if (
+        branchProbe.stackRouteExpiresAtMs !== undefined &&
+        Date.now() < branchProbe.stackRouteExpiresAtMs
+      ) {
+        cachedEntry.gitHubStackRoute = true;
+        repaintMergeReadyStatusBar(runtime);
+      } else {
+        renderMergeReadyStatusBarKey(options.ctx, cachedEntry.text);
+      }
+      return { text: cachedEntry.text, cached: true };
+    }
   }
 
   const runtimeSettings =
@@ -562,6 +608,7 @@ async function refreshMergeReadyStatusBarInternal(
       : null;
   const ttlMs = options.ttlMs ?? runtimeSettings!.ttlMs;
   const diagnosticsEnabled = options.diagnosticsEnabled ?? runtimeSettings!.diagnosticsEnabled;
+  const deadline = Date.now() + timeout;
   const entry = await loadMergeReadyStatusBarEntry({
     exec: options.exec,
     getStatus: options.getStatus ?? runtime.getStatus,
@@ -599,6 +646,26 @@ async function refreshMergeReadyStatusBarInternal(
         }
       : undefined;
   if (observation) runtime.auto?.observe(options.ctx, observation);
+
+  // Baseline publication and Auto never wait for the optional route lookup.
+  const cache = runtime.cache;
+  if (cache && observation?.isCurrent()) {
+    const startedAt = Date.now();
+    const timeout = Math.min(GITHUB_STACK_ROUTE_TIMEOUT_MS, deadline - startedAt);
+    void verifyGitHubStackRoute(observation.status, options.exec, timeout)
+      .then((verified) => {
+        const expiresAtMs = startedAt + timeout;
+        if (!verified || Date.now() >= expiresAtMs || runtime.cache !== cache) return;
+        if (cache.ownerSeq === runtime.ownerSeq) {
+          cache.gitHubStackRoute = true;
+          repaintMergeReadyStatusBar(runtime);
+        } else if (cache.branchProbe?.ownerSeq === runtime.ownerSeq) {
+          // The branch check can still reject this exact cache entry. Don't paint yet.
+          cache.branchProbe.stackRouteExpiresAtMs = expiresAtMs;
+        }
+      })
+      .catch(() => {});
+  }
 
   return {
     text,
@@ -654,37 +721,6 @@ async function loadMergeReadyStatusBarEntry(options: {
       observation: isMergeReadyStatusBarAbortError(error) ? null : { kind: 'unknown' },
     };
   }
-}
-
-async function getReusableMergeReadyStatusBarCacheEntry(
-  runtime: MergeReadyStatusBarRuntime,
-  options: {
-    exec: MergeReadyExec;
-    cwd: string;
-    force: boolean | undefined;
-    nowMs: number;
-    timeout: number;
-  },
-): Promise<MergeReadyStatusBarCacheEntry | null> {
-  const cachedEntry = runtime.cache;
-
-  if (
-    options.force ||
-    !cachedEntry ||
-    cachedEntry.cwd !== options.cwd ||
-    cachedEntry.branchIdentity === null ||
-    options.nowMs - cachedEntry.refreshedAtMs >= cachedEntry.ttlMs
-  ) {
-    return null;
-  }
-
-  const currentBranchIdentity = await probeCurrentBranchIdentity({
-    exec: options.exec,
-    cwd: options.cwd,
-    timeout: options.timeout,
-  });
-
-  return currentBranchIdentity === cachedEntry.branchIdentity ? cachedEntry : null;
 }
 
 function resolveAmbientBranchIdentity(status: MergeReadyStatus): string | null {

@@ -31,6 +31,39 @@ import {
   type ExpectedExecCall,
 } from './test-fixtures.js';
 
+function createUnavailableStackRouteCall(cwd = '/repo', number = 42): ExpectedExecCall {
+  return {
+    command: 'gh',
+    args: [
+      'api',
+      'graphql',
+      '--hostname',
+      'github.com',
+      '-f',
+      expect.stringMatching(/^query=query StackRoute\(/),
+      '-f',
+      'owner=robhowley',
+      '-f',
+      'name=pi-userland',
+      '-F',
+      `number=${number}`,
+    ],
+    cwd,
+    timeout: 1_500,
+    result: { stdout: '{"data":{"repository":null}}' },
+  };
+}
+
+function createReadyFooterRead(cwd = '/repo'): ExpectedExecCall[] {
+  const options = { cwd, timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS };
+  return [
+    ...createGitDiscoveryCalls(options),
+    createPullRequestViewSuccessCall(buildPullRequestPayload(), options),
+    createConversationsSuccessCall(buildConversationsPayload(), options),
+    createUnavailableStackRouteCall(cwd),
+  ];
+}
+
 function createMockAPI(expectedCalls: ExpectedExecCall[] = []): {
   api: MergeReadyStatusBarAPI;
   assertDone: () => void;
@@ -226,21 +259,7 @@ describe('merge-ready status bar', () => {
   });
 
   it('renders a terse ready status on session start', async () => {
-    const { api, assertDone, getHandler } = createMockAPI([
-      ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-      createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-        timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-      }),
-      createConversationsSuccessCall(
-        buildConversationsPayload({
-          reviewThreads: {
-            nodes: [{ isResolved: true }],
-            pageInfo: { hasNextPage: false },
-          },
-        }),
-        { timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS },
-      ),
-    ]);
+    const { api, assertDone, getHandler } = createMockAPI(createReadyFooterRead());
     const ctx = createStatusContext();
 
     registerMergeReadyStatusBar(api);
@@ -606,18 +625,7 @@ describe('merge-ready status bar', () => {
           cwd: sandbox.cwd,
           timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
         }),
-        ...createGitDiscoveryCalls({
-          cwd: sandbox.cwd,
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-          cwd: sandbox.cwd,
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        createConversationsSuccessCall(buildConversationsPayload(), {
-          cwd: sandbox.cwd,
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
+        ...createReadyFooterRead(sandbox.cwd),
       ]);
 
       syncMergeReadyStatusBar({
@@ -814,19 +822,7 @@ describe('merge-ready status bar', () => {
 
   it('skips boundary refresh within the TTL and reuses cached text', async () => {
     const { api, assertDone } = createMockAPI([
-      ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-      createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-        timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-      }),
-      createConversationsSuccessCall(
-        buildConversationsPayload({
-          reviewThreads: {
-            nodes: [{ isResolved: true }],
-            pageInfo: { hasNextPage: false },
-          },
-        }),
-        { timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS },
-      ),
+      ...createReadyFooterRead(),
       createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
     ]);
     const ctx = createStatusContext();
@@ -850,19 +846,7 @@ describe('merge-ready status bar', () => {
 
   it('misses the TTL cache after a branch switch in the same checkout', async () => {
     const { api, assertDone } = createMockAPI([
-      ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-      createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-        timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-      }),
-      createConversationsSuccessCall(
-        buildConversationsPayload({
-          reviewThreads: {
-            nodes: [{ isResolved: true }],
-            pageInfo: { hasNextPage: false },
-          },
-        }),
-        { timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS },
-      ),
+      ...createReadyFooterRead(),
       createCurrentBranchProbeCall({
         timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
         branch: 'feat/status-bar-identity',
@@ -894,6 +878,7 @@ describe('merge-ready status bar', () => {
           pullRequestNumber: 64,
         },
       ),
+      createUnavailableStackRouteCall('/repo', 64),
     ]);
     const ctx = createStatusContext();
 
@@ -911,23 +896,20 @@ describe('merge-ready status bar', () => {
     assertDone();
     expect(first).toMatchObject({ text: '✅ #42 Ready', cached: false });
     expect(second).toMatchObject({ text: '✅ #64 Ready', cached: false });
+    const membershipCalls = vi.mocked(api.exec).mock.calls.filter(([, args]) =>
+      args.some((arg) => arg.startsWith('query=query StackRoute(')),
+    );
+    expect(membershipCalls).toEqual(
+      [42, 64].map((number) => {
+        const { command, args, cwd, timeout } = createUnavailableStackRouteCall('/repo', number);
+        return [command, args, { cwd, timeout }];
+      }),
+    );
   });
 
   it('does not treat an unknown current branch as a cache hit', async () => {
     const { api, assertDone } = createMockAPI([
-      ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-      createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-        timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-      }),
-      createConversationsSuccessCall(
-        buildConversationsPayload({
-          reviewThreads: {
-            nodes: [{ isResolved: true }],
-            pageInfo: { hasNextPage: false },
-          },
-        }),
-        { timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS },
-      ),
+      ...createReadyFooterRead(),
       createCurrentBranchProbeCall({
         timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
         branch: '',
@@ -960,34 +942,7 @@ describe('merge-ready status bar', () => {
   });
 
   it('bypasses the TTL when refresh is forced', async () => {
-    const calls = [
-      ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-      createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-        timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-      }),
-      createConversationsSuccessCall(
-        buildConversationsPayload({
-          reviewThreads: {
-            nodes: [{ isResolved: true }],
-            pageInfo: { hasNextPage: false },
-          },
-        }),
-        { timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS },
-      ),
-      ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-      createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-        timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-      }),
-      createConversationsSuccessCall(
-        buildConversationsPayload({
-          reviewThreads: {
-            nodes: [{ isResolved: true }],
-            pageInfo: { hasNextPage: false },
-          },
-        }),
-        { timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS },
-      ),
-    ];
+    const calls = [...createReadyFooterRead(), ...createReadyFooterRead()];
     const { api, assertDone } = createMockAPI(calls);
     const ctx = createStatusContext();
 
@@ -1025,28 +980,9 @@ describe('merge-ready status bar', () => {
       'invalidates stale timers across $reason session transitions',
       async ({ reason, shutdownBeforeRestart }) => {
         const runtime = createMockAPI([
-          ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-
-          ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
+          ...createReadyFooterRead(),
+          ...createReadyFooterRead(),
+          ...createReadyFooterRead(),
         ]);
         const firstCtx = createStatusContext();
         const secondCtx = createStatusContext();
@@ -1094,42 +1030,9 @@ describe('merge-ready status bar', () => {
 
         const ctx = createStatusContext({ cwd: sandbox.cwd });
         const refreshExec = createFakeExec([
-          ...createGitDiscoveryCalls({
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          ...createGitDiscoveryCalls({
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          ...createGitDiscoveryCalls({
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
+          ...createReadyFooterRead(sandbox.cwd),
+          ...createReadyFooterRead(sandbox.cwd),
+          ...createReadyFooterRead(sandbox.cwd),
         ]);
 
         await refreshMergeReadyStatusBar({
@@ -1167,24 +1070,10 @@ describe('merge-ready status bar', () => {
     it('cached repaints swap the latest ctx without extending the original TTL', async () => {
       const initialCtx = createStatusContext();
       const latestCtx = createStatusContext();
-      const initialRefresh = createFakeExec([
-        ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-        createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        createConversationsSuccessCall(buildConversationsPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-      ]);
+      const initialRefresh = createFakeExec(createReadyFooterRead());
       const latestRefresh = createFakeExec([
         createCurrentBranchProbeCall({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-        ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-        createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        createConversationsSuccessCall(buildConversationsPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
+        ...createReadyFooterRead(),
       ]);
 
       await refreshMergeReadyStatusBar({
@@ -1239,20 +1128,8 @@ describe('merge-ready status bar', () => {
         const ctx = createStatusContext({ theme });
         const setStatus = vi.mocked(ctx.ui!.setStatus);
         const refreshExec = createFakeExec([
-          ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
+          ...createReadyFooterRead(),
+          ...createReadyFooterRead(),
         ]);
 
         await refreshMergeReadyStatusBar({
@@ -1320,22 +1197,7 @@ describe('merge-ready status bar', () => {
           unresolvedConversationRequirement: 'optional',
         },
       });
-      const refreshExec = createFakeExec([
-        ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-        createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        createConversationsSuccessCall(buildConversationsPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-        createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        createConversationsSuccessCall(buildConversationsPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-      ]);
+      const refreshExec = createFakeExec([...createReadyFooterRead(), ...createReadyFooterRead()]);
 
       await refreshMergeReadyStatusBar({
         exec: refreshExec.exec,
@@ -1386,20 +1248,8 @@ describe('merge-ready status bar', () => {
       try {
         const ctx = createStatusContext();
         const refreshExec = createFakeExec([
-          ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
+          ...createReadyFooterRead(),
+          ...createReadyFooterRead(),
         ]);
 
         await refreshMergeReadyStatusBar({
@@ -1429,30 +1279,8 @@ describe('merge-ready status bar', () => {
 
         const ctx = createStatusContext({ cwd: sandbox.cwd });
         const refreshExec = createFakeExec([
-          ...createGitDiscoveryCalls({
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          ...createGitDiscoveryCalls({
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
+          ...createReadyFooterRead(sandbox.cwd),
+          ...createReadyFooterRead(sandbox.cwd),
         ]);
 
         await refreshMergeReadyStatusBar({
@@ -1508,20 +1336,7 @@ describe('merge-ready status bar', () => {
         });
 
         const ctx = createStatusContext({ cwd: sandbox.cwd });
-        const refreshExec = createFakeExec([
-          ...createGitDiscoveryCalls({
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-        ]);
+        const refreshExec = createFakeExec(createReadyFooterRead(sandbox.cwd));
 
         await refreshMergeReadyStatusBar({
           exec: refreshExec.exec,
@@ -1563,18 +1378,7 @@ describe('merge-ready status bar', () => {
         const ctx = createStatusContext({ cwd: sandbox.cwd });
         const setStatus = vi.mocked(ctx.ui!.setStatus);
         const refreshExec = createFakeExec([
-          ...createGitDiscoveryCalls({
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
-          createConversationsSuccessCall(buildConversationsPayload(), {
-            cwd: sandbox.cwd,
-            timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-          }),
+          ...createReadyFooterRead(sandbox.cwd),
           ...createGitDiscoveryCalls({
             cwd: sandbox.cwd,
             timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
@@ -1629,13 +1433,7 @@ describe('merge-ready status bar', () => {
     it('keeps timer retries TTL-paced after a failed background refresh', async () => {
       const ctx = createStatusContext();
       const refreshExec = createFakeExec([
-        ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-        createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        createConversationsSuccessCall(buildConversationsPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
+        ...createReadyFooterRead(),
         {
           command: 'git',
           args: ['rev-parse', '--show-toplevel'],
@@ -1643,13 +1441,7 @@ describe('merge-ready status bar', () => {
           timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
           error: new Error('spawn git EACCES'),
         },
-        ...createGitDiscoveryCalls({ timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS }),
-        createPullRequestViewSuccessCall(buildPullRequestPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
-        createConversationsSuccessCall(buildConversationsPayload(), {
-          timeout: MERGE_READY_STATUS_BAR_TIMEOUT_MS,
-        }),
+        ...createReadyFooterRead(),
       ]);
 
       await refreshMergeReadyStatusBar({

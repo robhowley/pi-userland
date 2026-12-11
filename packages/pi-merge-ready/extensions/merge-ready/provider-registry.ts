@@ -28,8 +28,9 @@ export type ProviderRemoteSelection = {
 export function createMergeReadyProviders(
   exec: MergeReadyExec,
   customProviders: readonly MergeReadyProvider[] = [],
+  onGitHubAmbientOpenPullRequest?: Parameters<typeof createGitHubProvider>[1],
 ): readonly MergeReadyProvider[] {
-  const builtIn = createGitHubProvider(exec);
+  const builtIn = createGitHubProvider(exec, onGitHubAmbientOpenPullRequest);
   const ids = new Set([builtIn.id]);
   for (const provider of customProviders) {
     validateProvider(provider);
