@@ -12,9 +12,8 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import {
-  assembleNativeArtifacts,
   assembleRemembrancerArtifacts,
   command,
   recover,
@@ -62,7 +61,7 @@ function mockCommands(root, behavior = {}) {
     if (file === 'git') return command(file, args, cwd);
     if (file === 'npm' && args[0] === 'view') return behavior.view?.(args[1]) ?? '["0.9.0"]';
     if (file === 'npm' && args[0] === 'publish') return behavior.publish?.(cwd) ?? '';
-    if (file === 'pnpm') return '';
+    if (file === 'pnpm') return behavior.pnpm?.(args, cwd) ?? '';
     if (file === 'node' && behavior.node) return behavior.node(args, cwd);
     assert.fail(`Unexpected command: ${file} ${args}`);
   };
@@ -74,42 +73,6 @@ function mockCommands(root, behavior = {}) {
     recover: (input) => recover(input, root, run, (value) => logs.push(value)),
   };
 }
-
-test('native recovery requires tested artifacts and verifies the copied set before publication', (t) => {
-  const { root, write } = fixture(t);
-  const packageDirectory = path.join(root, 'packages/pi-structured-return');
-  write('packages/pi-structured-return/scripts/native-artifacts.mjs', {});
-  assert.throws(() => assembleNativeArtifacts(packageDirectory, ''), /requires tested/);
-  const artifacts = path.join(root, 'artifacts');
-  write('artifacts/linux-x64-musl/structured-return-native', 'fixture');
-  write('packages/pi-structured-return/native/bin/stale/structured-return-native', 'stale');
-  const calls = [];
-  assembleNativeArtifacts(packageDirectory, artifacts, (file, args, cwd) =>
-    calls.push({ file, args, cwd }),
-  );
-  assert.deepEqual(
-    calls.map((c) => c.args),
-    [['scripts/native-artifacts.mjs'], ['scripts/pack-smoke.mjs']],
-  );
-  assert.ok(calls.every((c) => c.file === 'node' && c.cwd === packageDirectory));
-  assert.throws(() =>
-    readFileSync(path.join(packageDirectory, 'native/bin/stale/structured-return-native')),
-  );
-  assert.equal(
-    readFileSync(
-      path.join(packageDirectory, 'native/bin/linux-x64-musl/structured-return-native'),
-      'utf8',
-    ),
-    '"fixture"',
-  );
-  assert.throws(
-    () =>
-      assembleNativeArtifacts(packageDirectory, artifacts, () => {
-        throw Error('mismatched source');
-      }),
-    /mismatched source/,
-  );
-});
 
 test('selection accepts explicit allowlisted existing tags and resolves annotated tags to commits', (t) => {
   const { root, commit } = fixture(t);
@@ -261,7 +224,6 @@ test('private releases keep validation and skip recovery work using tagged metad
     planRecovery(tag, root, privateOnly.run, () => {}),
     {
       releases: [],
-      native_ref: '',
       junction_ref: '',
     },
   );
@@ -388,9 +350,9 @@ test('publication failure does not prevent later selections; uses exact resolved
       [
         '-r',
         '--filter',
-        './packages/*',
+        './packages/pi-one',
         '--filter',
-        '!./packages/pi-structured-return',
+        './packages/pi-two',
         '--filter',
         '!./packages/pi-cmux-junction',
         '--filter',
@@ -402,9 +364,9 @@ test('publication failure does not prevent later selections; uses exact resolved
       [
         '-r',
         '--filter',
-        './packages/*',
+        './packages/pi-one',
         '--filter',
-        '!./packages/pi-structured-return',
+        './packages/pi-two',
         '--filter',
         '!./packages/pi-cmux-junction',
         '--filter',
@@ -487,82 +449,52 @@ function workflowSelection(root, job, env) {
   );
 }
 
-async function nativeFixture(t) {
+const junctionBinary = 'darwin-arm64/pi-junction-coordinator';
+
+function nativeFixture(t) {
   const value = fixture(t);
   const { root, write, git } = value;
-  const packagePath = 'packages/pi-structured-return';
   const junctionPath = 'packages/pi-cmux-junction';
+  const remembrancerPath = 'packages/pi-remembrancer';
   write('.github/release-please-config.json', {
-    packages: { 'packages/pi-one': {}, [packagePath]: {}, [junctionPath]: {} },
+    packages: { 'packages/pi-one': {}, [junctionPath]: {}, [remembrancerPath]: {} },
   });
-  write(`${junctionPath}/package.json`, {
-    name: '@robhowley/pi-cmux-junction',
-    version: '1.0.0',
-  });
-  write(`${junctionPath}/scripts/verify-native.mjs`, 'native release marker');
-  git('add', '.');
-  git('commit', '-qm', 'Junction release');
-  const junctionCommit = git('rev-parse', 'HEAD');
-  const junctionTag = 'pi-cmux-junction-v1.0.0';
-  git('tag', junctionTag);
-  write(`${packagePath}/package.json`, {
-    name: '@robhowley/pi-structured-return',
-    version: '1.0.0',
-  });
-  for (const file of [
-    'native/src/main.rs',
-    'native/Cargo.toml',
-    'native/Cargo.lock',
-    'scripts/build-native.mjs',
-  ]) {
-    write(`${packagePath}/${file}`, 'unchanged native input');
-  }
-  cpSync(
-    new URL('../packages/pi-structured-return/scripts/native-artifacts.mjs', import.meta.url),
-    path.join(root, packagePath, 'scripts/native-artifacts.mjs'),
-  );
-  // Fixture smoke proves selected JS source is retained. Real packed-consumer tests belong to the native workflow.
+  const tagRelease = (packagePath) => {
+    const component = path.basename(packagePath);
+    write(`${packagePath}/package.json`, { name: `@robhowley/${component}`, version: '1.0.0' });
+    git('add', '.github', packagePath);
+    git('commit', '-qm', `${component} release`);
+    const commit = git('rev-parse', 'HEAD');
+    const tag = `${component}-v1.0.0`;
+    git('tag', tag);
+    return { packagePath, commit, tag };
+  };
+  write(`${junctionPath}/source.json`, 'A');
+  mkdirSync(path.join(root, junctionPath, 'scripts'));
   writeFileSync(
-    path.join(root, packagePath, 'scripts/pack-smoke.mjs'),
-    "import assert from 'node:assert/strict'; import {readFileSync} from 'node:fs'; assert.equal(JSON.parse(readFileSync('source.json')), 'A');",
+    path.join(root, junctionPath, 'scripts/verify-native.mjs'),
+    `import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+assert.equal(process.argv[2], '--release');
+assert.equal(readFileSync('native/bin/${junctionBinary}', 'utf8'), readFileSync('source.json', 'utf8'));
+`,
   );
-  write(`${packagePath}/source.json`, 'A');
-  git('add', '.');
-  git('commit', '-qm', 'native release A');
-  const commit = git('rev-parse', 'HEAD');
-  const tag = 'pi-structured-return-v1.0.0';
-  git('tag', tag);
-  const verifier = await import(
-    pathToFileURL(path.join(root, packagePath, 'scripts/native-artifacts.mjs'))
-  );
-  const binary = 'fixture binary, not a compiled release';
-  for (const [key, target] of Object.entries(verifier.targets)) {
-    write(`artifacts/${key}/build.json`, {
-      target,
-      version: '1.0.0',
-      rust: '1.88.0',
-      sourceHash: verifier.sourceHash(),
-      sha256: verifier.sha256(binary),
-    });
-    writeFileSync(path.join(root, 'artifacts', key, 'structured-return-native'), binary);
-  }
-  return { ...value, commit, tag, packagePath, junctionPath, junctionTag, junctionCommit };
+  const junction = tagRelease(junctionPath);
+  write(`${remembrancerPath}/scripts/verify-native.mjs`, 'native release marker');
+  const remembrancer = tagRelease(remembrancerPath);
+  write(`artifacts/${junctionBinary}`, 'A');
+  return { ...value, junction, remembrancer };
 }
 
-test('normal and recovery publishers exclude native builds and have no Rust setup', (t) => {
-  const { root, write } = fixture(t);
+test('publish builds skip native packages and recovery skips retired packages in old tags', (t) => {
+  const { root, write, git } = fixture(t);
   const publish = workflowJob('publish');
   const recovery = workflowJob('recover');
   for (const job of [publish, recovery]) assert.doesNotMatch(job, /rust-toolchain|musl-tools/);
   const normalBuild = publish.match(/run: (pnpm -r[^\n]+ build)/)[1];
-  assert.match(normalBuild, /--filter '!\.\/packages\/pi-structured-return'/);
-  assert.ok(
-    publish.indexOf('rm -rf packages/pi-structured-return/native/bin') <
-      publish.indexOf('actions/download-artifact'),
-  );
-  write('pnpm-workspace.yaml', null);
   writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n");
-  for (const component of ['pi-one', 'pi-structured-return']) {
+  const components = ['pi-one', 'pi-cmux-junction', 'pi-remembrancer', 'pi-retired'];
+  for (const component of components) {
     write(`packages/${component}/package.json`, {
       name: `@robhowley/${component}`,
       version: '1.0.0',
@@ -574,93 +506,98 @@ test('normal and recovery publishers exclude native builds and have no Rust setu
       },
     });
   }
-  const normal = command('sh', ['-c', normalBuild], root);
-  assert.match(normal, /JS_BUILD_RAN/);
-  const mock = mockCommands(root);
-  assert.equal(mock.recover('pi-one-v1.0.0'), 0);
-  const build = mock.calls.find((call) => call.file === 'pnpm' && call.args.at(-1) === 'build');
-  assert.match(command('pnpm', build.args, root), /JS_BUILD_RAN/);
+  const allowlist = (components) =>
+    write('.github/release-please-config.json', {
+      packages: Object.fromEntries(components.map((name) => [`packages/${name}`, {}])),
+    });
+  allowlist(components);
+  git('add', '.');
+  git('commit', '-qm', 'release with all packages');
+  git('tag', '-f', 'pi-one-v1.0.0');
+  git('tag', 'pi-retired-v1.0.0');
+  allowlist(components.slice(0, -1));
+  rmSync(path.join(root, 'packages/pi-retired'), { recursive: true });
+  assert.match(command('sh', ['-c', normalBuild], root), /JS_BUILD_RAN/);
+
+  let buildOutput;
+  const mock = mockCommands(root, {
+    pnpm: (args, cwd) => {
+      if (args.at(-1) === 'build') buildOutput = command('pnpm', args, cwd);
+    },
+  });
+  assert.throws(() => mock.recover('pi-retired-v1.0.0'), /not allowlisted/);
+  assert.equal(mock.recover('pi-one-v1.0.0'), 0, mock.logs.join('\n'));
+  assert.match(buildOutput, /JS_BUILD_RAN/);
 });
 
-test('recovery workflow checks registry eligibility before selecting native work', async (t) => {
-  const { root, tag, commit, junctionTag, junctionCommit } = await nativeFixture(t);
-  for (const [versions, expected] of [
-    ['["0.9.0"]', commit],
-    ['["1.0.0"]', ''],
-    ['["1.1.0"]', ''],
-    ['{}', ''],
-    ['not JSON', ''],
-    ['E401', ''],
-  ]) {
+test('recovery workflow checks registry eligibility before selecting native work', (t) => {
+  const { root, junction, remembrancer } = nativeFixture(t);
+  for (const versions of ['["0.9.0"]', '["1.0.0"]', '["1.1.0"]', '{}', 'not JSON', 'E401']) {
+    const eligible = versions === '["0.9.0"]';
     const output = workflowSelection(root, 'recover-select', {
-      RECOVERY_TAGS: `${tag} ${junctionTag}`,
+      RECOVERY_TAGS: `${junction.tag} ${remembrancer.tag}`,
       MOCK_VERSIONS: versions,
     });
-    assert.equal(output.native_ref, expected, versions);
-    assert.equal(output.junction_ref, expected ? junctionCommit : '', versions);
-    assert.equal(JSON.parse(output.releases)[0].commit, commit);
+    assert.equal(output.junction_ref, eligible ? junction.commit : '', versions);
+    assert.equal(output.remembrancer_ref, eligible ? remembrancer.commit : '', versions);
+    assert.deepEqual(
+      JSON.parse(output.releases).map((release) => release.commit),
+      [junction.commit, remembrancer.commit],
+    );
   }
   assert.match(
     workflowJob('recover-select'),
     /releases: \$\{\{ steps\.select\.outputs\.releases \}\}/,
   );
-  assert.match(
-    workflowJob('recover-native'),
-    /if: needs\.recover-select\.outputs\.native_ref != ''/,
-  );
-  assert.match(
-    workflowJob('recover-native'),
-    /ref: \$\{\{ needs\.recover-select\.outputs\.native_ref \}\}/,
-  );
-  assert.match(
-    workflowJob('recover-junction'),
-    /if: needs\.recover-select\.outputs\.junction_ref != ''/,
-  );
-  assert.match(
-    workflowJob('recover-junction'),
-    /ref: \$\{\{ needs\.recover-select\.outputs\.junction_ref \}\}/,
-  );
-  assert.match(
-    workflowJob('recover-select'),
-    /junction_ref: \$\{\{ steps\.select\.outputs\.junction_ref \}\}/,
-  );
-});
-
-test('normal workflow passes selected immutable commits to native and publish jobs', async (t) => {
-  const { root, tag, commit, packagePath, junctionPath, junctionTag, junctionCommit } =
-    await nativeFixture(t);
-  for (const paths of [[packagePath], [junctionPath], [packagePath, junctionPath]]) {
-    const output = workflowSelection(root, 'release', {
-      RELEASE_OUTPUTS: JSON.stringify({
-        paths_released: JSON.stringify(paths),
-        [`${packagePath}--tag_name`]: tag,
-        [`${packagePath}--sha`]: commit,
-        [`${junctionPath}--tag_name`]: junctionTag,
-        [`${junctionPath}--sha`]: junctionCommit,
-      }),
-    });
-    assert.equal(output.native_ref, paths.includes(packagePath) ? commit : '');
-    assert.equal(output.junction_ref, paths.includes(junctionPath) ? junctionCommit : '');
-    assert.deepEqual(
-      JSON.parse(output.releases).map((release) => release.commit),
-      paths.map((selected) => (selected === junctionPath ? junctionCommit : commit)),
+  for (const [job, ref] of [
+    ['recover-junction', 'junction_ref'],
+    ['recover-remembrancer-native', 'remembrancer_ref'],
+  ]) {
+    assert.ok(workflowJob(job).includes(`if: needs.recover-select.outputs.${ref} != ''`));
+    assert.ok(workflowJob(job).includes(`ref: \${{ needs.recover-select.outputs.${ref} }}`));
+    assert.ok(
+      workflowJob('recover-select').includes(`${ref}: \${{ steps.select.outputs.${ref} }}`),
     );
   }
-  assert.match(workflowJob('native'), /ref: \$\{\{ needs\.release\.outputs\.native_ref \}\}/);
-  assert.match(
-    workflowJob('junction-native'),
-    /ref: \$\{\{ needs\.release\.outputs\.junction_ref \}\}/,
-  );
-  assert.match(
-    workflowJob('release'),
-    /junction_ref: \$\{\{ steps\.select\.outputs\.junction_ref \}\}/,
-  );
+});
+
+test('normal workflow passes selected immutable commits to native and publish jobs', (t) => {
+  const { root, junction, remembrancer } = nativeFixture(t);
+  for (const selected of [[junction], [remembrancer], [junction, remembrancer]]) {
+    const output = workflowSelection(root, 'release', {
+      RELEASE_OUTPUTS: JSON.stringify({
+        paths_released: JSON.stringify(selected.map(({ packagePath }) => packagePath)),
+        ...Object.fromEntries(
+          selected.flatMap(({ packagePath, tag, commit }) => [
+            [`${packagePath}--tag_name`, tag],
+            [`${packagePath}--sha`, commit],
+          ]),
+        ),
+      }),
+    });
+    assert.equal(output.junction_ref, selected.includes(junction) ? junction.commit : '');
+    assert.equal(
+      output.remembrancer_ref,
+      selected.includes(remembrancer) ? remembrancer.commit : '',
+    );
+    assert.deepEqual(
+      JSON.parse(output.releases).map((release) => release.commit),
+      selected.map(({ commit }) => commit),
+    );
+  }
+  for (const [job, ref] of [
+    ['junction-native', 'junction_ref'],
+    ['remembrancer-native', 'remembrancer_ref'],
+  ]) {
+    assert.ok(workflowJob(job).includes(`ref: \${{ needs.release.outputs.${ref} }}`));
+    assert.ok(workflowJob('release').includes(`${ref}: \${{ steps.select.outputs.${ref} }}`));
+  }
   assert.match(workflowJob('publish'), /ref: \$\{\{ matrix\.commit \}\}/);
 });
 
 test('workflow selections skip private native packages and empty publish jobs', (t) => {
   const { root, write, git, commit } = fixture(t);
-  const components = ['pi-structured-return', 'pi-cmux-junction', 'pi-remembrancer'];
+  const components = ['pi-cmux-junction', 'pi-remembrancer'];
   const paths = components.map((component) => `packages/${component}`);
   write('.github/release-please-config.json', {
     packages: Object.fromEntries(
@@ -695,7 +632,6 @@ test('workflow selections skip private native packages and empty publish jobs', 
       ['recover-select', 'recover', { RECOVERY_TAGS: selectedTags.join(' ') }],
     ]) {
       const output = workflowSelection(root, selection, env);
-      assert.equal(output.native_ref, '');
       assert.equal(output.junction_ref, '');
       assert.equal(output.remembrancer_ref, '');
       assert.deepEqual(
@@ -725,23 +661,24 @@ test('workflow selections skip private native packages and empty publish jobs', 
   }
 });
 
-test('cross-job recovery retains A source and A artifacts after the tag moves to B', async (t) => {
-  const { root, tag, commit, packagePath, write, git } = await nativeFixture(t);
+test('cross-job recovery retains A source and A artifacts after the tag moves to B', (t) => {
+  const { root, junction, write, git } = nativeFixture(t);
+  const { tag, commit, packagePath } = junction;
   const output = workflowSelection(root, 'recover-select', {
     RECOVERY_TAGS: tag,
     MOCK_VERSIONS: '["0.9.0"]',
   });
-  assert.equal(output.junction_ref, '');
+  assert.equal(output.remembrancer_ref, '');
+  git('switch', '--detach', commit);
   write(`${packagePath}/source.json`, 'B');
   git('add', `${packagePath}/source.json`);
   git('commit', '-qm', 'JS-only change B');
   git('tag', '-f', tag);
   assert.notEqual(git('rev-parse', `refs/tags/${tag}^{commit}`), commit);
   assert.equal(git('diff', '--name-only', commit, 'HEAD'), `${packagePath}/source.json`);
-  assert.equal(output.native_ref, commit);
+  assert.equal(output.junction_ref, commit);
   const bin = path.join(root, 'mock-bin');
-  // Only npm and pnpm are mocked. Recovery runs real worktree checkout, artifact verification,
-  // source-asserting smoke and cleanup using the JSON emitted by the workflow selection step.
+  // Recovery uses a real checkout and runs the fixture verifier before the mocked publish.
   writeFileSync(
     path.join(bin, 'npm'),
     `#!${process.execPath}
@@ -750,7 +687,8 @@ test('cross-job recovery retains A source and A artifacts after the tag moves to
     if (process.argv[2] === 'view') console.log('["0.9.0"]');
     else if (process.argv[2] === 'publish') writeFileSync(process.env.PUBLICATION_RECORD, JSON.stringify({
       commit: execFileSync('git', ['rev-parse', 'HEAD'], {encoding:'utf8'}).trim(),
-      source: JSON.parse(readFileSync('source.json'))
+      source: JSON.parse(readFileSync('source.json')),
+      artifact: JSON.parse(readFileSync('native/bin/${junctionBinary}'))
     }));
     else process.exit(99);
   `,
@@ -766,12 +704,12 @@ test('cross-job recovery retains A source and A artifacts after the tag moves to
       PATH: `${bin}${path.delimiter}${process.env.PATH}`,
       RECOVERY_RELEASES: output.releases,
       RECOVERY_TAGS: tag,
-      STRUCTURED_RETURN_RELEASE_ARTIFACTS: path.join(root, 'artifacts'),
+      JUNCTION_RELEASE_ARTIFACTS: path.join(root, 'artifacts'),
       PUBLICATION_RECORD: publication,
     },
   });
   assert.equal(result.status, 0, result.stderr || result.stdout);
-  assert.deepEqual(JSON.parse(readFileSync(publication)), { commit, source: 'A' });
+  assert.deepEqual(JSON.parse(readFileSync(publication)), { commit, source: 'A', artifact: 'A' });
   assert.ok(result.stdout.includes(`published (${commit})`));
   assert.equal(git('worktree', 'list', '--porcelain').split('worktree ').length, 2);
   const recovery = workflowJob('recover');
@@ -779,11 +717,11 @@ test('cross-job recovery retains A source and A artifacts after the tag moves to
   assert.doesNotMatch(recovery, /RECOVERY_TAGS/);
 });
 
-test('registry is rechecked after preflight and blocks checkout when eligibility changes', async (t) => {
-  const { root, tag } = await nativeFixture(t);
+test('registry is rechecked after preflight and blocks checkout when eligibility changes', (t) => {
+  const { root, junction } = nativeFixture(t);
   const eligible = mockCommands(root);
-  const plan = planRecovery(tag, root, eligible.run, () => {});
-  assert.ok(plan.native_ref);
+  const plan = planRecovery(junction.tag, root, eligible.run, () => {});
+  assert.equal(plan.junction_ref, junction.commit);
   for (const versions of ['["1.0.0"]', '["1.1.0"]', '{}', 'E401']) {
     const mock = mockCommands(root, {
       view: () => {
@@ -867,18 +805,18 @@ test('created releases reject a moved tag that disagrees with the reported SHA',
 test('historical recovery omits native work, but probe failures fail selection', (t) => {
   const { root, write, git } = fixture(t);
   write('.github/release-please-config.json', {
-    packages: { 'packages/pi-structured-return': {} },
+    packages: { 'packages/pi-cmux-junction': {} },
   });
-  write('packages/pi-structured-return/package.json', {
-    name: '@robhowley/pi-structured-return',
+  write('packages/pi-cmux-junction/package.json', {
+    name: '@robhowley/pi-cmux-junction',
     version: '1.0.0',
   });
   git('add', '.');
   git('commit', '-qm', 'historical JS release');
-  const tag = 'pi-structured-return-v1.0.0';
+  const tag = 'pi-cmux-junction-v1.0.0';
   git('tag', tag);
   const mock = mockCommands(root);
-  assert.equal(planRecovery(tag, root, mock.run, () => {}).native_ref, '');
+  assert.equal(planRecovery(tag, root, mock.run, () => {}).junction_ref, '');
   assert.throws(
     () =>
       planRecovery(

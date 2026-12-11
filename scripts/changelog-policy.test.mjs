@@ -20,6 +20,8 @@ const policy = new AsyncFunction('github', 'context', 'core', source.replace(/^ 
 const head = 'a'.repeat(40);
 const base = 'b'.repeat(40);
 const changelog = { filename: 'packages/pi-one/CHANGELOG.md', status: 'modified' };
+const removedChangelog = { ...changelog, status: 'removed' };
+const removedManifest = { filename: 'packages/pi-one/package.json', status: 'removed' };
 const ordinary = { filename: 'packages/pi-one/index.ts', status: 'modified' };
 function metadata(changedFiles) {
   return {
@@ -123,7 +125,7 @@ jobs:
 for (const file of [
   changelog,
   { filename: 'packages/new-package/CHANGELOG.md', status: 'added' },
-  { ...changelog, status: 'removed' },
+  removedChangelog,
   { ...changelog, status: 'renamed', previous_filename: 'notes.md' },
   { filename: 'notes.md', status: 'renamed', previous_filename: changelog.filename },
   { filename: 'notes.md', status: 'copied', previous_filename: changelog.filename },
@@ -212,6 +214,56 @@ test('paginates with 100 per page and finds protected paths after page one', asy
   passed(await run(manyFiles(200)));
 });
 
+test('allows a changelog and its manifest to be removed across pages in either order', async () => {
+  for (const [first, last] of [
+    [removedChangelog, removedManifest],
+    [removedManifest, removedChangelog],
+  ]) {
+    const result = await run([first, ...manyFiles(99), last]);
+    passed(result);
+    assert.deepEqual(result.pages, [1, 2]);
+    assert.equal(result.reads, 2);
+  }
+});
+
+for (const manifest of [
+  { ...removedManifest, filename: 'packages/pi-two/package.json' },
+  { ...removedManifest, filename: 'packages/pi-one/docs/package.json' },
+  { ...removedManifest, status: 'modified' },
+  { ...removedManifest, previous_filename: 'package.json' },
+  { ...removedManifest, status: 'renamed', previous_filename: 'package.json' },
+  { filename: 'package.json', status: 'renamed', previous_filename: removedManifest.filename },
+]) {
+  test(`rejects a changelog removal with manifest ${manifest.status}: ${manifest.previous_filename ?? ''} -> ${manifest.filename}`, async () => {
+    failed(await run([removedChangelog, manifest]), /packages\/pi-one\/CHANGELOG\.md/);
+  });
+}
+
+test('a removed manifest does not exempt other changelog changes', async () => {
+  for (const file of [
+    changelog,
+    { ...changelog, status: 'added' },
+    { ...changelog, status: 'renamed', previous_filename: 'notes.md' },
+    { filename: 'notes.md', status: 'renamed', previous_filename: changelog.filename },
+  ]) {
+    failed(await run([file, removedManifest]), /packages\/pi-one\/CHANGELOG\.md/);
+  }
+});
+
+test('retiring a package does not exempt edits to another changelog', async () => {
+  const retained = { ...changelog, filename: 'packages/pi-two/CHANGELOG.md' };
+  const result = await run([removedChangelog, removedManifest, retained]);
+  failed(result, /packages\/pi-two\/CHANGELOG\.md/);
+  assert.doesNotMatch(result.failures[0], /packages\/pi-one\/CHANGELOG\.md/);
+});
+
+test('a removal record cannot exempt a copied source', async () => {
+  for (const previous_filename of [changelog.filename, removedManifest.filename]) {
+    const copy = { filename: 'copy.md', status: 'copied', previous_filename };
+    failed(await run([removedChangelog, removedManifest, copy]), /packages\/pi-one\/CHANGELOG\.md/);
+  }
+});
+
 for (const options of [{ getError: 1 }, { getError: 2 }, { pageError: 1 }, { pageError: 2 }]) {
   test(`API errors fail closed: ${JSON.stringify(options)}`, async () => {
     failed(await run(manyFiles(101), options), /API unavailable/);
@@ -220,6 +272,7 @@ for (const options of [{ getError: 1 }, { getError: 2 }, { pageError: 1 }, { pag
 
 test('count mismatch, duplicate files, malformed lists and the API cap fail closed', async () => {
   failed(await run([ordinary], { pr: metadata(2) }), /count differs/);
+  failed(await run([removedChangelog, removedManifest], { pr: metadata(3) }), /count differs/);
   failed(await run([ordinary], { pr: metadata(0) }), /count differs/);
   failed(await run([ordinary, ordinary]), /duplicate/);
   failed(await run([], { pageData: {} }), /Invalid changed-files response/);

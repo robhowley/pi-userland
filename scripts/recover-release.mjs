@@ -42,11 +42,15 @@ export function selectReleases(input, root, run = command) {
   return validatePinnedReleases(releases, root, run);
 }
 
+function releasePackages(root) {
+  return JSON.parse(readFileSync(path.join(root, '.github/release-please-config.json'))).packages;
+}
+
 export function validatePinnedReleases(releases, root, run = command) {
   if (!Array.isArray(releases) || !releases.length) {
     throw new Error('Provide at least one existing release tag.');
   }
-  const config = JSON.parse(readFileSync(path.join(root, '.github/release-please-config.json')));
+  const packages = releasePackages(root);
   const seen = new Set();
   return releases.map((release) => {
     const { tag, commit } = release ?? {};
@@ -55,7 +59,7 @@ export function validatePinnedReleases(releases, root, run = command) {
     if (!match) throw new Error(`Invalid release tag: ${tag}`);
     const [, component, version] = match;
     const packagePath = `packages/${component}`;
-    if (!Object.hasOwn(config.packages, packagePath)) {
+    if (!Object.hasOwn(packages, packagePath)) {
       throw new Error(`Package is not allowlisted: ${packagePath}`);
     }
     if (seen.has(packagePath)) throw new Error(`Select only one tag per package: ${packagePath}`);
@@ -112,31 +116,18 @@ export function selectCreatedReleases(outputs, root, run = command) {
   return releases.filter((release) => !release.private);
 }
 
-export function assembleNativeArtifacts(packageDirectory, artifacts, run = command) {
-  const junction = existsSync(path.join(packageDirectory, 'scripts/verify-native.mjs'));
-  if (!junction && !existsSync(path.join(packageDirectory, 'scripts/native-artifacts.mjs'))) return;
+export function assembleJunctionArtifacts(packageDirectory, artifacts, run = command) {
+  if (!existsSync(path.join(packageDirectory, 'scripts/verify-native.mjs'))) return;
   if (!artifacts)
     throw new Error('Recovery requires tested native artifacts from the selected commit.');
   const destination = path.join(packageDirectory, 'native/bin');
   rmSync(destination, { recursive: true, force: true });
   cpSync(artifacts, destination, { recursive: true });
   for (const key of readdirSync(destination)) {
-    chmodSync(
-      path.join(
-        destination,
-        key,
-        junction ? 'pi-junction-coordinator' : 'structured-return-native',
-      ),
-      0o755,
-    );
+    chmodSync(path.join(destination, key, 'pi-junction-coordinator'), 0o755);
   }
-  if (junction) {
-    // The reusable macOS workflow already ran the packed consumer on both targets.
-    run('node', ['scripts/verify-native.mjs', '--release'], packageDirectory);
-  } else {
-    run('node', ['scripts/native-artifacts.mjs'], packageDirectory);
-    run('node', ['scripts/pack-smoke.mjs'], packageDirectory);
-  }
+  // The reusable macOS workflow already ran the packed consumer on both targets.
+  run('node', ['scripts/verify-native.mjs', '--release'], packageDirectory);
 }
 
 export function assembleRemembrancerArtifacts(packageDirectory, artifacts, run = command) {
@@ -184,57 +175,35 @@ function recoveryStatus({ name, version }, root, run) {
 
 export function planRecovery(input, root, run = command, log = console.log) {
   const releases = selectReleases(input, root, run).filter((release) => !release.private);
-  const remembrancer = releases.find((r) => r.packagePath === 'packages/pi-remembrancer');
-  let remembrancer_ref = '';
-  if (remembrancer) {
-    let eligible = false;
-    try {
-      eligible = !recoveryStatus(remembrancer, root, run);
-    } catch (error) {
-      log(`${remembrancer.tag}: FAILED (${error.message})`);
-    }
-    if (
-      eligible &&
-      run(
-        'git',
-        [
-          'ls-tree',
-          '--name-only',
-          remembrancer.commit,
-          `${remembrancer.packagePath}/scripts/verify-native.mjs`,
-        ],
-        root,
-      )
-    )
-      remembrancer_ref = remembrancer.commit;
-  }
-  const refs = { native_ref: '', junction_ref: '' };
-  for (const [component, output, script] of [
-    ['pi-structured-return', 'native_ref', 'native-artifacts.mjs'],
-    ['pi-cmux-junction', 'junction_ref', 'verify-native.mjs'],
+  const refs = { junction_ref: '' };
+  for (const [packagePath, output] of [
+    ['packages/pi-remembrancer', 'remembrancer_ref'],
+    ['packages/pi-cmux-junction', 'junction_ref'],
   ]) {
-    const native = releases.find((release) => release.packagePath === `packages/${component}`);
-    if (!native) continue;
+    const release = releases.find((release) => release.packagePath === packagePath);
+    if (!release) continue;
+    refs[output] = '';
     let status;
     try {
-      status = recoveryStatus(native, root, run);
+      status = recoveryStatus(release, root, run);
     } catch (error) {
       // Recovery rechecks the registry and reports failures before publishing.
-      log(`${native.tag}: FAILED (${error.message})`);
+      log(`${release.tag}: FAILED (${error.message})`);
       continue;
     }
-    if (status) log(`${native.tag}: ${status.message}`);
-    else if (
+    if (status) {
+      if (output === 'junction_ref') log(`${release.tag}: ${status.message}`);
+    } else if (
       run(
         'git',
-        ['ls-tree', '--name-only', native.commit, `${native.packagePath}/scripts/${script}`],
+        ['ls-tree', '--name-only', release.commit, `${packagePath}/scripts/verify-native.mjs`],
         root,
       )
     ) {
-      refs[output] = native.commit;
+      refs[output] = release.commit;
     }
   }
-  return { releases, ...refs, ...(remembrancer ? { remembrancer_ref } : {}) };
+  return { releases, ...refs };
 }
 
 export function recover(input, root, run = command, log = console.log) {
@@ -265,14 +234,16 @@ export function recover(input, root, run = command, log = console.log) {
       run('git', ['worktree', 'add', '--detach', checkout, commit], root);
       log(`${tag}: publishing ${name}@${version} from ${commit}`);
       run('pnpm', ['install', '--frozen-lockfile'], checkout);
+      // Old tag checkouts can still contain packages retired from the current allowlist.
+      const buildFilters = Object.keys(releasePackages(root)).flatMap((packagePath) => [
+        '--filter',
+        `./${packagePath}`,
+      ]);
       run(
         'pnpm',
         [
           '-r',
-          '--filter',
-          './packages/*',
-          '--filter',
-          '!./packages/pi-structured-return',
+          ...buildFilters,
           '--filter',
           '!./packages/pi-cmux-junction',
           '--filter',
@@ -282,15 +253,8 @@ export function recover(input, root, run = command, log = console.log) {
         ],
         checkout,
       );
-      if (packagePath === 'packages/pi-structured-return') {
-        assembleNativeArtifacts(
-          path.join(checkout, packagePath),
-          process.env.STRUCTURED_RETURN_RELEASE_ARTIFACTS,
-          run,
-        );
-      }
       if (packagePath === 'packages/pi-cmux-junction') {
-        assembleNativeArtifacts(
+        assembleJunctionArtifacts(
           path.join(checkout, packagePath),
           process.env.JUNCTION_RELEASE_ARTIFACTS,
           run,

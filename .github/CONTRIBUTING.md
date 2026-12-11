@@ -32,7 +32,7 @@ All PR titles must follow conventional commits with a **package scope**:
 ### Examples
 
 ```
-feat(pi-structured-return): add JSON parser for tool outputs
+feat(pi-openrouter): add CSV export for usage
 fix(pi-spinner-verbs): handle null response gracefully
 chore(root): update pnpm to v9.15.0
 docs: update package installation guide

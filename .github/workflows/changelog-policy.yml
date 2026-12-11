@@ -45,7 +45,8 @@ jobs:
                 throw new Error('PR head changed since this run was scheduled. Run the check on the current head.');
               }
 
-              const files = new Set();
+              const files = new Map();
+              const sourcePaths = new Set();
               const protectedPaths = new Set();
               for (let page = 1; ; page++) {
                 const { data } = await github.rest.pulls.listFiles({
@@ -65,7 +66,8 @@ jobs:
                   ) {
                     throw new Error('Invalid or duplicate changed-file metadata.');
                   }
-                  files.add(file.filename);
+                  files.set(file.filename, file);
+                  if (file.previous_filename !== undefined) sourcePaths.add(file.previous_filename);
                   for (const path of [file.filename, file.previous_filename]) {
                     if (typeof path === 'string' && /^packages\/[^/]+\/CHANGELOG\.md$/.test(path)) {
                       protectedPaths.add(path);
@@ -83,14 +85,22 @@ jobs:
                 throw new Error('PR metadata changed during file collection. Rerun the check.');
               }
 
+              const isRemoved = (path) => {
+                const file = files.get(path);
+                return file?.status === 'removed' && file.previous_filename === undefined &&
+                  !sourcePaths.has(path);
+              };
+              const protectedEdits = [...protectedPaths].filter((path) =>
+                !isRemoved(path) || !isRemoved(path.replace(/CHANGELOG\.md$/, 'package.json')),
+              );
               const releasePlease =
                 (pr.user.id === 41898282 || pr.user.id === 5652308) &&
                 pr.head.repo.id === pr.base.repo.id &&
                 pr.base.ref === 'main' && pr.head.ref === 'release-please--branches--main';
-              if (protectedPaths.size && !releasePlease) {
+              if (protectedEdits.length && !releasePlease) {
                 core.setFailed(
                   `Package changelogs are maintained by Release Please. Remove these edits: ${
-                    [...protectedPaths].map((path) => JSON.stringify(path)).join(', ')
+                    protectedEdits.map((path) => JSON.stringify(path)).join(', ')
                   }`,
                 );
                 return;

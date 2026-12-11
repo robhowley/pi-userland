@@ -6,6 +6,5 @@
   "packages/pi-remembrancer": "0.7.1",
   "packages/pi-session-hygiene": "0.3.0",
   "packages/pi-spinner-verbs": "3.7.0",
-  "packages/pi-structured-return": "2.0.2",
   "packages/pi-yolo-seatbelt": "0.5.1"
 }

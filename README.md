@@ -14,7 +14,6 @@ Small, focused Pi packages that improve your environment without adding unnecess
 | [`pi-merge-ready`](packages/pi-merge-ready/README.md)             | See if your pull request is ready, what’s blocking it, and let Pi fix what it can.                                                                                                                     |
 | [`pi-remembrancer`](packages/pi-remembrancer/README.md)           | Track and review commitments across Pi sessions to keep your personal Taskwarrior TODO list current.                                                                                                        |
 | [`pi-openrouter`](packages/pi-openrouter/README.md)               | OpenRouter usage/account overlays, model sync, api key management, and session tagging for Pi.                                                                                                         |
-| [`pi-structured-return`](packages/pi-structured-return/README.md) | Save money by turning noisy CLI, test, and build output into compact structured results (fewer tokens), full logs preserved.                                                                                            |
 | [`pi-cmux-junction`](packages/pi-cmux-junction/README.md)         | Fork and run parallel Pi sessions in isolated Git worktrees and cmux workspaces, with fast session jumping and safe teardown.                                                                          |
 | [`pi-session-hygiene`](packages/pi-session-hygiene/README.md)     | Status bar indicator for session cost, context, and cache rate to track session health                                                                                                                 |
 | [`pi-spinner-verbs`](packages/pi-spinner-verbs/README.md)         | Customizes thinking text with themed verbs (e.g., "Paying the iron price...", "With fire and blood...") for sessions with more personality.                                                            |
@@ -34,7 +33,7 @@ pi install npm:@robhowley/[name-of-package]
 pi install git:github.com/robhowley/pi-userland
 ```
 
-Git installs require [building the Rust backends](packages/pi-structured-return/README.md#building-and-publishing).
+To use the native components of `pi-cmux-junction` and `pi-remembrancer` from a Git install, install Rust and run `pnpm build:native` in each package directory. Their npm releases bundle binaries for supported platforms.
 
 ## Development
 
@@ -76,7 +75,7 @@ Private apps can be pnpm workspaces for CI/build coverage, but they are not adde
 
 Packages are versioned and released independently using conventional commits.
 Packages marked `"private": true` still receive tags and GitHub releases, but skip npm publishing and release-only native builds.
-Publishing and recovery use the package metadata at the tagged commit; older public tags remain eligible for recovery.
+Publishing and recovery use the package metadata at the tagged commit; older public tags remain eligible for recovery only if their package is still in the Release Please config. Retired packages keep their tags but are no longer eligible for recovery.
 
 ## License
 

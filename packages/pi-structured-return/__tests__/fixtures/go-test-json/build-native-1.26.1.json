@@ -1,8 +1,0 @@
-{"ImportPath":"example.test/builddetails [example.test/builddetails.test]","Action":"build-output","Output":"# example.test/builddetails [example.test/builddetails.test]\n"}
-{"ImportPath":"example.test/builddetails [example.test/builddetails.test]","Action":"build-output","Output":"./build_test.go:4:52: too many arguments in call to expectsInt\n"}
-{"ImportPath":"example.test/builddetails [example.test/builddetails.test]","Action":"build-output","Output":"\thave (string, string)\n"}
-{"ImportPath":"example.test/builddetails [example.test/builddetails.test]","Action":"build-output","Output":"\twant (int)\n"}
-{"ImportPath":"example.test/builddetails [example.test/builddetails.test]","Action":"build-fail"}
-{"Time":"2026-12-07T02:41:37.744933-05:00","Action":"start","Package":"example.test/builddetails"}
-{"Time":"2026-12-07T02:41:37.74498-05:00","Action":"output","Package":"example.test/builddetails","Output":"FAIL\texample.test/builddetails [build failed]\n"}
-{"Time":"2026-12-07T02:41:37.744986-05:00","Action":"fail","Package":"example.test/builddetails","Elapsed":0,"FailedBuild":"example.test/builddetails [example.test/builddetails.test]"}

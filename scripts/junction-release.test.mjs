@@ -13,7 +13,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { URL } from 'node:url';
-import { assembleNativeArtifacts, command, planRecovery } from './recover-release.mjs';
+import { assembleJunctionArtifacts, command, planRecovery } from './recover-release.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'junction-release-'));
@@ -30,10 +30,10 @@ function fixture(t) {
   write(
     '.github/release-please-config.json',
     JSON.stringify({
-      packages: { 'packages/pi-cmux-junction': {}, 'packages/pi-structured-return': {} },
+      packages: { 'packages/pi-cmux-junction': {}, 'packages/pi-remembrancer': {} },
     }),
   );
-  for (const component of ['pi-cmux-junction', 'pi-structured-return']) {
+  for (const component of ['pi-cmux-junction', 'pi-remembrancer']) {
     write(
       `packages/${component}/package.json`,
       JSON.stringify({ name: `@robhowley/${component}`, version: '1.0.0' }),
@@ -49,15 +49,15 @@ test('Junction recovery builds its own tag commit, not HEAD or another native pa
   git('commit', '-qm', 'Junction release');
   const junction = git('rev-parse', 'HEAD');
   git('tag', 'pi-cmux-junction-v1.0.0');
-  write('packages/pi-structured-return/scripts/native-artifacts.mjs', '// native release');
+  write('packages/pi-remembrancer/scripts/verify-native.mjs', '// native release');
   git('add', '.');
-  git('commit', '-qm', 'other native release');
-  const structuredReturn = git('rev-parse', 'HEAD');
-  git('tag', 'pi-structured-return-v1.0.0');
+  git('commit', '-qm', 'Remembrancer release');
+  const remembrancer = git('rev-parse', 'HEAD');
+  git('tag', 'pi-remembrancer-v1.0.0');
   const run = (file, args, cwd) => (file === 'npm' ? '["0.9.0"]' : command(file, args, cwd));
-  const plan = planRecovery('pi-cmux-junction-v1.0.0 pi-structured-return-v1.0.0', root, run);
+  const plan = planRecovery('pi-cmux-junction-v1.0.0 pi-remembrancer-v1.0.0', root, run);
   assert.equal(plan.junction_ref, junction);
-  assert.equal(plan.native_ref, structuredReturn);
+  assert.equal(plan.remembrancer_ref, remembrancer);
   const published = planRecovery(
     'pi-cmux-junction-v1.0.0',
     root,
@@ -71,12 +71,12 @@ test('Junction recovery refuses missing artifacts and validates the replaced bin
   const { root, write } = fixture(t);
   const packageDirectory = path.join(root, 'packages/pi-cmux-junction');
   write('packages/pi-cmux-junction/scripts/verify-native.mjs', '// verifier');
-  assert.throws(() => assembleNativeArtifacts(packageDirectory, ''), /requires tested/);
+  assert.throws(() => assembleJunctionArtifacts(packageDirectory, ''), /requires tested/);
   write('artifacts/darwin-arm64/pi-junction-coordinator', 'test binary');
   chmodSync(path.join(root, 'artifacts/darwin-arm64/pi-junction-coordinator'), 0o644);
   write('packages/pi-cmux-junction/native/bin/stale/pi-junction-coordinator', 'stale');
   const calls = [];
-  assembleNativeArtifacts(packageDirectory, path.join(root, 'artifacts'), (file, args, cwd) =>
+  assembleJunctionArtifacts(packageDirectory, path.join(root, 'artifacts'), (file, args, cwd) =>
     calls.push({ file, args, cwd }),
   );
   assert.deepEqual(calls, [
@@ -92,7 +92,7 @@ test('Junction recovery refuses missing artifacts and validates the replaced bin
   );
   assert.throws(
     () =>
-      assembleNativeArtifacts(packageDirectory, path.join(root, 'artifacts'), () => {
+      assembleJunctionArtifacts(packageDirectory, path.join(root, 'artifacts'), () => {
         throw new Error('stale sources');
       }),
     /stale sources/,
@@ -108,16 +108,6 @@ test('CI selects each native matrix only for its declared package', () => {
   assert.equal(result.status, 0, result.stderr);
   const filters = JSON.parse(result.stdout);
   for (const [component, job, examples] of [
-    [
-      'pi-structured-return',
-      'structured-return-native',
-      [
-        'native/src/main.rs',
-        'native/Cargo.lock',
-        'extensions/structured-return/index.ts',
-        '__tests__/native-protocol.test.ts',
-      ],
-    ],
     [
       'pi-remembrancer',
       'remembrancer-native',
@@ -153,11 +143,10 @@ test('CI selects each native matrix only for its declared package', () => {
         'README.md',
         '.github/workflows/ci.yml',
         '.github/workflows/junction-native.yml',
-        '.github/workflows/structured-return-native.yml',
         '.github/workflows/remembrancer-native.yml',
         '.github/workflows/pr-title-check.yml',
         'packages/pi-merge-ready/extensions/merge-ready/index.ts',
-        ...['pi-structured-return', 'pi-remembrancer', 'pi-cmux-junction']
+        ...['pi-remembrancer', 'pi-cmux-junction']
           .filter((other) => other !== component)
           .map((other) => `packages/${other}/package.json`),
       ].map((file) => [[file], false]),

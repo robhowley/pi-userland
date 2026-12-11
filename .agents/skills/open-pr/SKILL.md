@@ -35,7 +35,7 @@ The title must follow conventional commits with a **package scope**:
 ### Title Examples
 
 ```
-feat(pi-structured-return): add JSON parser for tool outputs
+feat(pi-openrouter): add CSV export for usage
 fix(pi-spinner-verbs): handle null response gracefully
 chore(root): update pnpm to v9.15.0
 docs: update package installation guide
@@ -54,7 +54,7 @@ The description must be **super terse** bullet points:
 ### Good Examples
 
 ```
-- add JSON parser for structured-return
+- export OpenRouter usage as CSV
 - handle null response in spinner-verbs
 - update pnpm to v9.15.0
 - fix off-by-one error in paginated results
