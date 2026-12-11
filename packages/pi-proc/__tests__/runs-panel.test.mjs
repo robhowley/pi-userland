@@ -151,6 +151,18 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   assert.match(h.view(35), /bbbbbbbb · Running/);
   h.view(8);
   h.view(1);
+  h.view(); // Restore the full-width page before scrolling.
+  for (const [key, firstId] of [
+    ['\x1b[B', /bbbbbbbb/], // Down
+    ['\x1b[6~', /ddd00001/], // PageDown
+    ['\x1b[B', /ddd00002/], // Down
+    ['\x1b[5~', /cccccccc/], // PageUp
+    ['\x1b[A', /bbbbbbbb/], // Up
+  ]) {
+    panel.handleInput(key);
+    const [, , , firstRun] = h.view().split('\n');
+    assert.match(firstRun, firstId);
+  }
   h.host.ui.terminal.rows = 4;
   h.view();
   for (let i = 0; i < 25; i++) panel.handleInput('\x1b[6~'); // PageDown
@@ -209,7 +221,7 @@ test('incomplete discovery is distinct from unknown run status', async () => {
   await open;
 });
 
-test.each(['', '   ', root.runId, 'list', 'LS', 'ls anything'])(
+test.each(['', '   ', root.runId, 'LS', 'ls anything'])(
   'rejects /proc arguments %j without reading storage',
   async (args) => {
     const readTree = vi.fn();

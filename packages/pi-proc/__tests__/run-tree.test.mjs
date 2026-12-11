@@ -50,6 +50,12 @@ function run(fields = {}, trackingReady = true) {
   return record.runId;
 }
 
+function readFixtureState(id) {
+  const record = JSON.parse(readFileSync(join(runs, id, 'status.json'), 'utf8'));
+  assert.equal(record.runId, id);
+  return record;
+}
+
 function marker(id, value) {
   const dir = join(runs, id);
   writeFileSync(join(dir, 'exit.tmp'), value);
@@ -305,11 +311,7 @@ test('reads each status once and probes only the selected trees', async () => {
   );
   marker(unrelated[0], 'invalid exit');
 
-  const readState = vi.fn((id) => {
-    const record = JSON.parse(readFileSync(join(runs, id, 'status.json'), 'utf8'));
-    assert.equal(record.runId, id);
-    return record;
-  });
+  const readState = vi.fn(readFixtureState);
   const verifyLive = vi.fn(({ runId }) => runId === root);
   const tree = await scanRunTree(runs, session, readState, verifyLive);
 
@@ -326,17 +328,67 @@ test('reads each status once and probes only the selected trees', async () => {
   assert.equal(tree.partial, false);
 });
 
+test.each([
+  { budget: 'count', liveRuns: 65, probeDurationMs: 0, expectedProbes: 64 },
+  { budget: 'cumulative time', liveRuns: 3, probeDurationMs: 50, expectedProbes: 2 },
+])(
+  'keeps unprobed reachable rows unknown when the probe $budget budget is exhausted',
+  async ({ liveRuns, probeDurationMs, expectedProbes }) => {
+    const root = run();
+    const children = Array.from({ length: liveRuns }, () =>
+      run({
+        parentRunId: root,
+        launcherSessionId: otherSession,
+        status: 'running',
+        pid: process.pid,
+        processIdentity: 'probe-fixture',
+      }),
+    ).sort();
+    let now = 0;
+    const verifyLive = vi.fn(() => {
+      now += probeDurationMs;
+      return true;
+    });
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const tree = await scanRunTree(runs, session, readFixtureState, verifyLive);
+      assert.deepEqual(
+        verifyLive.mock.calls.map(([record]) => record.runId),
+        children.slice(0, expectedProbes),
+      );
+      assert.equal(tree.partial, true);
+      assert.deepEqual(
+        tree.rows.map(({ runId, depth, status }) => [runId, depth, status]),
+        [
+          [root, 0, 'finished'],
+          ...children.map((id, i) => [id, 1, i < expectedProbes ? 'running' : 'unknown']),
+        ],
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
 test('orders wide sibling lists by start time, then run ID', async () => {
   const root = run();
   const early = [];
   const late = [];
-  for (let i = 0; i < 513; i++) {
+  const children = Array.from({ length: 513 }, (_, i) => {
     const runId = `${i.toString(16).padStart(8, '0')}-0000-0000-0000-000000000000`;
-    const startedAt = i % 2 ? '2026-12-10T12:00:00.000Z' : '2026-12-10T13:00:00.000Z';
-    run({ runId, parentRunId: root, startedAt });
-    (i % 2 ? early : late).push(runId);
-  }
-  const tree = await readRunTree(session);
+    const isEarly = i % 2 !== 0;
+    const startedAt = isEarly ? '2026-12-10T12:00:00.000Z' : '2026-12-10T13:00:00.000Z';
+    (isEarly ? early : late).push(runId);
+    return run({ runId, parentRunId: root, startedAt });
+  });
+  // Feed descending IDs with alternating timestamps regardless of directory order.
+  const tree = await scanRunTree(
+    runs,
+    session,
+    (id) => readFixtureState(id === root ? root : children.pop()),
+    () => false,
+  );
+  assert.equal(children.length, 0);
   assert.equal(tree.partial, false);
   assert.deepEqual(
     tree.rows.map((row) => row.runId),

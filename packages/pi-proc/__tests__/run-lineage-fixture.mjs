@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { findPackageJSON } from 'node:module';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -18,7 +18,7 @@ const root = process.env.RUN_LINEAGE_ROOT;
 
 async function waitForGate(name, timeoutMs = 10000) {
   const deadline = Date.now() + timeoutMs;
-  while (!existsSync(join(root, name))) {
+  while (!existsSync(join(root, name)) && !existsSync(join(root, 'release-all-gates'))) {
     assert.ok(Date.now() < deadline, `fixture gate timed out: ${name}`);
     await setTimeout(20);
   }
@@ -53,7 +53,7 @@ export default function runLineageFixture(pi) {
         step === 'runs launch'
           ? { action: 'run', mode: 'async', prompt: 'lineage runs director' }
           : step === 'runs other'
-            ? { action: 'run', agent: 'other', prompt: 'lineage runs leaf' }
+            ? { action: 'run', prompt: 'lineage runs leaf' }
             : undefined;
       const stream = createAssistantMessageEventStream();
       stream.end({
@@ -136,6 +136,9 @@ export default function runLineageFixture(pi) {
           const worker = await run('worker A', { mode: 'async', cwd: '../worker' });
           await run('detached', { mode: 'detached' });
           await waitForGate('detached-ready');
+          const pending = join(root, 'independent-pi-pending');
+          // Register before spawning; a dead director cannot confirm that this Pi stopped.
+          writeFileSync(pending, '', { flag: 'wx' });
           // Deliberately inherit the exact environment, cwd, and even the session ID.
           // Store the independent transcript separately so the two Pis do not write one file.
           const command = exec(
@@ -150,6 +153,7 @@ export default function runLineageFixture(pi) {
             ],
             { timeout: 10000 },
           );
+          command.child.once('close', () => rmSync(pending));
           command.child.stdin.end();
           assert.equal((await command).stdout.trim(), sessionId);
           await wait(worker.runId);

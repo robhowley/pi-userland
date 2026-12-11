@@ -73,10 +73,41 @@ function lineageFixture() {
     return command;
   };
   const file = (run, name) => join(runs, run.runId, name);
+  const release = (gate) => writeFileSync(join(root, gate), '');
+
+  function runIds() {
+    return existsSync(runs)
+      ? readdirSync(runs, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+      : [];
+  }
+
+  async function cleanup() {
+    const deadline = Date.now() + 8000;
+    while (true) {
+      const ids = new Set(runIds());
+      const pending = [...ids].filter((runId) => !existsSync(file({ runId }, 'exit')));
+      // Check for the independent Pi after the director's exit and before re-listing runs.
+      if (existsSync(join(root, 'independent-pi-pending'))) pending.push('independent Pi');
+      if (!pending.length) {
+        // The top-level launcher is done. Re-list after seeing the known exits in case
+        // one of those runs created a nested run after the first listing.
+        pending.push(...runIds().filter((runId) => !ids.has(runId)));
+      }
+      if (!pending.length) break;
+      assert.ok(
+        Date.now() < deadline,
+        `Fixture kept at ${root}; awaiting exit for ${pending.join(', ')}`,
+      );
+      await setTimeout(20);
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+
   function records() {
     const entries = [];
-    if (!existsSync(runs)) return {};
-    for (const runId of readdirSync(runs)) {
+    for (const runId of runIds()) {
       const prompt = file({ runId }, 'prompt.txt');
       if (!existsSync(prompt)) continue;
       const step = readFileSync(prompt, 'utf8').slice('lineage '.length);
@@ -91,12 +122,11 @@ function lineageFixture() {
   mkdirSync(join(root, 'worker'));
   mkdirSync(join(root, 'grandchild'));
   writeFileSync(binary, `#!/bin/sh\nexec ${cli.map(quote).join(' ')} "$@"\n`, { mode: 0o700 });
-  return { root, profile, cwd, env, invoke, file, records };
+  return { root, profile, cwd, env, invoke, file, records, release, cleanup };
 }
 
 test('real Pi launches persist their immediate execution parent across cwd, mode and resume', async () => {
-  const { root, cwd, invoke, file, records } = lineageFixture();
-  const release = join(root, 'release-detached');
+  const { root, cwd, invoke, file, records, release, cleanup } = lineageFixture();
   try {
     const { stdout: launchOutput } = await invoke('launch');
     const launcherSessionId = launchOutput.trim();
@@ -130,7 +160,7 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
     // Compare the real Pi session IDs, not just pi-proc's original resume selector.
     assert.equal(readFileSync(file(resumed, 'stdout.log'), 'utf8').trim(), a.sessionId);
 
-    writeFileSync(release, '');
+    release('release-detached');
     await invoke(`settle ${detached.runId}`); // A fresh Pi in the same profile.
     const final = records();
     assert.equal(final.detached.runId, detached.runId);
@@ -176,16 +206,9 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
       detached: a.sessionId,
     });
   } finally {
-    try {
-      writeFileSync(release, '');
-      const detached = records().detached;
-      const deadline = Date.now() + 5000;
-      while (detached?.pid && !existsSync(file(detached, 'exit')) && Date.now() < deadline) {
-        await setTimeout(20);
-      }
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
+    // An unsuccessful CLI invocation may have left a director waiting at a gate.
+    release('release-all-gates');
+    await cleanup();
   }
 }, 45000);
 
@@ -305,17 +328,17 @@ function storeSnapshot(store) {
 
 const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
 const short = (run) => run.runId.slice(0, 8);
+const rootRow = (run) => `^ *[◷✓]( +)Run +${short(run)} +· +`;
 
 test('real /proc ls isolates conversations and follows a detached grandchild after reopen', async () => {
   const fixture = lineageFixture();
-  const { cwd, root, profile, env, file, records } = fixture;
+  const { cwd, profile, env, file, records, release, cleanup } = fixture;
   const store = join(profile, 'pi-proc');
   for (const [key, value] of Object.entries(env)) {
     if (key !== 'PATH') vi.stubEnv(key, value);
   }
   vi.stubEnv('PI_PROC_HOME', undefined);
   vi.stubEnv('PI_PROC_MANAGED_RUN', undefined);
-  const release = (gate) => writeFileSync(join(root, gate), '');
   const command = '/proc ls';
   const heading = /^ *Pi process ledger *$/m;
   const empty = /No tracked launches for this conversation/;
@@ -350,7 +373,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     const sessionFile = ui.session.sessionManager.getSessionFile();
     assert.ok(sessionFile && existsSync(sessionFile));
     assert.equal(director.launcherSessionId, originalSessionId);
-    const directorRow = `^ [◷✓]  Run ${short(director)} · `;
+    const directorRow = rootRow(director);
     const originalSession = ui.conversation();
     const beforeOpen = storeSnapshot(store);
 
@@ -362,7 +385,8 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.deepEqual(storeSnapshot(store), beforeOpen);
 
     release('start-runs-worker');
-    await ui.see(/^ *Runs: 3 running *$/m);
+    const threeRunning = /^ *Runs: 3 running *$/m;
+    await ui.see(threeRunning);
     const { 'runs worker': worker, 'runs grandchild': grandchild } = records();
     assert.equal(worker.parentRunId, director.runId);
     assert.equal(worker.launcherSessionId, director.sessionId);
@@ -370,11 +394,21 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.equal(grandchild.launcherSessionId, worker.sessionId);
     assert.notEqual(grandchild.launcherSessionId, originalSessionId);
     assert.equal(grandchild.mode, 'detached');
-    await ui.see(
-      new RegExp(
-        `^ ◷ {4}↳ ${short(worker)} · Running[^\\n]*\\n ◷ {6}↳ ${short(grandchild)} · Running · detached`,
-        'm',
-      ),
+    const workerRow = new RegExp(`^ *◷( +)↳ +${short(worker)} +· +Running *$`, 'm');
+    const grandchildRow = new RegExp(
+      `^ *◷( +)↳ +${short(grandchild)} +· +Running +· +detached *$`,
+      'm',
+    );
+    // Ignore earlier terminal updates that may have shown only the director or worker.
+    const [, rows] = ui.output().split(threeRunning);
+    const directorMatch = rows.match(new RegExp(`${directorRow}Running *$`, 'm'));
+    const workerMatch = rows.match(workerRow);
+    const grandchildMatch = rows.match(grandchildRow);
+    assert.ok(directorMatch && workerMatch && grandchildMatch, rows);
+    assert.ok(directorMatch.index < workerMatch.index && workerMatch.index < grandchildMatch.index);
+    assert.ok(
+      directorMatch[1].length < workerMatch[1].length &&
+        workerMatch[1].length < grandchildMatch[1].length,
     );
     ui.clearOutput();
     release('finish-runs-worker');
@@ -395,15 +429,12 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     const otherSessionId = ui.session.sessionManager.getSessionId();
     assert.notEqual(otherSessionId, originalSessionId);
     assert.doesNotMatch(await checkPanel(empty), new RegExp(directorRow, 'm'));
-    const agents = join(cwd, '.pi', 'agents');
-    mkdirSync(agents, { recursive: true });
-    writeFileSync(join(agents, 'other.md'), '---\nname: other\n---\n');
     await ui.session.prompt('lineage runs other');
     const other = records()['runs leaf'];
     assert.ok(other, 'The second conversation must also launch a run');
     assert.equal(other.launcherSessionId, otherSessionId);
     assert.equal(other.parentRunId, null);
-    const otherRow = `^ ✓  other ${short(other)} · `;
+    const otherRow = rootRow(other);
     assert.doesNotMatch(
       await checkPanel(/^ *Runs: 1 finished *$/m, new RegExp(`${otherRow}Finished *$`, 'm')),
       new RegExp(directorRow, 'm'),
@@ -456,24 +487,11 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.doesNotMatch(await checkPanel(empty), new RegExp(directorRow, 'm'));
   } finally {
     try {
+      release('release-all-gates');
       await ui?.stop();
+      await cleanup();
     } finally {
-      try {
-        release('start-runs-worker');
-        release('finish-runs-worker');
-        release('finish-runs-director');
-        release('finish-runs-grandchild');
-        const deadline = Date.now() + 8000;
-        while (
-          Date.now() < deadline &&
-          Object.values(records()).some((run) => !existsSync(file(run, 'exit')))
-        ) {
-          await setTimeout(20);
-        }
-      } finally {
-        vi.unstubAllEnvs();
-        rmSync(root, { recursive: true, force: true });
-      }
+      vi.unstubAllEnvs();
     }
   }
 }, 45000);
