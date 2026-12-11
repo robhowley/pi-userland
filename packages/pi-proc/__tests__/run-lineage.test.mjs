@@ -458,10 +458,7 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     const grandchildMatch = rows.match(grandchildRow);
     assert.ok(directorMatch && workerMatch && grandchildMatch, rows);
     assert.ok(directorMatch.index < workerMatch.index && workerMatch.index < grandchildMatch.index);
-    assert.ok(
-      directorMatch[1].length < workerMatch[1].length &&
-        workerMatch[1].length < grandchildMatch[1].length,
-    );
+    assert.deepEqual([directorMatch[1], workerMatch[1], grandchildMatch[1]], ['  ', '  ', '    ']);
     ui.clearOutput();
     release('finish-runs-worker');
     const finishedWorker = new RegExp(`^.│ +✓ +↳ +anon +${short(worker)} +`, 'm');

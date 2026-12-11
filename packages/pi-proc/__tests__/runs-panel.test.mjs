@@ -241,7 +241,8 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
     assert.doesNotMatch(full, /\b(?:Status|Finished|Running|Failed|Unknown)\b/);
     const fileColumn = width === 78 ? ` +${links}` : '';
     assert.match(full, new RegExp(`11234567 +-${fileColumn} +detached`));
-    assert.match(full, new RegExp(`31234567 +00:00${fileColumn} +exit 31`));
+    assert.match(full, new RegExp(`31234567 +00:00${fileColumn} +│$`, 'm'));
+    assert.doesNotMatch(full, /\bexit \d+\b/);
     const headingColumn = (label) => visibleWidth(headings.slice(0, headings.indexOf(label)));
     const idStart = headingColumn('Run ID') - 1; // One blank cell on either side of Run ID.
     const durationCenter = headingColumn('Duration') + visibleWidth('Duration') / 2;
@@ -258,21 +259,21 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
     assert.doesNotMatch(top, /41234567|Run ID/);
     assert.match(top, /✓  scout-luna +01234567/);
     assert.match(top, /◷  worker-normal +11234567/);
-    assert.match(top, /\? {4}↳ verifier/);
+    assert.match(top, /\?  ↳ verifier/);
     panel.handleInput('\x1b[6~'); // PageDown
     const bottom = h.view(width);
     assert.doesNotMatch(bottom, /01234567/);
-    assert.match(bottom, /✕ {6}↳ second-o/);
-    assert.match(bottom, /✓ {12,14}↳ 長+… +41234567/);
+    assert.match(bottom, /✕ {4}↳ second-o/);
+    assert.match(bottom, /✓ {12}↳ 長+… +41234567/);
     assertColumns(top, [0, 1, 2], idStart, durationCenter);
     assertColumns(bottom, [2, 3, 4], idStart, durationCenter);
     panel.handleInput('\x1b[5~'); // PageUp
   }
   h.host.ui.terminal.rows = 14;
   const narrow = h.view(36);
-  assert.doesNotMatch(narrow, /Duration|01:05|00:00|100:05|detached|exit 31|prompt|stdout|stderr/);
+  assert.doesNotMatch(narrow, /Duration|01:05|00:00|100:05|detached|prompt|stdout|stderr/);
   assert.match(narrow, /scout-luna +01234567/);
-  assert.match(narrow, /↳ second-opinion +31234567/);
+  assert.match(narrow, /✕ {4}↳ second-opinion +31234567/);
   panel.handleInput('\x1b');
   await open;
 });
@@ -295,7 +296,7 @@ test('the duration heading stays centered when a value widens its column', async
   await open;
 });
 
-test('an 80-column terminal fits links, duration, and both details with a long agent', async () => {
+test('a failed row fits links, duration, and detached on an 80-column terminal', async () => {
   const rows = [
     root,
     {
@@ -312,7 +313,10 @@ test('an 80-column terminal fits links, duration, and both details with a long a
   const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
   const open = h.open();
   await tick();
-  assert.match(h.view(), /✕  ↳ w… bbbbbbbb +01:00 {2,3}prompt  stdout  stderr exit 255 · detached/);
+  assert.match(
+    h.view(),
+    /✕  ↳ workerworker… bbbbbbbb +01:00 {2,3}prompt  stdout  stderr detached +│$/m,
+  );
   h.host.panel.handleInput('\x1b');
   await open;
 });
@@ -351,7 +355,7 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.match(first, /Current session +2 running · 1 finished · 1 unknown/);
   assert.match(
     first,
-    /✓  Director +00000000 prompt  stdout  stderr +│\n│ +\? {4}↳ Intermediate +00000002 prompt  stdout  stderr +│\n│ +◷ {6}↳ Worker +00000003 prompt  stdout  stderr +│\n│ +◷  Live root +00000005 prompt  stdout  stderr +│/,
+    /✓  Director +00000000 prompt  stdout  stderr +│\n│ +\?  ↳ Intermediate +00000002 prompt  stdout  stderr +│\n│ +◷ {4}↳ Worker +00000003 prompt  stdout  stderr +│\n│ +◷  Live root +00000005 prompt  stdout  stderr +│/,
   );
   assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll/);
   assert.doesNotMatch(first, runRange);
@@ -404,7 +408,46 @@ test.each([false, true])('ps reports no running runs (partial: %s)', async (part
   await open;
 });
 
-test('sixteen runs and headings fit at 80×24 without adding blank rows on tall screens', async () => {
+test.each(['ls', 'ps'])('/proc %s reserves 16 list rows', async (command) => {
+  const empty = command === 'ps' ? /No running runs/ : /No tracked launches for this conversation/;
+  for (const count of [0, 1, 15, 16, 17]) {
+    const rows = finishedRows(count).map((row) => ({
+      ...row,
+      status: command === 'ps' ? 'running' : 'finished',
+    }));
+    const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
+    const { ui } = h.host;
+    const open = h.open(command);
+    await tick();
+    const { panel } = h.host;
+    const ids = (view) => view.match(/\b[0-9a-f]{8}\b/g) ?? [];
+    for (const height of [24, 60]) {
+      ui.terminal.rows = height;
+      const view = h.view();
+      const listStart = count ? 4 : 3;
+      const list = view.split('\n').slice(listStart, listStart + 16);
+      assert.equal(list.length, 16);
+      assert.deepEqual(ids(list.join('\n')), shortIds(rows.slice(0, 16)));
+      if (!count) assert.match(list[0], empty);
+      for (const blank of list.slice(Math.max(1, count))) assert.match(blank, /^│ +│$/);
+      panel.handleInput('\x1b[6~'); // PageDown
+      if (count <= 16) {
+        assert.doesNotMatch(view, /scroll/);
+        assert.equal(h.view(), view);
+      } else {
+        assert.match(view, /1–16 of 17 +│$/m);
+        const last = h.view();
+        assert.deepEqual(ids(last), shortIds(rows.slice(1)));
+        assert.match(last, /2–17 of 17 +│$/m);
+        panel.handleInput('\x1b[5~'); // PageUp
+      }
+    }
+    panel.handleInput('\x1b');
+    await open;
+  }
+});
+
+test('sixteen runs and headings fit at 80×24 but scroll on a shorter terminal', async () => {
   const rows = finishedRows(16);
   const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
   const open = h.open();
@@ -430,12 +473,12 @@ test('sixteen runs and headings fit at 80×24 without adding blank rows on tall 
 });
 
 test.each([
-  [32, false],
-  [33, true],
+  [24, false],
+  [25, true],
 ])(
-  '80×%i fits 24 actual runs and pages through overflow (partial: %s)',
+  '80×%i fits 16 actual runs and pages through overflow (partial: %s)',
   async (height, partial) => {
-    const rows = finishedRows(51);
+    const rows = finishedRows(35);
     const runLinks = vi.fn(() => links);
     const h = harness(vi.fn().mockResolvedValue({ rows, partial }), runLinks);
     const open = h.open();
@@ -446,18 +489,18 @@ test.each([
     const first = h.view();
     assert.deepEqual(
       runLinks.mock.calls.flat(),
-      rows.slice(0, 24).map(({ runId }) => runId),
+      rows.slice(0, 16).map(({ runId }) => runId),
     );
     runLinks.mockClear();
     const narrow = h.view(40);
     assert.doesNotMatch(narrow, /prompt|stdout|stderr/);
-    assert.match(narrow, /^│ Esc · ↑↓ · PgUp\/PgDn +1–24 of 51 │$/m);
+    assert.match(narrow, /^│ Esc · ↑↓ · PgUp\/PgDn +1–16 of 35 │$/m);
     assert.deepEqual(runLinks.mock.calls, []);
     assert.match(
       first,
       partial
-        ? /Pi process ledger +│\n│ +Current session +51 finished +│\n│ +Partial results +│\n│ +Agent +Run ID +│/
-        : /Pi process ledger +│\n│ +Current session +51 finished +│\n│ +Agent +Run ID +│/,
+        ? /Pi process ledger +│\n│ +Current session +35 finished +│\n│ +Partial results +│\n│ +Agent +Run ID +│/
+        : /Pi process ledger +│\n│ +Current session +35 finished +│\n│ +Agent +Run ID +│/,
     );
     assert.equal([...first.matchAll(/Partial results/g)].length, Number(partial));
     const [, title, session, following] = panel.render(78);
@@ -466,26 +509,26 @@ test.each([
     assert.ok(following.includes(inlayBg));
     if (partial) assert.ok(following.includes(theme.fg('warning', 'Partial results')));
     assert.equal(first.split('\n').length, height - 2);
-    assert.match(first, /^│ {2}Esc close · ↑↓ scroll · PgUp\/PgDn +1–24 of 51 {2}│$/m);
-    assert.deepEqual(visibleRuns(first), shortIds(rows.slice(0, 24)));
+    assert.match(first, /^│ {2}Esc close · ↑↓ scroll · PgUp\/PgDn +1–16 of 35 {2}│$/m);
+    assert.deepEqual(visibleRuns(first), shortIds(rows.slice(0, 16)));
     const checkPage = (from, to) => {
       const view = h.view();
       assert.deepEqual(visibleRuns(view), shortIds(rows.slice(from - 1, to)));
-      assert.match(view, new RegExp(`${from}–${to} of 51 {2}│$`, 'm'));
+      assert.match(view, new RegExp(`${from}–${to} of 35 {2}│$`, 'm'));
     };
-    panel.handleInput('\x1b[6~'); // PageDown advances by 24 runs, not panel height.
-    checkPage(25, 48);
+    panel.handleInput('\x1b[6~'); // PageDown advances by 16 runs, not panel height.
+    checkPage(17, 32);
     panel.handleInput('\x1b[6~');
-    checkPage(28, 51);
+    checkPage(20, 35);
     panel.handleInput('\x1b[5~'); // PageUp uses the same run budget from the clamped offset.
-    checkPage(4, 27);
+    checkPage(4, 19);
     ui.terminal.rows = 80;
-    checkPage(4, 27);
+    checkPage(4, 19);
     panel.handleInput('\x1b[5~');
-    checkPage(1, 24);
+    checkPage(1, 16);
     if (partial) {
       const cramped = h.view(12);
-      assert.match(cramped, /^Pi process …\nCurrent ses…\nPartial\nresults\n 51 finished\n/);
+      assert.match(cramped, /^Pi process …\nCurrent ses…\nPartial\nresults\n 35 finished\n/);
       assert.match(cramped, /Esc · ↑↓$/);
       assert.doesNotMatch(cramped, runRange);
 
@@ -498,7 +541,7 @@ test.each([
       const warningAndRun = h.view();
       assert.match(warningAndRun, /Partial results/);
       assert.deepEqual(visibleRuns(warningAndRun), shortIds(rows.slice(0, 1)));
-      assert.match(warningAndRun, /1–1 of 51$/);
+      assert.match(warningAndRun, /1–1 of 35$/);
     }
     panel.handleInput('\x1b');
     await open;
@@ -522,13 +565,15 @@ test('a tall, skinny viewport can page wrapped counts without spending the run b
   assert.equal(marks(first).length, 0);
   h.host.panel.handleInput('\x1b[6~');
   const next = h.view(1);
-  assert.ok(next.split('\n').length > 24);
-  assert.equal(marks(next).length, 24);
-  h.host.panel.handleInput('\x1b[6~');
-  assert.equal(marks(h.view(1)).length, 24);
+  assert.ok(next.split('\n').length > 16);
+  assert.equal(marks(next).length, 16);
+  for (let i = 0; i < 2; i++) {
+    h.host.panel.handleInput('\x1b[6~');
+    assert.equal(marks(h.view(1)).length, 16);
+  }
   h.host.panel.handleInput('\x1b[6~');
   const last = marks(h.view(1));
-  assert.equal(last.length, 24);
+  assert.equal(last.length, 16);
   assert.equal(last.at(-1), '✓');
   h.host.panel.handleInput('\x1b');
   await open;
@@ -629,7 +674,7 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   );
   assert.match(
     h.view(),
-    /\n│ +✓  Director +aaaaaaaa prompt  stdout  stderr +│\n│ +◷ {4}↳ Implementer +bbbbbbbb prompt  stdout  stderr detached +│\n│ +✕ {6}↳ Reviewer +cccccccc prompt  stdout  stderr exit 31 +│\n│ +✓  anon +eeeeeeee prompt  stdout  stderr +│/,
+    /\n│ +✓  Director +aaaaaaaa prompt  stdout  stderr +│\n│ +◷  ↳ Implementer +bbbbbbbb prompt  stdout  stderr detached +│\n│ +✕ {4}↳ Reviewer +cccccccc prompt  stdout  stderr +│\n│ +✓  anon +eeeeeeee prompt  stdout  stderr +│/,
   );
   const [, , , , finished, running, failed] = panel.render(78);
   assert.ok(finished.includes(theme.fg('success', '✓')));
@@ -655,11 +700,11 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   assert.match(h.view(), /^ +\? +↳ 長+… +ddd00014 prompt  stdout  stderr$/m);
   h.host.ui.terminal.rows = 28;
   const resized = h.view().split('\n');
-  assert.equal(resized.length, 26);
+  assert.equal(resized.length, 25);
   assert.match(resized[4], /Agent +Run ID +│/);
-  assert.match(resized[5], /aaaaaaaa/);
-  assert.match(resized.at(-3), /ddd00014/);
-  assert.doesNotMatch(resized.at(-2), /scroll/);
+  assert.match(resized[5], /eeeeeeee/);
+  assert.match(resized[20], /ddd00014/);
+  assert.match(resized.at(-2), /4–19 of 19 +│$/);
   await advance();
   assert.match(h.view(), /✓ +Director +aaaaaaaa/);
   assert.doesNotMatch(h.view(), /scroll|Partial results/);
@@ -710,9 +755,11 @@ test.each(['ls', 'ps'])(
         rows: [{ ...root, status: command === 'ls' ? 'unknown' : 'running' }],
       });
     const h = harness(readTree);
+    h.host.ui.terminal.rows = 60;
     const open = h.open(command);
     await Promise.resolve();
     assert.match(h.view(), /Current session +│\n│ +Reading runs…/);
+    assert.equal(h.view().split('\n').length, 6);
     await tick();
     assert.match(
       h.view(),
@@ -722,6 +769,7 @@ test.each(['ls', 'ps'])(
       h.view(),
       /No tracked launches|No running runs|Partial results|Reading runs|Run ID/,
     );
+    assert.equal(h.view().split('\n').length, 6);
     await advance();
     assert.match(
       h.view(),

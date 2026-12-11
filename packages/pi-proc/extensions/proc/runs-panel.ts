@@ -19,7 +19,7 @@ const statuses = {
 } as const;
 
 const overlayWidth = 78;
-const maxVisibleRuns = 24;
+const maxVisibleRuns = 16;
 const rowsPerYield = 1024;
 const idWidth = 8;
 const markWidth = Math.max(...Object.values(statuses).map(({ mark }) => visibleWidth(mark)));
@@ -60,12 +60,7 @@ function formatDuration(ms: number): string {
 }
 
 function runDetails(run: RunTree['rows'][number]): string {
-  return [
-    run.status === 'failed' && typeof run.exitCode === 'number' ? `exit ${run.exitCode}` : '',
-    run.mode === 'detached' ? 'detached' : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  return run.mode === 'detached' ? 'detached' : '';
 }
 
 function runColumns(width: number, widths: { agent: number; duration: number; details: number }) {
@@ -118,8 +113,11 @@ function renderRun(
   const arrow = run.depth && columns.agent >= visibleWidth('↳ ') ? '↳ ' : '';
   // Leave room for a wide grapheme and an ellipsis before adding depth spacing.
   const nameReserve = visibleWidth(fit(name, 3));
-  const maxDepth = Math.max(0, Math.floor((columns.agent - visibleWidth(arrow) - nameReserve) / 2));
-  const indent = '  '.repeat(Math.min(run.depth, maxDepth)) + arrow;
+  const maxIndentLevels = Math.max(
+    0,
+    Math.floor((columns.agent - visibleWidth(arrow) - nameReserve) / 2),
+  );
+  const indent = arrow ? '  '.repeat(Math.min(run.depth - 1, maxIndentLevels)) + arrow : '';
   const nameWidth = columns.agent - visibleWidth(indent);
   // Clip plain text before coloring so truncation cannot reset the card background.
   const shownName = nameWidth > 0 ? fit(name, nameWidth) : '';
@@ -241,7 +239,7 @@ export function registerRunsCommand(
                 counts[row.status]++;
                 nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
                 if (nextWidths.agent < overlayWidth) {
-                  const indentWidth = row.depth ? 2 * row.depth + visibleWidth('↳ ') : 0;
+                  const indentWidth = row.depth ? 2 * (row.depth - 1) + visibleWidth('↳ ') : 0;
                   const nameWidth = visibleWidth(fit(runName(row), overlayWidth));
                   nextWidths.agent = Math.min(
                     overlayWidth,
@@ -356,11 +354,13 @@ export function registerRunsCommand(
                   );
                   cardHeader.push(theme.fg('dim', headings));
                 }
+                const listSpace = runSpace - Number(showHeadings);
+                const listPadding =
+                  tree && listSpace >= maxVisibleRuns
+                    ? Math.max(0, maxVisibleRuns - bodyLength)
+                    : 0;
                 const spare =
-                  runSpace -
-                  Number(showHeadings) -
-                  Math.min(rows.length, maxVisibleRuns) -
-                  messages.length;
+                  listSpace - Math.min(rows.length, maxVisibleRuns) - messages.length - listPadding;
                 const cardPadding = framed && rows.length > 0 && spare >= 1;
                 const bottomGap = cardPadding && spare >= 2;
                 const viewport =
@@ -405,6 +405,8 @@ export function registerRunsCommand(
                       ),
                     );
                 }
+                // Pad only the rendered list, not the content that can be scrolled.
+                for (let i = 0; i < listPadding; i++) lines.push(card(''));
                 if (cardPadding) lines.push(card(''));
                 if (bottomGap) lines.push(line(''));
                 if (showFooter) {
