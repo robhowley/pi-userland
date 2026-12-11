@@ -1,23 +1,22 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import fs, {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import fs, { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, test, vi } from 'vitest';
+import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-session-ownership-'));
 const home = join(root, 'state');
 const runs = join(home, 'runs');
-const locks = join(home, 'locks');
+(await openTestLedger(home)).close();
+const ownsSession = (id) =>
+  withRunDb(
+    home,
+    (db) => db.prepare('SELECT owns_session FROM runs WHERE run_id = ?').get(id).owns_session,
+  );
 process.env.PI_PROC_HOME = home;
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const { default: piProc } = await import('../extensions/proc/index.ts');
@@ -63,13 +62,8 @@ function seed(platform, overrides = {}) {
     processIdentity: platform === 'linux' ? 'linux:123' : 'darwin:Mon Nov 30 12:00:00 2026',
     ...overrides,
   };
-  writeFileSync(join(dir, 'status.json'), JSON.stringify(state));
-  const pointer = join(
-    locks,
-    createHash('sha256').update(`${root}\0${sessionId}`).digest('hex') + '.lock',
-  );
-  writeFileSync(pointer, runId);
-  return { state, pointer, dir };
+  seedRun(home, state, { ownsSession: true });
+  return { state, dir };
 }
 
 async function resume(released) {
@@ -87,18 +81,17 @@ async function resume(released) {
     // Stop at the existing spawn boundary, without launching or signaling any process.
     assert.ok(response.content[0].text.includes(admitted), response.content[0].text);
     assert.equal(spawned, 1, 'the completed session admits a replacement run');
-    assert.notEqual(readFileSync(fixture.pointer, 'utf8'), fixture.state.runId);
+    assert.equal(ownsSession(fixture.state.runId), 0);
   } else {
     assert.match(response.content[0].text, /already running/);
     assert.equal(spawned, 0);
-    assert.equal(readFileSync(fixture.pointer, 'utf8'), fixture.state.runId);
+    assert.equal(ownsSession(fixture.state.runId), 1);
   }
   assert.deepEqual(signals, [], 'ownership checks never signal the group');
 }
 
 beforeEach(() => {
-  mkdirSync(runs, { recursive: true });
-  mkdirSync(locks, { recursive: true });
+  mkdirSync(runs, { recursive: true, mode: 0o700 });
   signals = [];
   spawned = 0;
   evidence = {
@@ -112,8 +105,6 @@ beforeEach(() => {
   };
   const read = fs.readFileSync;
   vi.spyOn(fs, 'readFileSync').mockImplementation((path, ...args) => {
-    if (evidence.statusUnreadable && path === join(fixture.dir, 'status.json'))
-      throw Object.assign(new Error('status denied'), { code: 'EACCES' });
     if (path === `/proc/${pid}/stat`) {
       if (evidence.unavailable || evidence.leaderless)
         throw Object.assign(new Error('stat unavailable'), { code: 'ENOENT' });
@@ -163,7 +154,7 @@ afterEach(() => {
   syncBuiltinESMExports();
   Object.defineProperty(process, 'platform', platformDescriptor);
   rmSync(runs, { recursive: true, force: true });
-  rmSync(locks, { recursive: true, force: true });
+  withRunDb(home, (db) => db.exec('DELETE FROM runs'));
 });
 afterAll(async () => {
   await hooks.get('session_shutdown')({}, ctx);
@@ -180,7 +171,9 @@ describe.each(['linux', 'darwin'])('%s terminal session ownership', (platform) =
     '%s releases a reused group ID with a different start and wrong marker',
     async (status) => {
       fixture.state.status = status;
-      writeFileSync(join(fixture.dir, 'status.json'), JSON.stringify(fixture.state));
+      withRunDb(home, (db) =>
+        db.prepare('UPDATE runs SET status = ? WHERE run_id = ?').run(status, fixture.state.runId),
+      );
       evidence.start = '456';
       evidence.date = 'Mon Nov 30 12:01:00 2026';
       evidence.marker = false;
@@ -212,8 +205,11 @@ describe.each(['linux', 'darwin'])('%s terminal session ownership', (platform) =
         'other-platform': platform === 'linux' ? 'darwin:Mon Nov 30 12:00:00 2026' : 'linux:123',
         malformed: `${platform}:not-a-start`,
       };
-      fixture.state.processIdentity = identities[identity];
-      writeFileSync(join(fixture.dir, 'status.json'), JSON.stringify(fixture.state));
+      withRunDb(home, (db) =>
+        db
+          .prepare('UPDATE runs SET process_identity = ? WHERE run_id = ?')
+          .run(identities[identity] ?? null, fixture.state.runId),
+      );
       evidence.start = '456';
       evidence.date = 'Mon Nov 30 12:01:00 2026';
       await resume(false);
@@ -268,29 +264,7 @@ describe.each(['linux', 'darwin'])('%s terminal session ownership', (platform) =
       assert.equal(response.isError, true);
       assert.ok(response.content[0].text.includes(admitted), response.content[0].text);
       assert.equal(spawned, 1, 'an unrelated session passes admission');
-      assert.equal(readFileSync(fixture.pointer, 'utf8'), fixture.state.runId);
-      assert.deepEqual(signals, []);
-    },
-  );
-
-  test.each(['corrupt', 'unreadable'])(
-    '%s state remains an admission error when group status is unavailable',
-    async (fault) => {
-      evidence.tableUnavailable = true;
-      if (fault === 'corrupt') writeFileSync(join(fixture.dir, 'status.json'), '{');
-      else evidence.statusUnreadable = true;
-      const response = await execute({
-        action: 'run',
-        sessionId: fixture.state.sessionId,
-        prompt: 'not launched',
-      });
-      assert.equal(response.isError, true);
-      assert.match(
-        response.content[0].text,
-        fault === 'corrupt' ? /JSON|property name/ : /status denied/,
-      );
-      assert.equal(readFileSync(fixture.pointer, 'utf8'), fixture.state.runId);
-      assert.equal(spawned, 0);
+      assert.equal(ownsSession(fixture.state.runId), 1);
       assert.deepEqual(signals, []);
     },
   );
@@ -314,7 +288,7 @@ describe.each(['linux', 'darwin'])('%s terminal session ownership', (platform) =
     assert.equal(response.runs[0].outcome, 'refused');
     assert.match(response.runs[0].error, /Cannot verify process group leader/);
     assert.deepEqual(signals, []);
-    assert.ok(existsSync(fixture.pointer));
+    assert.equal(ownsSession(fixture.state.runId), 1);
   });
 
   if (platform === 'linux') {

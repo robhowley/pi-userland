@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, fork } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { getEventListeners, once } from 'node:events';
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -23,14 +22,21 @@ import { pathToFileURL } from 'node:url';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import { afterAll, test, vi } from 'vitest';
 import { Value } from '@sinclair/typebox/value';
+import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-process-'));
 const home = join(root, 'state');
 const runs = join(home, 'runs');
-const locks = join(home, 'locks');
-mkdirSync(runs, { recursive: true });
-mkdirSync(locks);
 process.env.PI_PROC_HOME = home;
+const ledger = await openTestLedger(home);
+const row = (id) => ledger.read(id);
+const ownsSession = (id, store = home) =>
+  withRunDb(
+    store,
+    (db) => db.prepare('SELECT owns_session FROM runs WHERE run_id = ?').get(id).owns_session,
+  );
+const deleteRun = (id, store = home) =>
+  withRunDb(store, (db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(id));
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const binary = join(root, 'fake-pi.cjs');
 writeFileSync(
@@ -79,7 +85,7 @@ piProc({
   on: (event, callback) => hooks.set(event, callback),
   sendMessage(message, options) {
     for (const run of message.details.runs) {
-      const saved = JSON.parse(readFileSync(join(runs, run.runId, 'status.json'), 'utf8'));
+      const saved = row(run.runId);
       assert.equal(saved.status, run.status);
       assert.ok(existsSync(run.logPath));
     }
@@ -148,24 +154,23 @@ async function worker(ready, env = {}) {
   };
 }
 
-function syntheticRun({ exit = false, sessionId = randomUUID() } = {}) {
+function syntheticRun({ exit, ownsSession = false, ...fields } = {}, store = home) {
   const runId = randomUUID();
-  const dir = join(runs, runId);
+  const dir = join(store, 'runs', runId);
   mkdirSync(dir);
-  writeFileSync(
-    join(dir, 'status.json'),
-    JSON.stringify({
-      runId,
-      sessionId,
-      cwd: root,
-      mode: 'detached',
-      status: 'running',
-      pid: process.pid,
-      startedAt: new Date().toISOString(),
-    }),
-  );
-  if (exit) writeFileSync(join(dir, 'exit'), '0');
-  return { runId, dir, sessionId };
+  const state = {
+    runId,
+    sessionId: randomUUID(),
+    cwd: root,
+    mode: 'detached',
+    status: 'running',
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+    ...fields,
+  };
+  seedRun(store, state, { ownsSession });
+  if (exit !== undefined) writeFileSync(join(dir, 'exit'), String(exit));
+  return { runId, dir, sessionId: state.sessionId };
 }
 
 function savedSession(sessionDir, id) {
@@ -174,13 +179,10 @@ function savedSession(sessionDir, id) {
   return session;
 }
 
-function lockPath(sessionId) {
-  return join(locks, createHash('sha256').update(`${root}\0${sessionId}`).digest('hex') + '.lock');
-}
-
 afterAll(async () => {
   vi.useRealTimers();
   await hooks.get('session_shutdown')({}, ctx);
+  ledger.close();
   for (const path of gates) writeFileSync(path, 'release');
   for (const child of processes) child.kill();
   // Let released detached wrappers record completion before removing their files.
@@ -203,7 +205,7 @@ test('relative PI_PROC_HOME supports a different child cwd and later run access'
   assert.equal(result.logPath, join(dir, 'stdout.log'));
   assert.equal(readFileSync(join(dir, 'prompt.txt'), 'utf8'), 'RELATIVE_HOME');
   assert.equal(readFileSync(join(dir, 'exit'), 'utf8'), '0');
-  assert.equal(JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8')).status, 'completed');
+  assert.equal(row(result.runId).status, 'completed');
   const reader = await worker(undefined, env);
   const waited = decode(await reader({ action: 'wait', runIds: [result.runId], timeoutMs: 0 }));
   assert.equal(waited.runs[0].status, 'completed');
@@ -385,9 +387,13 @@ test('aborted sync returns a starting status if the final read sees that persist
       controller.signal,
       ({ details: { runningPreview } }) => {
         controller.abort();
-        const path = join(runs, runningPreview.runId, 'status.json');
-        const state = JSON.parse(readFileSync(path, 'utf8'));
-        writeFileSync(path, JSON.stringify({ ...state, status: 'starting' }));
+        withRunDb(home, (db) =>
+          db
+            .prepare(
+              "UPDATE runs SET status = 'starting', pid = NULL, process_identity = NULL, revision = revision + 1 WHERE run_id = ?",
+            )
+            .run(runningPreview.runId),
+        );
       },
       ctx,
     );
@@ -560,7 +566,10 @@ test('real timeout and cancellation stop waiting, not the child or eventual noti
 });
 
 test('pre-aborted and blank-session runs create no run and spawn nothing', async () => {
+  const storedIds = () =>
+    withRunDb(home, (db) => db.prepare('SELECT run_id FROM runs ORDER BY run_id').all());
   const before = readdirSync(runs);
+  const beforeIds = storedIds();
   const signal = AbortSignal.abort();
   const response = await execute({ action: 'run', prompt: 'TASK' }, signal);
   assert.equal(response.isError, true);
@@ -571,6 +580,7 @@ test('pre-aborted and blank-session runs create no run and spawn nothing', async
     assert.equal(invalid.content[0].text, 'pi_process: sessionId cannot be empty');
   }
   assert.deepEqual(readdirSync(runs), before);
+  assert.deepEqual(storedIds(), beforeIds);
 });
 
 test.each([false, true])(
@@ -586,7 +596,7 @@ test.each([false, true])(
     const added = readdirSync(runs).filter((id) => !before.has(id));
     assert.equal(added.length, 1);
     const dir = join(runs, added[0]);
-    const state = JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8'));
+    const state = row(added[0]);
     if (resumed) assert.equal(state.sessionId, sessionId);
     const stdout = join(dir, 'stdout.log');
     rmSync(stdout);
@@ -600,7 +610,7 @@ test.each([false, true])(
         response.content[0].text.endsWith(`\nrunId: ${state.runId}\nsessionId: ${state.sessionId}`),
       );
       assert.doesNotMatch(response.content[0].text, /status:/);
-      assert.equal(readFileSync(lockPath(state.sessionId), 'utf8'), state.runId);
+      assert.equal(ownsSession(state.runId), 1);
     } finally {
       rmSync(stdout, { recursive: true });
       writeFileSync(stdout, '');
@@ -626,36 +636,38 @@ test('output tails are bounded while full logs and private prompt remain on disk
   assert.equal(statSync(join(runs, result.runId, 'prompt.txt')).mode & 0o777, 0o600);
 });
 
-test('filesystem wait rejects I/O errors and releases its watcher and abort listener', async () => {
+test('filesystem wait rejects a missing run and releases its watcher and abort listener', async () => {
   const state = syntheticRun();
   const signal = new AbortController().signal;
   const resources = () =>
     process.getActiveResourcesInfo().filter((type) => type === 'FSEventWrap').length;
   const before = resources();
   const pending = execute({ action: 'wait', runIds: [state.runId], timeoutMs: 2000 }, signal);
-  assert.equal(getEventListeners(signal, 'abort').length, 1);
-  rmSync(join(state.dir, 'status.json'));
+  await vi.waitFor(() => assert.equal(getEventListeners(signal, 'abort').length, 1));
+  deleteRun(state.runId);
   writeFileSync(join(state.dir, 'exit'), '0');
   const response = await pending;
   assert.equal(response.isError, true);
-  assert.match(response.content[0].text, /ENOENT/);
+  assert.match(response.content[0].text, /unknown run/i);
   assert.equal(getEventListeners(signal, 'abort').length, 0);
   await pause();
   assert.equal(resources(), before);
   rmSync(state.dir, { recursive: true });
 });
 
-test('polling wait rejects I/O errors and clears timers and abort listeners', async () => {
+test('polling wait rejects a missing run and clears timers and abort listeners', async () => {
   const state = syntheticRun();
   const signal = new AbortController().signal;
   vi.useFakeTimers();
   try {
     const pending = execute({ action: 'wait', runIds: [state.runId] }, signal);
-    rmSync(join(state.dir, 'status.json'));
+    await vi.advanceTimersByTimeAsync(0);
+    assert.equal(getEventListeners(signal, 'abort').length, 1);
+    deleteRun(state.runId);
     await vi.advanceTimersByTimeAsync(5000);
     const response = await pending;
     assert.equal(response.isError, true);
-    assert.match(response.content[0].text, /ENOENT/);
+    assert.match(response.content[0].text, /unknown run/i);
     assert.equal(vi.getTimerCount(), 0);
     assert.equal(getEventListeners(signal, 'abort').length, 0);
   } finally {
@@ -664,116 +676,82 @@ test('polling wait rejects I/O errors and clears timers and abort listeners', as
   }
 });
 
-test('admission reclaims historical pointers but preserves history and skips it on later sweeps', async () => {
+test('admission releases historical owners without altering artifacts or rewriting settled history', async () => {
   const session = savedSession();
   const transcript = session.getSessionFile();
   const source = readFileSync(transcript, 'utf8');
   const history = [
-    syntheticRun({ exit: true, sessionId: session.getSessionId() }),
-    syntheticRun({ exit: true }),
-    syntheticRun(),
-  ];
-  const completed = join(history[0].dir, 'status.json');
-  writeFileSync(
-    completed,
-    JSON.stringify({
-      ...JSON.parse(readFileSync(completed, 'utf8')),
+    syntheticRun({
+      ownsSession: true,
+      sessionId: session.getSessionId(),
       status: 'completed',
+      exit: 0,
       exitCode: 0,
       finishedAt: new Date().toISOString(),
+      pid: null,
     }),
-  );
-  writeFileSync(join(history[1].dir, 'exit'), '31');
-  const dead = join(history[2].dir, 'status.json');
-  writeFileSync(
-    dead,
-    JSON.stringify({
-      ...JSON.parse(readFileSync(dead, 'utf8')),
+    syntheticRun({ ownsSession: true, exit: 31, pid: 1073741824 }),
+    syntheticRun({
+      ownsSession: true,
       status: 'starting',
-      pid: undefined,
+      pid: null,
       startedAt: '2000-01-01T00:00:00.000Z',
     }),
-  );
-  const absent = lockPath(randomUUID());
-  writeFileSync(absent, randomUUID());
-  const missing = join(locks, 'missing.lock');
-  symlinkSync(join(root, 'absent-pointer-target'), missing);
-  for (const state of history) {
-    writeFileSync(lockPath(state.sessionId), state.runId);
-    for (const file of ['prompt.txt', 'stdout.log', 'stderr.log', 'final.json'])
-      writeFileSync(join(state.dir, file), `${state.runId}:${file}`);
-  }
+  ];
+  const artifacts = ['prompt.txt', 'stdout.log', 'stderr.log', 'final.json'];
+  for (const { dir, runId } of history)
+    for (const file of artifacts) writeFileSync(join(dir, file), `${runId}:${file}`);
   try {
     await run();
-    for (const state of history) {
-      assert.ok(!existsSync(lockPath(state.sessionId)), 'historical pointer was reclaimed');
-      for (const file of ['prompt.txt', 'stdout.log', 'stderr.log', 'final.json'])
-        assert.equal(readFileSync(join(state.dir, file), 'utf8'), `${state.runId}:${file}`);
+    for (const { dir, runId } of history) {
+      assert.equal(ownsSession(runId), 0);
+      for (const file of artifacts)
+        assert.equal(readFileSync(join(dir, file), 'utf8'), `${runId}:${file}`);
     }
-    assert.ok(!readdirSync(locks).includes('missing.lock'));
-    assert.ok(!existsSync(absent));
-    const waited = await call({ action: 'wait', runIds: history.map((state) => state.runId) });
+    const waited = await call({ action: 'wait', runIds: history.map(({ runId }) => runId) });
     assert.deepEqual(
-      waited.runs.map((state) => state.status),
-      ['completed', 'failed', 'failed'],
+      waited.runs.map(({ status, exitCode }) => [status, exitCode]),
+      [
+        ['completed', 0],
+        ['failed', 31],
+        ['failed', null],
+      ],
     );
+    const settled = history.map(({ runId }) => row(runId));
+    await run();
     assert.deepEqual(
-      waited.runs.map((state) => state.exitCode),
-      [0, 31, null],
+      history.map(({ runId }) => row(runId)),
+      settled,
     );
-    const statuses = history.map((state) => readFileSync(join(state.dir, 'status.json'), 'utf8'));
-    try {
-      // Any historical status read would now fail admission, not merely cost more time.
-      for (const state of history) writeFileSync(join(state.dir, 'status.json'), '{');
-      await run();
-    } finally {
-      history.forEach((state, index) =>
-        writeFileSync(join(state.dir, 'status.json'), statuses[index]),
-      );
-    }
     const resumed = await run({ sessionId: session.getSessionId() });
     assert.equal(resumed.status, 'completed');
     assert.ok(JSON.parse(resumed.result).argv.includes(session.getSessionId()));
     assert.equal(readFileSync(transcript, 'utf8'), source);
   } finally {
-    rmSync(absent, { force: true });
-    rmSync(missing, { force: true });
-    for (const state of history) rmSync(lockPath(state.sessionId), { force: true });
+    for (const { runId } of history) deleteRun(runId);
   }
 });
 
-test('admission retains startup-grace and live pointers', async () => {
-  const live = syntheticRun();
-  const starting = syntheticRun();
-  const status = join(starting.dir, 'status.json');
-  writeFileSync(
-    status,
-    JSON.stringify({
-      ...JSON.parse(readFileSync(status, 'utf8')),
-      status: 'starting',
-      pid: undefined,
-    }),
-  );
-  for (const state of [live, starting]) writeFileSync(lockPath(state.sessionId), state.runId);
+test('admission retains startup-grace and live ownership', async () => {
+  const live = syntheticRun({ ownsSession: true });
+  const starting = syntheticRun({ ownsSession: true, status: 'starting', pid: null });
   try {
     await run();
-    for (const state of [live, starting])
-      assert.equal(readFileSync(lockPath(state.sessionId), 'utf8'), state.runId);
-    assert.equal(JSON.parse(readFileSync(status, 'utf8')).status, 'starting');
+    for (const { runId } of [live, starting]) assert.equal(ownsSession(runId), 1);
+    assert.equal(row(starting.runId).status, 'starting');
   } finally {
-    for (const state of [live, starting]) {
-      rmSync(lockPath(state.sessionId), { force: true });
-      rmSync(state.dir, { recursive: true });
+    for (const { runId, dir } of [live, starting]) {
+      deleteRun(runId);
+      rmSync(dir, { recursive: true });
     }
   }
 });
 
-test('concurrent processes replace a terminal session pointer once, then wait and resume', async () => {
+test('concurrent processes reserve a completed session only once, then wait and resume', async () => {
   const sessionId = randomUUID();
   const first = await run({ sessionId });
   assert.equal(first.status, 'completed');
-  const pointer = lockPath(sessionId);
-  assert.equal(readFileSync(pointer, 'utf8'), first.runId);
+  assert.equal(row(first.runId).status, 'completed');
   const release = gate();
   const workers = await Promise.all(Array.from({ length: 4 }, () => worker()));
   const responses = await Promise.all(
@@ -786,10 +764,11 @@ test('concurrent processes replace a terminal session pointer once, then wait an
   for (const response of responses.filter((response) => response.isError))
     assert.match(response.content[0].text, /already running/);
   const active = decode(accepted[0]);
-  assert.equal(readFileSync(pointer, 'utf8'), active.runId);
+  assert.equal(ownsSession(first.runId), 0);
+  assert.equal(ownsSession(active.runId), 1);
   const historical = await call({ action: 'wait', runIds: [first.runId], timeoutMs: 0 });
   assert.equal(historical.runs[0].status, 'completed');
-  assert.equal(readFileSync(pointer, 'utf8'), active.runId);
+  assert.equal(ownsSession(active.runId), 1);
   const timed = await call({ action: 'wait', runIds: [active.runId], timeoutMs: 30 });
   assert.equal(timed.timedOut, true);
   assert.equal(timed.runs[0].status, 'running');
@@ -798,18 +777,17 @@ test('concurrent processes replace a terminal session pointer once, then wait an
   const completed = await pending;
   assert.equal(completed.timedOut, false);
   assert.equal(completed.runs[0].status, 'completed');
-  assert.equal(readFileSync(pointer, 'utf8'), active.runId);
   const resumed = await run({ sessionId });
   assert.equal(resumed.status, 'completed');
   const argv = JSON.parse(resumed.result).argv;
   assert.equal(argv[argv.indexOf('--session') + 1], sessionId);
-  assert.equal(readFileSync(pointer, 'utf8'), resumed.runId);
-  assert.equal(statSync(join(home, 'admission.sqlite')).mode & 0o777, 0o600);
+  assert.equal(ownsSession(active.runId), 0);
+  assert.equal(statSync(join(home, 'ledger.sqlite')).mode & 0o777, 0o600);
 }, 20000);
 
 // Give each cold worker startup its own test budget, retaining the full alias matrix.
 test.each(['id', 'file', 'relative file', 'prefix', 'link', 'relative link', 'file URL'])(
-  'native %s excludes all session aliases without changing stored pointers',
+  'native %s excludes all session aliases without changing ownership',
   async (selector) => {
     const session = savedSession();
     const id = session.getSessionId();
@@ -832,6 +810,8 @@ test.each(['id', 'file', 'relative file', 'prefix', 'link', 'relative link', 'fi
     const first = decode(
       await send({ action: 'run', prompt: `GATE:${release}`, sessionId, mode: 'detached' }),
     );
+    const owner = row(first.runId);
+    assert.equal(owner.ownsSession, true);
     try {
       for (const alias of Object.values(aliases)) {
         const response = await execute({ action: 'run', prompt: 'TASK', sessionId: alias });
@@ -846,6 +826,7 @@ test.each(['id', 'file', 'relative file', 'prefix', 'link', 'relative link', 'fi
       const otherCwd = await execute({ action: 'run', prompt: 'TASK', sessionId: file, cwd: '..' });
       assert.equal(otherCwd.isError, true);
       assert.match(otherCwd.content[0].text, /already running/);
+      assert.deepEqual(row(first.runId), owner);
     } finally {
       writeFileSync(release, 'release');
       await call({ action: 'wait', runIds: [first.runId], timeoutMs: 3000 });
@@ -945,16 +926,14 @@ test.each(['prefix', 'utf8', 'no-newline', 'limit-eof', 'limit-newline', 'empty'
       empty: '',
     }[variant];
     writeFileSync(file, source);
-    const state = syntheticRun({ sessionId: file });
-    const pointer = lockPath(file);
-    writeFileSync(pointer, state.runId);
+    const state = syntheticRun({ sessionId: file, ownsSession: true });
     try {
       const response = await execute({ action: 'run', prompt: 'TASK', sessionId: file });
       assert.equal(response.isError, true);
       assert.match(response.content[0].text, /already running/);
       assert.equal(readFileSync(file, 'utf8'), source);
     } finally {
-      rmSync(pointer);
+      deleteRun(state.runId);
       rmSync(state.dir, { recursive: true });
       rmSync(file);
     }
@@ -969,16 +948,14 @@ test.each([
   const session = savedSession();
   const file = session.getSessionFile();
   writeFileSync(file, source + JSON.stringify(session.getHeader()) + '\n');
-  const state = syntheticRun({ sessionId: file });
-  const pointer = lockPath(file);
-  writeFileSync(pointer, state.runId);
+  const state = syntheticRun({ sessionId: file, ownsSession: true });
   try {
     const response = await execute({ action: 'run', prompt: 'TASK', sessionId: file });
     assert.equal(response.isError, true);
     assert.match(response.content[0].text, pattern);
-    assert.equal(readFileSync(pointer, 'utf8'), state.runId);
+    assert.equal(ownsSession(state.runId), 1);
   } finally {
-    rmSync(pointer);
+    deleteRun(state.runId);
     rmSync(state.dir, { recursive: true });
     rmSync(file);
   }
@@ -1032,83 +1009,6 @@ test('fresh-run exclusion survives native session file creation', async () => {
   }
 });
 
-test('admission retains an unreadable or invalid active pointer and rejects a second launch', async () => {
-  for (const corrupt of [
-    (path) => {
-      chmodSync(path, 0);
-      return /EACCES|EPERM/;
-    },
-    (path) => {
-      rmSync(path);
-      mkdirSync(path);
-      return /EISDIR/;
-    },
-    (path) => {
-      writeFileSync(path, '{');
-      return /JSON/;
-    },
-    (path) => {
-      writeFileSync(path, JSON.stringify({ status: 'completed' }));
-      return /Invalid run state/;
-    },
-    (path) => {
-      rmSync(path);
-      return /ENOENT/;
-    },
-  ]) {
-    const state = syntheticRun();
-    const pointer = lockPath(state.sessionId);
-    const status = join(state.dir, 'status.json');
-    writeFileSync(pointer, state.runId);
-    const pattern = corrupt(status);
-    try {
-      for (const sessionId of [state.sessionId, randomUUID()]) {
-        const response = await execute({
-          action: 'run',
-          prompt: 'TASK',
-          sessionId,
-          mode: 'detached',
-        });
-        assert.equal(response.isError, true);
-        assert.match(response.content[0].text, pattern);
-        assert.equal(readFileSync(pointer, 'utf8'), state.runId);
-      }
-    } finally {
-      chmodSync(state.dir, 0o700);
-      if (existsSync(status)) chmodSync(status, 0o600);
-      rmSync(pointer, { force: true });
-      rmSync(state.dir, { recursive: true, force: true });
-    }
-  }
-});
-
-test.each(['unreadable', 'directory', 'invalid ID'])(
-  'admission fails closed and keeps an %s pointer',
-  async (variant) => {
-    const pointer = lockPath(randomUUID());
-    writeFileSync(pointer, 'not-a-run-id');
-    if (variant === 'unreadable') chmodSync(pointer, 0);
-    if (variant === 'directory') {
-      rmSync(pointer);
-      mkdirSync(pointer);
-    }
-    try {
-      const response = await execute({ action: 'run', prompt: 'TASK' });
-      assert.equal(response.isError, true);
-      assert.match(
-        response.content[0].text,
-        { unreadable: /EACCES|EPERM/, directory: /EISDIR/, 'invalid ID': /Invalid run ID/ }[
-          variant
-        ],
-      );
-      assert.ok(existsSync(pointer));
-    } finally {
-      chmodSync(pointer, 0o700);
-      rmSync(pointer, { recursive: variant === 'directory' });
-    }
-  },
-);
-
 test.each([0, 31])(
   'recorded completion with exit %s retains the session while a background descendant is live',
   async (code) => {
@@ -1121,10 +1021,10 @@ test.each([0, 31])(
       assert.equal(first.exitCode, code);
       pid = Number(readFileSync(`${release}.ready`, 'utf8'));
       process.kill(pid, 0);
-      const state = JSON.parse(readFileSync(join(runs, first.runId, 'status.json'), 'utf8'));
+      const state = row(first.runId);
       process.kill(-state.pid, 0);
       await run();
-      assert.equal(readFileSync(lockPath(first.sessionId), 'utf8'), first.runId);
+      assert.equal(ownsSession(first.runId), 1);
       const rejected = await execute({ action: 'run', prompt: 'TASK', sessionId: first.sessionId });
       assert.equal(rejected.isError, true);
       assert.match(rejected.content[0].text, /already running/);
@@ -1146,7 +1046,7 @@ test.each([0, 31])(
     }
     const resumed = await run({ sessionId: first.sessionId });
     assert.equal(resumed.status, 'completed');
-    assert.equal(readFileSync(lockPath(first.sessionId), 'utf8'), resumed.runId);
+    assert.equal(ownsSession(first.runId), 0);
   },
 );
 
@@ -1175,22 +1075,24 @@ test('parent exit keeps ownership until a cooperatively terminating process grou
   try {
     await until(() => existsSync(`${release}.term`));
     assert.ok(alive());
-    const pointer = lockPath(first.sessionId);
-    const status = join(runs, first.runId, 'status.json');
-    const state = JSON.parse(readFileSync(status, 'utf8'));
+    const state = row(first.runId);
     assert.equal(state.exitCode, undefined);
     assert.ok(!existsSync(join(runs, first.runId, 'exit')));
-    writeFileSync(
-      status,
-      JSON.stringify({ ...state, status: 'failed', finishedAt: new Date().toISOString() }),
+    // Model an observer recording the failure before the original group has exited.
+    withRunDb(home, (db) =>
+      db
+        .prepare(
+          "UPDATE runs SET status = 'failed', finished_at = ?, revision = revision + 1 WHERE run_id = ?",
+        )
+        .run(new Date().toISOString(), first.runId),
     );
     await run();
-    assert.equal(readFileSync(pointer, 'utf8'), first.runId);
+    assert.equal(ownsSession(first.runId), 1);
     const contender = await worker();
     const rejected = await contender({ action: 'run', prompt: 'TASK', sessionId: first.sessionId });
     assert.equal(rejected.isError, true);
     assert.match(rejected.content[0].text, /already running/);
-    assert.equal(readFileSync(pointer, 'utf8'), first.runId);
+    assert.equal(ownsSession(first.runId), 1);
     writeFileSync(release, 'release');
     await until(() => !alive());
     await until(
@@ -1206,7 +1108,7 @@ test('parent exit keeps ownership until a cooperatively terminating process grou
     assert.equal(readFileSync(join(runs, first.runId, 'exit'), 'utf8'), '0');
     const resumed = await run({ sessionId: first.sessionId });
     assert.equal(resumed.status, 'completed');
-    assert.equal(readFileSync(pointer, 'utf8'), resumed.runId);
+    assert.equal(ownsSession(first.runId), 0);
   } finally {
     writeFileSync(release, 'release');
   }
@@ -1219,7 +1121,7 @@ test('parent-exit TERM bounds wrapper lifetime while an ignoring child retains s
     await send({ action: 'run', prompt: `TERM_GATE:${release}`, mode: 'async' }),
   );
   const pid = Number(readFileSync(`${release}.ready`, 'utf8'));
-  const state = JSON.parse(readFileSync(join(runs, first.runId, 'status.json'), 'utf8'));
+  const state = row(first.runId);
   const group = () =>
     execFileSync('/bin/ps', ['-axo', 'pid=,pgid=,stat='], { encoding: 'utf8' })
       .trim()
@@ -1247,20 +1149,19 @@ test('parent-exit TERM bounds wrapper lifetime while an ignoring child retains s
     const done = await call({ action: 'wait', runIds: [first.runId], timeoutMs: 0 });
     assert.equal(done.runs[0].status, 'failed');
     assert.equal(done.runs[0].exitCode, 143);
-    const pointer = lockPath(first.sessionId);
     await run(); // Admission must retain the terminal run's live group, not just its leader.
-    assert.equal(readFileSync(pointer, 'utf8'), first.runId);
+    assert.equal(ownsSession(first.runId), 1);
     const contender = await worker();
     const rejected = await contender({ action: 'run', prompt: 'TASK', sessionId: first.sessionId });
     assert.equal(rejected.isError, true);
     assert.match(rejected.content[0].text, /already running/);
-    assert.equal(readFileSync(pointer, 'utf8'), first.runId);
+    assert.equal(ownsSession(first.runId), 1);
     assert.ok(group().includes(pid), 'rejected resume leaves the ordinary child untouched');
     writeFileSync(release, 'release');
     await until(() => !group().length, 'released child leaves no live group work');
     const resumed = await run({ sessionId: first.sessionId });
     assert.equal(resumed.status, 'completed');
-    assert.equal(readFileSync(pointer, 'utf8'), resumed.runId);
+    assert.equal(ownsSession(first.runId), 0);
   } finally {
     writeFileSync(release, 'release');
     if (group().length) {
@@ -1274,68 +1175,77 @@ test('parent-exit TERM bounds wrapper lifetime while an ignoring child retains s
   }
 }, 20000);
 
-test('an absent run directory is a stale pointer, not an unreadable run', async () => {
-  const sessionId = randomUUID();
-  writeFileSync(lockPath(sessionId), randomUUID());
-  const resumed = await run({ sessionId });
-  assert.equal(resumed.status, 'completed');
-  assert.equal(readFileSync(lockPath(sessionId), 'utf8'), resumed.runId);
+test('a corrupt SQLite ledger rejects admission without writing run artifacts', async () => {
+  const brokenHome = join(root, 'broken-sqlite');
+  const path = join(brokenHome, 'ledger.sqlite');
+  const original = 'not a SQLite file\n';
+  mkdirSync(brokenHome, { mode: 0o700 });
+  writeFileSync(path, original, { mode: 0o600 });
+  const send = await worker(undefined, { PI_PROC_HOME: brokenHome });
+  const rejected = await send({ action: 'run', prompt: 'TASK' });
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.content[0].text, /not a database/i);
+  assert.equal(readFileSync(path, 'utf8'), original);
+  assert.equal(existsSync(join(brokenHome, 'runs')), false);
+});
+
+test('an artifact directory without a ledger row is not a run', async () => {
+  const runId = randomUUID();
+  const dir = join(runs, runId);
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'exit'), '0');
+  try {
+    const waited = await execute({ action: 'wait', runIds: [runId], timeoutMs: 0 });
+    assert.equal(waited.isError, true);
+    assert.match(waited.content[0].text, /unknown run/i);
+    assert.equal(row(runId), undefined);
+    assert.equal(readFileSync(join(dir, 'exit'), 'utf8'), '0');
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 });
 
 test('concurrent processes enforce the global 64-run admission limit', async () => {
-  const stale = lockPath(randomUUID());
-  writeFileSync(stale, randomUUID());
-  const live = Array.from({ length: 64 }, () => syntheticRun());
-  for (const state of live) writeFileSync(lockPath(state.sessionId), state.runId);
+  const store = join(root, 'capacity-state');
+  (await openTestLedger(store)).close();
+  const contender = () => worker(undefined, { PI_PROC_HOME: store });
+  const live = Array.from({ length: 64 }, () => syntheticRun({ ownsSession: true }, store));
   const release = gate();
-  try {
-    const rejected = await execute({ action: 'run', prompt: 'TASK' });
-    assert.equal(rejected.isError, true);
-    assert.match(rejected.content[0].text, /limit reached/);
-    assert.ok(!existsSync(stale), 'safe cleanup survives a later admission error');
-    for (const state of live)
-      assert.equal(readFileSync(lockPath(state.sessionId), 'utf8'), state.runId);
-    const slot = live.pop();
-    rmSync(lockPath(slot.sessionId));
-    rmSync(slot.dir, { recursive: true });
-    writeFileSync(stale, randomUUID());
-    const workers = await Promise.all(Array.from({ length: 4 }, () => worker()));
-    const responses = await Promise.all(
-      workers.map((send) => send({ action: 'run', prompt: `GATE:${release}`, mode: 'detached' })),
-    );
-    const accepted = responses.filter((response) => !response.isError);
-    assert.equal(accepted.length, 1);
-    for (const response of responses.filter((response) => response.isError))
-      assert.match(response.content[0].text, /limit reached/);
-    const active = decode(accepted[0]);
-    assert.ok(
-      !existsSync(stale),
-      'stale pointers stay removed even when later contenders hit capacity',
-    );
-    writeFileSync(release, 'release');
-    const done = await call({ action: 'wait', runIds: [active.runId], timeoutMs: 3000 });
-    assert.equal(
-      done.runs[0].status,
-      'completed',
-      JSON.stringify({
-        run: done.runs[0],
-        exit: existsSync(join(runs, active.runId, 'exit'))
-          ? readFileSync(join(runs, active.runId, 'exit'), 'utf8')
-          : null,
-      }),
-    );
-  } finally {
-    for (const state of live) {
-      rmSync(lockPath(state.sessionId), { force: true });
-      rmSync(state.dir, { recursive: true });
-    }
-  }
+  const send = await contender();
+  const rejected = await send({ action: 'run', prompt: 'TASK' });
+  assert.equal(rejected.isError, true);
+  assert.match(rejected.content[0].text, /limit reached/);
+  for (const { runId } of live) assert.equal(ownsSession(runId, store), 1);
+  deleteRun(live.at(-1).runId, store);
+  const stale = syntheticRun(
+    {
+      ownsSession: true,
+      status: 'starting',
+      pid: null,
+      startedAt: '2000-01-01T00:00:00.000Z',
+    },
+    store,
+  );
+  const workers = await Promise.all(Array.from({ length: 4 }, contender));
+  const responses = await Promise.all(
+    workers.map((send) => send({ action: 'run', prompt: `GATE:${release}`, mode: 'detached' })),
+  );
+  const accepted = responses.filter((response) => !response.isError);
+  assert.equal(accepted.length, 1);
+  for (const response of responses.filter((response) => response.isError))
+    assert.match(response.content[0].text, /limit reached/);
+  const active = decode(accepted[0]);
+  assert.equal(ownsSession(stale.runId, store), 0, 'reclaimed ownership frees one slot');
+  writeFileSync(release, 'release');
+  const observer = await contender();
+  const done = decode(await observer({ action: 'wait', runIds: [active.runId], timeoutMs: 3000 }));
+  assert.equal(done.runs[0].status, 'completed', JSON.stringify(done.runs[0]));
 }, 20000);
 
 test('completion recorded during a liveness probe is not persisted as a failed run', async () => {
   const release = gate();
   const first = await run({ mode: 'detached', prompt: `GATE:${release}` });
-  const state = JSON.parse(readFileSync(join(runs, first.runId, 'status.json'), 'utf8'));
+  const state = row(first.runId);
   const exit = join(runs, first.runId, 'exit');
   const kill = process.kill.bind(process);
   let released = false;
@@ -1366,7 +1276,7 @@ test('completion recorded during a liveness probe is not persisted as a failed r
     assert.ok(released, 'completion raced the process-table probe');
     assert.equal(done.runs[0].status, 'completed');
     assert.equal(done.runs[0].exitCode, 0);
-    const saved = JSON.parse(readFileSync(join(runs, first.runId, 'status.json'), 'utf8'));
+    const saved = row(first.runId);
     assert.equal(saved.status, 'completed');
     assert.equal(saved.error, undefined);
   } finally {
@@ -1376,8 +1286,8 @@ test('completion recorded during a liveness probe is not persisted as a failed r
   }
 });
 
-test('independent waiters can persist the same completion without temporary-file collisions', async () => {
-  const states = Array.from({ length: 32 }, () => syntheticRun({ exit: true }));
+test('independent waiters persist the same completion', async () => {
+  const states = Array.from({ length: 32 }, () => syntheticRun({ exit: 0 }));
   const workers = await Promise.all(Array.from({ length: 4 }, () => worker()));
   const responses = await Promise.all(
     workers.map((send) => send({ action: 'wait', runIds: states.map((state) => state.runId) })),
@@ -1388,13 +1298,10 @@ test('independent waiters can persist the same completion without temporary-file
     assert.equal(done.runs.length, states.length);
     assert.ok(done.runs.every((state) => state.status === 'completed'));
   }
-  for (const state of states) {
-    assert.equal(
-      JSON.parse(readFileSync(join(state.dir, 'status.json'), 'utf8')).status,
-      'completed',
-    );
-    assert.ok(readdirSync(state.dir).every((file) => !file.endsWith('.tmp')));
-    assert.equal(statSync(join(state.dir, 'status.json')).mode & 0o777, 0o600);
-    rmSync(state.dir, { recursive: true });
+  for (const { runId, dir } of states) {
+    const saved = row(runId);
+    assert.equal(saved.status, 'completed');
+    assert.equal(saved.exitCode, 0);
+    rmSync(dir, { recursive: true });
   }
 }, 20000);

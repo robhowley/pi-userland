@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import childProcess, { execFileSync, fork } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs, {
   chmodSync,
@@ -17,9 +17,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, test, vi } from 'vitest';
 import { Value } from '@sinclair/typebox/value';
+import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-stop-'));
-process.env.PI_PROC_HOME = join(root, 'state');
+const home = join(root, 'state');
+process.env.PI_PROC_HOME = home;
+const ledger = await openTestLedger(home);
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const binary = join(root, 'fake-pi.cjs');
 copyFileSync(new URL('./stop-fixture.cjs', import.meta.url), binary);
@@ -56,14 +59,19 @@ const decode = (response) => {
 };
 const call = async (params, signal) => decode(await execute(params, signal));
 const stop = (...runIds) => call({ action: 'stop', runIds });
-const statusPath = (id) => join(process.env.PI_PROC_HOME, 'runs', id, 'status.json');
-const state = (id) => JSON.parse(readFileSync(statusPath(id), 'utf8'));
-const save = (id, value) => writeFileSync(statusPath(id), JSON.stringify(value));
-const pointer = (sessionId) =>
-  join(
-    process.env.PI_PROC_HOME,
-    'locks',
-    createHash('sha256').update(`${root}\0${sessionId}`).digest('hex') + '.lock',
+const state = (id) => ledger.read(id);
+const replaceIdentity = (id, identity, pid) =>
+  withRunDb(home, (db) =>
+    db
+      .prepare(
+        'UPDATE runs SET process_identity = ?, pid = ?, revision = revision + 1 WHERE run_id = ?',
+      )
+      .run(identity, pid, id),
+  );
+const ownsSession = (id) =>
+  withRunDb(
+    home,
+    (db) => db.prepare('SELECT owns_session FROM runs WHERE run_id = ?').get(id).owns_session,
   );
 const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
 async function until(predicate, message, timeout = 3000) {
@@ -164,7 +172,7 @@ afterEach(async () => {
   for (const fixture of launched) {
     if (!fixture.child && existsSync(fixture.path + '.descendant.ready'))
       fixture.child = Number(readFileSync(fixture.path + '.descendant.ready', 'utf8'));
-    // Only use captured real groups, never a deliberately corrupted status.json PID.
+    // Only use captured real groups, never a deliberately replaced ledger PID.
     for (const pid of [fixture.group, fixture.detached ? fixture.child : undefined]) {
       if (!pid || !liveGroup(pid).length) continue;
       try {
@@ -183,6 +191,7 @@ afterEach(async () => {
 });
 afterAll(async () => {
   await hooks.get('session_shutdown')({}, ctx);
+  ledger.close();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -284,7 +293,7 @@ test.each([
     const runId = randomUUID();
     const pid = 1073741824;
     mkdirSync(join(process.env.PI_PROC_HOME, 'runs', runId), { recursive: true });
-    save(runId, {
+    seedRun(home, {
       runId,
       sessionId: randomUUID(),
       cwd: root,
@@ -372,7 +381,8 @@ test.each([
       syncBuiltinESMExports();
       Object.defineProperty(process, 'platform', platform);
       vi.useRealTimers();
-      rmSync(join(process.env.PI_PROC_HOME, 'runs', runId), { recursive: true, force: true });
+      withRunDb(home, (db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(runId));
+      rmSync(join(home, 'runs', runId), { recursive: true, force: true });
     }
   },
 );
@@ -384,24 +394,13 @@ test('stop validates every ID and record before signaling any group', async () =
     [[], /runIds/],
     [[fixture.runId, ''], /Invalid run ID/],
     [[fixture.runId, '../bad'], /Invalid run ID/],
-    [[fixture.runId, randomUUID()], /ENOENT|Unknown run/],
+    [[fixture.runId, randomUUID()], /Unknown run/],
   ]) {
     const response = await execute({ action: 'stop', runIds });
     assert.equal(response.isError, true);
     assert.match(response.content[0].text, error);
     assert.ok(!existsSync(fixture.path + '.term'));
     assert.ok(livePid(fixture.pid));
-  }
-  const second = await launch();
-  const original = state(second.runId);
-  save(second.runId, { ...original, processIdentity: 42 });
-  try {
-    const invalid = await execute({ action: 'stop', runIds: [fixture.runId, second.runId] });
-    assert.equal(invalid.isError, true, 'invalid persisted identity is a record validation error');
-    assert.ok(!existsSync(fixture.path + '.term'));
-    assert.ok(!existsSync(second.path + '.term'));
-  } finally {
-    save(second.runId, original);
   }
 });
 
@@ -422,26 +421,27 @@ test('abort after TERM does not abandon bounded escalation', async () => {
 }, 10000);
 
 test.each(['missing', 'mismatched'])(
-  '%s process start identity refuses signaling while old records remain readable',
+  '%s process start identity refuses signaling without making the run unreadable',
   async (identity) => {
     const fixture = await launch();
     const saved = state(fixture.runId);
-    if (identity === 'missing') delete saved.processIdentity;
-    else saved.processIdentity = 'not-the-live-process-start-identity';
-    save(fixture.runId, saved);
+    replaceIdentity(
+      fixture.runId,
+      identity === 'missing' ? null : 'not-the-live-process-start-identity',
+      saved.pid,
+    );
     const waited = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
     assert.equal(waited.runs[0].status, 'running');
     assertRefused(await stop(fixture.runId), fixture);
-    assert.equal(readFileSync(pointer(fixture.sessionId), 'utf8'), fixture.runId);
+    assert.equal(ownsSession(fixture.runId), 1);
   },
 );
 
 test('a different live group with a valid start identity but wrong run marker is untouched', async () => {
   const target = await launch();
   const unrelated = await launch();
-  const original = state(target.runId);
   const other = state(unrelated.runId);
-  save(target.runId, { ...original, pid: other.pid, processIdentity: other.processIdentity });
+  replaceIdentity(target.runId, other.processIdentity, other.pid);
   assertRefused(await stop(target.runId), target);
   assert.ok(livePid(unrelated.pid));
   assert.ok(!existsSync(unrelated.path + '.term'));
@@ -451,9 +451,7 @@ test('a different live group with a valid start identity but wrong run marker is
 test('one refusal does not prevent a later valid run from being stopped', async () => {
   const refused = await launch();
   const valid = await launch();
-  const saved = state(refused.runId);
-  delete saved.processIdentity;
-  save(refused.runId, saved);
+  replaceIdentity(refused.runId, null, state(refused.runId).pid);
   const response = await stop(refused.runId, valid.runId);
   assert.equal(response.runs.length, 2);
   assertRefused(response, refused);
@@ -482,17 +480,13 @@ test('a gone leader with surviving group work is refused and keeps the session l
   assert.ok(livePid(fixture.pid));
   // Even an old completion marker is not proof that the process group is empty.
   writeFileSync(join(process.env.PI_PROC_HOME, 'runs', fixture.runId, 'exit'), '0');
-  save(fixture.runId, {
-    ...state(fixture.runId),
-    status: 'completed',
-    exitCode: 0,
-    finishedAt: new Date().toISOString(),
-  });
+  const waited = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
+  assert.equal(waited.runs[0].status, 'completed');
   assertRefused(await stop(fixture.runId), fixture);
   const rejected = await execute({ action: 'run', prompt: 'unused', sessionId: fixture.sessionId });
   assert.equal(rejected.isError, true);
   assert.match(rejected.content[0].text, /already running/);
-  assert.equal(readFileSync(pointer(fixture.sessionId), 'utf8'), fixture.runId);
+  assert.equal(ownsSession(fixture.runId), 1);
 });
 
 test('stop does not claim separately detached descendants were terminated', async () => {
@@ -511,7 +505,8 @@ test('async stop consumes its terminal completion without duplicate notification
   assertStopped(await stop(fixture.runId), fixture, 'already_exited');
   const resumed = await launch({}, (params) => call({ ...params, sessionId: fixture.sessionId }));
   assert.equal(resumed.sessionId, fixture.sessionId);
-  assert.equal(readFileSync(pointer(fixture.sessionId), 'utf8'), resumed.runId);
+  assert.equal(ownsSession(resumed.runId), 1);
+  assert.equal(ownsSession(fixture.runId), 0);
 });
 
 test('wait timeout and abort only stop waiting; a later explicit stop still terminates the group', async () => {

@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { afterAll, test, vi } from 'vitest';
+import { openTestLedger, seedRun } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-wait-interaction-'));
 const home = join(root, 'state');
@@ -29,17 +30,20 @@ const { getEditorTheme, initTheme } = await hostModule('./dist/modes/interactive
 const { visibleWidth } = await import(hostRequire.resolve('@earendil-works/pi-tui'));
 initTheme('dark', false);
 
+(await openTestLedger(home)).close();
+const hooks = new Map();
 let tool;
 piProc({
   registerCommand() {},
   registerMessageRenderer() {},
-  on() {},
+  on: (event, handler) => hooks.set(event, handler),
   registerTool: (value) => (tool = value),
 });
 const ctx = { cwd: root, hasUI: false };
 const ui = { requestRender() {} };
 
-afterAll(() => {
+afterAll(async () => {
+  await hooks.get('session_shutdown')({}, ctx);
   vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
@@ -48,17 +52,14 @@ function seed(prompt, { completed = false } = {}) {
   const runId = randomUUID();
   const dir = join(home, 'runs', runId);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, 'status.json'),
-    JSON.stringify({
-      runId,
-      sessionId: randomUUID(),
-      cwd: root,
-      mode: 'detached',
-      status: 'starting',
-      startedAt: new Date().toISOString(),
-    }),
-  );
+  seedRun(home, {
+    runId,
+    sessionId: randomUUID(),
+    cwd: root,
+    mode: 'detached',
+    status: 'starting',
+    startedAt: new Date().toISOString(),
+  });
   if (prompt !== undefined) writeFileSync(join(dir, 'prompt.txt'), prompt);
   if (completed) writeFileSync(join(dir, 'exit'), '0');
   return { runId, dir, promptPath: prompt === undefined ? undefined : join(dir, 'prompt.txt') };

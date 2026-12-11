@@ -699,25 +699,36 @@ test('a reopened panel waits for the previous read, then reads fresh without rep
   assert.equal(readTree.mock.calls.length, 2);
 });
 
-test('incomplete discovery is distinct from unknown run status', async () => {
-  const readTree = vi
-    .fn()
-    .mockRejectedValueOnce(new Error('store inaccessible'))
-    .mockResolvedValue({ ...snapshot, rows: [{ ...root, status: 'unknown' }] });
-  const h = harness(readTree);
-  const open = h.open();
-  await Promise.resolve();
-  assert.match(h.view(), /Current session +│\n│ +Reading runs…/);
-  await tick();
-  assert.match(h.view(), /Pi process ledger +│\n│ +Current session +│\n│ +Partial results +│/);
-  assert.doesNotMatch(h.view(), /No tracked launches|Unknown|Reading runs|Run ID/);
-  await advance();
-  assert.match(h.view(), /\?  Director +aaaaaaaa prompt  stdout  stderr +│/);
-  assert.ok(h.host.panel.render(78).some((line) => line.includes(theme.fg('toolOutput', '?'))));
-  assert.doesNotMatch(h.view(), /Partial results|No tracked launches/);
-  h.host.panel.handleInput('\x1b');
-  await open;
-});
+test.each(['ls', 'ps'])(
+  'a ledger read failure is explicit in /proc %s and clears on refresh',
+  async (command) => {
+    const readTree = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('store inaccessible'))
+      .mockResolvedValue({
+        ...snapshot,
+        rows: [{ ...root, status: command === 'ls' ? 'unknown' : 'running' }],
+      });
+    const h = harness(readTree);
+    const open = h.open(command);
+    await Promise.resolve();
+    assert.match(h.view(), /Current session +│\n│ +Reading runs…/);
+    await tick();
+    assert.match(
+      h.view(),
+      /Pi process ledger +│\n│ +Current session +│\n│ +Cannot read ledger: store inaccessible +│/,
+    );
+    assert.doesNotMatch(
+      h.view(),
+      /No tracked launches|No running runs|Partial results|Reading runs|Run ID/,
+    );
+    await advance();
+    assert.match(h.view(), /[?◷]  Director +aaaaaaaa prompt  stdout  stderr +│/);
+    assert.doesNotMatch(h.view(), /Cannot read ledger|Partial results/);
+    h.host.panel.handleInput('\x1b');
+    await open;
+  },
+);
 
 test.each(['', '   ', root.runId, 'LS', 'ls anything', 'ps anything'])(
   'rejects /proc arguments %j without reading storage',

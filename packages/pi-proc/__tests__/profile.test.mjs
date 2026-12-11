@@ -68,6 +68,7 @@ test.each(['default', 'active', 'override'])(
     const storage = mode === 'override' ? join(root, 'storage') : join(profile, 'pi-proc');
     if (mode === 'override') {
       vi.stubEnv('PI_PROC_HOME', storage);
+      mkdirSync(storage, { mode: 0o700 });
       writeAgent(join(storage, 'agents'), 'wrong/storage');
     }
     writeAgent(join(profile, 'agents'), 'selected/profile');
@@ -77,8 +78,10 @@ test.each(['default', 'active', 'override'])(
     assert.equal(model(result), 'selected/profile');
     assert.equal(result.logPath, join(storage, 'runs', result.runId, 'stdout.log'));
     assert.equal(readFileSync(join(storage, 'runs', result.runId, 'prompt.txt'), 'utf8'), 'TASK');
-    assert.ok(existsSync(join(storage, 'locks')));
-    assert.ok(existsSync(join(storage, 'admission.sqlite')));
+    assert.ok(existsSync(join(storage, 'ledger.sqlite')));
+    assert.equal(existsSync(join(storage, 'locks')), false);
+    assert.equal(existsSync(join(storage, 'admission.sqlite')), false);
+    assert.equal(existsSync(join(storage, 'runs', result.runId, 'status.json')), false);
     assert.equal(JSON.parse(result.result).profile, mode === 'default' ? undefined : profile);
     if (mode !== 'default') assert.equal(existsSync(join(defaultProfile, 'pi-proc')), false);
     if (mode === 'override') assert.equal(existsSync(join(profile, 'pi-proc')), false);
@@ -104,7 +107,10 @@ test('alternate profiles neither search nor migrate default-profile agents or ru
   vi.stubEnv('PI_CODING_AGENT_DIR', activeProfile);
   const call = await loadTool();
   await assert.rejects(call({ action: 'run', prompt: 'TASK', agent: 'worker' }), /not found/);
-  await assert.rejects(call({ action: 'wait', runIds: [oldRun.runId], timeoutMs: 0 }), /ENOENT/);
+  await assert.rejects(
+    call({ action: 'wait', runIds: [oldRun.runId], timeoutMs: 0 }),
+    /unknown run/i,
+  );
   const newRun = await call({ action: 'run', prompt: 'NEW' });
   assert.equal(newRun.logPath, join(activeProfile, 'pi-proc', 'runs', newRun.runId, 'stdout.log'));
   assert.equal(existsSync(join(activeProfile, 'pi-proc', 'runs', oldRun.runId)), false);

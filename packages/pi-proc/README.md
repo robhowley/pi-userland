@@ -14,7 +14,7 @@ Run Pi. Resume Pi. Wait for Pi. Stop Pi. Fan-out? Review loops? Write a skill. P
 pi install npm:@robhowley/pi-proc
 ```
 
-_Requirement_: `pi` must be configured and on PATH
+_Requirements_: `pi` must be configured and on PATH. Use Node.js 22.22.3 or newer on the 22.x line, or 24.15.0 or newer. Official Node.js binaries at those minimum versions include SQLite 3.51.3. Other builds must also include SQLite 3.51.3 or later.
 
 ## Async in action
 
@@ -33,7 +33,7 @@ Run `/proc ls` to see launches from this conversation and their tracked descenda
 
 The read-only panel refreshes while open. Scroll with ↑/↓ or PgUp/PgDn and press Esc to close. After restarting Pi, reopen the same conversation with the same pi-proc storage to see its runs again. New or forked conversations do not inherit the list.
 
-`Partial results` means discovery or tracking is incomplete. `Unknown` means the status of a listed run could not be confirmed. Older launches without a recorded conversation are only shown if linked as descendants.
+`Partial results` means discovery or tracking is incomplete. `Unknown` means the status of a listed run could not be confirmed. If the ledger cannot be read, the panel shows the error instead.
 
 ## Examples
 
@@ -125,11 +125,15 @@ Review the implementation. Report concrete defects.
 
 Frontmatter sets defaults; the body appends system instructions. Explicit parameters and CLI arguments override frontmatter defaults.
 
+## Storage and upgrades
+
+If upgrading from the old file-based store, stop all old Pi instances and their managed workers, including detached runs. Start the new version with `PI_PROC_HOME` set to a fresh path. Let pi-proc create it, or create an empty directory with permissions `0700`. Mixed versions are not supported. The new version does not read or import `status.json`, `locks/`, or `admission.sqlite`. Keep the old directory separately if you want to read its logs by hand; those runs are not available to the new `pi_process` tool or `/proc` panels. The public `pi_process` API is unchanged.
+
 ## Under the hood
 
-- Everything is saved, nothing is pruned. Recover any run at `<agentDir>/pi-proc/runs/<runId>/`
-- `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile. Old runs stay where they are, with no migration or cross-profile lookup.
-- Override run storage only with `PI_PROC_HOME`; agent lookup still uses `<agentDir>`. Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` shows `Partial results`.
+- By default, the store is `<agentDir>/pi-proc/`, where `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile. `PI_PROC_HOME` overrides the store, not agent lookup.
+- `ledger.sqlite` stores run state, ancestry, and session ownership. Panels do not update rows or run artifacts, but SQLite can create or update its `ledger.sqlite-wal` and `ledger.sqlite-shm` files during a read. Prompts and logs stay in `runs/<runId>/`, along with the `start`, `exit`, and `tracking-ready` acknowledgment files. pi-proc does not prune runs.
+- Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` shows `Partial results`.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
 - You cannot resume a session while its previous process group is still running.

@@ -1,14 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import fs, {
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import fs, { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,14 +9,15 @@ import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { afterAll, afterEach, test, vi } from 'vitest';
 import { visibleWidth } from '@earendil-works/pi-tui';
+import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-wait-preview-'));
 const home = join(root, 'state # artifacts');
 const runsDir = join(home, 'runs');
-mkdirSync(runsDir, { recursive: true });
 process.env.PI_PROC_HOME = home;
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const { default: piProc } = await import('../extensions/proc/index.ts');
+const ledger = await openTestLedger(home);
 const hooks = new Map();
 let tool;
 piProc({
@@ -71,7 +65,7 @@ function seed(prompt, status = 'starting', metadata = {}) {
     ...(status === 'completed' ? { exitCode: 0 } : {}),
     ...metadata,
   };
-  writeFileSync(join(dir, 'status.json'), JSON.stringify(state));
+  seedRun(home, state);
   if (prompt !== undefined) writeFileSync(join(dir, 'prompt.txt'), prompt);
   return {
     runId,
@@ -234,6 +228,7 @@ afterEach(async () => {
 });
 afterAll(async () => {
   await hooks.get('session_shutdown')({}, ctx);
+  ledger.close();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -274,8 +269,10 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
   let settled = false;
   const { execution, updates, controller } = execute(ids);
   execution.then(() => (settled = true));
+  await vi.waitFor(() =>
+    assert.equal(updates.length, 1, 'Initial partial arrives before blocking'),
+  );
   assert.equal(settled, false);
-  assert.equal(updates.length, 1, 'Initial partial arrives before blocking');
   assert.deepEqual(updates[0].content, [], 'Progress is UI-only');
   const rows = (update) =>
     render(update, ids, true)
@@ -435,10 +432,7 @@ test('live mixed waits retain terminal rows, request multiplicity and bounded ar
       'completed',
     ],
   );
-  assert.equal(
-    JSON.parse(readFileSync(join(runs[4].dir, 'status.json'), 'utf8')).status,
-    'running',
-  );
+  assert.equal(ledger.read(runs[4].runId).status, 'running');
 });
 
 test('mixed waits read bounded terminal tails once, retain the end on resize, and reuse final results', async () => {
@@ -453,6 +447,7 @@ test('mixed waits read bounded terminal tails once, retain the end on resize, an
   const ids = [finished.runId, pending.runId, finished.runId, failed.runId, stderr.runId];
   const artifacts = trackArtifacts();
   const { execution, updates, controller } = execute(ids);
+  await vi.waitFor(() => assert.equal(updates.length, 1));
   const initial = render(updates[0], ids, true);
   assert.doesNotMatch(initial, /NEVER_SHOW/);
   assert.equal(initial.match(/Actual output end/g)?.length, 2);
@@ -536,7 +531,7 @@ test.each([
   const artifacts = trackArtifacts({ failingOperation, failingPath: path });
   const ids = [finished.runId, pending.runId, finished.runId];
   const { execution, updates, controller } = execute(ids);
-  assert.equal(updates.length, 1);
+  await vi.waitFor(() => assert.equal(updates.length, 1));
   const initial = render(updates[0], ids, true);
   assert.equal(initial.match(/✓/g)?.length, 2);
   assert.doesNotMatch(initial, /NEVER_SHOW|SECRET_TARGET|OPTIONAL_OUTPUT/);
@@ -574,6 +569,7 @@ test.each([
   const saved = seed(prompt);
   const artifacts = trackArtifacts();
   const { execution, updates, controller } = execute([saved.runId, saved.runId]);
+  await vi.waitFor(() => assert.equal(updates.length, 1));
   const raw = renderRaw(updates[0], [saved.runId], true);
   assertLogLinks(raw, [saved, saved], { complete: true });
   const expanded = stripVTControlCharacters(raw);
@@ -637,7 +633,7 @@ test.each([
     }
     syncBuiltinESMExports();
     const { execution, updates, controller } = execute([saved.runId]);
-    assert.equal(updates.length, 1);
+    await vi.waitFor(() => assert.equal(updates.length, 1));
     const expanded = render(updates[0], [saved.runId], true);
     const row = expanded.split('\n').find((line) => /^\s*◷/u.test(line));
     assert.ok(row, 'Missing or unsafe prompt still renders a progress row');
@@ -705,11 +701,10 @@ test.each(['poll', 'initially aborted'])(
   },
 );
 
-test.each(['completed', 'malformed ID', 'missing run', 'corrupt state'])(
+test.each(['completed', 'malformed ID', 'missing run'])(
   '%s wait publishes nothing and checks prompt metadata only after validation',
   async (kind) => {
     const saved = seed('Never read this prompt', kind === 'completed' ? 'completed' : 'starting');
-    if (kind === 'corrupt state') writeFileSync(join(saved.dir, 'status.json'), '{');
     const artifacts = trackArtifacts();
     const { execution, updates } = execute([
       saved.runId,
@@ -724,7 +719,7 @@ test.each(['completed', 'malformed ID', 'missing run', 'corrupt state'])(
     );
     assert.deepEqual(artifacts.opened, []);
     assert.deepEqual(artifacts.reads, []);
-    if (['malformed ID', 'missing run', 'corrupt state'].includes(kind)) {
+    if (kind !== 'completed') {
       assert.equal(response.isError, true);
     } else {
       const output = decode(response);
@@ -787,7 +782,7 @@ test.each(['regular', 'missing', 'directory', 'fifo', 'symlink', 'metadata failu
 );
 
 test('invalid optional terminal timestamps do not break preview publication or final waits', async () => {
-  const finished = seed('NEVER_SHOW_PROMPT', 'completed', { finishedAt: { toString: 7 } });
+  const finished = seed('NEVER_SHOW_PROMPT', 'completed', { finishedAt: 'not-a-timestamp' });
   const pending = seed('Pending');
   const ids = [finished.runId, pending.runId];
   const { execution, updates } = execute(ids, { timeoutMs: 5 });
@@ -828,6 +823,7 @@ test.each(['timeout', 'poll', 'initially aborted'])(
 
 test('timeout emits one preview, preserves pending final JSON, and does not change run state', async () => {
   const saved = seed('Task');
+  const initial = ledger.read(saved.runId);
   const { execution, updates } = execute([saved.runId], { timeoutMs: 5 });
   const output = decode(await execution);
   assert.deepEqual(output, {
@@ -835,10 +831,10 @@ test('timeout emits one preview, preserves pending final JSON, and does not chan
     timedOut: true,
   });
   assert.equal(updates.length, 1);
-  assert.deepEqual(JSON.parse(readFileSync(join(saved.dir, 'status.json'), 'utf8')), saved.state);
+  assert.deepEqual(ledger.read(saved.runId), initial);
 });
 
-test.each(['completed', 'timeout', 'cancelled', 'corrupt state'])(
+test.each(['completed', 'timeout', 'cancelled', 'missing run'])(
   'a throwing preview consumer preserves %s wait results and releases subscriptions',
   async (outcome) => {
     const saved = seed('Task');
@@ -861,18 +857,20 @@ test.each(['completed', 'timeout', 'cancelled', 'corrupt state'])(
         throw new Error('Preview consumer failed');
       },
     });
-    assert.equal(updates.length, 1);
-    assert.equal(watchers.length, 1, 'Publication failure must not prevent subscription');
+    await vi.waitFor(() => {
+      assert.equal(updates.length, 1);
+      assert.equal(watchers.length, 1, 'Publication failure must not prevent subscription');
+    });
     if (outcome === 'completed') writeFileSync(join(saved.dir, 'exit'), '0');
     else if (outcome === 'cancelled') signal.abort();
-    else if (outcome === 'corrupt state') {
-      writeFileSync(join(saved.dir, 'status.json'), '{');
+    else if (outcome === 'missing run') {
+      withRunDb(home, (db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(saved.runId));
       writeFileSync(join(saved.dir, 'exit'), '0');
     }
     const response = await execution;
-    if (outcome === 'corrupt state') {
+    if (outcome === 'missing run') {
       assert.equal(response.isError, true, 'Genuine wait errors still fail');
-      assert.doesNotMatch(response.content[0].text, /Preview consumer failed/);
+      assert.match(response.content[0].text, /unknown run/i);
     } else {
       assert.deepEqual(decode(response), {
         runs: [
@@ -903,7 +901,7 @@ test.each(['completed', 'timeout', 'cancelled', 'corrupt state'])(
 test('all targets finishing replace the ephemeral preview with unchanged final results', async () => {
   const saved = seed('Task');
   const { execution, updates } = execute([saved.runId]);
-  assert.equal(updates.length, 1);
+  await vi.waitFor(() => assert.equal(updates.length, 1));
   assert.equal(updates[0].details.waitPreview[0].prompt, 'Task');
   writeFileSync(join(saved.dir, 'exit'), '0');
   const response = await execution;

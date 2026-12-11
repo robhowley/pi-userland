@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { openTestLedger, seedRun } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-codemode-'));
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
@@ -40,19 +41,17 @@ try {
   assert.ok(registered.definition.outputSchema);
   const runId = randomUUID();
   const dir = join(process.env.PI_PROC_HOME, 'runs', runId);
+  (await openTestLedger(process.env.PI_PROC_HOME)).close();
   mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, 'status.json'),
-    JSON.stringify({
-      runId,
-      sessionId: 'native-smoke',
-      cwd: root,
-      mode: 'detached',
-      status: 'failed',
-      startedAt: new Date().toISOString(),
-      error: { reason: 'persisted diagnostic' },
-    }).slice(0, -1) + ',"exitCode":1e309}',
-  );
+  seedRun(process.env.PI_PROC_HOME, {
+    runId,
+    sessionId: 'native-smoke',
+    cwd: root,
+    mode: 'detached',
+    status: 'failed',
+    startedAt: new Date().toISOString(),
+    error: 'persisted diagnostic',
+  });
   writeFileSync(join(dir, 'stdout.log'), 'worker prose, not JSON');
   let ctx;
   const tool = wrapRegisteredTool(registered, { createToolContext: () => ctx });
@@ -100,12 +99,12 @@ try {
       throw new Error('run did not return an object with free-form worker text');
     const waited = await tools.pi_process({ action: 'wait', runIds: ['${runId}'], timeoutMs: 0 });
     const snapshot = waited.runs?.[0];
-    if (waited.timedOut || snapshot?.result !== 'worker prose, not JSON' || snapshot.exitCode !== null || snapshot.error?.reason !== 'persisted diagnostic')
-      throw new Error('wait did not return an object matching the legacy payload');
+    if (waited.timedOut || snapshot?.result !== 'worker prose, not JSON' || snapshot.exitCode !== null || snapshot.error !== 'persisted diagnostic')
+      throw new Error('wait did not return an object matching the stored run');
     const stopped = await tools.pi_process({ action: 'stop', runIds: ['${runId}'] });
     const stoppedRun = stopped.runs?.[0];
-    if (stopped.action !== 'stop' || stoppedRun?.outcome !== 'already_exited' || stoppedRun.exitCode !== null || stoppedRun.error?.reason !== 'persisted diagnostic')
-      throw new Error('stop did not return an object matching the legacy payload');
+    if (stopped.action !== 'stop' || stoppedRun?.outcome !== 'already_exited' || stoppedRun.exitCode !== null || stoppedRun.error !== 'persisted diagnostic')
+      throw new Error('stop did not return an object matching the stored run');
     let rejected = false;
     try { await tools.pi_process({ action: 'wait' }); }
     catch (error) { rejected = error.message === 'pi_process: wait requires runIds'; }

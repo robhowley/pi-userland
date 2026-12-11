@@ -3,8 +3,12 @@ import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
-import { test } from 'vitest';
-import piProc from '../extensions/proc/index.ts';
+import { test, vi } from 'vitest';
+
+// Pure rendering tests should not query an inherited managed worker's ledger.
+vi.stubEnv('PI_PROC_MANAGED_RUN', undefined);
+const { default: piProc } = await import('../extensions/proc/index.ts');
+vi.unstubAllEnvs();
 
 const hostPackage = realpathSync(
   new URL('../node_modules/@earendil-works/pi-coding-agent/package.json', import.meta.url),
