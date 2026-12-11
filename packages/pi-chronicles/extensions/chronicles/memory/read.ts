@@ -13,7 +13,7 @@ export interface KnowledgeReadInput {
 
 /** Read one registered, real-path-contained file; return bounded, line-addressable content. */
 export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadInput) {
-  if (config.disabled) throw new Error('Curated knowledge is disabled.');
+  if (!config.enabled) throw new Error('Curated knowledge is disabled.');
   const bundle = config.bundles.find((item) => item.name === input.bundle);
   if (!bundle) throw new Error('Unknown memory bundle; use a bundle returned by memory_search.');
   const path = input.path;

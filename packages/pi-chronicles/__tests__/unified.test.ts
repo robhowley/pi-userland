@@ -17,7 +17,7 @@ async function config(): Promise<MemoryConfig> {
   const guidanceFile = join(root, 'guidance.md');
   await writeFile(guidanceFile, 'Read this');
   return {
-    disabled: false,
+    enabled: true,
     readOnly: false,
     guidanceFile,
     defaultGuidanceFile: join(root, 'default-guidance.md'),
@@ -93,6 +93,20 @@ describe('unified retrieval', () => {
       undefined,
     );
   });
+  it.each(['knowledge', 'history'] as const)(
+    'skips the disabled %s backend in an all-sources search',
+    async (disabled) => {
+      const cfg = await config();
+      cfg.enabled = disabled !== 'knowledge';
+      const history = disabled !== 'history';
+      const { memory, runtime } = stubs();
+      const res = parsed(await unifiedSearch({ query: 'timeout' }, cfg, history, memory, runtime));
+      expect(res[disabled]).toBeUndefined();
+      expect(memory.search).toHaveBeenCalledTimes(cfg.enabled ? 1 : 0);
+      expect(runtime.request).toHaveBeenCalledTimes(history ? 1 : 0);
+    },
+  );
+
   it('permits history-only filtered browsing, without activating OKF', async () => {
     const cfg = await config();
     const { memory, runtime } = stubs();

@@ -14,7 +14,7 @@ const PERSONAL_INDEX = [
 ].join('\n');
 
 export async function ensureMemorySetup(config: MemoryConfig): Promise<void> {
-  if (config.disabled) return;
+  if (!config.enabled) return;
   if (config.guidanceFile === config.defaultGuidanceFile) {
     await mkdir(dirname(config.defaultGuidanceFile), { recursive: true });
     try {

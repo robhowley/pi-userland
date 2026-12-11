@@ -147,7 +147,7 @@ export async function writeMemory(
 ): Promise<MemoryWriteResult> {
   const { action: requestedAction, bundle: bundleName, path: documentPath, markdown } = args;
   signal?.throwIfAborted();
-  if (config.disabled) throw new Error('pi-chronicles memory is disabled.');
+  if (!config.enabled) throw new Error('pi-chronicles memory is disabled.');
   const bundle = config.bundles.find((candidate) => candidate.name === bundleName);
   if (!bundle)
     throw new Error(

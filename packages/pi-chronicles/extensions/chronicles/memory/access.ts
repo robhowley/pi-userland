@@ -64,7 +64,7 @@ export async function blockedMemoryWrite(
   path: string,
   cwd: string,
 ): Promise<string | undefined> {
-  if (config.disabled || config.bundles.length === 0) return undefined;
+  if (!config.enabled || config.bundles.length === 0) return undefined;
   const lexical = toolPath(path, cwd);
   const lexicalRoots = config.bundles.map((bundle) => ({ root: resolve(bundle.path), bundle }));
   const lexicalOwner = owner(lexicalRoots, lexical);
