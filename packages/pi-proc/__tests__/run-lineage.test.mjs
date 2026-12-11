@@ -328,8 +328,8 @@ function storeSnapshot(store) {
 
 const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
 const short = (run) => run.runId.slice(0, 8);
-const rootRow = (run) => `^.│ +[◷✓]( +)Run +${short(run)} +`;
-const scopeCount = (count) => new RegExp(`^.│ +This conversation +${count} +│.$`, 'm');
+const rootRow = (run, glyph = '[◷✓]') => `^.│ +${glyph}( +)anon +${short(run)} +`;
+const scopeCount = (count) => new RegExp(`^.│ +Current session +${count} +│.$`, 'm');
 
 test('real /proc ls isolates conversations and follows a detached grandchild after reopen', async () => {
   const fixture = lineageFixture();
@@ -375,6 +375,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.ok(sessionFile && existsSync(sessionFile));
     assert.equal(director.launcherSessionId, originalSessionId);
     const directorRow = rootRow(director);
+    const runningDirector = new RegExp(`${rootRow(director, '◷')}│.$`, 'm');
     const originalSession = ui.conversation();
     const beforeOpen = storeSnapshot(store);
 
@@ -382,7 +383,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     const firstPanel = ui.session.prompt(command);
     await ui.see(heading);
     await ui.see(scopeCount('1 running'));
-    await ui.see(new RegExp(`${directorRow}Running +│.$`, 'm'));
+    await ui.see(runningDirector);
     assert.deepEqual(storeSnapshot(store), beforeOpen);
 
     release('start-runs-worker');
@@ -395,14 +396,11 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.equal(grandchild.launcherSessionId, worker.sessionId);
     assert.notEqual(grandchild.launcherSessionId, originalSessionId);
     assert.equal(grandchild.mode, 'detached');
-    const workerRow = new RegExp(`^.│ +◷( +)↳ +${short(worker)} +Running +│.$`, 'm');
-    const grandchildRow = new RegExp(
-      `^.│ +◷( +)↳ +${short(grandchild)} +Running +· +detached +│.$`,
-      'm',
-    );
+    const workerRow = new RegExp(`^.│ +◷( +)↳ +anon +${short(worker)} +│.$`, 'm');
+    const grandchildRow = new RegExp(`^.│ +◷( +)↳ +anon +${short(grandchild)} +detached +│.$`, 'm');
     // Ignore earlier terminal updates that may have shown only the director or worker.
     const [, rows] = ui.output().split(threeRunning);
-    const directorMatch = rows.match(new RegExp(`${directorRow}Running +│.$`, 'm'));
+    const directorMatch = rows.match(runningDirector);
     const workerMatch = rows.match(workerRow);
     const grandchildMatch = rows.match(grandchildRow);
     assert.ok(directorMatch && workerMatch && grandchildMatch, rows);
@@ -413,7 +411,8 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     );
     ui.clearOutput();
     release('finish-runs-worker');
-    await ui.see(new RegExp(`↳ ${short(worker)} +Finished`));
+    const finishedWorker = new RegExp(`^.│ +✓ +↳ +anon +${short(worker)} +`, 'm');
+    await ui.see(finishedWorker);
     ui.input('\x1b');
     await firstPanel;
     assert.deepEqual(ui.conversation(), originalSession);
@@ -437,7 +436,7 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     assert.equal(other.parentRunId, null);
     const otherRow = rootRow(other);
     assert.doesNotMatch(
-      await checkPanel(scopeCount('1 finished'), new RegExp(`${otherRow}Finished +│.$`, 'm')),
+      await checkPanel(scopeCount('1 finished'), new RegExp(rootRow(other, '✓'), 'm')),
       new RegExp(directorRow, 'm'),
     );
     await ui.stop();
@@ -452,16 +451,16 @@ test('real /proc ls isolates conversations and follows a detached grandchild aft
     const reopened = ui.session.prompt(command);
     await ui.see(heading);
     await ui.see(scopeCount('1 running · 2 finished'));
-    await ui.see(new RegExp(`${directorRow}Finished +│.$`, 'm'));
-    await ui.see(new RegExp(`↳ ${short(worker)} +Finished`));
-    await ui.see(new RegExp(`↳ ${short(grandchild)} +Running · detached`));
+    await ui.see(new RegExp(`${rootRow(director, '✓')}\\d+:\\d{2} +│.$`, 'm'));
+    await ui.see(finishedWorker);
+    await ui.see(new RegExp(`^.│ +◷ +↳ +anon +${short(grandchild)} +- +detached +│.$`, 'm'));
     assert.doesNotMatch(ui.output(), new RegExp(otherRow, 'm'));
     assert.deepEqual(storeSnapshot(store), beforeReopen);
 
     ui.clearOutput();
     release('finish-runs-grandchild');
     await ui.see(scopeCount('3 finished'));
-    await ui.see(new RegExp(`↳ ${short(grandchild)} +Finished · detached`));
+    await ui.see(new RegExp(`^.│ +✓ +↳ +anon +${short(grandchild)} +- +detached +│.$`, 'm'));
     assert.equal(exitOf(file(grandchild, 'exit')), '0');
     assert.deepEqual(records()['runs grandchild'], grandchild);
     const afterExit = storeSnapshot(store);

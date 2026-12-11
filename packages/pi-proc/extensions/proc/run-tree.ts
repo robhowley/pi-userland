@@ -9,6 +9,7 @@ export type RunTreeRun = {
   mode: 'sync' | 'async' | 'detached';
   status: 'running' | 'failed' | 'finished' | 'unknown';
   exitCode?: number | null;
+  durationMs?: number;
 };
 
 export type RunTree = {
@@ -16,12 +17,19 @@ export type RunTree = {
   partial: boolean;
 };
 
-type RunRecord = Omit<RunTreeRun, 'status'> & {
+type RunRecord = Omit<RunTreeRun, 'status' | 'durationMs'> & {
   status: 'starting' | 'running' | 'completed' | 'failed';
   startedAt: string;
+  finishedAt?: string;
   parentRunId?: string | null;
   launcherSessionId?: unknown;
   processIdentity?: string;
+};
+
+type ReadRun<State extends RunRecord = RunRecord> = {
+  state: State;
+  startedAtMs: number;
+  finishedAtMs: number | undefined;
 };
 
 export const trackingReadyFile = 'tracking-ready';
@@ -58,14 +66,17 @@ async function readExit(dir: string): Promise<number | undefined> {
   }
 }
 
-async function sortSiblings<State extends RunRecord>(siblings: State[]): Promise<State[]> {
-  const compare = (a: State, b: State) =>
-    Date.parse(a.startedAt) - Date.parse(b.startedAt) || a.runId.localeCompare(b.runId);
+const byStart = (a: ReadRun, b: ReadRun) =>
+  a.startedAtMs - b.startedAtMs || a.state.runId.localeCompare(b.state.runId);
+const byFinish = (a: ReadRun, b: ReadRun) =>
+  (b.finishedAtMs ?? -Infinity) - (a.finishedAtMs ?? -Infinity) || byStart(a, b);
+
+async function sortSiblings<T>(siblings: T[], compare: (a: T, b: T) => number): Promise<T[]> {
   if (siblings.length <= batchSize) return siblings.sort(compare);
 
   // A wide tree can have an entire archive's worth of siblings. Sort bounded
   // chunks, then merge them with the same limit on work between yields.
-  let sorted: State[] = [];
+  let sorted: T[] = [];
   let merged = siblings;
   const length = siblings.length;
   for (let start = 0; start < length; start += batchSize) {
@@ -104,7 +115,19 @@ export async function scanRunTree<State extends RunRecord>(
     // entries (including FIFOs and oversized records) before the shared synchronous reader.
     const file = await lstat(join(runsDir, id, 'status.json'));
     if (!file.isFile() || file.size > maxStatusBytes) throw new Error('Invalid status file');
-    return readState(id);
+    const state = readState(id);
+    const startedAtMs = typeof state.startedAt === 'string' ? Date.parse(state.startedAt) : NaN;
+    const finishedAtMs =
+      (state.status === 'completed' || state.status === 'failed') &&
+      typeof state.finishedAt === 'string'
+        ? Date.parse(state.finishedAt)
+        : NaN;
+    return {
+      state,
+      startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : Infinity,
+      finishedAtMs:
+        Number.isFinite(finishedAtMs) && finishedAtMs >= startedAtMs ? finishedAtMs : undefined,
+    };
   };
 
   let dir;
@@ -116,8 +139,8 @@ export async function scanRunTree<State extends RunRecord>(
   }
 
   const readIds = new Set<string>();
-  const launches: State[] = [];
-  const children = new Map<string, State[]>();
+  const launches: ReadRun<State>[] = [];
+  const children = new Map<string, ReadRun<State>[]>();
   try {
     let entries = 0;
     // Keep advancing this directory stream past unrelated records without taking
@@ -127,18 +150,17 @@ export async function scanRunTree<State extends RunRecord>(
       if (!runIdPattern.test(entry.name)) continue;
       try {
         if (!entry.isDirectory()) throw new Error('Invalid run directory');
-        const record = await readRecord(entry.name);
-        readIds.add(record.runId);
-        const launcher = record.launcherSessionId;
+        const run = await readRecord(entry.name);
+        const { runId, launcherSessionId: launcher, parentRunId: parent } = run.state;
+        readIds.add(runId);
         if (launcher !== undefined) {
           if (typeof launcher !== 'string' || !launcher.trim()) tree.partial = true;
-          else if (launcher === launcherSessionId) launches.push(record);
+          else if (launcher === launcherSessionId) launches.push(run);
         }
-        const parent = record.parentRunId;
         if (parent === undefined || parent === null) continue;
         const siblings = children.get(parent);
-        if (siblings) siblings.push(record);
-        else children.set(parent, [record]);
+        if (siblings) siblings.push(run);
+        else children.set(parent, [run]);
       } catch {
         tree.partial = true;
       }
@@ -153,10 +175,10 @@ export async function scanRunTree<State extends RunRecord>(
     if (!readIds.has(parent)) tree.partial = true;
   }
 
-  // Remove nested matches before projecting, even if they sort before an ancestor.
-  const orderedLaunches = await sortSiblings(launches);
+  // Keep start order when choosing a cycle's root. Finish order is for display only.
+  const orderedLaunches = await sortSiblings(launches, byStart);
   const roots = new Set(orderedLaunches);
-  const visited = new Set<State>();
+  const visited = new Set<ReadRun<State>>();
   let steps = 0;
   for (const launch of orderedLaunches) {
     if (++steps % batchSize === 0) await setImmediate();
@@ -164,7 +186,7 @@ export async function scanRunTree<State extends RunRecord>(
     visited.add(launch);
     const pending = [launch];
     while (pending.length) {
-      for (const child of children.get(pending.pop()!.runId) ?? []) {
+      for (const child of children.get(pending.pop()!.state.runId) ?? []) {
         if (++steps % batchSize === 0) await setImmediate();
         // A run has one parent, so a cycle cannot be entered from outside it.
         // Keep this launch as its root; projection will flag the back edge.
@@ -179,7 +201,11 @@ export async function scanRunTree<State extends RunRecord>(
 
   let probes = 0;
   let probeMs = 0;
-  const project = async (state: State): Promise<RunTreeRun> => {
+  const project = async ({
+    state,
+    startedAtMs,
+    finishedAtMs,
+  }: ReadRun<State>): Promise<RunTreeRun> => {
     const { runId, mode, agent } = state;
     const dir = join(runsDir, runId);
     try {
@@ -195,6 +221,8 @@ export async function scanRunTree<State extends RunRecord>(
         ...row,
         status: state.status === 'completed' ? 'finished' : 'failed',
         exitCode: Number.isSafeInteger(state.exitCode) ? state.exitCode! : null,
+        // A recorded finish is when the exit was observed, not necessarily when it happened.
+        ...(finishedAtMs === undefined ? {} : { durationMs: finishedAtMs - startedAtMs }),
       };
     try {
       const exitCode = await readExit(dir);
@@ -224,28 +252,44 @@ export async function scanRunTree<State extends RunRecord>(
     return { ...row, status: 'unknown' };
   };
 
-  const seen = new Set<State>();
-  const pending: Array<{ state: State; depth: number }> = [];
+  const seen = new Set<ReadRun<State>>();
+  const pending: Array<{ run: ReadRun<State>; depth: number }> = [];
   const pushChildren = async (id: string, depth: number) => {
     const siblings = children.get(id);
     if (!siblings) return;
-    const ordered = await sortSiblings(siblings);
+    const ordered = await sortSiblings(siblings, byFinish);
     for (let i = ordered.length - 1; i >= 0; i--) {
       if ((ordered.length - i) % batchSize === 0) await setImmediate();
-      pending.push({ state: ordered[i]!, depth });
+      pending.push({ run: ordered[i]!, depth });
     }
   };
-  for (const root of roots) {
-    pending.push({ state: root, depth: 0 });
+  const activeBranches: RunTree['rows'][] = [];
+  const historyBranches: RunTree['rows'][] = [];
+  // Keep projecting in finish order so display priority does not change probe order.
+  for (const root of await sortSiblings([...roots], byFinish)) {
+    const branch: RunTree['rows'] = [];
+    let active = false;
+    pending.push({ run: root, depth: 0 });
     while (pending.length) {
-      const { state, depth } = pending.pop()!;
-      if (seen.has(state)) {
+      const { run, depth } = pending.pop()!;
+      if (seen.has(run)) {
         tree.partial = true;
         continue;
       }
-      seen.add(state);
-      tree.rows.push({ ...(await project(state)), depth });
-      await pushChildren(state.runId, depth + 1);
+      seen.add(run);
+      const row = await project(run);
+      active ||= row.status === 'running';
+      branch.push({ ...row, depth });
+      await pushChildren(run.state.runId, depth + 1);
+    }
+    (active ? activeBranches : historyBranches).push(branch);
+  }
+  for (const branches of [activeBranches, historyBranches]) {
+    for (const branch of branches) {
+      for (const row of branch) {
+        tree.rows.push(row);
+        if (tree.rows.length % batchSize === 0) await setImmediate();
+      }
     }
   }
   return tree;

@@ -11,11 +11,18 @@ import {
 import type { RunTree } from './run-tree.js';
 
 const statuses = {
-  running: { label: 'Running', mark: '◷', color: 34 },
-  failed: { label: 'Failed', mark: '✕', color: 'error' },
-  finished: { label: 'Finished', mark: '✓', color: 'success' },
-  unknown: { label: 'Unknown', mark: '?', color: 'toolOutput' },
+  running: { mark: '◷', color: 34 },
+  failed: { mark: '✕', color: 'error' },
+  finished: { mark: '✓', color: 'success' },
+  unknown: { mark: '?', color: 'toolOutput' },
 } as const;
+
+const overlayWidth = 78;
+const maxVisibleRuns = 24;
+const idWidth = 8;
+const markWidth = Math.max(...Object.values(statuses).map(({ mark }) => visibleWidth(mark)));
+const agentHeading = 'Agent';
+const durationHeading = 'Duration';
 
 function singleLine(text: string): string {
   return stripVTControlCharacters(text)
@@ -32,42 +39,90 @@ function pad(text: string, width: number): string {
   return text + ' '.repeat(width - visibleWidth(text));
 }
 
-function renderRun(run: RunTree['rows'][number], width: number, theme: Theme): string {
-  const { label, mark, color } = statuses[run.status];
-  const markWidth = visibleWidth(mark);
-  if (width < markWidth) return '';
-  // Match the wait card's blue clock. Reset only the foreground inside the card.
-  const indicator =
-    typeof color === 'number' ? `\x1b[${color}m${mark}\x1b[39m` : theme.fg(color, mark);
+function runName(run: RunTree['rows'][number]): string {
+  return singleLine(run.agent ?? '') || 'anon';
+}
+
+function formatDuration(ms: number): string {
+  const seconds = Math.floor(ms / 1000);
+  return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function runDetails(run: RunTree['rows'][number]): string {
+  return [
+    run.status === 'failed' && typeof run.exitCode === 'number' ? `exit ${run.exitCode}` : '',
+    run.mode === 'detached' ? 'detached' : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function runColumns(width: number, widths: { agent: number; duration: number; details: number }) {
   const afterMark = width - markWidth;
   const markGap = afterMark >= 12 ? '  ' : afterMark >= 3 ? ' ' : '';
   const cols = afterMark - markGap.length;
   const gap = cols >= 52 ? '   ' : ' ';
+  const id = cols >= idWidth + gap.length + 3 ? idWidth : Math.min(4, cols);
+  const preferredAgent = Math.max(widths.agent, visibleWidth(agentHeading));
+  const nameRoom = cols - id - gap.length;
+  // Keep room for names and ancestry before adding duration or optional details.
+  const minAgent = Math.min(preferredAgent, 20);
+  const duration = nameRoom - gap.length - widths.duration >= minAgent ? widths.duration : 0;
+  let agentRoom = nameRoom - (duration ? gap.length + duration : 0);
+  const detailSpace = widths.details ? gap.length + widths.details : 0;
+  if (agentRoom - detailSpace >= minAgent) agentRoom -= detailSpace;
+  const agent = Math.max(0, Math.min(preferredAgent, agentRoom));
+  return { width, markGap, gap, agent, id, duration };
+}
 
-  const id = singleLine(run.runId).slice(0, cols < 22 ? 4 : 8);
-  const exit =
-    run.status === 'failed' && typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : '';
-  const detached = run.mode === 'detached' ? ' · detached' : '';
-  const info = label + exit + detached;
-  const name = singleLine(run.agent ?? (run.depth === 0 ? 'Run' : ''));
-  const arrow = run.depth ? '↳ ' : '';
-  const free = cols - visibleWidth(arrow + id + gap + info);
-  // Leave room for a wide grapheme and an ellipsis before adding depth spacing.
-  const maxDepth = Math.max(0, Math.floor((free - (name ? gap.length + 3 : 0)) / 2));
-  const indent = fit('  '.repeat(Math.min(run.depth, maxDepth)) + arrow, cols, '');
-  const nameWidth = cols - visibleWidth(indent + id + gap + info) - gap.length;
-  // Clip plain text before coloring so truncation cannot reset the card background.
-  const shownName = name && nameWidth >= 2 ? fit(name, nameWidth) + gap : '';
-  const shownId = fit(id, cols - visibleWidth(indent + shownName), '');
-  const metadata = fit(info, cols - visibleWidth(indent + shownName + shownId + gap));
+function renderColumns(
+  { markGap, gap, agent, id, duration }: ReturnType<typeof runColumns>,
+  mark: string,
+  name: string,
+  runId: string,
+  elapsed: string,
+): string {
   return (
-    indicator +
+    pad(mark, markWidth) +
     markGap +
-    theme.fg('muted', indent) +
-    theme.fg('text', shownName) +
-    theme.fg('muted', shownId) +
-    (metadata ? gap + theme.fg('toolOutput', metadata) : '')
+    (agent ? pad(name, agent) + gap : '') +
+    pad(runId, id) +
+    (duration ? gap + pad(elapsed, duration) : '')
   );
+}
+
+function renderRun(
+  run: RunTree['rows'][number],
+  theme: Theme,
+  columns: ReturnType<typeof runColumns>,
+): string {
+  const { mark, color } = statuses[run.status];
+  // Match the wait card's blue clock. Reset only the foreground inside the card.
+  const indicator =
+    typeof color === 'number' ? `\x1b[${color}m${mark}\x1b[39m` : theme.fg(color, mark);
+  const name = runName(run);
+  const arrow = run.depth && columns.agent >= visibleWidth('↳ ') ? '↳ ' : '';
+  // Leave room for a wide grapheme and an ellipsis before adding depth spacing.
+  const nameReserve = visibleWidth(fit(name, 3));
+  const maxDepth = Math.max(0, Math.floor((columns.agent - visibleWidth(arrow) - nameReserve) / 2));
+  const indent = '  '.repeat(Math.min(run.depth, maxDepth)) + arrow;
+  const nameWidth = columns.agent - visibleWidth(indent);
+  // Clip plain text before coloring so truncation cannot reset the card background.
+  const shownName = nameWidth > 0 ? fit(name, nameWidth) : '';
+  const id = fit(singleLine(run.runId).slice(0, idWidth), columns.id, '');
+  const elapsed = run.durationMs === undefined ? '-' : formatDuration(run.durationMs);
+  const line = renderColumns(
+    columns,
+    indicator,
+    theme.fg('muted', indent) + theme.fg('text', shownName),
+    theme.fg('muted', id),
+    theme.fg('toolOutput', elapsed),
+  );
+  const details = runDetails(run);
+  const suffix = columns.gap + details;
+  return details && visibleWidth(line + suffix) <= columns.width
+    ? line + theme.fg('toolOutput', suffix)
+    : line;
 }
 
 export function registerRunsCommand(
@@ -98,6 +153,7 @@ export function registerRunsCommand(
             terminal = tui.terminal;
             let tree: RunTree | undefined;
             let summary = '';
+            let widths = { agent: 0, duration: 0, details: 0 };
             let offset = 0;
             let pageSize = 1;
             let lastOffset = 0;
@@ -126,14 +182,32 @@ export function registerRunsCommand(
               }
               if (closed) return;
               const counts = { running: 0, failed: 0, finished: 0, unknown: 0 };
-              // Count once per refresh, not on every keypress for a wide tree.
+              const nextWidths = { agent: 0, duration: 0, details: 0 };
+              // Count and size the whole snapshot once, so scrolling cannot shift columns.
               for (const [i, row] of snapshot.rows.entries()) {
                 if (i > 0 && i % 1024 === 0) {
                   await setImmediate();
                   if (closed) return;
                 }
                 counts[row.status]++;
+                nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
+                if (nextWidths.agent < overlayWidth) {
+                  const indentWidth = row.depth ? 2 * row.depth + visibleWidth('↳ ') : 0;
+                  const nameWidth = visibleWidth(fit(runName(row), overlayWidth));
+                  nextWidths.agent = Math.min(
+                    overlayWidth,
+                    Math.max(nextWidths.agent, indentWidth + nameWidth),
+                  );
+                }
+                if (row.durationMs !== undefined) {
+                  nextWidths.duration = Math.max(
+                    nextWidths.duration,
+                    visibleWidth(durationHeading),
+                    visibleWidth(formatDuration(row.durationMs)),
+                  );
+                }
               }
+              widths = nextWidths;
               summary = Object.entries(counts)
                 .filter(([, count]) => count > 0)
                 .map(([status, count]) => `${count} ${status}`)
@@ -172,24 +246,29 @@ export function registerRunsCommand(
                 const rows = tree?.rows ?? [];
                 const usage = launcherSessionId === undefined;
                 const title = usage ? 'Usage: /proc ls' : 'Pi process ledger';
-                const header = [theme.style(fit(title, cols), { fg: 'accent', bold: true })];
+                const cardHeader: string[] = [];
                 if (!usage) {
-                  const scope = 'This conversation';
-                  const label = theme.fg('muted', fit(scope, cols));
-                  if (summary && visibleWidth(scope + '  ' + summary) <= cols) {
-                    header.push(
-                      pad(label, cols - visibleWidth(summary)) + theme.fg('text', summary),
-                    );
-                  } else {
-                    header.push(label);
-                    for (const line of summary ? wrapTextWithAnsi(summary, cols) : []) {
-                      header.push(' '.repeat(cols - visibleWidth(line)) + theme.fg('text', line));
+                  const label = theme.style(fit('Current session', cardCols), {
+                    fg: 'muted',
+                    bold: true,
+                  });
+                  const inlineSummary = summary && visibleWidth(label + '  ' + summary) <= cardCols;
+                  cardHeader.push(
+                    inlineSummary
+                      ? pad(label, cardCols - visibleWidth(summary)) + theme.fg('text', summary)
+                      : label,
+                  );
+                  if (tree?.partial && rows.length) {
+                    for (const warning of wrapTextWithAnsi('Partial results', cardCols)) {
+                      cardHeader.push(theme.fg('warning', warning));
                     }
                   }
-                }
-                if (tree?.partial && rows.length) {
-                  for (const line of wrapTextWithAnsi('Partial results', cols)) {
-                    header.push(theme.fg('warning', line));
+                  if (summary && !inlineSummary) {
+                    for (const count of wrapTextWithAnsi(summary, cardCols)) {
+                      cardHeader.push(
+                        ' '.repeat(cardCols - visibleWidth(count)) + theme.fg('text', count),
+                      );
+                    }
                   }
                 }
 
@@ -203,46 +282,73 @@ export function registerRunsCommand(
                         : 'No tracked launches for this conversation';
                 const messages = message ? wrapTextWithAnsi(message, cardCols) : [];
                 const bodyLength = rows.length + messages.length;
-                const height = Math.max(1, Math.min(18, tui.terminal.rows - 2));
+                const height = Math.max(1, tui.terminal.rows - 2);
                 const showFooter = height > 1 && cols >= 3;
-                const bodySpace = height - Number(showFooter) - header.length;
+                const bodySpace = height - Number(showFooter) - 1 - cardHeader.length;
                 // Drop spacing, then the frame, before taking rows from a small viewport.
                 const framed = roomForFrame && bodySpace - 2 >= Math.min(bodyLength, 3);
-                const spare = bodySpace - 2 - bodyLength;
-                const cardPadding = framed && rows.length > 0 && spare >= 2;
-                const gap = cardPadding && spare >= 4;
+                const columns = runColumns(cardCols, widths);
+                const runSpace = bodySpace - (framed ? 2 : 0);
+                // Keep headings only if there's room for all runs or at least six underneath.
+                const showHeadings =
+                  rows.length > 0 &&
+                  columns.id === idWidth &&
+                  columns.agent >= visibleWidth(agentHeading) &&
+                  runSpace > Math.min(rows.length, 6);
+                if (showHeadings) {
+                  const headings = renderColumns(
+                    columns,
+                    '',
+                    agentHeading,
+                    'Run ID',
+                    durationHeading,
+                  );
+                  cardHeader.push(theme.fg('dim', headings));
+                }
+                const spare =
+                  runSpace -
+                  Number(showHeadings) -
+                  Math.min(rows.length, maxVisibleRuns) -
+                  messages.length;
+                const cardPadding = framed && rows.length > 0 && spare >= 1;
+                const bottomGap = cardPadding && spare >= 2;
                 const viewport =
                   height -
                   Number(showFooter) -
                   (framed ? 2 : 0) -
-                  (cardPadding ? 2 : 0) -
-                  (gap ? 2 : 0);
-                // On very short terminals, let the header scroll too so every row is reachable.
-                const pinned = header.length < viewport ? header.splice(0) : [];
-                pageSize = viewport - pinned.length;
-                const total = header.length + bodyLength;
-                lastOffset = Math.max(0, total - pageSize);
-                offset = Math.min(offset, lastOffset);
-
+                  Number(cardPadding) -
+                  Number(bottomGap);
                 const edge = framed ? theme.fg('border', '│') : roomForFrame ? ' ' : '';
                 const line = (content: string) => edge + inset + pad(content, cols) + inset + edge;
                 const card = (content: string) =>
                   line(theme.bg('toolPendingBg', cardInset + pad(content, cardCols) + cardInset));
-                const lines = pinned.map(line);
-                if (gap) lines.push(line(''));
-                if (cardPadding) lines.push(card(''));
+                const header = [
+                  line(theme.style(fit(title, cols), { fg: 'accent', bold: true })),
+                  ...cardHeader.map(card),
+                ];
+                // On very short terminals, let the header scroll too so every row is reachable.
+                const lines = header.length < viewport ? header.splice(0) : [];
+                const space = viewport - lines.length;
+                const total = header.length + bodyLength;
+                // Even when a wrapped header scrolls, only runs count toward the cap.
+                const capRuns = rows.length > maxVisibleRuns;
+                lastOffset = Math.max(0, total - space, capRuns ? total - maxVisibleRuns : 0);
+                offset = Math.min(offset, lastOffset);
+                pageSize = capRuns
+                  ? Math.min(space, Math.max(0, header.length - offset) + maxVisibleRuns)
+                  : space;
                 for (let i = offset; i < Math.min(total, offset + pageSize); i++) {
                   const index = i - header.length;
                   const row = rows[index];
-                  if (index < 0) lines.push(line(header[i]!));
-                  else if (row) lines.push(card(renderRun(row, cardCols, theme)));
+                  if (index < 0) lines.push(header[i]!);
+                  else if (row) lines.push(card(renderRun(row, theme, columns)));
                   else
                     lines.push(
                       card(theme.fg(tree?.partial ? 'warning' : 'muted', messages[index]!)),
                     );
                 }
                 if (cardPadding) lines.push(card(''));
-                if (gap) lines.push(line(''));
+                if (bottomGap) lines.push(line(''));
                 if (showFooter) {
                   const hints = lastOffset
                     ? ['Esc close · ↑↓ scroll · PgUp/PgDn', 'Esc · ↑↓ · PgUp/PgDn', 'Esc · ↑↓']
@@ -259,7 +365,7 @@ export function registerRunsCommand(
           {
             overlay: true,
             overlayOptions: {
-              width: 78,
+              width: overlayWidth,
               margin: {
                 // With a single row or column, a leading margin would hide the panel.
                 get top() {

@@ -109,6 +109,122 @@ test('scopes by launcher, keeps attempts separate, and follows edges across mode
   );
 });
 
+test('orders timed siblings by newest recorded finish without moving a subtree or changing ownership', async () => {
+  const at = (time) => `2026-12-10T${time}:00.000Z`;
+  const older = run({ startedAt: at('11:00'), finishedAt: at('12:00') });
+  const untimed = run({ startedAt: at('10:00') });
+  const newer = run({ startedAt: at('12:00'), finishedAt: at('13:00') });
+  const olderChild = run({ parentRunId: newer, startedAt: at('12:01'), finishedAt: at('12:30') });
+  const newerChild = run({
+    parentRunId: newer,
+    startedAt: at('12:02'),
+    finishedAt: at('13:10'),
+    status: 'failed',
+  });
+  const grandchild = run({ parentRunId: newerChild, launcherSessionId: otherSession });
+  const tiedChild = {
+    parentRunId: newer,
+    startedAt: at('12:03'),
+    finishedAt: at('13:10'),
+    launcherSessionId: childSession,
+  };
+  const high = run({ ...tiedChild, runId: 'ffffffff-0000-0000-0000-000000000000' });
+  const low = run({ ...tiedChild, runId: '00000000-0000-0000-0000-000000000000' });
+  const tree = await readRunTree(session);
+  assert.deepEqual(
+    tree.rows.map(({ runId, depth, durationMs }) => [runId, depth, durationMs]),
+    [
+      [newer, 0, 60 * 60_000],
+      [newerChild, 1, 68 * 60_000],
+      [grandchild, 2, undefined],
+      [low, 1, 67 * 60_000],
+      [high, 1, 67 * 60_000],
+      [olderChild, 1, 29 * 60_000],
+      [older, 0, 60 * 60_000],
+      [untimed, 0, undefined],
+    ],
+  );
+  assert.equal(tree.partial, false);
+});
+
+test('puts intact root branches with verified live runs on the first page ahead of history', async () => {
+  const at = (minutes) => new Date(Date.UTC(2026, 11, 10, 12, minutes)).toISOString();
+  const live = { status: 'running', pid: process.pid, processIdentity: 'probe-fixture' };
+  const liveRoot = run({ ...live, startedAt: at(3) });
+  const director = run({ finishedAt: at(10) });
+  const detached = run({
+    ...live,
+    parentRunId: director,
+    launcherSessionId: childSession,
+    mode: 'detached',
+  });
+  const finishedChild = run({ parentRunId: director, finishedAt: at(8) });
+  const grandchild = run({ parentRunId: finishedChild });
+  const history = Array.from({ length: 26 }, (_, i) => run({ finishedAt: at(20 + i) }));
+  const exitOnly = run({ ...live, startedAt: at(1) });
+  marker(exitOnly, '0');
+  const unknown = run({ ...live, startedAt: at(2) });
+
+  const verifyLive = vi.fn(({ runId }) => runId === detached || runId === liveRoot);
+  const tree = await scanRunTree(runs, session, readFixtureState, verifyLive);
+  assert.equal(tree.partial, false);
+  // The 24-row first page starts with every active branch, even with a full page of history.
+  assert.deepEqual(
+    tree.rows.map(({ runId, status, depth }) => [runId, status, depth]),
+    [
+      [director, 'finished', 0],
+      [finishedChild, 'finished', 1],
+      [grandchild, 'finished', 2],
+      [detached, 'running', 1],
+      [liveRoot, 'running', 0],
+      ...history.reverse().map((id) => [id, 'finished', 0]),
+      [exitOnly, 'finished', 0],
+      [unknown, 'unknown', 0],
+    ],
+  );
+  assert.deepEqual(
+    verifyLive.mock.calls.map(([record]) => record.runId),
+    [detached, unknown, liveRoot],
+  );
+});
+
+test('only projects valid recorded terminal timing, including zero elapsed', async () => {
+  const start = '2026-12-10T12:00:00.000Z';
+  const running = run({ status: 'running', pid: process.pid, finishedAt: start });
+  marker(running, '0');
+  const untimed = [
+    running,
+    run(),
+    run({ finishedAt: 'invalid' }),
+    run({ finishedAt: 2026 }),
+    run({ finishedAt: '2026-12-10T11:59:00.000Z' }),
+  ];
+  const zero = run({ finishedAt: start });
+  const { rows, partial } = await readRunTree(session);
+  assert.equal(partial, false);
+  assert.equal(rows[0].runId, zero);
+  assert.equal(rows[0].durationMs, 0);
+  assert.deepEqual(
+    rows.slice(1).map(({ runId }) => runId),
+    untimed.sort(),
+  );
+  assert.ok(
+    rows
+      .slice(1)
+      .every(({ status, durationMs }) => status === 'finished' && durationMs === undefined),
+  );
+
+  // The shared reader rejects malformed starts. Even a reader that accepts them
+  // must not make an apparent duration out of one.
+  const badStart = run({ startedAt: 'invalid', finishedAt: start });
+  const missingStart = run({ startedAt: undefined, finishedAt: start });
+  const raw = await scanRunTree(runs, session, readFixtureState, () => false);
+  assert.deepEqual(
+    raw.rows.slice(-2).map(({ runId, durationMs }) => [runId, durationMs]),
+    [badStart, missingStart].sort().map((id) => [id, undefined]),
+  );
+});
+
 test('does not infer ownership but follows known edges through unattributed runs', async () => {
   run({ launcherSessionId: undefined, parentRunId: undefined, sessionId: session });
   assert.deepEqual(await readRunTree(session), { rows: [], partial: false });
@@ -213,8 +329,12 @@ test('projects valid exit evidence without reading outputs or changing any run f
 
 test('keeps cycle members and descendants visible, without lifting an earlier matching descendant', async () => {
   const a = randomUUID();
-  const b = run({ parentRunId: a, startedAt: '2026-12-10T13:00:00.000Z' });
-  run({ runId: a, parentRunId: b });
+  const b = run({
+    parentRunId: a,
+    startedAt: '2026-12-10T13:00:00.000Z',
+    finishedAt: '2026-12-10T15:00:00.000Z',
+  });
+  run({ runId: a, parentRunId: b, finishedAt: '2026-12-10T14:00:00.000Z' });
   const found = run({ parentRunId: b, startedAt: '2026-12-10T11:00:00.000Z' });
   const tree = await readRunTree(session);
   assert.equal(tree.partial, true);
@@ -370,18 +490,19 @@ test.each([
   },
 );
 
-test('orders wide sibling lists by start time, then run ID', async () => {
+test('merges wide sibling lists in finish order with deterministic start and ID fallback', async () => {
   const root = run();
-  const early = [];
-  const late = [];
+  const [untimedEarly, olderFinish, newerFinish, untimedLate] = [[], [], [], []];
   const children = Array.from({ length: 513 }, (_, i) => {
     const runId = `${i.toString(16).padStart(8, '0')}-0000-0000-0000-000000000000`;
-    const isEarly = i % 2 !== 0;
-    const startedAt = isEarly ? '2026-12-10T12:00:00.000Z' : '2026-12-10T13:00:00.000Z';
-    (isEarly ? early : late).push(runId);
-    return run({ runId, parentRunId: root, startedAt });
+    const group = i % 4;
+    const startedAt = `2026-12-10T${group === 0 ? '12' : '13'}:00:00.000Z`;
+    const finishedAt =
+      group === 1 || group === 2 ? `2026-12-10T${13 + group}:00:00.000Z` : undefined;
+    [untimedEarly, olderFinish, newerFinish, untimedLate][group].push(runId);
+    return run({ runId, parentRunId: root, startedAt, finishedAt });
   });
-  // Feed descending IDs with alternating timestamps regardless of directory order.
+  // Feed descending IDs with interleaved groups regardless of directory order.
   const tree = await scanRunTree(
     runs,
     session,
@@ -392,7 +513,7 @@ test('orders wide sibling lists by start time, then run ID', async () => {
   assert.equal(tree.partial, false);
   assert.deepEqual(
     tree.rows.map((row) => row.runId),
-    [root, ...early, ...late],
+    [root, ...newerFinish, ...olderFinish, ...untimedEarly, ...untimedLate],
   );
 });
 
