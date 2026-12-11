@@ -31,6 +31,13 @@ Give Pi this prompt:
 
 Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors.
 
+<details>
+<summary>See the process ledger</summary>
+
+![Process ledger showing agent names, nested runs, durations, and links to prompts and logs](img/proc-ls.png)
+
+</details>
+
 ## Examples
 
 Here are five common orchestration patterns you can pull off with `pi_process` and a few lines of Markdown.
