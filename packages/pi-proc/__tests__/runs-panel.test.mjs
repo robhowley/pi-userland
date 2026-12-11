@@ -723,7 +723,12 @@ test.each(['ls', 'ps'])(
       /No tracked launches|No running runs|Partial results|Reading runs|Run ID/,
     );
     await advance();
-    assert.match(h.view(), /[?◷]  Director +aaaaaaaa prompt  stdout  stderr +│/);
+    assert.match(
+      h.view(),
+      command === 'ls'
+        ? /\?  Director +aaaaaaaa prompt  stdout  stderr +│/
+        : /◷  Director +aaaaaaaa prompt  stdout  stderr +│/,
+    );
     assert.doesNotMatch(h.view(), /Cannot read ledger|Partial results/);
     h.host.panel.handleInput('\x1b');
     await open;

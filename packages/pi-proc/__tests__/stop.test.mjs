@@ -226,6 +226,23 @@ test('graceful stop signals TERM, returns a terminal snapshot, and is idempotent
   assertStopped(await stop(fixture.runId), fixture, 'already_exited');
 });
 
+test('stop reports confirmed group death separately from a broken run snapshot', async () => {
+  const fixture = await launch();
+  const log = join(home, 'runs', fixture.runId, 'stdout.log');
+  rmSync(log);
+  mkdirSync(log);
+
+  const { runs } = await stop(fixture.runId);
+  assert.equal(liveGroup(fixture.group).length, 0);
+  assert.ok(existsSync(fixture.path + '.term'));
+  assert.equal(runs[0].outcome, 'failed', 'the current schema still requires a failed outcome');
+  assert.equal(runs[0].status, 'running', 'the fallback is the pre-stop snapshot');
+  assert.match(
+    runs[0].error,
+    /Process group stopped; using pre-stop status because the updated run snapshot could not be read: .*EISDIR/,
+  );
+});
+
 test('ignored TERM escalates after the fixed grace and confirms group death within a bound', async () => {
   const fixture = await launch({ behavior: 'ignore' });
   const started = Date.now();

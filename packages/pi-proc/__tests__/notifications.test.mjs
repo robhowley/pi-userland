@@ -4,8 +4,10 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterAll, afterEach, beforeEach, test, vi } from 'vitest';
 import { AgentSession, ExtensionRunner, SessionManager } from '@earendil-works/pi-coding-agent';
+import { RunLedger } from '../extensions/proc/ledger.ts';
 import { openTestLedger, withRunDb } from './ledger-fixture.mjs';
 
 vi.mock('node:child_process', async (original) => ({
@@ -278,6 +280,74 @@ for (const busy of [false, true]) {
     assert.equal(p.send.mock.calls.length, 1);
   });
 }
+
+test.each(['notify', 'wait', 'shutdown', 'exhausted'])(
+  'async close reconciles after a busy write exhausts its retry budget (%s)',
+  async (end) => {
+    const p = parent();
+    p.ctx.hasUI = true;
+    p.ctx.ui = { setStatus: vi.fn() };
+    const [run] = await launch(p);
+    const db = new DatabaseSync(join(root, 'ledger.sqlite'));
+    const finish = vi.spyOn(RunLedger.prototype, 'finish');
+    const close = vi.spyOn(RunLedger.prototype, 'close');
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const clock = vi.spyOn(performance, 'now');
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      // Exhaust the real SQLite writer retry without delaying the test by two seconds.
+      clock.mockReturnValueOnce(0).mockReturnValueOnce(2000);
+      complete(run.child);
+      await assert.rejects(finish.mock.results[0].value, /ledger is busy/);
+      assert.equal(state(run.runId).status, 'running');
+      assert.deepEqual(p.ctx.ui.setStatus.mock.lastCall, ['pi-proc', undefined]);
+      assert.equal(diagnostic.mock.calls.length, 0, 'do not report the first busy failure');
+
+      if (end === 'shutdown') {
+        await p.event('session_shutdown');
+        assert.equal(close.mock.calls.length, 0, 'the close retry still needs the ledger');
+      }
+      if (end === 'exhausted') clock.mockReturnValueOnce(0).mockReturnValueOnce(2000);
+      else db.exec('ROLLBACK');
+      const wait = () => p.call({ action: 'wait', runIds: [run.runId], timeoutMs: 0 });
+      if (end === 'wait') assert.equal((await wait()).runs[0].status, 'completed');
+      await vi.runAllTimersAsync();
+
+      if (end === 'exhausted') {
+        assert.equal(finish.mock.calls.length, 2, 'the retry is bounded');
+        assert.equal(diagnostic.mock.calls.length, 1);
+        const [message, error] = diagnostic.mock.calls[0];
+        assert.ok(message.includes(run.runId));
+        assert.match(error.message, /ledger is busy/);
+        assert.equal(
+          state(run.runId).status,
+          'running',
+          'storage contention is not worker failure',
+        );
+        db.exec('ROLLBACK');
+        assert.equal((await wait()).runs[0].status, 'completed');
+      } else {
+        assert.equal(state(run.runId).status, 'completed');
+        assert.equal(diagnostic.mock.calls.length, 0);
+      }
+      if (end === 'shutdown') assert.equal(close.mock.calls.length, 1);
+      if (end === 'notify') {
+        assert.equal(p.send.mock.calls.length, 1);
+        assert.equal(p.send.mock.calls[0][0].details.runs[0].runId, run.runId);
+        assert.equal(p.send.mock.calls[0][0].details.runs[0].status, 'completed');
+        run.child.emit('close', 0, null);
+        await flush();
+      }
+      assert.equal(p.send.mock.calls.length, end === 'notify' ? 1 : 0);
+    } finally {
+      clock.mockRestore();
+      diagnostic.mockRestore();
+      close.mockRestore();
+      finish.mockRestore();
+      db.close();
+    }
+  },
+);
 
 test('nearby completions coalesce; success summaries stay short and failures include diagnostics', async () => {
   const p = parent();

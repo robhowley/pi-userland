@@ -440,7 +440,10 @@ async function stopRun(initial: State) {
           }
         : {}),
       outcome: 'failed' as const,
-      error: `Cannot read run snapshot after stop: ${String(cause)}`,
+      error:
+        outcome === 'stopped'
+          ? `Process group stopped; using pre-stop status because the updated run snapshot could not be read: ${String(cause)}`
+          : `Cannot read run snapshot after stop: ${String(cause)}`,
     };
   }
 }
@@ -501,6 +504,20 @@ async function inspect(id: string, state = requireRun(id)): Promise<RunRecord> {
     state = requireRun(id); // Re-observe only if the winner is still nonterminal.
   }
   return state;
+}
+
+async function inspectAfterClose(runId: string): Promise<RunRecord> {
+  try {
+    return await inspect(runId);
+  } catch (error) {
+    // Reads may throw SQLite's error directly; writes wrap it after their busy budget.
+    const sqlite = error instanceof Error ? (error.cause ?? error) : error;
+    const code = (sqlite as { errcode?: number } | undefined)?.errcode;
+    if (code === undefined || (code & 255) !== 5) throw error;
+  }
+  // Re-read once so a concurrent wait or stop can publish the terminal snapshot first.
+  await pause(50);
+  return inspect(runId);
 }
 
 function wrapperReady(child: ChildProcess): Promise<Error | undefined> | undefined {
@@ -1940,6 +1957,7 @@ export default function piProc(pi: ExtensionAPI) {
           state,
           async (owner) => ownsSession(await inspect(owner.runId, owner)),
           conflicts ?? (() => false), // Exact ownership (including fresh UUIDs) is checked by reserve.
+          signal,
         );
         retainedRun = record;
         let spawned: ChildProcess | undefined;
@@ -2002,18 +2020,21 @@ export default function piProc(pi: ExtensionAPI) {
           child.once('close', () => {
             closed = true;
             releaseOwnedChild(child);
-            const completion =
-              started && mode === 'async'
-                ? inspect(runId).then((state) => queueCompletion(state, origin))
-                : Promise.resolve();
-            void completion
-              .finally(() => {
-                children.delete(runId);
-                try {
-                  if (visibleRuns.delete(runId)) updateStatus();
-                } finally {
-                  closeIdleLedger();
+            children.delete(runId);
+            // The child is gone, but reconciliation still needs the ledger across retries.
+            ledgerUsers++;
+            void (async () => {
+              try {
+                if (visibleRuns.delete(runId)) updateStatus();
+              } finally {
+                if (started && mode === 'async') {
+                  queueCompletion(await inspectAfterClose(runId), origin);
                 }
+              }
+            })()
+              .finally(() => {
+                ledgerUsers--;
+                closeIdleLedger();
               })
               .catch((error) =>
                 console.error(`pi-proc: Could not handle completion for ${runId}:`, error),
@@ -2043,6 +2064,7 @@ export default function piProc(pi: ExtensionAPI) {
           record = await ledger.markRunning(record, identity);
           if (!record) throw new Error('Run changed before its wrapper could be released');
           checkWrapper();
+          if (signal?.aborted) throw new Error('Run aborted before launch');
           writeFileSync(join(dir, 'start'), '', { mode: 0o600 });
           started = true;
         } catch (error) {

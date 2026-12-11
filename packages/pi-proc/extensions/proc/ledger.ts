@@ -32,6 +32,8 @@ type Completion = {
 };
 
 const capacity = 64;
+// A full wave of launches can each reserve, record a PID, and mark running.
+const reservationAttempts = capacity * 3 + 1;
 const batch = 128;
 const schema = `
   CREATE TABLE runs (
@@ -83,17 +85,27 @@ function requireSafeSQLite(): void {
   }
 }
 
-async function retryBusy<T>(work: () => T): Promise<T> {
+// A writer creates the private file before it commits the schema.
+class BootstrapPending extends Error {}
+
+async function retryLedger<T>(work: () => T, signal?: AbortSignal): Promise<T> {
   const deadline = performance.now() + 2000;
   for (let delay = 4; ; delay = Math.min(delay * 2, 64)) {
+    signal?.throwIfAborted();
     try {
       return work();
     } catch (error) {
+      const bootstrap = error instanceof BootstrapPending;
       const code = (error as { errcode?: number }).errcode;
-      if (code === undefined || (code & 255) !== 5) throw error; // SQLITE_BUSY and extended variants
-      if (performance.now() >= deadline)
-        throw new Error('pi-proc ledger is busy', { cause: error });
-      await setTimeout(delay + Math.random() * delay);
+      const busy = code !== undefined && (code & 255) === 5; // SQLITE_BUSY and extended variants
+      if (!bootstrap && !busy) throw error;
+      const remaining = deadline - performance.now();
+      if (remaining > 0) {
+        await setTimeout(Math.min(remaining, delay + Math.random() * delay), undefined, { signal });
+        if (performance.now() < deadline) continue;
+      }
+      if (bootstrap) throw error;
+      throw new Error('pi-proc ledger is busy', { cause: error });
     }
   }
 }
@@ -193,7 +205,8 @@ export class RunLedger {
         FROM pragma_user_version`,
         )
         .get()!;
-      if (info['user_version'] === 0 && initialize && !runs && !this.file && !info['occupied']) {
+      const bootstrap = info['user_version'] === 0 && !runs && !this.file && !info['occupied'];
+      if (bootstrap && initialize) {
         if (db.prepare('PRAGMA journal_mode = WAL').get()?.['journal_mode'] !== 'wal') {
           throw new Error('Cannot enable WAL for pi-proc ledger');
         }
@@ -202,6 +215,10 @@ export class RunLedger {
           if (version === 0) db.exec(schema);
           else if (version !== 1) throw new Error(`Unsupported pi-proc ledger version: ${version}`);
         });
+      } else if (bootstrap && readOnly) {
+        throw new BootstrapPending(
+          `pi-proc ledger initialization is not complete: ${this.path}. Retry after initialization`,
+        );
       } else if (info['user_version'] !== 1) {
         throw new Error(
           `Uninitialized or unsupported pi-proc ledger version: ${info['user_version']}. Use a fresh PI_PROC_HOME`,
@@ -228,13 +245,13 @@ export class RunLedger {
     return this.writer;
   }
 
-  async initialize(): Promise<void> {
-    await retryBusy(() => {
+  async initialize(signal?: AbortSignal): Promise<void> {
+    await retryLedger(() => {
       if (this.writer) this.checkFile();
       else this.writer = this.open('initialize');
       mkdirSync(this.runs, { recursive: true, mode: 0o700 });
       privateEntry(this.runs, true);
-    });
+    }, signal);
   }
 
   close(): void {
@@ -258,21 +275,26 @@ export class RunLedger {
     state: State,
     keepOwner: (candidate: RunRecord) => Promise<boolean>,
     conflicts: (candidate: RunRecord) => boolean,
+    signal?: AbortSignal,
   ): Promise<RunRecord> {
     if (state.status !== 'starting') throw new Error('Expected a starting run');
-    await this.initialize();
+    await this.initialize(signal);
     const key = sessionKey(state);
     const owners = `FROM runs WHERE owns_session = 1 ORDER BY session_id, run_id LIMIT ${capacity + 1}`;
-    for (;;) {
-      const candidates = await retryBusy(() =>
-        this.db().prepare(`SELECT ${columns} ${owners}`).all().map(record),
+    for (let attempt = 1; attempt <= reservationAttempts; attempt++) {
+      const candidates = await retryLedger(
+        () => this.db().prepare(`SELECT ${columns} ${owners}`).all().map(record),
+        signal,
       );
       if (candidates.length > capacity)
         throw new Error('Invalid ledger: more than 64 session owners');
+      signal?.throwIfAborted();
       const kept = [];
       const stale: string[] = [];
       for (const owner of candidates) {
-        if (await keepOwner({ ...owner })) kept.push(owner);
+        const keep = await keepOwner({ ...owner });
+        signal?.throwIfAborted();
+        if (keep) kept.push(owner);
         else stale.push(owner.runId);
       }
       // Session references can require filesystem reads. Do not call either callback
@@ -284,7 +306,7 @@ export class RunLedger {
       else if (kept.length >= capacity) denial = 'Pi process limit reached (64 active runs)';
       else if (exact) denial = `Session ${state.sessionId} is already running (${exact.runId})`;
 
-      const result = await retryBusy(() => {
+      const reserveIfUnchanged = () => {
         const db = this.db();
         return immediate(db, () => {
           const current = db.prepare(`SELECT run_id, revision ${owners}`).all();
@@ -323,11 +345,13 @@ export class RunLedger {
               )!,
           );
         });
-      });
+      };
+      const result = await retryLedger(reserveIfUnchanged, signal);
       if (typeof result === 'string') throw new Error(result);
       if (result) return result;
-      await setImmediate();
+      if (attempt < reservationAttempts) await setImmediate();
     }
+    throw new Error('pi-proc session owners kept changing; retry the launch');
   }
 
   private update(
@@ -336,7 +360,7 @@ export class RunLedger {
     where: string,
     ...values: SQLInputValue[]
   ): Promise<RunRecord | undefined> {
-    return retryBusy(() => {
+    return retryLedger(() => {
       const row = this.db()
         .prepare(
           `UPDATE runs SET ${set}, revision = revision + 1
@@ -385,7 +409,7 @@ export class RunLedger {
   }
 
   async discover(launcherSessionId: string): Promise<{ runs: RunRecord[]; partial: boolean }> {
-    const db = await retryBusy(() => this.open('read'));
+    const db = await retryLedger(() => this.open('read'));
     const runs: RunRecord[] = [];
     let partial = false;
     if (!db) return { runs, partial };

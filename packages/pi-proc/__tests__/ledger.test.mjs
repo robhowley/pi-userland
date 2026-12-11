@@ -89,6 +89,26 @@ test('reads do not initialize storage; bootstrap publishes a private versioned W
   assert.deepEqual(readdirSync(join(home, 'runs')), []);
 });
 
+test('discovery waits for schema publication when the writer has only created the ledger file', async () => {
+  mkdirSync(home, { mode: 0o700 });
+  writeFileSync(path, '', { mode: 0o600 });
+  const reader = client();
+  assert.throws(() => reader.read(randomUUID()), /initialization is not complete/);
+  const discovery = reader.discover('launcher');
+  assert.deepEqual(readdirSync(home), ['ledger.sqlite']);
+  assert.equal(statSync(path).size, 0);
+  const row = await reserve();
+  assert.deepEqual(await discovery, { runs: [row], partial: false });
+});
+
+test('discovery does not keep retrying an empty version-0 ledger indefinitely', async () => {
+  mkdirSync(home, { mode: 0o700 });
+  writeFileSync(path, '', { mode: 0o600 });
+  await assert.rejects(ledger.discover('launcher'), /initialization is not complete/);
+  assert.deepEqual(readdirSync(home), ['ledger.sqlite']);
+  assert.equal(statSync(path).size, 0);
+});
+
 test.each(['locks', 'admission.sqlite', 'runs', 'ledger.sqlite-wal', 'ledger.sqlite-shm'])(
   'a missing DB with %s present is not fresh',
   async (witness) => {
@@ -112,19 +132,34 @@ test('a cached writer cannot continue on a missing file; a fresh client cannot b
   assert.equal(existsSync(path), false);
 });
 
-test('damaged, nonempty unversioned, and unsupported databases are never reinitialized', async () => {
+test('damaged, nonempty unversioned, unsupported, and known initialized databases do not get bootstrap retries', async () => {
+  async function refuses(message) {
+    assert.throws(() => ledger.read(randomUUID()), message);
+    await Promise.race([
+      assert.rejects(ledger.discover('launcher'), message),
+      new Promise((_, reject) =>
+        setImmediate(() => reject(new Error('Discovery retried a permanent ledger error'))),
+      ),
+    ]);
+    await assert.rejects(ledger.initialize(), message);
+  }
+
   mkdirSync(home, { mode: 0o700 });
   writeFileSync(path, 'not a SQLite database', { mode: 0o600 });
-  await assert.rejects(ledger.initialize(), /database/);
+  await refuses(/database/);
   assert.equal(readFileSync(path, 'utf8'), 'not a SQLite database');
   unlinkSync(path);
   writeFileSync(path, '', { mode: 0o600 });
   sql((db) => db.exec('CREATE TABLE unrelated(x)'));
-  await assert.rejects(ledger.initialize(), /version: 0/);
+  await refuses(/version: 0/);
   sql((db) => db.exec('PRAGMA user_version = 2'));
-  await assert.rejects(ledger.initialize(), /version: 2/);
+  await refuses(/version: 2/);
   sql((db) => assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'delete'));
   assert.equal(existsSync(join(home, 'runs')), false);
+
+  sql((db) => db.exec('DROP TABLE unrelated; PRAGMA user_version = 0'));
+  mkdirSync(join(home, 'runs'), { mode: 0o700 });
+  await refuses(/version: 0/);
 });
 
 test('an unsafe SQLite runtime cannot bootstrap or open an existing WAL, even for a panel read', async () => {
@@ -253,6 +288,78 @@ test('stale owner probes are discarded after either a revision change or an owne
   ]);
   assert.ok(probes.some(([id]) => id === inserted.runId));
   assert.equal(ledger.read(first.runId).ownsSession, true);
+});
+
+test('repeated owner changes exhaust a single reservation budget without releasing the unverified owner', async () => {
+  const owner = await reserve();
+  const next = start();
+  let probes = 0;
+  await assert.rejects(
+    ledger.reserve(
+      next,
+      async () => {
+        assert.ok(++probes < 500, 'reservation did not stop retrying');
+        sql((db) => db.exec('UPDATE runs SET revision = revision + 1'));
+        return false;
+      },
+      never,
+    ),
+    /session owners kept changing/i,
+  );
+  assert.ok(probes > 1);
+  assert.deepEqual(ledger.read(owner.runId), { ...owner, revision: probes });
+  assert.equal(ledger.read(next.runId), undefined);
+});
+
+test('aborting an owner probe does not reserve a run or release the owner', async () => {
+  const owner = await reserve();
+  const next = start();
+  const controller = new AbortController();
+  await assert.rejects(
+    ledger.reserve(
+      next,
+      async () => {
+        await new Promise((resolve) => setImmediate(resolve));
+        controller.abort();
+        return false;
+      },
+      never,
+      controller.signal,
+    ),
+    { name: 'AbortError' },
+  );
+  assert.deepEqual(ledger.read(owner.runId), owner);
+  assert.equal(ledger.read(next.runId), undefined);
+});
+
+test('aborting a busy reservation prevents the write retry even after the lock is released', async () => {
+  await reserve();
+  const next = start();
+  const controller = new AbortController();
+  const blocker = new DatabaseSync(path);
+  let release;
+  try {
+    await assert.rejects(
+      ledger.reserve(
+        next,
+        keep,
+        () => {
+          blocker.exec('BEGIN IMMEDIATE');
+          release = setImmediate(() => {
+            controller.abort();
+            blocker.exec('ROLLBACK');
+          });
+          return false;
+        },
+        controller.signal,
+      ),
+      { name: 'AbortError' },
+    );
+    assert.equal(ledger.read(next.runId), undefined);
+  } finally {
+    clearImmediate(release);
+    blocker.close();
+  }
 });
 
 test('capacity counts terminal survivors and detached/fresh owners; alias denial wins and commits stale releases', async () => {

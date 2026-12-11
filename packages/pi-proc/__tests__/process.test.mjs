@@ -583,6 +583,37 @@ test('pre-aborted and blank-session runs create no run and spawn nothing', async
   assert.deepEqual(storedIds(), beforeIds);
 });
 
+test('an abort during the final ledger transition leaves the wrapper ungated', async () => {
+  const { RunLedger } = await import('../extensions/proc/ledger.ts');
+  const controller = new AbortController();
+  const persistRunning = RunLedger.prototype.markRunning;
+  let persisted;
+  const transition = vi
+    .spyOn(RunLedger.prototype, 'markRunning')
+    .mockImplementationOnce(async function (...args) {
+      persisted = await persistRunning.apply(this, args);
+      assert.equal(row(persisted.runId).status, 'running');
+      assert.equal(existsSync(join(runs, persisted.runId, 'start')), false);
+      controller.abort();
+      return persisted;
+    });
+  try {
+    const response = await execute({ action: 'run', prompt: 'TASK' }, controller.signal);
+    const { runId, sessionId } = persisted;
+    assert.equal(response.isError, true);
+    assert.equal(
+      response.content[0].text,
+      `pi_process: Run aborted before launch\nrunId: ${runId}\nsessionId: ${sessionId}`,
+    );
+    assert.equal(row(runId).status, 'failed');
+    assert.equal(row(runId).error, 'Run aborted before launch');
+    assert.equal(existsSync(join(runs, runId, 'start')), false);
+    assert.equal(existsSync(join(runs, runId, 'stdout.log')), false);
+  } finally {
+    transition.mockRestore();
+  }
+});
+
 test.each([false, true])(
   'result retrieval errors retain stored IDs (resumed: %s)',
   async (resumed) => {
@@ -636,43 +667,61 @@ test('output tails are bounded while full logs and private prompt remain on disk
   assert.equal(statSync(join(runs, result.runId, 'prompt.txt')).mode & 0o777, 0o600);
 });
 
-test('filesystem wait rejects a missing run and releases its watcher and abort listener', async () => {
-  const state = syntheticRun();
-  const signal = new AbortController().signal;
-  const resources = () =>
+test('a pending wait reports a SQLite query error and releases its watcher, timers, and abort listener', async () => {
+  const store = join(root, 'wait-query-error');
+  const controller = new AbortController();
+  const { signal } = controller;
+  const watchers = () =>
     process.getActiveResourcesInfo().filter((type) => type === 'FSEventWrap').length;
-  const before = resources();
-  const pending = execute({ action: 'wait', runIds: [state.runId], timeoutMs: 2000 }, signal);
-  await vi.waitFor(() => assert.equal(getEventListeners(signal, 'abort').length, 1));
-  deleteRun(state.runId);
-  writeFileSync(join(state.dir, 'exit'), '0');
-  const response = await pending;
-  assert.equal(response.isError, true);
-  assert.match(response.content[0].text, /unknown run/i);
-  assert.equal(getEventListeners(signal, 'abort').length, 0);
-  await pause();
-  assert.equal(resources(), before);
-  rmSync(state.dir, { recursive: true });
-});
-
-test('polling wait rejects a missing run and clears timers and abort listeners', async () => {
-  const state = syntheticRun();
-  const signal = new AbortController().signal;
-  vi.useFakeTimers();
   try {
-    const pending = execute({ action: 'wait', runIds: [state.runId] }, signal);
+    (await openTestLedger(store)).close();
+    const { runId } = syntheticRun({}, store);
+
+    // The extension captures the ledger path at import time.
+    let waitTool;
+    process.env.PI_PROC_HOME = store;
+    try {
+      vi.resetModules();
+      const { default: isolatedProc } = await import('../extensions/proc/index.ts');
+      isolatedProc({
+        registerCommand() {},
+        registerMessageRenderer() {},
+        on() {},
+        registerTool(value) {
+          waitTool = value;
+        },
+      });
+    } finally {
+      process.env.PI_PROC_HOME = home;
+    }
+
+    const before = watchers();
+    vi.useFakeTimers();
+    const pending = waitTool.execute(
+      'wait-query-error',
+      { action: 'wait', runIds: [runId], timeoutMs: 10_000 },
+      signal,
+      undefined,
+      ctx,
+    );
     await vi.advanceTimersByTimeAsync(0);
+    assert.equal(watchers(), before + 1);
+    assert.equal(vi.getTimerCount(), 2);
     assert.equal(getEventListeners(signal, 'abort').length, 1);
-    deleteRun(state.runId);
-    await vi.advanceTimersByTimeAsync(5000);
+
+    withRunDb(store, (db) => db.exec('DROP TABLE runs'));
+    await vi.advanceTimersByTimeAsync(5_000);
     const response = await pending;
     assert.equal(response.isError, true);
-    assert.match(response.content[0].text, /unknown run/i);
+    assert.match(response.content[0].text, /^pi_process: no such table: runs$/);
+    assert.equal(response.structuredContent, undefined);
     assert.equal(vi.getTimerCount(), 0);
     assert.equal(getEventListeners(signal, 'abort').length, 0);
+    await vi.waitFor(() => assert.equal(watchers(), before));
   } finally {
+    controller.abort();
     vi.useRealTimers();
-    rmSync(state.dir, { recursive: true });
+    rmSync(store, { force: true, recursive: true });
   }
 });
 
