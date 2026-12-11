@@ -1,0 +1,3 @@
+example.com/contracts
+FAIL TestSlow
+probe_test.go:5: expected ready, got warming

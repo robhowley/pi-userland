@@ -1,0 +1,30 @@
+{"Time":"2026-12-10T14:48:45.336453-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:45.563001-05:00","Action":"run","Package":"example.com/contracts","Test":"TestCleanup"}
+{"Time":"2026-12-10T14:48:45.563044-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"=== RUN   TestCleanup\n"}
+{"Time":"2026-12-10T14:48:45.563081-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"    probe_test.go:5: lease state: want open, got closing\n"}
+{"Time":"2026-12-10T14:48:45.563096-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"--- FAIL: TestCleanup (0.00s)\n"}
+{"Time":"2026-12-10T14:48:45.565553-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"panic: cleanup: close of already closed lease [recovered, repanicked]\n"}
+{"Time":"2026-12-10T14:48:45.565565-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\n"}
+{"Time":"2026-12-10T14:48:45.565569-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"goroutine 34 [running]:\n"}
+{"Time":"2026-12-10T14:48:45.565581-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"testing.tRunner.func1.2({0x1003f9a60, 0x10042cb50})\n"}
+{"Time":"2026-12-10T14:48:45.565585-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:1974 +0x1a0\n"}
+{"Time":"2026-12-10T14:48:45.565628-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"testing.tRunner.func1()\n"}
+{"Time":"2026-12-10T14:48:45.565646-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:1977 +0x318\n"}
+{"Time":"2026-12-10T14:48:45.565651-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"panic({0x1003f9a60?, 0x10042cb50?})\n"}
+{"Time":"2026-12-10T14:48:45.565661-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/opt/homebrew/Cellar/go/1.26.1/libexec/src/runtime/panic.go:860 +0x12c\n"}
+{"Time":"2026-12-10T14:48:45.565663-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"example.com/contracts.TestCleanup.func1()\n"}
+{"Time":"2026-12-10T14:48:45.565665-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/private/var/folders/lq/vl_wg6_50zl2fhwyqt5yx2mm0000gn/T/sr-go-compaction.nCsfjkVG/baseline/matrix/cases/cleanup/fixture/probe_test.go:4 +0x2c\n"}
+{"Time":"2026-12-10T14:48:45.565801-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"testing.(*common).Cleanup.func1()\n"}
+{"Time":"2026-12-10T14:48:45.565803-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:1317 +0xdc\n"}
+{"Time":"2026-12-10T14:48:45.565805-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"testing.(*common).runCleanup(0x6944ac0e0248, 0x10042cb40?)\n"}
+{"Time":"2026-12-10T14:48:45.565806-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:1667 +0xd4\n"}
+{"Time":"2026-12-10T14:48:45.565807-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"testing.tRunner.func2()\n"}
+{"Time":"2026-12-10T14:48:45.565809-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:2030 +0x2c\n"}
+{"Time":"2026-12-10T14:48:45.56581-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"testing.tRunner(0x6944ac0e0248, 0x10042bff8)\n"}
+{"Time":"2026-12-10T14:48:45.565811-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:2042 +0xf0\n"}
+{"Time":"2026-12-10T14:48:45.565813-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"created by testing.(*T).Run in goroutine 1\n"}
+{"Time":"2026-12-10T14:48:45.565815-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"\t/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:2101 +0x3a8\n"}
+{"Time":"2026-12-10T14:48:45.566405-05:00","Action":"output","Package":"example.com/contracts","Test":"TestCleanup","Output":"exit status 2\n"}
+{"Time":"2026-12-10T14:48:45.566415-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestCleanup","Elapsed":0}
+{"Time":"2026-12-10T14:48:45.566429-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\texample.com/contracts\t0.230s\n"}
+{"Time":"2026-12-10T14:48:45.566448-05:00","Action":"fail","Package":"example.com/contracts","Elapsed":0.23}

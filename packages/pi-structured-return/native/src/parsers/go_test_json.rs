@@ -150,9 +150,12 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
     let mut build_output: HashMap<String, String> = HashMap::new();
     let mut failed_packages = Vec::new();
     let mut passed = 0;
-    let mut proof = (ctx.artifact_paths.is_empty()
-        && std::fs::metadata(&ctx.stderr_path).is_ok_and(|m| m.is_file() && m.len() == 0))
-    .then(compact::Run::default);
+    let stderr_bytes = std::fs::metadata(&ctx.stderr_path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len());
+    let mut proof =
+        (ctx.artifact_paths.is_empty() && stderr_bytes == Some(0)).then(compact::Run::default);
     let has_content = records(&mut reader, |line, exact| {
         let source = super::json_support::json_source(line);
         let line = source.as_ref();
@@ -173,6 +176,8 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
                 return Ok(());
             }
         };
+        // Only a package failure linking FailedBuild can claim compiler
+        // output. An incomplete build uses the original raw tail on nonzero exit.
         if event.action == "build-output" {
             let diagnostics = build_output
                 .entry(event.import_path.into_owned())
@@ -237,9 +242,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         Ok(())
     })?;
     if !has_content {
-        return Ok(without_failures("go test", "error", "no output", ctx));
+        let mut parsed = without_failures("go test", "error", "no output", ctx);
+        if ctx.artifact_paths.is_empty() && reader.get_ref().metadata().is_ok_and(|m| m.len() == 0)
+        {
+            if let Some(display) = compact::driver(&ctx.stderr_path) {
+                parsed["goDisplay"] = display;
+            }
+        }
+        return Ok(parsed);
     }
-    let mut proof = proof.filter(|run| run.finished);
     let mut failures = Vec::with_capacity(failed_names.len());
     for (package, test, state) in &failed_names {
         let mut failure = Map::new();
@@ -283,12 +294,6 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
             }
         } else {
             failure.insert("message".to_owned(), json!("test failed"));
-        }
-        if proof
-            .as_ref()
-            .is_some_and(|run| !run.failure_matches(package, test, &state.output, &failure))
-        {
-            proof = None;
         }
         failures.push(Value::Object(failure));
     }
@@ -344,6 +349,15 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         ));
     }
     parts.push(format!("{passed} passed"));
+    let display = proof
+        .and_then(|run| run.display(&failed_names, passed, &failures, &packages, &build_output))
+        .or_else(|| {
+            if stderr_bytes.is_some_and(|bytes| bytes > 0) {
+                compact::test_main_fallback(&packages, &ctx.stderr_path)
+            } else {
+                None
+            }
+        });
     let mut parsed = result(
         "go test",
         if failed > 0 || package_count > 0 {
@@ -355,8 +369,8 @@ pub fn parse(ctx: &Context) -> Result<Value, String> {
         failures,
         ctx,
     );
-    if let Some(run) = proof.filter(|_| failed > 0 && package_count == 0) {
-        parsed["goDisplay"] = run.display(failed, passed);
+    if let Some(display) = display {
+        parsed["goDisplay"] = display;
     }
     Ok(parsed)
 }

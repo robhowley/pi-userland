@@ -1,0 +1,4 @@
+example.com/contracts: build failed
+# example.com/contracts [example.com/contracts.test]
+./probe_test.go:4:9: undefined: missingPolicy
+./probe_test.go:5:9: undefined: anotherMissingPolicy

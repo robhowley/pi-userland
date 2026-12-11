@@ -3,15 +3,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import type { ExtensionAPI, ExtensionContext } from '@mariozechner/pi-coding-agent';
-import structuredReturn, { formatResult } from '../extensions/structured-return/index';
+import structuredReturn, {
+  finalizeResult,
+  formatResult,
+} from '../extensions/structured-return/index';
 import type { NativeRun } from '../extensions/structured-return/native';
 import parser from '../extensions/structured-return/parsers/go-test-json';
 import type { ObservedRunArgs } from '../extensions/structured-return/types';
 
 const fixture = (name: string) =>
   fs.readFileSync(new URL(`./fixtures/go-test-json/compact-${name}`, import.meta.url), 'utf8');
-const golden = (name: string, cwd: string, logPath: string) =>
-  fixture(`${name}.expected`).replace('@cwd@', cwd).replace('@log@', logPath);
+const captured = (name: string) => fixture(`${name}-1.26.1.jsonl`);
 const five = fixture('five-1.26.1.jsonl');
 const nested = fixture('nested-1.26.1.jsonl');
 const nestedTree = `4 failed, probe_test.go
@@ -26,6 +28,15 @@ TestTree
       14 allowed delete, want denied
   17 parent: refill cache before next policy lookup`;
 const packageName = 'example.com/contracts';
+const skip = {
+  package: packageName,
+  testId: 'TestSkipped',
+  file: 'probe_test.go',
+  line: 4,
+  reason: 'fixture CA is missing',
+  elapsed: 0,
+};
+const driverStderr = fixture('driver-1.26.1.stderr');
 const operands = [101, 102, 103, 101, 102];
 const directories: string[] = [];
 afterEach(() => {
@@ -48,6 +59,19 @@ function expandPassingTests() {
   return [start, ...tests.flat(), ...footer, ''].join('\n');
 }
 
+// Same frozen 000 producer, reduced to one pass in the fixture. Replay the
+// entire original capture separately (counts, timings, and raw bytes intact).
+function allPassingTests() {
+  const [start, ...rows] = captured('000').trimEnd().split('\n');
+  const footer = rows.splice(-3);
+  const tests = Array.from({ length: 500 }, (_, i) =>
+    rows.map((row) =>
+      row.replaceAll('TestContract000', `TestContract${String(i).padStart(3, '0')}`),
+    ),
+  );
+  return [start, ...tests.flat(), ...footer, ''].join('\n');
+}
+
 function makeDirectory() {
   const cwd = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'sr-go-display-')));
   directories.push(cwd);
@@ -60,12 +84,14 @@ async function replay(
     err = '',
     exitCode = 1,
     report = false,
+    expectedSkip = false,
     cwd = makeDirectory(),
     invocationCwd = cwd,
   }: {
     err?: string;
     exitCode?: number;
     report?: boolean;
+    expectedSkip?: boolean;
     cwd?: string;
     invocationCwd?: string | null;
   } = {},
@@ -115,6 +141,7 @@ async function replay(
     stdoutPath: `${stem}.stdout.log`,
     stderrPath: `${stem}.stderr.log`,
     reportPaths: artifactPaths,
+    ...(expectedSkip ? { goSkipped: [skip] } : {}),
   });
   const stdout = Buffer.from(out);
   expect(fs.readFileSync(details.stdoutPath).equals(stdout)).toBe(true);
@@ -128,7 +155,7 @@ async function replay(
     cwd,
     artifactPaths,
   });
-  const result = { ...parsed, ...details, cwd };
+  const result = { ...finalizeResult(parsed, exitCode, details.logPath, cwd), ...details };
   return {
     cwd,
     parsed,
@@ -195,8 +222,14 @@ it.each([
   ],
 ] as const)('keeps the resolved cwd when invocation cwd is %s', async (_label, requestedCwd) => {
   const cwd = makeDirectory();
-  const { text } = await replay(five, { cwd, invocationCwd: requestedCwd(cwd) });
-  expect(text).toBe(`cwd: ${cwd}\n${fixture('five.expected')}`);
+  const invocationCwd = requestedCwd(cwd);
+  for (const [stdout, golden] of [
+    [five, 'five'],
+    [captured('slow'), 'slow'],
+  ]) {
+    const { text } = await replay(stdout, { cwd, invocationCwd });
+    expect(text).toBe(`cwd: ${cwd}\n${fixture(`${golden}.expected`)}`);
+  }
 });
 
 it('renders the approved nested tree from frozen Go 1.26.1 events', async () => {
@@ -240,10 +273,25 @@ it.each([
     'probe_test.go:9',
     '4 failed, 0 passed\nexit: 1\n  test: "TestTree/group/parallel_leaf"',
   ],
-])(
+  [
+    'multiline diff',
+    captured('diff'),
+    'config mismatch (-want +got):',
+    'probe_test.go:6',
+    '1 failed, 0 passed\nexit: 1\n  test: "TestDiff"',
+  ],
+  [
+    'TestMain and separate stderr',
+    captured('side-output'),
+    'expected policy 4, got 3',
+    'probe_test.go:11',
+    '1 failed, 0 passed\nexit: 1\n  test: "TestPolicy" (0.00s)',
+    { err: 'wrapper evidence\n' },
+  ],
+] as const)(
   'keeps %s details at the 16 MiB native frame limit',
-  async (_name, stdout, needle, location, header) => {
-    const normal = await replay(stdout);
+  async (_name, stdout, needle, location, header, options) => {
+    const normal = await replay(stdout, options);
     expect(normal.goDisplay).toBeDefined();
     const { version } = JSON.parse(
       fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
@@ -260,6 +308,7 @@ it.each([
     const padding = (limit - bytes - Buffer.byteLength(path.sep + directory)) / 2;
     const message = needle + 'é'.repeat(Math.floor(padding / 2)) + 'x'.repeat(padding % 2);
     const { text, detailed, parsed, goDisplay } = await replay(stdout.replace(needle, message), {
+      ...options,
       cwd,
     });
     expect(wireBytes(parsed)).toBe(limit);
@@ -287,11 +336,204 @@ it('checks the whole concatenated output, not event chunk boundaries', async () 
   expect(text).toBe(fixture('five.expected'));
 });
 
-it.each(['diff', 'side-output'])('keeps the exact captured detailed %s response', async (name) => {
-  const { text, goDisplay, cwd, details } = await replay(fixture(`${name}-1.26.1.jsonl`));
-  expect(goDisplay).toBeUndefined();
-  expect(text).toBe(golden(name, cwd, details.logPath));
+it.each([
+  ['000', 33],
+  ['build', 187],
+  ['cleanup', 1295],
+  ['diff', 156],
+  ['driver', 93],
+  ['mixed-skip', 106],
+  ['pass-skip', 33],
+  ['side-output', 243],
+  ['slow', 80],
+] as const)('returns the exact compact %s display and saved evidence', async (name, bytes) => {
+  const stdout = name === '000' ? allPassingTests() : name === 'driver' ? '' : captured(name);
+  const { text, goDisplay, parsed } = await replay(stdout, {
+    err: name === 'driver' ? driverStderr : '',
+    exitCode: name === '000' || name === 'pass-skip' ? 0 : 1,
+    expectedSkip: name === 'mixed-skip' || name === 'pass-skip',
+  });
+  expect(goDisplay?.compact?.body).toBe(text);
+  expect(text).toBe(fixture(`${name}.expected`));
+  expect(Buffer.byteLength(text)).toBe(bytes);
+  expect(text.endsWith('\n')).toBe(false);
+  if (name === 'build')
+    expect(parsed.failures?.map(({ id }) => id)).toEqual([`package::${packageName}`]);
+  if (name === 'driver') expect(parsed.status).toBe('error');
 });
+
+it('keeps useful passing t.Log text in saved stdout, not the summary', async () => {
+  const stdout = allPassingTests().replace(
+    /([^\n]*"Output":"--- PASS: TestContract000[^\n]*\n)/,
+    (_, row: string) => {
+      const log = { ...JSON.parse(row), Output: '    probe_test.go:5: seed took (0.08s)\n' };
+      return `${JSON.stringify(log)}\n${row}`;
+    },
+  );
+  const { text, details } = await replay(stdout, { exitCode: 0 });
+  expect(text).toBe(fixture('000.expected'));
+  expect(fs.readFileSync(details.stdoutPath, 'utf8')).toContain('seed took (0.08s)');
+});
+
+it('does not remove timings or marker-looking text from the actual diagnosis', async () => {
+  const clue = 'literal --- FAIL: TestDiff (0.00s) and duration (0.08s)';
+  const { text } = await replay(captured('diff').replace('résumé worker toggle', clue));
+  expect(text).toBe(fixture('diff.expected').replace('résumé worker toggle', clue));
+});
+
+it('keeps the linked compiler failure compact when package start precedes compiler events', async () => {
+  const rows = captured('build').trimEnd().split('\n');
+  const [start] = rows.splice(4, 1);
+  const { text } = await replay([start, ...rows, ''].join('\n'));
+  expect(text).toBe(fixture('build.expected'));
+});
+
+it.each([
+  ['wrapper stderr', captured('build').split('\n').slice(0, 4).join('\n') + '\n'],
+  ['saved wrapper stdout and stderr', fixture('incomplete-build-wrapper.stdout')],
+])('keeps the raw compiler and %s evidence for an incomplete failed build', async (_, stdout) => {
+  const err = fixture('incomplete-build-wrapper.stderr');
+  const { goDisplay, parsed, text, cwd, details } = await replay(stdout, { err });
+  expect(goDisplay).toBeUndefined();
+  expect(parsed.failures).toEqual([]);
+  expect(text).toBe(
+    `cwd: ${cwd}\ncommand exited 1; 0 passed\nexit: 1\nlog: ${details.logPath}\n${stdout}\n${err}`,
+  );
+});
+
+it.each([
+  { Test: 'TestFake', Package: 'different.example/pkg' },
+  { Output: 'unproved terminal payload\n' },
+  { Extra: 'future evidence' },
+])('keeps raw fallback for an unclassified compiler terminal %j', async (fields) => {
+  const rows = captured('build').split('\n').slice(0, 4);
+  const terminal = JSON.parse(rows[3]);
+  const malformed = JSON.stringify({ ...terminal, ...fields });
+  const stdout = [...rows.slice(0, 3), malformed, ''].join('\n');
+  const { text, detailed, parsed, goDisplay, details } = await replay(stdout);
+  expect(goDisplay).toBeUndefined();
+  expect(parsed.failures).toEqual([]);
+  expect(text).toBe(detailed);
+  expect(text).toContain('command exited 1; 0 passed');
+  expect(text).toContain('undefined: missingPolicy');
+  expect(text).toContain('undefined: anotherMissingPolicy');
+  expect(text).toContain(malformed);
+  expect(text).toContain(`log: ${details.logPath}`);
+});
+
+it('keeps TestMain lines and a bounded, separate command stderr tail when compact declines', async () => {
+  const wrapper = 'wrapper stderr: dump pending (0.08s)\n';
+  const err = 'outside the tail: ' + 'x'.repeat(20 * 1024) + '\n' + wrapper;
+  const { text, goDisplay, details } = await replay(captured('side-output'), { err });
+  expect(goDisplay?.compact).toBeUndefined();
+  expect(text).toContain('expected policy 4, got 3');
+  expect(text).toContain(`log: ${details.logPath}`);
+  const head = `Go package output from stdout (${packageName}):\n`;
+  const [side, stderr] = goDisplay!.fallback!.split('command stderr (tail):\n');
+  expect(side).toBe(
+    head +
+      [
+        'TestMain stdout: seed workspace green before running tests',
+        'TestMain stderr: loaded stale policy set 3',
+        'TestMain stderr: retained policy dump at fixture/policy.json',
+        '',
+      ].join('\n'),
+  );
+  expect(stderr.endsWith(wrapper)).toBe(true);
+  expect(Buffer.byteLength(stderr)).toBeLessThanOrEqual(16 * 1024);
+  expect(text).not.toContain('outside the tail:');
+  expect(text.endsWith(goDisplay!.fallback!)).toBe(true);
+});
+
+const ordinaryOne = five
+  .split('\n')
+  .filter((row) => !row.includes('"Test":') || row.includes('TestContract000'))
+  .join('\n');
+it.each([
+  ['pass', captured('000'), ['PASS\n'], 0],
+  ['ordinary failure', ordinaryOne, ['FAIL\n', 'exit status 1\n'], 1],
+  ['slow', captured('slow'), ['FAIL\n', 'exit status 1\n'], 1],
+  ['diff', captured('diff'), ['FAIL\n', 'exit status 1\n'], 1],
+  ['cleanup', captured('cleanup'), [`FAIL\t${packageName}\t0.230s\n`], 1],
+] as const)(
+  'does not discard footer lines emitted before a %s test starts',
+  async (_, stdout, outputs, exitCode) => {
+    const [start, ...rows] = stdout.trimEnd().split('\n');
+    const early = rows.filter((row) => {
+      const event = JSON.parse(row);
+      return (
+        event.Action === 'output' &&
+        !event.Test &&
+        (outputs as readonly string[]).includes(event.Output)
+      );
+    });
+    expect(early).toHaveLength(outputs.length);
+    const moved = [start, ...early, ...rows.filter((row) => !early.includes(row)), ''].join('\n');
+    const { goDisplay, text, detailed, details } = await replay(moved, { exitCode });
+    expect(goDisplay).toBeUndefined();
+    expect(text).toBe(detailed);
+    if (exitCode !== 0) expect(text).toContain(`log: ${details.logPath}`);
+  },
+);
+
+it.each([
+  ['diff without Go indentation', 'diff', '        + enabled=false', '+ enabled=false'],
+  ['slow marker/elapsed mismatch', 'slow', '(0.08s)', '(0.07s)'],
+  ['skip with an unproved location', 'mixed-skip', 'probe_test.go:4: ', ''],
+  ['skip with a different diagnostic file', 'mixed-skip', 'probe_test.go:4', 'different_test.go:4'],
+  [
+    'passing terminal masking a fail',
+    'slow',
+    '"Action":"fail","Package":"example.com/contracts","Elapsed":',
+    '"Action":"pass","Package":"example.com/contracts","Elapsed":',
+  ],
+  ['unclassified package output', 'side-output', 'TestMain stderr: retained', 'unrelated retained'],
+  ['cleanup without test binary exit 2', 'cleanup', 'exit status 2', 'exit status 1'],
+  [
+    'cleanup with a truncated stack',
+    'cleanup',
+    'created by testing.(*T).Run in goroutine 1',
+    'truncated',
+  ],
+  [
+    'compiler with conflicting ownership',
+    'build',
+    '"FailedBuild":"example.com/contracts',
+    '"FailedBuild":"other.test/package',
+  ],
+] as const)('leaves %s detailed', async (_, name, from, to) => {
+  const original = captured(name);
+  const stdout = original.replace(from, to);
+  expect(stdout).not.toBe(original);
+  const { goDisplay, text, details, detailed } = await replay(stdout);
+  expect(goDisplay).toBeUndefined();
+  expect(text).toBe(detailed);
+  expect(text).toContain(`log: ${details.logPath}`);
+});
+
+it.each([
+  { out: ' ' },
+  { err: driverStderr + 'additional stderr\n' },
+  { err: driverStderr.slice(0, -1) },
+  { err: 'go: different driver error\n' },
+  { exitCode: 0 },
+  { exitCode: 2 },
+  { report: true },
+])('keeps driver fallback with %j', async ({ out = '', ...options }) => {
+  const { text, detailed, details } = await replay(out, { err: driverStderr, ...options });
+  expect(text).toBe(detailed);
+  expect(text).toContain('no output');
+  expect(text).toContain(`log: ${details.logPath}`);
+});
+
+it.each([{ err: 'extra stderr\n' }, { report: true }, { exitCode: 2 }])(
+  'does not hide the normal detailed result for a rich failure with %j',
+  async (options) => {
+    const { text, detailed, details } = await replay(captured('diff'), options);
+    expect(text).toBe(detailed);
+    expect(text).toContain(`log: ${details.logPath}`);
+  },
+);
 
 const lines = five.trimEnd().split('\n');
 const terminal = lines.at(-1)!;

@@ -1,0 +1,10 @@
+{"Time":"2026-12-10T14:48:51.860397-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:52.072651-05:00","Action":"run","Package":"example.com/contracts","Test":"TestSlow"}
+{"Time":"2026-12-10T14:48:52.072684-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSlow","Output":"=== RUN   TestSlow\n"}
+{"Time":"2026-12-10T14:48:52.148968-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSlow","Output":"    probe_test.go:5: expected ready, got warming\n"}
+{"Time":"2026-12-10T14:48:52.149061-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSlow","Output":"--- FAIL: TestSlow (0.08s)\n"}
+{"Time":"2026-12-10T14:48:52.14907-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestSlow","Elapsed":0.08}
+{"Time":"2026-12-10T14:48:52.14909-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\n"}
+{"Time":"2026-12-10T14:48:52.150312-05:00","Action":"output","Package":"example.com/contracts","Output":"exit status 1\n"}
+{"Time":"2026-12-10T14:48:52.150332-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\texample.com/contracts\t0.290s\n"}
+{"Time":"2026-12-10T14:48:52.150365-05:00","Action":"fail","Package":"example.com/contracts","Elapsed":0.29}

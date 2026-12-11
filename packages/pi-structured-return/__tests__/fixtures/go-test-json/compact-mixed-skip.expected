@@ -1,0 +1,4 @@
+1 passed
+probe_test.go
+SKIP TestSkipped 4: fixture CA is missing
+FAIL TestFail 5: expected ALPN h2, got h1

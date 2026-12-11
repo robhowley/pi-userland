@@ -1,0 +1,20 @@
+{"Time":"2026-12-10T14:48:48.854953-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:49.077973-05:00","Action":"run","Package":"example.com/contracts","Test":"TestPass"}
+{"Time":"2026-12-10T14:48:49.078013-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPass","Output":"=== RUN   TestPass\n"}
+{"Time":"2026-12-10T14:48:49.078056-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPass","Output":"    probe_test.go:3: pass: healthy connection\n"}
+{"Time":"2026-12-10T14:48:49.078067-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPass","Output":"--- PASS: TestPass (0.00s)\n"}
+{"Time":"2026-12-10T14:48:49.07807-05:00","Action":"pass","Package":"example.com/contracts","Test":"TestPass","Elapsed":0}
+{"Time":"2026-12-10T14:48:49.078074-05:00","Action":"run","Package":"example.com/contracts","Test":"TestSkipped"}
+{"Time":"2026-12-10T14:48:49.078076-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSkipped","Output":"=== RUN   TestSkipped\n"}
+{"Time":"2026-12-10T14:48:49.078078-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSkipped","Output":"    probe_test.go:4: fixture CA is missing\n"}
+{"Time":"2026-12-10T14:48:49.078085-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSkipped","Output":"--- SKIP: TestSkipped (0.00s)\n"}
+{"Time":"2026-12-10T14:48:49.078087-05:00","Action":"skip","Package":"example.com/contracts","Test":"TestSkipped","Elapsed":0}
+{"Time":"2026-12-10T14:48:49.078089-05:00","Action":"run","Package":"example.com/contracts","Test":"TestFail"}
+{"Time":"2026-12-10T14:48:49.078091-05:00","Action":"output","Package":"example.com/contracts","Test":"TestFail","Output":"=== RUN   TestFail\n"}
+{"Time":"2026-12-10T14:48:49.078095-05:00","Action":"output","Package":"example.com/contracts","Test":"TestFail","Output":"    probe_test.go:5: expected ALPN h2, got h1\n"}
+{"Time":"2026-12-10T14:48:49.078097-05:00","Action":"output","Package":"example.com/contracts","Test":"TestFail","Output":"--- FAIL: TestFail (0.00s)\n"}
+{"Time":"2026-12-10T14:48:49.078099-05:00","Action":"fail","Package":"example.com/contracts","Test":"TestFail","Elapsed":0}
+{"Time":"2026-12-10T14:48:49.078101-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\n"}
+{"Time":"2026-12-10T14:48:49.079194-05:00","Action":"output","Package":"example.com/contracts","Output":"exit status 1\n"}
+{"Time":"2026-12-10T14:48:49.079206-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\texample.com/contracts\t0.224s\n"}
+{"Time":"2026-12-10T14:48:49.079218-05:00","Action":"fail","Package":"example.com/contracts","Elapsed":0.224}

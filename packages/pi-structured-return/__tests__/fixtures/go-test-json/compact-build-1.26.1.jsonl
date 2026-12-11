@@ -1,0 +1,7 @@
+{"ImportPath":"example.com/contracts [example.com/contracts.test]","Action":"build-output","Output":"# example.com/contracts [example.com/contracts.test]\n"}
+{"ImportPath":"example.com/contracts [example.com/contracts.test]","Action":"build-output","Output":"./probe_test.go:4:9: undefined: missingPolicy\n"}
+{"ImportPath":"example.com/contracts [example.com/contracts.test]","Action":"build-output","Output":"./probe_test.go:5:9: undefined: anotherMissingPolicy\n"}
+{"ImportPath":"example.com/contracts [example.com/contracts.test]","Action":"build-fail"}
+{"Time":"2026-12-10T14:48:46.142941-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:46.143-05:00","Action":"output","Package":"example.com/contracts","Output":"FAIL\texample.com/contracts [build failed]\n"}
+{"Time":"2026-12-10T14:48:46.143006-05:00","Action":"fail","Package":"example.com/contracts","Elapsed":0,"FailedBuild":"example.com/contracts [example.com/contracts.test]"}

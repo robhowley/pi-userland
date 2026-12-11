@@ -1,0 +1,8 @@
+{"Time":"2026-12-10T14:48:34.137022-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:34.330598-05:00","Action":"run","Package":"example.com/contracts","Test":"TestContract000"}
+{"Time":"2026-12-10T14:48:34.330626-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract000","Output":"=== RUN   TestContract000\n"}
+{"Time":"2026-12-10T14:48:34.330653-05:00","Action":"output","Package":"example.com/contracts","Test":"TestContract000","Output":"--- PASS: TestContract000 (0.00s)\n"}
+{"Time":"2026-12-10T14:48:34.330657-05:00","Action":"pass","Package":"example.com/contracts","Test":"TestContract000","Elapsed":0}
+{"Time":"2026-12-10T14:48:34.333985-05:00","Action":"output","Package":"example.com/contracts","Output":"PASS\n"}
+{"Time":"2026-12-10T14:48:34.334001-05:00","Action":"output","Package":"example.com/contracts","Output":"ok  \texample.com/contracts\t0.197s\n"}
+{"Time":"2026-12-10T14:48:34.334006-05:00","Action":"pass","Package":"example.com/contracts","Elapsed":0.197}

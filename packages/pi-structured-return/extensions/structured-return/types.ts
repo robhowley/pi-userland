@@ -18,6 +18,15 @@ export type ParsedSkipped = Omit<ParsedFailure, 'problemKind'> & {
   problemKind: 'skipped' | 'xfail';
 };
 
+type GoSkip = {
+  package: string;
+  testId: string;
+  file: string;
+  line: number;
+  reason: string;
+  elapsed: number;
+};
+
 export type ParsedResult = {
   tool: string;
   exitCode: number;
@@ -35,13 +44,22 @@ export type ParsedResult = {
   pytestDisplay?: string;
   /** Native proof that the complete unittest transcript is ordinary and shares one origin. */
   unittestDisplay?: true;
-  /** Native proof of a complete single-package Go failure stream. */
-  goDisplay?: {
-    package: string;
-    failed: number;
-    passed: number;
-    tree?: { file: string; body: string };
-  };
+  /** Optional Go display or supplemental evidence from the captured streams. */
+  goDisplay?:
+    | {
+        package: string;
+        failed: number;
+        passed: number;
+        tree?: { file: string; body: string };
+        compact?: never;
+        fallback?: never;
+      }
+    | {
+        tree?: never;
+        compact: { body: string; status: 'pass' | 'fail' | 'error'; skip?: GoSkip };
+        fallback?: never;
+      }
+    | { tree?: never; compact?: never; fallback: string };
 };
 
 export type ObservedRunArgs = {

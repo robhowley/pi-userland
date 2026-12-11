@@ -6,6 +6,11 @@ use std::io::{Read, Seek, SeekFrom};
 /// Read only the bytes needed for JS `split(/\r?\n/).slice(-200).join("\n")`.
 /// A single very long line still needs to be returned completely, as before.
 pub fn read_tail(path: &str) -> Result<String, String> {
+    read_tail_bytes(path, u64::MAX)
+}
+
+/// Use a byte budget when adding a tail alongside already extracted findings.
+pub(super) fn read_tail_bytes(path: &str, max_bytes: u64) -> Result<String, String> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
@@ -15,10 +20,11 @@ pub fn read_tail(path: &str) -> Result<String, String> {
         .metadata()
         .map_err(|error| format!("{path}: {error}"))?
         .len();
+    let earliest = offset.saturating_sub(max_bytes);
     let mut chunks = Vec::new();
     let mut newline_count = 0;
-    while offset > 0 && newline_count < 200 {
-        let size = offset.min(64 * 1024) as usize;
+    while offset > earliest && newline_count < 200 {
+        let size = (offset - earliest).min(64 * 1024) as usize;
         offset -= size as u64;
         file.seek(SeekFrom::Start(offset))
             .map_err(|error| format!("{path}: {error}"))?;

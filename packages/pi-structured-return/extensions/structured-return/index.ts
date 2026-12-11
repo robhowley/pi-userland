@@ -130,7 +130,8 @@ export default function structuredReturn(pi: ExtensionAPI) {
       result.terminationSignal = terminationSignal;
       result.cancelled = cancelled;
       result.reportPaths = reportPaths;
-      const resultText = formatResult(result, parserId, args.cwd);
+      const go = parserId === 'go-test-json' ? provenGoDisplay(result, args.cwd) : undefined;
+      const resultText = go?.text ?? formatResult(result, parserId, args.cwd);
 
       return {
         // The tool call (and renderCall) already retains the full invocation.
@@ -142,6 +143,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
           cancelled,
           terminationSignal,
           reportPaths: result.reportPaths,
+          ...(go?.skip ? { goSkipped: [go.skip] } : {}),
         },
       };
     },
@@ -220,6 +222,9 @@ export function formatResult(
   } else if (result.tool === 'dbt' && result.rawTail) {
     // DBT returns compiled SQL (and test diffs) here even when diagnostics exist.
     lines.push(result.rawTail);
+  }
+  if (parserId === 'go-test-json' && result.goDisplay?.fallback) {
+    lines.push(result.goDisplay.fallback);
   }
   const detailed = lines.join('\n');
   if (parserId === 'go-test-json') {
@@ -338,10 +343,35 @@ function ordinaryGoTime(f: ParsedFailure | ParsedSkipped, rows: string[]): strin
   return time && rows[3] === `--- FAIL: ${f.testName} ${time}` ? time : undefined;
 }
 
+// The native proof covers the saved streams; only the handler knows the
+// command's outcome and that the raw log paths will accompany the display.
+function provenGoDisplay(result: ParsedResult, invocationCwd?: string) {
+  const { goDisplay, cwd, logPath, rawTail } = result;
+  const view = goDisplay?.compact;
+  if (
+    !view ||
+    result.tool !== 'go test' ||
+    result.status !== view.status ||
+    result.exitCode !== (view.status === 'pass' ? 0 : 1) ||
+    result.cancelled ||
+    (result.terminationSignal !== null && result.terminationSignal !== undefined) ||
+    result.reportPaths?.length ||
+    (view.status === 'error' ? rawTail !== `${view.body}\n` : rawTail !== undefined) ||
+    typeof cwd !== 'string' ||
+    !path.isAbsolute(cwd) ||
+    typeof logPath !== 'string' ||
+    !path.isAbsolute(logPath) ||
+    /[\p{Cc}\u2028\u2029\ufffd]/u.test(cwd + logPath)
+  )
+    return;
+  return { text: invocationCwd === cwd ? view.body : `cwd: ${cwd}\n${view.body}`, skip: view.skip };
+}
+
 function formatCompactGo(result: ParsedResult, invocationCwd?: string): string | undefined {
   const { goDisplay: proof, failures, summary, cwd, logPath } = result;
   if (
     !proof ||
+    !('package' in proof) ||
     typeof proof.package !== 'string' ||
     result.tool !== 'go test' ||
     result.status !== 'fail' ||

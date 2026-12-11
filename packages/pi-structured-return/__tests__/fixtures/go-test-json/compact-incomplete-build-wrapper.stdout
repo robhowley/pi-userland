@@ -1,0 +1,5 @@
+{"ImportPath":"example.com/contracts [example.com/contracts.test]","Action":"build-output","Output":"# example.com/contracts [example.com/contracts.test]\n"}
+{"ImportPath":"example.com/contracts [example.com/contracts.test]","Action":"build-output","Output":"./probe_test.go:4:9: undefined: missingPolicy\n"}
+{"ImportPath":"example.com/contracts [example.com/contracts.test]","Action":"build-output","Output":"./probe_test.go:5:9: undefined: anotherMissingPolicy\n"}
+{"ImportPath":"example.com/contracts [example.com/contracts.test]","Action":"build-fail"}
+wrapper stdout: compiler overlay is stale; reproduce with -overlay /tmp/manifest.json

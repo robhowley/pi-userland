@@ -1,0 +1,24 @@
+FAIL TestCleanup
+probe_test.go:5: lease state: want open, got closing
+panic: cleanup: close of already closed lease [recovered, repanicked]
+
+goroutine 34 [running]:
+testing.tRunner.func1.2({0x1003f9a60, 0x10042cb50})
+	/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:1974 +0x1a0
+testing.tRunner.func1()
+	/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:1977 +0x318
+panic({0x1003f9a60?, 0x10042cb50?})
+	/opt/homebrew/Cellar/go/1.26.1/libexec/src/runtime/panic.go:860 +0x12c
+example.com/contracts.TestCleanup.func1()
+	/private/var/folders/lq/vl_wg6_50zl2fhwyqt5yx2mm0000gn/T/sr-go-compaction.nCsfjkVG/baseline/matrix/cases/cleanup/fixture/probe_test.go:4 +0x2c
+testing.(*common).Cleanup.func1()
+	/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:1317 +0xdc
+testing.(*common).runCleanup(0x6944ac0e0248, 0x10042cb40?)
+	/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:1667 +0xd4
+testing.tRunner.func2()
+	/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:2030 +0x2c
+testing.tRunner(0x6944ac0e0248, 0x10042bff8)
+	/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:2042 +0xf0
+created by testing.(*T).Run in goroutine 1
+	/opt/homebrew/Cellar/go/1.26.1/libexec/src/testing/testing.go:2101 +0x3a8
+test binary exit 2; go test exit 1

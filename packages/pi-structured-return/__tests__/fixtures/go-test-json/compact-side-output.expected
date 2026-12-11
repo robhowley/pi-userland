@@ -1,7 +1,6 @@
-cwd: @cwd@
-1 failed, 0 passed
-exit: 1
-  test: "TestPolicy" (0.00s)
-  probe_test.go:11  expected policy 4, got 3
-    package: example.com/contracts
-log: @log@
+example.com/contracts
+TestMain stdout: seed workspace green before running tests
+TestMain stderr: loaded stale policy set 3
+FAIL TestPolicy
+probe_test.go:11: expected policy 4, got 3
+TestMain stderr: retained policy dump at fixture/policy.json

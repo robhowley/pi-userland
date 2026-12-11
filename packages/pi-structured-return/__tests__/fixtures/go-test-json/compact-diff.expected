@@ -1,14 +1,6 @@
-cwd: @cwd@
-1 failed, 0 passed
-exit: 1
-  test: "TestDiff"
-  test id: "TestDiff"
-  probe_test.go:6  config mismatch (-want +got):
-    package: example.com/contracts
-    === RUN   TestDiff
-        probe_test.go:6: config mismatch (-want +got):
-            - enabled=true
-            + enabled=false
-            reason: résumé worker toggle
-    --- FAIL: TestDiff (0.00s)
-log: @log@
+example.com/contracts
+FAIL TestDiff
+probe_test.go:6: config mismatch (-want +got):
+    - enabled=true
+    + enabled=false
+    reason: résumé worker toggle

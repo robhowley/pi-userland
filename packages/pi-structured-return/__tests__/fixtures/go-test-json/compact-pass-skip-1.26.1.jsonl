@@ -1,0 +1,14 @@
+{"Time":"2026-12-10T14:48:50.31622-05:00","Action":"start","Package":"example.com/contracts"}
+{"Time":"2026-12-10T14:48:50.505357-05:00","Action":"run","Package":"example.com/contracts","Test":"TestPass"}
+{"Time":"2026-12-10T14:48:50.505379-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPass","Output":"=== RUN   TestPass\n"}
+{"Time":"2026-12-10T14:48:50.505414-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPass","Output":"    probe_test.go:3: pass: healthy connection\n"}
+{"Time":"2026-12-10T14:48:50.50542-05:00","Action":"output","Package":"example.com/contracts","Test":"TestPass","Output":"--- PASS: TestPass (0.00s)\n"}
+{"Time":"2026-12-10T14:48:50.505421-05:00","Action":"pass","Package":"example.com/contracts","Test":"TestPass","Elapsed":0}
+{"Time":"2026-12-10T14:48:50.505425-05:00","Action":"run","Package":"example.com/contracts","Test":"TestSkipped"}
+{"Time":"2026-12-10T14:48:50.505426-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSkipped","Output":"=== RUN   TestSkipped\n"}
+{"Time":"2026-12-10T14:48:50.505427-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSkipped","Output":"    probe_test.go:4: fixture CA is missing\n"}
+{"Time":"2026-12-10T14:48:50.50543-05:00","Action":"output","Package":"example.com/contracts","Test":"TestSkipped","Output":"--- SKIP: TestSkipped (0.00s)\n"}
+{"Time":"2026-12-10T14:48:50.505431-05:00","Action":"skip","Package":"example.com/contracts","Test":"TestSkipped","Elapsed":0}
+{"Time":"2026-12-10T14:48:50.505433-05:00","Action":"output","Package":"example.com/contracts","Output":"PASS\n"}
+{"Time":"2026-12-10T14:48:50.505729-05:00","Action":"output","Package":"example.com/contracts","Output":"ok  \texample.com/contracts\t0.189s\n"}
+{"Time":"2026-12-10T14:48:50.50574-05:00","Action":"pass","Package":"example.com/contracts","Elapsed":0.19}
