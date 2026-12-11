@@ -8,7 +8,15 @@ export interface KnowledgeReadInput {
   bundle: string;
   path: string;
   startLine?: number;
+  /** Zero-based UTF-16 offset in startLine, excluding its newline. */
+  columnOffset?: number;
   lineCount?: number;
+}
+
+const MAX_PAGE_CHARS = 28_000;
+
+function splitsSurrogatePair(line: string, offset: number): boolean {
+  return offset > 0 && (line.codePointAt(offset - 1) ?? 0) > 0xffff;
 }
 
 /** Read one registered, real-path-contained file; return bounded, line-addressable content. */
@@ -50,14 +58,17 @@ export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadIn
   }
   const startLine = input.startLine ?? 1;
   const lineCount = input.lineCount ?? 100;
+  const columnOffset = input.columnOffset ?? 0;
   if (
-    !Number.isInteger(startLine) ||
+    !Number.isSafeInteger(startLine) ||
     startLine < 1 ||
     !Number.isInteger(lineCount) ||
     lineCount < 1 ||
     lineCount > 200
   )
     throw new Error('startLine must be positive and lineCount must be between 1 and 200.');
+  if (!Number.isSafeInteger(columnOffset) || columnOffset < 0)
+    throw new Error('columnOffset must be a nonnegative integer.');
   const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
   let text: string;
   try {
@@ -69,25 +80,46 @@ export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadIn
     await handle.close();
   }
   const lines = text.split('\n');
-  const selected = lines.slice(startLine - 1, startLine - 1 + lineCount);
-  const maxChars = 28_000;
-  let content = selected.join('\n');
-  let nextStartLine =
-    startLine - 1 + selected.length < lines.length ? startLine + selected.length : null;
-  if (content.length > maxChars) {
-    content = content.slice(0, maxChars);
-    // Repeat this line with smaller page for unusually long lines; no silent truncation.
-    nextStartLine = startLine;
+  const firstLine = lines[startLine - 1] ?? '';
+  if (columnOffset > firstLine.length || splitsSurrogatePair(firstLine, columnOffset))
+    throw new Error('columnOffset must be on a character boundary within startLine.');
+  let content = '';
+  let lineNumber = startLine;
+  let offset = columnOffset;
+  let endLine = startLine - 1;
+  while (
+    lineNumber <= lines.length &&
+    lineNumber - startLine < lineCount &&
+    content.length < MAX_PAGE_CHARS
+  ) {
+    const line = lines[lineNumber - 1]!;
+    let end = Math.min(line.length, offset + MAX_PAGE_CHARS - content.length);
+    if (splitsSurrogatePair(line, end)) end--;
+    if (end === offset && end < line.length) break;
+    // Emit the original newline on the same page as the line, or resume just before it.
+    content += line.slice(offset, end);
+    endLine = lineNumber;
+    offset = end;
+    if (end < line.length) break;
+    if (lineNumber < lines.length) {
+      if (content.length === MAX_PAGE_CHARS) break;
+      content += '\n';
+    }
+    lineNumber++;
+    offset = 0;
   }
+  const hasNext = lineNumber <= lines.length;
   return {
     source: 'knowledge',
     bundle: bundle.name,
     path,
     file,
     startLine,
-    endLine: startLine + selected.length - 1,
+    columnOffset,
+    endLine,
     totalLines: lines.length,
     content,
-    nextStartLine,
+    nextStartLine: hasNext ? lineNumber : null,
+    nextColumnOffset: hasNext ? offset : null,
   };
 }

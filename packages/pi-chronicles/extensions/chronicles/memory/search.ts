@@ -14,8 +14,9 @@ import type {
 
 import type { MemoryBundle } from './config.js';
 import { MAX_DOCUMENT_BYTES } from './limits.js';
-import { historyCitations, type HistoryCitation } from './provenance.js';
+import { inspectHistoryCitations, type HistoryCitation } from './provenance.js';
 
+const MAX_LIVE_VIEWS = 8;
 const MAX_WARNINGS = 20;
 const MAX_WARNING_LENGTH = 500;
 
@@ -41,7 +42,6 @@ interface Source {
 interface LiveView {
   reader: OkfPersistentReader;
   writer: OkfPersistentWriter | undefined;
-  indexPath: string;
 }
 
 function isWithin(parent: string, child: string): boolean {
@@ -89,46 +89,28 @@ async function readMarkdown(file: string, signal?: AbortSignal): Promise<string>
 export class MemorySearch {
   // Each bundle selection has a persistent index so filtering is applied before
   // scoring, not to an arbitrarily truncated cross-bundle result set.
-  private readonly views = new Map<string, LiveView>();
+  private readonly views = new Map<string, LiveView>(); // Least recently used first.
   private tail: Promise<void> = Promise.resolve();
-  private closed = false;
+  private closing: Promise<void> | undefined;
   constructor(private readonly indexRoot: string) {}
 
-  /** Force next search to reconcile source Markdown; leaves mapped readers reusable. */
-  reset(): void {
-    /* A source scan and inventory comparison already happen per search. */
-  }
-
-  async close(): Promise<void> {
-    this.closed = true;
-    await this.tail;
-    await Promise.all(
-      [...this.views.values()].map(async (v) => {
-        await v.writer?.close();
-        await v.reader.close();
-      }),
-    );
-    this.views.clear();
-  }
-
-  /** Serialize shared-daemon search/reconcile to avoid overlapping writer commits. */
-  private async serialize<T>(work: () => Promise<T>): Promise<T> {
-    const before = this.tail;
-    let release!: () => void;
-    const completed = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    this.tail = before.then(
-      () => completed,
-      () => completed,
-    );
-    await before;
-    try {
-      if (this.closed) throw new Error('Memory search is shut down.');
-      return await work();
-    } finally {
-      release();
+  private async closeView(key: string, view: LiveView): Promise<void> {
+    const outcomes = await Promise.allSettled([view.writer?.close(), view.reader.close()]);
+    for (const outcome of outcomes) {
+      if (outcome.status === 'rejected') throw outcome.reason;
     }
+    this.views.delete(key);
+  }
+
+  close(): Promise<void> {
+    return (this.closing ??= this.tail.then(async () => {
+      const outcomes = await Promise.allSettled(
+        [...this.views].map(([key, view]) => this.closeView(key, view)),
+      );
+      for (const outcome of outcomes) {
+        if (outcome.status === 'rejected') throw outcome.reason;
+      }
+    }));
   }
 
   private async persistentSearch(
@@ -136,7 +118,7 @@ export class MemorySearch {
     documents: readonly OkfDocumentInput[],
     options: OkfSearchOptions | undefined,
     query: string,
-    warnings: string[],
+    warn: (text: string) => void,
     allowDeletes: boolean,
     signal?: AbortSignal,
   ): Promise<OkfSearchHit[]> {
@@ -148,54 +130,49 @@ export class MemorySearch {
       .update(JSON.stringify(selected.map((b) => [b.name, resolve(b.path)])))
       .digest('hex');
     const indexPath = join(this.indexRoot, 'okf-live', key);
-    await mkdir(join(this.indexRoot, 'okf-live'), { recursive: true });
     signal?.throwIfAborted();
 
     let view = this.views.get(key);
-    // Only initialize when genuinely absent. An existing malformed root must be
-    // repaired explicitly using rebuildPersistentIndex; never silently clobber it.
-    const currentExists = await access(join(indexPath, 'CURRENT')).then(
-      () => true,
-      (error) => {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw error;
-      },
-    );
-    let createdWriter: OkfPersistentWriter | undefined;
-    if (!currentExists) {
-      const folderExists = await stat(indexPath).then(
+    if (view) {
+      await view.reader.refresh();
+      this.views.delete(key);
+    } else {
+      if (this.views.size >= MAX_LIVE_VIEWS) {
+        const oldest = this.views.entries().next().value!;
+        await this.closeView(...oldest);
+      }
+      await mkdir(join(this.indexRoot, 'okf-live'), { recursive: true });
+      // Only initialize when genuinely absent. Never silently repair a malformed root.
+      const currentExists = await access(join(indexPath, 'CURRENT')).then(
         () => true,
-        (e) => {
-          if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
-          throw e;
+        (error) => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+          throw error;
         },
       );
-      if (!folderExists) {
-        // The daemon is the only initializer. No Pi client ever opens a writer.
-        createdWriter = await api.createPersistentIndex(indexPath);
-      } else {
-        // Never replace or silently repair an index missing CURRENT.
-        throw new Error(
-          `Persistent OKF root has no CURRENT; inspect before recovery: ${indexPath}`,
+      let createdWriter: OkfPersistentWriter | undefined;
+      if (!currentExists) {
+        const folderExists = await stat(indexPath).then(
+          () => true,
+          (error) => {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+            throw error;
+          },
         );
+        if (folderExists)
+          throw new Error(
+            `Persistent OKF root has no CURRENT; inspect before recovery: ${indexPath}`,
+          );
+        createdWriter = await api.createPersistentIndex(indexPath);
       }
-    }
-    if (!view) {
       try {
-        view = {
-          reader: await api.openPersistentReader(indexPath),
-          writer: createdWriter,
-          indexPath,
-        };
-        this.views.set(key, view);
+        view = { reader: await api.openPersistentReader(indexPath), writer: createdWriter };
       } catch (error) {
         await createdWriter?.close();
         throw error;
       }
-    } else {
-      await createdWriter?.close();
-      await view.reader.refresh();
     }
+    this.views.set(key, view);
     const reader = view.reader;
     const desired = new Map(documents.map((doc) => [doc.path.slice(0, -3), doc]));
     const changes = (): OkfPersistentBatchOperation[] => {
@@ -226,14 +203,14 @@ export class MemorySearch {
       try {
         const outcome = await writer.applyBatch(ops);
         if (outcome.refreshError) {
-          warnings.push(`OKF committed, writer needs reopen: ${outcome.refreshError}`);
+          warn(`OKF committed, writer needs reopen: ${outcome.refreshError}`);
           await writer.close();
           view.writer = undefined;
         }
       } catch (error) {
         // An uncertain or unusable commit must be reconciled from the
         // published inventory on a subsequent call; never blindly replay.
-        await writer.close().catch(() => undefined);
+        await writer.close();
         view.writer = undefined;
         throw error;
       }
@@ -249,6 +226,26 @@ export class MemorySearch {
     options?: OkfSearchOptions,
     signal?: AbortSignal,
     registeredBundles: readonly MemoryBundle[] = bundles,
+  ): Promise<MemorySearchResult> {
+    if (this.closing) throw new Error('Memory search is shut down.');
+    // Queue before reading any source. A stale scan must not publish after a newer one.
+    // The same queue keeps eviction and shutdown away from in-use handles.
+    const result = this.tail.then(() =>
+      this.reconcile(query, bundles, options, signal, registeredBundles),
+    );
+    this.tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private async reconcile(
+    query: string,
+    bundles: readonly MemoryBundle[],
+    options: OkfSearchOptions | undefined,
+    signal: AbortSignal | undefined,
+    registeredBundles: readonly MemoryBundle[],
   ): Promise<MemorySearchResult> {
     signal?.throwIfAborted();
     const { validateOkfDocument } = await import('okf-search-native');
@@ -361,32 +358,33 @@ export class MemorySearch {
     }
 
     signal?.throwIfAborted();
-    const hits = await this.serialize(async () => {
-      const found = await this.persistentSearch(
-        selected,
-        documents,
-        options,
-        query,
-        warnings,
-        !scanIncomplete,
-        signal,
-      );
-      return found.flatMap((hit): MemoryHit[] => {
-        const source = sources.get(hit.path);
-        if (!source) {
-          warn(`Indexed document ${hit.path} no longer maps to a readable source; skipped.`);
-          return [];
-        }
-        let historyCitationsForHit: HistoryCitation[] = [];
-        try {
-          historyCitationsForHit = historyCitations(markdownByPath.get(hit.path) ?? '');
-        } catch (error) {
-          warn(
-            `${source.bundle}/${source.path}: cannot inspect history citations: ${message(error)}`,
-          );
-        }
-        return [{ ...hit, ...source, historyCitations: historyCitationsForHit }];
-      });
+    const found = await this.persistentSearch(
+      selected,
+      documents,
+      options,
+      query,
+      warn,
+      !scanIncomplete,
+      signal,
+    );
+    const hits = found.flatMap((hit): MemoryHit[] => {
+      const source = sources.get(hit.path);
+      if (!source) {
+        warn(`Indexed document ${hit.path} no longer maps to a readable source; skipped.`);
+        return [];
+      }
+      let historyCitationsForHit: HistoryCitation[] = [];
+      try {
+        const inspected = inspectHistoryCitations(markdownByPath.get(hit.path) ?? '');
+        historyCitationsForHit = inspected.citations;
+        if (inspected.truncated)
+          warn(`${source.bundle}/${source.path}: additional history citations omitted (limit 64).`);
+      } catch (error) {
+        warn(
+          `${source.bundle}/${source.path}: cannot inspect history citations: ${message(error)}`,
+        );
+      }
+      return [{ ...hit, ...source, historyCitations: historyCitationsForHit }];
     });
     signal?.throwIfAborted();
     if (warningCount > warnings.length) {

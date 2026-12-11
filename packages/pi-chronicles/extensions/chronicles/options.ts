@@ -1,12 +1,15 @@
-import { getAgentDir, SettingsManager } from '@earendil-works/pi-coding-agent';
-import { resolve } from 'node:path';
+import { CONFIG_DIR_NAME, getAgentDir } from '@earendil-works/pi-coding-agent';
+import { lstatSync, readFileSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 
 export const SETTINGS_KEY = 'pi-chronicles';
 
 type Json = Record<string, unknown>;
 
-function object(x: unknown): Json {
-  return typeof x === 'object' && x !== null && !Array.isArray(x) ? (x as Json) : {};
+function object(x: unknown, location: string): Json {
+  if (typeof x !== 'object' || x === null || Array.isArray(x))
+    throw new Error(`${location} must be an object.`);
+  return x as Json;
 }
 
 function enabled(value: Json, path: string, scope: string): boolean | undefined {
@@ -22,30 +25,58 @@ function enabled(value: Json, path: string, scope: string): boolean | undefined 
   return field;
 }
 
-function readToggles(settings: unknown, scope: string) {
-  const root = object(object(settings)[SETTINGS_KEY]);
+function readToggles(settings: Json, scope: string) {
+  const section = (parent: Json, key: string, path: string) =>
+    Object.hasOwn(parent, key) ? object(parent[key], `${scope}: ${path}`) : {};
+  const root = section(settings, SETTINGS_KEY, SETTINGS_KEY);
   return {
     root: enabled(root, SETTINGS_KEY, scope),
-    history: enabled(object(root['history']), `${SETTINGS_KEY}.history`, scope),
-    memory: enabled(object(root['memory']), `${SETTINGS_KEY}.memory`, scope),
+    history: enabled(
+      section(root, 'history', `${SETTINGS_KEY}.history`),
+      `${SETTINGS_KEY}.history`,
+      scope,
+    ),
+    memory: enabled(
+      section(root, 'memory', `${SETTINGS_KEY}.memory`),
+      `${SETTINGS_KEY}.memory`,
+      scope,
+    ),
   };
 }
 
-export function loadOptions(
-  cwd: string,
-  projectTrusted: boolean,
-): {
-  agentDir: string;
-  globalSettings: unknown;
-  projectSettings: unknown;
-  errors: ReturnType<SettingsManager['drainErrors']>;
-  history: boolean;
-  memory: boolean;
-} {
+// Pi's settings loader treats some read failures (including an inaccessible parent
+// or an empty file) as absent settings. Only genuinely absent settings mean defaults.
+function settingsAt(base: string, project: boolean): Json {
+  const folder = project ? join(base, CONFIG_DIR_NAME) : base;
+  const path = join(folder, 'settings.json');
+  if (!statSync(base).isDirectory()) throw new Error(`${base} is not a directory`);
+  if (project && !lstatSync(folder, { throwIfNoEntry: false })) return {};
+  if (project && !statSync(folder).isDirectory()) throw new Error(`${folder} is not a directory`);
+  if (!lstatSync(path, { throwIfNoEntry: false })) return {};
+  if (!statSync(path).isFile()) throw new Error('not a regular settings file');
+  return object(
+    JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path))),
+    path,
+  );
+}
+
+export function loadOptions(cwd: string, projectTrusted: boolean) {
   const agentDir = resolve(getAgentDir());
-  const settings = SettingsManager.create(cwd, agentDir, { projectTrusted });
-  const globalSettings = settings.getGlobalSettings();
-  const projectSettings = projectTrusted ? settings.getProjectSettings() : {};
+  const errors: { path: string; scope: string; error: Error }[] = [];
+  const read = (base: string, project: boolean) => {
+    try {
+      return settingsAt(base, project);
+    } catch (cause) {
+      errors.push({
+        path: join(base, ...(project ? [CONFIG_DIR_NAME] : []), 'settings.json'),
+        scope: project ? 'project' : 'global',
+        error: cause instanceof Error ? cause : new Error(String(cause)),
+      });
+      return {};
+    }
+  };
+  const globalSettings = read(agentDir, false);
+  const projectSettings = projectTrusted ? read(cwd, true) : {};
   const global = readToggles(globalSettings, 'global settings');
   const project = readToggles(projectSettings, 'trusted project settings');
   const globalEnabled = global.root ?? true;
@@ -54,13 +85,27 @@ export function loadOptions(
     agentDir,
     globalSettings,
     projectSettings,
-    errors: settings.drainErrors(),
-    history: globalEnabled && projectEnabled && (project.history ?? global.history ?? true),
+    errors,
+    history:
+      errors.length === 0 &&
+      globalEnabled &&
+      projectEnabled &&
+      (project.history ?? global.history ?? true),
     // A trusted project's explicit memory toggle takes precedence over the global root toggle.
     memory: projectEnabled && (project.memory ?? (globalEnabled && (global.memory ?? true))),
   };
 }
 
+export function historyPolicy(cwd: string, projectTrusted: boolean) {
+  const { agentDir, history, errors } = loadOptions(cwd, projectTrusted);
+  const failure = errors[0];
+  if (failure)
+    throw new Error(
+      `${SETTINGS_KEY}: could not read ${failure.path}: ${failure.error.message}. Fix the settings file before using Chronicles.`,
+    );
+  return history ? { agentDir, cwd, projectTrusted } : undefined;
+}
+
 export function historyEnabled(cwd: string, projectTrusted: boolean): boolean {
-  return loadOptions(cwd, projectTrusted).history;
+  return historyPolicy(cwd, projectTrusted) !== undefined;
 }

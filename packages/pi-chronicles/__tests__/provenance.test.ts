@@ -7,6 +7,7 @@ import {
 import {
   historyCitations,
   historyResource,
+  inspectHistoryCitations,
   parseHistoryResource,
 } from '../extensions/chronicles/memory/provenance.js';
 
@@ -39,6 +40,20 @@ describe('explicit OKF history provenance', () => {
     expect(parseHistoryResource('pi-chronicles://entry/a/%2e%2e')).toBeUndefined();
     expect(parseHistoryResource('pi-chronicles://entry/a/%2F')).toBeUndefined();
     expect(historyCitations('No frontmatter')).toEqual([]);
+  });
+  it('reports truncation only when a distinct valid citation is omitted', () => {
+    const urls = Array.from({ length: 65 }, (_, i) => resource('source', `@line:${i + 1}`));
+    const inspect = (resources: string[]) =>
+      inspectHistoryCitations(
+        `---\nsources:\n${resources.map((url) => `  - resource: '${url}'`).join('\n')}\n---\n`,
+      );
+    const first = urls.slice(0, 64);
+    expect(inspect([...first, urls[0]!, 'https://example.com'])).toMatchObject({
+      truncated: false,
+    });
+    const capped = inspect(urls);
+    expect(capped.truncated).toBe(true);
+    expect(capped.citations.map((citation) => citation.resource)).toEqual(first);
   });
   it('rejects malformed YAML rather than fabricating provenance', () => {
     expect(() => historyCitations('---\ntype: lesson\nsources: [\n---\n# X')).toThrow(
@@ -74,6 +89,27 @@ describe('history session grouping and provenance join', () => {
       entryId: '1',
     });
     expect(groups[1]?.sessionId).toBe('session-b');
+  });
+  it('preserves malformed-ID excerpts without fabricating a citation or losing later readable entries', () => {
+    const groups = groupHistoryEntries([
+      h('a', 'old/path', 10),
+      { ...h('a', '\ud800', 9), snippet: 'unpaired surrogate' },
+      { ...h('b', 'x'.repeat(300), 8), snippet: 'oversized legacy ID' },
+      h('b', '@line:17', 7),
+    ]);
+    expect(groups[0]?.matchingEntries).toEqual([
+      expect.objectContaining({
+        entryId: 'old/path',
+        read: { source: 'history', sourceId: 'a', entryId: 'old/path' },
+      }),
+      expect.objectContaining({ snippet: 'unpaired surrogate' }),
+    ]);
+    expect(groups[0]?.matchingEntries[0]).not.toHaveProperty('resource');
+    expect(groups[0]?.matchingEntries[1]).not.toHaveProperty('read');
+    expect(groups[1]?.matchingEntries[0]).toMatchObject({ snippet: 'oversized legacy ID' });
+    expect(groups[1]?.matchingEntries[0]).not.toHaveProperty('entryId');
+    expect(groups[1]?.read?.entryId).toBe('@line:17');
+    expect(groups[1]?.matchingEntries[1]?.resource).toBe(resource('b', '@line:17'));
   });
   it('nests linked query matches under memory and deduplicates the independent history list', async () => {
     const hits = [

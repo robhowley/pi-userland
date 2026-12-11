@@ -125,6 +125,197 @@ fn complete_current_and_legacy_schema_is_searchable_and_lossless() {
 }
 
 #[test]
+fn automatic_scans_use_source_policy_before_ingest_or_rewrite() {
+    let tmp = TempDir::new().unwrap();
+    let agent = tmp.path().join("agent");
+    let logs = agent.join("sessions");
+    let live = tmp.path().join("live");
+    let project = tmp.path().join("project");
+    let settings = project.join(".pi/settings.json");
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(live.join(".pi")).unwrap();
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let archive = logs.join("source.jsonl");
+    let record = |cwd: Value, word| {
+        write_records(
+            &archive,
+            &[
+                json!({"type":"session","id":"archive","cwd":cwd}),
+                message("a", None, word),
+            ],
+        )
+    };
+    let mut engine = Chronicles::open(tmp.path().join("index")).unwrap();
+    let policy = json!({"agentDir":agent,"cwd":live,"projectTrusted":true});
+    let scan = json!({"op":"scan_history","roots":[logs],"historyPolicy":policy,"force":true});
+    for invalid in [
+        Value::Null,
+        json!({}),
+        json!({"agentDir":"relative","cwd":live,"projectTrusted":true}),
+    ] {
+        let mut request = scan.clone();
+        request["historyPolicy"] = invalid;
+        assert!(
+            engine
+                .handle(request)
+                .unwrap_err()
+                .to_string()
+                .contains("INVALID_ARGUMENT")
+        );
+    }
+    fs::write(
+        &settings,
+        r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    record(json!(project), "neverarchived");
+    let mut background = scan.clone();
+    background["force"] = json!(false);
+    assert_eq!(engine.handle(background).unwrap()["excluded"], 1);
+    assert_eq!(engine.status().unwrap()["sourceCount"], 0);
+    fs::remove_file(&settings).unwrap();
+    record(json!(project), "oldallowed");
+    assert_eq!(engine.handle(scan.clone()).unwrap()["added"], 2);
+    record(json!(project), "rejected");
+    for disabled in [
+        json!({"enabled": false, "history":{"enabled":true}}),
+        json!({"history":{"enabled":false}}),
+    ] {
+        fs::write(&settings, json!({"pi-chronicles":disabled}).to_string()).unwrap();
+        assert_eq!(engine.handle(scan.clone()).unwrap()["excluded"], 1);
+    }
+    for invalid in [
+        "{",
+        "[]",
+        "",
+        r#"{"pi-chronicles":{"history":{"enabled":"true"}}}"#,
+        r#"{"pi-chronicles":{"disabled":false}}"#,
+    ] {
+        fs::write(&settings, invalid).unwrap();
+        assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
+    }
+    fs::remove_file(&settings).unwrap();
+    fs::create_dir(&settings).unwrap();
+    assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
+    fs::remove_dir(&settings).unwrap();
+    for unknown in [
+        Value::Null,
+        json!(""),
+        json!("relative"),
+        json!(tmp.path().join("gone")),
+    ] {
+        record(unknown, "rejected");
+        assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
+    }
+    assert_eq!(search(&mut engine, "rejected")["total"], 0);
+    assert_eq!(search(&mut engine, "oldallowed")["total"], 1);
+
+    fs::remove_file(&archive).unwrap();
+    let current = logs.join("current.jsonl");
+    write_records(
+        &current,
+        &[
+            json!({"type":"session","id":"new","cwd":live}),
+            message("a", None, "onlylive"),
+        ],
+    );
+    fs::write(
+        agent.join("settings.json"),
+        r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        live.join(".pi/settings.json"),
+        r#"{"pi-chronicles":{"history":{"enabled":true}}}"#,
+    )
+    .unwrap();
+    // Historical trust is unknown, even for a matching cwd. Only the live session can opt back in.
+    assert_eq!(engine.handle(scan).unwrap()["excluded"], 1);
+    let mut sync = json!({"op":"sync","paths":[current],"historyPolicy":policy});
+    sync["historyPolicy"]["projectTrusted"] = json!(false);
+    assert_eq!(
+        engine.handle(sync.clone()).unwrap()["sources"][0]["status"],
+        "excluded"
+    );
+    sync["historyPolicy"]["projectTrusted"] = json!(true);
+    fs::write(agent.join("settings.json"), "{").unwrap();
+    assert_eq!(
+        engine.handle(sync.clone()).unwrap()["sources"][0]["status"],
+        "error"
+    );
+    fs::write(
+        agent.join("settings.json"),
+        r#"{"pi-chronicles":{"enabled":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        engine.handle(sync.clone()).unwrap()["sources"][0]["status"],
+        "excluded"
+    );
+    fs::write(
+        agent.join("settings.json"),
+        r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    assert_eq!(engine.handle(sync).unwrap()["added"], 2);
+    assert_eq!(search(&mut engine, "onlylive")["total"], 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn archived_fork_header_keeps_only_a_resolved_parent_source_id() {
+    let tmp = TempDir::new().unwrap();
+    let index = tmp.path().join("index");
+    let logs = tmp.path().join("logs");
+    let real = logs.join("physical");
+    let alias = logs.join("alias");
+    fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let parent = real.join("parent.jsonl");
+    let parent_alias = alias.join("parent.jsonl");
+    let fork = logs.join("fork.jsonl");
+    let mut fork_header = header();
+    fork_header["id"] = json!("fork");
+    fork_header["parentSession"] = json!(parent_alias);
+    write_records(&parent, &[header(), message("p", None, "original")]);
+    write_records(
+        &fork,
+        &[fork_header.clone(), message("p", None, "original")],
+    );
+    let mut engine = Chronicles::open(&index).unwrap();
+    let parent_id = source_id(&sync(&mut engine, &parent)).to_owned();
+    let fork_id = source_id(&sync(&mut engine, &fork)).to_owned();
+    fs::remove_file(alias).unwrap();
+    fs::remove_dir_all(real).unwrap();
+    append(
+        &fork,
+        format!("{}\n", message("new", Some("p"), "continuation")).as_bytes(),
+    );
+    assert_eq!(sync(&mut engine, &fork)["added"], 1);
+
+    // Even a matching basename, copied entry IDs and an asserted ID in the raw
+    // header are not evidence for a fork first seen after its alias disappeared.
+    let unknown = logs.join("unknown.jsonl");
+    fork_header["id"] = json!("unknown");
+    fork_header["parentSourceId"] = json!(parent_id);
+    write_records(&unknown, &[fork_header, message("p", None, "original")]);
+    let unknown_id = source_id(&sync(&mut engine, &unknown)).to_owned();
+    drop(engine);
+    fs::remove_dir_all(logs).unwrap();
+    let mut reader = Chronicles::open(index).unwrap();
+    let mut archived_header = |id: &str| {
+        reader
+            .handle(json!({"op":"read","sourceId":id,"entryId":"@header","rawLimit":1}))
+            .unwrap()["entry"]
+            .clone()
+    };
+    let known = archived_header(&fork_id);
+    assert_eq!(known["parentSourceId"], parent_id);
+    assert_eq!(known["parentSession"], json!(parent_alias));
+    assert!(archived_header(&unknown_id).get("parentSourceId").is_none());
+}
+
+#[test]
 fn append_partial_records_noop_and_malformed_preservation() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("session.jsonl");

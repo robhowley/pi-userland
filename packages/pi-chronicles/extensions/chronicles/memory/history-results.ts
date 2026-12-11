@@ -1,4 +1,4 @@
-import { historyResource, type HistoryCitation } from './provenance.js';
+import { tryHistoryResource, type HistoryCitation } from './provenance.js';
 
 const MAX_ENTRIES_PER_SESSION = 3;
 const MAX_REFERENCE_LOOKUPS = 12;
@@ -6,14 +6,14 @@ const MAX_REFERENCE_LOOKUPS = 12;
 type ReadArgs = { source: 'history'; sourceId: string; entryId: string };
 
 export interface MatchingEntry {
-  entryId: string;
+  entryId?: string;
   role?: string;
   type?: string;
   timestamp?: string;
   snippet?: string;
   score?: number;
-  resource: string;
-  read: ReadArgs;
+  resource?: string;
+  read?: ReadArgs;
 }
 
 export interface HistorySession {
@@ -24,7 +24,7 @@ export interface HistorySession {
   timestamp?: string;
   matchesInWindow: number;
   matchingEntries: MatchingEntry[];
-  read: ReadArgs;
+  read?: ReadArgs;
 }
 
 export interface CitedEntry extends HistoryCitation {
@@ -40,6 +40,7 @@ export interface LinkedSession {
   sourcePath?: string;
   timestamp?: string;
   references: CitedEntry[];
+  referencesOmitted?: number;
   matchedQuery: boolean;
   matchesInWindow?: number;
   matchingEntries?: MatchingEntry[];
@@ -56,9 +57,13 @@ export interface KnowledgeResultHit extends Record<string, unknown> {
   linkedHistory?: LinkedSession[];
 }
 
-function stringField(hit: Record<string, unknown>, field: string): string | undefined {
+function stringField(
+  hit: Record<string, unknown>,
+  field: string,
+  maxLength = Number.POSITIVE_INFINITY,
+): string | undefined {
   const value = hit[field];
-  return typeof value === 'string' && value.length ? value : undefined;
+  return typeof value === 'string' && value.length && value.length <= maxLength ? value : undefined;
 }
 
 /** Group matched *records* by sourceId (the unique session-file identity).
@@ -68,9 +73,14 @@ function stringField(hit: Record<string, unknown>, field: string): string | unde
 export function groupHistoryEntries(hits: readonly Record<string, unknown>[]): HistorySession[] {
   const bySource = new Map<string, HistorySession>();
   for (const hit of hits) {
-    const sourceId = stringField(hit, 'sourceId');
-    const entryId = stringField(hit, 'entryId');
-    if (!sourceId || !entryId) continue;
+    const sourceId = stringField(hit, 'sourceId', 256);
+    if (!sourceId) continue;
+    const id = stringField(hit, 'entryId', 256);
+    // Native reads use exact keys, not paths. An ID may be readable without
+    // being a valid URI segment. Keep the match even when neither form is safe.
+    const entryId = id && !/\p{Cs}/u.test(id) ? id : undefined;
+    const read = entryId ? ({ source: 'history', sourceId, entryId } as const) : undefined;
+    const resource = entryId && tryHistoryResource(sourceId, entryId);
     let session = bySource.get(sourceId);
     if (!session) {
       const sessionId = stringField(hit, 'sessionId');
@@ -84,28 +94,28 @@ export function groupHistoryEntries(hits: readonly Record<string, unknown>[]): H
         ...(timestamp ? { timestamp } : {}),
         matchesInWindow: 0,
         matchingEntries: [],
-        read: { source: 'history', sourceId, entryId },
       };
       bySource.set(sourceId, session);
     }
     session.matchesInWindow++;
+    if (read && !session.read) session.read = read;
     if (session.matchingEntries.length >= MAX_ENTRIES_PER_SESSION) continue;
-    // A malformed duplicate should not consume a representative entry slot.
-    if (session.matchingEntries.some((entry) => entry.entryId === entryId)) continue;
+    // A duplicate locator should not consume a representative entry slot.
+    if (entryId && session.matchingEntries.some((entry) => entry.entryId === entryId)) continue;
     const score = hit['score'];
     const snippet = stringField(hit, 'snippet');
     const role = stringField(hit, 'role');
     const type = stringField(hit, 'type');
     const timestamp = stringField(hit, 'timestamp');
     session.matchingEntries.push({
-      entryId,
+      ...(entryId ? { entryId } : {}),
       ...(role ? { role } : {}),
       ...(type ? { type } : {}),
       ...(timestamp ? { timestamp } : {}),
       ...(snippet ? { snippet: snippet.slice(0, 360) } : {}),
       ...(typeof score === 'number' && Number.isFinite(score) ? { score } : {}),
-      resource: historyResource(sourceId, entryId),
-      read: { source: 'history', sourceId, entryId },
+      ...(resource ? { resource } : {}),
+      ...(read ? { read } : {}),
     });
   }
   return [...bySource.values()];
@@ -234,6 +244,16 @@ export async function attachLinkedHistory(
 const MAX_SCANNED_HISTORY_RECORDS = 250;
 const MAX_NATIVE_PAGE_SIZE = 50;
 const MAX_BACKEND_OFFSET = 1000;
+export const MAX_HISTORY_OFFSET = MAX_BACKEND_OFFSET + MAX_NATIVE_PAGE_SIZE - 1;
+
+/** Ranks in the final native batch are still valid tool cursors. */
+export function historyBatchArgs(limit: number, offset: number) {
+  const nativeOffset = Math.min(offset, MAX_BACKEND_OFFSET);
+  return {
+    limit: Math.min(MAX_NATIVE_PAGE_SIZE, limit + offset - nativeOffset),
+    offset: nativeOffset,
+  };
+}
 
 export interface HistoryPage {
   hits?: Record<string, unknown>[];
@@ -244,6 +264,8 @@ export interface HistoryPage {
 
 export interface GroupedHistorySearch {
   sessions: HistorySession[];
+  /** Rank of the first record for each group in this window; not tool output. */
+  firstOffsets: ReadonlyMap<string, number>;
   totalMatches: number;
   scannedMatches: number;
   offset: number;
@@ -265,49 +287,145 @@ export async function findHistorySessions(
   signal?: AbortSignal,
 ): Promise<GroupedHistorySearch> {
   const hits: Record<string, unknown>[] = [];
+  const firstOffsets = new Map<string, number>();
+  let independent = 0;
   let next = offset;
   let total = 0;
   let tookMs = 0;
   let pages = 0;
   let fetchError: string | undefined;
-  while (hits.length < MAX_SCANNED_HISTORY_RECORDS && next <= MAX_BACKEND_OFFSET) {
+  scan: while (hits.length < MAX_SCANNED_HISTORY_RECORDS && next <= MAX_HISTORY_OFFSET) {
     signal?.throwIfAborted();
     const batchSize = Math.min(
       MAX_NATIVE_PAGE_SIZE,
       MAX_SCANNED_HISTORY_RECORDS - hits.length,
       pages === 0 ? Math.max(20, limit * 4) : MAX_NATIVE_PAGE_SIZE,
     );
+    const batchArgs = historyBatchArgs(batchSize, next);
     let page: HistoryPage;
     try {
-      page = await getPage(batchSize, next);
+      page = await getPage(batchArgs.limit, batchArgs.offset);
     } catch (error) {
+      signal?.throwIfAborted();
       if (pages === 0) throw error;
       fetchError = error instanceof Error ? error.message : String(error);
       break;
     }
-    const batch = Array.isArray(page.hits) ? page.hits : [];
-    if (pages === 0) total = typeof page.total === 'number' ? page.total : batch.length;
+    const skip = next - batchArgs.offset;
+    const records = Array.isArray(page.hits) ? page.hits : [];
+    const batch = records.slice(skip, skip + batchSize);
+    if (pages === 0)
+      total = typeof page.total === 'number' ? page.total : batchArgs.offset + records.length;
     tookMs += typeof page.tookMs === 'number' ? page.tookMs : 0;
-    hits.push(...batch);
     pages++;
-    const old = next;
-    next += batch.length;
-    if (!batch.length || next <= old || next >= total || batch.length < batchSize) break;
-    const distinct = groupHistoryEntries(hits).filter(
-      (group) => !linkedSources.has(group.sourceId),
-    );
-    if (distinct.length >= limit) break;
+    for (const hit of batch) {
+      const sourceId = stringField(hit, 'sourceId', 256);
+      if (sourceId && !firstOffsets.has(sourceId)) {
+        if (!linkedSources.has(sourceId)) {
+          // Do not consume the first record belonging to the next distinct group.
+          if (independent === limit) break scan;
+          independent++;
+        }
+        firstOffsets.set(sourceId, next);
+      }
+      hits.push(hit);
+      next++;
+    }
+    if (!batch.length || next >= total || records.length < batchArgs.limit) break;
   }
-  const groups = groupHistoryEntries(hits);
   const scanTruncated = next < total;
   return {
-    sessions: groups,
+    sessions: groupHistoryEntries(hits),
+    firstOffsets,
     totalMatches: total,
     scannedMatches: hits.length,
     offset,
-    ...(scanTruncated && next <= MAX_BACKEND_OFFSET ? { nextOffset: next } : {}),
+    ...(scanTruncated && next > offset && next <= MAX_HISTORY_OFFSET ? { nextOffset: next } : {}),
     scanTruncated,
     ...(pages ? { tookMs } : {}),
     ...(fetchError ? { fetchError } : {}),
   };
+}
+
+/** Fit the joined response in bytes, then advance only past groups still visible
+ * independently or as expanded query matches under a retained knowledge hit.
+ * May trim the input's knowledge hits and matching entry arrays in place.
+ */
+export function fitSearchResponse(
+  payload: {
+    knowledge?: { hits: KnowledgeResultHit[]; [key: string]: unknown };
+    [key: string]: unknown;
+  },
+  scanned: GroupedHistorySearch | undefined,
+  limit: number,
+  maxBytes: number,
+) {
+  const history: Omit<GroupedHistorySearch, 'firstOffsets' | 'fetchError'> | undefined =
+    scanned && {
+      sessions: [],
+      totalMatches: scanned.totalMatches,
+      scannedMatches: scanned.scannedMatches,
+      offset: scanned.offset,
+      scanTruncated: scanned.scanTruncated,
+      ...(scanned.tookMs !== undefined ? { tookMs: scanned.tookMs } : {}),
+    };
+  const data = { ...payload, history, truncated: false };
+  const knowledge = data.knowledge?.hits ?? [];
+  let independentLimit = limit;
+  let compact = false;
+  while (true) {
+    const links = knowledge.flatMap((hit) => hit.linkedHistory ?? []);
+    if (history && scanned) {
+      const shown = new Set(
+        links
+          .filter((link) => link.matchedQuery && link.matchingEntries && link.references.length)
+          .map((link) => link.sourceId),
+      );
+      history.sessions = scanned.sessions
+        .filter((group) => !shown.has(group.sourceId))
+        .slice(0, independentLimit)
+        .map((group) =>
+          compact
+            ? {
+                source: group.source,
+                sourceId: group.sourceId,
+                matchesInWindow: group.matchesInWindow,
+                matchingEntries: [],
+                ...(group.read ? { read: group.read } : {}),
+              }
+            : group,
+        );
+      for (const group of history.sessions) shown.add(group.sourceId);
+      const omitted = scanned.sessions.find((group) => !shown.has(group.sourceId));
+      const next = omitted ? scanned.firstOffsets.get(omitted.sourceId) : scanned.nextOffset;
+      if (next === undefined) delete history.nextOffset;
+      else history.nextOffset = next;
+    }
+    const output = JSON.stringify(data);
+    if (Buffer.byteLength(output, 'utf8') <= maxBytes) return { data, output };
+    data.truncated = true;
+
+    const extra = [...(history?.sessions ?? []), ...links].find(
+      (group) => (group.matchingEntries?.length ?? 0) > 1,
+    );
+    const extraReferences = links.find((link) => link.references.length > 1);
+    if (extra?.matchingEntries) {
+      extra.matchingEntries.pop();
+    } else if (extraReferences) {
+      extraReferences.referencesOmitted = extraReferences.references.length - 1;
+      extraReferences.references.length = 1;
+    } else if (history && history.sessions.length > 1) {
+      independentLimit = history.sessions.length - 1;
+    } else if (knowledge.length) {
+      const last = knowledge[knowledge.length - 1]!;
+      if (last.linkedHistory?.length) last.linkedHistory.pop();
+      else knowledge.pop();
+    } else if (history?.sessions.length && !compact) {
+      // Keep the first group to guarantee forward progress, even when its
+      // excerpt and optional metadata must be omitted.
+      compact = true;
+    } else {
+      throw new Error('Memory result metadata exceeds the response budget; narrow the query.');
+    }
+  }
 }

@@ -1,15 +1,14 @@
 /** Conversation navigation over the existing, lossless history archive.
  *
- * The native v1 archive already indexes the original JSONL's `data.parentId`.
- * We use that inverted field to find children and `read` for original bytes;
- * neither the session file nor its filesystem ordering is needed at read time.
+ * Use indexed `data.parentId` for modern children and stored computed links for
+ * legacy v1 children. `read` returns original bytes from the archive, so the
+ * session file and its filesystem ordering are not needed at read time.
  * Pi forks that create a new file carry `parentSession` in the header, which
  * is projected into each child's indexed metadata. Copy-on-fork entries are
  * NOT new branches: only previously unseen child entry IDs are exposed.
  */
 
-import { realpathSync } from 'node:fs';
-import { basename, dirname, join } from 'node:path';
+import { basename, isAbsolute, normalize } from 'node:path';
 
 type NativeRequest = (
   op: string,
@@ -31,6 +30,7 @@ interface EntryMeta extends HistoryEntryRef {
   sessionId?: string;
   parentId?: string | null;
   parentSession?: string | null;
+  parentSourceId?: string;
   line?: number;
   sessionVersion?: number;
   type?: string;
@@ -74,7 +74,8 @@ export interface HistoryContext {
   beforeReturned: number;
   afterReturned: number;
   hasMoreBefore: boolean;
-  hasMoreAfter: boolean;
+  /** Null means search was bounded and no local continuation was verified. */
+  hasMoreAfter: boolean | null;
   /** Read the first/last returned entry to page backward/forward, without a separate branch ID. */
   previous?: HistoryEntryRef;
   next?: HistoryEntryRef;
@@ -100,18 +101,20 @@ function record(value: unknown): ReadRecord {
     throw new Error('Archive returned an invalid history record.');
   return value as ReadRecord;
 }
-function pathEquals(a: string | undefined, b: string | undefined): boolean {
+function archivedPathEquals(a: string | undefined, b: string | undefined): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
-  // Ingestion canonicalizes sourcePath, while parentSession retains Pi's path.
-  // Resolve only the parent directory so reads still work after JSONL removal.
-  try {
-    return (
-      join(realpathSync(dirname(a)), basename(a)) === join(realpathSync(dirname(b)), basename(b))
-    );
-  } catch {
-    return false;
-  }
+  // Redundant separators and dot components need no live directory. Do not
+  // collapse '..': if a preceding component was a symlink that changes meaning.
+  const parentTraversal = /[\\/]\.\.(?:[\\/]|$)/u;
+  return (
+    isAbsolute(a) &&
+    isAbsolute(b) &&
+    basename(a) === basename(b) &&
+    !parentTraversal.test(a) &&
+    !parentTraversal.test(b) &&
+    normalize(a) === normalize(b)
+  );
 }
 function byLine(a: EntryMeta, b: EntryMeta): number {
   return (
@@ -135,7 +138,7 @@ async function searchAll(
 ): Promise<{ hits: EntryMeta[]; truncated: boolean }> {
   const hits: EntryMeta[] = [];
   let total = 0;
-  for (let offset = 0; offset <= MAX_SEARCH_OFFSET && hits.length < maxHits; offset += PAGE_SIZE) {
+  for (let offset = 0; offset <= MAX_SEARCH_OFFSET && hits.length < maxHits; ) {
     signal?.throwIfAborted();
     const page = (await request(
       'search',
@@ -150,7 +153,8 @@ async function searchAll(
     if (!Array.isArray(page.hits)) throw new Error('Archive search returned invalid hits.');
     total = page.total;
     hits.push(...page.hits);
-    if (offset + page.hits.length >= total || page.hits.length === 0) break;
+    offset += page.hits.length;
+    if (offset >= total || page.hits.length === 0) break;
   }
   return { hits, truncated: total > hits.length };
 }
@@ -163,19 +167,24 @@ async function childrenOf(
   request: NativeRequest,
   parent: EntryMeta,
   signal: AbortSignal | undefined,
-  legacyCache: Map<string, { hits: EntryMeta[]; truncated: boolean }>,
-): Promise<{ local: EntryMeta[]; forks: EntryMeta[]; truncated: boolean }> {
+  parentIds: Map<string, string | undefined>,
+): Promise<{
+  local: EntryMeta[];
+  forks: EntryMeta[];
+  localTruncated: boolean;
+  forksTruncated?: boolean;
+}> {
   let local: EntryMeta[] = [];
   const forks: EntryMeta[] = [];
-  let truncated = false;
   if (parent.entryId === '@header') {
     // Session headers aren't tree nodes. Expose the earliest root as the first
     // continuation; other roots (e.g. /tree reset) remain branch references.
     const roots = await searchAll(
       request,
-      'line:[2 TO 250]',
+      'line:[2 TO *]',
       { sourceId: parent.sourceId },
       signal,
+      MAX_SEARCH_OFFSET + PAGE_SIZE,
     );
     local = roots.hits
       .filter(
@@ -184,47 +193,60 @@ async function childrenOf(
           (hit.parentId === null || hit.parentId === undefined || hit.parentId === '@header'),
       )
       .sort(byLine);
-    return { local, forks: [], truncated: roots.truncated };
+    return { local, forks, localTruncated: roots.truncated };
   }
   if (parent.sessionVersion !== undefined && parent.sessionVersion < 2) {
-    // v1 files lack parentId in their JSON, although ingestion reconstructs it.
-    let source = legacyCache.get(parent.sourceId);
-    if (!source) {
-      source = await searchAll(
-        request,
-        '',
-        { sourceId: parent.sourceId },
-        signal,
-        MAX_SEARCH_OFFSET + PAGE_SIZE,
-      );
-      legacyCache.set(parent.sourceId, source);
-    }
-    local = source.hits.filter((hit) => hit.parentId === parent.entryId);
-    truncated = source.truncated;
-    return { local: local.sort(byLine), forks: [], truncated };
+    // The original v1 JSON omits implicit links. Match the stored parent IDs
+    // directly rather than spending the ranked search window on unrelated hits.
+    const page = (await request(
+      'read',
+      {
+        sourceId: parent.sourceId,
+        entryId: { childrenOf: parent.entryId, limit: MAX_BRANCHES + 1 },
+      },
+      signal,
+    )) as { children: EntryMeta[]; childrenTruncated: boolean };
+    if (!Array.isArray(page?.children) || typeof page.childrenTruncated !== 'boolean')
+      throw new Error('Archive returned invalid history children.');
+    return { local: page.children, forks, localTruncated: page.childrenTruncated };
   }
   const query = `data.parentId:${quoted(parent.entryId)}`;
   const global = await searchAll(request, query, undefined, signal);
   const candidates = global.hits.filter((hit) => hit.parentId === parent.entryId);
   local = candidates.filter((hit) => hit.sourceId === parent.sourceId);
-  truncated = global.truncated;
+  let localTruncated = false;
   if (global.truncated) {
     // Cross-source copies can dominate the global search. Always recover the
     // complete local sibling set from an exact sourceId-filtered query.
     const own = await searchAll(request, query, { sourceId: parent.sourceId }, signal);
     local = own.hits.filter((hit) => hit.parentId === parent.entryId);
-    truncated ||= own.truncated;
+    localTruncated = own.truncated;
   }
   const originalIds = new Set(local.map((hit) => hit.entryId));
   const visited = new Set<string>();
   for (const hit of candidates) {
+    if (hit.sourceId === parent.sourceId || !hit.parentSession || originalIds.has(hit.entryId))
+      continue; // Same-source children and Pi's copied ancestry aren't forks.
+    if (visited.has(key(hit))) continue;
+    if (!parentIds.has(hit.sourceId)) {
+      signal?.throwIfAborted();
+      const header = record(
+        await request(
+          'read',
+          { sourceId: hit.sourceId, entryId: '@header', rawLimit: 1, ancestors: 0 },
+          signal,
+        ),
+      );
+      signal?.throwIfAborted();
+      parentIds.set(hit.sourceId, header.entry.parentSourceId);
+    }
+    const parentId = parentIds.get(hit.sourceId);
     if (
-      hit.sourceId === parent.sourceId ||
-      !pathEquals(hit.parentSession ?? undefined, parent.sourcePath)
+      parentId !== undefined
+        ? parentId !== parent.sourceId
+        : !archivedPathEquals(hit.parentSession, parent.sourcePath)
     )
       continue;
-    if (originalIds.has(hit.entryId)) continue; // Pi's copied ancestry isn't a new branch.
-    if (visited.has(key(hit))) continue;
     visited.add(key(hit));
     forks.push(hit);
   }
@@ -235,7 +257,7 @@ async function childrenOf(
       a.sourceId.localeCompare(b.sourceId) ||
       byLine(a, b),
   );
-  return { local, forks, truncated };
+  return { local, forks, localTruncated, forksTruncated: global.truncated };
 }
 
 function brief(meta: EntryMeta, read: ReadRecord): ContextEntry {
@@ -295,13 +317,13 @@ export async function readHistoricalContext(
   const ancestors = before > 0 ? (initial.ancestors ?? []).slice(-before) : [];
   const metas: EntryMeta[] = [...ancestors, initial.entry];
   const visited = new Set(metas.map(key));
-  const legacyCache = new Map<string, { hits: EntryMeta[]; truncated: boolean }>();
+  const parentIds = new Map<string, string | undefined>();
   const childCache = new Map<string, Awaited<ReturnType<typeof childrenOf>>>();
   async function children(meta: EntryMeta) {
     const k = key(meta);
     let result = childCache.get(k);
     if (!result) {
-      result = await childrenOf(request, meta, signal, legacyCache);
+      result = await childrenOf(request, meta, signal, parentIds);
       childCache.set(k, result);
     }
     return result;
@@ -341,9 +363,10 @@ export async function readHistoricalContext(
     signal?.throwIfAborted();
     const meta = metas[i]!;
     const direct = await children(meta);
-    if (direct.truncated)
+    const bounded = direct.localTruncated || direct.forksTruncated;
+    if (bounded)
       warnings.push(
-        `Branch search for ${meta.sourceId}/${meta.entryId} was bounded; additional forks may exist.`,
+        `Branch search for ${meta.sourceId}/${meta.entryId} was bounded; additional successors or forks may exist.`,
       );
     const followed = metas[i + 1];
     const alternatives = [
@@ -364,7 +387,7 @@ export async function readHistoricalContext(
     ];
     const entry = brief(meta, raws[i]!);
     entry.branches = alternatives.slice(0, MAX_BRANCHES);
-    if (alternatives.length > MAX_BRANCHES || direct.truncated) entry.branchesTruncated = true;
+    if (alternatives.length > MAX_BRANCHES || bounded) entry.branchesTruncated = true;
     entries.push(entry);
   }
   const first = metas[0]!;
@@ -376,7 +399,11 @@ export async function readHistoricalContext(
     beforeReturned: actualAnchorIndex,
     afterReturned: metas.length - actualAnchorIndex - 1,
     hasMoreBefore: Boolean(first.parentId),
-    hasMoreAfter: moreChildren.local.length > 0,
+    hasMoreAfter: moreChildren.local.some((child) => !visited.has(key(child)))
+      ? true
+      : moreChildren.localTruncated
+        ? null
+        : false,
     previous: { sourceId: first.sourceId, entryId: first.entryId },
     next: { sourceId: last.sourceId, entryId: last.entryId },
     warnings: [...new Set(warnings)],

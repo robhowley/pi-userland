@@ -1,37 +1,33 @@
-import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import {
-  chmod,
-  lstat,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  stat,
-  unlink,
-  writeFile,
-} from 'node:fs/promises';
-import { createServer, type Server, type Socket } from 'node:net';
+import { chmodSync, lstatSync } from 'node:fs';
+import { chmod, lstat, mkdir, unlink } from 'node:fs/promises';
+import { createConnection, createServer, type Server, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { StringDecoder } from 'node:string_decoder';
-import { daemonSocket } from '../daemon-client.js';
-import { expandPath, NativeClient } from '../native.js';
-import { MemorySearch } from '../memory/search.js';
-import type { MemoryBundle } from '../memory/config.js';
 import type { OkfSearchOptions } from 'okf-search-native';
+import { daemonSocket, normalizeIndexDir } from '../daemon-client.js';
+import type { MemoryBundle } from '../memory/config.js';
+import { MemorySearch } from '../memory/search.js';
+import { NativeClient } from '../native.js';
 
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const BOOT_GRACE_MS = 5_000;
+const SOCKET_IDLE_MS = 5_000;
+const SHUTDOWN_TIMEOUT_MS = 5_000;
+const OWNER_LOCK_FILE = '.daemon-owner.sqlite';
+const SQLITE_BUSY = 5;
 
-function isAlive(pid: unknown): boolean {
-  if (!Number.isSafeInteger(pid) || Number(pid) <= 0) return false;
-  try {
-    process.kill(Number(pid), 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
+function ownerBusy(): Error {
+  return Object.assign(
+    new Error('A pi-chronicles writer daemon already owns this index or socket.'),
+    {
+      code: 'DAEMON_OWNER_BUSY',
+    },
+  );
+}
+
+function errorCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | undefined)?.code;
 }
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -70,70 +66,84 @@ async function privateDirectory(path: string): Promise<void> {
   if ((info.mode & 0o077) !== 0) await chmod(path, 0o700);
 }
 
-/** One directory lease to elect the only active owner across all Pi sessions.
- * After an unclean exit, a dead PID's lease can be removed and the archive
- * recovered from original session JSONL and OKF documents.
- */
-async function acquireOwner(indexDir: string): Promise<() => Promise<void>> {
-  const lease = join(indexDir, '.daemon-owner');
-  const token = randomUUID();
-  for (let attempt = 0; attempt < 90; attempt++) {
-    try {
-      await mkdir(lease, { mode: 0o700 });
-      await writeFile(join(lease, 'owner.json'), JSON.stringify({ pid: process.pid, token }), {
-        mode: 0o600,
-        flag: 'wx',
-      });
-      return async () => {
-        try {
-          const current = JSON.parse(await readFile(join(lease, 'owner.json'), 'utf8')) as {
-            token?: string;
-          };
-          if (current.token === token) await rm(lease, { recursive: true, force: true });
-        } catch {
-          /* A replacement owner is responsible for its own lease. */
-        }
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      let info;
-      try {
-        info = await stat(lease);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
-        throw e;
-      }
-      let pid: unknown;
-      try {
-        pid = (JSON.parse(await readFile(join(lease, 'owner.json'), 'utf8')) as { pid?: unknown })
-          .pid;
-      } catch {
-        /* The winner may still be writing its owner marker. */
-      }
-      if (isAlive(pid)) throw new Error('A pi-chronicles writer daemon already owns this index.');
-      if (Date.now() - info.mtimeMs < BOOT_GRACE_MS) {
-        await new Promise<void>((done) => setTimeout(done, 100));
-        continue;
-      }
-      // Rename is atomic. Only one recovery process can rename this directory.
-      const old = `${lease}.stale-${randomUUID()}`;
-      try {
-        await rename(lease, old);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
-        throw e;
-      }
-      await rm(old, { recursive: true, force: true });
-    }
+function listen(server: Server, path: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(path, () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+}
+
+// An empty SQLite file supplies a kernel-held writer lock on macOS and
+// Linux. Never unlink it: every daemon must lock the same inode. The OS
+// releases it on process death, so neither recovery nor stop checks a PID.
+function acquireOwner(path: string): DatabaseSync {
+  const lock = new DatabaseSync(path, { timeout: 0 });
+  try {
+    lock.exec('BEGIN IMMEDIATE');
+    return lock;
+  } catch (error) {
+    lock.close();
+    if (
+      errorCode(error) === 'ERR_SQLITE_ERROR' &&
+      (error as { errcode?: number }).errcode === SQLITE_BUSY
+    )
+      throw ownerBusy();
+    throw error;
   }
-  throw new Error('Timed out acquiring the Chronicles daemon startup lease.');
+}
+
+/** An absent listener may still mean a daemon is starting. Do not claim it stopped. */
+export function daemonHasOwner(indexArg: string): boolean {
+  const path = join(normalizeIndexDir(indexArg), OWNER_LOCK_FILE);
+  try {
+    lstatSync(path);
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return false;
+    throw error;
+  }
+  try {
+    acquireOwner(path).close();
+    return false;
+  } catch (error) {
+    if (errorCode(error) === 'DAEMON_OWNER_BUSY') return true;
+    throw error;
+  }
+}
+
+async function removeStaleSocket(path: string): Promise<void> {
+  const stat = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!stat) return;
+  if (!stat.isSocket()) throw new Error(`${path} is not a socket; refusing to replace it.`);
+  // Even with the lock, do not unlink a listening socket left by an older
+  // version that did not use this lock.
+  await new Promise<void>((resolve, reject) => {
+    const socket = createConnection(path);
+    socket.setTimeout(1000, () => socket.destroy(new Error(`Timed out probing ${path}.`)));
+    socket.once('connect', () => {
+      socket.destroy();
+      reject(ownerBusy());
+    });
+    socket.once('error', (error: NodeJS.ErrnoException) => {
+      socket.destroy();
+      if (error.code === 'ECONNREFUSED' || error.code === 'ENOENT') resolve();
+      else reject(error);
+    });
+  });
+  await unlink(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
 }
 
 class EngineOwner {
   private readonly historyWriter: NativeClient;
   private readonly historyReader: NativeClient;
   private readonly knowledge: MemorySearch;
-  private readonly scans = new Map<string, { time: number; task: Promise<unknown> }>();
+  private readonly scans = new Map<string, Promise<unknown>>();
 
   constructor(indexDir: string) {
     // One permanent history-write client. The independent read-only helper
@@ -143,18 +153,12 @@ class EngineOwner {
     this.knowledge = new MemorySearch(join(indexDir, 'okf'));
   }
 
-  async ready(): Promise<void> {
-    // Initialize the index through the writer before allowing readers to open.
-    await this.historyWriter.request('status');
-  }
-
-  async request(op: string, args: Record<string, unknown>): Promise<unknown> {
+  async request(op: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     switch (op) {
       case 'ping':
         return { pid: process.pid, writer: 'active', services: ['history', 'knowledge'] };
-      case 'shutdown':
-        return { shuttingDown: true, pid: process.pid };
       case 'sync':
+      case 'scan_history':
       case 'forget':
         return this.historyWriter.request(op, args);
       case 'search':
@@ -162,23 +166,24 @@ class EngineOwner {
       case 'status':
         return this.historyReader.request(op, args);
       case 'scan': {
-        const roots = args['roots'];
+        const { roots, force, ...extra } = args;
         if (!Array.isArray(roots) || !roots.every((v) => typeof v === 'string'))
           throw new Error('scan requires roots: string[].');
-        const key = JSON.stringify([...new Set(roots)].sort());
-        const previous = this.scans.get(key);
-        if (previous && args['force'] !== true) {
-          if (Date.now() - previous.time < 45_000) {
-            return previous.task;
-          }
+        // Only raw, operator-selected scans can share in-flight work. Guarded
+        // scans re-evaluate live settings in separate writer requests.
+        const key = JSON.stringify([[...new Set(roots)].sort(), extra]);
+        if (force === true) {
+          this.scans.delete(key);
+          return this.historyWriter.request('scan', { roots, force, ...extra });
         }
-        const task = this.historyWriter.request('scan', { roots, force: args['force'] === true });
-        this.scans.set(key, { time: Date.now(), task });
+        const previous = this.scans.get(key);
+        if (previous) return previous;
+        const task = this.historyWriter.request('scan', { roots, force: false, ...extra });
+        this.scans.set(key, task);
         try {
           return await task;
-        } catch (error) {
-          if (this.scans.get(key)?.task === task) this.scans.delete(key);
-          throw error;
+        } finally {
+          if (this.scans.get(key) === task) this.scans.delete(key);
         }
       }
       case 'knowledge_search':
@@ -197,22 +202,25 @@ class EngineOwner {
           options.asOf = new Date(serializedAsOf);
           if (Number.isNaN(options.asOf.getTime())) throw new Error('Invalid asOf date.');
         }
-        return this.knowledge.search(query, bundles, options, undefined, registered);
+        return this.knowledge.search(query, bundles, options, signal, registered);
       }
       default:
         throw new Error(`Unknown daemon operation ${op}.`);
     }
   }
   async close(): Promise<void> {
-    await Promise.allSettled([
+    await Promise.all([
       this.knowledge.close(),
-      this.historyWriter.close(),
-      this.historyReader.close(),
+      this.historyWriter.close(1000),
+      this.historyReader.close(1000),
     ]);
   }
 }
 
-function serveConnection(socket: Socket, owner: EngineOwner, shutdown: () => void): void {
+function serveConnection(
+  socket: Socket,
+  request: (op: string, args: Record<string, unknown>) => Promise<unknown>,
+): void {
   let buffer = '';
   const decoder = new StringDecoder('utf8');
   let started = false;
@@ -223,8 +231,14 @@ function serveConnection(socket: Socket, owner: EngineOwner, shutdown: () => voi
     let payload = `${JSON.stringify(response)}\n`;
     if (Buffer.byteLength(payload) > MAX_RESPONSE_BYTES)
       payload = `${JSON.stringify({ id: (response as { id?: unknown }).id, ok: false, error: { code: 'RESPONSE_TOO_LARGE', message: 'Response exceeds 2 MiB. Narrow your query.' } })}\n`;
+    socket.setTimeout(SOCKET_IDLE_MS);
     socket.end(payload);
   };
+  socket.on('timeout', () => socket.destroy());
+  socket.setTimeout(SOCKET_IDLE_MS);
+  socket.on('close', () => {
+    ended = true;
+  });
   socket.on('error', () => {
     ended = true;
     socket.destroy();
@@ -244,25 +258,24 @@ function serveConnection(socket: Socket, owner: EngineOwner, shutdown: () => voi
     const newline = buffer.indexOf('\n');
     if (newline < 0) return;
     started = true;
-    let id: unknown = null;
-    let op = '';
+    socket.setTimeout(0);
     void (async () => {
+      let id: unknown = null;
       try {
-        const request = asObject(JSON.parse(buffer.slice(0, newline)));
-        id = request['id'];
-        if (typeof id !== 'string' || typeof request['op'] !== 'string')
+        const envelope = asObject(JSON.parse(buffer.slice(0, newline)));
+        buffer = '';
+        id = envelope['id'];
+        const op = envelope['op'];
+        if (typeof id !== 'string' || typeof op !== 'string')
           throw new Error('Malformed request envelope.');
-        op = request['op'];
-        const args = asObject(request['args'] ?? {});
-        const result = await owner.request(op, args);
+        const result = await request(op, asObject(envelope['args'] ?? {}));
         respond({ id, ok: true, result });
-        if (op === 'shutdown') shutdown();
       } catch (error) {
         respond({
           id,
           ok: false,
           error: {
-            code: (error as { code?: string }).code ?? 'DAEMON_ERROR',
+            code: errorCode(error) ?? 'DAEMON_ERROR',
             message: errorText(error),
           },
         });
@@ -274,47 +287,75 @@ function serveConnection(socket: Socket, owner: EngineOwner, shutdown: () => voi
 export async function runDaemon(indexArg: string): Promise<void> {
   process.umask(0o077);
   if (process.platform === 'win32') throw new Error('pi-chronicles requires macOS or Linux.');
-  const indexDir = expandPath(indexArg);
+  const indexDir = normalizeIndexDir(indexArg);
   await privateDirectory(indexDir);
   const socketPath = daemonSocket(indexDir);
   await privateDirectory(dirname(socketPath));
-  const release = await acquireOwner(indexDir);
+  const lease = acquireOwner(join(indexDir, OWNER_LOCK_FILE));
+  const lifetime = new AbortController();
+  const sockets = new Set<Socket>();
+  const stopRequests = new Set<Socket>();
   let server: Server | undefined;
   let owner: EngineOwner | undefined;
-  let stopping = false;
-  const cleanup = async (): Promise<void> => {
-    if (stopping) return;
-    stopping = true;
-    if (server) await new Promise<void>((resolveClose) => server!.close(() => resolveClose()));
-    await owner?.close();
-    await unlink(socketPath).catch((e: NodeJS.ErrnoException) => {
-      if (e.code !== 'ENOENT') throw e;
-    });
-    await release();
+  let closing: Promise<void> | undefined;
+  const closeOtherSockets = (): void => {
+    for (const socket of sockets) if (!stopRequests.has(socket)) socket.destroy();
   };
+  const cleanup = (): Promise<void> =>
+    (closing ??= (async () => {
+      // If a native close or filesystem read refuses to finish, let the OS
+      // release ownership on exit. Never send a successful stop in that case.
+      const deadline = setTimeout(() => shutdownFailed('deadline exceeded'), SHUTDOWN_TIMEOUT_MS);
+      try {
+        lifetime.abort(new Error('Chronicles daemon is shutting down.'));
+        closeOtherSockets();
+        await owner?.close();
+        // Node unlinks its own listening socket when closed. Keep the owner
+        // lock until that is done; no socket cleanup follows the handoff.
+        server?.close();
+        closeOtherSockets();
+        lease.close();
+      } catch (error) {
+        shutdownFailed(error);
+      } finally {
+        clearTimeout(deadline);
+        process.off('SIGTERM', terminate);
+        process.off('SIGINT', terminate);
+      }
+    })());
   const terminate = (): void => {
-    void cleanup().then(() => {
-      process.exitCode = 0;
-    });
+    void cleanup();
+  };
+  const shutdownFailed = (error: unknown): never => {
+    console.error(`pi-chronicles daemon shutdown failed: ${errorText(error)}`);
+    process.exit(1);
   };
   try {
-    // Safe only after acquiring exclusive ownership. Any existing socket here
-    // belongs to the previous crashed process, not another live server.
-    if (existsSync(socketPath)) await unlink(socketPath);
-    owner = new EngineOwner(indexDir);
-    await owner.ready();
+    await removeStaleSocket(socketPath);
     await unlink(join(indexDir, 'daemon-error.log')).catch(() => undefined);
-    server = createServer((socket) => serveConnection(socket, owner!, terminate));
-    await new Promise<void>((resolveListen, rejectListen) => {
-      server!.once('error', rejectListen);
-      server!.listen(socketPath, () => {
-        server!.off('error', rejectListen);
-        resolveListen();
+    const engine = new EngineOwner(indexDir);
+    owner = engine;
+    const listener = createServer((socket) => {
+      sockets.add(socket);
+      socket.once('close', () => {
+        sockets.delete(socket);
+        stopRequests.delete(socket);
+      });
+      serveConnection(socket, async (op, args) => {
+        if (op === 'shutdown') {
+          stopRequests.add(socket);
+          await cleanup();
+          return { stopped: true, pid: process.pid };
+        }
+        lifetime.signal.throwIfAborted();
+        return engine.request(op, args, lifetime.signal);
       });
     });
-    await chmod(socketPath, 0o600);
-    process.once('SIGTERM', terminate);
-    process.once('SIGINT', terminate);
+    server = listener;
+    await listen(listener, socketPath);
+    chmodSync(socketPath, 0o600);
+    process.on('SIGTERM', terminate);
+    process.on('SIGINT', terminate);
   } catch (error) {
     await cleanup();
     throw error;

@@ -18,7 +18,8 @@ the two search engines are never compared.
 
 ## Install in pi-userland
 
-This is a private workspace package. From the monorepo root:
+Installing the monorepo root in Pi does not load Chronicles. Build and explicitly
+install this private workspace package from the monorepo root:
 
 ```sh
 pnpm install
@@ -36,7 +37,7 @@ This private package is **not published to npm**.
 `/chronicles status` shows the history index and memory bundle setup. The shared
 daemon starts lazily on the first history or memory request, remains running after
 Pi exits, and can be stopped with `pi-chronicles daemon stop`. The first
-session creates editable guidance and a starter personal OKF bundle. Existing
+session creates editable guidance and a starter personal OKF bundle. Eligible
 session logs are indexed in the background without requiring any saved memories.
 
 ## Agent tools
@@ -59,36 +60,43 @@ Result layout:
 knowledge.hits[]                        # curated OKF documents
   linkedHistory[]                       # explicit sources in that document
     references[]                        # exact sourceId + entryId + read args
+    referencesOmitted                   # references trimmed to fit this response
     matchedQuery                        # was this session ALSO found by search?
     matchingEntries[]                   # excerpts when it was independently found
 history.sessions[]                      # independently matching, unlinked sessions
   matchingEntries[]                     # up to 3 ranked original entries + read args
 history.totalMatches                    # total *record* matches, NOT session count
 history.scannedMatches                  # record matches examined to group sessions
-history.scanTruncated / nextOffset      # bounded search window; continue if useful
+history.scanTruncated                   # not all ranked records were scanned
+history.nextOffset                      # first rank to revisit, if reachable
 ```
 
-A single session is displayed in one place: under the first memory that cites
-it, or in `history.sessions` if no returned memory cites it. If another memory
-also cites the same session, its link has a `shownUnder` pointer to the first
-memory instead of repeating the excerpts. The matching historical session is
+Within one response, matching history appears under the first memory that
+shows its matching entries, or in `history.sessions` if that expansion is not
+shown. A second memory citing the same session can use `shownUnder` instead
+of repeating the excerpts. The matching historical session is
 not automatically proof that any particular cited entry supports a claim:
 `references[].resolution` distinguishes `matched`, `verified`, `missing`,
 `unchecked`, and `unavailable`.
 
 The Rust backend still searches records individually. The extension pages over
 up to 250 record matches per request to find distinct sessions, then groups
-locally. If the window is insufficient, `scanTruncated` makes that explicit; `nextOffset` is provided while
-backend record-offset pagination remains available. `historyOffset` always means **record** offset, not session offset.
+locally. Pass `history.nextOffset` as `historyOffset` with the same query,
+source and filters, even when `scanTruncated` is false: the 32 KiB JSON limit
+can omit groups after a complete scan. Offsets count **records**, not sessions,
+and can reach rank 1049. Pages may repeat a session if its matches interleave
+with omitted groups or the index changes between requests.
 
-The response includes `partial` if a backend fails or source files were skipped;
-failures are not silently treated as zero matches. An unavailable or unverified
-history reference still includes the exact `memory_read` arguments.
+`partial` lists backend or source problems; cancellation rejects the search
+rather than returning partial success. Each note contributes at most 64 distinct
+valid history citations. Further valid citations produce a knowledge warning;
+`referencesOmitted` instead counts link references trimmed to fit the response.
+An unavailable or unverified history reference still includes its exact
+`memory_read` arguments when the IDs can be represented safely.
 
 #### Linking a memory to its original history
 
-Use the `resource` string returned on a historical search entry (or construct
-it from that entry's exact `sourceId` and `entryId`). In the complete OKF
+Use the `resource` returned on a historical search entry in the complete OKF
 Markdown written with `memory_write`:
 
 ```yaml
@@ -103,8 +111,9 @@ sources:
 ```
 
 Replace the angle-bracket placeholders with the **sourceId and entryId from the
-same indexed entry**. URL-encode reserved characters; search results provide
-canonical `resource` values to copy. Links in ordinary prose or matching text
+same indexed entry**. Copy the `resource` from search when present. A historical
+ID that cannot be represented as a citation URI may still have structured
+`memory_read` arguments. Links in ordinary prose or matching text
 are **not** inferred as provenance. Unrelated valid OKF `sources` remain as-is.
 The native history index uses file-level `sourceId`, not the potentially repeated
 `sessionId` label. The history record remains immutable; curated notes can be
@@ -133,8 +142,11 @@ only with `source: "history"` for filtered browsing.
 {"source":"history","sourceId":"<sourceId>","entryId":"<entryId>","before":10,"after":10}
 ```
 
-Knowledge reads are bounded by lines with `nextStartLine`; paths must belong to a
-registered bundle and cannot traverse symlinks. The original exact history read
+For the next knowledge page, use `nextStartLine` as `startLine` and
+`nextColumnOffset` as `columnOffset` with the same bundle and path. Stop when
+both cursors are `null`. Concatenating the page contents reproduces the unchanged
+file, including line endings. Paths must belong to a registered bundle and cannot
+traverse symlinks. The original exact history read
 remains unchanged: original JSONL bytes, optional `ancestors` metadata, and
 `rawOffset`/`rawLimit` pagination (maximum 64 KiB per page).
 
@@ -163,16 +175,17 @@ Those are illustrative shortened IDs. Follow a branch by calling `memory_read`
 with its `sourceId` and `entryId`, optionally including another before/after
 window. `context.previous` and `context.next` point to the first/last returned
 records for pagination (the boundary record repeats when paging); `hasMoreBefore`
-and `hasMoreAfter` signal continuations on the selected source path. Separate-session
+and `hasMoreAfter` signal continuations on the selected source path. A null
+`hasMoreAfter` means bounded discovery could not confirm an end. Separate-session
 forks are displayed as branches even when `hasMoreAfter` is false. No
 summarization or LLM-based branch routing is involved.
 
-Navigation is computed from the **indexed JSON**, so it still works if the
-original `.jsonl` files are no longer present. A `forked-session` reference
-requires the child file's recorded `parentSession` to match the parent source
-path **and** a newly created child entry not already copied from the parent.
-A bare matching `entryId` in two sessions is not treated as a fork. A fork
-without any new entries has no navigable child to expose.
+Navigation uses archived records, not the original JSONL files. A
+`forked-session` reference requires a verified parent identity and a newly
+created child entry, not a matching ID copied from the parent. Archived
+`parentSourceId` takes precedence over paths and survives directory removal.
+Older headers without that ID need an exact or unambiguous equivalent archived
+`parentSession` path. A symlink's current target does not prove its old target.
 
 To keep context reasonable, the combined read includes up to 1,200 bytes of
 original JSON per surrounding entry, with `nextRawOffset` on truncated records.
@@ -193,7 +206,8 @@ and a writable registered folder. Deletes are explicit. Writes are atomic;
 path/symlink/ownership checks prevent crossing bundles. Ordinary Pi `write` and
 `edit` calls to searchable memory notes are blocked and directed to `memory_write`;
 read-only bundle guards are also enforced. Arbitrary shell commands are not an
-OS sandbox and cannot be blocked reliably by the extension.
+OS sandbox and cannot be blocked reliably by the extension. An `indexWarning`
+means the file change succeeded but daemon reconciliation is incomplete or pending.
 
 The assistant decides what is worth saving using an editable guidance document.
 It should reconcile with existing notes, distinguish ideas from accepted decisions
@@ -224,6 +238,9 @@ of topic/project bundles, and one-level groups for searching. `index.md` and
 `log.md` are excluded from the search index. The source Markdown is canonical.
 The index is disposable and rebuilt from the files when necessary. The default
 `defaults/guidance.md` is copied only when absent; edits are not overwritten.
+On Unix, new default personal directories use `0700` and new guidance,
+navigation, and note files use `0600`, subject to umask. Existing modes are not
+changed; replacing a note preserves its mode.
 
 ## Settings
 
@@ -253,8 +270,10 @@ global component settings. A trusted project's root `enabled: false` always
 turns both off. A global root `enabled: false` keeps history off, but a trusted
 project can still enable memory explicitly with `memory.enabled: true`.
 
-The old `disabled` keys are rejected. Replace each with `enabled` and
+Malformed or unreadable settings pause capture instead of enabling history by
+default. The old `disabled` keys are rejected. Replace each with `enabled` and
 invert its value (for example, `"disabled": true` becomes `"enabled": false`).
+Settings are not rewritten automatically.
 
 Memory also accepts `guidanceFile`, `readOnly`, per-folder `readOnly`, and
 bundle value `false` (to unregister). Trusted project bundle entries override
@@ -281,9 +300,11 @@ The API and its single-writer ownership semantics are documented in the
 [upstream shared-index guide](https://github.com/robhowley/okf-search/blob/main/packages/okf-search-native/README.md#one-shared-index-many-readers).
 
 The daemon owns the only OKF persistent writer for each active bundle selection.
-It **retains each writer handle** across requests, rather than acquiring a writer
-lock on every search. It also keeps an mmap reader open per selection. On search
-or `memory_write`, it reads configured source Markdown, validates indexability,
+It retains a writer and mmap reader per selection, up to eight live selections.
+It closes the least recently used handles before opening another, without
+removing the persisted index. Search and reconciliation queue before reading
+source Markdown so an older scan cannot publish after a newer one. On search
+or a changed `memory_write`, it reads source Markdown, validates indexability,
 compares content fingerprints against the published inventory, applies changed
 upserts/removals as one batch and refreshes the reader. Other processes can
 independently mmap the committed index using the upstream API, but Pi's unified
@@ -310,13 +331,14 @@ mmap interfaces.
 The extension passes file paths to Rust. Rust reads the authoritative persisted
 records; it does not reconstruct them from streaming events.
 
-- At session startup, backfill the normal session directory and the current
-  session's directory.
+- When a session first has a persisted file, backfill the normal session
+  directory and the current session's directory.
 - Watch the current session's parent directory, with a 350 ms debounce and a
   five-second reconciliation fallback.
 - Reconcile configured session roots once a minute to discover other sessions.
 - Use lifecycle events as additional indexing hints. Final shutdown attempts a
-  bounded flush; any unfinished work is replayed from logs next time.
+  bounded flush only while history is allowed. Unfinished eligible work can be
+  replayed from logs next time.
 
 Pi calls `message_end` before persistence and extensions can still replace that
 message. File observation also captures direct bash, labels, context edits, and
@@ -324,11 +346,27 @@ arbitrary extension writes outside a model turn. New session files can be
 absent until their first message; this is normal. `--no-session` creates no log
 to capture.
 
-Backfill and incremental sync are queued to the **one shared history writer**
-inside the daemon. A separate *read-only* Rust/Tantivy helper serves historical
-search and reads while backfills run. The daemon coalesces repeated 60-second
-scans from different Pi sessions; original backend checkpoints still ensure
-idempotency. Pi sessions do not spawn or own native writer processes.
+A live file from the current project uses Pi's current trust decision. Bulk
+backfill and live files recorded under a different project cannot establish
+historical trust. For those sources, global history, the initiating project and
+the recorded source project's settings must all allow capture. An untrusted
+project cannot opt other sessions in; its opt-out can prevent bulk work.
+Missing, relative or inaccessible recorded project directories and unreadable
+or incomplete headers do not authorize writes. Headers beyond the 1 MiB policy
+probe are deferred.
+
+Capture checks current policy before queued work and before writing. Guarded
+scans and syncs check policy even for unchanged logs. Turning history off
+suspends local observation; a later valid hint, start or tool call
+can resume it. Opt-out does not remove previously archived records, and opting
+in again can backfill then-eligible logs. Settings edits are not atomic with
+an index commit.
+
+Backfill and live sync use **one shared history writer**. Guarded scans from
+different Pi clients are separate requests so each rechecks live settings.
+A separate read-only helper can search committed history during backfill.
+Search reports a partial warning if current reconciliation is pending or a
+backfill failed; it does not wait indefinitely behind the writer.
 
 ## Writer daemon lifecycle
 
@@ -350,14 +388,21 @@ daemon** rather than creating another writer. The Rust helper can still be run
 directly for debugging; its OS-held writer locks remain intact. After a crash,
 the next Pi request starts a new daemon; the existing Tantivy archive
 and OKF bundles stay on disk, and new requests reconcile from their durable
-sources. A private owner lease and filesystem permissions guard startup. The
-socket lives in the user's private temp subdirectory; no external network port
-is opened.
+sources. Startup holds an OS-backed SQLite writer lock on
+`.daemon-owner.sqlite`. Process exit releases the lock; stored PIDs do not
+establish ownership. Do not remove or replace that file while the daemon is
+running. Index paths are resolved before choosing the private socket. No
+external network port is opened. Closing a Pi client cancels its local requests
+without stopping the daemon or retracting work it already accepted.
+
+The history helper opens the archive only when needed. A broken history archive
+does not prevent curated knowledge operations.
 
 Because the daemon persists across Pi lifetimes, stop it explicitly before
 upgrading the package or changing the daemon/runtime code. The next request
-will start the new version. `pi-chronicles daemon stop` also releases the
-retained native OKF writer leases.
+will start the new version. Older builds do not participate in the new owner
+lock. `pi-chronicles daemon stop` acknowledges only after releasing the native
+helpers, OKF writer leases, listener and owner lock.
 
 ## Storage and coordination
 
@@ -366,8 +411,8 @@ Default index directory: **`~/.pi/chronicles`**.
 | Mechanism | Behavior |
 | --- | --- |
 | Reader | One shared read-only Rust helper (Tantivy `MmapDirectory`) plus mmap-backed OKF readers in the daemon; explicit refresh after commits |
-| Writer | One background Node daemon owns all mutations: one warm Rust historical writer subprocess and persistent OKF writer handles |
-| Writer memory | Rust history still uses one indexing thread/16 MB Tantivy arena per transaction; OKF writer handles stay open |
+| Writer | One background Node daemon owns mutations: an on-demand Rust history writer and persistent OKF writer handles |
+| Writer memory | Rust uses one indexing thread/16 MB Tantivy arena per transaction; the daemon keeps up to eight OKF reader/writer pairs open |
 | Checkpoint | Stored in the same Tantivy commit as the associated records |
 | Duplicate work | Source path identity and committed byte offset make replay idempotent |
 | Crash | Dead daemon detected at next request; a single replacement reopens indexes, reconciles original logs/Markdown and resumes idempotently |
@@ -391,9 +436,8 @@ append fast path until that full verification.
 The original historical Rust backend retains transaction-level OS locks as a
 defensive fallback for direct/manual native access, but ordinary Pi sessions do
 not contend for them: only the daemon issues mutation requests. Its startup
-lease prevents multiple daemons for one index, and stale ownership is recovered
-only after the previous PID is gone. Source errors leave previous committed
-checkpoints intact.
+lock prevents multiple daemons for one index and is released by the OS when
+the owner dies. Source errors leave previous committed checkpoints intact.
 
 Directories/files are private to the current user on Unix. The archive contains
 the same sensitive content as the recorded logs, including embedded payloads.
@@ -437,9 +481,10 @@ documentation links.
 ## Maintenance and development
 
 `/chronicles [status|sync|init|refresh|help]` is the one command namespace.
-`sync` forces the original history scanner to reconcile; `refresh` immediately
-reconciles curated Markdown through the daemon; `init` restores missing default
-guidance and personal navigation without overwriting edits.
+`sync` forces history reconciliation under current policy. It reports exclusions
+separately and warns when sources remain pending or roots are missing. `refresh`
+reconciles curated Markdown through the daemon and warns if incomplete. `init`
+restores missing default guidance and personal navigation without overwriting edits.
 
 `PI_CHRONICLES_DIR` changes the history/index root, `PI_CHRONICLES_BIN` points
 to an explicit native history executable, `PI_CHRONICLES_SESSION_ROOTS` adds

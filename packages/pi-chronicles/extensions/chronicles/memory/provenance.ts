@@ -15,16 +15,22 @@ const RESOURCE_PREFIX = 'pi-chronicles://entry/';
 const MAX_CITATIONS = 64;
 
 export function historyResource(sourceId: string, entryId: string): string {
-  if (!validId(sourceId) || !validId(entryId)) {
+  const resource = tryHistoryResource(sourceId, entryId);
+  if (!resource) {
     throw new Error(
       'History citations require nonempty sourceId and entryId without path separators.',
     );
   }
+  return resource;
+}
+
+export function tryHistoryResource(sourceId: string, entryId: string): string | undefined {
+  if (!validId(sourceId) || !validId(entryId)) return undefined;
   return `${RESOURCE_PREFIX}${encodeURIComponent(sourceId)}/${encodeURIComponent(entryId)}`;
 }
 
 function validId(id: string): boolean {
-  return id.length > 0 && id.length <= 256 && !/[\\/\p{Cc}\u2028\u2029]/u.test(id);
+  return id.length > 0 && id.length <= 256 && !/[\\/\p{Cc}\p{Cs}\u2028\u2029]/u.test(id);
 }
 
 export function parseHistoryResource(
@@ -55,20 +61,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  *
  * Other valid OKF source URLs/paths are ignored by this history adapter.
  */
-export function historyCitations(markdown: string): HistoryCitation[] {
+export function inspectHistoryCitations(markdown: string): {
+  citations: HistoryCitation[];
+  truncated: boolean;
+} {
+  const citations: HistoryCitation[] = [];
   const normalized = markdown.replace(/^\uFEFF/u, '');
   const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/u.exec(
     normalized,
   );
-  if (!frontmatter) return [];
+  if (!frontmatter) return { citations, truncated: false };
   const document = parseDocument(frontmatter[1]!, { uniqueKeys: true });
   if (document.errors.length) {
     throw new Error(`Cannot inspect OKF sources: ${document.errors[0]!.message}`);
   }
   const metadata: unknown = document.toJS({ maxAliasCount: 20 });
-  if (!isRecord(metadata) || !Array.isArray(metadata['sources'])) return [];
+  if (!isRecord(metadata) || !Array.isArray(metadata['sources']))
+    return { citations, truncated: false };
   const unique = new Set<string>();
-  const result: HistoryCitation[] = [];
   for (const candidate of metadata['sources']) {
     if (!isRecord(candidate) || typeof candidate['resource'] !== 'string') continue;
     const resource = candidate['resource'];
@@ -76,16 +86,20 @@ export function historyCitations(markdown: string): HistoryCitation[] {
     if (!locator) continue;
     const key = `${locator.sourceId}\0${locator.entryId}`;
     if (unique.has(key)) continue;
+    if (citations.length === MAX_CITATIONS) return { citations, truncated: true };
     unique.add(key);
     const id = candidate['id'];
     const title = candidate['title'];
-    result.push({
+    citations.push({
       ...locator,
       resource,
       ...(typeof id === 'string' && id.length <= 200 ? { id } : {}),
       ...(typeof title === 'string' && title.length <= 240 ? { title } : {}),
     });
-    if (result.length === MAX_CITATIONS) break;
   }
-  return result;
+  return { citations, truncated: false };
+}
+
+export function historyCitations(markdown: string): HistoryCitation[] {
+  return inspectHistoryCitations(markdown).citations;
 }

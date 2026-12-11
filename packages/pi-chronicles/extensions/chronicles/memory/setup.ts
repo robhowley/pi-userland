@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
-import { access, copyFile, mkdir, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import type { MemoryConfig } from './config.js';
+import { isDefaultPersonalBundle, type MemoryConfig } from './config.js';
 
 const STARTER_GUIDANCE = new URL('../../../defaults/guidance.md', import.meta.url);
 const PERSONAL_INDEX = [
@@ -16,9 +16,12 @@ const PERSONAL_INDEX = [
 export async function ensureMemorySetup(config: MemoryConfig): Promise<void> {
   if (!config.enabled) return;
   if (config.guidanceFile === config.defaultGuidanceFile) {
-    await mkdir(dirname(config.defaultGuidanceFile), { recursive: true });
+    await mkdir(dirname(config.defaultGuidanceFile), { recursive: true, mode: 0o700 });
     try {
-      await copyFile(STARTER_GUIDANCE, config.defaultGuidanceFile, constants.COPYFILE_EXCL);
+      await writeFile(config.defaultGuidanceFile, await readFile(STARTER_GUIDANCE), {
+        flag: 'wx',
+        mode: 0o600,
+      });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
@@ -33,14 +36,11 @@ export async function ensureMemorySetup(config: MemoryConfig): Promise<void> {
     );
   }
 
-  const personalPath = join(dirname(config.defaultGuidanceFile), 'personal');
-  const personal = config.bundles.find(
-    (bundle) => bundle.name === 'personal' && bundle.path === personalPath,
-  );
+  const personal = config.bundles.find((bundle) => isDefaultPersonalBundle(config, bundle));
   if (!personal || config.readOnly || personal.readOnly) return;
-  await mkdir(personal.path, { recursive: true });
+  await mkdir(personal.path, { recursive: true, mode: 0o700 });
   try {
-    await writeFile(join(personal.path, 'index.md'), PERSONAL_INDEX, { flag: 'wx' });
+    await writeFile(join(personal.path, 'index.md'), PERSONAL_INDEX, { flag: 'wx', mode: 0o600 });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }

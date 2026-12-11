@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OkfDiagnostic } from 'okf-search-native';
-import type { MemoryConfig } from './config.js';
+import { isDefaultPersonalBundle, type MemoryConfig } from './config.js';
 import { isSearchableMemoryPath, MAX_DOCUMENT_BYTES } from './limits.js';
 
 export interface MemoryWriteArgs {
@@ -220,28 +220,31 @@ export async function writeMemory(
   }
 
   const parent = dirname(file);
+  const personal = isDefaultPersonalBundle(config, bundle);
   let firstCreated: string | undefined;
   let temporary: string | undefined;
   let handle: FileHandle | undefined;
   let published = false;
   try {
     signal?.throwIfAborted();
-    firstCreated = await mkdir(parent, { recursive: true });
-    await checkTarget(root, parts, signal);
+    firstCreated = await mkdir(parent, { recursive: true, ...(personal ? { mode: 0o700 } : {}) });
+    const current = await checkTarget(root, parts, signal);
     const candidate = join(parent, `.okf-memory-${randomUUID()}.tmp`);
     handle = await open(
       candidate,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL,
-      existing ? existing.mode & 0o777 : 0o666,
+      current || personal ? 0o600 : 0o666,
     );
     temporary = candidate; // Cleanup owns the path only after the exclusive create succeeds.
     signal?.throwIfAborted();
     await handle.writeFile(bytes!);
-    if (existing) await handle.chmod(existing.mode & 0o777);
+    if (current) await handle.chmod(current.mode & 0o7777);
     await handle.sync();
     await handle.close();
     handle = undefined;
-    await checkTarget(root, parts, signal);
+    const latest = await checkTarget(root, parts, signal);
+    if (latest?.mode !== current?.mode)
+      throw new Error('Memory target or its permissions changed during save. Retry the write.');
     signal?.throwIfAborted();
     await rename(temporary, file);
     // Once publication succeeds, report success even if cancellation arrives concurrently.

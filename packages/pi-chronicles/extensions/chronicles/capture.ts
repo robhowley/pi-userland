@@ -1,6 +1,7 @@
 import { watch, type FSWatcher } from 'node:fs';
 import { dirname, basename, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
+import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { expandPath, type RpcClient } from './native.js';
 import { DaemonClient } from './daemon-client.js';
 
@@ -10,12 +11,12 @@ export interface RuntimeOptions {
   binary?: string;
   clientFactory?: () => RpcClient;
   onError?: (message: string) => void;
+  /** Pi supplies a fresh policy before every write. Standalone fixture/manual clients have no Pi context. */
+  historyPolicy?: () => { agentDir: string; cwd: string; projectTrusted: boolean };
 }
 
 export function runtimeOptions(): RuntimeOptions {
-  const agentDir = expandPath(
-    process.env['PI_CODING_AGENT_DIR'] || join(homedir(), '.pi', 'agent'),
-  );
+  const agentDir = expandPath(getAgentDir());
   const roots = [
     join(agentDir, 'sessions'),
     ...(process.env['PI_CHRONICLES_SESSION_ROOTS'] ?? '').split(delimiter).filter(Boolean),
@@ -26,6 +27,25 @@ export function runtimeOptions(): RuntimeOptions {
   };
 }
 
+interface SourceReport {
+  status?: string;
+  sourcePath?: string;
+  error?: string;
+  reason?: string;
+  pendingBytes?: number;
+}
+interface ScanReport {
+  errors?: number;
+  deferred?: number;
+  missingRoots?: string[];
+  sources?: SourceReport[];
+  busy?: boolean;
+  scanned?: number;
+  added?: number;
+  excluded?: number;
+}
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
 /** Observes persisted files, never copies pre-persistence extension events. */
 export class ChroniclesRuntime {
   private readonly options: RuntimeOptions;
@@ -35,16 +55,17 @@ export class ChroniclesRuntime {
   private debounce: ReturnType<typeof setTimeout> | undefined;
   private poll: ReturnType<typeof setInterval> | undefined;
   private scanTimer: ReturnType<typeof setInterval> | undefined;
-  private syncing: Promise<unknown> | undefined;
-  private scanning: Promise<unknown> | undefined;
+  private syncing: Promise<void> | undefined;
+  private scanning: Promise<ScanReport> | undefined;
   private scanningForced = false;
   private dirty = false;
-  private started = false;
+  private capture = new AbortController();
   private stopping = false;
   private closed = false;
   private stopPromise: Promise<void> | undefined;
   private file: string | undefined;
-  private lastError: string | undefined;
+  private syncIssue: string | undefined;
+  private scanIssue: string | undefined;
 
   constructor(options: RuntimeOptions) {
     this.options = options;
@@ -60,38 +81,41 @@ export class ChroniclesRuntime {
     );
   }
 
+  private policy() {
+    try {
+      return this.options.historyPolicy?.();
+    } catch (error) {
+      this.suspend();
+      throw error;
+    }
+  }
+
   start(sessionFile?: string): void {
     if (this.stopping) return;
-    this.setFile(sessionFile);
-    if (this.started) return;
-    this.started = true;
-    // --no-session deliberately supplies no file. Do not start a capture process for it.
-    if (!this.file) return;
+    if (!sessionFile) {
+      if (this.file) this.suspend();
+      return;
+    }
+    const file = expandPath(sessionFile);
+    if (file === this.file && this.poll) return;
+    if (this.file) this.suspend();
+    this.file = file;
+    this.ensureWatcher();
     this.schedule();
-    void this.scan().catch((error: unknown) => this.report(error));
     this.poll = setInterval(() => {
       this.ensureWatcher();
       this.schedule();
     }, 5000);
     this.poll.unref();
     this.scanTimer = setInterval(() => {
-      void this.scan().catch((error: unknown) => this.report(error));
+      void this.scan().catch(() => undefined);
     }, 60_000);
     this.scanTimer.unref();
-  }
-
-  private setFile(sessionFile?: string): void {
-    const file = sessionFile ? expandPath(sessionFile) : undefined;
-    if (file === this.file) return;
-    this.watcher?.close();
-    this.watcher = undefined;
-    this.file = file;
-    this.ensureWatcher();
+    void this.scan().catch(() => undefined);
   }
 
   private ensureWatcher(): void {
     if (this.watcher || !this.file || this.stopping) return;
-    // Watching the parent also sees initial file creation and atomic replacements.
     try {
       const expected = basename(this.file);
       this.watcher = watch(dirname(this.file), { persistent: false }, (_event, name) => {
@@ -108,96 +132,154 @@ export class ChroniclesRuntime {
 
   schedule(sessionFile?: string): void {
     if (this.stopping) return;
-    if (sessionFile !== undefined) this.setFile(sessionFile);
+    if (sessionFile !== undefined) this.start(sessionFile);
     if (!this.file || this.debounce) return;
-    // message_end runs before Pi saves the final (possibly replaced) message.
     this.debounce = setTimeout(() => {
       this.debounce = undefined;
-      void this.flush().catch((error: unknown) => this.report(error));
+      void this.syncCurrent().catch(() => undefined);
     }, 350);
     this.debounce.unref();
   }
 
-  flush(signal?: AbortSignal): Promise<unknown> {
+  private async syncCurrent(signal?: AbortSignal): Promise<void> {
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = undefined;
-    if (!this.file) return Promise.resolve(undefined);
+    if (!this.file) return;
+    const generation = this.capture.signal;
+    // Check even when a writer is busy: revoke queued work on an idle poll, not just on Pi events.
+    const policy = this.policy();
     this.dirty = true;
-    if (this.syncing)
-      return this.syncing.then((result) => (this.dirty ? this.flush(signal) : result));
-    this.syncing = (async () => {
-      let result: unknown;
-      while (this.dirty) {
+    if (this.syncing) return this.syncing;
+    const work = async () => {
+      let historyPolicy = policy;
+      while (this.dirty && !generation.aborted && this.file) {
         this.dirty = false;
-        result = await this.request('sync', { paths: [this.file] }, signal);
-        const sources = (
-          result as
-            | {
-                sources?: {
-                  status?: string;
-                  sourcePath?: string;
-                  error?: string;
-                  diagnostics?: unknown;
-                }[];
-              }
-            | undefined
-        )?.sources;
-        const failed = sources?.find((source) => source.status === 'error');
-        if (failed)
+        const result = (await this.request(
+          'sync',
+          { paths: [this.file], ...(historyPolicy ? { historyPolicy } : {}) },
+          signal ? AbortSignal.any([signal, generation]) : generation,
+        )) as { sources?: SourceReport[] };
+        if (generation.aborted) return;
+        const source = result.sources?.[0];
+        if (source?.status === 'error')
           throw new Error(
-            `Cannot index ${failed.sourcePath ?? 'current session'}: ${failed.error ?? JSON.stringify(failed.diagnostics ?? 'native sync failed')}`,
+            `Cannot index ${source.sourcePath ?? 'current session'}: ${source.error ?? 'native sync failed'}`,
           );
-        this.lastError = undefined;
+        this.syncIssue =
+          source?.status === 'unchanged' || source?.status === 'indexed'
+            ? source.pendingBytes
+              ? 'Current session has an incomplete trailing record.'
+              : undefined
+            : `Current session sync incomplete: ${source?.status ?? 'unknown status'}${source?.reason ? ` (${source.reason})` : ''}.`;
+        if (this.dirty) historyPolicy = this.policy();
       }
-      return result;
-    })().finally(() => {
-      this.syncing = undefined;
-    });
+    };
+    this.syncing = work()
+      .catch((error: unknown) => {
+        if (!generation.aborted) this.issue('sync', message(error));
+        throw error;
+      })
+      .finally(() => {
+        if (!generation.aborted) this.syncing = undefined;
+      });
     return this.syncing;
   }
 
-  scan(force = false): Promise<unknown> {
-    if (this.stopping) return Promise.resolve(undefined);
+  /** A shared writer can be busy in another Pi process. Never make retrieval wait for a backfill. */
+  async flush(signal?: AbortSignal, mode?: 'search'): Promise<string[]> {
+    const issues: string[] = [];
+    if (mode === 'search' && !this.file && !this.scanning) {
+      issues.push(
+        'No persisted session file; searching the archive without automatic reconciliation.',
+      );
+    } else if (mode === 'search' && this.scanning) {
+      issues.push(
+        'History backfill is running; searching committed records without a current-session flush.',
+      );
+    } else if (mode === 'search') {
+      const generation = this.capture.signal;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const current = await Promise.race([
+          this.syncCurrent(signal).then(() => true),
+          new Promise<false>((done) => {
+            timer = setTimeout(() => done(false), 100);
+          }),
+        ]);
+        if (!current)
+          issues.push('Current session sync is still running; searching committed records.');
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (generation.aborted) throw error;
+        if (!this.syncIssue) issues.push(`Current session sync failed: ${message(error)}`);
+      } finally {
+        clearTimeout(timer);
+      }
+    } else await this.syncCurrent(signal);
+    if (this.syncIssue) issues.push(this.syncIssue);
+    if (mode === 'search' && this.scanIssue) issues.push(this.scanIssue);
+    return issues;
+  }
+
+  scan(force = false): Promise<ScanReport> {
+    if (this.stopping) return Promise.reject(new Error('Chronicles session has shut down.'));
+    let policy;
+    try {
+      policy = this.policy();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const generation = this.capture.signal;
     if (this.scanning) {
       if (!force || this.scanningForced) return this.scanning;
       return this.scanning
-        .catch((error: unknown) => this.report(error))
-        .then(() => this.scan(true));
+        .catch(() => undefined)
+        .then(() => {
+          generation.throwIfAborted();
+          return this.scan(true);
+        });
     }
     const scanner = this.createClient();
     this.scanner = scanner;
-    // A scanner IPC client sends work to the one shared writer daemon.
-    // The daemon coalesces redundant backfills from multiple Pi sessions.
     const roots = [
       ...new Set([...this.options.sessionRoots, ...(this.file ? [dirname(this.file)] : [])]),
     ];
     this.scanningForced = force;
     this.scanning = scanner
-      .request('scan', { roots, force })
+      .request(
+        policy ? 'scan_history' : 'scan',
+        { roots, force, ...(policy ? { historyPolicy: policy } : {}) },
+        generation,
+      )
       .then((result) => {
-        const scan = result as
-          | {
-              errors?: unknown;
-              sources?: {
-                status?: string;
-                sourcePath?: string;
-                error?: string;
-                diagnostics?: unknown;
-              }[];
-            }
-          | undefined;
-        const failed = scan?.sources?.filter((source) => source.status === 'error') ?? [];
-        if (failed.length || (typeof scan?.errors === 'number' && scan.errors > 0)) {
+        generation.throwIfAborted();
+        const scan = result as ScanReport;
+        const failed = scan.sources?.find((source) => source.status === 'error');
+        if (failed || scan.errors)
           throw new Error(
-            `Chronicles scan encountered ${typeof scan?.errors === 'number' ? scan.errors : failed.length} source errors${failed[0]?.sourcePath ? `; first: ${failed[0].sourcePath}` : ''}${failed[0]?.error ? ` (${failed[0].error.slice(0, 512)})` : ''}. Run /chronicles sync after fixing source access.`,
+            `Chronicles scan encountered ${scan.errors ?? 1} source errors${failed?.sourcePath ? `; first: ${failed.sourcePath}` : ''}${failed?.error ? ` (${failed.error.slice(0, 512)})` : ''}. Run /chronicles sync after fixing source access.`,
           );
-        }
-        return result;
+        const incomplete = [
+          scan.busy ? 'another scan is running' : '',
+          scan.deferred ? `${scan.deferred} deferred files` : '',
+          scan.missingRoots?.length ? `missing roots: ${scan.missingRoots.join(', ')}` : '',
+        ].filter(Boolean);
+        this.scanIssue = incomplete.length
+          ? `History scan incomplete: ${incomplete.join('; ')}.`
+          : undefined;
+        return scan;
+      })
+      .catch((error: unknown) => {
+        if (!generation.aborted && !this.stopping)
+          this.issue('scan', `History scan failed: ${message(error)}`);
+        throw error;
       })
       .finally(async () => {
         await scanner.close();
-        if (this.scanner === scanner) this.scanner = undefined;
-        this.scanning = undefined;
+        if (this.scanner === scanner && !generation.aborted) {
+          this.scanner = undefined;
+          this.scanning = undefined;
+        }
       });
     return this.scanning;
   }
@@ -208,46 +290,65 @@ export class ChroniclesRuntime {
     return this.main.request(op, args, signal);
   }
 
-  state(): Record<string, unknown> {
+  state() {
     return {
       sourcePath: this.file,
       syncing: !!this.syncing,
       scanning: !!this.scanning,
-      lastError: this.lastError,
+      scanIssue: this.scanIssue,
+      lastError: [this.scanIssue, this.syncIssue].filter(Boolean).join('\n'),
     };
   }
 
-  private report(error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message === this.lastError || this.stopping) return;
-    this.lastError = message;
-    this.options.onError?.(message);
+  private issue(kind: 'sync' | 'scan', issue: string) {
+    if (issue === (kind === 'sync' ? this.syncIssue : this.scanIssue)) return;
+    if (kind === 'sync') this.syncIssue = issue;
+    else this.scanIssue = issue;
+    if (!this.stopping) this.options.onError?.(issue);
+  }
+
+  private clearObservers(): void {
+    clearTimeout(this.debounce);
+    clearInterval(this.poll);
+    clearInterval(this.scanTimer);
+    this.debounce = this.poll = this.scanTimer = undefined;
+    this.watcher?.close();
+    this.watcher = undefined;
+  }
+
+  /** Opt-out is not shutdown: discard pending work, never flush, leave reads/knowledge alone. */
+  suspend(): void {
+    this.clearObservers();
+    this.capture.abort();
+    this.capture = new AbortController();
+    void this.scanner?.close(500);
+    this.scanner = undefined;
+    this.scanning = undefined;
+    this.syncing = undefined;
+    this.file = undefined;
+    this.dirty = false;
+    this.syncIssue = undefined;
   }
 
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopping = true;
-    if (this.debounce) clearTimeout(this.debounce);
-    if (this.poll) clearInterval(this.poll);
-    if (this.scanTimer) clearInterval(this.scanTimer);
-    this.debounce = undefined;
-    this.watcher?.close();
-    this.watcher = undefined;
+    this.clearObservers();
     this.stopPromise = (async () => {
-      // A startup backfill must never hold up session replacement or process exit.
       const scannerClose = this.scanner?.close(500);
       let deadline: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          this.flush().catch(() => undefined),
-          new Promise<void>((resolvePromise) => {
-            deadline = setTimeout(resolvePromise, 2000);
+          this.syncCurrent().catch(() => undefined),
+          new Promise<void>((done) => {
+            deadline = setTimeout(done, 2000);
           }),
         ]);
       } finally {
-        if (deadline) clearTimeout(deadline);
-        await Promise.all([this.main?.close(2000), scannerClose]);
+        clearTimeout(deadline);
         this.closed = true;
+        this.capture.abort();
+        await Promise.all([this.main?.close(2000), scannerClose]);
       }
     })();
     return this.stopPromise;

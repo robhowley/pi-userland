@@ -1,15 +1,33 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { createConnection } from 'node:net';
-import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { StringDecoder } from 'node:string_decoder';
+import { realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
-import type { RpcClient } from './native.js';
+import { createConnection } from 'node:net';
+import { basename, dirname, join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { expandPath, type RpcClient } from './native.js';
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const STARTUP_TIMEOUT_MS = 12_000;
 const TRANSIENT = new Set(['ENOENT', 'ECONNREFUSED', 'EAGAIN', 'EPIPE', 'ECONNRESET']);
+
+/** Resolve aliases even before the daemon has created the index directory. */
+export function normalizeIndexDir(indexDir: string): string {
+  let directory = expandPath(indexDir);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync.native(directory), ...missing);
+    } catch (error) {
+      const parent = dirname(directory);
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === directory) throw error;
+      missing.unshift(basename(directory));
+      directory = parent;
+    }
+  }
+}
 
 export function daemonSocket(indexDir: string): string {
   if (process.platform === 'win32') {
@@ -18,7 +36,10 @@ export function daemonSocket(indexDir: string): string {
   }
   // macOS AF_UNIX paths can be as short as 104 bytes. The index root stays
   // user-private, but a short per-user socket filename avoids path overflow.
-  const indexKey = createHash('sha256').update(resolve(indexDir)).digest('hex').slice(0, 24);
+  const indexKey = createHash('sha256')
+    .update(normalizeIndexDir(indexDir))
+    .digest('hex')
+    .slice(0, 24);
   const userKey = typeof process.getuid === 'function' ? String(process.getuid()) : 'local';
   return join('/tmp', `pi-chronicles-${userKey}`, `${indexKey}.sock`);
 }
@@ -34,11 +55,13 @@ export interface DaemonClientOptions {
 
 /** One short Unix socket connection per request, shared by all Pi processes. */
 export class DaemonClient implements RpcClient {
-  private closed = false;
+  private readonly lifetime = new AbortController();
+  private readonly indexDir: string;
+  private readonly socketPath: string;
   private lastSpawnAt = 0;
-  private readonly options: DaemonClientOptions;
-  constructor(options: DaemonClientOptions) {
-    this.options = options;
+  constructor(private readonly options: DaemonClientOptions) {
+    this.indexDir = normalizeIndexDir(options.indexDir);
+    this.socketPath = daemonSocket(this.indexDir);
   }
 
   private start(): void {
@@ -50,7 +73,7 @@ export class DaemonClient implements RpcClient {
     const entry =
       this.options.daemonScript ??
       fileURLToPath(new URL('../../scripts/daemon.mjs', import.meta.url));
-    const child = spawn(process.execPath, [entry, '--index-dir', this.options.indexDir], {
+    const child = spawn(process.execPath, [entry, '--index-dir', this.indexDir], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
@@ -65,59 +88,75 @@ export class DaemonClient implements RpcClient {
     child.unref();
   }
 
-  request(op: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<unknown> {
-    if (this.closed) return Promise.reject(new Error('Chronicles client closed.'));
-    if (signal?.aborted) return Promise.reject(new Error('Chronicles request aborted.'));
-    return this.sendWithStart(op, args, signal);
+  async request(
+    op: string,
+    args: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    const lifetime = this.lifetime.signal;
+    try {
+      return await this.sendWithStart(
+        op,
+        args,
+        signal ? AbortSignal.any([lifetime, signal]) : lifetime,
+      );
+    } catch (error) {
+      lifetime.throwIfAborted();
+      if (signal?.aborted) throw new Error('Chronicles request aborted.');
+      throw error;
+    }
   }
 
   private async sendWithStart(
     op: string,
     args: Record<string, unknown>,
-    signal?: AbortSignal,
+    signal: AbortSignal,
   ): Promise<unknown> {
     const deadline = Date.now() + STARTUP_TIMEOUT_MS;
     let error: unknown;
     for (;;) {
-      signal?.throwIfAborted();
-      if (this.closed) throw new Error('Chronicles client closed.');
+      signal.throwIfAborted();
       try {
         return await this.send(op, args, signal);
       } catch (cause) {
+        signal.throwIfAborted();
         error = cause;
         const code = (cause as NodeJS.ErrnoException).code;
         if (!code || !TRANSIENT.has(code) || this.options.autoStart === false) throw cause;
         if (Date.now() >= deadline) break;
         this.start();
-        await new Promise<void>((done) => setTimeout(done, 100));
+        await delay(100, undefined, { signal });
       }
     }
-    const log = join(this.options.indexDir, 'daemon-error.log');
-    const startupError = await stat(log).then(
-      async (info) =>
-        Date.now() - info.mtimeMs < 60_000 ? (await readFile(log, 'utf8')).slice(0, 1600) : '',
-      () => '',
-    );
+    const log = join(this.indexDir, 'daemon-error.log');
+    const startupError = await stat(log)
+      .then(async (info) =>
+        Date.now() - info.mtimeMs < 60_000
+          ? (await readFile(log, { encoding: 'utf8', signal })).slice(0, 1600)
+          : '',
+      )
+      .catch(() => '');
+    signal.throwIfAborted();
     throw new Error(
-      `Cannot connect to pi-chronicles writer daemon (${daemonSocket(this.options.indexDir)}). ${startupError || `Verify native binary, installed dependencies and daemon build. Last error: ${String(error)}`}`,
+      `Cannot connect to pi-chronicles writer daemon (${this.socketPath}). ${startupError || `Verify installed dependencies and daemon build. Last error: ${String(error)}`}`,
     );
   }
 
-  private send(op: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
-    const socketPath = daemonSocket(this.options.indexDir);
+  private send(op: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
     const id = randomUUID();
     const packet = `${JSON.stringify({ id, op, args })}\n`;
+    signal.throwIfAborted();
     if (Buffer.byteLength(packet, 'utf8') > 1024 * 1024)
       return Promise.reject(new Error('Chronicles request exceeds 1 MiB.'));
     const timeoutMs =
       this.options.timeoutMs ??
-      (op === 'scan'
+      (op === 'scan' || op === 'scan_history'
         ? 15 * 60_000
         : ['sync', 'knowledge_search', 'knowledge_refresh'].includes(op)
           ? 120_000
           : 30_000);
     return new Promise((done, fail) => {
-      const socket = createConnection(socketPath);
+      const socket = createConnection(this.socketPath);
       let settled = false;
       let received = '';
       const decoder = new StringDecoder('utf8');
@@ -125,7 +164,7 @@ export class DaemonClient implements RpcClient {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
+        signal.removeEventListener('abort', onAbort);
         socket.destroy();
         if (error) fail(error);
         else done(result);
@@ -135,8 +174,10 @@ export class DaemonClient implements RpcClient {
         () => finish(new Error(`Chronicles ${op} exceeded ${timeoutMs} ms.`)),
         timeoutMs,
       );
-      signal?.addEventListener('abort', onAbort, { once: true });
-      socket.on('connect', () => socket.write(packet));
+      signal.addEventListener('abort', onAbort, { once: true });
+      socket.on('connect', () => {
+        if (!settled) socket.write(packet);
+      });
       socket.on('error', (error: NodeJS.ErrnoException) => finish(error));
       socket.on('end', () => {
         if (!settled)
@@ -173,11 +214,11 @@ export class DaemonClient implements RpcClient {
           finish(error instanceof Error ? error : new Error(String(error)));
         }
       });
-      if (signal?.aborted) onAbort();
     });
   }
 
   async close(): Promise<void> {
-    this.closed = true;
+    // Cancel local I/O and retries, not the shared daemon or work it accepted.
+    this.lifetime.abort(new Error('Chronicles client closed.'));
   }
 }

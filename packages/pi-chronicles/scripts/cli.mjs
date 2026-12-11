@@ -38,8 +38,7 @@ try {
   if (command) {
     if (!['start', 'status', 'stop'].includes(command))
       throw new Error(`Unknown daemon command ${command}.`);
-    const response = await client.request(command === 'stop' ? 'shutdown' : 'ping');
-    console.log(JSON.stringify(response));
+    console.log(JSON.stringify(await (command === 'stop' ? stopDaemon() : client.request('ping'))));
   } else {
     for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
       if (!line.trim()) continue;
@@ -70,7 +69,7 @@ try {
     }
   }
 } catch (error) {
-  if (['status', 'stop'].includes(command) && ['ENOENT', 'ECONNREFUSED'].includes(error?.code)) {
+  if (command === 'status' && ['ENOENT', 'ECONNREFUSED'].includes(error?.code)) {
     console.log(JSON.stringify({ running: false }));
   } else {
     console.error(`pi-chronicles: ${error instanceof Error ? error.message : String(error)}`);
@@ -78,4 +77,20 @@ try {
   }
 } finally {
   await client.close();
+}
+
+async function stopDaemon() {
+  let response;
+  try {
+    response = await client.request('shutdown');
+  } catch (error) {
+    if (!['ENOENT', 'ECONNREFUSED'].includes(error?.code)) throw error;
+    const { daemonHasOwner } = await import('../dist/extensions/chronicles/service/server.js');
+    if (daemonHasOwner(indexDir))
+      throw new Error('Daemon owns the index but is not accepting requests. Retry daemon stop.');
+    return { running: false };
+  }
+  if (response?.stopped !== true)
+    throw new Error('Daemon acknowledged shutdown without confirming ownership was released.');
+  return response;
 }

@@ -61,12 +61,26 @@ function stubs() {
   return { memory, runtime };
 }
 function parsed(result: Awaited<ReturnType<typeof unifiedSearch>>) {
-  return JSON.parse((result.content[0]!.text as string).split('\n').slice(1).join('\n')) as {
+  return JSON.parse(result.content[0]!.text.split('\n')[1]!) as {
     knowledge: any;
     history: any;
     partial: string[];
+    truncated: boolean;
   };
 }
+
+function historyRecords(runtime: ChroniclesRuntime, hits: Record<string, unknown>[]) {
+  vi.mocked(runtime.request).mockImplementation(async (op, args) => {
+    if (op === 'read') return { entry: { sourceId: args?.['sourceId'] } };
+    if (op !== 'search') throw new Error(`Unexpected ${op}`);
+    const offset = Number(args?.['offset']);
+    const limit = Number(args?.['limit']);
+    expect(offset).toBeLessThanOrEqual(1000);
+    expect(limit).toBeLessThanOrEqual(50);
+    return { hits: hits.slice(offset, offset + limit), offset, total: hits.length };
+  });
+}
+const entry = (sourceId: string) => ({ sourceId, entryId: 'entry', snippet: 'original' });
 
 describe('unified retrieval', () => {
   it('searches both stores with one invocation and keeps result sets separate', async () => {
@@ -128,16 +142,139 @@ describe('unified retrieval', () => {
       undefined,
     );
   });
+  it.each([0, 1000])(
+    'continues at the first deferred group after the final native batch (offset %s)',
+    async (offset) => {
+      const cfg = await config();
+      const { memory, runtime } = stubs();
+      historyRecords(runtime, [
+        ...Array.from({ length: offset }, () => entry('earlier')),
+        ...['a', 'a', 'b', 'a', 'c', 'd'].map(entry),
+      ]);
+      const search = (historyOffset: number) =>
+        unifiedSearch(
+          { query: 'timeout', source: 'history', limit: 2, historyOffset },
+          cfg,
+          true,
+          memory,
+          runtime,
+        ).then(parsed);
+      const first = await search(offset);
+      expect(
+        first.history.sessions.map((session: { sourceId: string }) => session.sourceId),
+      ).toEqual(['a', 'b']);
+      expect(first.history.nextOffset).toBe(offset + 4);
+      const second = await search(first.history.nextOffset);
+      expect(
+        second.history.sessions.map((session: { sourceId: string }) => session.sourceId),
+      ).toEqual(['c', 'd']);
+      expect(second.history.nextOffset).toBeUndefined();
+      expect(runtime.request).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('rewinds the cursor for groups removed by the response byte cap despite a complete scan', async () => {
+    const cfg = await config();
+    const { memory, runtime } = stubs();
+    const records = Array.from({ length: 20 }, (_, i) => ({
+      ...entry(`source-${i}`),
+      sourcePath: `/${'記'.repeat(500)}.jsonl`,
+      snippet: '📖'.repeat(180),
+    }));
+    historyRecords(runtime, records);
+    const search = async (historyOffset: number) => {
+      const result = await unifiedSearch(
+        { query: 'timeout', source: 'history', limit: 20, historyOffset },
+        cfg,
+        true,
+        memory,
+        runtime,
+      );
+      expect(Buffer.byteLength(result.content[0]!.text.split('\n')[1]!)).toBeLessThanOrEqual(
+        32 * 1024,
+      );
+      return parsed(result);
+    };
+    const first = await search(0);
+    expect(first.truncated).toBe(true);
+    expect(first.history.scanTruncated).toBe(false);
+    expect(first.history.sessions.length).toBeGreaterThan(0);
+    expect(first.history.nextOffset).toBe(first.history.sessions.length);
+    const second = await search(first.history.nextOffset);
+    expect(
+      [...first.history.sessions, ...second.history.sessions].map((session) => session.sourceId),
+    ).toEqual(records.map((record) => record.sourceId));
+    expect(second.history.nextOffset).toBeUndefined();
+  });
+
   it('reports a failed backend rather than pretending to have no evidence', async () => {
     const cfg = await config();
     const { memory, runtime } = stubs();
-    vi.mocked(runtime.request).mockRejectedValueOnce(new Error('index corrupted'));
+    const failure = new Error('index corrupted');
+    vi.mocked(runtime.request).mockRejectedValue(failure);
     const res = parsed(await unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime));
     expect(res.knowledge.hits).toHaveLength(1);
     expect(res.partial[0]).toContain('index corrupted');
+    const historyOnly = () =>
+      unifiedSearch({ query: 'timeout', source: 'history' }, cfg, true, memory, runtime);
+    await expect(historyOnly()).rejects.toBe(failure);
+
+    vi.mocked(runtime.request).mockResolvedValue({ hits: [], total: 0, offset: 0 });
+    const empty = parsed(await historyOnly());
+    expect(empty.history.sessions).toEqual([]);
+    expect(empty.partial).toEqual([]);
+  });
+  it('rejects an already cancelled query without starting either backend', async () => {
+    const cfg = await config();
+    const { memory, runtime } = stubs();
+    const reason = new Error('cancelled before search');
     await expect(
-      unifiedSearch({ query: 'timeout', source: 'history' }, cfg, true, memory, runtime),
-    ).resolves.toBeDefined();
+      unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime, AbortSignal.abort(reason)),
+    ).rejects.toBe(reason);
+    expect(memory.search).not.toHaveBeenCalled();
+    expect(runtime.flush).not.toHaveBeenCalled();
+    expect(runtime.request).not.toHaveBeenCalled();
+  });
+  it.each(['returns', 'throws'] as const)(
+    'rejects a cancelled query when the history backend %s with no curated hits',
+    async (outcome) => {
+      const cfg = await config();
+      const { memory, runtime } = stubs();
+      const controller = new AbortController();
+      const reason = new Error('cancelled during history search');
+      let finishKnowledge!: () => void;
+      const knowledgeFinished = new Promise<void>((resolve) => {
+        finishKnowledge = resolve;
+      });
+      vi.mocked(memory.search).mockImplementation(async () => {
+        finishKnowledge();
+        return { hits: [], bundles: [], warnings: [], partial: false };
+      });
+      vi.mocked(runtime.request).mockImplementation(async () => {
+        await knowledgeFinished;
+        controller.abort(reason);
+        if (outcome === 'throws') throw new Error('connection ended');
+        return { hits: [], total: 0, offset: 0 };
+      });
+      await expect(
+        unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime, controller.signal),
+      ).rejects.toBe(reason);
+      expect(runtime.request).toHaveBeenCalledWith('search', expect.anything(), controller.signal);
+    },
+  );
+  it('rejects with the abort reason when curated search fails during cancellation', async () => {
+    const cfg = await config();
+    const { memory, runtime } = stubs();
+    const controller = new AbortController();
+    const reason = new Error('cancelled during curated search');
+    vi.mocked(memory.search).mockImplementation(async () => {
+      controller.abort(reason);
+      throw new Error('connection ended');
+    });
+    await expect(
+      unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime, controller.signal),
+    ).rejects.toBe(reason);
+    expect(memory.search).toHaveBeenCalledOnce();
   });
   it('rejects blank queries when curated knowledge would be searched', async () => {
     const cfg = await config();
@@ -149,6 +286,57 @@ describe('unified retrieval', () => {
 });
 
 describe('cross-source grouping', () => {
+  it.each(['linked copy removed', 'references trimmed'] as const)(
+    'preserves visible history when %s',
+    async (scenario) => {
+      const cfg = await config();
+      const { runtime, memory } = stubs();
+      historyRecords(runtime, ['a', 'b', 'c'].map(entry));
+      const normal = await memory.search('timeout', cfg.bundles, {});
+      const removed = scenario === 'linked copy removed';
+      vi.mocked(memory.search).mockResolvedValue({
+        ...normal,
+        hits: [
+          {
+            ...normal.hits[0]!,
+            snippet: removed ? '史'.repeat(12_000) : 'original',
+            historyCitations: Array.from({ length: removed ? 1 : 64 }, (_, i) => {
+              const entryId = i === 0 ? 'entry' : `citation-${i}`;
+              return {
+                sourceId: 'a',
+                entryId,
+                resource: `pi-chronicles://entry/a/${entryId}`,
+                title: '史'.repeat(240),
+              };
+            }),
+          },
+        ],
+      });
+      const result = parsed(
+        await unifiedSearch({ query: 'timeout', limit: 1 }, cfg, true, memory, runtime),
+      );
+      expect(result.truncated).toBe(true);
+      expect(result.partial).toEqual([]);
+      expect(result.knowledge.warnings).toEqual([]);
+      if (removed) {
+        expect(result.knowledge.hits).toEqual([]);
+        expect(
+          result.history.sessions.map((session: { sourceId: string }) => session.sourceId),
+        ).toEqual(['a']);
+        expect(result.history.nextOffset).toBe(1);
+      } else {
+        const link = result.knowledge.hits[0].linkedHistory[0];
+        expect(link.references).toHaveLength(1);
+        expect(link.references[0].resolution).toBe('matched');
+        expect(link.referencesOmitted).toBe(63);
+        expect(
+          result.history.sessions.map((session: { sourceId: string }) => session.sourceId),
+        ).toEqual(['b']);
+        expect(result.history.nextOffset).toBe(2);
+      }
+    },
+  );
+
   it('moves query-matching sessions under their cited memory, leaving other history sessions separately', async () => {
     const cfg = await config();
     const { memory, runtime } = stubs();

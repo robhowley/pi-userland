@@ -134,6 +134,9 @@ pub struct EntryMetadata {
     pub message_timestamp: Option<i64>,
     pub cwd: String,
     pub parent_session: Option<String>,
+    /// Only stored on fork headers whose absolute parentSession resolved at ingestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_source_id: Option<String>,
     pub session_version: u64,
     pub line: u64,
     pub byte_offset: u64,

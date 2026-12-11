@@ -9,7 +9,9 @@ import type { OkfSearchOptions } from 'okf-search-native';
 export const writeParameters = Type.Object(
   {
     action: Type.Optional(
-      StringEnum(['save', 'delete'] as const, { description: 'Defaults to save.' }),
+      Type.Union([Type.Literal('save'), Type.Literal('delete')], {
+        description: 'Defaults to save.',
+      }),
     ),
     bundle: Type.String({
       minLength: 1,

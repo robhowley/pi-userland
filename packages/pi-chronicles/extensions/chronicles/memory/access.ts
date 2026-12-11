@@ -2,7 +2,7 @@ import { lstat, readlink, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { MemoryBundle, MemoryConfig } from './config.js';
+import { bundlesForFailedConfig, type MemoryBundle, type MemoryConfig } from './config.js';
 import { isSearchableMemoryPath } from './limits.js';
 
 function contains(root: string, target: string): boolean {
@@ -58,9 +58,22 @@ function owner(
     .sort((a, b) => b.root.length - a.root.length)[0]?.bundle;
 }
 
+/** Apply only the write guard to recognizable roots; settings are still invalid. */
+export async function blockedMemoryWriteWithInvalidConfig(
+  path: string,
+  cwd: string,
+  projectTrusted: boolean,
+): Promise<string | undefined> {
+  return blockedMemoryWrite(
+    { enabled: true, bundles: bundlesForFailedConfig(cwd, projectTrusted) },
+    path,
+    cwd,
+  );
+}
+
 /** Route searchable notes through validation and protect all read-only bundle files. */
 export async function blockedMemoryWrite(
-  config: MemoryConfig,
+  config: Pick<MemoryConfig, 'enabled' | 'bundles'>,
   path: string,
   cwd: string,
 ): Promise<string | undefined> {

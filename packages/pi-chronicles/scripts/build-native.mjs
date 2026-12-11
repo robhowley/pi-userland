@@ -1,5 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import {
   binaryName,
@@ -35,8 +44,16 @@ if (sourceHash() !== sourceBefore)
 const directory = path.join(root, 'native/bin', key);
 mkdirSync(directory, { recursive: true });
 const destination = path.join(directory, binaryName(key));
-copyFileSync(path.join(root, 'native/target', target, 'release', binaryName(key)), destination);
-chmodSync(destination, 0o755);
+// macOS caches code signatures by inode; never overwrite an executable in place.
+const temporary = mkdtempSync(path.join(directory, '.build-'));
+try {
+  const staged = path.join(temporary, binaryName(key));
+  copyFileSync(path.join(root, 'native/target', target, 'release', binaryName(key)), staged);
+  chmodSync(staged, 0o755);
+  renameSync(staged, destination);
+} finally {
+  rmSync(temporary, { recursive: true, force: true });
+}
 const rust = spawnSync('rustc', ['--version'], { encoding: 'utf8' });
 writeFileSync(
   path.join(directory, 'build.json'),

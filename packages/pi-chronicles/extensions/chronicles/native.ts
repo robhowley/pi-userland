@@ -61,6 +61,7 @@ export interface NativeClientOptions {
 /** One warm native reader. Requests are serialized, with one retry after a process crash. */
 export class NativeClient implements RpcClient {
   private child: ChildProcessWithoutNullStreams | undefined;
+  private readonly children = new Set<ChildProcessWithoutNullStreams>();
   private pending: Pending | undefined;
   private sequence = 0;
   private queued = 0;
@@ -70,7 +71,7 @@ export class NativeClient implements RpcClient {
   private exitHookInstalled = false;
   private readonly options: NativeClientOptions;
   private readonly onParentExit = (): void => {
-    this.child?.kill('SIGTERM');
+    for (const child of this.children) child.kill('SIGKILL');
   };
 
   constructor(options: NativeClientOptions) {
@@ -130,7 +131,8 @@ export class NativeClient implements RpcClient {
     const child = this.ensureChild();
     const id = ++this.sequence;
     const timeoutMs =
-      this.options.timeoutMs ?? (op === 'scan' ? 15 * 60_000 : op === 'sync' ? 120_000 : 30_000);
+      this.options.timeoutMs ??
+      (op === 'scan' || op === 'scan_history' ? 15 * 60_000 : op === 'sync' ? 120_000 : 30_000);
     return new Promise((resolvePromise, reject) => {
       const timeout = setTimeout(() => {
         this.fail(
@@ -172,6 +174,7 @@ export class NativeClient implements RpcClient {
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
     );
     this.child = child;
+    this.children.add(child);
     if (!this.exitHookInstalled) {
       process.on('exit', this.onParentExit);
       this.exitHookInstalled = true;
@@ -239,6 +242,7 @@ export class NativeClient implements RpcClient {
       this.fail(child, new NativeError('SPAWN', message));
     });
     child.on('close', (code, signal) => {
+      this.children.delete(child);
       this.fail(
         child,
         new NativeError(
@@ -265,32 +269,26 @@ export class NativeClient implements RpcClient {
     if (this.closingPromise) return this.closingPromise;
     this.closing = true;
     this.closingPromise = (async () => {
+      // Wait for even retired helpers to exit, not just for SIGKILL to be
+      // sent, before the daemon can tell a caller its writers are released.
+      const exits = [...this.children].map(
+        (child) => new Promise<void>((done) => child.once('close', done)),
+      );
       const child = this.child;
-      if (child) {
-        await new Promise<void>((resolvePromise) => {
-          let done = false;
-          const finish = (): void => {
-            if (done) return;
-            done = true;
-            clearTimeout(timeout);
-            child.off('close', finish);
-            resolvePromise();
-          };
-          const timeout = setTimeout(() => {
-            this.fail(
-              child,
-              new NativeError(
-                'CLOSED',
-                'Chronicles shutdown timed out; persisted logs will be reconciled on restart.',
-              ),
-            );
-            child.kill('SIGKILL');
-            finish();
-          }, timeoutMs);
-          child.once('close', finish);
-          child.stdin.end();
-        });
-      }
+      const timeout =
+        child &&
+        setTimeout(() => {
+          this.fail(
+            child,
+            new NativeError(
+              'CLOSED',
+              'Chronicles shutdown timed out; persisted logs will be reconciled on restart.',
+            ),
+          );
+        }, timeoutMs);
+      child?.stdin.end();
+      await Promise.all(exits);
+      clearTimeout(timeout);
       if (this.exitHookInstalled) {
         process.off('exit', this.onParentExit);
         this.exitHookInstalled = false;

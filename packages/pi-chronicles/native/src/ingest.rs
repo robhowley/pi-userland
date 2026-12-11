@@ -9,7 +9,7 @@ use std::{
     collections::HashSet,
     fs::{File, Metadata},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tantivy::{Term, schema::TantivyDocument};
@@ -204,6 +204,22 @@ fn header_from(value: &Value) -> Option<Header> {
     })
 }
 
+fn source_id_for_path(physical_path: &str) -> String {
+    blake3::hash(physical_path.as_bytes()).to_hex().to_string()
+}
+
+fn resolved_parent_source_id(parent_session: &str) -> Option<String> {
+    let path = Path::new(parent_session);
+    if !path.is_absolute() {
+        return None;
+    }
+    let physical = path.canonicalize().ok()?;
+    if !physical.is_file() {
+        return None;
+    }
+    Some(source_id_for_path(physical.to_str()?))
+}
+
 fn extract_tools(value: &Value) -> Vec<String> {
     let mut tools = Vec::new();
     let message = value.get("message").unwrap_or(value);
@@ -286,6 +302,7 @@ fn entry_meta(
         message_timestamp,
         cwd: cp.header.cwd.clone(),
         parent_session: cp.header.parent_session.clone(),
+        parent_source_id: None,
         session_version: cp.header.version,
         line,
         byte_offset: offset,
@@ -301,8 +318,157 @@ fn entry_meta(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HistoryPolicy {
+    agent_dir: PathBuf,
+    cwd: PathBuf,
+    project_trusted: bool,
+}
+
+#[derive(Default)]
+struct Toggles {
+    root: Option<bool>,
+    history: Option<bool>,
+}
+
+fn exists(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cannot inspect {}", path.display())),
+    }
+}
+
+fn toggles(dir: &Path, project: bool) -> Result<Toggles> {
+    anyhow::ensure!(
+        dir.is_absolute() && dir.is_dir(),
+        "unknown settings directory: {}",
+        dir.display()
+    );
+    let folder = if project {
+        dir.join(".pi")
+    } else {
+        dir.to_path_buf()
+    };
+    if project && !exists(&folder)? {
+        return Ok(Toggles::default());
+    }
+    anyhow::ensure!(
+        folder.is_dir(),
+        "cannot read settings directory {}",
+        folder.display()
+    );
+    let path = folder.join("settings.json");
+    if !exists(&path)? {
+        return Ok(Toggles::default());
+    }
+    anyhow::ensure!(
+        path.is_file(),
+        "cannot read settings file {}",
+        path.display()
+    );
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let settings: Value =
+        serde_json::from_str(content.strip_prefix('\u{feff}').unwrap_or(&content))
+            .with_context(|| format!("invalid settings in {}", path.display()))?;
+    let settings = settings
+        .as_object()
+        .with_context(|| format!("{} must contain an object", path.display()))?;
+    let Some(root) = settings.get("pi-chronicles") else {
+        return Ok(Toggles::default());
+    };
+    let enabled = |value: &Value, key: &str| -> Result<Option<bool>> {
+        let value = value
+            .as_object()
+            .with_context(|| format!("{}: {key} must be an object", path.display()))?;
+        anyhow::ensure!(
+            !value.contains_key("disabled"),
+            "{}: {key}.disabled is obsolete. Use {key}.enabled with the opposite boolean value.",
+            path.display()
+        );
+        value
+            .get("enabled")
+            .map(|v| {
+                v.as_bool().with_context(|| {
+                    format!("{}: {key}.enabled must be true or false", path.display())
+                })
+            })
+            .transpose()
+    };
+    if let Some(memory) = root.get("memory") {
+        enabled(memory, "pi-chronicles.memory")?;
+    }
+    Ok(Toggles {
+        root: enabled(root, "pi-chronicles")?,
+        history: root
+            .get("history")
+            .map(|v| enabled(v, "pi-chronicles.history"))
+            .transpose()?
+            .flatten(),
+    })
+}
+
+impl HistoryPolicy {
+    pub(crate) fn parse(value: &Value) -> Result<Self> {
+        let policy: Self = serde_json::from_value(value.clone())
+            .context("INVALID_ARGUMENT: historyPolicy requires agentDir, cwd and projectTrusted")?;
+        anyhow::ensure!(
+            policy.cwd.is_absolute() && policy.agent_dir.is_absolute(),
+            "INVALID_ARGUMENT: historyPolicy paths must be absolute"
+        );
+        Ok(policy)
+    }
+
+    fn allows(&self, source_cwd: &Path, bulk: bool) -> Result<bool> {
+        anyhow::ensure!(
+            source_cwd.is_absolute(),
+            "missing or relative source project cwd"
+        );
+        // Only a current file from the actual live project can use Pi's trust decision.
+        let historical = bulk
+            || (source_cwd != self.cwd && source_cwd.canonicalize()? != self.cwd.canonicalize()?);
+        anyhow::ensure!(
+            self.cwd.is_dir(),
+            "unknown live project directory: {}",
+            self.cwd.display()
+        );
+        let global = toggles(&self.agent_dir, false)?;
+        let live = if self.project_trusted || historical {
+            toggles(&self.cwd, true)?
+        } else {
+            Toggles::default()
+        };
+        if !global.root.unwrap_or(true)
+            || !live.root.unwrap_or(true)
+            || !live.history.or(global.history).unwrap_or(true)
+        {
+            return Ok(false);
+        }
+        // Headers identify a cwd, not historical Pi trust. Neither reading nor ignoring
+        // its project settings may turn a disabled global/source into a bulk opt-in.
+        if historical {
+            let source = toggles(source_cwd, true)?;
+            return Ok(global.history.unwrap_or(true)
+                && source.root.unwrap_or(true)
+                && source.history.unwrap_or(true));
+        }
+        Ok(true)
+    }
+}
+
 impl Chronicles {
     pub fn sync(&mut self, paths: Vec<String>, force: bool) -> Result<Value> {
+        self.sync_with_policy(paths, force, None)
+    }
+
+    pub(crate) fn sync_with_policy(
+        &mut self,
+        paths: Vec<String>,
+        force: bool,
+        policy: Option<&HistoryPolicy>,
+    ) -> Result<Value> {
         if paths.len() > 256 {
             bail!("INVALID_ARGUMENT: at most 256 paths per sync");
         }
@@ -313,7 +479,7 @@ impl Chronicles {
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let result = match self.sync_one(Path::new(&path), force) {
+            let result = match self.sync_one(Path::new(&path), force, policy, false) {
                 Ok(result) => result,
                 Err(error) => {
                     json!({"sourcePath":path,"status":"error","error":format!("{error:#}")})
@@ -326,6 +492,15 @@ impl Chronicles {
     }
 
     pub fn scan(&mut self, roots: Vec<String>, force: bool) -> Result<Value> {
+        self.scan_with_policy(roots, force, None)
+    }
+
+    pub(crate) fn scan_with_policy(
+        &mut self,
+        roots: Vec<String>,
+        force: bool,
+        policy: Option<&HistoryPolicy>,
+    ) -> Result<Value> {
         if roots.len() > 64 {
             bail!("INVALID_ARGUMENT: at most 64 scan roots");
         }
@@ -341,6 +516,7 @@ impl Chronicles {
         let mut deferred = 0u64;
         let mut errors = 0u64;
         let mut malformed = 0u64;
+        let mut excluded = 0u64;
         let mut missing_roots = Vec::new();
         for root in roots {
             if !Path::new(&root).exists() {
@@ -371,7 +547,7 @@ impl Chronicles {
                     continue;
                 }
                 scanned += 1;
-                let result = match self.sync_one(&path, force) {
+                let result = match self.sync_one(&path, force, policy, true) {
                     Ok(v) => v,
                     Err(error) => {
                         json!({"sourcePath":path.to_string_lossy(),"status":"error","error":format!("{error:#}")})
@@ -383,22 +559,40 @@ impl Chronicles {
                     "indexed" => indexed += 1,
                     "unchanged" => unchanged += 1,
                     "error" => errors += 1,
-                    "deferred" | "rewrite_pending" => deferred += 1,
+                    "deferred" | "rewrite_pending" | "missing" => deferred += 1,
+                    "excluded" => excluded += 1,
                     _ => {}
                 }
+                if result
+                    .get("pendingBytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+                {
+                    deferred += 1;
+                }
                 if sources.len() < 100
-                    && result.get("status").and_then(Value::as_str) != Some("unchanged")
+                    && !matches!(
+                        result.get("status").and_then(Value::as_str),
+                        Some("unchanged" | "excluded")
+                    )
                 {
                     sources.push(result);
                 }
             }
         }
         Ok(
-            json!({"busy":false,"scanned":scanned,"indexed":indexed,"unchanged":unchanged,"added":added,"deferred":deferred,"errors":errors,"malformed":malformed,"missingRoots":missing_roots,"sources":sources,"detailsLimitedTo":100}),
+            json!({"busy":false,"scanned":scanned,"indexed":indexed,"unchanged":unchanged,"added":added,"deferred":deferred,"excluded":excluded,"errors":errors,"malformed":malformed,"missingRoots":missing_roots,"sources":sources,"detailsLimitedTo":100}),
         )
     }
 
-    fn sync_one(&mut self, path: &Path, force: bool) -> Result<Value> {
+    fn sync_one(
+        &mut self,
+        path: &Path,
+        force: bool,
+        policy: Option<&HistoryPolicy>,
+        bulk: bool,
+    ) -> Result<Value> {
         let canonical = match path.canonicalize() {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -415,10 +609,12 @@ impl Chronicles {
             .to_str()
             .context("session path must be UTF-8")?
             .to_string();
-        let source_id = blake3::hash(source_path.as_bytes()).to_hex().to_string();
-        // A quick reader-only no-op avoids serializing idle helpers behind writers.
+        let source_id = source_id_for_path(&source_path);
+        // Raw callers can skip the writer lock. Guarded callers must check the
+        // current settings against the source header even when bytes are unchanged.
         self.reader.reload()?;
-        if !force
+        if policy.is_none()
+            && !force
             && let Some(old) = self.checkpoint(&source_id)?
             && old.pending.is_none()
             && Stamp::of(&canonical)? == old.stamp
@@ -438,6 +634,38 @@ impl Chronicles {
                 json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed while opening","added":0}),
             );
         }
+        // Inspect the header on the same file descriptor that supplies the snapshot,
+        // before spooling any session content or mutating an existing checkpoint.
+        let source_policy = if let Some(policy) = policy {
+            let mut reader = BufReader::new((&mut source).take(1024 * 1024));
+            let mut line = Vec::new();
+            read_record(&mut reader, &mut line)?;
+            if line.last() != Some(&b'\n') {
+                return Ok(
+                    json!({"status":"deferred","sourcePath":source_path,"reason":"incomplete or oversized session header"}),
+                );
+            }
+            let Some(header) = serde_json::from_slice(&line)
+                .ok()
+                .and_then(|v| header_from(&v))
+            else {
+                return Ok(
+                    json!({"status":if old.is_some() { "rewrite_pending" } else { "not_session" },"sourcePath":source_path}),
+                );
+            };
+            Some((policy, PathBuf::from(header.cwd)))
+        } else {
+            None
+        };
+        let allowed = || {
+            source_policy
+                .as_ref()
+                .map_or(Ok(true), |(p, cwd)| p.allows(cwd, bulk))
+        };
+        let excluded = || json!({"status":"excluded","sourcePath":source_path,"added":0});
+        if !allowed()? {
+            return Ok(excluded());
+        }
         if !force
             && let Some(old) = &old
             && old.pending.is_none()
@@ -448,8 +676,14 @@ impl Chronicles {
             );
         }
         let append = match &old {
-            Some(old) => prefix_matches(&mut source, &stamp, old, force)?,
-            None => false,
+            Some(old)
+                if source_policy
+                    .as_ref()
+                    .is_none_or(|(_, cwd)| cwd == Path::new(&old.header.cwd)) =>
+            {
+                prefix_matches(&mut source, &stamp, old, force)?
+            }
+            _ => false,
         };
         if append
             && old
@@ -593,6 +827,9 @@ impl Chronicles {
                     bytes: cp.offset,
                     since_ms: since,
                 });
+                if !allowed()? {
+                    return Ok(excluded());
+                }
                 let writer = self.writer()?;
                 writer.delete_term(Term::from_field_text(
                     self.fields.key,
@@ -632,6 +869,12 @@ impl Chronicles {
                 line.len() as u64,
                 previous.as_deref(),
             );
+            if line_number == 1 {
+                meta.parent_source_id = meta
+                    .parent_session
+                    .as_deref()
+                    .and_then(resolved_parent_source_id);
+            }
             meta.raw_encoding = if std::str::from_utf8(&line).is_ok() {
                 "utf8"
             } else {
@@ -664,6 +907,9 @@ impl Chronicles {
             }
         }
         writer.add_document(cp.document(self)?)?;
+        if !allowed()? {
+            return Ok(excluded());
+        }
         self.finish_writer(writer)?;
         Ok(
             json!({"sourcePath":source_path,"sourceId":source_id,"status":"indexed","added":added,"entries":cp.entries,"offset":cp.offset,"pendingBytes":stamp.len.saturating_sub(cp.offset),"rewritten":rewrite,"malformed":malformed,"diagnostics":diagnostics}),

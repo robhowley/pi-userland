@@ -1,8 +1,84 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  DaemonClient,
+  daemonSocket,
+  normalizeIndexDir,
+} from '../extensions/chronicles/daemon-client.js';
 import { NativeClient } from '../extensions/chronicles/native.js';
+
+describe.skipIf(process.platform === 'win32')('daemon transport', () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'chronicles-daemon-client-'));
+  });
+  afterEach(async () => {
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it('uses the same endpoint through an aliased existing ancestor before the index exists', async () => {
+    const alias = join(directory, 'alias');
+    const physical = await realpath(directory);
+    await symlink(physical, alias);
+    const index = join(alias, 'missing', 'index');
+    const expected = join(physical, 'missing', 'index');
+    expect(normalizeIndexDir(index)).toBe(expected);
+    expect(daemonSocket(index)).toBe(daemonSocket(expected));
+    await mkdir(expected, { recursive: true });
+    expect(normalizeIndexDir(index)).toBe(expected);
+  });
+
+  it('closing the client rejects a long scan and disconnects from the shared server', async () => {
+    const indexDir = join(directory, 'index');
+    const socketPath = daemonSocket(indexDir);
+    await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });
+    const listener = createServer();
+    listener.listen(socketPath);
+    await once(listener, 'listening');
+    const connection = new DaemonClient({ indexDir, autoStart: false });
+    try {
+      const accepted = once(listener, 'connection');
+      const pending = expect(connection.request('scan')).rejects.toThrow('client closed');
+      const [peer] = await accepted;
+      await once(peer, 'data');
+      const disconnected = once(peer, 'close');
+      await connection.close();
+      await pending;
+      await disconnected;
+      expect(listener.listening).toBe(true);
+      await expect(connection.request('ping')).rejects.toThrow('client closed');
+    } finally {
+      await connection.close();
+      await new Promise<void>((resolve) => listener.close(() => resolve()));
+    }
+  });
+
+  it('closing the client cancels all requests waiting for a daemon to start', async () => {
+    const marker = join(directory, 'started');
+    const script = join(directory, 'start.mjs');
+    await writeFile(
+      script,
+      `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, '1');`,
+    );
+    const connection = new DaemonClient({ indexDir: directory, daemonScript: script });
+    try {
+      const pending = ['scan', 'ping'].map((op) =>
+        expect(connection.request(op)).rejects.toThrow('client closed'),
+      );
+      await expect.poll(() => existsSync(marker)).toBe(true);
+      await connection.close();
+      await Promise.all(pending);
+    } finally {
+      await connection.close();
+    }
+  });
+});
 
 const server = `
 import { createInterface } from 'node:readline';

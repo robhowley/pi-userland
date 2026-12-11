@@ -3,6 +3,8 @@ import type { ChroniclesRuntime } from '../capture.js';
 import type { MemoryBundle } from './config.js';
 import type { MemorySearchResult } from './search.js';
 
+export type MemoryRefreshResult = Pick<MemorySearchResult, 'partial' | 'warnings'>;
+
 /** Mmap search and all index mutations run in the shared daemon.
  * Pi only sends the selected bundle locations and the query over local IPC.
  */
@@ -28,18 +30,14 @@ export class RemoteMemorySearch {
     ) as Promise<MemorySearchResult>;
   }
 
-  async refresh(bundles: readonly MemoryBundle[], signal?: AbortSignal): Promise<void> {
-    await this.runtime.request(
+  async refresh(
+    bundles: readonly MemoryBundle[],
+    signal?: AbortSignal,
+  ): Promise<MemoryRefreshResult> {
+    return this.runtime.request(
       'knowledge_refresh',
       { bundles, registeredBundles: bundles },
       signal,
-    );
-  }
-
-  reset(): void {
-    /* The writer reconciles Markdown on every request. */
-  }
-  async close(): Promise<void> {
-    /* Daemon survives Pi session exit. */
+    ) as Promise<MemoryRefreshResult>;
   }
 }

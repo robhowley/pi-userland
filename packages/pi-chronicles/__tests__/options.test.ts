@@ -1,7 +1,11 @@
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionToolContext,
+} from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DaemonClient } from '../extensions/chronicles/daemon-client.js';
 import chronicles from '../extensions/chronicles/index.js';
@@ -40,6 +44,35 @@ async function settings(scope: 'global' | 'project', options: object) {
 function expectEnabled(history: boolean, memory: boolean, trusted = true) {
   expect(historyEnabled(project, trusted)).toBe(history);
   expect(loadMemoryConfig(project, trusted).enabled).toBe(memory);
+}
+
+function hooks() {
+  const handlers = new Map<string, (event: unknown, ctx: ExtensionCommandContext) => unknown>();
+  const registerCommand = vi.fn<ExtensionAPI['registerCommand']>();
+  const registerTool = vi.fn<ExtensionAPI['registerTool']>();
+  const file = vi.fn<() => string | undefined>(() => join(project, 'session.jsonl'));
+  const notify = vi.fn();
+  const ctx = {
+    cwd: project,
+    isProjectTrusted: () => true,
+    sessionManager: { getSessionFile: file },
+    ui: { notify },
+  } as unknown as ExtensionCommandContext & ExtensionToolContext;
+  chronicles({
+    on: (event: string, fn: (event: unknown, ctx: ExtensionCommandContext) => unknown) =>
+      handlers.set(event, fn),
+    registerCommand,
+    registerTool,
+  } as unknown as ExtensionAPI);
+  const tool = registerTool.mock.calls.find(([t]) => t.name === 'memory_search')![0];
+  return {
+    file,
+    notify,
+    fire: (event: string) => handlers.get(event)!({}, ctx),
+    command: (action: string) => registerCommand.mock.calls[0]![1].handler(action, ctx),
+    search: () =>
+      tool.execute('test', { source: 'history', query: 'test' }, undefined, undefined, ctx),
+  };
 }
 
 describe('Chronicles enable settings', () => {
@@ -185,43 +218,259 @@ describe('Chronicles enable settings', () => {
     });
   });
 
+  it.each([
+    ['{', 'could not read'],
+    ['', 'could not read'],
+    [
+      '{"pi-chronicles":{"history":{"disabled":false}}}',
+      'history.disabled is obsolete. Use pi-chronicles.history.enabled',
+    ],
+    ['{"pi-chronicles":{"history":{"enabled":"false"}}}', 'history.enabled must be true or false'],
+  ])(
+    'rejects bad settings through startup, event hints and tools (%s)',
+    async (content, reason) => {
+      const request = vi.spyOn(DaemonClient.prototype, 'request').mockResolvedValue({});
+      await writeFile(join(project, '.pi', 'settings.json'), content);
+      const ext = hooks();
+      try {
+        await ext.fire('session_start');
+        await ext.fire('message_end');
+        expect(ext.notify).toHaveBeenCalledWith(expect.stringContaining(reason), 'warning');
+        await expect(ext.search()).rejects.toThrow(reason);
+        expect(ext.file).not.toHaveBeenCalled();
+        await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        await ext.fire('session_shutdown');
+      }
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['off', 'unreadable'])(
+    'revokes capture on an idle timer (%s), then restarts only on a valid hint',
+    async (mode) => {
+      vi.useFakeTimers();
+      const request = vi
+        .spyOn(DaemonClient.prototype, 'request')
+        .mockImplementation(async (op) =>
+          op === 'sync' ? { sources: [{ status: 'unchanged' }] } : { scanned: 1 },
+        );
+      await settings('global', { memory: off });
+      const ext = hooks();
+      try {
+        ext.file.mockReturnValueOnce(undefined);
+        await ext.fire('session_start');
+        expect(request).not.toHaveBeenCalled();
+        await ext.fire('message_end');
+        await vi.advanceTimersByTimeAsync(350);
+        expect(request.mock.calls.map(([op]) => op)).toEqual(['scan_history', 'sync']);
+        const policy = { agentDir: agent, cwd: project, projectTrusted: true };
+        expect(request.mock.calls[0]?.[1]).toEqual({
+          roots: [join(agent, 'sessions'), project],
+          force: false,
+          historyPolicy: policy,
+        });
+        expect(request.mock.calls[1]?.[1]).toEqual({
+          paths: [join(project, 'session.jsonl')],
+          historyPolicy: policy,
+        });
+        if (mode === 'off') await settings('project', { history: off });
+        else await mkdir(join(project, '.pi', 'settings.json'));
+        request.mockClear();
+        await vi.advanceTimersByTimeAsync(125_000);
+        expect(request).not.toHaveBeenCalled();
+        await ext.fire('agent_end'); // Still off/invalid, including active hint paths.
+        expect(request).not.toHaveBeenCalled();
+        if (mode === 'unreadable')
+          await rm(join(project, '.pi', 'settings.json'), { recursive: true });
+        await settings('project', { history: on });
+        await ext.fire('message_end');
+        await vi.advanceTimersByTimeAsync(60_350);
+        expect(request.mock.calls.filter(([op]) => op === 'scan_history')).toHaveLength(2);
+        expect(request.mock.calls.some(([op]) => op === 'sync')).toBe(true);
+        request.mockClear();
+        await settings('project', { history: off });
+      } finally {
+        await ext.fire('session_shutdown');
+        vi.useRealTimers();
+      }
+      expect(request).not.toHaveBeenCalled(); // No final flush after an unobserved opt-out.
+    },
+  );
+
+  it('cancels pending local work when an event sees invalid settings and never flushes it on shutdown', async () => {
+    vi.useFakeTimers();
+    await settings('global', { memory: off });
+    const signals: AbortSignal[] = [];
+    const request = vi
+      .spyOn(DaemonClient.prototype, 'request')
+      .mockImplementation(async (_op, _args, signal) => {
+        if (!signal) throw new Error('missing cancellation signal');
+        signals.push(signal);
+        return new Promise((_done, reject) =>
+          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
+        );
+      });
+    const ext = hooks();
+    try {
+      await ext.fire('session_start');
+      await vi.advanceTimersByTimeAsync(350);
+      expect(request.mock.calls.map(([op]) => op)).toEqual(['scan_history', 'sync']);
+      await settings('project', { history: { disabled: false } });
+      await ext.fire('message_end');
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+      expect(ext.notify).toHaveBeenCalledWith(
+        expect.stringContaining('history.disabled is obsolete'),
+        'warning',
+      );
+    } finally {
+      await ext.fire('session_shutdown');
+      vi.useRealTimers();
+    }
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('searches committed history while backfill runs and retains a scan failure across successful live flushes', async () => {
+    await settings('global', { memory: off });
+    let fail!: (error: Error) => void;
+    const pending = new Promise<never>((_done, reject) => {
+      fail = reject;
+    });
+    let scanFailed = true;
+    const request = vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async (op) => {
+      if (op === 'scan_history') return scanFailed ? pending : { scanned: 1 };
+      if (op === 'sync') return { sources: [{ status: 'unchanged' }] };
+      return { hits: [], total: 0 };
+    });
+    const ext = hooks();
+    const partial = async () => {
+      const block = (await ext.search()).content[0]!;
+      if (block.type !== 'text') throw new Error('expected search text');
+      return JSON.parse(block.text.split('\n').slice(1).join('\n')).partial as string[];
+    };
+    try {
+      expect((await partial()).join(' ')).toContain('backfill is running');
+      expect(request.mock.calls.map(([op]) => op)).toEqual(['scan_history', 'search']);
+      fail(new Error('synthetic scan failure'));
+      await vi.waitFor(() =>
+        expect(ext.notify).toHaveBeenCalledWith(
+          expect.stringContaining('synthetic scan failure'),
+          'warning',
+        ),
+      );
+      expect((await partial()).join(' ')).toContain('synthetic scan failure');
+      expect(request.mock.calls.some(([op]) => op === 'sync')).toBe(true);
+      await ext.command('status');
+      expect(ext.notify).toHaveBeenCalledWith(
+        expect.stringContaining('synthetic scan failure'),
+        'info',
+      );
+      scanFailed = false;
+      await ext.command('sync');
+      expect(await partial()).toEqual([]);
+    } finally {
+      await ext.fire('session_shutdown');
+    }
+  });
+
+  it.each(['deferred', 'rewrite_pending', 'missing'])(
+    'search discloses %s and still queries committed records',
+    async (status) => {
+      await settings('global', { memory: off });
+      vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async (op) =>
+        op === 'sync' ? { sources: [{ status }] } : { scanned: 1, hits: [], total: 0 },
+      );
+      const ext = hooks();
+      try {
+        await ext.command('sync'); // includes a completed scan; now search observes the live-file result
+        const block = (await ext.search()).content[0]!;
+        if (block.type !== 'text') throw new Error('expected search text');
+        const data = JSON.parse(block.text.split('\n').slice(1).join('\n'));
+        expect(data.partial).toEqual([expect.stringContaining(status)]);
+        expect(data.history.totalMatches).toBe(0);
+      } finally {
+        await ext.fire('session_shutdown');
+      }
+    },
+  );
+
+  it('does not wait behind a writer occupied by another session', async () => {
+    await settings('global', { memory: off });
+    let release!: () => void;
+    const busy = new Promise<void>((done) => {
+      release = done;
+    });
+    vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async (op) => {
+      if (op === 'sync') {
+        await busy;
+        return { sources: [{ status: 'unchanged' }] };
+      }
+      return { scanned: 1, hits: [], total: 0 };
+    });
+    const ext = hooks();
+    try {
+      await ext.fire('session_start');
+      // Let the local scan finish. The writer is still busy on an unrelated client's request.
+      await new Promise<void>((done) => setImmediate(done));
+      const block = (await ext.search()).content[0]!;
+      expect(block).toMatchObject({ text: expect.stringContaining('sync is still running') });
+    } finally {
+      release();
+      await ext.fire('session_shutdown');
+    }
+  });
+
+  it('reports missing roots, deferred files and the current-file result on forced sync and status', async () => {
+    await settings('global', { memory: off });
+    vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async (op, args) =>
+      op === 'sync'
+        ? { sources: [{ status: 'missing' }] }
+        : op === 'scan_history' && args?.['force']
+          ? { deferred: 2, missingRoots: ['missing-root'], scanned: 4 }
+          : {},
+    );
+    const ext = hooks();
+    try {
+      await ext.command('sync');
+      expect(ext.notify).toHaveBeenCalledWith(
+        expect.stringMatching(
+          /sync incomplete:.*\n.*missing.*\n.*2 deferred files; missing roots: missing-root/s,
+        ),
+        'warning',
+      );
+      await ext.command('status');
+      expect(ext.notify).toHaveBeenCalledWith(
+        expect.stringContaining('missing roots: missing-root'),
+        'info',
+      );
+    } finally {
+      await ext.fire('session_shutdown');
+    }
+  });
+
   it('does not prepare memory or contact the daemon at startup or on disabled commands', async () => {
     await settings('project', { ...off, memory: { bundles: 'not loaded while off' } });
     const request = vi.spyOn(DaemonClient.prototype, 'request').mockResolvedValue({});
-    const handlers = new Map<string, (event: unknown, ctx: ExtensionCommandContext) => unknown>();
-    const registerCommand = vi.fn<ExtensionAPI['registerCommand']>();
-    const ctx = {
-      cwd: project,
-      isProjectTrusted: () => true,
-      sessionManager: { getSessionFile: vi.fn(() => join(project, 'session.jsonl')) },
-      ui: { notify: vi.fn() },
-    } as unknown as ExtensionCommandContext;
-    chronicles({
-      on: (event: string, handler: (event: unknown, ctx: ExtensionCommandContext) => unknown) =>
-        handlers.set(event, handler),
-      registerTool: vi.fn(),
-      registerCommand,
-    } as unknown as ExtensionAPI);
-    const command = registerCommand.mock.calls[0]![1];
+    const ext = hooks();
     try {
-      await handlers.get('session_start')!({ reason: 'startup' }, ctx);
-      await handlers.get('message_end')!({}, ctx);
-      expect(ctx.ui.notify).not.toHaveBeenCalled();
-      await command.handler('init', ctx);
-      await command.handler('refresh', ctx);
-      await command.handler('sync', ctx);
-      expect(ctx.ui.notify).toHaveBeenCalledWith(
+      await ext.fire('session_start');
+      await ext.fire('message_end');
+      expect(ext.notify).not.toHaveBeenCalled();
+      await ext.command('init');
+      await ext.command('refresh');
+      await ext.command('sync');
+      expect(ext.notify).toHaveBeenCalledWith(
         'pi-chronicles: Curated knowledge disabled.',
         'warning',
       );
-      expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect(ext.notify).toHaveBeenCalledWith(
         'pi-chronicles: History indexing disabled.',
         'warning',
       );
-      expect(ctx.sessionManager.getSessionFile).not.toHaveBeenCalled();
+      expect(ext.file).not.toHaveBeenCalled();
       await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
-      await handlers.get('session_shutdown')!({ reason: 'quit' }, ctx);
+      await ext.fire('session_shutdown');
     }
     expect(request).not.toHaveBeenCalled();
   });

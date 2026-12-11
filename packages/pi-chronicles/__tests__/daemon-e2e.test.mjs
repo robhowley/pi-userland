@@ -5,43 +5,175 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
-import process from 'node:process';
-import { URL } from 'node:url';
-import { setTimeout } from 'node:timers';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { DaemonClient } from '../dist/extensions/chronicles/daemon-client.js';
+import { dirname, join, resolve } from 'node:path';
+import process from 'node:process';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, URL } from 'node:url';
+import { DaemonClient, daemonSocket } from '../dist/extensions/chronicles/daemon-client.js';
+import { daemonHasOwner } from '../dist/extensions/chronicles/service/server.js';
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url));
 const binary =
   process.env['PI_CHRONICLES_TEST_BIN'] ??
   join(packageDir, 'native', 'bin', `${process.platform}-${process.arch}`, 'pi-chronicles');
+const nativeTest = {
+  skip:
+    !existsSync(binary) || process.platform === 'win32'
+      ? 'Platform native helper unavailable'
+      : false,
+  timeout: 60_000,
+};
+const daemonScript = join(packageDir, 'scripts', 'daemon.mjs');
+const cliScript = join(packageDir, 'scripts', 'cli.mjs');
+
+test(
+  'guarded scans and live sync keep opted-out project records out of shared history',
+  nativeTest,
+  async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'chronicles-guarded-scan-'));
+    const indexDir = join(temp, 'index');
+    const agentDir = join(temp, 'agent');
+    const eligible = join(temp, 'eligible');
+    const optedOut = join(temp, 'opted-out');
+    const root = join(temp, 'sessions');
+    const first = new DaemonClient({ indexDir, daemonScript });
+    const second = new DaemonClient({ indexDir, daemonScript });
+    const pathFor = (name) => join(root, `${name}.jsonl`);
+    const fixture = (name, cwd) =>
+      [
+        { type: 'session', id: name, cwd, version: 3, timestamp: '2026-12-09T00:00:00Z' },
+        {
+          type: 'message',
+          id: 'm1',
+          parentId: null,
+          timestamp: '2026-12-09T00:00:01Z',
+          message: { role: 'user', content: name },
+        },
+      ]
+        .map((record) => JSON.stringify(record))
+        .join('\n') + '\n';
+    try {
+      await Promise.all([
+        mkdir(agentDir),
+        mkdir(join(eligible, '.pi'), { recursive: true }),
+        mkdir(join(optedOut, '.pi'), { recursive: true }),
+        mkdir(root),
+      ]);
+      await writeFile(
+        join(agentDir, 'settings.json'),
+        JSON.stringify({ 'pi-chronicles': { history: { enabled: true } } }),
+      );
+      await writeFile(
+        join(optedOut, '.pi', 'settings.json'),
+        JSON.stringify({ 'pi-chronicles': { history: { enabled: false } } }),
+      );
+      await Promise.all([
+        writeFile(pathFor('visibleterm'), fixture('visibleterm', eligible)),
+        writeFile(pathFor('excludedterm'), fixture('excludedterm', optedOut)),
+      ]);
+      const historyPolicy = { agentDir, cwd: temp, projectTrusted: true };
+      const args = { roots: [root], historyPolicy };
+      await first.request('ping');
+      await assert.rejects(first.request('scan_history', { roots: [root] }), /historyPolicy/);
+      const scans = await Promise.all([
+        first.request('scan_history', args),
+        second.request('scan_history', args),
+      ]);
+      assert.deepEqual(scans.map((report) => report.added).sort(), [0, 2]);
+      assert.deepEqual(
+        scans.map((report) => report.excluded),
+        [1, 1],
+      );
+      const sync = await first.request('sync', { paths: [pathFor('excludedterm')], historyPolicy });
+      assert.equal(sync.sources[0].status, 'excluded');
+      const countMessages = async (query) =>
+        (await first.request('search', { query, filters: { type: 'message' } })).total;
+      assert.equal(await countMessages('visibleterm'), 1);
+      assert.equal(await countMessages('excludedterm'), 0);
+      const before = await first.request('status');
+      assert.equal(before.sourceCount, 1);
+
+      // Only settings change. Neither an idle scan nor an on-demand live sync
+      // may report the now-excluded source as current.
+      await writeFile(
+        join(eligible, '.pi', 'settings.json'),
+        JSON.stringify({ 'pi-chronicles': { history: { enabled: false } } }),
+      );
+      const visible = pathFor('visibleterm');
+      for (const force of [false, true]) {
+        const { added, excluded, unchanged } = await first.request('scan_history', {
+          ...args,
+          force,
+        });
+        assert.deepEqual({ added, excluded, unchanged }, { added: 0, excluded: 2, unchanged: 0 });
+        for (const cwd of [temp, eligible]) {
+          const result = await first.request('sync', {
+            paths: [visible],
+            historyPolicy: { ...historyPolicy, cwd },
+            force,
+          });
+          assert.equal(result.sources[0].status, 'excluded');
+          assert.equal(result.added, 0);
+        }
+      }
+      const manual = await first.request('sync', { paths: [visible] });
+      assert.equal(manual.sources[0].status, 'unchanged');
+      assert.equal(manual.added, 0);
+      const raw = await first.request('scan', { roots: [visible] });
+      assert.equal(raw.unchanged, 1);
+      assert.equal(raw.excluded, 0);
+      assert.equal(raw.added, 0);
+      const after = await first.request('status');
+      assert.equal(after.opstamp, before.opstamp);
+      assert.equal(after.sourceCount, before.sourceCount);
+      assert.equal(after.entryCount, before.entryCount);
+      assert.equal(await countMessages('visibleterm'), 1);
+      assert.equal(await countMessages('excludedterm'), 0);
+    } finally {
+      await new DaemonClient({ indexDir, autoStart: false })
+        .request('shutdown')
+        .catch(() => undefined);
+      first.close();
+      second.close();
+      await rm(temp, { recursive: true, force: true });
+    }
+  },
+);
 
 test(
   'one owner across Pi clients, recovery, live curated writer, original evidence',
-  {
-    skip:
-      !existsSync(binary) || process.platform === 'win32'
-        ? 'Platform native helper unavailable'
-        : false,
-    timeout: 60_000,
-  },
+  nativeTest,
   async () => {
     const temp = await mkdtemp(join(tmpdir(), 'chronicles-daemon-e2e-'));
     const indexDir = join(temp, 'index');
-    await mkdir(indexDir);
+    const alias = join(temp, 'alias');
+    await symlink(temp, alias);
+    const legacyLease = join(indexDir, '.daemon-owner');
+    await mkdir(legacyLease, { recursive: true });
+    // Model a legacy stale lease whose PID is now an unrelated, live process.
+    const marker = JSON.stringify({ pid: process.pid, token: 'stale-legacy-marker' });
+    await writeFile(join(legacyLease, 'owner.json'), marker);
     // Deliberately omit PI_CHRONICLES_BIN: the compiled standalone daemon
     // must find the native binary in the installed package without overrides.
-    const options = { indexDir, daemonScript: join(packageDir, 'scripts', 'daemon.mjs') };
-    const first = new DaemonClient(options),
-      second = new DaemonClient(options);
+    const options = { indexDir, daemonScript };
+    const first = new DaemonClient({ ...options, indexDir: join(alias, 'index') });
+    const second = new DaemonClient(options);
+    const contenders = Array.from({ length: 5 }, () => new DaemonClient(options));
+    const incomplete = [];
+    const env = { ...process.env, HOME: temp, PI_CHRONICLES_DIR: '~/alias/index' };
     try {
       const [owner1, owner2] = await Promise.all([first.request('ping'), second.request('ping')]);
       assert.equal(owner1.pid, owner2.pid, 'two clients must attach to the same service');
-      const source = join(temp, 'actual-pi-session.jsonl');
+      assert.equal(daemonHasOwner(indexDir), true);
+      const sessions = join(temp, 'sessions');
+      await mkdir(sessions);
+      const source = join(sessions, 'actual-pi-session.jsonl');
+      assert.equal((await first.request('scan', { roots: [sessions] })).scanned, 0);
       const entries = [
         {
           type: 'session',
@@ -60,6 +192,7 @@ test(
       ];
       await writeFile(source, entries.map((v) => JSON.stringify(v)).join('\n') + '\n');
       await first.request('sync', { paths: [source] });
+      assert.equal((await second.request('scan', { roots: [sessions] })).scanned, 1);
       const before = await second.request('search', { query: 'velvetmango', limit: 5 });
       assert.equal(before.total, 1, 'second client must see writer commits');
       const historical = before.hits[0];
@@ -68,17 +201,23 @@ test(
         entryId: historical.entryId,
       });
       assert.match(original.raw, /velvetmango/);
-      const cli = spawnSync(
-        process.execPath,
-        [join(packageDir, 'scripts', 'cli.mjs'), 'daemon', 'status', '--index-dir', indexDir],
-        { encoding: 'utf8', timeout: 5000 },
-      );
+      const cli = spawnSync(process.execPath, [cliScript, 'daemon', 'status'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        env,
+      });
       assert.equal(cli.status, 0, cli.stderr);
       assert.equal(JSON.parse(cli.stdout).pid, owner1.pid);
 
       process.kill(owner1.pid, 'SIGKILL');
-      const recovered = await second.request('ping');
+      const recoveredClients = await Promise.all(
+        contenders.map((client) => client.request('ping')),
+      );
+      const [recovered] = recoveredClients;
       assert.notEqual(recovered.pid, owner1.pid, 'new owner must take over after crash');
+      assert.deepEqual(new Set(recoveredClients.map(({ pid }) => pid)), new Set([recovered.pid]));
+      assert.equal((await first.request('ping')).pid, recovered.pid);
+      assert.equal(await readFile(join(legacyLease, 'owner.json'), 'utf8'), marker);
       const after = await first.request('search', { query: 'velvetmango', limit: 5 });
       assert.equal(after.total, 1, 'committed history survives a killed daemon');
       const knowledgeDir = join(temp, 'okf');
@@ -109,34 +248,159 @@ test(
         (error) => error.code === 'ERR_OKF_CACHE_BUSY',
         'daemon must retain the single OKF writer',
       );
-      const third = new DaemonClient(options);
-      const read = await third.request('knowledge_search', {
+      const read = await contenders[0].request('knowledge_search', {
         query: 'velvetmango',
         bundles: bundled,
         registeredBundles: bundled,
         options: { limit: 5 },
       });
       assert.equal(read.hits.length, 1, 'a new client shares the curated view');
-      await third.close();
-      await second.request('shutdown');
-      // The owner releases native writer locks when it closes. Use a retry to
-      // accommodate asynchronous socket shutdown after the ACK.
-      let reopened;
-      for (let i = 0; i < 30; i++) {
-        try {
-          reopened = await addon.openPersistentWriter(path);
-          break;
-        } catch (e) {
-          if (e.code !== 'ERR_OKF_CACHE_BUSY') throw e;
-          await new Promise((r) => setTimeout(r, 100));
-        }
+      for (const partial of ['', '{"id":"incomplete"']) {
+        const socket = createConnection(daemonSocket(indexDir));
+        incomplete.push(socket);
+        await once(socket, 'connect');
+        if (partial) socket.write(partial);
       }
-      assert.ok(reopened, 'graceful shutdown must release OKF writer ownership');
+      const closed = Promise.all(incomplete.map((socket) => once(socket, 'close')));
+      // Stop must finish even with idle clients and report success only after
+      // all writers (including the daemon owner lock) can be acquired again.
+      const stop = spawnSync(process.execPath, [cliScript, 'daemon', 'stop'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        env,
+      });
+      assert.equal(stop.status, 0, stop.stderr || String(stop.error));
+      assert.deepEqual(JSON.parse(stop.stdout), { stopped: true, pid: recovered.pid });
+      assert.equal(daemonHasOwner(indexDir), false);
+      const reopened = await addon.openPersistentWriter(path);
       await reopened.close();
+      await closed;
+      const stopped = spawnSync(process.execPath, [cliScript, 'daemon', 'stop'], {
+        encoding: 'utf8',
+        timeout: 5000,
+        env,
+      });
+      assert.equal(stopped.status, 0, stopped.stderr);
+      assert.deepEqual(JSON.parse(stopped.stdout), { running: false });
     } finally {
-      const cleanup = new DaemonClient({ ...options, autoStart: false });
+      incomplete.forEach((socket) => socket.destroy());
+      const cleanup = new DaemonClient({ ...options, autoStart: false, timeoutMs: 5000 });
       await cleanup.request('shutdown').catch(() => undefined);
-      await Promise.all([cleanup.close(), first.close(), second.close()]);
+      await Promise.all([
+        cleanup.close(),
+        first.close(),
+        second.close(),
+        ...contenders.map((client) => client.close()),
+      ]);
+      await rm(temp, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'startup leaves an existing live socket listener in place',
+  { skip: process.platform === 'win32', timeout: 10_000 },
+  async () => {
+    const indexDir = await mkdtemp(join(tmpdir(), 'chronicles-daemon-listener-'));
+    const socketPath = daemonSocket(indexDir);
+    await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });
+    const listener = createServer((socket) => {
+      socket.once('data', () => socket.end('existing listener'));
+    });
+    listener.listen(socketPath);
+    await once(listener, 'listening');
+    try {
+      const contender = spawnSync(process.execPath, [daemonScript, '--index-dir', indexDir], {
+        encoding: 'utf8',
+        timeout: 5000,
+      });
+      assert.equal(contender.status, 0, contender.stderr || String(contender.error));
+      const probe = createConnection(socketPath);
+      probe.write('ping\n');
+      let response = '';
+      for await (const data of probe) response += data;
+      assert.equal(response, 'existing listener');
+    } finally {
+      await new Promise((resolveClose) => listener.close(resolveClose));
+      await rm(indexDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'CLI stop does not report completion when an owner holds the lock but is not listening',
+  {
+    skip: process.platform === 'win32',
+  },
+  async () => {
+    const indexDir = await mkdtemp(join(tmpdir(), 'chronicles-daemon-starting-'));
+    const lock = new DatabaseSync(join(indexDir, '.daemon-owner.sqlite'));
+    try {
+      lock.exec('BEGIN IMMEDIATE');
+      const stop = spawnSync(
+        process.execPath,
+        [cliScript, 'daemon', 'stop', '--index-dir', indexDir],
+        {
+          encoding: 'utf8',
+          timeout: 5000,
+        },
+      );
+      assert.equal(stop.status, 1, String(stop.error));
+      assert.equal(stop.stdout, '');
+      assert.match(stop.stderr, /Daemon owns the index but is not accepting requests/);
+    } finally {
+      lock.close();
+      await rm(indexDir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'knowledge does not open corrupt history; history requests return the native failure',
+  nativeTest,
+  async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'chronicles-daemon-corrupt-history-'));
+    const indexDir = join(temp, 'index');
+    const notes = join(temp, 'notes');
+    const manifest = join(indexDir, 'chronicles.json');
+    const corrupt = 'not JSON\n';
+    const client = new DaemonClient({ indexDir, daemonScript, binary });
+    const bundles = [{ name: 'personal', path: notes }];
+    const query = { query: 'quincetrail', bundles, options: { limit: 3 } };
+    const cleanup = new DaemonClient({ indexDir, autoStart: false, timeoutMs: 5000 });
+    try {
+      await mkdir(indexDir);
+      await mkdir(notes);
+      await writeFile(manifest, corrupt);
+      await writeFile(
+        join(notes, 'lesson.md'),
+        '---\ntype: lesson\n---\n# Quincetrail\nA synthetic knowledge note.\n',
+      );
+      await client.request('knowledge_refresh', { bundles });
+      assert.equal((await client.request('knowledge_search', query)).hits.length, 1);
+      assert.equal(
+        existsSync(join(indexDir, 'writer.lock')),
+        false,
+        'no history helper opened the archive',
+      );
+      for (const [op, args] of [
+        ['status', {}],
+        ['scan', { roots: [notes] }],
+      ]) {
+        await assert.rejects(client.request(op, args), {
+          message: /incompatible or corrupt chronicles\.json/,
+        });
+      }
+      assert.equal((await client.request('knowledge_search', query)).hits.length, 1);
+      assert.equal(await readFile(manifest, 'utf8'), corrupt);
+      assert.equal(
+        existsSync(join(indexDir, 'meta.json')),
+        false,
+        'no attempt to rebuild corrupt history',
+      );
+    } finally {
+      await cleanup.request('shutdown').catch(() => undefined);
+      await Promise.all([cleanup.close(), client.close()]);
       await rm(temp, { recursive: true, force: true });
     }
   },

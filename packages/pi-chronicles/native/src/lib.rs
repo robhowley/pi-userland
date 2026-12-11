@@ -155,8 +155,9 @@ impl Chronicles {
             .and_then(Value::as_str)
             .context("INVALID_ARGUMENT: op must be a string")?;
         let allowed: &[&str] = match op {
-            "sync" => &["paths", "force"],
+            "sync" => &["paths", "force", "historyPolicy"],
             "scan" => &["roots", "force"],
+            "scan_history" => &["roots", "force", "historyPolicy"],
             "search" => &["query", "filters", "limit", "offset"],
             "read" => &["sourceId", "entryId", "ancestors", "rawOffset", "rawLimit"],
             "status" => &[],
@@ -170,13 +171,24 @@ impl Chronicles {
             bail!("INVALID_ARGUMENT: unknown {op} argument {key:?}");
         }
         match op {
-            "sync" => self.sync(
+            "sync" => self.sync_with_policy(
                 required_strings(&request, "paths")?,
                 optional_bool(&request, "force", false)?,
+                request
+                    .get("historyPolicy")
+                    .map(ingest::HistoryPolicy::parse)
+                    .transpose()?
+                    .as_ref(),
             ),
-            "scan" => self.scan(
+            "scan" | "scan_history" => self.scan_with_policy(
                 required_strings(&request, "roots")?,
                 optional_bool(&request, "force", false)?,
+                if op == "scan_history" {
+                    Some(ingest::HistoryPolicy::parse(&request["historyPolicy"])?)
+                } else {
+                    None
+                }
+                .as_ref(),
             ),
             "search" => self.search(&request),
             "read" => self.read(&request),

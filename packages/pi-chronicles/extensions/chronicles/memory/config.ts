@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { getAgentDir, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { loadOptions, SETTINGS_KEY } from '../options.js';
 
 export interface MemoryBundle {
@@ -32,12 +33,20 @@ type Layer = {
   bundles: Map<string, Entry | false>;
 };
 
+const defaultGuidancePath = (agentDir: string) =>
+  join(agentDir, 'chronicles', 'memory', 'guidance.md');
+const personalPath = (guidanceFile: string) => join(dirname(guidanceFile), 'personal');
+
+export function isDefaultPersonalBundle(config: MemoryConfig, bundle: MemoryBundle): boolean {
+  return bundle.name === 'personal' && bundle.path === personalPath(config.defaultGuidanceFile);
+}
+
 export function loadMemoryConfig(cwd: string, projectTrusted: boolean): MemoryConfig {
   const { agentDir, globalSettings, projectSettings, errors, memory } = loadOptions(
     cwd,
     projectTrusted,
   );
-  const defaultGuidanceFile = join(agentDir, 'chronicles', 'memory', 'guidance.md');
+  const defaultGuidanceFile = defaultGuidancePath(agentDir);
   if (!memory) {
     return {
       enabled: false,
@@ -61,7 +70,7 @@ export function loadMemoryConfig(cwd: string, projectTrusted: boolean): MemoryCo
     [
       'personal',
       {
-        path: join(agentDir, 'chronicles', 'memory', 'personal'),
+        path: personalPath(defaultGuidanceFile),
         description:
           'Personal goals, preferences, constraints, and lessons about working together.',
         readOnly: false,
@@ -114,6 +123,60 @@ export function loadMemoryConfig(cwd: string, projectTrusted: boolean): MemoryCo
     bundles,
     groups,
   };
+}
+
+/** Discover write-guard roots when strict settings validation fails. Never use for memory tools. */
+export function bundlesForFailedConfig(cwd: string, projectTrusted: boolean): MemoryBundle[] {
+  const agentDir = resolve(getAgentDir());
+  const settings = SettingsManager.create(cwd, agentDir, { projectTrusted });
+  const bundles = new Map<string, MemoryBundle>([
+    [
+      'personal',
+      {
+        name: 'personal',
+        path: personalPath(defaultGuidancePath(agentDir)),
+        description: '',
+        readOnly: false,
+      },
+    ],
+  ]);
+  let readOnly = false;
+  for (const [settingsLayer, base] of [
+    [settings.getGlobalSettings(), agentDir],
+    [projectTrusted ? settings.getProjectSettings() : {}, cwd],
+  ] as const) {
+    if (!isRecord(settingsLayer)) continue;
+    const root = settingsLayer[SETTINGS_KEY];
+    if (!isRecord(root)) continue;
+    const memory = root['memory'];
+    if (!isRecord(memory)) continue;
+    if (typeof memory['readOnly'] === 'boolean') readOnly = memory['readOnly'];
+    const entries = memory['bundles'];
+    if (!isRecord(entries)) continue;
+    for (const [name, entry] of Object.entries(entries)) {
+      if (
+        entry === false ||
+        (isRecord(entry) && !Object.hasOwn(entry, 'path') && Array.isArray(entry['bundles']))
+      ) {
+        bundles.delete(name);
+      } else if (isRecord(entry) && Object.hasOwn(entry, 'path')) {
+        try {
+          const path = resolveConfiguredPath(
+            entry['path'],
+            base,
+            `${SETTINGS_KEY}.memory.bundles.${name}.path`,
+          );
+          bundles.set(name, { name, path, description: '', readOnly: entry['readOnly'] === true });
+        } catch {
+          // A malformed registration cannot identify a new root or exempt a known one.
+        }
+      }
+    }
+  }
+  return [...bundles.values()].map((bundle) => ({
+    ...bundle,
+    readOnly: readOnly || bundle.readOnly,
+  }));
 }
 
 export function resolveBundleSelection(
