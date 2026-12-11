@@ -137,11 +137,13 @@ if (prompt !== 'leaf') {
     assert.notEqual(leafState.sessionId, leafState.launcherSessionId);
     assert.match(panel, /Pi process ledger/);
     assert.match(panel, new RegExp(`✓ +anon +${run.runId.slice(0, 8)} +\\d+:\\d{2}`));
+    assert.doesNotMatch(panel, /Partial results/);
     if (linked) {
       assert.match(panel, new RegExp(`↳ ✓ anon +${leaf.runId.slice(0, 8)} +\\d+:\\d{2}`));
-      assert.doesNotMatch(panel, /Partial results/);
+      assert.doesNotMatch(panel, /Child tracking unconfirmed/);
     } else {
-      assert.match(panel, /Partial results/);
+      assert.match(panel, new RegExp(`✓ +anon +${run.runId.slice(0, 8)} +\\d+:\\d{2}[^\\n]* !`));
+      assert.match(panel, /! Child tracking unconfirmed/);
       assert.doesNotMatch(panel, new RegExp(leaf.runId.slice(0, 8)));
     }
   } finally {

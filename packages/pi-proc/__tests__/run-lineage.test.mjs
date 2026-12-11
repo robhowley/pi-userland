@@ -447,8 +447,9 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     assert.notEqual(grandchild.launcherSessionId, originalSessionId);
     assert.equal(grandchild.mode, 'detached');
     const workerRow = new RegExp(`^.│( +)↳ ◷ anon +${short(worker)} +${fileLabels} +│.$`, 'm');
+    // The wrapper can be verified live before the child acknowledges tracking.
     const grandchildRow = new RegExp(
-      `^.│( +)↳ ◷ anon +${short(grandchild)} +${fileLabels} +detached +│.$`,
+      `^.│( +)↳ ◷ anon +${short(grandchild)} +${fileLabels} +(?:! )?detached +│.$`,
       'm',
     );
     // Ignore earlier terminal updates that may have shown only the director or worker.
@@ -460,6 +461,9 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     assert.ok(directorMatch.index < workerMatch.index && workerMatch.index < grandchildMatch.index);
     assert.equal(workerMatch[1].length, directorMatch[1].length + 2);
     assert.equal(grandchildMatch[1].length, workerMatch[1].length + 2);
+    await expect
+      .poll(() => existsSync(file(grandchild, 'tracking-ready')), { timeout: 8000 })
+      .toBe(true);
     ui.clearOutput();
     release('finish-runs-worker');
     const finishedWorker = new RegExp(`^.│ +↳ ✓ anon +${short(worker)} +`, 'm');

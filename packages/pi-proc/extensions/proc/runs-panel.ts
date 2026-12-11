@@ -66,8 +66,12 @@ function runDetails(run: RunTree['rows'][number]): string {
   return run.mode === 'detached' ? 'detached' : '';
 }
 
-function runColumns(width: number, widths: { agent: number; duration: number; details: number }) {
-  const afterMark = width - markWidth;
+function runColumns(
+  width: number,
+  widths: { agent: number; duration: number; details: number; trackingUnconfirmed: boolean },
+) {
+  // Reserve one cell for the warning across all pages. Add spacing only if it fits.
+  const afterMark = Math.max(0, width - markWidth - Number(widths.trackingUnconfirmed));
   const markGap = afterMark >= 3 ? ' ' : '';
   const cols = afterMark - markGap.length;
   const agentContent = Math.max(widths.agent, visibleWidth(agentHeading));
@@ -107,6 +111,7 @@ function renderRun(
   columns: ReturnType<typeof runColumns>,
   runLinks: (runId: string) => string,
 ): string {
+  if (run.trackingUnconfirmed && columns.width <= markWidth) return theme.fg('warning', '!');
   const { mark, color } = statuses[run.status];
   // Match the wait card's blue clock. Reset only the foreground inside the card.
   const indicator =
@@ -131,6 +136,10 @@ function renderRun(
     theme.fg('text', shownName);
   let line = renderColumns(columns, label, theme.fg('muted', id), theme.fg('toolOutput', elapsed));
   if (columns.links) line += columns.gap + theme.fg('muted', runLinks(run.runId));
+  if (run.trackingUnconfirmed) {
+    const gap = Math.min(2, columns.width - visibleWidth(line) - 1);
+    line += ' '.repeat(gap) + theme.fg('warning', '!');
+  }
   const details = runDetails(run);
   const suffix = columns.gap + details;
   return details && visibleWidth(line + suffix) <= columns.width
@@ -174,7 +183,7 @@ export function registerRunsCommand(
             let tree: RunTree | undefined;
             let readError: string | undefined;
             let summary = '';
-            let widths = { agent: 0, duration: 0, details: 0 };
+            let widths = { agent: 0, duration: 0, details: 0, trackingUnconfirmed: false };
             let offset = 0;
             let pageSize = 1;
             let lastOffset = 0;
@@ -227,7 +236,7 @@ export function registerRunsCommand(
               }
               const shownRows: RunTree['rows'] | undefined = liveOnly ? [] : undefined;
               const counts = { running: 0, failed: 0, finished: 0, unknown: 0 };
-              const nextWidths = { agent: 0, duration: 0, details: 0 };
+              const nextWidths = { agent: 0, duration: 0, details: 0, trackingUnconfirmed: false };
               // Count and size all shown runs once, so scrolling cannot shift columns.
               for (const [i, row] of snapshot.rows.entries()) {
                 if (i > 0 && i % rowsPerYield === 0) {
@@ -236,6 +245,7 @@ export function registerRunsCommand(
                 }
                 if (liveBranchRows && !liveBranchRows.has(i)) continue;
                 shownRows?.push(row);
+                if (row.trackingUnconfirmed) nextWidths.trackingUnconfirmed = true;
                 counts[row.status]++;
                 nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
                 if (nextWidths.agent < overlayWidth) {
@@ -322,7 +332,7 @@ export function registerRunsCommand(
                 }
 
                 const emptyMessage = liveOnly
-                  ? 'No running runs'
+                  ? 'No verified running runs'
                   : 'No tracked launches for this conversation';
                 const message =
                   usage || rows.length
@@ -389,12 +399,15 @@ export function registerRunsCommand(
                   ? Math.min(space, Math.max(0, header.length - offset) + maxVisibleRuns)
                   : space;
                 const pageEnd = Math.min(total, offset + pageSize);
+                let showTrackingLegend = false;
                 for (let i = offset; i < pageEnd; i++) {
                   const index = i - header.length;
                   const row = rows[index];
                   if (index < 0) lines.push(header[i]!);
-                  else if (row) lines.push(card(renderRun(row, theme, columns, runLinks)));
-                  else
+                  else if (row) {
+                    if (row.trackingUnconfirmed) showTrackingLegend = true;
+                    lines.push(card(renderRun(row, theme, columns, runLinks)));
+                  } else
                     lines.push(
                       card(
                         theme.fg(
@@ -418,14 +431,27 @@ export function registerRunsCommand(
                     lastOffset && firstRun < afterLastRun
                       ? `${firstRun + 1}–${afterLastRun} of ${rows.length}`
                       : '';
-                  const helpSpace = cols - visibleWidth(range);
+                  const legend = showTrackingLegend
+                    ? ['! Child tracking unconfirmed', '! Tracking unconfirmed', '! Tracking'].find(
+                        (label) => visibleWidth(label) + 5 <= cols, // Leave room for 'Esc  '.
+                      )
+                    : undefined;
+                  const footerSpace = legend ? cols - visibleWidth(legend) - 2 : cols;
+                  const helpSpace = footerSpace - visibleWidth(range);
                   const helpWithRange = range
                     ? hints.find((hint) => visibleWidth(hint) + 2 <= helpSpace)
                     : undefined;
                   const footer = helpWithRange
                     ? pad(helpWithRange, helpSpace) + range
-                    : (hints.find((hint) => visibleWidth(hint) <= cols) ?? 'Esc');
-                  lines.push(line(theme.fg('dim', footer)));
+                    : (hints.find((hint) => visibleWidth(hint) <= footerSpace) ?? 'Esc');
+                  lines.push(
+                    line(
+                      legend
+                        ? theme.fg('dim', pad(footer, cols - visibleWidth(legend))) +
+                            theme.fg('warning', legend)
+                        : theme.fg('dim', footer),
+                    ),
+                  );
                 }
                 if (!framed) return lines;
                 const rule = '─'.repeat(width - 2);

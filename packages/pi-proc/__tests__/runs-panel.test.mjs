@@ -203,28 +203,54 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
   await open;
 });
 
-test('short agent names keep the wider column and nested status follows the arrow', async () => {
+test('the affected run carries the tracking warning and only its page has the legend', async () => {
   const rows = [
     { runId: '38797b5b', durationMs: 90_000 },
     { runId: '0d8a0521', durationMs: 54_000, depth: 1 },
-    { runId: 'beb9ef49', durationMs: 2000, depth: 1, status: 'failed' },
+    { runId: 'beb9ef49', durationMs: 2000, depth: 1, status: 'failed', trackingUnconfirmed: true },
   ].map((row) => ({ ...root, agent: undefined, ...row }));
-  const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
+  const readTree = vi
+    .fn()
+    .mockResolvedValueOnce({ rows, partial: false })
+    .mockResolvedValue({
+      rows: rows.map((row) => ({ ...row, trackingUnconfirmed: undefined })),
+      partial: false,
+    });
+  const h = harness(readTree);
   const open = h.open();
   await tick();
+  const view = h.view();
+  const legend = /! Child tracking unconfirmed/;
   assert.deepEqual(
-    h
-      .view()
+    view
       .split('\n')
       .filter((line) => line.includes(links))
-      .map((line) => line.slice(1, line.indexOf(links) + links.length)),
+      .map((line) => line.slice(1).replace(/ +│$/, '')),
     [
       '    ✓ anon              38797b5b  01:30   prompt  stdout  stderr',
       '      ↳ ✓ anon          0d8a0521  00:54   prompt  stdout  stderr',
-      '      ↳ ✕ anon          beb9ef49  00:02   prompt  stdout  stderr',
+      '      ↳ ✕ anon          beb9ef49  00:02   prompt  stdout  stderr  !',
     ],
   );
-  h.host.panel.handleInput('\x1b');
+  assert.match(view, /Esc close +! Child tracking unconfirmed +│$/m);
+  assert.doesNotMatch(view, /Partial results/);
+  h.host.ui.terminal.rows = 40;
+  for (const width of [1, 2, 15, 35, 45, 64, 78]) {
+    assert.equal([...h.view(width).matchAll(/! *│?$/gm)].length, 1);
+  }
+
+  h.host.ui.terminal.rows = 6;
+  const panel = h.host.panel;
+  assert.match(h.view(), /38797b5b/);
+  assert.doesNotMatch(h.view(), legend);
+  panel.handleInput('\x1b[6~');
+  panel.handleInput('\x1b[6~');
+  assert.match(h.view(), /beb9ef49 .* !/);
+  assert.match(h.view(), legend);
+  await advance();
+  assert.match(h.view(), /↳ ✕ anon +beb9ef49/);
+  assert.doesNotMatch(h.view(), /!/);
+  panel.handleInput('\x1b');
   await open;
 });
 
@@ -418,14 +444,17 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.deepEqual(readTree.mock.calls, [[conversation], [conversation], [conversation]]);
 });
 
-test.each([false, true])('ps reports no running runs (partial: %s)', async (partial) => {
-  const rows = [root, { ...root, runId: 'bbbbbbbb' + root.runId.slice(8), status: 'unknown' }];
+test.each([false, true])('ps hides past-run tracking notes (partial: %s)', async (partial) => {
+  const rows = [
+    { ...root, trackingUnconfirmed: true },
+    { ...root, runId: 'bbbbbbbb' + root.runId.slice(8), status: 'unknown' },
+  ];
   const h = harness(vi.fn().mockResolvedValue({ rows, partial }));
   const open = h.open('ps');
   await tick();
-  assert.match(h.view(), /No running runs/);
+  assert.match(h.view(), /No verified running runs/);
   assert.equal(h.view().includes('Partial results'), partial);
-  assert.doesNotMatch(h.view(), /Director|1 unknown|1 finished|Run ID/);
+  assert.doesNotMatch(h.view(), /Director|1 unknown|1 finished|Run ID|!/);
   h.host.ui.terminal.rows = 4;
   assert.match(h.view(12), /Esc · ↑↓$/);
   assert.doesNotMatch(h.view(12), runRange);
@@ -434,7 +463,8 @@ test.each([false, true])('ps reports no running runs (partial: %s)', async (part
 });
 
 test.each(['ls', 'ps'])('/proc %s reserves 16 list rows', async (command) => {
-  const empty = command === 'ps' ? /No running runs/ : /No tracked launches for this conversation/;
+  const empty =
+    command === 'ps' ? /No verified running runs/ : /No tracked launches for this conversation/;
   for (const count of [0, 1, 15, 16, 17]) {
     const rows = finishedRows(count).map((row) => ({
       ...row,
@@ -792,7 +822,7 @@ test.each(['ls', 'ps'])(
     );
     assert.doesNotMatch(
       h.view(),
-      /No tracked launches|No running runs|Partial results|Reading runs|Run ID/,
+      /No tracked launches|No verified running runs|Partial results|Reading runs|Run ID/,
     );
     assert.equal(h.view().split('\n').length, 6);
     await advance();

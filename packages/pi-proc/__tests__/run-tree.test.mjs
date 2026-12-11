@@ -248,25 +248,32 @@ test('an unrelated dangling edge does not affect an empty lookup or a launch bel
   });
 });
 
-test('a reachable run without a startup acknowledgement leaves coverage partial, not its status', async () => {
+test('marks only the run with unconfirmed child tracking, independently of status', async () => {
   const root = run();
-  const child = run({ parentRunId: root }, false);
+  const child = run({ parentRunId: root, status: 'failed' }, false);
   const grandchild = run({ parentRunId: child });
-  run({ launcherSessionId: otherSession }, false);
+  const unrelated = run({ launcherSessionId: otherSession }, false);
 
   const tree = await readRunTree(session);
-  assert.equal(tree.partial, true);
+  assert.equal(tree.partial, false);
   assert.deepEqual(
-    tree.rows.map((row) => [row.runId, row.depth, row.status]),
+    tree.rows.map(({ runId, depth, status, trackingUnconfirmed }) => [
+      runId,
+      depth,
+      status,
+      trackingUnconfirmed,
+    ]),
     [
-      [root, 0, 'finished'],
-      [child, 1, 'finished'],
-      [grandchild, 2, 'finished'],
+      [root, 0, 'finished', undefined],
+      [child, 1, 'failed', true],
+      [grandchild, 2, 'finished', undefined],
     ],
   );
   writeFileSync(join(runs, child, 'tracking-ready'), '');
-  assert.equal((await readRunTree(session)).partial, false);
-  assert.equal((await readRunTree(otherSession)).partial, true);
+  assert.ok((await readRunTree(session)).rows.every((row) => !row.trackingUnconfirmed));
+  const other = await readRunTree(otherSession);
+  assert.equal(other.rows[0].runId, unrelated);
+  assert.equal(other.rows[0].trackingUnconfirmed, true);
 });
 
 test('projects valid exit evidence without changing ledger rows or run files', async () => {
