@@ -347,7 +347,7 @@ function storeSnapshot(store) {
 
 const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
 const short = (run) => run.runId.slice(0, 8);
-const rootRow = (run, glyph = '[◷✓]') => `^.│ +${glyph}( +)anon +${short(run)} +`;
+const rootRow = (run, glyph = '[◷✓]') => `^.│( +)${glyph} anon +${short(run)} +`;
 const scopeCount = (count) => new RegExp(`^.│ +Current session +${count} +│.$`, 'm');
 const fileLabels = 'prompt  stdout  stderr';
 
@@ -446,9 +446,10 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     assert.equal(grandchild.launcherSessionId, worker.sessionId);
     assert.notEqual(grandchild.launcherSessionId, originalSessionId);
     assert.equal(grandchild.mode, 'detached');
-    const workerRow = new RegExp(`^.│ +◷( +)↳ +anon +${short(worker)} +${fileLabels} +│.$`, 'm');
+    const workerRow = new RegExp(`^.│( +)↳ ◷ anon +${short(worker)} +${fileLabels} +│.$`, 'm');
+    // The wrapper can be verified live before the child acknowledges tracking.
     const grandchildRow = new RegExp(
-      `^.│ +◷( +)↳ +anon +${short(grandchild)} +${fileLabels} +detached +│.$`,
+      `^.│( +)↳ ◷ anon +${short(grandchild)} +${fileLabels} +(?:! )?detached +│.$`,
       'm',
     );
     // Ignore earlier terminal updates that may have shown only the director or worker.
@@ -458,13 +459,14 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     const grandchildMatch = rows.match(grandchildRow);
     assert.ok(directorMatch && workerMatch && grandchildMatch, rows);
     assert.ok(directorMatch.index < workerMatch.index && workerMatch.index < grandchildMatch.index);
-    assert.ok(
-      directorMatch[1].length < workerMatch[1].length &&
-        workerMatch[1].length < grandchildMatch[1].length,
-    );
+    assert.equal(workerMatch[1].length, directorMatch[1].length + 2);
+    assert.equal(grandchildMatch[1].length, workerMatch[1].length + 2);
+    await expect
+      .poll(() => existsSync(file(grandchild, 'tracking-ready')), { timeout: 8000 })
+      .toBe(true);
     ui.clearOutput();
     release('finish-runs-worker');
-    const finishedWorker = new RegExp(`^.│ +✓ +↳ +anon +${short(worker)} +`, 'm');
+    const finishedWorker = new RegExp(`^.│ +↳ ✓ anon +${short(worker)} +`, 'm');
     await ui.see(finishedWorker);
     ui.input('\x1b');
     await firstPanel;
@@ -504,10 +506,7 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     const beforeReopen = storeSnapshot(store);
     const directorHistory = new RegExp(`${rootRow(director, '✓')}\\d+:\\d{2} +${fileLabels}`, 'm');
     const detachedRow = (mark) =>
-      new RegExp(
-        `^.│ +${mark} +↳ +anon +${short(grandchild)} +- +${fileLabels} +detached +│.$`,
-        'm',
-      );
+      new RegExp(`^.│ +↳ ${mark} anon +${short(grandchild)} +- +${fileLabels} +detached +│.$`, 'm');
     const counts = scopeCount('1 running · 2 finished');
     await checkPanel('/proc ps', counts, directorHistory, finishedWorker, detachedRow('◷'));
     for (const run of [director, worker, grandchild]) assertRunLinks(ui.rawOutput(), run, file);

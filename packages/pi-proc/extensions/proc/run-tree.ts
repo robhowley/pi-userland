@@ -11,6 +11,7 @@ export type RunTreeRun = {
   status: 'running' | 'failed' | 'finished' | 'unknown';
   exitCode?: number | null;
   durationMs?: number;
+  trackingUnconfirmed?: true;
 };
 
 export type RunTree = {
@@ -152,13 +153,14 @@ export async function projectRunTree(
   const project = async ({ state, startedAtMs, finishedAtMs }: ReadRun): Promise<RunTreeRun> => {
     const { runId, mode, agent } = state;
     const dir = join(runsDir, runId);
-    try {
-      if (!(await lstat(join(dir, trackingReadyFile))).isFile()) tree.partial = true;
-    } catch {
-      // A missing or unreadable acknowledgement leaves a coverage gap, not a status change.
-      tree.partial = true;
-    }
-    const row = { runId, mode, ...(agent === undefined ? {} : { agent }) };
+    const row: Omit<RunTreeRun, 'status'> = {
+      runId,
+      mode,
+      ...(agent === undefined ? {} : { agent }),
+    };
+    // A missing or unreadable acknowledgement affects child tracking, not run status.
+    const ready = await lstat(join(dir, trackingReadyFile)).catch(() => undefined);
+    if (!ready?.isFile()) row.trackingUnconfirmed = true;
     if (state.status === 'completed' || state.status === 'failed')
       return {
         ...row,

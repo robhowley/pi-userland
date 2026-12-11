@@ -31,7 +31,12 @@ Give Pi this prompt:
 
 Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors.
 
-`Partial results` means discovery or tracking is incomplete. `Unknown` means the status of a listed run could not be confirmed. If the ledger cannot be read, the panel shows the error instead.
+<details>
+<summary>See the process ledger</summary>
+
+![Process ledger showing agent names, nested runs, durations, and links to prompts and logs](https://raw.githubusercontent.com/robhowley/pi-userland/55874cefa0623df905265a149e3c9789a9e7fc85/packages/pi-proc/img/proc-ls.png)
+
+</details>
 
 ## Examples
 
@@ -127,7 +132,7 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 
 - The SQLite store is `<agentDir>/pi-proc/ledger/` by default, or `$PI_PROC_HOME/ledger/` if set. `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile; `PI_PROC_HOME` does not affect agent lookup.
 - `ledger.sqlite` tracks run status, parent runs, and which sessions are in use. Prompts and logs stay in `runs/<runId>/`. pi-proc doesn't delete old runs.
-- Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` shows `Partial results`.
+- Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` marks that launch with `!`.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
 - You cannot resume a session while its previous process group is still running.

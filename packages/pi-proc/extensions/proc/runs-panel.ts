@@ -18,12 +18,17 @@ const statuses = {
   unknown: { mark: '?', color: 'toolOutput' },
 } as const;
 
-const overlayWidth = 78;
-const maxVisibleRuns = 24;
+const baseOverlayWidth = 78;
+const maxOverlayWidth = 100;
+const trackingGap = 2;
+const maxVisibleRuns = 16;
 const rowsPerYield = 1024;
 const idWidth = 8;
 const markWidth = Math.max(...Object.values(statuses).map(({ mark }) => visibleWidth(mark)));
 const agentHeading = 'Agent';
+const minAgentWidth = 17;
+const branch = '↳ ';
+const branchWidth = visibleWidth(branch);
 const durationHeading = 'Duration';
 const runLinksWidth = visibleWidth('prompt  stdout  stderr');
 const darkInlay = rgbColor(25, 40, 64);
@@ -60,45 +65,54 @@ function formatDuration(ms: number): string {
 }
 
 function runDetails(run: RunTree['rows'][number]): string {
-  return [
-    run.status === 'failed' && typeof run.exitCode === 'number' ? `exit ${run.exitCode}` : '',
-    run.mode === 'detached' ? 'detached' : '',
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  return run.mode === 'detached' ? 'detached' : '';
 }
 
-function runColumns(width: number, widths: { agent: number; duration: number; details: number }) {
-  const afterMark = width - markWidth;
-  const markGap = afterMark >= 12 ? '  ' : afterMark >= 3 ? ' ' : '';
+function panelInsets(width: number) {
+  const roomForFrame = width >= 24;
+  const inset = width >= 54 ? '  ' : width >= 30 ? ' ' : '';
+  const cols = width - 2 * (Number(roomForFrame) + inset.length);
+  const cardInset = width >= 54 ? '  ' : width >= 38 ? ' ' : '';
+  const cardCols = cols - 2 * cardInset.length;
+  return { roomForFrame, inset, cols, cardInset, cardCols };
+}
+
+function runColumns(
+  width: number,
+  widths: { agent: number; duration: number; details: number; trackingUnconfirmed: boolean },
+) {
+  // Reserve one cell for the warning across all pages. Add spacing only if it fits.
+  const afterMark = Math.max(0, width - markWidth - Number(widths.trackingUnconfirmed));
+  const markGap = afterMark >= 3 ? ' ' : '';
   const cols = afterMark - markGap.length;
-  const preferredAgent = Math.max(widths.agent, visibleWidth(agentHeading));
-  // Reserve the whole link group alongside a full ID and room for the agent.
-  const links = cols >= idWidth + Math.min(preferredAgent, 20) + runLinksWidth + 2;
-  const gap = !links && cols >= 52 ? '   ' : ' ';
+  const agentContent = Math.max(widths.agent, visibleWidth(agentHeading));
+  const preferredAgent = Math.max(agentContent, minAgentWidth);
+  // Keep the same width cutoffs for links and wider column gaps.
+  const links = cols >= idWidth + Math.min(agentContent, 20) + runLinksWidth + 3;
+  const gap = !links && cols >= 53 ? '   ' : ' ';
   const id = cols >= idWidth + gap.length + 3 ? idWidth : Math.min(4, cols);
   const nameRoom = cols - id - gap.length - (links ? gap.length + runLinksWidth : 0);
   // In the linked layout, shorten names first but keep room for the ancestry arrow.
-  const minAgent = Math.min(preferredAgent, links ? 4 : 20);
+  const minAgent = Math.min(agentContent, links ? 4 : 20);
   const duration = nameRoom - gap.length - widths.duration >= minAgent ? widths.duration : 0;
   let agentRoom = nameRoom - (duration ? gap.length + duration : 0);
   const detailSpace = widths.details ? gap.length + widths.details : 0;
   if (agentRoom - detailSpace >= minAgent) agentRoom -= detailSpace;
   const agent = Math.max(0, Math.min(preferredAgent, agentRoom));
-  return { width, markGap, gap, agent, id, duration, links };
+  const warningGap = widths.trackingUnconfirmed ? trackingGap : 0;
+  const spareWidth = Math.max(0, agentRoom - agent - warningGap);
+  return { width, markGap, gap, agent, id, duration, links, spareWidth };
 }
 
 function renderColumns(
   { markGap, gap, agent, id, duration }: ReturnType<typeof runColumns>,
-  mark: string,
-  name: string,
+  label: string,
   runId: string,
   elapsed: string,
 ): string {
   return (
-    pad(mark, markWidth) +
-    markGap +
-    (agent ? pad(name, agent) + gap : '') +
+    pad(label, markWidth + markGap.length + agent) +
+    (agent ? gap : '') +
     pad(runId, id) +
     (duration ? gap + center(elapsed, duration) : '')
   );
@@ -110,29 +124,35 @@ function renderRun(
   columns: ReturnType<typeof runColumns>,
   runLinks: (runId: string) => string,
 ): string {
+  if (run.trackingUnconfirmed && columns.width <= markWidth) return theme.fg('warning', '!');
   const { mark, color } = statuses[run.status];
   // Match the wait card's blue clock. Reset only the foreground inside the card.
   const indicator =
     typeof color === 'number' ? `\x1b[${color}m${mark}\x1b[39m` : theme.fg(color, mark);
   const name = runName(run);
-  const arrow = run.depth && columns.agent >= visibleWidth('↳ ') ? '↳ ' : '';
   // Leave room for a wide grapheme and an ellipsis before adding depth spacing.
   const nameReserve = visibleWidth(fit(name, 3));
-  const maxDepth = Math.max(0, Math.floor((columns.agent - visibleWidth(arrow) - nameReserve) / 2));
-  const indent = '  '.repeat(Math.min(run.depth, maxDepth)) + arrow;
-  const nameWidth = columns.agent - visibleWidth(indent);
+  const maxIndentLevels = Math.max(0, Math.floor((columns.agent - branchWidth - nameReserve) / 2));
+  const prefix =
+    run.depth && columns.agent > branchWidth
+      ? '  '.repeat(Math.min(run.depth, maxIndentLevels)) + branch
+      : '';
+  const nameWidth = columns.agent - visibleWidth(prefix);
   // Clip plain text before coloring so truncation cannot reset the card background.
   const shownName = nameWidth > 0 ? fit(name, nameWidth) : '';
   const id = fit(singleLine(run.runId).slice(0, idWidth), columns.id, '');
   const elapsed = run.durationMs === undefined ? '-' : formatDuration(run.durationMs);
-  let line = renderColumns(
-    columns,
-    indicator,
-    theme.fg('muted', indent) + theme.fg('text', shownName),
-    theme.fg('muted', id),
-    theme.fg('toolOutput', elapsed),
-  );
+  const label =
+    theme.fg('muted', prefix) +
+    pad(indicator, markWidth) +
+    columns.markGap +
+    theme.fg('text', shownName);
+  let line = renderColumns(columns, label, theme.fg('muted', id), theme.fg('toolOutput', elapsed));
   if (columns.links) line += columns.gap + theme.fg('muted', runLinks(run.runId));
+  if (run.trackingUnconfirmed) {
+    const gap = Math.min(trackingGap, columns.width - visibleWidth(line) - 1);
+    line += ' '.repeat(gap) + theme.fg('warning', '!');
+  }
   const details = runDetails(run);
   const suffix = columns.gap + details;
   return details && visibleWidth(line + suffix) <= columns.width
@@ -162,6 +182,7 @@ export function registerRunsCommand(
       const launcherSessionId =
         liveOnly || command === 'ls' ? ctx.sessionManager.getSessionId() : undefined;
       let closed = false;
+      let preferredWidth = baseOverlayWidth;
       let terminal: Terminal | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const dispose = () => {
@@ -176,7 +197,7 @@ export function registerRunsCommand(
             let tree: RunTree | undefined;
             let readError: string | undefined;
             let summary = '';
-            let widths = { agent: 0, duration: 0, details: 0 };
+            let widths = { agent: 0, duration: 0, details: 0, trackingUnconfirmed: false };
             let offset = 0;
             let pageSize = 1;
             let lastOffset = 0;
@@ -202,6 +223,7 @@ export function registerRunsCommand(
                 if (!closed) {
                   tree = undefined;
                   summary = '';
+                  preferredWidth = baseOverlayWidth;
                   readError = `Cannot read ledger: ${singleLine(error instanceof Error ? error.message : String(error))}`;
                   tui.requestRender();
                   schedule(1000);
@@ -229,7 +251,7 @@ export function registerRunsCommand(
               }
               const shownRows: RunTree['rows'] | undefined = liveOnly ? [] : undefined;
               const counts = { running: 0, failed: 0, finished: 0, unknown: 0 };
-              const nextWidths = { agent: 0, duration: 0, details: 0 };
+              const nextWidths = { agent: 0, duration: 0, details: 0, trackingUnconfirmed: false };
               // Count and size all shown runs once, so scrolling cannot shift columns.
               for (const [i, row] of snapshot.rows.entries()) {
                 if (i > 0 && i % rowsPerYield === 0) {
@@ -238,13 +260,14 @@ export function registerRunsCommand(
                 }
                 if (liveBranchRows && !liveBranchRows.has(i)) continue;
                 shownRows?.push(row);
+                if (row.trackingUnconfirmed) nextWidths.trackingUnconfirmed = true;
                 counts[row.status]++;
                 nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
-                if (nextWidths.agent < overlayWidth) {
-                  const indentWidth = row.depth ? 2 * row.depth + visibleWidth('↳ ') : 0;
-                  const nameWidth = visibleWidth(fit(runName(row), overlayWidth));
+                if (nextWidths.agent < maxOverlayWidth) {
+                  const indentWidth = row.depth ? 2 * row.depth + branchWidth : 0;
+                  const nameWidth = visibleWidth(fit(runName(row), maxOverlayWidth));
                   nextWidths.agent = Math.min(
-                    overlayWidth,
+                    maxOverlayWidth,
                     Math.max(nextWidths.agent, indentWidth + nameWidth),
                   );
                 }
@@ -257,6 +280,8 @@ export function registerRunsCommand(
                 }
               }
               widths = nextWidths;
+              const { spareWidth } = runColumns(panelInsets(maxOverlayWidth).cardCols, widths);
+              preferredWidth = Math.max(baseOverlayWidth, maxOverlayWidth - spareWidth);
               summary = Object.entries(counts)
                 .filter(([, count]) => count > 0)
                 .map(([status, count]) => `${count} ${status}`)
@@ -288,11 +313,7 @@ export function registerRunsCommand(
               },
               render(width: number) {
                 if (width <= 0) return [];
-                const roomForFrame = width >= 24;
-                const inset = width >= 54 ? '  ' : width >= 30 ? ' ' : '';
-                const cols = width - 2 * (Number(roomForFrame) + inset.length);
-                const cardInset = width >= 54 ? '  ' : width >= 38 ? ' ' : '';
-                const cardCols = cols - 2 * cardInset.length;
+                const { roomForFrame, inset, cols, cardInset, cardCols } = panelInsets(width);
                 const rows = tree?.rows ?? [];
                 const usage = launcherSessionId === undefined;
                 const title = usage ? 'Usage: /proc ls | /proc ps' : 'Pi process ledger';
@@ -324,7 +345,7 @@ export function registerRunsCommand(
                 }
 
                 const emptyMessage = liveOnly
-                  ? 'No running runs'
+                  ? 'No verified running runs'
                   : 'No tracked launches for this conversation';
                 const message =
                   usage || rows.length
@@ -349,18 +370,19 @@ export function registerRunsCommand(
                 if (showHeadings) {
                   const headings = renderColumns(
                     columns,
-                    '',
-                    agentHeading,
+                    ' '.repeat(markWidth + columns.markGap.length) + agentHeading,
                     center('Run ID', columns.id),
                     durationHeading,
                   );
                   cardHeader.push(theme.fg('dim', headings));
                 }
+                const listSpace = runSpace - Number(showHeadings);
+                const listPadding =
+                  tree && listSpace >= maxVisibleRuns
+                    ? Math.max(0, maxVisibleRuns - bodyLength)
+                    : 0;
                 const spare =
-                  runSpace -
-                  Number(showHeadings) -
-                  Math.min(rows.length, maxVisibleRuns) -
-                  messages.length;
+                  listSpace - Math.min(rows.length, maxVisibleRuns) - messages.length - listPadding;
                 const cardPadding = framed && rows.length > 0 && spare >= 1;
                 const bottomGap = cardPadding && spare >= 2;
                 const viewport =
@@ -390,12 +412,15 @@ export function registerRunsCommand(
                   ? Math.min(space, Math.max(0, header.length - offset) + maxVisibleRuns)
                   : space;
                 const pageEnd = Math.min(total, offset + pageSize);
+                let showTrackingLegend = false;
                 for (let i = offset; i < pageEnd; i++) {
                   const index = i - header.length;
                   const row = rows[index];
                   if (index < 0) lines.push(header[i]!);
-                  else if (row) lines.push(card(renderRun(row, theme, columns, runLinks)));
-                  else
+                  else if (row) {
+                    if (row.trackingUnconfirmed) showTrackingLegend = true;
+                    lines.push(card(renderRun(row, theme, columns, runLinks)));
+                  } else
                     lines.push(
                       card(
                         theme.fg(
@@ -405,6 +430,8 @@ export function registerRunsCommand(
                       ),
                     );
                 }
+                // Pad only the rendered list, not the content that can be scrolled.
+                for (let i = 0; i < listPadding; i++) lines.push(card(''));
                 if (cardPadding) lines.push(card(''));
                 if (bottomGap) lines.push(line(''));
                 if (showFooter) {
@@ -417,14 +444,27 @@ export function registerRunsCommand(
                     lastOffset && firstRun < afterLastRun
                       ? `${firstRun + 1}–${afterLastRun} of ${rows.length}`
                       : '';
-                  const helpSpace = cols - visibleWidth(range);
+                  const legend = showTrackingLegend
+                    ? ['! Child tracking unconfirmed', '! Tracking unconfirmed', '! Tracking'].find(
+                        (label) => visibleWidth(label) + 5 <= cols, // Leave room for 'Esc  '.
+                      )
+                    : undefined;
+                  const footerSpace = legend ? cols - visibleWidth(legend) - 2 : cols;
+                  const helpSpace = footerSpace - visibleWidth(range);
                   const helpWithRange = range
                     ? hints.find((hint) => visibleWidth(hint) + 2 <= helpSpace)
                     : undefined;
                   const footer = helpWithRange
                     ? pad(helpWithRange, helpSpace) + range
-                    : (hints.find((hint) => visibleWidth(hint) <= cols) ?? 'Esc');
-                  lines.push(line(theme.fg('dim', footer)));
+                    : (hints.find((hint) => visibleWidth(hint) <= footerSpace) ?? 'Esc');
+                  lines.push(
+                    line(
+                      legend
+                        ? theme.fg('dim', pad(footer, cols - visibleWidth(legend))) +
+                            theme.fg('warning', legend)
+                        : theme.fg('dim', footer),
+                    ),
+                  );
                 }
                 if (!framed) return lines;
                 const rule = '─'.repeat(width - 2);
@@ -435,7 +475,9 @@ export function registerRunsCommand(
           {
             overlay: true,
             overlayOptions: {
-              width: overlayWidth,
+              get width() {
+                return preferredWidth;
+              },
               margin: {
                 // With a single row or column, a leading margin would hide the panel.
                 get top() {
