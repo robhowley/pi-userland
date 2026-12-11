@@ -17,7 +17,7 @@ const { InteractiveMode } = await import(
 const { loadThemeFromPath, setThemeInstance, theme } = await import(
   new URL('./dist/modes/interactive/theme/theme.js', hostPackage)
 );
-const { compositeTuiLine, visibleWidth } = await import(
+const { CombinedAutocompleteProvider, compositeTuiLine, visibleWidth } = await import(
   createRequire(hostPackage).resolve('@earendil-works/pi-tui')
 );
 setThemeInstance(
@@ -56,10 +56,11 @@ function harness(readTree) {
     },
   };
   const handlers = {};
+  let command;
   registerRunsCommand(
     {
-      registerCommand(name, command) {
-        handlers[name] = command.handler;
+      registerCommand(name, options) {
+        command = { name, ...options };
       },
       on(event, handler) {
         handlers[event] = handler;
@@ -77,7 +78,8 @@ function harness(readTree) {
   return {
     host,
     ctx,
-    open: (args = 'ls') => handlers.proc(args, ctx),
+    command,
+    open: (args = 'ls') => command.handler(args, ctx),
     shutdown: () => handlers.session_shutdown(),
     view(width = 78) {
       const lines = host.panel.render(width);
@@ -91,6 +93,30 @@ function harness(readTree) {
 
 const tick = () => vi.advanceTimersByTimeAsync(0);
 const advance = () => vi.advanceTimersByTimeAsync(1000);
+
+test('Pi completes the ls argument for /proc', async () => {
+  const { command } = harness(vi.fn());
+  const provider = new CombinedAutocompleteProvider([command], process.cwd());
+  const options = { signal: new AbortController().signal };
+  for (const input of ['/proc ', '/proc l']) {
+    const suggestions = await provider.getSuggestions([input], 0, input.length, options);
+    assert.deepEqual(
+      suggestions?.items.map(({ value }) => value),
+      ['ls'],
+    );
+    const completed = provider.applyCompletion(
+      [input],
+      0,
+      input.length,
+      suggestions.items[0],
+      suggestions.prefix,
+    );
+    assert.deepEqual(completed.lines, ['/proc ls']);
+  }
+  for (const input of ['/proc x', '/proc ls ']) {
+    assert.equal(await provider.getSuggestions([input], 0, input.length, options), null);
+  }
+});
 
 test('the 80×14 ledger frames one inset, uninterrupted surface over the transcript', async () => {
   const rows = ['verifier', '0123456789'.repeat(12), `\x1b[41m${'長'.repeat(80)}\x1b[0m`].map(

@@ -135,6 +135,8 @@ export function registerRunsCommand(
 
   pi.registerCommand('proc', {
     description: 'Show runs for this conversation: /proc ls',
+    getArgumentCompletions: (prefix) =>
+      'ls'.startsWith(prefix) ? [{ value: 'ls', label: 'ls' }] : null,
     handler: async (args, ctx) => {
       if (ctx.mode !== 'tui' || closePanel) return;
       const launcherSessionId =
