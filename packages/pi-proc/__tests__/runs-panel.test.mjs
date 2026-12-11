@@ -94,26 +94,33 @@ function harness(readTree) {
 const tick = () => vi.advanceTimersByTimeAsync(0);
 const advance = () => vi.advanceTimersByTimeAsync(1000);
 
-test('Pi completes the ls argument for /proc', async () => {
+test('Pi completes the ls and ps arguments for /proc', async () => {
   const { command } = harness(vi.fn());
   const provider = new CombinedAutocompleteProvider([command], process.cwd());
   const options = { signal: new AbortController().signal };
-  for (const input of ['/proc ', '/proc l']) {
+  for (const [input, expected] of [
+    ['/proc ', ['ls', 'ps']],
+    ['/proc l', ['ls']],
+    ['/proc p', ['ps']],
+    ['/proc ps', ['ps']],
+  ]) {
     const suggestions = await provider.getSuggestions([input], 0, input.length, options);
     assert.deepEqual(
       suggestions?.items.map(({ value }) => value),
-      ['ls'],
+      expected,
     );
-    const completed = provider.applyCompletion(
-      [input],
-      0,
-      input.length,
-      suggestions.items[0],
-      suggestions.prefix,
-    );
-    assert.deepEqual(completed.lines, ['/proc ls']);
+    for (const item of suggestions.items) {
+      const completed = provider.applyCompletion(
+        [input],
+        0,
+        input.length,
+        item,
+        suggestions.prefix,
+      );
+      assert.deepEqual(completed.lines, [`/proc ${item.value}`]);
+    }
   }
-  for (const input of ['/proc x', '/proc ls ']) {
+  for (const input of ['/proc x', '/proc ls ', '/proc ps ']) {
     assert.equal(await provider.getSuggestions([input], 0, input.length, options), null);
   }
 });
@@ -262,6 +269,70 @@ const finishedRows = (count) =>
   }));
 const visibleRuns = (view) => [...view.matchAll(/✓ +Director +([0-9a-f]{8})/g)].map(([, id]) => id);
 const shortIds = (rows) => rows.map((row) => row.runId.slice(0, 8));
+
+test('ps keeps running rows and their ancestors, refreshes them, and leaves history to ls', async () => {
+  const branch = [
+    {},
+    { agent: 'Completed sibling', depth: 1, durationMs: 80_000 },
+    { agent: 'Intermediate', status: 'unknown', depth: 1 },
+    { agent: 'Worker', status: 'running', depth: 2 },
+    { agent: 'Unknown sibling', status: 'unknown', depth: 2 },
+    { agent: 'Live root', status: 'running' },
+    { agent: 'Completed child', depth: 1 },
+    { agent: 'Archived root' },
+  ];
+  const rows = finishedRows(37).map((row, i) => ({ ...row, ...branch[i] }));
+  const after = rows.map((row) => (row.agent === 'Worker' ? { ...row, status: 'finished' } : row));
+  const readTree = vi
+    .fn()
+    .mockResolvedValueOnce({ rows, partial: false })
+    .mockResolvedValue({ rows: after, partial: false });
+  const h = harness(readTree);
+  h.host.ui.terminal.rows = 40;
+  const live = h.open(' ps ');
+  await tick();
+  const panel = h.host.panel;
+  const first = h.view();
+  assert.match(first, /Current session +2 running · 1 finished · 1 unknown/);
+  assert.match(
+    first,
+    /✓  Director +00000000 +│\n│ +\? {4}↳ Intermediate +00000002 +│\n│ +◷ {6}↳ Worker +00000003 +│\n│ +◷  Live root +00000005 +│/,
+  );
+  assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll/);
+
+  await advance();
+  assert.equal(h.host.panel, panel);
+  const refreshed = h.view();
+  assert.match(refreshed, /Current session +1 running +│/);
+  assert.match(refreshed, /◷  Live root +00000005/);
+  assert.doesNotMatch(refreshed, /Director|Intermediate|Worker/);
+  panel.handleInput('\x1b');
+  await live;
+
+  const history = h.open();
+  await tick();
+  const full = h.view();
+  assert.match(full, /Current session +1 running · 34 finished · 2 unknown/);
+  assert.match(full, /Completed sibling +00000001 +01:20/);
+  assert.match(full, /Unknown sibling +00000004/);
+  assert.match(full, /Completed child +00000006/);
+  assert.match(full, /Archived root +00000007/);
+  h.host.panel.handleInput('\x1b');
+  await history;
+  assert.deepEqual(readTree.mock.calls, [[conversation], [conversation], [conversation]]);
+});
+
+test.each([false, true])('ps reports no running runs (partial: %s)', async (partial) => {
+  const rows = [root, { ...root, runId: 'bbbbbbbb' + root.runId.slice(8), status: 'unknown' }];
+  const h = harness(vi.fn().mockResolvedValue({ rows, partial }));
+  const open = h.open('ps');
+  await tick();
+  assert.match(h.view(), /No running runs/);
+  assert.equal(h.view().includes('Partial results'), partial);
+  assert.doesNotMatch(h.view(), /Director|1 unknown|1 finished|Run ID/);
+  h.host.panel.handleInput('\x1b');
+  await open;
+});
 
 test('sixteen runs and headings fit at 80×24 without adding blank rows on tall screens', async () => {
   const rows = finishedRows(16);
@@ -546,14 +617,14 @@ test('incomplete discovery is distinct from unknown run status', async () => {
   await open;
 });
 
-test.each(['', '   ', root.runId, 'LS', 'ls anything'])(
+test.each(['', '   ', root.runId, 'LS', 'ls anything', 'ps anything'])(
   'rejects /proc arguments %j without reading storage',
   async (args) => {
     const readTree = vi.fn();
     const h = harness(readTree);
     const open = h.open(args);
     await advance();
-    assert.match(h.view(), /^╭─+╮\n│ +Usage: \/proc ls +│\n│ +Esc close +│\n╰─+╯$/);
+    assert.match(h.view(), /^╭─+╮\n│ +Usage: \/proc ls \| \/proc ps +│\n│ +Esc close +│\n╰─+╯$/);
     h.host.panel.handleInput('\x1b');
     await open;
     assert.equal(readTree.mock.calls.length, 0);

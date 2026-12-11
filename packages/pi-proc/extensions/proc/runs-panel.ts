@@ -19,6 +19,7 @@ const statuses = {
 
 const overlayWidth = 78;
 const maxVisibleRuns = 24;
+const rowsPerYield = 1024;
 const idWidth = 8;
 const markWidth = Math.max(...Object.values(statuses).map(({ mark }) => visibleWidth(mark)));
 const agentHeading = 'Agent';
@@ -134,13 +135,17 @@ export function registerRunsCommand(
   pi.on('session_shutdown', () => closePanel?.());
 
   pi.registerCommand('proc', {
-    description: 'Show runs for this conversation: /proc ls',
-    getArgumentCompletions: (prefix) =>
-      'ls'.startsWith(prefix) ? [{ value: 'ls', label: 'ls' }] : null,
+    description: 'Show runs for this conversation: /proc ls or /proc ps',
+    getArgumentCompletions: (prefix) => {
+      const matches = ['ls', 'ps'].filter((command) => command.startsWith(prefix));
+      return matches.length ? matches.map((value) => ({ value, label: value })) : null;
+    },
     handler: async (args, ctx) => {
       if (ctx.mode !== 'tui' || closePanel) return;
+      const command = args.trim();
+      const liveOnly = command === 'ps';
       const launcherSessionId =
-        args.trim() === 'ls' ? ctx.sessionManager.getSessionId() : undefined;
+        liveOnly || command === 'ls' ? ctx.sessionManager.getSessionId() : undefined;
       let closed = false;
       let terminal: Terminal | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -183,14 +188,33 @@ export function registerRunsCommand(
                 reading = undefined;
               }
               if (closed) return;
+              const liveBranchRows = liveOnly ? new Set<number>() : undefined;
+              if (liveBranchRows) {
+                // In reverse preorder, keep each running row and then its parents,
+                // skipping siblings that are deeper than the next parent we need.
+                let parentDepth = -1;
+                for (let i = snapshot.rows.length - 1; i >= 0; i--) {
+                  if ((snapshot.rows.length - i) % rowsPerYield === 0) {
+                    await setImmediate();
+                    if (closed) return;
+                  }
+                  const row = snapshot.rows[i]!;
+                  if (row.status !== 'running' && row.depth !== parentDepth) continue;
+                  liveBranchRows.add(i);
+                  parentDepth = row.depth - 1;
+                }
+              }
+              const shownRows: RunTree['rows'] | undefined = liveOnly ? [] : undefined;
               const counts = { running: 0, failed: 0, finished: 0, unknown: 0 };
               const nextWidths = { agent: 0, duration: 0, details: 0 };
-              // Count and size the whole snapshot once, so scrolling cannot shift columns.
+              // Count and size all shown runs once, so scrolling cannot shift columns.
               for (const [i, row] of snapshot.rows.entries()) {
-                if (i > 0 && i % 1024 === 0) {
+                if (i > 0 && i % rowsPerYield === 0) {
                   await setImmediate();
                   if (closed) return;
                 }
+                if (liveBranchRows && !liveBranchRows.has(i)) continue;
+                shownRows?.push(row);
                 counts[row.status]++;
                 nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
                 if (nextWidths.agent < overlayWidth) {
@@ -214,7 +238,7 @@ export function registerRunsCommand(
                 .filter(([, count]) => count > 0)
                 .map(([status, count]) => `${count} ${status}`)
                 .join(' · ');
-              tree = snapshot;
+              tree = shownRows ? { rows: shownRows, partial: snapshot.partial } : snapshot;
               tui.requestRender();
               schedule(1000);
             };
@@ -247,7 +271,8 @@ export function registerRunsCommand(
                 const cardCols = cols - 2 * cardInset.length;
                 const rows = tree?.rows ?? [];
                 const usage = launcherSessionId === undefined;
-                const title = usage ? 'Usage: /proc ls' : 'Pi process ledger';
+                const title = usage ? 'Usage: /proc ls | /proc ps' : 'Pi process ledger';
+                const partialInBody = tree?.partial && !rows.length && !liveOnly;
                 const cardHeader: string[] = [];
                 if (!usage) {
                   const label = theme.style(fit('Current session', cardCols), {
@@ -260,7 +285,7 @@ export function registerRunsCommand(
                       ? pad(label, cardCols - visibleWidth(summary)) + theme.fg('text', summary)
                       : label,
                   );
-                  if (tree?.partial && rows.length) {
+                  if (tree?.partial && !partialInBody) {
                     for (const warning of wrapTextWithAnsi('Partial results', cardCols)) {
                       cardHeader.push(theme.fg('warning', warning));
                     }
@@ -274,14 +299,17 @@ export function registerRunsCommand(
                   }
                 }
 
+                const emptyMessage = liveOnly
+                  ? 'No running runs'
+                  : 'No tracked launches for this conversation';
                 const message =
                   usage || rows.length
                     ? ''
                     : !tree
                       ? 'Reading runs…'
-                      : tree.partial
+                      : partialInBody
                         ? 'Partial results'
-                        : 'No tracked launches for this conversation';
+                        : emptyMessage;
                 const messages = message ? wrapTextWithAnsi(message, cardCols) : [];
                 const bodyLength = rows.length + messages.length;
                 const height = Math.max(1, tui.terminal.rows - 2);
@@ -346,7 +374,7 @@ export function registerRunsCommand(
                   else if (row) lines.push(card(renderRun(row, theme, columns)));
                   else
                     lines.push(
-                      card(theme.fg(tree?.partial ? 'warning' : 'muted', messages[index]!)),
+                      card(theme.fg(partialInBody ? 'warning' : 'muted', messages[index]!)),
                     );
                 }
                 if (cardPadding) lines.push(card(''));

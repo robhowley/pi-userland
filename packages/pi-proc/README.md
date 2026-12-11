@@ -29,7 +29,7 @@ Give Pi this prompt:
 
 </details>
 
-Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. The command takes no arguments. Expand any async launch card with Ctrl+O to see the same command.
+Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors. Expand any async launch card with Ctrl+O to see the `/proc ls` hint.
 
 The read-only panel refreshes while open. Scroll with ↑/↓ or PgUp/PgDn and press Esc to close. After restarting Pi, reopen the same conversation with the same pi-proc storage to see its runs again. New or forked conversations do not inherit the list.
 
