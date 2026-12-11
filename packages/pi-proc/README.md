@@ -29,7 +29,7 @@ Give Pi this prompt:
 
 </details>
 
-Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors. Expand any async launch card with Ctrl+O to see the `/proc ls` hint.
+Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors.
 
 `Partial results` means discovery or tracking is incomplete. `Unknown` means the status of a listed run could not be confirmed. If the ledger cannot be read, the panel shows the error instead.
 
