@@ -18,7 +18,9 @@ const statuses = {
   unknown: { mark: '?', color: 'toolOutput' },
 } as const;
 
-const overlayWidth = 100;
+const baseOverlayWidth = 78;
+const maxOverlayWidth = 100;
+const trackingGap = 2;
 const maxVisibleRuns = 16;
 const rowsPerYield = 1024;
 const idWidth = 8;
@@ -66,6 +68,15 @@ function runDetails(run: RunTree['rows'][number]): string {
   return run.mode === 'detached' ? 'detached' : '';
 }
 
+function panelInsets(width: number) {
+  const roomForFrame = width >= 24;
+  const inset = width >= 54 ? '  ' : width >= 30 ? ' ' : '';
+  const cols = width - 2 * (Number(roomForFrame) + inset.length);
+  const cardInset = width >= 54 ? '  ' : width >= 38 ? ' ' : '';
+  const cardCols = cols - 2 * cardInset.length;
+  return { roomForFrame, inset, cols, cardInset, cardCols };
+}
+
 function runColumns(
   width: number,
   widths: { agent: number; duration: number; details: number; trackingUnconfirmed: boolean },
@@ -88,7 +99,9 @@ function runColumns(
   const detailSpace = widths.details ? gap.length + widths.details : 0;
   if (agentRoom - detailSpace >= minAgent) agentRoom -= detailSpace;
   const agent = Math.max(0, Math.min(preferredAgent, agentRoom));
-  return { width, markGap, gap, agent, id, duration, links };
+  const warningGap = widths.trackingUnconfirmed ? trackingGap : 0;
+  const spareWidth = Math.max(0, agentRoom - agent - warningGap);
+  return { width, markGap, gap, agent, id, duration, links, spareWidth };
 }
 
 function renderColumns(
@@ -137,7 +150,7 @@ function renderRun(
   let line = renderColumns(columns, label, theme.fg('muted', id), theme.fg('toolOutput', elapsed));
   if (columns.links) line += columns.gap + theme.fg('muted', runLinks(run.runId));
   if (run.trackingUnconfirmed) {
-    const gap = Math.min(2, columns.width - visibleWidth(line) - 1);
+    const gap = Math.min(trackingGap, columns.width - visibleWidth(line) - 1);
     line += ' '.repeat(gap) + theme.fg('warning', '!');
   }
   const details = runDetails(run);
@@ -169,6 +182,7 @@ export function registerRunsCommand(
       const launcherSessionId =
         liveOnly || command === 'ls' ? ctx.sessionManager.getSessionId() : undefined;
       let closed = false;
+      let preferredWidth = baseOverlayWidth;
       let terminal: Terminal | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const dispose = () => {
@@ -209,6 +223,7 @@ export function registerRunsCommand(
                 if (!closed) {
                   tree = undefined;
                   summary = '';
+                  preferredWidth = baseOverlayWidth;
                   readError = `Cannot read ledger: ${singleLine(error instanceof Error ? error.message : String(error))}`;
                   tui.requestRender();
                   schedule(1000);
@@ -248,11 +263,11 @@ export function registerRunsCommand(
                 if (row.trackingUnconfirmed) nextWidths.trackingUnconfirmed = true;
                 counts[row.status]++;
                 nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
-                if (nextWidths.agent < overlayWidth) {
+                if (nextWidths.agent < maxOverlayWidth) {
                   const indentWidth = row.depth ? 2 * row.depth + branchWidth : 0;
-                  const nameWidth = visibleWidth(fit(runName(row), overlayWidth));
+                  const nameWidth = visibleWidth(fit(runName(row), maxOverlayWidth));
                   nextWidths.agent = Math.min(
-                    overlayWidth,
+                    maxOverlayWidth,
                     Math.max(nextWidths.agent, indentWidth + nameWidth),
                   );
                 }
@@ -265,6 +280,8 @@ export function registerRunsCommand(
                 }
               }
               widths = nextWidths;
+              const { spareWidth } = runColumns(panelInsets(maxOverlayWidth).cardCols, widths);
+              preferredWidth = Math.max(baseOverlayWidth, maxOverlayWidth - spareWidth);
               summary = Object.entries(counts)
                 .filter(([, count]) => count > 0)
                 .map(([status, count]) => `${count} ${status}`)
@@ -296,11 +313,7 @@ export function registerRunsCommand(
               },
               render(width: number) {
                 if (width <= 0) return [];
-                const roomForFrame = width >= 24;
-                const inset = width >= 54 ? '  ' : width >= 30 ? ' ' : '';
-                const cols = width - 2 * (Number(roomForFrame) + inset.length);
-                const cardInset = width >= 54 ? '  ' : width >= 38 ? ' ' : '';
-                const cardCols = cols - 2 * cardInset.length;
+                const { roomForFrame, inset, cols, cardInset, cardCols } = panelInsets(width);
                 const rows = tree?.rows ?? [];
                 const usage = launcherSessionId === undefined;
                 const title = usage ? 'Usage: /proc ls | /proc ps' : 'Pi process ledger';
@@ -462,7 +475,9 @@ export function registerRunsCommand(
           {
             overlay: true,
             overlayOptions: {
-              width: overlayWidth,
+              get width() {
+                return preferredWidth;
+              },
               margin: {
                 // With a single row or column, a leading margin would hide the panel.
                 get top() {

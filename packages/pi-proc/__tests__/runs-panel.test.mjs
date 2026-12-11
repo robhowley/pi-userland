@@ -202,21 +202,38 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
   await open;
 });
 
-test('a wider ledger shows the full agent name without dropping links or warnings', async () => {
+test('the open ledger grows only enough to fit agent names, up to 100 columns', async () => {
   const agent = 'code-taste-review-correctness-lite';
-  const rows = [{ ...root, agent, durationMs: 30_000, trackingUnconfirmed: true }];
-  const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
+  const snapshot = (agent) => ({
+    rows: [{ ...root, agent, durationMs: 30_000, trackingUnconfirmed: true }],
+    partial: false,
+  });
+  const readTree = vi
+    .fn()
+    .mockResolvedValueOnce(snapshot('verifier'))
+    .mockResolvedValueOnce(snapshot(agent))
+    .mockResolvedValueOnce(snapshot(agent.repeat(4)))
+    .mockResolvedValue(snapshot('verifier'));
+  const h = harness(readTree);
   const open = h.open();
   await tick();
+  const { options } = h.host;
+  assert.equal(options.width, 78);
 
+  await advance();
   assert.match(h.view(78), /code-taste-review-\S+… +aaaaaaaa/);
-  const { width } = h.host.options;
-  assert.equal(width, 100);
+  assert.equal(options.width, 90);
   assert.match(
-    h.view(width),
-    /code-taste-review-correctness-lite +aaaaaaaa +00:30 +prompt  stdout  stderr +!/,
+    h.view(options.width),
+    /code-taste-review-correctness-lite +aaaaaaaa +00:30 +prompt  stdout  stderr  !/,
   );
 
+  await advance();
+  assert.equal(options.width, 100);
+  assert.match(h.view(options.width), /code-taste-review-\S+… +aaaaaaaa/);
+
+  await advance();
+  assert.equal(options.width, 78);
   h.host.panel.handleInput('\x1b');
   await open;
 });
@@ -462,14 +479,15 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.deepEqual(readTree.mock.calls, [[conversation], [conversation], [conversation]]);
 });
 
-test.each([false, true])('ps hides past-run tracking notes (partial: %s)', async (partial) => {
+test.each([false, true])('ps ignores hidden history (partial: %s)', async (partial) => {
   const rows = [
-    { ...root, trackingUnconfirmed: true },
+    { ...root, agent: 'Director'.repeat(10), trackingUnconfirmed: true },
     { ...root, runId: 'bbbbbbbb' + root.runId.slice(8), status: 'unknown' },
   ];
   const h = harness(vi.fn().mockResolvedValue({ rows, partial }));
   const open = h.open('ps');
   await tick();
+  assert.equal(h.host.options.width, 78);
   assert.match(h.view(), /No verified running runs/);
   assert.equal(h.view().includes('Partial results'), partial);
   assert.doesNotMatch(h.view(), /Director|1 unknown|1 finished|Run ID|!/);
