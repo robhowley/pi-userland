@@ -127,7 +127,12 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 
 ## Storage and upgrades
 
-If upgrading from the old file-based store, stop all old Pi instances and their managed workers, including detached runs. Start the new version with `PI_PROC_HOME` set to a fresh path. Let pi-proc create it, or create an empty directory with permissions `0700`. Mixed versions are not supported. The new version does not read or import `status.json`, `locks/`, or `admission.sqlite`. Keep the old directory separately if you want to read its logs by hand; those runs are not available to the new `pi_process` tool or `/proc` panels. The public `pi_process` API is unchanged.
+If upgrading from a file-based store, keep the same `PI_PROC_HOME` (or leave it unset if you use the default).
+
+1. Stop old Pi clients that use the store from launching more runs. Let their workers finish or stop them, including detached workers.
+2. Move the old store directory aside. The first run you launch with the new version creates its SQLite store at the original path.
+
+Old logs remain in the archived directory. The new `pi_process` tool and `/proc` panels do not load old run IDs or history. The tool's input and output schemas are unchanged.
 
 ## Under the hood
 

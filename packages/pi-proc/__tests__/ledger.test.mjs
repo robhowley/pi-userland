@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -115,12 +116,32 @@ test.each(['locks', 'admission.sqlite', 'runs', 'ledger.sqlite-wal', 'ledger.sql
     mkdirSync(home, { mode: 0o700 });
     if (witness === 'locks' || witness === 'runs') mkdirSync(join(home, witness), { mode: 0o700 });
     else writeFileSync(join(home, witness), '', { mode: 0o600 });
-    await assert.rejects(ledger.initialize(), /fresh PI_PROC_HOME/);
-    assert.throws(() => ledger.read(randomUUID()), /fresh PI_PROC_HOME/);
-    await assert.rejects(ledger.discover('launcher'), /fresh PI_PROC_HOME/);
+    const error =
+      witness === 'locks' || witness === 'admission.sqlite'
+        ? /Legacy pi-proc store: .*retry at the same path/
+        : /Missing pi-proc ledger/;
+    await assert.rejects(ledger.initialize(), error);
+    assert.throws(() => ledger.read(randomUUID()), error);
+    await assert.rejects(ledger.discover('launcher'), error);
     assert.deepEqual(readdirSync(home), [witness]);
   },
 );
+
+test('archiving the old store lets launches use the same path without importing old runs', async () => {
+  const oldRun = start();
+  const oldRunDir = join('runs', oldRun.runId);
+  const archive = join(root, 'archive');
+  mkdirSync(join(home, oldRunDir), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, oldRunDir, 'status.json'), JSON.stringify(oldRun));
+  writeFileSync(join(home, oldRunDir, 'stdout.log'), 'legacy output');
+
+  await assert.rejects(reserve(), /Missing pi-proc ledger/);
+  renameSync(home, archive);
+  const row = await reserve();
+  assert.deepEqual(ledger.read(row.runId), row);
+  assert.equal(ledger.read(oldRun.runId), undefined);
+  assert.equal(readFileSync(join(archive, oldRunDir, 'stdout.log'), 'utf8'), 'legacy output');
+});
 
 test('a cached writer cannot continue on a missing file; a fresh client cannot bootstrap over runs/', async () => {
   const row = await reserve();

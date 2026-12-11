@@ -128,7 +128,7 @@ function privateEntry(path: string, directory = false): Stats | undefined {
   const mode = directory ? 0o700 : 0o600;
   if (!(directory ? stat.isDirectory() : stat.isFile()) || (stat.mode & 0o777) !== mode) {
     throw new Error(
-      `Expected a private ${mode.toString(8)} ${directory ? 'directory' : 'file'}: ${path}. Use a fresh PI_PROC_HOME`,
+      `Expected a private ${mode.toString(8)} ${directory ? 'directory' : 'file'}: ${path}`,
     );
   }
   return stat;
@@ -156,7 +156,7 @@ export class RunLedger {
     const stat = privateEntry(this.path);
     if (this.file && (!stat || this.file.ino !== stat.ino || this.file.dev !== stat.dev)) {
       throw new Error(
-        `Initialized ledger missing or replaced: ${this.path}. Use a fresh PI_PROC_HOME`,
+        `Initialized ledger missing or replaced: ${this.path}. Restore the store before restarting Pi.`,
       );
     }
     return stat;
@@ -170,7 +170,9 @@ export class RunLedger {
     privateEntry(this.home, true);
     for (const name of ['admission.sqlite', 'locks']) {
       if (lstatSync(join(this.home, name), { throwIfNoEntry: false })) {
-        throw new Error(`Legacy pi-proc root: ${this.home}. Use a fresh PI_PROC_HOME`);
+        throw new Error(
+          `Legacy pi-proc store: ${this.home}. Once its old clients and workers are done, move this directory aside and retry at the same path.`,
+        );
       }
     }
     // runs/ is published only after schema initialization. It also witnesses a legacy
@@ -182,7 +184,7 @@ export class RunLedger {
     if (!file) {
       if (runs || wal || shm || lstatSync(`${this.path}-journal`, { throwIfNoEntry: false })) {
         throw new Error(
-          `Missing ledger in initialized or legacy root: ${this.home}. Use a fresh PI_PROC_HOME`,
+          `Missing pi-proc ledger: ${this.path}. Restore it from backup, or follow the README upgrade steps if this is a legacy store.`,
         );
       }
       if (!initialize) return undefined;
@@ -221,7 +223,7 @@ export class RunLedger {
         );
       } else if (info['user_version'] !== 1) {
         throw new Error(
-          `Uninitialized or unsupported pi-proc ledger version: ${info['user_version']}. Use a fresh PI_PROC_HOME`,
+          `Uninitialized or unsupported pi-proc ledger version: ${info['user_version']}`,
         );
       } else if (db.prepare('PRAGMA journal_mode').get()?.['journal_mode'] !== 'wal') {
         throw new Error('Expected WAL for initialized pi-proc ledger');
