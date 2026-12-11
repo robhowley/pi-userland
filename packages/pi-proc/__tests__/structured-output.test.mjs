@@ -1,30 +1,39 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Value } from '@sinclair/typebox/value';
 import { afterAll, test } from 'vitest';
 
+import { openTestLedger, seedRun } from './ledger-fixture.mjs';
+
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-output-'));
-process.env.PI_PROC_HOME = join(root, 'state');
+const home = join(root, 'state');
+const ledgerDir = join(home, 'ledger');
+process.env.PI_PROC_HOME = home;
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
+(await openTestLedger(ledgerDir)).close();
 const { default: piProc } = await import('../extensions/proc/index.ts');
+const hooks = new Map();
 let tool;
 piProc({
   registerCommand() {},
   registerMessageRenderer() {},
-  on() {},
+  on: (event, handler) => hooks.set(event, handler),
   registerTool(value) {
     tool = value;
   },
 });
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(async () => {
+  await hooks.get('session_shutdown')({}, {});
+  rmSync(root, { recursive: true, force: true });
+});
 
-function record(status, persistedFields = '') {
+function record(status, persistedFields = {}) {
   const runId = randomUUID();
-  const dir = join(process.env.PI_PROC_HOME, 'runs', runId);
+  const dir = join(ledgerDir, 'runs', runId);
   const state = {
     runId,
     sessionId: 'persisted-record',
@@ -32,12 +41,10 @@ function record(status, persistedFields = '') {
     cwd: root,
     mode: 'detached',
     startedAt: new Date().toISOString(),
+    ...persistedFields,
   };
   mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, 'status.json'),
-    JSON.stringify(state).slice(0, -1) + persistedFields + '}',
-  );
+  seedRun(ledgerDir, state);
   return { runId, sessionId: state.sessionId, status, logPath: join(dir, 'stdout.log') };
 }
 
@@ -53,15 +60,12 @@ async function execute(params) {
   return output;
 }
 
-test('persisted terminal fields retain their legacy wire values in wait and stop', async () => {
-  const completed = record('completed', ',"exitCode":1e309,"error":"ignored"');
-  const failed = record(
-    'failed',
-    ',"exitCode":"custom","error":{"reason":"diagnostic","value":1e309}',
-  );
+test('persisted terminal fields match the public wait and stop schema', async () => {
+  const completed = record('completed', { exitCode: 0, error: 'ignored' });
+  const failed = record('failed', { exitCode: 31, error: 'persisted diagnostic' });
   const runs = [
-    { ...completed, exitCode: null, result: '' },
-    { ...failed, exitCode: 'custom', result: '', error: { reason: 'diagnostic', value: null } },
+    { ...completed, exitCode: 0, result: '' },
+    { ...failed, exitCode: 31, result: '', error: 'persisted diagnostic' },
     { ...record('failed'), exitCode: null, result: '', error: 'Pi exited unsuccessfully' },
   ];
   const runIds = runs.map(({ runId }) => runId);

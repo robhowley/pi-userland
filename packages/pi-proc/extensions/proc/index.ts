@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   constants,
@@ -7,9 +7,6 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  readdirSync,
-  rmSync,
-  renameSync,
   statSync,
   writeFileSync,
   openSync,
@@ -21,7 +18,6 @@ import {
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import { stripVTControlCharacters } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import {
@@ -44,7 +40,8 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
-import { scanRunTree, trackingReadyFile, type RunTree } from './run-tree.ts';
+import { RunLedger, type RunRecord, type State } from './ledger.ts';
+import { projectRunTree, trackingReadyFile, type RunTree } from './run-tree.ts';
 import { registerRunsCommand } from './runs-panel.ts';
 
 const managedRunEnv = 'PI_PROC_MANAGED_RUN';
@@ -54,26 +51,28 @@ const homeSetting = process.env['PI_PROC_HOME'] || join(profile, 'pi-proc');
 const managedParent = findManagedParent();
 // Only the verified invocation inherits the original base of a relative override.
 const homeBase = managedParent?.homeBase ?? process.cwd();
-const home = resolve(homeBase, homeSetting);
-const runsDir = join(home, 'runs');
-const locksDir = join(home, 'locks');
+const store = resolve(homeBase, homeSetting, 'ledger');
+const runsDir = join(store, 'runs');
+const ledger = new RunLedger(store);
 // Execute through POSIX sh: almost no overhead, and a detached process can record its exit after Pi exits.
 const shellScript = readFileSync(new URL('./runner.sh', import.meta.url), 'utf8');
 const terminal = new Set(['completed', 'failed']);
 const children = new Map<string, ChildProcess>();
+// Session shutdown can overlap a launch, discovery, wait, or child completion.
+let ledgerUsers = 0;
+let closeRequested = false;
+function closeIdleLedger(): void {
+  if (closeRequested && !ledgerUsers && !children.size) {
+    ledger.close();
+    closeRequested = false;
+  }
+}
 // Normal runs belong to this Pi process; detached runs do not.
 // A private process group lets cleanup signal Pi and its ordinary tool subprocesses.
 const ownedChildren = new Map<ChildProcess, string>();
 function stopOwnedChildren(): void {
   for (const [child, runId] of ownedChildren) {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
-    try {
-      const state = inspect(runId);
-      state.error = 'Parent Pi process exited';
-      saveState(state);
-    } catch {
-      /* Cleanup must not prevent parent exit. */
-    }
     try {
       process.kill(-child.pid, 'SIGTERM');
     } catch (error) {
@@ -84,6 +83,12 @@ function stopOwnedChildren(): void {
           /* Already gone. */
         }
       }
+    }
+    // Node exit handlers cannot await a write. Signaling never depends on storage.
+    try {
+      ledger.noteParentExit(runId);
+    } catch {
+      /* Best effort, including when a different process holds the write lock. */
     }
   }
 }
@@ -201,64 +206,11 @@ const reserved = {
   fork: '--fork',
 } as const;
 
-interface State {
-  runId: string;
-  parentRunId?: string | null; // Absent on legacy records only.
-  launcherSessionId?: string; // Absent on legacy records only.
-  sessionId: string;
-  cwd: string;
-  mode: 'sync' | 'async' | 'detached';
-  status: 'starting' | 'running' | 'completed' | 'failed';
-  startedAt: string;
-  agent?: string;
-  pid?: number;
-  processIdentity?: string;
-  finishedAt?: string;
-  exitCode?: number | null;
-  error?: string;
-}
-
-function readState(id: string): State {
-  return readRunState(runsDir, id);
-}
-
-function readRunState(directory: string, id: string): State {
+function requireRun(id: string): RunRecord {
   if (!runIdPattern.test(id)) throw new Error(`Invalid run ID: ${id}`);
-  const state = JSON.parse(readFileSync(join(directory, id, 'status.json'), 'utf8')) as State;
-  if (
-    !state ||
-    state.runId !== id ||
-    (state.parentRunId !== undefined &&
-      state.parentRunId !== null &&
-      (typeof state.parentRunId !== 'string' ||
-        !runIdPattern.test(state.parentRunId) ||
-        state.parentRunId === id)) ||
-    typeof state.sessionId !== 'string' ||
-    !state.sessionId ||
-    typeof state.cwd !== 'string' ||
-    !isAbsolute(state.cwd) ||
-    !['sync', 'async', 'detached'].includes(state.mode) ||
-    !['starting', 'running', 'completed', 'failed'].includes(state.status) ||
-    !Number.isFinite(Date.parse(state.startedAt)) ||
-    (state.agent !== undefined && (typeof state.agent !== 'string' || !state.agent.trim())) ||
-    (state.pid !== undefined && (!Number.isSafeInteger(state.pid) || state.pid <= 0)) ||
-    (state.processIdentity !== undefined &&
-      (typeof state.processIdentity !== 'string' || !state.processIdentity)) ||
-    (state.status === 'running' && state.pid === undefined)
-  )
-    throw new Error(`Invalid run state: ${id}`);
-  return state;
-}
-
-function saveState(state: State): void {
-  const dir = join(runsDir, state.runId);
-  const temp = join(dir, `status.${randomUUID()}.tmp`);
-  try {
-    writeFileSync(temp, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
-    renameSync(temp, join(dir, 'status.json'));
-  } finally {
-    rmSync(temp, { force: true });
-  }
+  const record = ledger.read(id);
+  if (!record) throw new Error(`ENOENT: Unknown run: ${id}`);
+  return record;
 }
 
 function alive(pid?: number): boolean {
@@ -339,32 +291,37 @@ function processIdentity(state: State): string {
 function findManagedParent(): { runId: string; homeBase: string } | null {
   const handoff = process.env[managedRunEnv];
   if (!handoff) return null;
+  let value;
   try {
-    const { runId, store, agentDir, homeBase } = JSON.parse(handoff);
-    if (
-      typeof runId !== 'string' ||
-      agentDir !== profile ||
-      typeof homeBase !== 'string' ||
-      !isAbsolute(homeBase) ||
-      resolve(homeBase, homeSetting) !== store
-    )
-      return null;
-    const parent = readRunState(join(store, 'runs'), runId);
+    value = JSON.parse(handoff);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== 'object') return null;
+  const { runId, store, agentDir, homeBase } = value;
+  if (
+    typeof runId !== 'string' ||
+    !runIdPattern.test(runId) ||
+    agentDir !== profile ||
+    typeof homeBase !== 'string' ||
+    !isAbsolute(homeBase) ||
+    resolve(homeBase, homeSetting, 'ledger') !== store
+  )
+    return null;
+  // A handoff is not permission to initialize a store. A failed read from a known
+  // ledger must surface, not redirect a managed child to a fresh relative root.
+  const candidate = new RunLedger(store);
+  try {
+    const parent = candidate.read(runId);
     // The runner starts one direct child with this handoff, after saving its PID
     // and running state. A live parent holds its PID; if it exits, the OS reparents
     // its child to a reaper, not to the next process to use that PID. Inheriting
     // the handoff through another Pi or shell does not make it a direct child.
     // Probing a PID to establish liveness or signal a group still requires stronger evidence.
-    if (
-      parent.parentRunId !== undefined &&
-      parent.status === 'running' &&
-      parent.pid === process.ppid
-    )
-      return { runId, homeBase };
-  } catch {
-    // Invalid handoff or unreadable run record. Leave startup unconfirmed.
+    return parent?.status === 'running' && parent.pid === process.ppid ? { runId, homeBase } : null;
+  } finally {
+    candidate.close();
   }
-  return null;
 }
 
 function processAlive(pid?: number): boolean {
@@ -468,7 +425,7 @@ async function stopRun(initial: State) {
   }
   // inspect reads the latest state. Never write an awaited/stale launch snapshot.
   try {
-    return { ...result(inspect(initial.runId)), outcome, ...(error ? { error } : {}) };
+    return { ...result(await inspect(initial.runId)), outcome, ...(error ? { error } : {}) };
   } catch (cause) {
     // A broken snapshot must not discard the other runs' stop results.
     return {
@@ -483,32 +440,42 @@ async function stopRun(initial: State) {
           }
         : {}),
       outcome: 'failed' as const,
-      error: `Cannot read run snapshot after stop: ${String(cause)}`,
+      error:
+        outcome === 'stopped'
+          ? `Process group stopped; using pre-stop status because the updated run snapshot could not be read: ${String(cause)}`
+          : `Cannot read run snapshot after stop: ${String(cause)}`,
     };
   }
 }
 
-export function readRunTree(launcherSessionId: string): Promise<RunTree> {
-  // Unlike inspect(), require the recorded private wrapper and don't infer exit or save state.
-  return scanRunTree(
-    runsDir,
-    launcherSessionId,
-    readState,
-    (state) => processIdentity(state) === state.processIdentity,
-  );
+export async function readRunTree(launcherSessionId: string): Promise<RunTree> {
+  ledgerUsers++;
+  try {
+    const discovery = await ledger.discover(launcherSessionId);
+    return projectRunTree(
+      runsDir,
+      launcherSessionId,
+      discovery,
+      (state) => processIdentity(state) === state.processIdentity,
+    );
+  } finally {
+    ledgerUsers--;
+    closeIdleLedger();
+  }
 }
 
-function inspect(id: string): State {
-  const state = readState(id);
-  if (!terminal.has(state.status)) {
-    const readExit = () => {
-      try {
-        return readFileSync(join(runsDir, id, 'exit'), 'utf8');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-        return undefined;
-      }
-    };
+async function inspect(id: string, state = requireRun(id)): Promise<RunRecord> {
+  const readExit = () => {
+    try {
+      return readFileSync(join(runsDir, id, 'exit'), 'utf8');
+    } catch (error) {
+      // Reservation precedes artifact creation, so even the directory can be absent.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return undefined;
+    }
+  };
+  for (let attempt = 0; !terminal.has(state.status); attempt++) {
+    if (attempt === 8) throw new Error(`Run kept changing during inspection: ${id}`);
     let exit = readExit();
     let gone = false;
     if (exit === undefined) {
@@ -524,22 +491,55 @@ function inspect(id: string): State {
       // Once the group is gone, its wrapper cannot still publish a later exit.
       if (gone) exit = readExit();
     }
-    if (exit !== undefined) {
-      const code = Number(exit);
-      state.exitCode = Number.isInteger(code) ? code : null;
-      state.status = code === 0 ? 'completed' : 'failed';
-      state.finishedAt = new Date().toISOString();
-      saveState(state);
-      return state;
-    }
-    if (gone) {
-      state.status = 'failed';
-      state.error ||= 'Pi process exited without reporting completion';
-      state.finishedAt = new Date().toISOString();
-      saveState(state);
-    }
+    if (exit === undefined && !gone) return state;
+    const code = Number(exit);
+    const finished = await ledger.finish(state, {
+      status: code === 0 ? 'completed' : 'failed',
+      finishedAt: new Date().toISOString(),
+      ...(exit === undefined
+        ? { error: state.error || 'Pi process exited without reporting completion' }
+        : { exitCode: Number.isInteger(code) ? code : null }),
+    });
+    if (finished) return finished;
+    state = requireRun(id); // Re-observe only if the winner is still nonterminal.
   }
   return state;
+}
+
+async function inspectAfterClose(runId: string): Promise<RunRecord> {
+  try {
+    return await inspect(runId);
+  } catch (error) {
+    // Reads may throw SQLite's error directly; writes wrap it after their busy budget.
+    const sqlite = error instanceof Error ? (error.cause ?? error) : error;
+    const code = (sqlite as { errcode?: number } | undefined)?.errcode;
+    if (code === undefined || (code & 255) !== 5) throw error;
+  }
+  // Re-read once so a concurrent wait or stop can publish the terminal snapshot first.
+  await pause(50);
+  return inspect(runId);
+}
+
+function wrapperReady(child: ChildProcess): Promise<Error | undefined> | undefined {
+  const pipe = child.stdio?.[3];
+  if (!pipe || !('on' in pipe)) return undefined;
+  return new Promise((resolve) => {
+    const finish = (error?: Error) => {
+      clearTimeout(timer);
+      pipe.off('data', onReady);
+      pipe.off('end', onEnd);
+      pipe.off('error', finish);
+      child.off('close', onEnd);
+      resolve(error);
+    };
+    const onReady = () => finish();
+    const onEnd = () => finish(new Error('Pi wrapper exited before ready'));
+    const timer = setTimeout(() => finish(new Error('Pi wrapper ready timeout')), 1000);
+    pipe.once('data', onReady);
+    pipe.once('end', onEnd);
+    pipe.once('error', finish);
+    child.once('close', onEnd);
+  });
 }
 
 function tail(path: string, maxBytes: number): string | undefined {
@@ -748,67 +748,9 @@ function ownsSession(state: State): boolean {
     // Only a different leader start proves reuse. Marker mismatch alone does not.
     return processEvidence(state).identity === state.processIdentity;
   } catch {
-    // Unavailable group or leader evidence is uncertain. Keep the lock.
+    // Unavailable group or leader evidence is uncertain. Keep ownership.
     return true;
   }
-}
-function lockedRun(path: string): State | undefined {
-  let runId: string;
-  try {
-    runId = readFileSync(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw error;
-  }
-  try {
-    return inspect(runId);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    // A removed run is stale. A missing file inside an existing run is uncertain.
-    try {
-      statSync(join(runsDir, runId));
-    } catch (missing) {
-      if ((missing as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw missing;
-    }
-    throw error;
-  }
-}
-
-// Serialize admission across Pi processes. No awaited work may hold this transaction.
-function admit(state: State, conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => boolean): void {
-  const path = join(home, 'admission.sqlite');
-  try {
-    closeSync(openSync(path, 'wx', 0o600));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
-  const db = new DatabaseSync(path);
-  try {
-    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
-    if (activeCount(conflicts) >= 64) throw new Error('Pi process limit reached (64 active runs)');
-    ensureLock(state);
-    db.exec('COMMIT');
-  } finally {
-    db.close();
-  }
-}
-
-// Admission compares normalized references across existing pointers.
-// Completion and wait never replace them.
-function ensureLock(state: State): void {
-  const { cwd, sessionId, runId } = state;
-  const identity =
-    isAbsolute(sessionId) || sessionId.includes('/')
-      ? resolve(cwd, sessionId)
-      : `${cwd}\0${sessionId}`;
-  const path = join(locksDir, createHash('sha256').update(identity).digest('hex') + '.lock');
-  const previous = lockedRun(path);
-  if (previous && ownsSession(previous))
-    throw new Error(`Session ${sessionId} is already running (${previous.runId})`);
-  // Publish the edge only after admission checks, and the full state before its pointer.
-  saveState(state);
-  writeFileSync(path, runId, { mode: 0o600 });
 }
 
 async function wait(
@@ -819,46 +761,38 @@ async function wait(
   onSettled?: (states: State[]) => void,
 ) {
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
-  const states = new Map([...new Set(ids)].map((id) => [id, inspect(id)]));
+  const states = new Map<string, RunRecord>();
+  for (const id of new Set(ids)) states.set(id, await inspect(id));
   const pending = new Set(ids.filter((id) => !terminal.has(states.get(id)!.status)));
   if (pending.size && timeoutMs !== 0 && !signal?.aborted) {
     onProgress?.([...states.values()]);
-    await new Promise<void>((resolve, reject) => {
-      const watchers: FSWatcher[] = [];
-      const listeners: Array<[ChildProcess, () => void]> = [];
-      let done = false;
-      const fallback = setInterval(() => refreshAll(), fallbackMs);
-      let timeout: NodeJS.Timeout | undefined;
-      const onAbort = () => finish();
-      const finish = (error?: unknown) => {
-        if (done) return;
-        done = true;
-        if (fallback) clearInterval(fallback);
-        if (timeout) clearTimeout(timeout);
-        for (const watcher of watchers) watcher.close();
-        for (const [child, listener] of listeners) child.off('close', listener);
-        signal?.removeEventListener('abort', onAbort);
-        if (error !== undefined) reject(error);
-        else resolve();
-      };
-      const refresh = (id: string) => {
-        if (!pending.has(id) || done) return;
-        try {
-          const state = inspect(id);
-          states.set(id, state);
-          if (terminal.has(state.status)) {
-            pending.delete(id);
-            if (!pending.size) finish();
-            else onProgress?.([...states.values()]);
-          }
-        } catch (error) {
-          finish(error);
-        }
-      };
-      const refreshAll = () => {
-        for (const id of pending) refresh(id);
-      };
-
+    // Callbacks wake the waiter; only its loop reconciles and publishes snapshots.
+    // Seed every pending ID to close the gap between inspection and subscription.
+    const changed = new Set(pending);
+    const watchers: FSWatcher[] = [];
+    const listeners: Array<[ChildProcess, () => void]> = [];
+    let wake: (() => void) | undefined;
+    const onWake = () => wake?.();
+    const refresh = (id: string) => {
+      if (pending.has(id)) changed.add(id);
+      onWake();
+    };
+    const fallback = setInterval(() => {
+      for (const id of pending) refresh(id);
+    }, fallbackMs);
+    let expired = false;
+    const timeout =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(
+            () => {
+              expired = true;
+              onWake();
+            },
+            Math.max(0, deadline - Date.now()),
+          );
+    signal?.addEventListener('abort', onWake, { once: true });
+    try {
       for (const id of pending) {
         const child = children.get(id);
         if (child && child.exitCode === null && child.signalCode === null) {
@@ -882,18 +816,35 @@ async function wait(
           }
         }
       }
-      // Close the gap between initial inspection and event subscription.
-      refreshAll();
-      if (done) return;
-      if (timeoutMs !== undefined)
-        timeout = setTimeout(() => finish(), Math.max(0, deadline - Date.now()));
-      signal?.addEventListener('abort', onAbort, { once: true });
-      if (signal?.aborted) finish();
-    });
+      while (pending.size && !signal?.aborted && !expired) {
+        if (!changed.size) {
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wake = undefined;
+          continue;
+        }
+        const id = changed.values().next().value!;
+        changed.delete(id);
+        if (!pending.has(id)) continue;
+        const state = await inspect(id);
+        states.set(id, state);
+        if (terminal.has(state.status)) {
+          pending.delete(id);
+          if (pending.size) onProgress?.([...states.values()]);
+        }
+      }
+    } finally {
+      clearInterval(fallback);
+      if (timeout) clearTimeout(timeout);
+      for (const watcher of watchers) watcher.close();
+      for (const [child, listener] of listeners) child.off('close', listener);
+      signal?.removeEventListener('abort', onWake);
+    }
   }
   // An exit may race a timeout or a dropped filesystem notification.
   for (const id of pending) {
-    const state = inspect(id);
+    const state = await inspect(id);
     states.set(id, state);
     if (terminal.has(state.status)) pending.delete(id);
   }
@@ -902,22 +853,6 @@ async function wait(
     runs: ids.map((id) => result(states.get(id)!)),
     timedOut: pending.size > 0,
   };
-}
-
-function activeCount(conflicts?: (run: Pick<State, 'cwd' | 'sessionId'>) => boolean): number {
-  let active = 0;
-  for (const file of readdirSync(locksDir)) {
-    const path = join(locksDir, file);
-    const state = lockedRun(path);
-    if (!state || !ownsSession(state)) {
-      rmSync(path, { force: true });
-      continue;
-    }
-    if (conflicts?.(state))
-      throw new Error(`Session ${state.sessionId} is already running (${state.runId})`);
-    active++;
-  }
-  return active;
 }
 
 type WaitPreview = {
@@ -1488,6 +1423,7 @@ export default function piProc(pi: ExtensionAPI) {
       manager: ctx.sessionManager,
       isIdle: ctx.isIdle,
     };
+    closeRequested = false;
     currentSessionId = session.id;
     statusUi = ctx.hasUI ? ctx.ui : undefined;
     updateStatus();
@@ -1498,6 +1434,8 @@ export default function piProc(pi: ExtensionAPI) {
     if (ctx.hasUI) ctx.ui.setStatus('pi-proc', undefined);
     statusUi = undefined;
     currentSessionId = undefined;
+    closeRequested = true;
+    closeIdleLedger();
   });
 
   pi.on('before_agent_start', () => {
@@ -1833,13 +1771,14 @@ export default function piProc(pi: ExtensionAPI) {
     },
     async execute(_id, params, signal, onUpdate, ctx) {
       const origin = session;
+      ledgerUsers++;
       let retainedRun: State | undefined;
       try {
         if (params.action === 'stop') {
           if (params.agent !== undefined) throw new Error('agent is only supported for run');
           if (!params.runIds?.length) throw new Error('stop requires runIds');
           // Validate the whole request before any signals, including nonexistent records.
-          const states = [...new Set(params.runIds)].map(readState);
+          const states = [...new Set(params.runIds)].map(requireRun);
           if (signal?.aborted) throw new Error('Stop aborted before signaling');
           const stopping = new Set(states.map((state) => state.runId));
           activeWaits.add(stopping);
@@ -2002,10 +1941,7 @@ export default function piProc(pi: ExtensionAPI) {
         if (signal?.aborted) throw new Error('Run aborted before launch');
         const runId = randomUUID();
         const mode = params.mode ?? 'sync';
-        mkdirSync(runsDir, { recursive: true, mode: 0o700 });
-        mkdirSync(locksDir, { recursive: true, mode: 0o700 });
         const dir = join(runsDir, runId);
-        mkdirSync(dir, { mode: 0o700 });
         const state: State = {
           runId,
           parentRunId: resolve(getAgentDir()) === profile ? (managedParent?.runId ?? null) : null,
@@ -2017,15 +1953,19 @@ export default function piProc(pi: ExtensionAPI) {
           startedAt: new Date().toISOString(),
           ...(params.agent === undefined ? {} : { agent: params.agent }),
         };
-        try {
-          admit(state, conflicts);
-        } catch (error) {
-          rmSync(dir, { force: true, recursive: true });
-          throw error;
-        }
-        retainedRun = state;
+        let record: RunRecord | undefined = await ledger.reserve(
+          state,
+          async (owner) => ownsSession(await inspect(owner.runId, owner)),
+          conflicts ?? (() => false), // Exact ownership (including fresh UUIDs) is checked by reserve.
+          signal,
+        );
+        retainedRun = record;
         let spawned: ChildProcess | undefined;
+        let identity: string | undefined;
+        let started = false;
         try {
+          if (signal?.aborted) throw new Error('Run aborted before launch');
+          mkdirSync(dir, { mode: 0o700 });
           writeFileSync(join(dir, 'prompt.txt'), params.prompt, { mode: 0o600 });
           if (instructions)
             writeFileSync(join(dir, 'agent-instructions.md'), instructions, { mode: 0o600 });
@@ -2060,7 +2000,7 @@ export default function piProc(pi: ExtensionAPI) {
                 ...process.env,
                 [managedRunEnv]: JSON.stringify({
                   runId,
-                  store: home,
+                  store,
                   agentDir: profile,
                   homeBase,
                 }),
@@ -2072,88 +2012,94 @@ export default function piProc(pi: ExtensionAPI) {
           // POSIX detached process groups are distinct from pi-proc's detached *mode*.
           if (mode !== 'detached') trackOwnedChild(child, runId);
           children.set(runId, child);
+          let closed = false;
+          const checkWrapper = () => {
+            if (closed || child.exitCode !== null || child.signalCode !== null)
+              throw new Error('Pi wrapper exited before start');
+          };
           child.once('close', () => {
-            children.delete(runId);
+            closed = true;
             releaseOwnedChild(child);
-            if (visibleRuns.delete(runId)) updateStatus();
-            if (mode === 'async') {
+            children.delete(runId);
+            // The child is gone, but reconciliation still needs the ledger across retries.
+            ledgerUsers++;
+            void (async () => {
               try {
-                const completed = inspect(runId); // Persist terminal state before notification.
-                queueCompletion(completed, origin);
-              } catch (error) {
-                console.error(`pi-proc: Could not record completion for ${runId}:`, error);
+                if (visibleRuns.delete(runId)) updateStatus();
+              } finally {
+                if (started && mode === 'async') {
+                  queueCompletion(await inspectAfterClose(runId), origin);
+                }
               }
-            }
+            })()
+              .finally(() => {
+                ledgerUsers--;
+                closeIdleLedger();
+              })
+              .catch((error) =>
+                console.error(`pi-proc: Could not handle completion for ${runId}:`, error),
+              );
           });
           if (mode !== 'sync') child.unref();
+          // Arm the pipe before yielding. A failed readiness result must remain observable
+          // even when spawn or PID persistence fails and we never await it.
+          const ready = wrapperReady(child);
           await new Promise<void>((resolve, reject) => {
             child.once('spawn', resolve);
             child.once('error', reject);
           });
           if (child.pid === undefined) throw new Error('Pi process started without a PID');
-          state.pid = child.pid;
-          saveState(state);
-          const ready = child.stdio?.[3];
-          if (ready && 'on' in ready) {
-            await new Promise<void>((resolve, reject) => {
-              const finish = (error?: Error) => {
-                clearTimeout(timer);
-                ready.off('data', onReady);
-                ready.off('end', onEnd);
-                ready.off('error', onError);
-                child.off('close', onEnd);
-                if (error) reject(error);
-                else resolve();
-              };
-              const onReady = () => finish();
-              const onEnd = () => finish(new Error('Pi wrapper exited before ready'));
-              const onError = (error: Error) => finish(error);
-              const timer = setTimeout(() => finish(new Error('Pi wrapper ready timeout')), 1000);
-              ready.once('data', onReady);
-              ready.once('end', onEnd);
-              ready.once('error', onError);
-              child.once('close', onEnd);
-            });
+          record = await ledger.recordPid(record, child.pid);
+          if (!record) throw new Error('Run changed before its wrapper PID could be recorded');
+          if (ready) {
+            const error = await ready;
+            if (error) throw error;
             try {
-              state.processIdentity = processIdentity(state);
+              identity = processIdentity(record);
             } catch {
               // Runs remain usable where OS identity evidence is unavailable. Stop refuses them.
             }
           }
-          state.status = 'running';
-          saveState(state);
+          checkWrapper();
+          record = await ledger.markRunning(record, identity);
+          if (!record) throw new Error('Run changed before its wrapper could be released');
+          checkWrapper();
+          if (signal?.aborted) throw new Error('Run aborted before launch');
           writeFileSync(join(dir, 'start'), '', { mode: 0o600 });
-          if (mode === 'async' && isCurrent(origin)) unreportedRuns.add(runId);
-          if (mode !== 'sync' && ctx.hasUI && isCurrent(origin)) {
-            currentSessionId = ctx.sessionManager.getSessionId();
-            statusUi = ctx.ui;
-            visibleRuns.set(runId, { sessionId: currentSessionId, detached: mode === 'detached' });
-            updateStatus();
-          }
+          started = true;
         } catch (error) {
-          children.delete(runId);
-          if (spawned) {
-            releaseOwnedChild(spawned);
-            if (spawned.pid && spawned.exitCode === null && spawned.signalCode === null) {
-              try {
-                const cleanup = { ...state, pid: spawned.pid };
-                cleanup.processIdentity = processIdentity(cleanup);
-                await stopRun(cleanup);
-              } catch {
-                // If identity evidence is unavailable, only touch the child we spawned.
-                try {
-                  spawned.kill('SIGTERM');
-                } catch {
-                  /* Already exited. */
-                }
-              }
+          // We never released this wrapper. Kill the actual child handle, not a PID
+          // recovered from storage. Its only possible subprocess is the handshake sleep.
+          if (spawned?.pid && spawned.exitCode === null && spawned.signalCode === null) {
+            try {
+              spawned.kill('SIGKILL');
+            } catch {
+              // No start file: even on signal failure runner.sh times out without launching Pi.
             }
           }
-          state.status = 'failed';
-          state.error = error instanceof Error ? error.message : String(error);
-          state.finishedAt = new Date().toISOString();
-          saveState(state);
+          const message = error instanceof Error ? error.message : String(error);
+          try {
+            const saved =
+              record &&
+              (await ledger.finish(record, {
+                status: 'failed',
+                error: message,
+                finishedAt: new Date().toISOString(),
+                ...(spawned?.pid ? { pid: spawned.pid } : {}),
+                ...(identity ? { processIdentity: identity } : {}),
+              }));
+            retainedRun = saved ?? requireRun(runId); // Do not overwrite a concurrent winner.
+          } catch (failure) {
+            throw new Error(`${message}; could not record launch failure: ${String(failure)}`);
+          }
           throw error;
+        }
+        if (mode === 'async' && isCurrent(origin)) unreportedRuns.add(runId);
+        if (mode !== 'sync' && ctx.hasUI && isCurrent(origin)) {
+          currentSessionId = launcherSessionId;
+          statusUi = ctx.ui;
+          visibleRuns.set(runId, { sessionId: currentSessionId, detached: mode === 'detached' });
+          updateStatus();
         }
         const details =
           mode !== 'detached'
@@ -2188,6 +2134,9 @@ export default function piProc(pi: ExtensionAPI) {
           details: undefined,
           isError: true,
         };
+      } finally {
+        ledgerUsers--;
+        closeIdleLedger();
       }
     },
   });

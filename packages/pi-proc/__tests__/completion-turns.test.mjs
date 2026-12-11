@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 import {
   createAgentSession,
@@ -70,8 +70,7 @@ function complete(child) {
   child.emit('close', 0, null);
 }
 
-const runIds = () =>
-  children.map((child) => JSON.parse(readFileSync(join(child.dir, 'status.json'), 'utf8')).runId);
+const runIds = () => children.map((child) => basename(child.dir));
 const flush = () => vi.advanceTimersByTimeAsync(25);
 const call = (name, args) => ({
   type: 'toolCall',

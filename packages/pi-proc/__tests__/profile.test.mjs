@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, test, vi } from 'vitest';
@@ -68,17 +76,58 @@ test.each(['default', 'active', 'override'])(
     const storage = mode === 'override' ? join(root, 'storage') : join(profile, 'pi-proc');
     if (mode === 'override') {
       vi.stubEnv('PI_PROC_HOME', storage);
+      mkdirSync(storage, { mode: 0o700 });
       writeAgent(join(storage, 'agents'), 'wrong/storage');
     }
     writeAgent(join(profile, 'agents'), 'selected/profile');
+    const oldRunId = '12345678-1234-1234-1234-123456789abc';
+    const oldRunDir = join('runs', oldRunId);
+    mkdirSync(join(storage, oldRunDir), { recursive: true, mode: 0o700 });
+    mkdirSync(join(storage, 'locks'), { mode: 0o700 });
+    const legacy = {
+      'admission.sqlite': 'old admission data',
+      'locks/old-lock': 'old lock',
+      [join(oldRunDir, 'status.json')]: JSON.stringify({
+        runId: oldRunId,
+        sessionId: 'old-session',
+        cwd,
+        mode: 'sync',
+        status: 'completed',
+        startedAt: '2026-01-01T00:00:00Z',
+        exitCode: 0,
+      }),
+      [join(oldRunDir, 'stdout.log')]: 'old output',
+    };
+    for (const [path, text] of Object.entries(legacy)) writeFileSync(join(storage, path), text);
+    const previousPaths = readdirSync(storage, { recursive: true }).sort();
+
     const call = await loadTool();
     const result = await call({ action: 'run', prompt: 'TASK', agent: 'worker' });
     assert.equal(result.status, 'completed');
     assert.equal(model(result), 'selected/profile');
-    assert.equal(result.logPath, join(storage, 'runs', result.runId, 'stdout.log'));
-    assert.equal(readFileSync(join(storage, 'runs', result.runId, 'prompt.txt'), 'utf8'), 'TASK');
-    assert.ok(existsSync(join(storage, 'locks')));
-    assert.ok(existsSync(join(storage, 'admission.sqlite')));
+    const store = join(storage, 'ledger');
+    const runDir = join(store, 'runs', result.runId);
+    assert.equal(result.logPath, join(runDir, 'stdout.log'));
+    assert.equal(readFileSync(join(runDir, 'prompt.txt'), 'utf8'), 'TASK');
+    assert.deepEqual(readdirSync(store).sort(), [
+      'ledger.sqlite',
+      'ledger.sqlite-shm',
+      'ledger.sqlite-wal',
+      'runs',
+    ]);
+    assert.equal(existsSync(join(runDir, 'status.json')), false);
+    await assert.rejects(
+      call({ action: 'wait', runIds: [oldRunId], timeoutMs: 0 }),
+      /unknown run/i,
+    );
+    assert.deepEqual(
+      readdirSync(storage, { recursive: true })
+        .filter((path) => path !== 'ledger' && !path.startsWith('ledger/'))
+        .sort(),
+      previousPaths,
+    );
+    for (const [path, text] of Object.entries(legacy))
+      assert.equal(readFileSync(join(storage, path), 'utf8'), text);
     assert.equal(JSON.parse(result.result).profile, mode === 'default' ? undefined : profile);
     if (mode !== 'default') assert.equal(existsSync(join(defaultProfile, 'pi-proc')), false);
     if (mode === 'override') assert.equal(existsSync(join(profile, 'pi-proc')), false);
@@ -104,10 +153,14 @@ test('alternate profiles neither search nor migrate default-profile agents or ru
   vi.stubEnv('PI_CODING_AGENT_DIR', activeProfile);
   const call = await loadTool();
   await assert.rejects(call({ action: 'run', prompt: 'TASK', agent: 'worker' }), /not found/);
-  await assert.rejects(call({ action: 'wait', runIds: [oldRun.runId], timeoutMs: 0 }), /ENOENT/);
+  await assert.rejects(
+    call({ action: 'wait', runIds: [oldRun.runId], timeoutMs: 0 }),
+    /unknown run/i,
+  );
   const newRun = await call({ action: 'run', prompt: 'NEW' });
-  assert.equal(newRun.logPath, join(activeProfile, 'pi-proc', 'runs', newRun.runId, 'stdout.log'));
-  assert.equal(existsSync(join(activeProfile, 'pi-proc', 'runs', oldRun.runId)), false);
+  const activeRuns = join(activeProfile, 'pi-proc', 'ledger', 'runs');
+  assert.equal(newRun.logPath, join(activeRuns, newRun.runId, 'stdout.log'));
+  assert.equal(existsSync(join(activeRuns, oldRun.runId)), false);
   assert.equal(readFileSync(oldRun.logPath, 'utf8'), oldLog);
   assert.ok(existsSync(join(defaultProfile, 'agents', 'worker.md')));
 });

@@ -2,7 +2,7 @@
 
 **Burn down the orchestration runtime.**
 
-LLMs don't need orchestration frameworks. Give them a process primitive, let them organize their own work, and get out of the way.
+LLMs don't need orchestration frameworks. Give them async control over Pi sessions, let them organize their own work, and get out of the way.
 
 Run Pi. Resume Pi. Wait for Pi. Stop Pi. Fan-out? Review loops? Write a skill. Pi is built on primitives, not bloat. **The workflow belongs to the model, not the runtime.**
 
@@ -14,7 +14,7 @@ Run Pi. Resume Pi. Wait for Pi. Stop Pi. Fan-out? Review loops? Write a skill. P
 pi install npm:@robhowley/pi-proc
 ```
 
-_Requirement_: `pi` must be configured and on PATH
+_Requirements_: `pi` must be configured and on PATH. Node.js >= 22.22.3 for 22.x or >= 24.15.0. SQLite >= 3.51.3.
 
 ## Async in action
 
@@ -29,11 +29,9 @@ Give Pi this prompt:
 
 </details>
 
-Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors. Expand any async launch card with Ctrl+O to see the `/proc ls` hint.
+Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors.
 
-The read-only panel refreshes while open. Scroll with ↑/↓ or PgUp/PgDn and press Esc to close. After restarting Pi, reopen the same conversation with the same pi-proc storage to see its runs again. New or forked conversations do not inherit the list.
-
-`Partial results` means discovery or tracking is incomplete. `Unknown` means the status of a listed run could not be confirmed. Older launches without a recorded conversation are only shown if linked as descendants.
+`Partial results` means discovery or tracking is incomplete. `Unknown` means the status of a listed run could not be confirmed. If the ledger cannot be read, the panel shows the error instead.
 
 ## Examples
 
@@ -127,9 +125,9 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 
 ## Under the hood
 
-- Everything is saved, nothing is pruned. Recover any run at `<agentDir>/pi-proc/runs/<runId>/`
-- `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile. Old runs stay where they are, with no migration or cross-profile lookup.
-- Override run storage only with `PI_PROC_HOME`; agent lookup still uses `<agentDir>`. Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` shows `Partial results`.
+- The SQLite store is `<agentDir>/pi-proc/ledger/` by default, or `$PI_PROC_HOME/ledger/` if set. `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile; `PI_PROC_HOME` does not affect agent lookup.
+- `ledger.sqlite` tracks run status, parent runs, and which sessions are in use. Prompts and logs stay in `runs/<runId>/`. pi-proc doesn't delete old runs.
+- Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` shows `Partial results`.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
 - You cannot resume a session while its previous process group is still running.

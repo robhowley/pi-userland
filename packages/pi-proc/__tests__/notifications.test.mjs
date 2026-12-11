@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterAll, afterEach, beforeEach, test, vi } from 'vitest';
 import { AgentSession, ExtensionRunner, SessionManager } from '@earendil-works/pi-coding-agent';
+import { RunLedger } from '../extensions/proc/ledger.ts';
+import { openTestLedger, withRunDb } from './ledger-fixture.mjs';
 
 vi.mock('node:child_process', async (original) => ({
   ...(await original()),
@@ -13,12 +16,14 @@ vi.mock('node:child_process', async (original) => ({
 }));
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-notifications-'));
+const ledgerDir = join(root, 'ledger');
 process.env.PI_PROC_HOME = root;
 const { default: piProc } = await import('../extensions/proc/index.ts');
 const children = [];
 const sessions = [];
-const directory = (runId) => join(root, 'runs', runId);
-const state = (runId) => JSON.parse(readFileSync(join(directory(runId), 'status.json'), 'utf8'));
+const directory = (runId) => join(ledgerDir, 'runs', runId);
+const ledger = await openTestLedger(ledgerDir);
+const state = (runId) => ledger.read(runId);
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -42,7 +47,10 @@ afterEach(async () => {
   vi.useRealTimers();
   spawn.mockReset();
 });
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+afterAll(() => {
+  ledger.close();
+  rmSync(root, { recursive: true, force: true });
+});
 
 function complete(
   child,
@@ -52,9 +60,11 @@ function complete(
   writeFileSync(join(child.dir, 'stderr.log'), stderr);
   if (reportExit) writeFileSync(join(child.dir, 'exit'), String(code));
   else {
-    const path = join(child.dir, 'status.json');
-    const saved = JSON.parse(readFileSync(path, 'utf8'));
-    writeFileSync(path, JSON.stringify({ ...saved, pid: 9000000 }));
+    withRunDb(ledgerDir, (db) =>
+      db
+        .prepare('UPDATE runs SET pid = ?, revision = revision + 1 WHERE run_id = ?')
+        .run(9000000, basename(child.dir)),
+    );
   }
   child.exitCode = reportExit ? code : null;
   child.signalCode = reportExit ? null : 'SIGTERM';
@@ -187,17 +197,21 @@ function parent(id = 'origin') {
       host._extensionRunner = runner;
       return { continued: await host._runBeforeSettleBoundary(), errors };
     },
-    async call(params, signal) {
-      const response = await tool.execute('test', params, signal, () => {}, ctx);
+    async call(params, signal, onUpdate = () => {}) {
+      const response = await tool.execute('test', params, signal, onUpdate, ctx);
       assert.notEqual(response.isError, true, response.content[0].text);
       return JSON.parse(response.content[0].text);
     },
     async run(mode = 'async') {
-      const pending = this.call({ action: 'run', prompt: 'TASK', mode });
-      // Let the mocked spawn event and launch continuation finish.
-      await Promise.resolve();
-      await Promise.resolve();
-      return { pending, child: children.at(-1) };
+      const index = children.length;
+      const { promise: running, resolve } = Promise.withResolvers();
+      const pending = this.call({ action: 'run', prompt: 'TASK', mode }, undefined, resolve);
+      // The real wrapper cannot complete before the start handshake. In sync mode
+      // use the running update because the tool result requires completion first.
+      await (mode === 'sync' ? Promise.race([running, pending]) : pending);
+      const child = children[index];
+      assert.ok(existsSync(join(child.dir, 'start')));
+      return { pending, child };
     },
   };
   instance.event('session_start');
@@ -268,6 +282,74 @@ for (const busy of [false, true]) {
   });
 }
 
+test.each(['notify', 'wait', 'shutdown', 'exhausted'])(
+  'async close reconciles after a busy write exhausts its retry budget (%s)',
+  async (end) => {
+    const p = parent();
+    p.ctx.hasUI = true;
+    p.ctx.ui = { setStatus: vi.fn() };
+    const [run] = await launch(p);
+    const db = new DatabaseSync(join(ledgerDir, 'ledger.sqlite'));
+    const finish = vi.spyOn(RunLedger.prototype, 'finish');
+    const close = vi.spyOn(RunLedger.prototype, 'close');
+    const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const clock = vi.spyOn(performance, 'now');
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      // Exhaust the real SQLite writer retry without delaying the test by two seconds.
+      clock.mockReturnValueOnce(0).mockReturnValueOnce(2000);
+      complete(run.child);
+      await assert.rejects(finish.mock.results[0].value, /ledger is busy/);
+      assert.equal(state(run.runId).status, 'running');
+      assert.deepEqual(p.ctx.ui.setStatus.mock.lastCall, ['pi-proc', undefined]);
+      assert.equal(diagnostic.mock.calls.length, 0, 'do not report the first busy failure');
+
+      if (end === 'shutdown') {
+        await p.event('session_shutdown');
+        assert.equal(close.mock.calls.length, 0, 'the close retry still needs the ledger');
+      }
+      if (end === 'exhausted') clock.mockReturnValueOnce(0).mockReturnValueOnce(2000);
+      else db.exec('ROLLBACK');
+      const wait = () => p.call({ action: 'wait', runIds: [run.runId], timeoutMs: 0 });
+      if (end === 'wait') assert.equal((await wait()).runs[0].status, 'completed');
+      await vi.runAllTimersAsync();
+
+      if (end === 'exhausted') {
+        assert.equal(finish.mock.calls.length, 2, 'the retry is bounded');
+        assert.equal(diagnostic.mock.calls.length, 1);
+        const [message, error] = diagnostic.mock.calls[0];
+        assert.ok(message.includes(run.runId));
+        assert.match(error.message, /ledger is busy/);
+        assert.equal(
+          state(run.runId).status,
+          'running',
+          'storage contention is not worker failure',
+        );
+        db.exec('ROLLBACK');
+        assert.equal((await wait()).runs[0].status, 'completed');
+      } else {
+        assert.equal(state(run.runId).status, 'completed');
+        assert.equal(diagnostic.mock.calls.length, 0);
+      }
+      if (end === 'shutdown') assert.equal(close.mock.calls.length, 1);
+      if (end === 'notify') {
+        assert.equal(p.send.mock.calls.length, 1);
+        assert.equal(p.send.mock.calls[0][0].details.runs[0].runId, run.runId);
+        assert.equal(p.send.mock.calls[0][0].details.runs[0].status, 'completed');
+        run.child.emit('close', 0, null);
+        await flush();
+      }
+      assert.equal(p.send.mock.calls.length, end === 'notify' ? 1 : 0);
+    } finally {
+      clock.mockRestore();
+      diagnostic.mockRestore();
+      close.mockRestore();
+      finish.mockRestore();
+      db.close();
+    }
+  },
+);
+
 test('nearby completions coalesce; success summaries stay short and failures include diagnostics', async () => {
   const p = parent();
   const runs = [];
@@ -331,6 +413,7 @@ for (const end of ['poll', 'timeout', 'cancel', 'pre-cancel']) {
     const { runId } = await pending;
     const controller = new AbortController();
     if (end === 'pre-cancel') controller.abort();
+    const { promise: waitingStarted, resolve } = Promise.withResolvers();
     const waiting = p.call(
       {
         action: 'wait',
@@ -338,7 +421,9 @@ for (const end of ['poll', 'timeout', 'cancel', 'pre-cancel']) {
         ...(['poll', 'timeout'].includes(end) ? { timeoutMs: end === 'poll' ? 0 : 10 } : {}),
       },
       controller.signal,
+      resolve,
     );
+    if (end === 'cancel' || end === 'timeout') await waitingStarted;
     if (end === 'cancel') controller.abort();
     if (end === 'timeout') await vi.advanceTimersByTimeAsync(10);
     const waited = await waiting;
@@ -357,10 +442,13 @@ for (const end of ['timeout', 'cancel']) {
     const { pending, child } = await p.run();
     const { runId } = await pending;
     const controller = new AbortController();
+    const { promise: waitingStarted, resolve } = Promise.withResolvers();
     const waiting = p.call(
       { action: 'wait', runIds: [runId], ...(end === 'timeout' ? { timeoutMs: 10 } : {}) },
       controller.signal,
+      resolve,
     );
+    await waitingStarted;
     if (end === 'timeout') vi.advanceTimersByTime(10);
     else controller.abort();
     complete(child);
@@ -546,6 +634,7 @@ for (const end of ['abort', 'override continuation']) {
     await p.start();
     const [a, b] = await launch(p, 2);
     complete(a.child);
+    await vi.advanceTimersByTimeAsync(0); // Let the close observer reconcile before the boundary.
     const boundary = await p.boundary({
       later: async (_event, ctx) => {
         complete(b.child);
@@ -579,6 +668,7 @@ for (const replacement of ['replaced', 'invalid']) {
     await p.start();
     const [run] = await launch(p);
     complete(run.child);
+    await vi.advanceTimersByTimeAsync(0);
     const boundary = await p.boundary({
       later: () => ({
         entries:

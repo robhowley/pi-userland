@@ -11,26 +11,46 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { opendir } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterAll, beforeEach, test, vi } from 'vitest';
-import { scanRunTree } from '../extensions/proc/run-tree.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { afterAll, beforeAll, beforeEach, test, vi } from 'vitest';
+import { RunLedger } from '../extensions/proc/ledger.ts';
+import { projectRunTree } from '../extensions/proc/run-tree.ts';
 
 const session = 'launcher-session';
 const otherSession = 'other-conversation';
 const childSession = 'child-session';
 const home = mkdtempSync(join(import.meta.dirname, '../.run-tree-test-'));
-const runs = join(home, 'runs');
+const ledgerDir = join(home, 'ledger');
+const runs = join(ledgerDir, 'runs');
 process.env.PI_PROC_HOME = home;
 const { readRunTree } = await import('../extensions/proc/index.ts');
+const ledger = new RunLedger(ledgerDir);
+let db;
+let insert;
 
-beforeEach(() => {
-  rmSync(runs, { recursive: true, force: true });
-  mkdirSync(runs);
+beforeAll(async () => {
+  await ledger.initialize();
+  db = new DatabaseSync(join(ledgerDir, 'ledger.sqlite'));
+  insert = db.prepare(`
+    INSERT INTO runs (run_id, parent_run_id, launcher_session_id, session_id, cwd, started_at,
+      mode, status, agent, pid, process_identity, finished_at, exit_code, owns_session, revision)
+    VALUES (:runId, :parentRunId, :launcherSessionId, :sessionId, :cwd, :startedAt,
+      :mode, :status, :agent, :pid, :processIdentity, :finishedAt, :exitCode, 0, 0)
+  `);
 });
-afterAll(() => rmSync(home, { recursive: true, force: true }));
+beforeEach(() => {
+  db.exec('DELETE FROM runs');
+  rmSync(runs, { recursive: true, force: true });
+  mkdirSync(runs, { mode: 0o700 });
+});
+afterAll(() => {
+  db?.close();
+  ledger.close();
+  rmSync(home, { recursive: true, force: true });
+});
 
-function run(fields = {}, trackingReady = true) {
+function insertRun(fields) {
   const record = {
     runId: randomUUID(),
     parentRunId: null,
@@ -40,20 +60,23 @@ function run(fields = {}, trackingReady = true) {
     startedAt: '2026-12-10T12:00:00.000Z',
     mode: 'async',
     status: 'completed',
+    agent: null,
+    pid: null,
+    processIdentity: null,
+    finishedAt: null,
+    exitCode: null,
     ...fields,
   };
-  const dir = join(runs, record.runId);
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'status.json'), JSON.stringify(record));
-  if (record.parentRunId !== undefined && trackingReady)
-    writeFileSync(join(dir, 'tracking-ready'), '');
+  insert.run(record);
   return record.runId;
 }
 
-function readFixtureState(id) {
-  const record = JSON.parse(readFileSync(join(runs, id, 'status.json'), 'utf8'));
-  assert.equal(record.runId, id);
-  return record;
+function run(fields, trackingReady = true) {
+  const id = insertRun(fields);
+  const dir = join(runs, id);
+  mkdirSync(dir);
+  if (trackingReady) writeFileSync(join(dir, 'tracking-ready'), '');
+  return id;
 }
 
 function marker(id, value) {
@@ -166,7 +189,7 @@ test('puts intact root branches with verified live runs on the first page ahead 
   const unknown = run({ ...live, startedAt: at(2) });
 
   const verifyLive = vi.fn(({ runId }) => runId === detached || runId === liveRoot);
-  const tree = await scanRunTree(runs, session, readFixtureState, verifyLive);
+  const tree = await projectRunTree(runs, session, await ledger.discover(session), verifyLive);
   assert.equal(tree.partial, false);
   // The 24-row first page starts with every active branch, even with a full page of history.
   assert.deepEqual(
@@ -196,7 +219,6 @@ test('only projects valid recorded terminal timing, including zero elapsed', asy
     running,
     run(),
     run({ finishedAt: 'invalid' }),
-    run({ finishedAt: 2026 }),
     run({ finishedAt: '2026-12-10T11:59:00.000Z' }),
   ];
   const zero = run({ finishedAt: start });
@@ -213,65 +235,17 @@ test('only projects valid recorded terminal timing, including zero elapsed', asy
       .slice(1)
       .every(({ status, durationMs }) => status === 'finished' && durationMs === undefined),
   );
-
-  // The shared reader rejects malformed starts. Even a reader that accepts them
-  // must not make an apparent duration out of one.
-  const badStart = run({ startedAt: 'invalid', finishedAt: start });
-  const missingStart = run({ startedAt: undefined, finishedAt: start });
-  const raw = await scanRunTree(runs, session, readFixtureState, () => false);
-  assert.deepEqual(
-    raw.rows.slice(-2).map(({ runId, durationMs }) => [runId, durationMs]),
-    [badStart, missingStart].sort().map((id) => [id, undefined]),
-  );
 });
 
-test('does not infer ownership but follows known edges through unattributed runs', async () => {
-  run({ launcherSessionId: undefined, parentRunId: undefined, sessionId: session });
+test('an unrelated dangling edge does not affect an empty lookup or a launch below it', async () => {
+  const parent = insertRun({ launcherSessionId: otherSession, parentRunId: randomUUID() });
   assert.deepEqual(await readRunTree(session), { rows: [], partial: false });
 
-  const root = run();
-  const child = run({ parentRunId: root, launcherSessionId: undefined });
-  const grandchild = run({ parentRunId: child, launcherSessionId: otherSession });
-  const tree = await readRunTree(session);
-  assert.deepEqual(
-    tree.rows.map(({ runId, depth }) => [runId, depth]),
-    [
-      [root, 0],
-      [child, 1],
-      [grandchild, 2],
-    ],
-  );
-  assert.equal(tree.partial, false);
-});
-
-test.each([null, '', ' \t', 42])(
-  'malformed launcher %j makes discovery partial without losing known edges',
-  async (launcherSessionId) => {
-    const root = run({ launcherSessionId: otherSession });
-    const child = run({ parentRunId: root, launcherSessionId, sessionId: session });
-
-    assert.deepEqual(await readRunTree(session), {
-      rows: [],
-      partial: true,
-    });
-    assert.deepEqual(
-      (await readRunTree(otherSession)).rows.map(({ runId, depth }) => [runId, depth]),
-      [
-        [root, 0],
-        [child, 1],
-      ],
-    );
-  },
-);
-
-test('distinguishes a complete empty lookup from a directory failure', async () => {
-  run({ launcherSessionId: otherSession });
-  const empty = { rows: [], partial: false };
-  assert.deepEqual(await readRunTree(session), empty);
-  rmSync(runs, { recursive: true });
-  assert.deepEqual(await readRunTree(session), empty);
-  writeFileSync(runs, 'not a directory');
-  assert.deepEqual(await readRunTree(session), { ...empty, partial: true });
+  const child = run({ parentRunId: parent });
+  assert.deepEqual(await readRunTree(session), {
+    rows: [{ runId: child, depth: 0, mode: 'async', status: 'finished', exitCode: null }],
+    partial: false,
+  });
 });
 
 test('a reachable run without a startup acknowledgement leaves coverage partial, not its status', async () => {
@@ -293,11 +267,9 @@ test('a reachable run without a startup acknowledgement leaves coverage partial,
   writeFileSync(join(runs, child, 'tracking-ready'), '');
   assert.equal((await readRunTree(session)).partial, false);
   assert.equal((await readRunTree(otherSession)).partial, true);
-  run({ parentRunId: undefined });
-  assert.equal((await readRunTree(session)).partial, true);
 });
 
-test('projects valid exit evidence without reading outputs or changing any run files', async () => {
+test('projects valid exit evidence without changing ledger rows or run files', async () => {
   const root = run({ status: 'failed', exitCode: 17 });
   marker(root, '0');
   const child = run({ parentRunId: root, status: 'running', pid: process.pid });
@@ -305,7 +277,8 @@ test('projects valid exit evidence without reading outputs or changing any run f
   mkdirSync(join(dir, 'stdout.log'));
   mkdirSync(join(dir, 'stderr.log'));
   writeFileSync(join(dir, 'exit.tmp'), '0');
-  const state = readFileSync(join(dir, 'status.json'), 'utf8');
+  const readStates = db.prepare('SELECT * FROM runs ORDER BY run_id');
+  const states = readStates.all();
   assert.equal((await readRunTree(session)).rows[1].status, 'unknown');
   marker(child, '31');
   const files = readdirSync(dir);
@@ -320,21 +293,27 @@ test('projects valid exit evidence without reading outputs or changing any run f
     depth: 1,
   });
   assert.equal(snapshot.partial, false);
-  assert.equal(readFileSync(join(dir, 'status.json'), 'utf8'), state);
+  assert.deepEqual(readStates.all(), states);
   assert.deepEqual(readdirSync(dir), files);
   assert.equal(readFileSync(join(dir, 'exit'), 'utf8'), '31');
   marker(child, '0');
   assert.equal((await readRunTree(session)).rows[1].status, 'finished');
 });
 
-test('keeps cycle members and descendants visible, without lifting an earlier matching descendant', async () => {
+test('roots a cycle at its earliest matching launch, not an earlier descendant or other launch', async () => {
   const a = randomUUID();
   const b = run({
     parentRunId: a,
     startedAt: '2026-12-10T13:00:00.000Z',
     finishedAt: '2026-12-10T15:00:00.000Z',
   });
-  run({ runId: a, parentRunId: b, finishedAt: '2026-12-10T14:00:00.000Z' });
+  const other = run({
+    parentRunId: b,
+    launcherSessionId: otherSession,
+    startedAt: '2026-12-10T10:00:00.000Z',
+    finishedAt: '2026-12-10T16:00:00.000Z',
+  });
+  run({ runId: a, parentRunId: other, finishedAt: '2026-12-10T14:00:00.000Z' });
   const found = run({ parentRunId: b, startedAt: '2026-12-10T11:00:00.000Z' });
   const tree = await readRunTree(session);
   assert.equal(tree.partial, true);
@@ -343,24 +322,10 @@ test('keeps cycle members and descendants visible, without lifting an earlier ma
     [
       [a, 0],
       [b, 1],
+      [other, 2],
       [found, 2],
     ],
   );
-});
-
-test('an unreadable record makes discovery partial', async () => {
-  const root = run();
-  const broken = run({ parentRunId: root, launcherSessionId: undefined });
-  const statusPath = join(runs, broken, 'status.json');
-  const partial = {
-    rows: [{ runId: root, depth: 0, mode: 'async', status: 'finished', exitCode: null }],
-    partial: true,
-  };
-  writeFileSync(statusPath, '{');
-  assert.deepEqual(await readRunTree(session), partial);
-  rmSync(statusPath);
-  execFileSync('mkfifo', [statusPath]);
-  assert.deepEqual(await readRunTree(session), partial);
 });
 
 test('keeps a matching launch with a dangling parent edge', async () => {
@@ -383,20 +348,12 @@ test('malformed atomic markers are not terminal evidence', async () => {
   }
 });
 
-test('repeated scans find launches and descendants past the first 2,048 archived entries', async () => {
-  for (let i = 0; i < 2051; i++) run({ launcherSessionId: otherSession });
-
-  // Use the actual scan order, not filename or creation order. Updating the fixture
-  // records below changes no entries in the runs directory.
-  const lateIds = [];
-  let entries = 0;
-  for await (const { name } of await opendir(runs)) {
-    if (++entries > 2048) lateIds.push(name);
-  }
-  assert.ok(lateIds.length >= 3);
-  const [root, child, grandchild] = lateIds;
-  run({ runId: root });
-  run({ runId: child, parentRunId: root, launcherSessionId: otherSession });
+test('repeated lookups find new descendants among unrelated ledger rows without run directories', async () => {
+  db.exec('BEGIN');
+  for (let i = 0; i < 2051; i++) insertRun({ launcherSessionId: otherSession });
+  db.exec('COMMIT');
+  const root = run();
+  const child = run({ parentRunId: root, launcherSessionId: otherSession });
 
   const first = await readRunTree(session);
   assert.deepEqual(
@@ -408,7 +365,7 @@ test('repeated scans find launches and descendants past the first 2,048 archived
   );
   assert.equal(first.partial, false);
 
-  run({ runId: grandchild, parentRunId: child, mode: 'detached', status: 'failed', exitCode: 31 });
+  const grandchild = run({ parentRunId: child, mode: 'detached', status: 'failed', exitCode: 31 });
   const next = await readRunTree(session);
   assert.deepEqual(
     next.rows.map(({ runId, depth, status }) => [runId, depth, status]),
@@ -421,7 +378,7 @@ test('repeated scans find launches and descendants past the first 2,048 archived
   assert.equal(next.partial, false);
 }, 15_000);
 
-test('reads each status once and probes only the selected trees', async () => {
+test('discovers each selected run once and probes only the selected trees', async () => {
   const live = { status: 'running', pid: process.pid, processIdentity: 'probe-fixture' };
   const root = run(live);
   const secondRoot = run();
@@ -431,14 +388,15 @@ test('reads each status once and probes only the selected trees', async () => {
   );
   marker(unrelated[0], 'invalid exit');
 
-  const readState = vi.fn(readFixtureState);
-  const verifyLive = vi.fn(({ runId }) => runId === root);
-  const tree = await scanRunTree(runs, session, readState, verifyLive);
-
+  const discovery = await ledger.discover(session);
   assert.deepEqual(
-    readState.mock.calls.flat().sort(),
-    [root, child, secondRoot, ...unrelated].sort(),
+    discovery.runs.map(({ runId }) => runId).sort(),
+    [root, child, secondRoot].sort(),
   );
+  const verifyLive = vi.fn(({ runId }) => runId === root);
+  // Discovery orders direct launches first. Projection must not depend on that order.
+  discovery.runs.reverse();
+  const tree = await projectRunTree(runs, session, discovery, verifyLive);
   assert.deepEqual(
     verifyLive.mock.calls.map(([record]) => record.runId),
     [root, child],
@@ -471,7 +429,7 @@ test.each([
     });
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
     try {
-      const tree = await scanRunTree(runs, session, readFixtureState, verifyLive);
+      const tree = await projectRunTree(runs, session, await ledger.discover(session), verifyLive);
       assert.deepEqual(
         verifyLive.mock.calls.map(([record]) => record.runId),
         children.slice(0, expectedProbes),
@@ -493,23 +451,16 @@ test.each([
 test('merges wide sibling lists in finish order with deterministic start and ID fallback', async () => {
   const root = run();
   const [untimedEarly, olderFinish, newerFinish, untimedLate] = [[], [], [], []];
-  const children = Array.from({ length: 513 }, (_, i) => {
+  for (let i = 0; i < 513; i++) {
     const runId = `${i.toString(16).padStart(8, '0')}-0000-0000-0000-000000000000`;
     const group = i % 4;
     const startedAt = `2026-12-10T${group === 0 ? '12' : '13'}:00:00.000Z`;
-    const finishedAt =
-      group === 1 || group === 2 ? `2026-12-10T${13 + group}:00:00.000Z` : undefined;
+    const finishedAt = group === 1 || group === 2 ? `2026-12-10T${13 + group}:00:00.000Z` : null;
+    const launcherSessionId = i % 2 === 0 ? session : otherSession;
     [untimedEarly, olderFinish, newerFinish, untimedLate][group].push(runId);
-    return run({ runId, parentRunId: root, startedAt, finishedAt });
-  });
-  // Feed descending IDs with interleaved groups regardless of directory order.
-  const tree = await scanRunTree(
-    runs,
-    session,
-    (id) => readFixtureState(id === root ? root : children.pop()),
-    () => false,
-  );
-  assert.equal(children.length, 0);
+    run({ runId, parentRunId: root, launcherSessionId, startedAt, finishedAt });
+  }
+  const tree = await readRunTree(session);
   assert.equal(tree.partial, false);
   assert.deepEqual(
     tree.rows.map((row) => row.runId),
@@ -564,9 +515,10 @@ test.skipIf(!['darwin', 'linux'].includes(process.platform))(
         const statusOf = (tree, runId) => tree.rows.find((row) => row.runId === runId).status;
         assert.equal(statusOf(projection, id), 'running');
         assert.equal(statusOf(projection, otherMarker), 'unknown');
-        run({ ...fields, runId: id, processIdentity: mismatch });
+        const setIdentity = db.prepare('UPDATE runs SET process_identity = ? WHERE run_id = ?');
+        setIdentity.run(mismatch, id);
         assert.equal(statusOf(await readRunTree(session), id), 'unknown');
-        run({ ...fields, runId: id });
+        setIdentity.run(processIdentity, id);
         worker.stdin.end('quit\n');
         await exited;
         const dead = await readRunTree(session);

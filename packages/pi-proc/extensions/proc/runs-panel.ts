@@ -174,6 +174,7 @@ export function registerRunsCommand(
           (tui, theme, _kb, done) => {
             terminal = tui.terminal;
             let tree: RunTree | undefined;
+            let readError: string | undefined;
             let summary = '';
             let widths = { agent: 0, duration: 0, details: 0 };
             let offset = 0;
@@ -197,8 +198,15 @@ export function registerRunsCommand(
               try {
                 reading = readTree(launcherSessionId);
                 snapshot = await reading;
-              } catch {
-                snapshot = { rows: [], partial: true };
+              } catch (error) {
+                if (!closed) {
+                  tree = undefined;
+                  summary = '';
+                  readError = `Cannot read ledger: ${singleLine(error instanceof Error ? error.message : String(error))}`;
+                  tui.requestRender();
+                  schedule(1000);
+                }
+                return;
               } finally {
                 reading = undefined;
               }
@@ -254,6 +262,7 @@ export function registerRunsCommand(
                 .map(([status, count]) => `${count} ${status}`)
                 .join(' · ');
               tree = shownRows ? { rows: shownRows, partial: snapshot.partial } : snapshot;
+              readError = undefined;
               tui.requestRender();
               schedule(1000);
             };
@@ -320,11 +329,8 @@ export function registerRunsCommand(
                 const message =
                   usage || rows.length
                     ? ''
-                    : !tree
-                      ? 'Reading runs…'
-                      : partialInBody
-                        ? 'Partial results'
-                        : emptyMessage;
+                    : (readError ??
+                      (!tree ? 'Reading runs…' : partialInBody ? 'Partial results' : emptyMessage));
                 const messages = message ? wrapTextWithAnsi(message, cardCols) : [];
                 const bodyLength = rows.length + messages.length;
                 const height = Math.max(1, tui.terminal.rows - 2);
@@ -391,7 +397,12 @@ export function registerRunsCommand(
                   else if (row) lines.push(card(renderRun(row, theme, columns, runLinks)));
                   else
                     lines.push(
-                      card(theme.fg(partialInBody ? 'warning' : 'muted', messages[index]!)),
+                      card(
+                        theme.fg(
+                          readError ? 'error' : partialInBody ? 'warning' : 'muted',
+                          messages[index]!,
+                        ),
+                      ),
                     );
                 }
                 if (cardPadding) lines.push(card(''));

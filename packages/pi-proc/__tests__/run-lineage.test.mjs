@@ -28,6 +28,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { getOsc8LinkAtColumn, visibleWidth } from '@earendil-works/pi-tui';
 import { expect, test, vi } from 'vitest';
+import { openTestLedger, withRunDb } from './ledger-fixture.mjs';
 
 const exec = promisify(execFile);
 const pi = pathToFileURL(findPackageJSON('@earendil-works/pi-coding-agent', import.meta.url));
@@ -39,7 +40,8 @@ const extensionPaths = ['../extensions/proc/index.ts', './run-lineage-fixture.mj
 function lineageFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pi-proc-lineage-')));
   const profile = join(root, 'profile #');
-  const runs = join(profile, 'pi-proc', 'runs');
+  const store = join(profile, 'pi-proc', 'ledger');
+  const runs = join(store, 'runs');
   const cwd = join(root, 'checkout');
   const binary = join(root, 'pi');
   const quote = (arg) => `'${arg.replaceAll("'", "'\\''")}'`;
@@ -107,24 +109,30 @@ function lineageFixture() {
     rmSync(root, { recursive: true, force: true });
   }
 
-  function records() {
-    const entries = [];
-    for (const runId of runIds()) {
-      const prompt = file({ runId }, 'prompt.txt');
-      if (!existsSync(prompt)) continue;
-      const step = readFileSync(prompt, 'utf8').slice('lineage '.length);
-      const state = JSON.parse(readFileSync(file({ runId }, 'status.json'), 'utf8'));
-      entries.push([step, state]);
+  async function records() {
+    const ledger = await openTestLedger(store);
+    try {
+      const entries = [];
+      for (const runId of runIds()) {
+        const prompt = file({ runId }, 'prompt.txt');
+        if (!existsSync(prompt)) continue;
+        const step = readFileSync(prompt, 'utf8').slice('lineage '.length);
+        const state = ledger.read(runId);
+        assert.ok(state, `ledger row for ${step}`);
+        entries.push([step, state]);
+      }
+      assert.equal(new Set(entries.map(([step]) => step)).size, entries.length, 'unique launches');
+      return Object.fromEntries(entries);
+    } finally {
+      ledger.close();
     }
-    assert.equal(new Set(entries.map(([step]) => step)).size, entries.length, 'unique launches');
-    return Object.fromEntries(entries);
   }
 
   mkdirSync(cwd);
   mkdirSync(join(root, 'worker'));
   mkdirSync(join(root, 'grandchild'));
   writeFileSync(binary, `#!/bin/sh\nexec ${cli.map(quote).join(' ')} "$@"\n`, { mode: 0o700 });
-  return { root, profile, cwd, env, invoke, file, records, release, cleanup };
+  return { root, profile, store, cwd, env, invoke, file, records, release, cleanup };
 }
 
 test('real Pi launches persist their immediate execution parent across cwd, mode and resume', async () => {
@@ -133,7 +141,7 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
     const { stdout: launchOutput } = await invoke('launch');
     const launcherSessionId = launchOutput.trim();
     assert.ok(launcherSessionId);
-    const original = records();
+    const original = await records();
     const a = original['director A'];
     const b = original['director B'];
     assert.notEqual(a.runId, b.runId);
@@ -157,14 +165,14 @@ test('real Pi launches persist their immediate execution parent across cwd, mode
     assert.ok(resumerSessionId);
     assert.notEqual(resumerSessionId, a.sessionId);
     assert.notEqual(resumerSessionId, launcherSessionId);
-    const resumed = records()['resumed director'];
+    const resumed = (await records())['resumed director'];
     assert.notEqual(resumed.runId, a.runId);
     // Compare the real Pi session IDs, not just pi-proc's original resume selector.
     assert.equal(readFileSync(file(resumed, 'stdout.log'), 'utf8').trim(), a.sessionId);
 
     release('release-detached');
     await invoke(`settle ${detached.runId}`); // A fresh Pi in the same profile.
-    const final = records();
+    const final = await records();
     assert.equal(final.detached.runId, detached.runId);
     for (const run of Object.values(final)) {
       assert.equal(run.status, 'completed');
@@ -319,14 +327,22 @@ const fileSnapshot = (path) => ({
 });
 
 function storeSnapshot(store) {
-  return Object.fromEntries(
+  // WAL and shared-memory files can change even when the application does not write rows.
+  const rows = withRunDb(store, (db) => db.prepare('SELECT * FROM runs ORDER BY run_id').all(), {
+    readOnly: true,
+  });
+  const files = Object.fromEntries(
     readdirSync(store, { recursive: true, withFileTypes: true })
-      .filter((entry) => entry.isFile())
+      .filter(
+        (entry) =>
+          entry.isFile() && !(entry.parentPath === store && entry.name.startsWith('ledger.sqlite')),
+      )
       .map(({ parentPath, name }) => {
         const path = join(parentPath, name);
         return [path, fileSnapshot(path)];
       }),
   );
+  return { rows, files };
 }
 
 const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
@@ -367,8 +383,7 @@ function assertRunLinks(output, run, file) {
 
 test('real /proc ls and ps link tracked runs and ls follows a detached grandchild after reopen', async () => {
   const fixture = lineageFixture();
-  const { cwd, profile, env, file, records, release, cleanup } = fixture;
-  const store = join(profile, 'pi-proc');
+  const { cwd, store, env, file, records, release, cleanup } = fixture;
   for (const [key, value] of Object.entries(env)) {
     if (key !== 'PATH') vi.stubEnv(key, value);
   }
@@ -395,7 +410,7 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
   try {
     ui = await startRunsTui(fixture);
     await ui.session.prompt('lineage runs launch');
-    const director = records()['runs director'];
+    const director = (await records())['runs director'];
     assert.ok(director, 'The conversation must launch the director');
     assert.equal(director.mode, 'async');
     await expect
@@ -424,7 +439,7 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     release('start-runs-worker');
     const threeRunning = scopeCount('3 running');
     await ui.see(threeRunning);
-    const { 'runs worker': worker, 'runs grandchild': grandchild } = records();
+    const { 'runs worker': worker, 'runs grandchild': grandchild } = await records();
     assert.equal(worker.parentRunId, director.runId);
     assert.equal(worker.launcherSessionId, director.sessionId);
     assert.equal(grandchild.parentRunId, worker.runId);
@@ -458,7 +473,9 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     await ui.stop();
     ui = undefined;
     release('finish-runs-director');
-    await expect.poll(() => records()['runs director'].status, { timeout: 8000 }).toBe('completed');
+    await expect
+      .poll(async () => (await records())['runs director'].status, { timeout: 8000 })
+      .toBe('completed');
     assert.equal(exitOf(file(director, 'exit')), '0');
     assert.equal(exitOf(file(grandchild, 'exit')), undefined);
 
@@ -468,7 +485,7 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     assert.notEqual(otherSessionId, originalSessionId);
     assert.doesNotMatch(await checkPanel(command, empty), new RegExp(directorRow, 'm'));
     await ui.session.prompt('lineage runs other');
-    const other = records()['runs leaf'];
+    const other = (await records())['runs leaf'];
     assert.ok(other, 'The second conversation must also launch a run');
     assert.equal(other.launcherSessionId, otherSessionId);
     assert.equal(other.parentRunId, null);
@@ -511,7 +528,7 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     await ui.see(detachedRow('✓'));
     assertRunLinks(ui.rawOutput(), grandchild, file);
     assert.equal(exitOf(file(grandchild, 'exit')), '0');
-    assert.deepEqual(records()['runs grandchild'], grandchild);
+    assert.deepEqual((await records())['runs grandchild'], grandchild);
     const afterExit = storeSnapshot(store);
     ui.input('\x1b');
     await reopened;

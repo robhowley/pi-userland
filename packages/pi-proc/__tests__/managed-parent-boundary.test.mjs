@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { test } from 'vitest';
+import { openTestLedger } from './ledger-fixture.mjs';
 
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
-const stateOf = (run) =>
-  JSON.parse(readFileSync(join(dirname(run.logPath), 'status.json'), 'utf8'));
+async function stateOf(home, runId) {
+  const ledger = await openTestLedger(join(home, 'ledger'));
+  try {
+    return ledger.read(runId);
+  } finally {
+    ledger.close();
+  }
+}
 
 test.each([
   'relative store',
@@ -15,7 +22,7 @@ test.each([
   'changed profile',
   'non-exec wrapper',
   'no process identity',
-])('managed child ancestry with %s', { timeout: 15000 }, (scenario) => {
+])('managed child ancestry with %s', { timeout: 15000 }, async (scenario) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pi-proc-binding-')));
   const other = join(root, 'other cwd');
   const binary = join(root, 'child-shim');
@@ -114,17 +121,17 @@ if (prompt !== 'leaf') {
       }),
     );
     assert.equal(run.status, 'completed', JSON.stringify(run));
-    const directorState = stateOf(run);
+    const directorState = await stateOf(store, run.runId);
     assert.equal(directorState.parentRunId, null);
     assert.equal(directorState.sessionId, './director.jsonl');
     assert.equal(directorState.launcherSessionId, 'outer');
     const { run: leaf, setting } = JSON.parse(run.result);
     const childStore = scenario === 'changed store' ? otherStore : store;
-    assert.equal(leaf.logPath, join(childStore, 'runs', leaf.runId, 'stdout.log'));
+    assert.equal(leaf.logPath, join(childStore, 'ledger', 'runs', leaf.runId, 'stdout.log'));
     assert.equal(setting, scenario === 'changed store' ? otherStore : homeSetting);
     const linked = scenario === 'relative store' || scenario === 'no process identity';
     if (scenario === 'no process identity') assert.equal(directorState.processIdentity, undefined);
-    const leafState = stateOf(leaf);
+    const leafState = await stateOf(childStore, leaf.runId);
     assert.equal(leafState.parentRunId, linked ? run.runId : null);
     assert.equal(leafState.launcherSessionId, 'child');
     assert.notEqual(leafState.sessionId, leafState.launcherSessionId);

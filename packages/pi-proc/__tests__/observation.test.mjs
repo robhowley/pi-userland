@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, test, vi } from 'vitest';
+import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-observation-'));
 const home = join(root, 'state');
-mkdirSync(join(home, 'locks'), { recursive: true });
+const ledgerDir = join(home, 'ledger');
+(await openTestLedger(ledgerDir)).close();
 process.env.PI_PROC_HOME = home;
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const binary = join(root, 'fake-pi');
@@ -45,16 +47,11 @@ const seeded = [];
 function seed() {
   const runId = randomUUID();
   const sessionId = randomUUID();
-  const dir = join(home, 'runs', runId);
+  const dir = join(ledgerDir, 'runs', runId);
   mkdirSync(dir, { recursive: true });
-  const lock = join(
-    home,
-    'locks',
-    createHash('sha256').update(`${root}\0${sessionId}`).digest('hex') + '.lock',
-  );
-  writeFileSync(
-    join(dir, 'status.json'),
-    JSON.stringify({
+  seedRun(
+    ledgerDir,
+    {
       runId,
       sessionId,
       cwd: root,
@@ -62,11 +59,12 @@ function seed() {
       status: 'running',
       startedAt: new Date(0).toISOString(),
       pid,
-    }),
+    },
+    { ownsSession: true },
   );
-  writeFileSync(lock, runId);
-  seeded.push({ dir, lock });
-  return { runId, sessionId, dir, lock };
+  const saved = { runId, sessionId, dir };
+  seeded.push(saved);
+  return saved;
 }
 function probes({ leader = true, group = true, stat = 'S', rows, error, onGone } = {}) {
   vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
@@ -88,10 +86,13 @@ function probes({ leader = true, group = true, stat = 'S', rows, error, onGone }
 afterEach(() => {
   vi.restoreAllMocks();
   syncBuiltinESMExports();
-  for (const { dir, lock } of seeded.splice(0)) {
-    rmSync(lock, { force: true });
-    rmSync(dir, { recursive: true, force: true });
-  }
+  withRunDb(ledgerDir, (db) => {
+    const remove = db.prepare('DELETE FROM runs WHERE run_id = ?');
+    for (const { dir, runId } of seeded.splice(0)) {
+      remove.run(runId);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 afterAll(async () => {
   await hooks.get('session_shutdown')({}, ctx);
@@ -121,7 +122,10 @@ for (const leader of [true, false]) {
       });
       assert.equal(conflict.isError, true);
       assert.match(conflict.content[0].text, /already running/);
-      assert.equal(readFileSync(saved.lock, 'utf8'), saved.runId);
+      const owner = withRunDb(ledgerDir, (db) =>
+        db.prepare('SELECT owns_session FROM runs WHERE run_id = ?').get(saved.runId),
+      );
+      assert.equal(owner.owns_session, 1);
     });
   }
 }
@@ -174,15 +178,6 @@ test('existing completion marker needs no liveness evidence', async () => {
   assert.equal(waited.runs[0].status, 'failed');
   assert.equal(waited.runs[0].exitCode, 7);
   assert.equal(ps.mock.calls.length, 0);
-});
-
-test('state corruption is not hidden by conservative observation', async () => {
-  const saved = seed();
-  probes({ error: new Error('unavailable') });
-  writeFileSync(join(saved.dir, 'status.json'), '{');
-  const response = await execute({ action: 'wait', runIds: [saved.runId], timeoutMs: 0 });
-  assert.equal(response.isError, true);
-  assert.match(response.content[0].text, /JSON|property name/);
 });
 
 test('exit file read errors are not hidden by conservative observation', async () => {

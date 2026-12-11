@@ -3,8 +3,12 @@ import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { stripVTControlCharacters } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { test } from 'vitest';
-import piProc from '../extensions/proc/index.ts';
+import { test, vi } from 'vitest';
+
+// Use the test host, not the parent Pi's ledger or theme directory.
+vi.stubEnv('PI_PROC_MANAGED_RUN', undefined);
+vi.stubEnv('PI_PACKAGE_DIR', undefined);
+const { default: piProc } = await import('../extensions/proc/index.ts');
 
 // Use the host's terminal-width implementation, not JavaScript string length.
 const hostRequire = createRequire(
@@ -20,6 +24,8 @@ const { getThemeByName } = await import(
   ).href
 );
 const coloredTheme = getThemeByName('dark');
+vi.unstubAllEnvs();
+assert.ok(coloredTheme, 'the test host provides its bundled dark theme');
 
 let tool;
 piProc({

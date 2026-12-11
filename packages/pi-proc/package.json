@@ -38,7 +38,7 @@
     "test": "vitest run __tests__"
   },
   "engines": {
-    "node": ">=22.19.0"
+    "node": "^22.22.3 || >=24.15.0"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.2.0",

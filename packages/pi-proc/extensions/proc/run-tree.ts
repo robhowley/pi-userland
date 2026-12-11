@@ -1,7 +1,8 @@
 import { constants } from 'node:fs';
-import { lstat, open, opendir } from 'node:fs/promises';
+import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
+import type { RunRecord } from './ledger.ts';
 
 export type RunTreeRun = {
   runId: string;
@@ -17,26 +18,15 @@ export type RunTree = {
   partial: boolean;
 };
 
-type RunRecord = Omit<RunTreeRun, 'status' | 'durationMs'> & {
-  status: 'starting' | 'running' | 'completed' | 'failed';
-  startedAt: string;
-  finishedAt?: string;
-  parentRunId?: string | null;
-  launcherSessionId?: unknown;
-  processIdentity?: string;
-};
-
-type ReadRun<State extends RunRecord = RunRecord> = {
-  state: State;
+type ReadRun = {
+  state: RunRecord;
   startedAtMs: number;
   finishedAtMs: number | undefined;
 };
 
 export const trackingReadyFile = 'tracking-ready';
 
-const runIdPattern = /^[0-9a-f-]{36}$/;
 const batchSize = 256;
-const maxStatusBytes = 64 * 1024;
 const maxProbes = 64;
 const probeBudgetMs = 100;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
@@ -102,87 +92,45 @@ async function sortSiblings<T>(siblings: T[], compare: (a: T, b: T) => number): 
   return sorted;
 }
 
-export async function scanRunTree<State extends RunRecord>(
+export async function projectRunTree(
   runsDir: string,
   launcherSessionId: string,
-  readState: (id: string) => State,
-  verifyLive: (state: State) => boolean,
+  discovery: { runs: RunRecord[]; partial: boolean },
+  verifyLive: (record: RunRecord) => boolean,
 ): Promise<RunTree> {
-  const tree: RunTree = { rows: [], partial: false };
-
-  const readRecord = async (id: string) => {
-    // The writer only replaces status.json with regular files via rename. Skip malformed
-    // entries (including FIFOs and oversized records) before the shared synchronous reader.
-    const file = await lstat(join(runsDir, id, 'status.json'));
-    if (!file.isFile() || file.size > maxStatusBytes) throw new Error('Invalid status file');
-    const state = readState(id);
-    const startedAtMs = typeof state.startedAt === 'string' ? Date.parse(state.startedAt) : NaN;
+  const tree: RunTree = { rows: [], partial: discovery.partial };
+  const launches: ReadRun[] = [];
+  const children = new Map<string, ReadRun[]>();
+  let entries = 0;
+  for (const state of discovery.runs) {
+    if (++entries % batchSize === 0) await setImmediate();
+    const startedAtMs = Date.parse(state.startedAt);
     const finishedAtMs =
-      (state.status === 'completed' || state.status === 'failed') &&
-      typeof state.finishedAt === 'string'
+      (state.status === 'completed' || state.status === 'failed') && state.finishedAt !== undefined
         ? Date.parse(state.finishedAt)
         : NaN;
-    return {
+    const run = {
       state,
       startedAtMs: Number.isFinite(startedAtMs) ? startedAtMs : Infinity,
       finishedAtMs:
         Number.isFinite(finishedAtMs) && finishedAtMs >= startedAtMs ? finishedAtMs : undefined,
     };
-  };
-
-  let dir;
-  try {
-    dir = await opendir(runsDir);
-  } catch (error) {
-    tree.partial = !missing(error);
-    return tree;
-  }
-
-  const readIds = new Set<string>();
-  const launches: ReadRun<State>[] = [];
-  const children = new Map<string, ReadRun<State>[]>();
-  try {
-    let entries = 0;
-    // Keep advancing this directory stream past unrelated records without taking
-    // over the event loop, even in batches with no status reads.
-    for await (const entry of dir) {
-      if (++entries % batchSize === 0) await setImmediate();
-      if (!runIdPattern.test(entry.name)) continue;
-      try {
-        if (!entry.isDirectory()) throw new Error('Invalid run directory');
-        const run = await readRecord(entry.name);
-        const { runId, launcherSessionId: launcher, parentRunId: parent } = run.state;
-        readIds.add(runId);
-        if (launcher !== undefined) {
-          if (typeof launcher !== 'string' || !launcher.trim()) tree.partial = true;
-          else if (launcher === launcherSessionId) launches.push(run);
-        }
-        if (parent === undefined || parent === null) continue;
-        const siblings = children.get(parent);
-        if (siblings) siblings.push(run);
-        else children.set(parent, [run]);
-      } catch {
-        tree.partial = true;
-      }
-    }
-  } catch {
-    tree.partial = true;
-  }
-
-  let parents = 0;
-  for (const parent of children.keys()) {
-    if (++parents % batchSize === 0) await setImmediate();
-    if (!readIds.has(parent)) tree.partial = true;
+    if (state.launcherSessionId === launcherSessionId) launches.push(run);
+    if (state.parentRunId === null) continue;
+    const siblings = children.get(state.parentRunId);
+    if (siblings) siblings.push(run);
+    else children.set(state.parentRunId, [run]);
   }
 
   // Keep start order when choosing a cycle's root. Finish order is for display only.
   const orderedLaunches = await sortSiblings(launches, byStart);
-  const roots = new Set(orderedLaunches);
-  const visited = new Set<ReadRun<State>>();
+  const roots = new Set<ReadRun>();
+  const visited = new Set<ReadRun>();
   let steps = 0;
   for (const launch of orderedLaunches) {
     if (++steps % batchSize === 0) await setImmediate();
     if (visited.has(launch)) continue;
+    roots.add(launch);
     visited.add(launch);
     const pending = [launch];
     while (pending.length) {
@@ -201,16 +149,11 @@ export async function scanRunTree<State extends RunRecord>(
 
   let probes = 0;
   let probeMs = 0;
-  const project = async ({
-    state,
-    startedAtMs,
-    finishedAtMs,
-  }: ReadRun<State>): Promise<RunTreeRun> => {
+  const project = async ({ state, startedAtMs, finishedAtMs }: ReadRun): Promise<RunTreeRun> => {
     const { runId, mode, agent } = state;
     const dir = join(runsDir, runId);
     try {
-      if (state.parentRunId === undefined || !(await lstat(join(dir, trackingReadyFile))).isFile())
-        tree.partial = true;
+      if (!(await lstat(join(dir, trackingReadyFile))).isFile()) tree.partial = true;
     } catch {
       // A missing or unreadable acknowledgement leaves a coverage gap, not a status change.
       tree.partial = true;
@@ -252,8 +195,8 @@ export async function scanRunTree<State extends RunRecord>(
     return { ...row, status: 'unknown' };
   };
 
-  const seen = new Set<ReadRun<State>>();
-  const pending: Array<{ run: ReadRun<State>; depth: number }> = [];
+  const seen = new Set<ReadRun>();
+  const pending: Array<{ run: ReadRun; depth: number }> = [];
   const pushChildren = async (id: string, depth: number) => {
     const siblings = children.get(id);
     if (!siblings) return;
