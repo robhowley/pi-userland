@@ -31,8 +31,6 @@ Give Pi this prompt:
 
 Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors.
 
-`!` beside a run means pi-proc could not confirm that its child runs were tracked. `Partial results` means the list could not be fully reconstructed or checked. `Unknown` means a listed run's status could not be confirmed. If the ledger cannot be read, the panel shows the error instead.
-
 ## Examples
 
 Here are five common orchestration patterns you can pull off with `pi_process` and a few lines of Markdown.
