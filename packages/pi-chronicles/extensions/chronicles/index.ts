@@ -164,9 +164,9 @@ export async function unifiedSearch(
   signal?: AbortSignal,
 ) {
   const source = args.source ?? 'all';
-  const doKnowledge = (source === 'all' || source === 'knowledge') && !config.disabled;
+  const doKnowledge = (source === 'all' || source === 'knowledge') && config.enabled;
   const doHistory = (source === 'all' || source === 'history') && historyAvailable;
-  if (source === 'knowledge' && config.disabled) throw new Error('Curated memory is disabled.');
+  if (source === 'knowledge' && !config.enabled) throw new Error('Curated memory is disabled.');
   if (source === 'history' && !historyAvailable)
     throw new Error('Historical indexing is disabled.');
   if (!doKnowledge && !doHistory) throw new Error('Both memory sources are disabled.');
@@ -389,7 +389,7 @@ export default function chronicles(pi: ExtensionAPI): void {
     try {
       track(ctx);
       const config = configFor(ctx);
-      if (!config.disabled) await ensureMemorySetup(config);
+      if (config.enabled) await ensureMemorySetup(config);
       lastNotice = '';
     } catch (error) {
       warn(error, ctx);
@@ -423,7 +423,7 @@ export default function chronicles(pi: ExtensionAPI): void {
       )
         return;
       let guidance = '';
-      if (!config.disabled) {
+      if (config.enabled) {
         await ensureMemorySetup(config);
         guidance = `Read the editable guidance at ${JSON.stringify(config.guidanceFile)} before memory maintenance. Curated bundles: ${JSON.stringify(config.bundles.map((x) => ({ name: x.name, purpose: x.description, path: x.path, access: x.readOnly ? 'read-only' : 'read/write' })))}.`;
       }
@@ -551,10 +551,11 @@ export default function chronicles(pi: ExtensionAPI): void {
         if (action === 'help')
           ctx.ui.notify('Usage: /chronicles [status|sync|init|refresh|help]', 'info');
         else if (action === 'init') {
-          if (config.disabled) throw new Error('Curated knowledge disabled.');
+          if (!config.enabled) throw new Error('Curated knowledge disabled.');
           await ensureMemorySetup(config);
           ctx.ui.notify(`Knowledge ready. Guidance: ${config.guidanceFile}`, 'info');
         } else if (action === 'refresh') {
+          if (!config.enabled) throw new Error('Curated knowledge disabled.');
           memory.reset();
           await memory.refresh(config.bundles);
           ctx.ui.notify('Curated Markdown reconciled with the shared mmap index.', 'info');
@@ -577,7 +578,7 @@ export default function chronicles(pi: ExtensionAPI): void {
             ? statusText(await runtime.request('status'), runtime.state())
             : 'History: disabled';
           ctx.ui.notify(
-            `${status}\nKnowledge: ${config.disabled ? 'disabled' : config.readOnly ? 'read-only' : 'enabled'}; ${config.bundles.length} bundles.\nGuidance: ${config.guidanceFile}`,
+            `${status}\nKnowledge: ${config.enabled ? (config.readOnly ? 'read-only' : 'enabled') : 'disabled'}; ${config.bundles.length} bundles.\nGuidance: ${config.guidanceFile}`,
             'info',
           );
         } else ctx.ui.notify('Usage: /chronicles [status|sync|init|refresh|help]', 'warning');

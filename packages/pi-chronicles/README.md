@@ -232,9 +232,10 @@ Put these options in `~/.pi/agent/settings.json` or trusted `.pi/settings.json`:
 ```json
 {
   "pi-chronicles": {
-    "history": { "disabled": false },
+    "enabled": true,
+    "history": { "enabled": true },
     "memory": {
-      "disabled": false,
+      "enabled": true,
       "readOnly": false,
       "bundles": {
         "pi-userland": {"description":"Pi architecture and package decisions","path":"./knowledge"},
@@ -245,12 +246,21 @@ Put these options in `~/.pi/agent/settings.json` or trusted `.pi/settings.json`:
 }
 ```
 
-Top-level `"disabled": true` disables both. `history.disabled` and
-`memory.disabled` control the components independently. Memory accepts
-`guidanceFile`, `readOnly`, per-folder `readOnly`, and bundle value `false`
-(to unregister). Project settings override global values by name; relative
-project paths resolve relative to the project. Existing custom folders must
-be created before they can be searched. One bundle owns each physical file.
+History and memory are enabled by default. Set `pi-chronicles.enabled` to
+`false` to turn both off, or set `history.enabled` or `memory.enabled` to
+`false` to turn off one component. Trusted project component settings override
+global component settings. A trusted project's root `enabled: false` always
+turns both off. A global root `enabled: false` keeps history off, but a trusted
+project can still enable memory explicitly with `memory.enabled: true`.
+
+The old `disabled` keys are rejected. Replace each with `enabled` and
+invert its value (for example, `"disabled": true` becomes `"enabled": false`).
+
+Memory also accepts `guidanceFile`, `readOnly`, per-folder `readOnly`, and
+bundle value `false` (to unregister). Trusted project bundle entries override
+global entries by name; relative project paths resolve relative to the
+project. Existing custom folders must be created before they can be searched.
+One bundle owns each physical file.
 
 Configuration is not automatically migrated from standalone `pi-okf-memory`.
 Do not install the two packages together: they would duplicate `memory_write`

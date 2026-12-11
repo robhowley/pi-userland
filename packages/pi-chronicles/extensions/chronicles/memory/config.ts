@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { getAgentDir, SettingsManager } from '@earendil-works/pi-coding-agent';
+import { loadOptions, SETTINGS_KEY } from '../options.js';
 
 export interface MemoryBundle {
   name: string;
@@ -17,7 +17,7 @@ export interface MemoryGroup {
 }
 
 export interface MemoryConfig {
-  disabled: boolean;
+  enabled: boolean;
   readOnly: boolean;
   guidanceFile: string;
   defaultGuidanceFile: string;
@@ -27,25 +27,20 @@ export interface MemoryConfig {
 
 type Entry = Omit<MemoryBundle, 'name'> | Omit<MemoryGroup, 'name'>;
 type Layer = {
-  disabled: boolean | undefined;
   readOnly: boolean | undefined;
   guidanceFile: string | undefined;
   bundles: Map<string, Entry | false>;
 };
 
-const SETTINGS_KEY = 'pi-chronicles';
-
 export function loadMemoryConfig(cwd: string, projectTrusted: boolean): MemoryConfig {
-  const agentDir = resolve(getAgentDir());
-  const settings = SettingsManager.create(cwd, agentDir, { projectTrusted });
-  const globalSettings = settings.getGlobalSettings();
-  const projectSettings = projectTrusted ? settings.getProjectSettings() : {};
+  const { agentDir, globalSettings, projectSettings, errors, memory } = loadOptions(
+    cwd,
+    projectTrusted,
+  );
   const defaultGuidanceFile = join(agentDir, 'chronicles', 'memory', 'guidance.md');
-  const disabledSetting =
-    disabledDeclaration(projectSettings) ?? disabledDeclaration(globalSettings);
-  if (disabledSetting?.value === true) {
+  if (!memory) {
     return {
-      disabled: true,
+      enabled: false,
       readOnly: false,
       guidanceFile: defaultGuidanceFile,
       defaultGuidanceFile,
@@ -53,7 +48,6 @@ export function loadMemoryConfig(cwd: string, projectTrusted: boolean): MemoryCo
       groups: [],
     };
   }
-  const errors = settings.drainErrors();
   if (errors.length > 0) {
     const error = errors[0]!;
     throw new Error(
@@ -62,7 +56,6 @@ export function loadMemoryConfig(cwd: string, projectTrusted: boolean): MemoryCo
   }
   const global = readLayer(globalSettings, agentDir, 'global settings');
   const project = readLayer(projectSettings, cwd, 'trusted project settings');
-  const disabled = project.disabled ?? global.disabled ?? false;
   const readOnly = project.readOnly ?? global.readOnly ?? false;
   const entries = new Map<string, Entry>([
     [
@@ -114,7 +107,7 @@ export function loadMemoryConfig(cwd: string, projectTrusted: boolean): MemoryCo
     groups.push({ name, ...entry });
   }
   return {
-    disabled,
+    enabled: true,
     readOnly,
     guidanceFile: project.guidanceFile ?? global.guidanceFile ?? defaultGuidanceFile,
     defaultGuidanceFile,
@@ -157,7 +150,6 @@ export function resolveBundleSelection(
 
 function readLayer(settings: unknown, base: string, source: string): Layer {
   const empty: Layer = {
-    disabled: undefined,
     readOnly: undefined,
     guidanceFile: undefined,
     bundles: new Map(),
@@ -168,9 +160,8 @@ function readLayer(settings: unknown, base: string, source: string): Layer {
   const value = root['memory'];
   const location = `${source}.${SETTINGS_KEY}.memory`;
   if (!isRecord(value)) invalid(location, 'must be an object');
-  allowedFields(value, ['disabled', 'readOnly', 'guidanceFile', 'bundles'], location);
+  allowedFields(value, ['enabled', 'readOnly', 'guidanceFile', 'bundles'], location);
   const layer: Layer = {
-    disabled: optionalBoolean(value, 'disabled', location),
     readOnly: optionalBoolean(value, 'readOnly', location),
     guidanceFile: Object.hasOwn(value, 'guidanceFile')
       ? resolveConfiguredPath(value['guidanceFile'], base, `${location}.guidanceFile`)
@@ -213,15 +204,6 @@ function readLayer(settings: unknown, base: string, source: string): Layer {
     }
   }
   return layer;
-}
-
-function disabledDeclaration(settings: unknown): { value: unknown } | undefined {
-  if (!isRecord(settings)) return undefined;
-  const root = settings[SETTINGS_KEY];
-  if (isRecord(root) && root['disabled'] === true) return { value: true };
-  const memory = isRecord(root) ? root['memory'] : undefined;
-  if (!isRecord(memory) || !Object.hasOwn(memory, 'disabled')) return undefined;
-  return { value: memory['disabled'] };
 }
 
 function resolveConfiguredPath(value: unknown, base: string, location: string): string {
