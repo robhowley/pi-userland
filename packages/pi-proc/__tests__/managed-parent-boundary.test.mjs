@@ -138,7 +138,7 @@ if (prompt !== 'leaf') {
     assert.match(panel, /Pi process ledger/);
     assert.match(panel, new RegExp(`✓ +anon +${run.runId.slice(0, 8)} +\\d+:\\d{2}`));
     if (linked) {
-      assert.match(panel, new RegExp(`✓ +↳ +anon +${leaf.runId.slice(0, 8)} +\\d+:\\d{2}`));
+      assert.match(panel, new RegExp(`↳ ✓ anon +${leaf.runId.slice(0, 8)} +\\d+:\\d{2}`));
       assert.doesNotMatch(panel, /Partial results/);
     } else {
       assert.match(panel, /Partial results/);

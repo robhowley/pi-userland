@@ -159,24 +159,24 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
   );
   assert.doesNotMatch(header, /\x1b\[36m/);
   assert.match(stripVTControlCharacters(header), /^│ {4}Current session +3 running {4}│$/);
-  assert.match(stripVTControlCharacters(headings), /^│ {7}Agent +Run ID +│$/);
+  assert.match(stripVTControlCharacters(headings), /^│ {6}Agent +Run ID +│$/);
   assert.ok(headings.includes(theme.getFgAnsi('dim')));
   assert.doesNotMatch(h.view(), /This conversation/);
   assert.ok(footer.includes(theme.fg('dim', 'Esc close')));
   assert.match(
     stripVTControlCharacters(first),
-    /^│ {4}◷  verifier +01234567 prompt  stdout  stderr +│$/,
+    /^│ {4}◷ verifier +01234567 prompt  stdout  stderr +│$/,
   );
   assert.ok(first.includes(theme.fg('text', 'verifier')));
   assert.ok(first.includes(theme.fg('muted', '01234567')));
   assert.ok(first.includes(theme.fg('muted', links)));
   assert.match(
     stripVTControlCharacters(second),
-    /^│ +◷  0123456789\d*… 11234567 prompt  stdout  stderr +│$/,
+    /^│ +◷ 0123456789\d*… 11234567 prompt  stdout  stderr +│$/,
   );
   assert.match(
     stripVTControlCharacters(third),
-    /^│ +◷  長+… {1,2}21234567 prompt  stdout  stderr +│$/,
+    /^│ +◷ 長+… {1,2}21234567 prompt  stdout  stderr +│$/,
   );
 
   const transcript = '\x1b[41m\x1b[32m' + 'x'.repeat(80);
@@ -199,6 +199,31 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
     assert.match(after, /\x1b\[0m\x1b\]8;;\x07\x1b\[32;41mx$/);
     assert.doesNotMatch(surface, /\x1b\[(?:0?m|4[0-9](?:;[\d;]+)?m)/);
   }
+  h.host.panel.handleInput('\x1b');
+  await open;
+});
+
+test('short agent names keep the wider column and nested status follows the arrow', async () => {
+  const rows = [
+    { runId: '38797b5b', durationMs: 90_000 },
+    { runId: '0d8a0521', durationMs: 54_000, depth: 1 },
+    { runId: 'beb9ef49', durationMs: 2000, depth: 1, status: 'failed' },
+  ].map((row) => ({ ...root, agent: undefined, ...row }));
+  const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
+  const open = h.open();
+  await tick();
+  assert.deepEqual(
+    h
+      .view()
+      .split('\n')
+      .filter((line) => line.includes(links))
+      .map((line) => line.slice(1, line.indexOf(links) + links.length)),
+    [
+      '    ✓ anon              38797b5b  01:30   prompt  stdout  stderr',
+      '      ↳ ✓ anon          0d8a0521  00:54   prompt  stdout  stderr',
+      '      ↳ ✕ anon          beb9ef49  00:02   prompt  stdout  stderr',
+    ],
+  );
   h.host.panel.handleInput('\x1b');
   await open;
 });
@@ -257,14 +282,14 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
     h.host.ui.terminal.rows = 10;
     const top = h.view(width);
     assert.doesNotMatch(top, /41234567|Run ID/);
-    assert.match(top, /✓  scout-luna +01234567/);
-    assert.match(top, /◷  worker-normal +11234567/);
-    assert.match(top, /\?  ↳ verifier/);
+    assert.match(top, /✓ scout-luna +01234567/);
+    assert.match(top, /◷ worker-normal +11234567/);
+    assert.match(top, /^[│ ] {6}↳ \? verifier/m);
     panel.handleInput('\x1b[6~'); // PageDown
     const bottom = h.view(width);
     assert.doesNotMatch(bottom, /01234567/);
-    assert.match(bottom, /✕ {4}↳ second-o/);
-    assert.match(bottom, /✓ {12}↳ 長+… +41234567/);
+    assert.match(bottom, /^[│ ] {8}↳ ✕ second-o/m);
+    assert.match(bottom, /^[│ ](?: {14}| {16})↳ ✓ 長+… +41234567/m);
     assertColumns(top, [0, 1, 2], idStart, durationCenter);
     assertColumns(bottom, [2, 3, 4], idStart, durationCenter);
     panel.handleInput('\x1b[5~'); // PageUp
@@ -273,7 +298,7 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
   const narrow = h.view(36);
   assert.doesNotMatch(narrow, /Duration|01:05|00:00|100:05|detached|prompt|stdout|stderr/);
   assert.match(narrow, /scout-luna +01234567/);
-  assert.match(narrow, /✕ {4}↳ second-opinion +31234567/);
+  assert.match(narrow, /^│ {5}↳ ✕ second-opinion +31234567/m);
   panel.handleInput('\x1b');
   await open;
 });
@@ -315,7 +340,7 @@ test('a failed row fits links, duration, and detached on an 80-column terminal',
   await tick();
   assert.match(
     h.view(),
-    /✕  ↳ workerworker… bbbbbbbb +01:00 {2,3}prompt  stdout  stderr detached +│$/m,
+    /↳ ✕ workerworke… bbbbbbbb +01:00 {2,3}prompt  stdout  stderr detached +│$/m,
   );
   h.host.panel.handleInput('\x1b');
   await open;
@@ -355,7 +380,7 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.match(first, /Current session +2 running · 1 finished · 1 unknown/);
   assert.match(
     first,
-    /✓  Director +00000000 prompt  stdout  stderr +│\n│ +\?  ↳ Intermediate +00000002 prompt  stdout  stderr +│\n│ +◷ {4}↳ Worker +00000003 prompt  stdout  stderr +│\n│ +◷  Live root +00000005 prompt  stdout  stderr +│/,
+    /✓ Director +00000000 prompt  stdout  stderr +│\n│ {6}↳ \? Intermediate +00000002 prompt  stdout  stderr +│\n│ {8}↳ ◷ Worker +00000003 prompt  stdout  stderr +│\n│ {4}◷ Live root +00000005 prompt  stdout  stderr +│/,
   );
   assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll/);
   assert.doesNotMatch(first, runRange);
@@ -373,7 +398,7 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.equal(h.host.panel, panel);
   const refreshed = h.view();
   assert.match(refreshed, /Current session +1 running$/m);
-  assert.match(refreshed, /◷  Live root +00000005/);
+  assert.match(refreshed, /◷ Live root +00000005/);
   assert.doesNotMatch(refreshed, /Director|Intermediate|Worker/);
   assert.doesNotMatch(refreshed, runRange);
   panel.handleInput('\x1b');
@@ -591,7 +616,7 @@ test('compact dimensions keep old keys, wrapped counts and the last run reachabl
   const { panel, options, ui } = h.host;
   ui.terminal.rows = 40;
   assert.match(h.view(78), /Agent +Run ID +│/);
-  assert.doesNotMatch(h.view(16), /Run ID/);
+  assert.doesNotMatch(h.view(15), /Run ID/);
   ui.terminal.rows = 4;
   assert.doesNotMatch(h.view(78), /Run ID/);
   const visited = [];
@@ -674,14 +699,14 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   );
   assert.match(
     h.view(),
-    /\n│ +✓  Director +aaaaaaaa prompt  stdout  stderr +│\n│ +◷  ↳ Implementer +bbbbbbbb prompt  stdout  stderr detached +│\n│ +✕ {4}↳ Reviewer +cccccccc prompt  stdout  stderr +│\n│ +✓  anon +eeeeeeee prompt  stdout  stderr +│/,
+    /\n│ {4}✓ Director +aaaaaaaa prompt  stdout  stderr +│\n│ {6}↳ ◷ Implementer +bbbbbbbb prompt  stdout  stderr detached +│\n│ {8}↳ ✕ Reviewer +cccccccc prompt  stdout  stderr +│\n│ {4}✓ anon +eeeeeeee prompt  stdout  stderr +│/,
   );
   const [, , , , finished, running, failed] = panel.render(78);
   assert.ok(finished.includes(theme.fg('success', '✓')));
   assert.ok(running.includes('\x1b[34m◷\x1b[39m'));
   assert.ok(failed.includes(theme.fg('error', '✕')));
-  assert.match(h.view(35), /↳ Implementer +bbbbbbbb/);
-  assert.match(h.view(15), /^◷  ↳ … bbbbbbbb$/m);
+  assert.match(h.view(35), /↳ ◷ Implementer +bbbbbbbb/);
+  assert.match(h.view(15), /^↳ ◷ I… bbbbbbbb$/m);
   assert.match(h.view(), /Esc close · ↑↓ scroll · PgUp\/PgDn/);
   for (const [key, firstId] of [
     ['\x1b[B', /bbbbbbbb/], // Down
@@ -697,7 +722,7 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   h.host.ui.terminal.rows = 4;
   h.view();
   for (let i = 0; i < 25; i++) panel.handleInput('\x1b[6~'); // PageDown
-  assert.match(h.view(), /^ +\? +↳ 長+… +ddd00014 prompt  stdout  stderr$/m);
+  assert.match(h.view(), /^ +↳ \? 長+… +ddd00014 prompt  stdout  stderr$/m);
   h.host.ui.terminal.rows = 28;
   const resized = h.view().split('\n');
   assert.equal(resized.length, 25);
@@ -774,8 +799,8 @@ test.each(['ls', 'ps'])(
     assert.match(
       h.view(),
       command === 'ls'
-        ? /\?  Director +aaaaaaaa prompt  stdout  stderr +│/
-        : /◷  Director +aaaaaaaa prompt  stdout  stderr +│/,
+        ? /\? Director +aaaaaaaa prompt  stdout  stderr +│/
+        : /◷ Director +aaaaaaaa prompt  stdout  stderr +│/,
     );
     assert.doesNotMatch(h.view(), /Cannot read ledger|Partial results/);
     h.host.panel.handleInput('\x1b');

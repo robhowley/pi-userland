@@ -24,6 +24,9 @@ const rowsPerYield = 1024;
 const idWidth = 8;
 const markWidth = Math.max(...Object.values(statuses).map(({ mark }) => visibleWidth(mark)));
 const agentHeading = 'Agent';
+const minAgentWidth = 17;
+const branch = '↳ ';
+const branchWidth = visibleWidth(branch);
 const durationHeading = 'Duration';
 const runLinksWidth = visibleWidth('prompt  stdout  stderr');
 const darkInlay = rgbColor(25, 40, 64);
@@ -65,16 +68,17 @@ function runDetails(run: RunTree['rows'][number]): string {
 
 function runColumns(width: number, widths: { agent: number; duration: number; details: number }) {
   const afterMark = width - markWidth;
-  const markGap = afterMark >= 12 ? '  ' : afterMark >= 3 ? ' ' : '';
+  const markGap = afterMark >= 3 ? ' ' : '';
   const cols = afterMark - markGap.length;
-  const preferredAgent = Math.max(widths.agent, visibleWidth(agentHeading));
-  // Reserve the whole link group alongside a full ID and room for the agent.
-  const links = cols >= idWidth + Math.min(preferredAgent, 20) + runLinksWidth + 2;
-  const gap = !links && cols >= 52 ? '   ' : ' ';
+  const agentContent = Math.max(widths.agent, visibleWidth(agentHeading));
+  const preferredAgent = Math.max(agentContent, minAgentWidth);
+  // Keep the same width cutoffs for links and wider column gaps.
+  const links = cols >= idWidth + Math.min(agentContent, 20) + runLinksWidth + 3;
+  const gap = !links && cols >= 53 ? '   ' : ' ';
   const id = cols >= idWidth + gap.length + 3 ? idWidth : Math.min(4, cols);
   const nameRoom = cols - id - gap.length - (links ? gap.length + runLinksWidth : 0);
   // In the linked layout, shorten names first but keep room for the ancestry arrow.
-  const minAgent = Math.min(preferredAgent, links ? 4 : 20);
+  const minAgent = Math.min(agentContent, links ? 4 : 20);
   const duration = nameRoom - gap.length - widths.duration >= minAgent ? widths.duration : 0;
   let agentRoom = nameRoom - (duration ? gap.length + duration : 0);
   const detailSpace = widths.details ? gap.length + widths.details : 0;
@@ -85,15 +89,13 @@ function runColumns(width: number, widths: { agent: number; duration: number; de
 
 function renderColumns(
   { markGap, gap, agent, id, duration }: ReturnType<typeof runColumns>,
-  mark: string,
-  name: string,
+  label: string,
   runId: string,
   elapsed: string,
 ): string {
   return (
-    pad(mark, markWidth) +
-    markGap +
-    (agent ? pad(name, agent) + gap : '') +
+    pad(label, markWidth + markGap.length + agent) +
+    (agent ? gap : '') +
     pad(runId, id) +
     (duration ? gap + center(elapsed, duration) : '')
   );
@@ -110,26 +112,24 @@ function renderRun(
   const indicator =
     typeof color === 'number' ? `\x1b[${color}m${mark}\x1b[39m` : theme.fg(color, mark);
   const name = runName(run);
-  const arrow = run.depth && columns.agent >= visibleWidth('↳ ') ? '↳ ' : '';
   // Leave room for a wide grapheme and an ellipsis before adding depth spacing.
   const nameReserve = visibleWidth(fit(name, 3));
-  const maxIndentLevels = Math.max(
-    0,
-    Math.floor((columns.agent - visibleWidth(arrow) - nameReserve) / 2),
-  );
-  const indent = arrow ? '  '.repeat(Math.min(run.depth - 1, maxIndentLevels)) + arrow : '';
-  const nameWidth = columns.agent - visibleWidth(indent);
+  const maxIndentLevels = Math.max(0, Math.floor((columns.agent - branchWidth - nameReserve) / 2));
+  const prefix =
+    run.depth && columns.agent > branchWidth
+      ? '  '.repeat(Math.min(run.depth, maxIndentLevels)) + branch
+      : '';
+  const nameWidth = columns.agent - visibleWidth(prefix);
   // Clip plain text before coloring so truncation cannot reset the card background.
   const shownName = nameWidth > 0 ? fit(name, nameWidth) : '';
   const id = fit(singleLine(run.runId).slice(0, idWidth), columns.id, '');
   const elapsed = run.durationMs === undefined ? '-' : formatDuration(run.durationMs);
-  let line = renderColumns(
-    columns,
-    indicator,
-    theme.fg('muted', indent) + theme.fg('text', shownName),
-    theme.fg('muted', id),
-    theme.fg('toolOutput', elapsed),
-  );
+  const label =
+    theme.fg('muted', prefix) +
+    pad(indicator, markWidth) +
+    columns.markGap +
+    theme.fg('text', shownName);
+  let line = renderColumns(columns, label, theme.fg('muted', id), theme.fg('toolOutput', elapsed));
   if (columns.links) line += columns.gap + theme.fg('muted', runLinks(run.runId));
   const details = runDetails(run);
   const suffix = columns.gap + details;
@@ -239,7 +239,7 @@ export function registerRunsCommand(
                 counts[row.status]++;
                 nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
                 if (nextWidths.agent < overlayWidth) {
-                  const indentWidth = row.depth ? 2 * (row.depth - 1) + visibleWidth('↳ ') : 0;
+                  const indentWidth = row.depth ? 2 * row.depth + branchWidth : 0;
                   const nameWidth = visibleWidth(fit(runName(row), overlayWidth));
                   nextWidths.agent = Math.min(
                     overlayWidth,
@@ -347,8 +347,7 @@ export function registerRunsCommand(
                 if (showHeadings) {
                   const headings = renderColumns(
                     columns,
-                    '',
-                    agentHeading,
+                    ' '.repeat(markWidth + columns.markGap.length) + agentHeading,
                     center('Run ID', columns.id),
                     durationHeading,
                   );
