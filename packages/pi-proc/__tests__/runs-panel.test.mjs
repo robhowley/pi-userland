@@ -145,7 +145,6 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
   const lines = h.host.panel.render(78);
   const [top, title, header, headings, first, second, third, , , footer, bottom] = lines;
   assert.equal(lines.length, 11);
-  assert.equal(h.host.options.width, 78);
   assert.deepEqual({ ...h.host.options.margin }, { top: 1, left: 1, bottom: 1, right: 1 });
   assert.equal(top, theme.fg('border', `╭${'─'.repeat(76)}╮`));
   assert.equal(bottom, theme.fg('border', `╰${'─'.repeat(76)}╯`));
@@ -199,6 +198,25 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
     assert.match(after, /\x1b\[0m\x1b\]8;;\x07\x1b\[32;41mx$/);
     assert.doesNotMatch(surface, /\x1b\[(?:0?m|4[0-9](?:;[\d;]+)?m)/);
   }
+  h.host.panel.handleInput('\x1b');
+  await open;
+});
+
+test('a wider ledger shows the full agent name without dropping links or warnings', async () => {
+  const agent = 'code-taste-review-correctness-lite';
+  const rows = [{ ...root, agent, durationMs: 30_000, trackingUnconfirmed: true }];
+  const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }));
+  const open = h.open();
+  await tick();
+
+  assert.match(h.view(78), /code-taste-review-\S+… +aaaaaaaa/);
+  const { width } = h.host.options;
+  assert.equal(width, 100);
+  assert.match(
+    h.view(width),
+    /code-taste-review-correctness-lite +aaaaaaaa +00:30 +prompt  stdout  stderr +!/,
+  );
+
   h.host.panel.handleInput('\x1b');
   await open;
 });

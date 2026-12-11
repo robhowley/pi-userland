@@ -18,7 +18,7 @@ const statuses = {
   unknown: { mark: '?', color: 'toolOutput' },
 } as const;
 
-const overlayWidth = 78;
+const overlayWidth = 100;
 const maxVisibleRuns = 16;
 const rowsPerYield = 1024;
 const idWidth = 8;
