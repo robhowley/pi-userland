@@ -20,15 +20,6 @@
     "packages/pi-openrouter": {},
     "packages/pi-session-hygiene": {},
     "packages/pi-spinner-verbs": {},
-    "packages/pi-structured-return": {
-      "extra-files": [
-        { "type": "toml", "path": "native/Cargo.toml", "jsonpath": "$.package.version" },
-        {
-          "type": "generic",
-          "path": "native/Cargo.lock"
-        }
-      ]
-    },
     "packages/pi-yolo-seatbelt": {}
   },
   "always-update": true,

@@ -20,7 +20,6 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      native: ${{ steps.paths.outputs.structured-return-native }}
       remembrancer: ${{ steps.paths.outputs.remembrancer-native }}
       test-plan: ${{ steps.plan.outputs.plan }}
     steps:
@@ -55,14 +54,6 @@ jobs:
       ref: ${{ github.sha }}
       artifact-prefix: junction-ci
 
-  structured-return-native:
-    needs: changes
-    if: contains(fromJSON(needs.changes.outputs.test-plan).jobs, 'structured-return-native')
-    uses: ./.github/workflows/structured-return-native.yml
-    with:
-      ref: ${{ github.sha }}
-      artifact-prefix: structured-return-ci
-
   remembrancer-native:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.test-plan).jobs, 'remembrancer-native')
@@ -89,25 +80,11 @@ jobs:
           node-version: 20
           cache: 'pnpm'
 
-      - uses: dtolnay/rust-toolchain@1.88.0
-        if: needs.changes.outputs.native == 'true'
-        with:
-          targets: x86_64-unknown-linux-musl
-
-      - name: Install static Linux linker
-        if: needs.changes.outputs.native == 'true'
-        run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build publishable packages
-        env:
-          NATIVE: ${{ needs.changes.outputs.native }}
-        run: |
-          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer')
-          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
-          pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
+        run: pnpm -r --filter './packages/*' --filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --if-present build
 
       - name: Run package lint
         run: pnpm lint
@@ -119,7 +96,7 @@ jobs:
         run: pnpm typecheck
 
   package-tests:
-    needs: [changes, structured-return-native, junction-native, remembrancer-native]
+    needs: [changes, junction-native, remembrancer-native]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -137,25 +114,11 @@ jobs:
           node-version: '22.19'
           cache: 'pnpm'
 
-      - uses: dtolnay/rust-toolchain@1.88.0
-        if: needs.changes.outputs.native == 'true'
-        with:
-          targets: x86_64-unknown-linux-musl
-
-      - name: Install static Linux linker
-        if: needs.changes.outputs.native == 'true'
-        run: sudo apt-get update -qq && sudo apt-get install -y musl-tools
-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build publishable packages
-        env:
-          NATIVE: ${{ needs.changes.outputs.native }}
-        run: |
-          filters=(--filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer')
-          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
-          pnpm -r --filter './packages/*' "${filters[@]}" --if-present build
+        run: pnpm -r --filter './packages/*' --filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --if-present build
 
       - uses: actions/download-artifact@v4
         if: needs.changes.outputs.remembrancer == 'true'
@@ -165,11 +128,9 @@ jobs:
 
       - name: Run package pack smokes
         env:
-          NATIVE: ${{ needs.changes.outputs.native }}
           REMEMBRANCER: ${{ needs.changes.outputs.remembrancer }}
         run: |
           filters=(--filter '!./packages/pi-cmux-junction')
-          if [[ "$NATIVE" != true ]]; then filters+=(--filter '!./packages/pi-structured-return'); fi
           if [[ "$REMEMBRANCER" != true ]]; then filters+=(--filter '!./packages/pi-remembrancer'); fi
           pnpm -r --filter './packages/*' "${filters[@]}" --if-present pack:smoke
 

@@ -449,8 +449,8 @@ test('workflow filter/plan/test commands execute the routing boundary using JSON
   const plan = JSON.parse(readFileSync(output, 'utf8').trim().split('\n')[1].slice('plan='.length));
   const tests = workflow.match(/- name: Run package tests\n([\s\S]*)$/)[1];
   assert.match(tests, /TEST_PACKAGE_NEEDS: \$\{\{ toJSON\(needs\) \}\}/);
-  assert.doesNotMatch(tests, /--filter|pi-cmux-junction|pi-remembrancer|pi-structured-return/);
   const command = tests.match(/ {8}run: (.+)/)[1];
+  assert.equal(command, 'node scripts/test-packages.mjs --ci');
   result = spawnSync('/bin/bash', ['-e', '-c', command], {
     cwd: f.root,
     env: { ...f.env, TEST_PACKAGE_NEEDS: JSON.stringify(f.needs(plan)) },

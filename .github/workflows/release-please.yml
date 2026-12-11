@@ -25,7 +25,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       releases: ${{ steps.select.outputs.releases }}
-      native_ref: ${{ steps.select.outputs.native_ref }}
       junction_ref: ${{ steps.select.outputs.junction_ref }}
       remembrancer_ref: ${{ steps.select.outputs.remembrancer_ref }}
       releases_created: ${{ steps.release.outputs.releases_created }}
@@ -55,21 +54,10 @@ jobs:
           import { appendFileSync } from 'node:fs';
           import { selectCreatedReleases } from './scripts/recover-release.mjs';
           const releases = selectCreatedReleases(JSON.parse(process.env.RELEASE_OUTPUTS), process.cwd());
-          const native = releases.find(r => r.packagePath === 'packages/pi-structured-return');
           const junction = releases.find(r => r.packagePath === 'packages/pi-cmux-junction');
           const remembrancer = releases.find(r => r.packagePath === 'packages/pi-remembrancer');
-          appendFileSync(process.env.GITHUB_OUTPUT, `releases=${JSON.stringify(releases)}\nnative_ref=${native?.commit ?? ''}\njunction_ref=${junction?.commit ?? ''}\nremembrancer_ref=${remembrancer?.commit ?? ''}\n`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `releases=${JSON.stringify(releases)}\njunction_ref=${junction?.commit ?? ''}\nremembrancer_ref=${remembrancer?.commit ?? ''}\n`);
           JS
-
-  native:
-    needs: release
-    if: needs.release.outputs.native_ref != ''
-    uses: ./.github/workflows/structured-return-native.yml
-    with:
-      ref: ${{ needs.release.outputs.native_ref }}
-      artifact-prefix: structured-return-release
-    permissions:
-      contents: read
 
   junction-native:
     needs: release
@@ -92,8 +80,8 @@ jobs:
       contents: read
 
   publish:
-    needs: [release, native, junction-native, remembrancer-native]
-    if: always() && needs.release.result == 'success' && needs.release.outputs.releases_created == 'true' && needs.release.outputs.releases != '[]' && (needs.native.result == 'success' || needs.native.result == 'skipped') && (needs.junction-native.result == 'success' || needs.junction-native.result == 'skipped') && (needs.remembrancer-native.result == 'success' || needs.remembrancer-native.result == 'skipped')
+    needs: [release, junction-native, remembrancer-native]
+    if: always() && needs.release.result == 'success' && needs.release.outputs.releases_created == 'true' && needs.release.outputs.releases != '[]' && (needs.junction-native.result == 'success' || needs.junction-native.result == 'skipped') && (needs.remembrancer-native.result == 'success' || needs.remembrancer-native.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -117,23 +105,7 @@ jobs:
         run: npm install -g npm@11
       - run: pnpm install --frozen-lockfile
       - name: Build publishable packages
-        run: pnpm -r --filter './packages/*' --filter '!./packages/pi-structured-return' --filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --if-present build
-      - name: Prepare native artifact destination
-        if: matrix.packagePath == 'packages/pi-structured-return'
-        run: rm -rf packages/pi-structured-return/native/bin
-      - name: Use tested native artifacts
-        if: matrix.packagePath == 'packages/pi-structured-return'
-        uses: actions/download-artifact@v4
-        with:
-          name: structured-return-release
-          path: packages/pi-structured-return/native/bin
-      - name: Verify assembled native package
-        if: matrix.packagePath == 'packages/pi-structured-return'
-        working-directory: packages/pi-structured-return
-        run: |
-          find native/bin -name structured-return-native -exec chmod +x {} +
-          node scripts/native-artifacts.mjs
-          node scripts/pack-smoke.mjs
+        run: pnpm -r --filter './packages/*' --filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --if-present build
       - name: Use tested Junction artifacts
         if: matrix.packagePath == 'packages/pi-cmux-junction'
         uses: actions/download-artifact@v4
@@ -164,7 +136,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       releases: ${{ steps.select.outputs.releases }}
-      native_ref: ${{ steps.select.outputs.native_ref }}
       junction_ref: ${{ steps.select.outputs.junction_ref }}
       remembrancer_ref: ${{ steps.select.outputs.remembrancer_ref }}
     steps:
@@ -182,19 +153,9 @@ jobs:
           node --input-type=module <<'JS'
           import { appendFileSync } from 'node:fs';
           import { planRecovery } from './scripts/recover-release.mjs';
-          const { releases, native_ref, junction_ref, remembrancer_ref = '' } = planRecovery(process.env.RECOVERY_TAGS, process.cwd());
-          appendFileSync(process.env.GITHUB_OUTPUT, `releases=${JSON.stringify(releases)}\nnative_ref=${native_ref}\njunction_ref=${junction_ref}\nremembrancer_ref=${remembrancer_ref}\n`);
+          const { releases, junction_ref, remembrancer_ref = '' } = planRecovery(process.env.RECOVERY_TAGS, process.cwd());
+          appendFileSync(process.env.GITHUB_OUTPUT, `releases=${JSON.stringify(releases)}\njunction_ref=${junction_ref}\nremembrancer_ref=${remembrancer_ref}\n`);
           JS
-
-  recover-native:
-    needs: recover-select
-    if: needs.recover-select.outputs.native_ref != ''
-    uses: ./.github/workflows/structured-return-native.yml
-    with:
-      ref: ${{ needs.recover-select.outputs.native_ref }}
-      artifact-prefix: structured-return-recovery
-    permissions:
-      contents: read
 
   recover-junction:
     needs: recover-select
@@ -217,8 +178,8 @@ jobs:
       contents: read
 
   recover:
-    needs: [recover-select, recover-native, recover-junction, recover-remembrancer-native]
-    if: always() && needs.recover-select.result == 'success' && needs.recover-select.outputs.releases != '[]' && (needs.recover-native.result == 'success' || needs.recover-native.result == 'skipped') && (needs.recover-junction.result == 'success' || needs.recover-junction.result == 'skipped') && (needs.recover-remembrancer-native.result == 'success' || needs.recover-remembrancer-native.result == 'skipped')
+    needs: [recover-select, recover-junction, recover-remembrancer-native]
+    if: always() && needs.recover-select.result == 'success' && needs.recover-select.outputs.releases != '[]' && (needs.recover-junction.result == 'success' || needs.recover-junction.result == 'skipped') && (needs.recover-remembrancer-native.result == 'success' || needs.recover-remembrancer-native.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -238,11 +199,6 @@ jobs:
       - name: Install npm 11
         run: npm install -g npm@11
       - uses: actions/download-artifact@v4
-        if: needs.recover-native.result == 'success'
-        with:
-          name: structured-return-recovery
-          path: ${{ runner.temp }}/structured-return-artifacts
-      - uses: actions/download-artifact@v4
         if: needs.recover-junction.result == 'success'
         with:
           name: junction-recovery
@@ -257,5 +213,4 @@ jobs:
           REMEMBRANCER_RELEASE_ARTIFACTS: ${{ needs.recover-remembrancer-native.result == 'success' && format('{0}/remembrancer-artifacts', runner.temp) || '' }}
           RECOVERY_RELEASES: ${{ needs.recover-select.outputs.releases }}
           JUNCTION_RELEASE_ARTIFACTS: ${{ needs.recover-junction.result == 'success' && format('{0}/junction-artifacts', runner.temp) || '' }}
-          STRUCTURED_RETURN_RELEASE_ARTIFACTS: ${{ needs.recover-native.result == 'success' && format('{0}/structured-return-artifacts', runner.temp) || '' }}
         run: node scripts/recover-release.mjs
