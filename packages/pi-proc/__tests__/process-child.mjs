@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 
 let tool;
 piProc({
+  registerCommand() {},
   registerMessageRenderer() {},
   on() {},
   registerTool(value) {
@@ -14,6 +15,7 @@ process.once('message', async (params) => {
   const response = await tool.execute('child', params, new AbortController().signal, () => {}, {
     cwd: process.env.PI_PROC_TEST_CWD,
     hasUI: false,
+    sessionManager: { getSessionId: () => 'process-child-tests' },
   });
   // Lifecycle tests must let the child install its SIGTERM handler before parent exit.
   const ready = process.env.PI_PROC_TEST_READY;

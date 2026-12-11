@@ -31,6 +31,7 @@ initTheme('dark', false);
 
 let tool;
 piProc({
+  registerCommand() {},
   registerMessageRenderer() {},
   on() {},
   registerTool: (value) => (tool = value),

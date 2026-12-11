@@ -13,6 +13,7 @@ process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const { default: piProc } = await import('../extensions/proc/index.ts');
 let tool;
 piProc({
+  registerCommand() {},
   registerMessageRenderer() {},
   on() {},
   registerTool(value) {

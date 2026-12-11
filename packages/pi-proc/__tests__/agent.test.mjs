@@ -52,6 +52,7 @@ const ctx = {
   },
 };
 piProc({
+  registerCommand() {},
   registerMessageRenderer() {},
   on(event, callback) {
     if (event === 'session_start') callback(undefined, ctx);

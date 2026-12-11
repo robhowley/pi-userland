@@ -34,6 +34,7 @@ async function loadTool() {
   const { default: piProc } = await import('../extensions/proc/index.ts');
   let tool;
   piProc({
+    registerCommand() {},
     registerMessageRenderer() {},
     on() {},
     registerTool(value) {
@@ -41,7 +42,11 @@ async function loadTool() {
     },
   });
   return async (params) => {
-    const result = await tool.execute('test', params, undefined, undefined, { cwd, hasUI: false });
+    const result = await tool.execute('test', params, undefined, undefined, {
+      cwd,
+      hasUI: false,
+      sessionManager: { getSessionId: () => 'profile-tests' },
+    });
     if (result.isError) throw new Error(result.content[0].text);
     return JSON.parse(result.content[0].text);
   };

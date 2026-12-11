@@ -24,6 +24,7 @@ const { default: piProc } = await import('../extensions/proc/index.ts');
 const hooks = new Map();
 let tool;
 piProc({
+  registerCommand() {},
   registerMessageRenderer() {},
   on: (event, callback) => hooks.set(event, callback),
   registerTool: (value) => (tool = value),
