@@ -31,8 +31,6 @@ Give Pi this prompt:
 
 Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors. Expand any async launch card with Ctrl+O to see the `/proc ls` hint.
 
-The read-only panel refreshes while open. Scroll with ↑/↓ or PgUp/PgDn and press Esc to close. After restarting Pi, reopen the same conversation with the same pi-proc storage to see its runs again. New or forked conversations do not inherit the list.
-
 `Partial results` means discovery or tracking is incomplete. `Unknown` means the status of a listed run could not be confirmed. If the ledger cannot be read, the panel shows the error instead.
 
 ## Examples
