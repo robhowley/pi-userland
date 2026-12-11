@@ -445,6 +445,14 @@ describe('merge-ready provider registry', () => {
       },
     },
     {
+      name: 'merge route',
+      result: {
+        kind: 'found',
+        pullRequest: { ...PULL_REQUEST, mergeRoute: 'queue' },
+        signals: SIGNALS,
+      },
+    },
+    {
       name: 'check details',
       result: {
         kind: 'found',

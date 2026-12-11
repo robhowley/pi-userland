@@ -230,7 +230,8 @@ function isPullRequest(value: unknown): value is MergeReadyPullRequest {
     isAbsoluteHttpUrl(value['url']) &&
     isNonEmptyString(value['headRefName']) &&
     isNonEmptyString(value['baseRefName']) &&
-    (value['headRepository'] === undefined || isRepository(value['headRepository']))
+    (value['headRepository'] === undefined || isRepository(value['headRepository'])) &&
+    (value['mergeRoute'] === undefined || value['mergeRoute'] === 'stack')
   );
 }
 

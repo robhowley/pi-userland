@@ -55,6 +55,7 @@ export type MergeReadyAutoClassificationReason =
   | 'no_pull_request'
   | 'terminal_pull_request'
   | 'repairable_open_items'
+  | 'stack_merge_route'
   | 'ready'
   | 'wait_only_open_items'
   | 'unknown_open_items_present'
@@ -110,6 +111,9 @@ export function classifyMergeReadyAutoStatus(
     };
   }
   if (repairItems.length > 0) {
+    if (status.pr?.mergeRoute === 'stack') {
+      return { actionability: 'stop', reason: 'stack_merge_route', repairItems: [] };
+    }
     return { actionability: 'repair', reason: 'repairable_open_items', repairItems };
   }
   if (status.openItems.length === 0 && status.state === 'ready') {

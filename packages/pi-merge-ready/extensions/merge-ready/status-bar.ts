@@ -398,9 +398,10 @@ function renderStatusBarSpecialCase(
     status.signals.unresolvedConversations &&
     status.signals.unresolvedConversationRequirement === 'optional'
   ) {
+    const caption = status.pr?.mergeRoute === 'stack' ? status.summary : 'Mergeable';
     return {
       icon: BADGE_ICON_BY_ID.ready,
-      caption: `Mergeable · 💬 ${formatOptionalUnresolvedConversationText(status)}`,
+      caption: `${caption} · 💬 ${formatOptionalUnresolvedConversationText(status)}`,
     };
   }
 
@@ -416,6 +417,7 @@ function renderStatusBarText(status: MergeReadyStatus, badgeId: MergeReadyBadgeI
     );
   }
 
+  if (badgeId === 'ready' && status.pr?.mergeRoute === 'stack') return status.summary;
   return getMergeReadyStatusBarLabel(badgeId);
 }
 
