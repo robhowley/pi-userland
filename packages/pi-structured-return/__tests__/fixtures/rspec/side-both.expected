@@ -1,0 +1,18 @@
+1 failed, 0 passed; exit 1
+./spec/notifications_spec.rb[1:1] def:4  Delivery notifications queues a notification after a transient gateway failure
+  RSpec::Expectations::ExpectationNotMetError:
+
+    expected: :delivered
+         got: :retried
+
+    (compared using ==)
+
+    Diff:
+    @@ -1 +1 @@
+    -:delivered
+    +:retried
+
+  at ./spec/notifications_spec.rb:7:in 'block (2 levels) in <top (required)>'
+stdout before report: delivery: queued notification for order ORD-123
+
+stderr: delivery: gateway returned 503; falling back to queue

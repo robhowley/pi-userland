@@ -58,18 +58,51 @@ impl Write for ResponseBudget {
     }
 }
 
-fn print_result(value: Value) {
+fn response(value: Value) -> Value {
     let mut response = message(json!({"result": value}));
-    if response["result"].get("goDisplay").is_some()
-        && serde_json::to_writer(ResponseBudget(MAX_RESPONSE_LINE_BYTES - 1), &response).is_err()
-    {
-        // The optional proof must not displace an otherwise deliverable diagnosis.
-        response["result"]
-            .as_object_mut()
-            .unwrap()
-            .remove("goDisplay");
+    let display = ["goDisplay", "rspecDisplay"]
+        .into_iter()
+        .find(|key| response["result"].get(key).is_some());
+    if let Some(key) = display {
+        if serde_json::to_writer(ResponseBudget(MAX_RESPONSE_LINE_BYTES - 1), &response).is_err() {
+            // Only remove optional metadata. The reader must still reject an
+            // oversized base diagnosis, not receive a fabricated success.
+            response["result"].as_object_mut().unwrap().remove(key);
+        }
     }
-    println!("{response}");
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rspec_frame_includes_envelope_escaping_and_lf() {
+        let mut base = json!({"tool":"rspec", "status":"fail", "failures":[{"message":"é\n\""}], "rspecMessages":["outside error\n✓"]});
+        let mut with_display = base.clone();
+        with_display["rspecDisplay"] = json!({"entries":[{"reason":""}]});
+        let wire_len = |frame: &Value| serde_json::to_vec(frame).unwrap().len() + 1;
+        let padding = MAX_RESPONSE_LINE_BYTES - wire_len(&response(with_display.clone()));
+        for over in [0, 1] {
+            with_display["rspecDisplay"]["entries"][0]["reason"] =
+                json!("x".repeat(padding + over));
+            let frame = response(with_display.clone());
+            if over == 0 {
+                assert_eq!(wire_len(&frame), MAX_RESPONSE_LINE_BYTES);
+                assert!(frame["result"].get("rspecDisplay").is_some());
+            } else {
+                assert_eq!(frame["result"], base);
+            }
+        }
+        // Required outside diagnostics are never shortened to fit.
+        base["rspecMessages"] = json!(["x".repeat(MAX_RESPONSE_LINE_BYTES)]);
+        let mut with_display = base.clone();
+        with_display["rspecDisplay"] = json!({});
+        let frame = response(with_display);
+        assert_eq!(frame["result"], base);
+        assert!(wire_len(&frame) > MAX_RESPONSE_LINE_BYTES);
+    }
 }
 
 fn main() {
@@ -78,7 +111,7 @@ fn main() {
             if std::env::args().nth(1).as_deref() == Some("--version") {
                 println!("{value}");
             } else {
-                print_result(value);
+                println!("{}", response(value));
             }
         }
         Err(error) => {

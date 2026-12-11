@@ -157,7 +157,34 @@ describe("rspec-json parser", () => {
     );
     const result = await parser.parse(makeCtx(stdout));
     expect(result.status).toBe("pass");
-    expect(result.summary).toBe("1 passed");
+    expect(result.summary).toBe("1 passed, 1 pending");
+  });
+
+  it.each(["summary_line", "missing summary", "unknown status"])('does not return a legacy pass for %s', async (kind) => {
+    const doc = JSON.parse(report([passing("Foo works", "./spec/foo.rb", 3)], 0));
+    doc.version = "3.13.5";
+    if (kind === "summary_line") doc.summary_line = "1 example, 1 failure";
+    if (kind === "missing summary") delete doc.summary;
+    if (kind === "unknown status") doc.examples[0].status = "unknown";
+    const parsed = await parser.parse(makeCtx(JSON.stringify(doc)));
+    expect(parsed.status).toBe("error");
+    expect(parsed.summary).toContain("untrusted RSpec counts");
+    expect(parsed.summary).not.toContain("passed");
+  });
+
+  it("uses coherent legacy counts when the totals line is not stock wording", async () => {
+    const doc = JSON.parse(report([{ ...passing("Pending thing", "./spec/foo.rb", 9), status: "pending" }], 0, 1));
+    doc.summary_line = "custom formatter totals";
+    const parsed = await parser.parse(makeCtx(JSON.stringify(doc)));
+    expect(parsed.status).toBe("pass");
+    expect(parsed.summary).toBe("0 passed, 1 pending");
+  });
+
+  it("distinguishes observed pending records from a contradictory total", async () => {
+    const doc = report([{ ...passing("Pending thing", "./spec/foo.rb", 9), status: "pending" }], 0, 0);
+    const parsed = await parser.parse(makeCtx(doc));
+    expect(parsed.status).toBe("error");
+    expect(parsed.summary).toBe("untrusted RSpec counts or example statuses; pending example records: 1");
   });
 
   it("empty stdout → status error, no crash", async () => {

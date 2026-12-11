@@ -40,6 +40,20 @@ export type ParsedResult = {
   skipped?: ParsedSkipped[];
   logPath?: string;
   rawTail?: string;
+  /** Ordered JSONFormatter notices, including load and suite diagnostics. */
+  rspecMessages?: string[];
+  /** Byte span of the verified report; failed entries consume failures in order. */
+  rspecDisplay?: {
+    start: number;
+    end: number;
+    seed: string | null; // Exact Ruby Integer, never a JS number.
+    profile?: true;
+    entries: {
+      pending?: { id: string; name: string; line: number };
+      definitionFile?: string;
+      reason?: string;
+    }[];
+  };
   /** Private renderer handoff for a pytest console/report pair checked by the native parser. */
   pytestDisplay?: string;
   /** Native proof that the complete unittest transcript is ordinary and shares one origin. */

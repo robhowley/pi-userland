@@ -14,6 +14,7 @@ import type {
 } from './types';
 import { ensureRunDir } from './storage/log-store';
 import { runNative } from './native';
+import { rspecText } from './rspec';
 import { resolveParser } from './config/registry';
 import { readTail } from './parsers/utils';
 import tailFallback from './parsers/tail-fallback';
@@ -52,6 +53,7 @@ export default function structuredReturn(pi: ExtensionAPI) {
         cancelled: captureCancelled,
         ...logs
       } = await runNative(args.command, cwd, runDir, runId, signal);
+      const parser = resolveParser({ parseAs: args.parseAs, argv });
       let parserId = 'unknown';
       let reportPaths = (args.artifactPaths ?? []).map((file) => path.resolve(cwd, file));
       let result: ParsedResult = {
@@ -64,7 +66,6 @@ export default function structuredReturn(pi: ExtensionAPI) {
       };
       if (!captureCancelled && !signal?.aborted) {
         try {
-          const parser = resolveParser({ parseAs: args.parseAs, argv });
           parserId = parser.id;
           const consumesArtifacts = parser.id === 'junit-xml' || parser.id === 'checkstyle-xml';
           const artifactPaths = expandArtifactPaths(args.artifactPaths ?? [], cwd);
@@ -131,7 +132,11 @@ export default function structuredReturn(pi: ExtensionAPI) {
       result.cancelled = cancelled;
       result.reportPaths = reportPaths;
       const go = parserId === 'go-test-json' ? provenGoDisplay(result, args.cwd) : undefined;
-      const resultText = go?.text ?? formatResult(result, parserId, args.cwd);
+      const detailed = () => formatResult(result, parserId, args.cwd);
+      const resultText =
+        parser.id === 'rspec-json'
+          ? rspecText(result, logs, argv, args.cwd, detailed)
+          : (go?.text ?? detailed());
 
       return {
         // The tool call (and renderCall) already retains the full invocation.
@@ -621,6 +626,12 @@ export function finalizeResult(
   if (exitCode !== 0 && finalized.status === 'pass') {
     finalized.status = 'error';
     finalized.summary = `command exited ${exitCode}; ${finalized.summary}`;
+  }
+  // RSpec shows both saved sources independently, including on an error or a
+  // pass with nonzero exit. Do not read an unbounded combined line for it.
+  if (result.tool === 'rspec') {
+    if (result.summary === 'no output') finalized.summary = 'no RSpec report on stdout';
+    return finalized;
   }
   // Surface catastrophic failures (command not found, permission denied, missing
   // interpreter, etc.) — the combined log contains the actual diagnostic.
