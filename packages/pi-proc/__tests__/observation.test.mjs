@@ -10,7 +10,8 @@ import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-observation-'));
 const home = join(root, 'state');
-(await openTestLedger(home)).close();
+const ledgerDir = join(home, 'ledger');
+(await openTestLedger(ledgerDir)).close();
 process.env.PI_PROC_HOME = home;
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const binary = join(root, 'fake-pi');
@@ -46,10 +47,10 @@ const seeded = [];
 function seed() {
   const runId = randomUUID();
   const sessionId = randomUUID();
-  const dir = join(home, 'runs', runId);
+  const dir = join(ledgerDir, 'runs', runId);
   mkdirSync(dir, { recursive: true });
   seedRun(
-    home,
+    ledgerDir,
     {
       runId,
       sessionId,
@@ -85,7 +86,7 @@ function probes({ leader = true, group = true, stat = 'S', rows, error, onGone }
 afterEach(() => {
   vi.restoreAllMocks();
   syncBuiltinESMExports();
-  withRunDb(home, (db) => {
+  withRunDb(ledgerDir, (db) => {
     const remove = db.prepare('DELETE FROM runs WHERE run_id = ?');
     for (const { dir, runId } of seeded.splice(0)) {
       remove.run(runId);
@@ -121,7 +122,7 @@ for (const leader of [true, false]) {
       });
       assert.equal(conflict.isError, true);
       assert.match(conflict.content[0].text, /already running/);
-      const owner = withRunDb(home, (db) =>
+      const owner = withRunDb(ledgerDir, (db) =>
         db.prepare('SELECT owns_session FROM runs WHERE run_id = ?').get(saved.runId),
       );
       assert.equal(owner.owns_session, 1);

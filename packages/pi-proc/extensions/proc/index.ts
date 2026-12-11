@@ -51,9 +51,9 @@ const homeSetting = process.env['PI_PROC_HOME'] || join(profile, 'pi-proc');
 const managedParent = findManagedParent();
 // Only the verified invocation inherits the original base of a relative override.
 const homeBase = managedParent?.homeBase ?? process.cwd();
-const home = resolve(homeBase, homeSetting);
-const runsDir = join(home, 'runs');
-const ledger = new RunLedger(home);
+const store = resolve(homeBase, homeSetting, 'ledger');
+const runsDir = join(store, 'runs');
+const ledger = new RunLedger(store);
 // Execute through POSIX sh: almost no overhead, and a detached process can record its exit after Pi exits.
 const shellScript = readFileSync(new URL('./runner.sh', import.meta.url), 'utf8');
 const terminal = new Set(['completed', 'failed']);
@@ -305,7 +305,7 @@ function findManagedParent(): { runId: string; homeBase: string } | null {
     agentDir !== profile ||
     typeof homeBase !== 'string' ||
     !isAbsolute(homeBase) ||
-    resolve(homeBase, homeSetting) !== store
+    resolve(homeBase, homeSetting, 'ledger') !== store
   )
     return null;
   // A handoff is not permission to initialize a store. A failed read from a known
@@ -2000,7 +2000,7 @@ export default function piProc(pi: ExtensionAPI) {
                 ...process.env,
                 [managedRunEnv]: JSON.stringify({
                   runId,
-                  store: home,
+                  store,
                   agentDir: profile,
                   homeBase,
                 }),

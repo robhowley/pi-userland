@@ -21,8 +21,9 @@ import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-stop-'));
 const home = join(root, 'state');
+const ledgerDir = join(home, 'ledger');
 process.env.PI_PROC_HOME = home;
-const ledger = await openTestLedger(home);
+const ledger = await openTestLedger(ledgerDir);
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const binary = join(root, 'fake-pi.cjs');
 copyFileSync(new URL('./stop-fixture.cjs', import.meta.url), binary);
@@ -61,7 +62,7 @@ const call = async (params, signal) => decode(await execute(params, signal));
 const stop = (...runIds) => call({ action: 'stop', runIds });
 const state = (id) => ledger.read(id);
 const replaceIdentity = (id, identity, pid) =>
-  withRunDb(home, (db) =>
+  withRunDb(ledgerDir, (db) =>
     db
       .prepare(
         'UPDATE runs SET process_identity = ?, pid = ?, revision = revision + 1 WHERE run_id = ?',
@@ -70,7 +71,7 @@ const replaceIdentity = (id, identity, pid) =>
   );
 const ownsSession = (id) =>
   withRunDb(
-    home,
+    ledgerDir,
     (db) => db.prepare('SELECT owns_session FROM runs WHERE run_id = ?').get(id).owns_session,
   );
 const pause = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -219,16 +220,13 @@ test('graceful stop signals TERM, returns a terminal snapshot, and is idempotent
   const stopped = await stop(fixture.runId, fixture.runId);
   assertStopped(stopped, fixture);
   assert.ok(existsSync(fixture.path + '.term'));
-  assert.equal(
-    stopped.runs[0].logPath,
-    join(process.env.PI_PROC_HOME, 'runs', fixture.runId, 'stdout.log'),
-  );
+  assert.equal(stopped.runs[0].logPath, join(ledgerDir, 'runs', fixture.runId, 'stdout.log'));
   assertStopped(await stop(fixture.runId), fixture, 'already_exited');
 });
 
 test('stop reports confirmed group death separately from a broken run snapshot', async () => {
   const fixture = await launch();
-  const log = join(home, 'runs', fixture.runId, 'stdout.log');
+  const log = join(ledgerDir, 'runs', fixture.runId, 'stdout.log');
   rmSync(log);
   mkdirSync(log);
 
@@ -309,8 +307,8 @@ test.each([
   async (fault, ending) => {
     const runId = randomUUID();
     const pid = 1073741824;
-    mkdirSync(join(process.env.PI_PROC_HOME, 'runs', runId), { recursive: true });
-    seedRun(home, {
+    mkdirSync(join(ledgerDir, 'runs', runId), { recursive: true });
+    seedRun(ledgerDir, {
       runId,
       sessionId: randomUUID(),
       cwd: root,
@@ -398,8 +396,8 @@ test.each([
       syncBuiltinESMExports();
       Object.defineProperty(process, 'platform', platform);
       vi.useRealTimers();
-      withRunDb(home, (db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(runId));
-      rmSync(join(home, 'runs', runId), { recursive: true, force: true });
+      withRunDb(ledgerDir, (db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(runId));
+      rmSync(join(ledgerDir, 'runs', runId), { recursive: true, force: true });
     }
   },
 );
@@ -496,7 +494,7 @@ test('a gone leader with surviving group work is refused and keeps the session l
   await until(() => !livePid(fixture.group), 'leader exited');
   assert.ok(livePid(fixture.pid));
   // Even an old completion marker is not proof that the process group is empty.
-  writeFileSync(join(process.env.PI_PROC_HOME, 'runs', fixture.runId, 'exit'), '0');
+  writeFileSync(join(ledgerDir, 'runs', fixture.runId, 'exit'), '0');
   const waited = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
   assert.equal(waited.runs[0].status, 'completed');
   assertRefused(await stop(fixture.runId), fixture);

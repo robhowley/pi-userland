@@ -116,7 +116,7 @@ test('prompts reach stdin literally, never the native attachment or flag parser'
     const parsed = parseArgs(out.argv);
     assert.deepEqual(parsed.fileArgs, []);
     assert.deepEqual(parsed.messages, []);
-    const path = join(root, 'state', 'runs', result.runId, 'prompt.txt');
+    const path = join(root, 'state', 'ledger', 'runs', result.runId, 'prompt.txt');
     assert.equal(readFileSync(path, 'utf8'), prompt);
   }
 });
@@ -516,7 +516,7 @@ test('parent exit stops async but not detached jobs', async () => {
   assert.match(asyncState.error, /Parent Pi process exited/);
   const { run: detached, pid: detachedPid } = launch('detached');
   assert.equal(alive(detachedPid), true);
-  const directory = join(root, 'state', 'runs', detached.runId);
+  const directory = join(root, 'state', 'ledger', 'runs', detached.runId);
   const deadline = Date.now() + 3000;
   while (!existsSync(join(directory, 'exit')) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 20));

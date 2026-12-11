@@ -118,7 +118,7 @@ test.each(['locks', 'admission.sqlite', 'runs', 'ledger.sqlite-wal', 'ledger.sql
     else writeFileSync(join(home, witness), '', { mode: 0o600 });
     const error =
       witness === 'locks' || witness === 'admission.sqlite'
-        ? /Legacy pi-proc store: .*retry at the same path/
+        ? { message: `Legacy pi-proc store: ${home}. Unexpected ${witness} in the SQLite store.` }
         : /Missing pi-proc ledger/;
     await assert.rejects(ledger.initialize(), error);
     assert.throws(() => ledger.read(randomUUID()), error);

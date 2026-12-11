@@ -11,7 +11,9 @@ import { openTestLedger, seedRun } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-codemode-'));
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
-process.env.PI_PROC_HOME = join(root, 'state');
+const home = join(root, 'state');
+const ledgerDir = join(home, 'ledger');
+process.env.PI_PROC_HOME = home;
 process.env.PI_PROC_BIN = join(root, 'fake-pi');
 writeFileSync(
   process.env.PI_PROC_BIN,
@@ -40,10 +42,10 @@ try {
   const registered = extension.tools.get('pi_process');
   assert.ok(registered.definition.outputSchema);
   const runId = randomUUID();
-  const dir = join(process.env.PI_PROC_HOME, 'runs', runId);
-  (await openTestLedger(process.env.PI_PROC_HOME)).close();
+  const dir = join(ledgerDir, 'runs', runId);
+  (await openTestLedger(ledgerDir)).close();
   mkdirSync(dir, { recursive: true });
-  seedRun(process.env.PI_PROC_HOME, {
+  seedRun(ledgerDir, {
     runId,
     sessionId: 'native-smoke',
     cwd: root,
@@ -124,7 +126,7 @@ try {
   assert.match(output, /"nativeObjects":\s*true/);
   assert.equal(results.length, 4);
   const launched = results[0];
-  const launchedDir = join(process.env.PI_PROC_HOME, 'runs', launched.structuredContent.runId);
+  const launchedDir = join(ledgerDir, 'runs', launched.structuredContent.runId);
   assert.deepEqual(launched.details, {
     promptPath: join(launchedDir, 'prompt.txt'),
     logs: { stdout: join(launchedDir, 'stdout.log'), stderr: join(launchedDir, 'stderr.log') },

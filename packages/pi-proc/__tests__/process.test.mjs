@@ -26,16 +26,17 @@ import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-process-'));
 const home = join(root, 'state');
-const runs = join(home, 'runs');
+const ledgerDir = join(home, 'ledger');
+const runs = join(ledgerDir, 'runs');
 process.env.PI_PROC_HOME = home;
-const ledger = await openTestLedger(home);
+const ledger = await openTestLedger(ledgerDir);
 const row = (id) => ledger.read(id);
-const ownsSession = (id, store = home) =>
+const ownsSession = (id, store = ledgerDir) =>
   withRunDb(
     store,
     (db) => db.prepare('SELECT owns_session FROM runs WHERE run_id = ?').get(id).owns_session,
   );
-const deleteRun = (id, store = home) =>
+const deleteRun = (id, store = ledgerDir) =>
   withRunDb(store, (db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(id));
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const binary = join(root, 'fake-pi.cjs');
@@ -154,7 +155,7 @@ async function worker(ready, env = {}) {
   };
 }
 
-function syntheticRun({ exit, ownsSession = false, ...fields } = {}, store = home) {
+function syntheticRun({ exit, ownsSession = false, ...fields } = {}, store = ledgerDir) {
   const runId = randomUUID();
   const dir = join(store, 'runs', runId);
   mkdirSync(dir);
@@ -387,7 +388,7 @@ test('aborted sync returns a starting status if the final read sees that persist
       controller.signal,
       ({ details: { runningPreview } }) => {
         controller.abort();
-        withRunDb(home, (db) =>
+        withRunDb(ledgerDir, (db) =>
           db
             .prepare(
               "UPDATE runs SET status = 'starting', pid = NULL, process_identity = NULL, revision = revision + 1 WHERE run_id = ?",
@@ -567,7 +568,7 @@ test('real timeout and cancellation stop waiting, not the child or eventual noti
 
 test('pre-aborted and blank-session runs create no run and spawn nothing', async () => {
   const storedIds = () =>
-    withRunDb(home, (db) => db.prepare('SELECT run_id FROM runs ORDER BY run_id').all());
+    withRunDb(ledgerDir, (db) => db.prepare('SELECT run_id FROM runs ORDER BY run_id').all());
   const before = readdirSync(runs);
   const beforeIds = storedIds();
   const signal = AbortSignal.abort();
@@ -668,7 +669,8 @@ test('output tails are bounded while full logs and private prompt remain on disk
 });
 
 test('a pending wait reports a SQLite query error and releases its watcher, timers, and abort listener', async () => {
-  const store = join(root, 'wait-query-error');
+  const isolatedHome = join(root, 'wait-query-error');
+  const store = join(isolatedHome, 'ledger');
   const controller = new AbortController();
   const { signal } = controller;
   const watchers = () =>
@@ -679,7 +681,7 @@ test('a pending wait reports a SQLite query error and releases its watcher, time
 
     // The extension captures the ledger path at import time.
     let waitTool;
-    process.env.PI_PROC_HOME = store;
+    process.env.PI_PROC_HOME = isolatedHome;
     try {
       vi.resetModules();
       const { default: isolatedProc } = await import('../extensions/proc/index.ts');
@@ -721,7 +723,7 @@ test('a pending wait reports a SQLite query error and releases its watcher, time
   } finally {
     controller.abort();
     vi.useRealTimers();
-    rmSync(store, { force: true, recursive: true });
+    rmSync(isolatedHome, { force: true, recursive: true });
   }
 });
 
@@ -831,7 +833,7 @@ test('concurrent processes reserve a completed session only once, then wait and 
   const argv = JSON.parse(resumed.result).argv;
   assert.equal(argv[argv.indexOf('--session') + 1], sessionId);
   assert.equal(ownsSession(active.runId), 0);
-  assert.equal(statSync(join(home, 'ledger.sqlite')).mode & 0o777, 0o600);
+  assert.equal(statSync(join(ledgerDir, 'ledger.sqlite')).mode & 0o777, 0o600);
 }, 20000);
 
 // Give each cold worker startup its own test budget, retaining the full alias matrix.
@@ -1128,7 +1130,7 @@ test('parent exit keeps ownership until a cooperatively terminating process grou
     assert.equal(state.exitCode, undefined);
     assert.ok(!existsSync(join(runs, first.runId, 'exit')));
     // Model an observer recording the failure before the original group has exited.
-    withRunDb(home, (db) =>
+    withRunDb(ledgerDir, (db) =>
       db
         .prepare(
           "UPDATE runs SET status = 'failed', finished_at = ?, revision = revision + 1 WHERE run_id = ?",
@@ -1226,16 +1228,17 @@ test('parent-exit TERM bounds wrapper lifetime while an ignoring child retains s
 
 test('a corrupt SQLite ledger rejects admission without writing run artifacts', async () => {
   const brokenHome = join(root, 'broken-sqlite');
-  const path = join(brokenHome, 'ledger.sqlite');
+  const brokenStore = join(brokenHome, 'ledger');
+  const path = join(brokenStore, 'ledger.sqlite');
   const original = 'not a SQLite file\n';
-  mkdirSync(brokenHome, { mode: 0o700 });
+  mkdirSync(brokenStore, { mode: 0o700, recursive: true });
   writeFileSync(path, original, { mode: 0o600 });
   const send = await worker(undefined, { PI_PROC_HOME: brokenHome });
   const rejected = await send({ action: 'run', prompt: 'TASK' });
   assert.equal(rejected.isError, true);
   assert.match(rejected.content[0].text, /not a database/i);
   assert.equal(readFileSync(path, 'utf8'), original);
-  assert.equal(existsSync(join(brokenHome, 'runs')), false);
+  assert.equal(existsSync(join(brokenStore, 'runs')), false);
 });
 
 test('an artifact directory without a ledger row is not a run', async () => {
@@ -1255,9 +1258,10 @@ test('an artifact directory without a ledger row is not a run', async () => {
 });
 
 test('concurrent processes enforce the global 64-run admission limit', async () => {
-  const store = join(root, 'capacity-state');
+  const capacityHome = join(root, 'capacity-state');
+  const store = join(capacityHome, 'ledger');
   (await openTestLedger(store)).close();
-  const contender = () => worker(undefined, { PI_PROC_HOME: store });
+  const contender = () => worker(undefined, { PI_PROC_HOME: capacityHome });
   const live = Array.from({ length: 64 }, () => syntheticRun({ ownsSession: true }, store));
   const release = gate();
   const send = await contender();

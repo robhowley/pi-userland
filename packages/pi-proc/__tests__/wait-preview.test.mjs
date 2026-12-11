@@ -13,11 +13,12 @@ import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-wait-preview-'));
 const home = join(root, 'state # artifacts');
-const runsDir = join(home, 'runs');
+const ledgerDir = join(home, 'ledger');
+const runsDir = join(ledgerDir, 'runs');
 process.env.PI_PROC_HOME = home;
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
 const { default: piProc } = await import('../extensions/proc/index.ts');
-const ledger = await openTestLedger(home);
+const ledger = await openTestLedger(ledgerDir);
 const hooks = new Map();
 let tool;
 piProc({
@@ -65,7 +66,7 @@ function seed(prompt, status = 'starting', metadata = {}) {
     ...(status === 'completed' ? { exitCode: 0 } : {}),
     ...metadata,
   };
-  seedRun(home, state);
+  seedRun(ledgerDir, state);
   if (prompt !== undefined) writeFileSync(join(dir, 'prompt.txt'), prompt);
   return {
     runId,
@@ -864,7 +865,9 @@ test.each(['completed', 'timeout', 'cancelled', 'missing run'])(
     if (outcome === 'completed') writeFileSync(join(saved.dir, 'exit'), '0');
     else if (outcome === 'cancelled') signal.abort();
     else if (outcome === 'missing run') {
-      withRunDb(home, (db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(saved.runId));
+      withRunDb(ledgerDir, (db) =>
+        db.prepare('DELETE FROM runs WHERE run_id = ?').run(saved.runId),
+      );
       writeFileSync(join(saved.dir, 'exit'), '0');
     }
     const response = await execution;

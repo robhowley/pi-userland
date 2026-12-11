@@ -11,6 +11,7 @@ import { openTestLedger, seedRun } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-wait-interaction-'));
 const home = join(root, 'state');
+const ledgerDir = join(home, 'ledger');
 vi.stubEnv('PI_PROC_HOME', home);
 vi.stubEnv('PI_CODING_AGENT_DIR', join(root, 'profile'));
 const { default: piProc } = await import('../extensions/proc/index.ts');
@@ -30,7 +31,7 @@ const { getEditorTheme, initTheme } = await hostModule('./dist/modes/interactive
 const { visibleWidth } = await import(hostRequire.resolve('@earendil-works/pi-tui'));
 initTheme('dark', false);
 
-(await openTestLedger(home)).close();
+(await openTestLedger(ledgerDir)).close();
 const hooks = new Map();
 let tool;
 piProc({
@@ -50,9 +51,9 @@ afterAll(async () => {
 
 function seed(prompt, { completed = false } = {}) {
   const runId = randomUUID();
-  const dir = join(home, 'runs', runId);
+  const dir = join(ledgerDir, 'runs', runId);
   mkdirSync(dir, { recursive: true });
-  seedRun(home, {
+  seedRun(ledgerDir, {
     runId,
     sessionId: randomUUID(),
     cwd: root,

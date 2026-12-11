@@ -40,7 +40,8 @@ const extensionPaths = ['../extensions/proc/index.ts', './run-lineage-fixture.mj
 function lineageFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'pi-proc-lineage-')));
   const profile = join(root, 'profile #');
-  const runs = join(profile, 'pi-proc', 'runs');
+  const store = join(profile, 'pi-proc', 'ledger');
+  const runs = join(store, 'runs');
   const cwd = join(root, 'checkout');
   const binary = join(root, 'pi');
   const quote = (arg) => `'${arg.replaceAll("'", "'\\''")}'`;
@@ -109,7 +110,7 @@ function lineageFixture() {
   }
 
   async function records() {
-    const ledger = await openTestLedger(join(profile, 'pi-proc'));
+    const ledger = await openTestLedger(store);
     try {
       const entries = [];
       for (const runId of runIds()) {
@@ -131,7 +132,7 @@ function lineageFixture() {
   mkdirSync(join(root, 'worker'));
   mkdirSync(join(root, 'grandchild'));
   writeFileSync(binary, `#!/bin/sh\nexec ${cli.map(quote).join(' ')} "$@"\n`, { mode: 0o700 });
-  return { root, profile, cwd, env, invoke, file, records, release, cleanup };
+  return { root, profile, store, cwd, env, invoke, file, records, release, cleanup };
 }
 
 test('real Pi launches persist their immediate execution parent across cwd, mode and resume', async () => {
@@ -382,8 +383,7 @@ function assertRunLinks(output, run, file) {
 
 test('real /proc ls and ps link tracked runs and ls follows a detached grandchild after reopen', async () => {
   const fixture = lineageFixture();
-  const { cwd, profile, env, file, records, release, cleanup } = fixture;
-  const store = join(profile, 'pi-proc');
+  const { cwd, store, env, file, records, release, cleanup } = fixture;
   for (const [key, value] of Object.entries(env)) {
     if (key !== 'PATH') vi.stubEnv(key, value);
   }

@@ -16,12 +16,13 @@ vi.mock('node:child_process', async (original) => ({
 }));
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-notifications-'));
+const ledgerDir = join(root, 'ledger');
 process.env.PI_PROC_HOME = root;
 const { default: piProc } = await import('../extensions/proc/index.ts');
 const children = [];
 const sessions = [];
-const directory = (runId) => join(root, 'runs', runId);
-const ledger = await openTestLedger(root);
+const directory = (runId) => join(ledgerDir, 'runs', runId);
+const ledger = await openTestLedger(ledgerDir);
 const state = (runId) => ledger.read(runId);
 
 beforeEach(() => {
@@ -59,7 +60,7 @@ function complete(
   writeFileSync(join(child.dir, 'stderr.log'), stderr);
   if (reportExit) writeFileSync(join(child.dir, 'exit'), String(code));
   else {
-    withRunDb(root, (db) =>
+    withRunDb(ledgerDir, (db) =>
       db
         .prepare('UPDATE runs SET pid = ?, revision = revision + 1 WHERE run_id = ?')
         .run(9000000, basename(child.dir)),
@@ -288,7 +289,7 @@ test.each(['notify', 'wait', 'shutdown', 'exhausted'])(
     p.ctx.hasUI = true;
     p.ctx.ui = { setStatus: vi.fn() };
     const [run] = await launch(p);
-    const db = new DatabaseSync(join(root, 'ledger.sqlite'));
+    const db = new DatabaseSync(join(ledgerDir, 'ledger.sqlite'));
     const finish = vi.spyOn(RunLedger.prototype, 'finish');
     const close = vi.spyOn(RunLedger.prototype, 'close');
     const diagnostic = vi.spyOn(console, 'error').mockImplementation(() => {});

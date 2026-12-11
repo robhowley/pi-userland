@@ -11,9 +11,10 @@ import { openTestLedger, seedRun } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-output-'));
 const home = join(root, 'state');
+const ledgerDir = join(home, 'ledger');
 process.env.PI_PROC_HOME = home;
 process.env.PI_CODING_AGENT_DIR = join(root, 'profile');
-(await openTestLedger(home)).close();
+(await openTestLedger(ledgerDir)).close();
 const { default: piProc } = await import('../extensions/proc/index.ts');
 const hooks = new Map();
 let tool;
@@ -32,7 +33,7 @@ afterAll(async () => {
 
 function record(status, persistedFields = {}) {
   const runId = randomUUID();
-  const dir = join(home, 'runs', runId);
+  const dir = join(ledgerDir, 'runs', runId);
   const state = {
     runId,
     sessionId: 'persisted-record',
@@ -43,7 +44,7 @@ function record(status, persistedFields = {}) {
     ...persistedFields,
   };
   mkdirSync(dir, { recursive: true });
-  seedRun(home, state);
+  seedRun(ledgerDir, state);
   return { runId, sessionId: state.sessionId, status, logPath: join(dir, 'stdout.log') };
 }
 

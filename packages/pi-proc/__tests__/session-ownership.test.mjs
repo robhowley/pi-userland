@@ -10,11 +10,12 @@ import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
 
 const root = mkdtempSync(join(tmpdir(), 'pi-proc-session-ownership-'));
 const home = join(root, 'state');
-const runs = join(home, 'runs');
-(await openTestLedger(home)).close();
+const ledgerDir = join(home, 'ledger');
+const runs = join(ledgerDir, 'runs');
+(await openTestLedger(ledgerDir)).close();
 const ownsSession = (id) =>
   withRunDb(
-    home,
+    ledgerDir,
     (db) => db.prepare('SELECT owns_session FROM runs WHERE run_id = ?').get(id).owns_session,
   );
 process.env.PI_PROC_HOME = home;
@@ -62,7 +63,7 @@ function seed(platform, overrides = {}) {
     processIdentity: platform === 'linux' ? 'linux:123' : 'darwin:Mon Nov 30 12:00:00 2026',
     ...overrides,
   };
-  seedRun(home, state, { ownsSession: true });
+  seedRun(ledgerDir, state, { ownsSession: true });
   return { state, dir };
 }
 
@@ -154,7 +155,7 @@ afterEach(() => {
   syncBuiltinESMExports();
   Object.defineProperty(process, 'platform', platformDescriptor);
   rmSync(runs, { recursive: true, force: true });
-  withRunDb(home, (db) => db.exec('DELETE FROM runs'));
+  withRunDb(ledgerDir, (db) => db.exec('DELETE FROM runs'));
 });
 afterAll(async () => {
   await hooks.get('session_shutdown')({}, ctx);
@@ -171,7 +172,7 @@ describe.each(['linux', 'darwin'])('%s terminal session ownership', (platform) =
     '%s releases a reused group ID with a different start and wrong marker',
     async (status) => {
       fixture.state.status = status;
-      withRunDb(home, (db) =>
+      withRunDb(ledgerDir, (db) =>
         db.prepare('UPDATE runs SET status = ? WHERE run_id = ?').run(status, fixture.state.runId),
       );
       evidence.start = '456';
@@ -205,7 +206,7 @@ describe.each(['linux', 'darwin'])('%s terminal session ownership', (platform) =
         'other-platform': platform === 'linux' ? 'darwin:Mon Nov 30 12:00:00 2026' : 'linux:123',
         malformed: `${platform}:not-a-start`,
       };
-      withRunDb(home, (db) =>
+      withRunDb(ledgerDir, (db) =>
         db
           .prepare('UPDATE runs SET process_identity = ? WHERE run_id = ?')
           .run(identities[identity] ?? null, fixture.state.runId),

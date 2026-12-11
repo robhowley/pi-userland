@@ -8,7 +8,7 @@ import { openTestLedger } from './ledger-fixture.mjs';
 
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 async function stateOf(home, runId) {
-  const ledger = await openTestLedger(home);
+  const ledger = await openTestLedger(join(home, 'ledger'));
   try {
     return ledger.read(runId);
   } finally {
@@ -127,7 +127,7 @@ if (prompt !== 'leaf') {
     assert.equal(directorState.launcherSessionId, 'outer');
     const { run: leaf, setting } = JSON.parse(run.result);
     const childStore = scenario === 'changed store' ? otherStore : store;
-    assert.equal(leaf.logPath, join(childStore, 'runs', leaf.runId, 'stdout.log'));
+    assert.equal(leaf.logPath, join(childStore, 'ledger', 'runs', leaf.runId, 'stdout.log'));
     assert.equal(setting, scenario === 'changed store' ? otherStore : homeSetting);
     const linked = scenario === 'relative store' || scenario === 'no process identity';
     if (scenario === 'no process identity') assert.equal(directorState.processIdentity, undefined);

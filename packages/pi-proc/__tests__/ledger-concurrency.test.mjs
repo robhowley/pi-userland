@@ -41,6 +41,7 @@ async function wrappersExited(rows) {
 async function setup(onTestFinished) {
   const root = mkdtempSync(join(tmpdir(), 'proc-ledger-'));
   const home = join(root, 'store');
+  const ledgerDir = join(home, 'ledger');
   const socketPath = join(root, 'gate');
   const binary = join(root, 'pi');
   const children = new Set();
@@ -72,13 +73,13 @@ async function setup(onTestFinished) {
   writeFileSync(binary, '#!/bin/sh\nexec "$PI_PROC_TEST_NODE" "$PI_PROC_TEST_FIXTURE" worker\n', {
     mode: 0o700,
   });
-  const ledger = new RunLedger(home);
+  const ledger = new RunLedger(ledgerDir);
   try {
     await ledger.initialize();
   } finally {
     ledger.close();
   }
-  db = new DatabaseSync(join(home, 'ledger.sqlite'));
+  db = new DatabaseSync(join(ledgerDir, 'ledger.sqlite'));
 
   function controller(phase) {
     const child = fork(fixture, phase ? [phase] : [], {
@@ -131,7 +132,7 @@ async function setup(onTestFinished) {
     controller,
     rows: () => db.prepare('SELECT * FROM runs ORDER BY run_id').all(),
     row: (id) => db.prepare('SELECT * FROM runs WHERE run_id = ?').get(id),
-    artifact: (id, name) => join(home, 'runs', id, name),
+    artifact: (id, name) => join(ledgerDir, 'runs', id, name),
     expireStartupGrace(id) {
       // Exercise recovery without sleeping through the startup grace window.
       db.prepare('UPDATE runs SET started_at = ?, revision = revision + 1 WHERE run_id = ?').run(

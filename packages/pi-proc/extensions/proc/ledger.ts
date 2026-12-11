@@ -171,21 +171,19 @@ export class RunLedger {
     for (const name of ['admission.sqlite', 'locks']) {
       if (lstatSync(join(this.home, name), { throwIfNoEntry: false })) {
         throw new Error(
-          `Legacy pi-proc store: ${this.home}. Once its old clients and workers are done, move this directory aside and retry at the same path.`,
+          `Legacy pi-proc store: ${this.home}. Unexpected ${name} in the SQLite store.`,
         );
       }
     }
-    // runs/ is published only after schema initialization. It also witnesses a legacy
-    // root without admission.sqlite. SQLite sidecars must never seed a replacement DB.
+    // runs/ is published only after schema initialization. Neither run artifacts nor
+    // SQLite sidecars may seed a replacement DB.
     const runs = privateEntry(this.runs, true);
     const wal = privateEntry(`${this.path}-wal`);
     const shm = privateEntry(`${this.path}-shm`);
     let file = this.checkFile();
     if (!file) {
       if (runs || wal || shm || lstatSync(`${this.path}-journal`, { throwIfNoEntry: false })) {
-        throw new Error(
-          `Missing pi-proc ledger: ${this.path}. Restore it from backup, or follow the README upgrade steps if this is a legacy store.`,
-        );
+        throw new Error(`Missing pi-proc ledger: ${this.path}. Restore it from backup.`);
       }
       if (!initialize) return undefined;
       try {

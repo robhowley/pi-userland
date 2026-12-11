@@ -21,16 +21,17 @@ const session = 'launcher-session';
 const otherSession = 'other-conversation';
 const childSession = 'child-session';
 const home = mkdtempSync(join(import.meta.dirname, '../.run-tree-test-'));
-const runs = join(home, 'runs');
+const ledgerDir = join(home, 'ledger');
+const runs = join(ledgerDir, 'runs');
 process.env.PI_PROC_HOME = home;
 const { readRunTree } = await import('../extensions/proc/index.ts');
-const ledger = new RunLedger(home);
+const ledger = new RunLedger(ledgerDir);
 let db;
 let insert;
 
 beforeAll(async () => {
   await ledger.initialize();
-  db = new DatabaseSync(join(home, 'ledger.sqlite'));
+  db = new DatabaseSync(join(ledgerDir, 'ledger.sqlite'));
   insert = db.prepare(`
     INSERT INTO runs (run_id, parent_run_id, launcher_session_id, session_id, cwd, started_at,
       mode, status, agent, pid, process_identity, finished_at, exit_code, owns_session, revision)

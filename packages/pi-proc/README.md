@@ -127,17 +127,14 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 
 ## Storage and upgrades
 
-If upgrading from a file-based store, keep the same `PI_PROC_HOME` (or leave it unset if you use the default).
+No storage changes are needed when upgrading. Keep the same `PI_PROC_HOME` (or leave it unset). The first run creates the SQLite store in a new `ledger/` directory under that root. The old top-level `runs/`, `locks/`, and `admission.sqlite` are ignored and left untouched. Old run IDs and history are not imported. The tool's input and output schemas are unchanged.
 
-1. Stop old Pi clients that use the store from launching more runs. Let their workers finish or stop them, including detached workers.
-2. Move the old store directory aside. The first run you launch with the new version creates its SQLite store at the original path.
-
-Old logs remain in the archived directory. The new `pi_process` tool and `/proc` panels do not load old run IDs or history. The tool's input and output schemas are unchanged.
+Old and new clients can launch fresh Pi sessions side by side, but they cannot coordinate resuming the same live Pi session. Wait for that session's old worker to finish before resuming it with the new version.
 
 ## Under the hood
 
-- By default, the store is `<agentDir>/pi-proc/`, where `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile. `PI_PROC_HOME` overrides the store, not agent lookup.
-- `ledger.sqlite` stores run state, ancestry, and session ownership. Panels do not update rows or run artifacts, but SQLite can create or update its `ledger.sqlite-wal` and `ledger.sqlite-shm` files during a read. Prompts and logs stay in `runs/<runId>/`, along with the `start`, `exit`, and `tracking-ready` acknowledgment files. pi-proc does not prune runs.
+- The SQLite store is `<agentDir>/pi-proc/ledger/` by default, or `$PI_PROC_HOME/ledger/` if set. `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile; `PI_PROC_HOME` does not affect agent lookup.
+- Inside `ledger/`, `ledger.sqlite` stores run state, ancestry, and session ownership. Panels do not update rows or run artifacts, but SQLite can create or update `ledger.sqlite-wal` and `ledger.sqlite-shm` during a read. Prompts and logs stay in `runs/<runId>/`, along with the `start`, `exit`, and `tracking-ready` acknowledgment files. pi-proc does not prune runs.
 - Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` shows `Partial results`.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
