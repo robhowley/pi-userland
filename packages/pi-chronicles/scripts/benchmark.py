@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import importlib.util
 import json
 import math
@@ -16,10 +17,6 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("chronicles_e2e", ROOT / "__tests__" / "native-e2e.py")
-module = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(module)
-Client, encoded, header, user = module.Client, module.encoded, module.header, module.user
 
 
 def elapsed_ms(fn):
@@ -50,17 +47,54 @@ def proc_memory(pid):
     return result
 
 
+def reader_memory_totals(memories):
+    count = len(memories)
+    rss = [memory["rssBytes"] for memory in memories if "rssBytes" in memory]
+    pss = [memory["pssBytes"] for memory in memories if "pssBytes" in memory]
+    return {"count": count, "sumRssBytes": sum(rss) if count and len(rss) == count else None,
+            "sumPssBytes": sum(pss) if count and len(pss) == count else None,
+            "rssSampleCount": len(rss), "pssSampleCount": len(pss), "perReader": memories}
+
+
+def binary_identity(binary):
+    argument = str(binary)
+    sha256 = None
+    # Match the Client's subprocess argument. A bare name can be found on PATH.
+    try:
+        if os.path.dirname(argument) and binary.is_file():
+            digest = hashlib.sha256()
+            with binary.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            sha256 = digest.hexdigest()
+    except OSError:
+        pass
+    return {"binary": argument, "binarySha256": sha256}
+
+
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--sessions", type=int, default=40)
-    parser.add_argument("--entries", type=int, default=500)
-    parser.add_argument("--queries", type=int, default=120)
+    parser.add_argument("--sessions", type=positive_int, default=40)
+    parser.add_argument("--entries", type=positive_int, default=500)
+    parser.add_argument("--queries", type=positive_int, default=120)
     parser.add_argument("--output", type=Path, default=ROOT / "docs" / "benchmark.json")
     args = parser.parse_args()
-    report = {"synthetic": True, "binary": str(module.BINARY.relative_to(ROOT)) if module.BINARY.is_relative_to(ROOT) else module.BINARY.name,
+    spec = importlib.util.spec_from_file_location("chronicles_e2e", ROOT / "__tests__" / "native-e2e.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    Client, encoded, header, user = module.Client, module.encoded, module.header, module.user
+    report = {"synthetic": True, **binary_identity(module.BINARY),
               "environment": {"platform": platform.platform(), "python": platform.python_version(),
                               "availableCpus": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()},
-              "method": "JSONL round-trip wall time; release helper; OS file cache warm after import; mmap pages are not forced resident; no cache flushing; no model calls.",
+              "method": "JSONL round-trip wall time; helper executable read before startup to compute SHA-256 when available; "
+                        "OS file cache warm after import; mmap pages are not forced resident; no cache flushing; no model calls.",
               "sessions": args.sessions, "entriesPerSession": args.entries}
     clients = []
     with tempfile.TemporaryDirectory(prefix="pi-chronicles-benchmark-") as temporary:
@@ -163,8 +197,7 @@ def main():
             readers.append(helper)
             helper.call("search", query="item1 topic1", limit=5)
         memories = [proc_memory(helper.process.pid) for helper in readers]
-        report["eightReaders"] = {"count": len(readers), "sumRssBytes": sum(m.get("rssBytes", 0) for m in memories),
-                                  "sumPssBytes": sum(m.get("pssBytes", 0) for m in memories), "perReader": memories}
+        report["eightReaders"] = reader_memory_totals(memories)
         writer.call("status")
         report["finalIndexBytes"] = writer.call("status")["sizeBytes"]
         for helper in reversed(clients):
