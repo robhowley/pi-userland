@@ -1,6 +1,7 @@
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { TextDecoder } from 'node:util';
 import type { MemoryConfig } from './config.js';
 import { isSearchableMemoryPath, MAX_DOCUMENT_BYTES } from './limits.js';
 
@@ -73,9 +74,27 @@ export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadIn
   let text: string;
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_DOCUMENT_BYTES)
-      throw new Error('Knowledge file is not a regular file or exceeds 2 MiB.');
-    text = await handle.readFile({ encoding: 'utf8' });
+    const sizeError = 'Knowledge file is not a regular file or exceeds 2 MiB.';
+    if (!info.isFile() || info.size > MAX_DOCUMENT_BYTES) throw new Error(sizeError);
+    // One extra byte detects growth past the limit after stat().
+    const readLimit = MAX_DOCUMENT_BYTES + 1;
+    let bytes = Buffer.allocUnsafe(info.size + 1);
+    let length = 0;
+    while (length < readLimit) {
+      if (length === bytes.length) {
+        const expanded = Buffer.allocUnsafe(Math.min(readLimit, Math.max(4096, bytes.length * 2)));
+        bytes.copy(expanded);
+        bytes = expanded;
+      }
+      const { bytesRead } = await handle.read(bytes, length, bytes.length - length, null);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length > MAX_DOCUMENT_BYTES) throw new Error(sizeError);
+    // Treat a leading BOM as content.
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      bytes.subarray(0, length),
+    );
   } finally {
     await handle.close();
   }
