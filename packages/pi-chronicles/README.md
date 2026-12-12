@@ -18,6 +18,16 @@ the two search engines are never compared.
 
 ## Install in pi-userland
 
+The locked `okf-search-native` 0.9.0 ships bindings only for macOS arm64/x64
+and glibc Linux x64. The native history helper has an existing build target
+for glibc Linux arm64, but curated knowledge cannot run there with this
+dependency.
+
+If you use that history target, set `pi-chronicles.memory.enabled` to `false`
+(see [Settings](#settings)). Run both build commands below, but run
+`pnpm --filter @robhowley/pi-chronicles test:native` instead of `test:integration`,
+which exercises curated knowledge.
+
 Installing the monorepo root in Pi does not load Chronicles. Build and explicitly
 install this private workspace package from the monorepo root:
 
