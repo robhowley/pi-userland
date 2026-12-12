@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { constants, type Stats } from 'node:fs';
+import { constants, type BigIntStats } from 'node:fs';
 import {
   lstat,
   mkdir,
@@ -37,9 +37,9 @@ function contains(root: string, target: string): boolean {
   return path === '' || (path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 }
 
-async function inspect(path: string): Promise<Stats | undefined> {
+async function inspect(path: string): Promise<BigIntStats | undefined> {
   try {
-    return await lstat(path);
+    return await lstat(path, { bigint: true });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
@@ -91,12 +91,12 @@ async function checkTarget(
   root: string,
   parts: string[],
   signal?: AbortSignal,
-): Promise<Stats | undefined> {
+): Promise<BigIntStats | undefined> {
   let path = root;
   const rootInfo = await inspect(root);
   if (rootInfo && !rootInfo.isDirectory())
     throw new Error(`Memory folder is not a directory: ${root}`);
-  let info: Stats | undefined;
+  let info: BigIntStats | undefined;
   for (const [index, part] of parts.entries()) {
     signal?.throwIfAborted();
     path = join(path, part);
@@ -109,6 +109,58 @@ async function checkTarget(
   }
   signal?.throwIfAborted();
   return info;
+}
+
+const TARGET_CHANGED = 'Memory target or its permissions changed during save. Retry the write.';
+
+function assertSameTarget(before: BigIntStats, after: BigIntStats | undefined): void {
+  // A read may change atime even when no writer touched the file.
+  if (
+    !after?.isFile() ||
+    before.dev !== after.dev ||
+    before.ino !== after.ino ||
+    before.mode !== after.mode ||
+    before.size !== after.size ||
+    before.mtimeNs !== after.mtimeNs ||
+    before.ctimeNs !== after.ctimeNs
+  ) {
+    throw new Error(TARGET_CHANGED);
+  }
+}
+
+async function matchesBytes(
+  file: string,
+  bytes: Buffer,
+  expected: BigIntStats,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const handle = await open(
+    file,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  ).catch((error: NodeJS.ErrnoException) => {
+    // A writable directory may still allow replacing a file we cannot read.
+    if (error.code === 'EACCES' || error.code === 'EPERM') return undefined;
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'ELOOP')
+      throw new Error(TARGET_CHANGED);
+    throw error;
+  });
+  if (!handle) return false;
+  try {
+    assertSameTarget(expected, await handle.stat({ bigint: true }));
+    const buffer = Buffer.alloc(bytes.length + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, null);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    assertSameTarget(expected, await handle.stat({ bigint: true }));
+    if (length !== bytes.length) throw new Error(TARGET_CHANGED);
+    return bytes.equals(buffer.subarray(0, length));
+  } finally {
+    await handle.close();
+  }
 }
 
 function validationMessage(errors: readonly OkfDiagnostic[]): string {
@@ -219,6 +271,14 @@ export async function writeMemory(
     }
   }
 
+  const contents = bytes!;
+  const saved = { ...result, bytes: contents.length, conformance: 'strict' as const };
+  const compared = existing?.size === BigInt(contents.length) ? existing : undefined;
+  if (compared && (await matchesBytes(file, contents, compared, signal))) {
+    assertSameTarget(compared, await checkTarget(root, parts, signal));
+    return { ...saved, changed: false };
+  }
+
   const parent = dirname(file);
   const personal = isDefaultPersonalBundle(config, bundle);
   let firstCreated: string | undefined;
@@ -229,6 +289,7 @@ export async function writeMemory(
     signal?.throwIfAborted();
     firstCreated = await mkdir(parent, { recursive: true, ...(personal ? { mode: 0o700 } : {}) });
     const current = await checkTarget(root, parts, signal);
+    if (compared) assertSameTarget(compared, current);
     const candidate = join(parent, `.okf-memory-${randomUUID()}.tmp`);
     handle = await open(
       candidate,
@@ -237,20 +298,20 @@ export async function writeMemory(
     );
     temporary = candidate; // Cleanup owns the path only after the exclusive create succeeds.
     signal?.throwIfAborted();
-    await handle.writeFile(bytes!);
-    if (current) await handle.chmod(current.mode & 0o7777);
+    await handle.writeFile(contents);
+    if (current) await handle.chmod(Number(current.mode & 0o7777n));
     await handle.sync();
     await handle.close();
     handle = undefined;
     const latest = await checkTarget(root, parts, signal);
-    if (latest?.mode !== current?.mode)
-      throw new Error('Memory target or its permissions changed during save. Retry the write.');
+    if (compared) assertSameTarget(compared, latest);
+    else if (latest?.mode !== current?.mode) throw new Error(TARGET_CHANGED);
     signal?.throwIfAborted();
     await rename(temporary, file);
     // Once publication succeeds, report success even if cancellation arrives concurrently.
     published = true;
     temporary = undefined;
-    return { ...result, bytes: bytes!.length, conformance: 'strict', changed: true };
+    return { ...saved, changed: true };
   } finally {
     try {
       await handle?.close();

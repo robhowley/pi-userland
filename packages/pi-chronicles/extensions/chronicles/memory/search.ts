@@ -10,6 +10,7 @@ import type {
   OkfPersistentBatchOperation,
   OkfSearchHit,
   OkfSearchOptions,
+  OkfValidationResult,
 } from 'okf-search-native';
 
 import type { MemoryBundle } from './config.js';
@@ -19,6 +20,8 @@ import { inspectHistoryCitations, type HistoryCitation } from './provenance.js';
 const MAX_LIVE_VIEWS = 8;
 const MAX_WARNINGS = 20;
 const MAX_WARNING_LENGTH = 500;
+const MAX_PREFLIGHT_ENTRIES = 128;
+const MAX_PREFLIGHT_BYTES = 4 * 1024 * 1024;
 
 export interface MemoryHit extends OkfSearchHit {
   bundle: string;
@@ -90,6 +93,12 @@ export class MemorySearch {
   // Each bundle selection has a persistent index so filtering is applied before
   // scoring, not to an arbitrarily truncated cross-bundle result set.
   private readonly views = new Map<string, LiveView>(); // Least recently used first.
+  // Scan preflight only. Each reconciliation still discovers and reads the sources.
+  private readonly preflights = new Map<
+    string,
+    { markdown: string; validation: OkfValidationResult; bytes: number }
+  >();
+  private preflightBytes = 0;
   private tail: Promise<void> = Promise.resolve();
   private closing: Promise<void> | undefined;
   constructor(private readonly indexRoot: string) {}
@@ -104,6 +113,8 @@ export class MemorySearch {
 
   close(): Promise<void> {
     return (this.closing ??= this.tail.then(async () => {
+      this.preflights.clear();
+      this.preflightBytes = 0;
       const outcomes = await Promise.allSettled(
         [...this.views].map(([key, view]) => this.closeView(key, view)),
       );
@@ -240,6 +251,41 @@ export class MemorySearch {
     return result;
   }
 
+  private validateForScan(
+    document: OkfDocumentInput,
+    validate: (input: OkfDocumentInput) => OkfValidationResult,
+  ): OkfValidationResult {
+    const { path, markdown } = document;
+    const previous = this.preflights.get(path);
+    if (previous?.markdown === markdown) return previous.validation;
+
+    const validation = validate(document);
+    // Budget retained string payload at two bytes per UTF-16 code unit.
+    const diagnosticLength = validation.errors.reduce(
+      (sum, { code, path, field, message }) =>
+        sum + code.length + path.length + (field?.length ?? 0) + message.length,
+      0,
+    );
+    const bytes = 2 * (path.length + markdown.length + diagnosticLength);
+    if (previous) {
+      this.preflights.delete(path);
+      this.preflightBytes -= previous.bytes;
+    }
+    if (bytes <= MAX_PREFLIGHT_BYTES) {
+      while (
+        this.preflights.size >= MAX_PREFLIGHT_ENTRIES ||
+        this.preflightBytes + bytes > MAX_PREFLIGHT_BYTES
+      ) {
+        const [oldestPath, oldest] = this.preflights.entries().next().value!;
+        this.preflights.delete(oldestPath);
+        this.preflightBytes -= oldest.bytes;
+      }
+      this.preflights.set(path, { markdown, validation, bytes });
+      this.preflightBytes += bytes;
+    }
+    return validation;
+  }
+
   private async reconcile(
     query: string,
     bundles: readonly MemoryBundle[],
@@ -342,7 +388,7 @@ export class MemorySearch {
           }
           signal?.throwIfAborted();
           const document = { path: identity, markdown };
-          const validation = validateOkfDocument(document);
+          const validation = this.validateForScan(document, validateOkfDocument);
           if (!validation.isValid) {
             warn(
               `${bundle.name}/${path}: ${validation.isIndexable ? 'degraded metadata' : 'skipped'}: ${validation.errors.map((error) => error.message).join('; ')}`,
