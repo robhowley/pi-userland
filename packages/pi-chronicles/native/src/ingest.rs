@@ -250,17 +250,22 @@ fn extract_tools(value: &Value) -> Vec<String> {
     tools
 }
 
+fn record_type(value: &Value) -> Option<&str> {
+    value.get("type").and_then(Value::as_str)
+}
+
 fn entry_meta(
     cp: &Checkpoint,
     value: Option<&Value>,
     line: u64,
     offset: u64,
-    bytes: u64,
-    previous: Option<&str>,
+    raw_line: &[u8],
 ) -> EntryMetadata {
     let null = Value::Null;
     let value = value.unwrap_or(&null);
-    let entry_type = string_at(value, "type").unwrap_or_else(|| "_malformed".to_string());
+    let kind = record_type(value);
+    let entry_type = kind.unwrap_or("_malformed").to_string();
+    let bytes = raw_line.len() as u64;
     let message = value.get("message").unwrap_or(value);
     let header = line == 1 && entry_type == "session";
     let original_id = string_at(value, "id");
@@ -277,7 +282,7 @@ fn entry_meta(
     } else if let Some(parent) = value.get("parentId") {
         parent.as_str().map(ToOwned::to_owned)
     } else if cp.header.version < 2 {
-        previous.map(ToOwned::to_owned)
+        cp.last_entry_id.clone()
     } else {
         None
     };
@@ -309,12 +314,17 @@ fn entry_meta(
         byte_length: bytes,
         tools: extract_tools(value),
         raw_bytes: bytes.saturating_sub(1),
-        raw_encoding: if value.is_null() { "base64" } else { "utf8" }.to_string(),
+        raw_encoding: if std::str::from_utf8(raw_line).is_ok() {
+            "utf8"
+        } else {
+            "base64"
+        }
+        .to_string(),
         provider: string_at(message, "provider"),
         model: string_at(message, "model").or_else(|| string_at(message, "modelId")),
         custom_type: string_at(message, "customType"),
         synthetic_id,
-        malformed: value.get("type").and_then(Value::as_str).is_none(),
+        malformed: kind.is_none(),
     }
 }
 
@@ -753,44 +763,35 @@ impl Chronicles {
             }
         };
         spool.seek(SeekFrom::Start(0))?;
-        let mut reader = BufReader::new(&mut spool);
         let mut line = Vec::new();
-        let base_line = cp.lines;
-        let base_entries = cp.entries;
-        let base_previous = cp.last_entry_id.clone();
-        let mut diagnostics = Vec::new();
-        let mut malformed = 0u64;
-        while read_record(&mut reader, &mut line)? > 0 {
-            if line.last() != Some(&b'\n') {
-                break;
-            }
-            let value = serde_json::from_slice::<Value>(&line)
-                .ok()
-                .filter(Value::is_object);
-            let meta = entry_meta(
-                &cp,
-                value.as_ref(),
-                cp.lines + 1,
-                cp.offset,
-                line.len() as u64,
-                cp.last_entry_id.as_deref(),
-            );
-            if meta.malformed {
-                malformed += 1;
-                if diagnostics.len() < 20 {
-                    diagnostics.push(json!({"line":cp.lines+1,"message":"Malformed JSON record retained as raw bytes"}));
+        {
+            let mut reader = BufReader::new(&mut spool);
+            while read_record(&mut reader, &mut line)? > 0 {
+                if line.last() != Some(&b'\n') {
+                    break;
                 }
-            }
-            cp.digest = hash_chain_next(&cp.digest, &line)?;
-            cp.offset += line.len() as u64;
-            cp.lines += 1;
-            cp.entries += 1;
-            if meta.entry_type != "session" {
-                cp.last_entry_id = Some(meta.entry_id);
+                cp.digest = hash_chain_next(&cp.digest, &line)?;
+                cp.offset += line.len() as u64;
             }
         }
-        drop(reader);
-        let added = cp.entries - base_entries;
+        let matching_pending = old
+            .as_ref()
+            .and_then(|old| old.pending.as_ref())
+            .filter(|p| p.digest == cp.digest && p.bytes == cp.offset);
+        let mut replacement_valid = cp.offset == stamp.len;
+        // A matching pending digest and length already came from a complete, valid snapshot.
+        if rewrite && replacement_valid && matching_pending.is_none() {
+            spool.seek(SeekFrom::Start(0))?;
+            let mut reader = BufReader::new(&mut spool);
+            while read_record(&mut reader, &mut line)? > 0 {
+                if !serde_json::from_slice::<Value>(&line)
+                    .is_ok_and(|value| record_type(&value).is_some())
+                {
+                    replacement_valid = false;
+                    break;
+                }
+            }
+        }
         let sample = SAMPLE_BYTES.min(cp.offset);
         cp.head_hash = hash_range(&mut source, 0, sample)?;
         cp.tail_hash = hash_range(&mut source, cp.offset - sample, sample)?;
@@ -801,27 +802,20 @@ impl Chronicles {
         }
         cp.stamp = stamp.clone();
         cp.pending = None;
+        let invalid_replacement = || {
+            json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"replacement snapshot is incomplete or malformed","added":0})
+        };
         if rewrite {
             // Pi rewrites a migrated file using truncate/write. Never erase the
             // existing archive on a partial, invalid, or newly observed snapshot.
-            if cp.offset != stamp.len || malformed > 0 {
-                return Ok(
-                    json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"replacement snapshot is incomplete or malformed","added":0}),
-                );
+            if !replacement_valid {
+                return Ok(invalid_replacement());
             }
-            let old = old.as_ref().unwrap();
-            let settled = old.pending.as_ref().is_some_and(|p| {
-                p.digest == cp.digest
-                    && p.bytes == cp.offset
-                    && now_ms().saturating_sub(p.since_ms) >= REWRITE_SETTLE_MS
-            });
+            let settled = matching_pending
+                .is_some_and(|p| now_ms().saturating_sub(p.since_ms) >= REWRITE_SETTLE_MS);
             if !settled {
-                let mut pending_cp = old.clone();
-                let since = old
-                    .pending
-                    .as_ref()
-                    .filter(|p| p.digest == cp.digest && p.bytes == cp.offset)
-                    .map_or_else(now_ms, |p| p.since_ms);
+                let mut pending_cp = old.as_ref().unwrap().clone();
+                let since = matching_pending.map_or_else(now_ms, |p| p.since_ms);
                 pending_cp.pending = Some(PendingRewrite {
                     digest: cp.digest.clone(),
                     bytes: cp.offset,
@@ -843,6 +837,7 @@ impl Chronicles {
             }
         }
         let writer = self.writer()?;
+        // Appends start at the committed offset; rewrites clear all old source documents.
         if rewrite {
             writer.delete_term(Term::from_field_text(self.fields.source_id, &source_id));
         } else {
@@ -853,59 +848,44 @@ impl Chronicles {
         }
         spool.seek(SeekFrom::Start(0))?;
         let mut reader = BufReader::new((&mut spool).take(cp.offset - start));
-        let mut line_number = base_line;
         let mut byte_offset = start;
-        let mut previous = base_previous;
+        let base_entries = cp.entries;
+        let mut diagnostics = Vec::new();
+        let mut malformed = 0u64;
         while read_record(&mut reader, &mut line)? > 0 {
-            line_number += 1;
             let value = serde_json::from_slice::<Value>(&line)
                 .ok()
                 .filter(Value::is_object);
-            let mut meta = entry_meta(
-                &cp,
-                value.as_ref(),
-                line_number,
-                byte_offset,
-                line.len() as u64,
-                previous.as_deref(),
-            );
-            if line_number == 1 {
+            let mut meta = entry_meta(&cp, value.as_ref(), cp.lines + 1, byte_offset, &line);
+            if meta.malformed {
+                if rewrite {
+                    // Dropping the writer leaves the old archive committed.
+                    return Ok(invalid_replacement());
+                }
+                malformed += 1;
+                if diagnostics.len() < 20 {
+                    diagnostics.push(json!({"line":meta.line,"message":"Malformed JSON record retained as raw bytes"}));
+                }
+            }
+            if meta.line == 1 {
                 meta.parent_source_id = meta
                     .parent_session
                     .as_deref()
                     .and_then(resolved_parent_source_id);
             }
-            meta.raw_encoding = if std::str::from_utf8(&line).is_ok() {
-                "utf8"
-            } else {
-                "base64"
-            }
-            .to_string();
-            // Logical record identity remains stable across replay of a prefix.
-            writer.delete_term(Term::from_field_text(
-                self.fields.key,
-                &format!("{}:{}", source_id, byte_offset),
-            ));
-            writer.add_document(entry_document(
-                &self.fields,
-                &meta,
-                &line[..line.len() - 1],
-                value.as_ref(),
-            )?)?;
-            for (chunk, raw_doc) in
-                raw_documents(&self.fields, &meta, &line[..line.len() - 1]).enumerate()
-            {
-                writer.delete_term(Term::from_field_text(
-                    self.fields.key,
-                    &format!("raw:{}:{}:{}", source_id, byte_offset, chunk),
-                ));
+            let raw = &line[..line.len() - 1];
+            writer.add_document(entry_document(&self.fields, &meta, raw, value.as_ref())?)?;
+            for raw_doc in raw_documents(&self.fields, &meta, raw) {
                 writer.add_document(raw_doc)?;
             }
-            byte_offset += line.len() as u64;
+            byte_offset += meta.byte_length;
+            cp.lines = meta.line;
+            cp.entries += 1;
             if meta.entry_type != "session" {
-                previous = Some(meta.entry_id);
+                cp.last_entry_id = Some(meta.entry_id);
             }
         }
+        let added = cp.entries - base_entries;
         writer.add_document(cp.document(self)?)?;
         if !allowed()? {
             return Ok(excluded());

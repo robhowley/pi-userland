@@ -1,4 +1,4 @@
-use pi_chronicles::Chronicles;
+use pi_chronicles::{Chronicles, schema::RAW_CHUNK_BYTES};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -316,10 +316,15 @@ fn archived_fork_header_keeps_only_a_resolved_parent_source_id() {
 }
 
 #[test]
-fn append_partial_records_noop_and_malformed_preservation() {
+fn append_partial_records_preserves_legacy_parents_and_malformed_bytes() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("session.jsonl");
-    write_records(&path, &[header(), message("a", None, "firstunique")]);
+    let legacy = |id: &str, text: &str| {
+        json!({"type":"message","id":id,"message":{"role":"user","content":text}})
+    };
+    let mut header = header();
+    header["version"] = json!(1);
+    write_records(&path, &[header, legacy("a", "firstunique")]);
     let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
     let first = sync(&mut engine, &path);
     assert_eq!(first["added"], 2);
@@ -341,49 +346,117 @@ fn append_partial_records_noop_and_malformed_preservation() {
         opstamp,
         "force audit should not rewrite identical checkpoint"
     );
-    let next = format!("{}\n", message("b", Some("a"), "partialuniqueword"));
+    let next = format!("{}\n", legacy("b", "partialuniqueword"));
     append(&path, &next.as_bytes()[..next.len() - 3]);
-    assert_eq!(sync(&mut engine, &path)["added"], 0);
+    let partial = sync(&mut engine, &path);
+    assert_eq!(partial["added"], 0);
+    assert_eq!(
+        partial["sources"][0]["offset"],
+        first["sources"][0]["offset"]
+    );
     assert_eq!(search(&mut engine, "partialuniqueword")["total"], 0);
     append(&path, &next.as_bytes()[next.len() - 3..]);
     assert_eq!(sync(&mut engine, &path)["added"], 1);
     assert_eq!(search(&mut engine, "partialuniqueword")["total"], 1);
-    append(&path, b"{malformed\n");
     append(
         &path,
-        format!("{}\n", message("c", Some("b"), "aftercorruption")).as_bytes(),
+        b"{\"type\":\"custom\"}\n{malformed\n{\"type\":\"session\",\"id\":\"ignored\"}\n",
     );
-    let last = sync(&mut engine, &path);
-    assert_eq!(last["added"], 2);
-    assert_eq!(last["sources"][0]["malformed"], 1);
-    assert_eq!(read_all(&mut engine, &source, "@line:4", 16), b"{malformed");
-    assert_eq!(search(&mut engine, "aftercorruption")["total"], 1);
+    let report = sync(&mut engine, &path);
+    assert_eq!(report["added"], 3);
+    assert_eq!(report["sources"][0]["malformed"], 1);
+    assert_eq!(
+        report["sources"][0]["diagnostics"],
+        json!([{"line":5,"message":"Malformed JSON record retained as raw bytes"}])
+    );
+    assert_eq!(read_all(&mut engine, &source, "@line:5", 16), b"{malformed");
+    assert_eq!(
+        sync(&mut engine, &path)["sources"][0]["status"],
+        "unchanged"
+    );
+
+    append(
+        &path,
+        format!("{}\n", legacy("c", "aftercorruption")).as_bytes(),
+    );
+    assert_eq!(sync(&mut engine, &path)["added"], 1);
+    let read = engine
+        .handle(json!({"op":"read","sourceId":source,"entryId":"c","ancestors":50}))
+        .unwrap();
+    let ids: Vec<_> = read["ancestors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["entryId"].as_str().unwrap())
+        .collect();
+    assert_eq!(read["entry"]["line"], 7);
+    assert_eq!(ids, ["a", "b", "@line:4", "@line:5"]);
+    assert_eq!(read["ancestors"][3]["rawEncoding"], "utf8");
 }
 
 #[test]
-fn rewrite_preserves_archive_until_two_complete_stable_snapshots() {
+fn stable_rewrite_replaces_same_key_and_removes_excess_raw_chunks() {
+    use tantivy::{Index, Term, collector::Count, query::TermQuery, schema::IndexRecordOption};
+
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("session.jsonl");
+    let index_dir = temp.path().join("index");
+    let header = header();
+    let original = json!({"type":"message","id":"a","message":{"role":"user","content":[
+        {"type":"text","text":"originaluniqueword"},
+        {"type":"image","mimeType":"image/png","data":"A".repeat(2 * RAW_CHUNK_BYTES)}
+    ]}});
+    let original_raw = serde_json::to_vec(&original).unwrap();
     write_records(
         &path,
         &[
-            header(),
-            message("a", None, "originaluniqueword"),
+            header.clone(),
+            original,
             message("b", Some("a"), "retaineduntilstable"),
         ],
     );
-    let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
-    sync(&mut engine, &path);
+    let mut engine = Chronicles::open(&index_dir).unwrap();
+    let first = sync(&mut engine, &path);
+    assert_eq!(first["added"], 3);
+    let source = source_id(&first);
+    let count_raw = || {
+        let index = Index::open_in_dir(&index_dir).unwrap();
+        let kind = index.schema().get_field("record_kind").unwrap();
+        let query = TermQuery::new(Term::from_field_text(kind, "raw"), IndexRecordOption::Basic);
+        index
+            .reader()
+            .unwrap()
+            .searcher()
+            .search(&query, &Count)
+            .unwrap()
+    };
+    assert_eq!(count_raw(), 5);
     fs::write(&path, b"").unwrap();
     assert_eq!(sync(&mut engine, &path)["sources"][0]["status"], "deferred");
     assert_eq!(search(&mut engine, "originaluniqueword")["total"], 1);
-    write_records(
-        &path,
-        &[header(), message("new", None, "replacementuniqueword")],
-    );
+
+    // Keep the header bytes and first entry ID unchanged, so the entry and first raw key recur.
+    let replacement = message("a", None, "replacementuniqueword 東京🦀");
+    let candidate = format!("{header}\n{replacement}\n");
+    let malformed = candidate.replace("\"type\":\"message\"", "\"typo\":\"message\"");
+    for invalid in [&candidate[..candidate.len() - 1], &malformed] {
+        fs::write(&path, invalid).unwrap();
+        let result = sync(&mut engine, &path);
+        assert_eq!(result["sources"][0]["status"], "rewrite_pending");
+        assert_eq!(
+            result["sources"][0]["reason"],
+            "replacement snapshot is incomplete or malformed"
+        );
+        assert_eq!(read_all(&mut engine, source, "a", 65_536), original_raw);
+        assert_eq!(search(&mut engine, "retaineduntilstable")["total"], 1);
+        assert_eq!(count_raw(), 5);
+    }
+    fs::write(&path, candidate).unwrap();
+    let pending = sync(&mut engine, &path);
+    assert_eq!(pending["sources"][0]["status"], "rewrite_pending");
     assert_eq!(
-        sync(&mut engine, &path)["sources"][0]["status"],
-        "rewrite_pending"
+        pending["sources"][0]["reason"],
+        "waiting for a second stable complete snapshot"
     );
     assert_eq!(search(&mut engine, "originaluniqueword")["total"], 1);
     thread::sleep(Duration::from_millis(1100));
@@ -391,8 +464,22 @@ fn rewrite_preserves_archive_until_two_complete_stable_snapshots() {
     assert_eq!(result["sources"][0]["status"], "indexed");
     assert_eq!(result["sources"][0]["rewritten"], true);
     assert_eq!(search(&mut engine, "originaluniqueword")["total"], 0);
+    assert_eq!(search(&mut engine, "retaineduntilstable")["total"], 0);
     assert_eq!(search(&mut engine, "replacementuniqueword")["total"], 1);
+    assert_eq!(
+        read_all(&mut engine, source, "a", 17),
+        serde_json::to_vec(&replacement).unwrap()
+    );
+    assert_eq!(count_raw(), 2);
+
+    drop(engine);
+    let mut engine = Chronicles::open(&index_dir).unwrap();
+    assert_eq!(
+        sync(&mut engine, &path)["sources"][0]["status"],
+        "unchanged"
+    );
     assert_eq!(engine.status().unwrap()["entryCount"], 2);
+    assert_eq!(count_raw(), 2);
 }
 
 #[test]
