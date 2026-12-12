@@ -64,8 +64,8 @@ export class NativeClient implements RpcClient {
   private readonly children = new Set<ChildProcessWithoutNullStreams>();
   private pending: Pending | undefined;
   private sequence = 0;
-  private queued = 0;
-  private tail: Promise<unknown> = Promise.resolve();
+  private readonly queue = new Set<() => void>();
+  private running = false;
   private closing = false;
   private closingPromise: Promise<void> | undefined;
   private exitHookInstalled = false;
@@ -78,45 +78,70 @@ export class NativeClient implements RpcClient {
     this.options = options;
   }
 
-  request(op: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<unknown> {
+  request(
+    op: string,
+    args: Record<string, unknown> = {},
+    signal?: AbortSignal,
+    dispatchSignal?: AbortSignal,
+  ): Promise<unknown> {
     if (this.closing)
       return Promise.reject(new NativeError('CLOSED', 'Chronicles is shutting down.'));
-    if (signal?.aborted)
+    if (signal?.aborted || dispatchSignal?.aborted)
       return Promise.reject(new NativeError('ABORTED', 'Chronicles request cancelled.'));
-    if (this.queued >= MAX_QUEUED_REQUESTS)
+    if (this.queue.size + Number(this.running) >= MAX_QUEUED_REQUESTS)
       return Promise.reject(
         new NativeError('BUSY', 'Chronicles request queue is full; retry shortly.'),
       );
-    this.queued++;
-    const operation = this.tail.then(async () => {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          return await this.perform(op, args, signal);
-        } catch (error) {
-          if (
-            !(error instanceof NativeError) ||
-            !error.retryable ||
-            attempt ||
-            this.closing ||
-            signal?.aborted
-          )
-            throw error;
-        }
-      }
-    });
-    this.tail = operation.catch(() => undefined);
-    const settled = operation.finally(() => this.queued--);
-    if (!signal) return settled;
-    // Cancellation while queued should return immediately, without disturbing another request.
+    // A disconnect can remove a queued job, but only the operation signal
+    // can abort (and retire) a helper after dispatch.
+    const waiting =
+      signal && dispatchSignal
+        ? AbortSignal.any([signal, dispatchSignal])
+        : (dispatchSignal ?? signal);
     return new Promise((resolvePromise, reject) => {
-      const onAbort = (): void =>
-        reject(new NativeError('ABORTED', 'Chronicles request cancelled.'));
-      signal.addEventListener('abort', onAbort, { once: true });
-      settled
-        .then(resolvePromise, reject)
-        .finally(() => signal.removeEventListener('abort', onAbort));
-      if (signal.aborted) onAbort();
+      const onAbort = (): void => {
+        if (this.queue.delete(start))
+          reject(new NativeError('ABORTED', 'Chronicles request cancelled.'));
+      };
+      const start = (): void => {
+        waiting?.removeEventListener('abort', onAbort);
+        void this.run(op, args, signal)
+          .finally(() => {
+            this.running = false;
+            this.dispatch();
+          })
+          .then(resolvePromise, reject);
+      };
+      this.queue.add(start);
+      waiting?.addEventListener('abort', onAbort, { once: true });
+      if (!this.running) queueMicrotask(() => this.dispatch());
     });
+  }
+
+  private dispatch(): void {
+    if (this.running) return;
+    const next = this.queue.values().next().value;
+    if (!next) return;
+    this.queue.delete(next);
+    this.running = true;
+    next();
+  }
+
+  private async run(op: string, args: Record<string, unknown>, signal?: AbortSignal) {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.perform(op, args, signal);
+      } catch (error) {
+        if (
+          !(error instanceof NativeError) ||
+          !error.retryable ||
+          attempt ||
+          this.closing ||
+          signal?.aborted
+        )
+          throw error;
+      }
+    }
   }
 
   private perform(

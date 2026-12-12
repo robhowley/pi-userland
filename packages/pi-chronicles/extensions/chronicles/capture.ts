@@ -160,8 +160,9 @@ export class ChroniclesRuntime {
     this.debounce.unref();
   }
 
-  private async syncCurrent(signal?: AbortSignal, force = false): Promise<LiveReport | undefined> {
-    if (force && this.stopping) throw new Error('Chronicles session has shut down.');
+  private async syncCurrent(mode?: 'manual' | 'shutdown'): Promise<LiveReport | undefined> {
+    if (this.stopping && mode !== 'shutdown') throw new Error('Chronicles session has shut down.');
+    const force = mode === 'manual';
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = undefined;
     if (!this.file) return;
@@ -173,7 +174,7 @@ export class ChroniclesRuntime {
         if (generation.aborted) throw error;
       });
       generation.throwIfAborted();
-      return this.syncCurrent(signal, true);
+      return this.syncCurrent(mode);
     }
     this.dirty = true;
     if (this.syncing) return this.syncing;
@@ -189,7 +190,7 @@ export class ChroniclesRuntime {
             ...(force ? { force } : {}),
             ...(historyPolicy ? { historyPolicy } : {}),
           },
-          signal ? AbortSignal.any([signal, generation]) : generation,
+          generation,
         )) as { sources?: SourceReport[]; added?: number };
         if (generation.aborted) return;
         const source = result.sources?.[0];
@@ -221,6 +222,7 @@ export class ChroniclesRuntime {
 
   /** A shared writer can be busy in another Pi process. Never make retrieval wait for a backfill. */
   async flush(signal?: AbortSignal, mode?: 'search'): Promise<string[]> {
+    signal?.throwIfAborted();
     const issues: string[] = [];
     if (mode === 'search' && !this.file && !this.scanning) {
       issues.push(
@@ -230,26 +232,49 @@ export class ChroniclesRuntime {
       issues.push(
         'History backfill is running; searching committed records without a current-session flush.',
       );
-    } else if (mode === 'search') {
+    } else {
       const generation = this.capture.signal;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
       try {
-        const current = await Promise.race([
-          this.syncCurrent(signal).then(() => true),
-          new Promise<false>((done) => {
-            timer = setTimeout(() => done(false), 100);
+        // Only this caller's wait ends on abort or the search deadline.
+        const waits = [
+          this.syncCurrent().then(async (live) => {
+            // A forced pass reports only its own snapshot. Wait for the dirty ordinary pass too.
+            while (live) {
+              generation.throwIfAborted();
+              live = await (this.syncing ?? this.syncCurrent());
+            }
+            return true;
           }),
-        ]);
+        ];
+        if (signal)
+          waits.push(
+            new Promise<never>((_, reject) => {
+              onAbort = () => reject(signal.reason);
+              signal.addEventListener('abort', onAbort, { once: true });
+              if (signal.aborted) onAbort();
+            }),
+          );
+        if (mode === 'search')
+          waits.push(
+            new Promise<boolean>((done) => {
+              timer = setTimeout(() => done(false), 100);
+            }),
+          );
+        const current = await Promise.race(waits);
+        signal?.throwIfAborted();
         if (!current)
           issues.push('Current session sync is still running; searching committed records.');
       } catch (error) {
         signal?.throwIfAborted();
-        if (generation.aborted) throw error;
+        if (generation.aborted || mode !== 'search') throw error;
         if (!this.lastSync?.issue) issues.push(`Current session sync failed: ${message(error)}`);
       } finally {
         clearTimeout(timer);
+        if (onAbort) signal?.removeEventListener('abort', onAbort);
       }
-    } else await this.syncCurrent(signal);
+    }
     if (this.lastSync?.issue) issues.push(this.lastSync.issue);
     if (mode === 'search' && this.scanIssue) issues.push(this.scanIssue);
     return issues;
@@ -260,7 +285,7 @@ export class ChroniclesRuntime {
     // The command reports one outcome, including failures while it joins older work.
     this.manualSyncs++;
     try {
-      const live = await this.syncCurrent(undefined, true);
+      const live = await this.syncCurrent('manual');
       generation.throwIfAborted();
       let scan: ScanReport | undefined;
       let scanIssue: string | undefined;
@@ -430,13 +455,20 @@ export class ChroniclesRuntime {
     this.stopPromise = (async () => {
       const scannerClose = this.scanner?.close(500);
       let deadline: ReturnType<typeof setTimeout> | undefined;
+      const generation = this.capture.signal;
+      const joinedOlderPass = !!this.syncing;
+      const finish = async () => {
+        await this.syncCurrent('shutdown').catch(() => undefined);
+        // A failed older pass can leave the shutdown request dirty. If the
+        // worker already started the final pass it cleared dirty at dispatch.
+        if (joinedOlderPass && this.dirty && !generation.aborted)
+          await this.syncCurrent('shutdown').catch(() => undefined);
+      };
       try {
-        await Promise.race([
-          this.syncCurrent().catch(() => undefined),
-          new Promise<void>((done) => {
-            deadline = setTimeout(done, 2000);
-          }),
-        ]);
+        const budget = new Promise<void>((done) => {
+          deadline = setTimeout(done, 2000);
+        });
+        await Promise.race([finish(), budget]);
       } finally {
         clearTimeout(deadline);
         this.closed = true;

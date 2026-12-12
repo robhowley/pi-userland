@@ -153,7 +153,12 @@ class EngineOwner {
     this.knowledge = new MemorySearch(join(indexDir, 'okf'));
   }
 
-  async request(op: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+  async request(
+    op: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+    connection: AbortSignal,
+  ): Promise<unknown> {
     switch (op) {
       case 'ping':
         return { pid: process.pid, writer: 'active', services: ['history', 'knowledge'] };
@@ -164,7 +169,7 @@ class EngineOwner {
       case 'search':
       case 'read':
       case 'status':
-        return this.historyReader.request(op, args);
+        return this.historyReader.request(op, args, undefined, connection);
       case 'scan': {
         const { roots, force, ...extra } = args;
         if (!Array.isArray(roots) || !roots.every((v) => typeof v === 'string'))
@@ -202,7 +207,14 @@ class EngineOwner {
           options.asOf = new Date(serializedAsOf);
           if (Number.isNaN(options.asOf.getTime())) throw new Error('Invalid asOf date.');
         }
-        return this.knowledge.search(query, bundles, options, signal, registered);
+        return this.knowledge.search(
+          query,
+          bundles,
+          options,
+          signal,
+          registered,
+          op === 'knowledge_search' ? connection : undefined,
+        );
       }
       default:
         throw new Error(`Unknown daemon operation ${op}.`);
@@ -219,8 +231,9 @@ class EngineOwner {
 
 function serveConnection(
   socket: Socket,
-  request: (op: string, args: Record<string, unknown>) => Promise<unknown>,
+  request: (op: string, args: Record<string, unknown>, connection: AbortSignal) => Promise<unknown>,
 ): void {
+  const connection = new AbortController();
   let buffer = '';
   const decoder = new StringDecoder('utf8');
   let started = false;
@@ -238,6 +251,7 @@ function serveConnection(
   socket.setTimeout(SOCKET_IDLE_MS);
   socket.on('close', () => {
     ended = true;
+    connection.abort();
   });
   socket.on('error', () => {
     ended = true;
@@ -268,7 +282,7 @@ function serveConnection(
         const op = envelope['op'];
         if (typeof id !== 'string' || typeof op !== 'string')
           throw new Error('Malformed request envelope.');
-        const result = await request(op, asObject(envelope['args'] ?? {}));
+        const result = await request(op, asObject(envelope['args'] ?? {}), connection.signal);
         respond({ id, ok: true, result });
       } catch (error) {
         respond({
@@ -341,14 +355,14 @@ export async function runDaemon(indexArg: string): Promise<void> {
         sockets.delete(socket);
         stopRequests.delete(socket);
       });
-      serveConnection(socket, async (op, args) => {
+      serveConnection(socket, async (op, args, connection) => {
         if (op === 'shutdown') {
           stopRequests.add(socket);
           await cleanup();
           return { stopped: true, pid: process.pid };
         }
         lifetime.signal.throwIfAborted();
-        return engine.request(op, args, lifetime.signal);
+        return engine.request(op, args, lifetime.signal, connection);
       });
     });
     server = listener;

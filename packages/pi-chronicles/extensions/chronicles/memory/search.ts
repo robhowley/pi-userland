@@ -237,13 +237,15 @@ export class MemorySearch {
     options?: OkfSearchOptions,
     signal?: AbortSignal,
     registeredBundles: readonly MemoryBundle[] = bundles,
+    dispatchSignal?: AbortSignal,
   ): Promise<MemorySearchResult> {
     if (this.closing) throw new Error('Memory search is shut down.');
     // Queue before reading any source. A stale scan must not publish after a newer one.
     // The same queue keeps eviction and shutdown away from in-use handles.
-    const result = this.tail.then(() =>
-      this.reconcile(query, bundles, options, signal, registeredBundles),
-    );
+    const result = this.tail.then(() => {
+      dispatchSignal?.throwIfAborted();
+      return this.reconcile(query, bundles, options, signal, registeredBundles);
+    });
     this.tail = result.then(
       () => undefined,
       () => undefined,
