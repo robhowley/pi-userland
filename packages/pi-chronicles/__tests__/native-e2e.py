@@ -276,6 +276,96 @@ class NativeE2E(unittest.TestCase):
         self.assertGreater(self.search("data.message.usage.input:120")["total"], 0)
         self.assertEqual(self.search("zzchroniclenestedarguments", filters={"role": "user"})["total"], 0)
 
+    def test_fractional_date_filters_before_count_and_pagination(self):
+        token = "zzfractionaldate"
+        timestamps = {
+            "numeric-lower": ("malformed", -1),
+            "lower-before": ("1969-12-31T23:59:59.999500000Z", None),
+            "lower-at": ("1969-12-31T23:59:59.999500001Z", None),
+            "lower-after": ("1969-12-31T23:59:59.999500002Z", None),
+            "millis": ("1970-01-01T00:00:00.000Z", None),
+            "numeric-upper": (None, 1),
+            "upper-before": ("1970-01-01T00:00:00.001500000Z", None),
+            "upper-at": ("1970-01-01T00:00:00.001500001Z", None),
+            "upper-after": ("1970-01-01T00:00:00.001500002Z", None),
+            "undated": ("malformed", None),
+        }
+        records = [header()]
+        for name, (original, numeric) in timestamps.items():
+            # Rank out-of-range candidates ahead of eligible ones.
+            content = (token + " ") * 8 if name in {"lower-before", "upper-at"} else token
+            record = user(name, content)
+            record.pop("timestamp")
+            record["message"].pop("timestamp")
+            if original is not None:
+                record["timestamp"] = original
+            if numeric is not None:
+                record["message"]["timestamp"] = numeric
+            records.append(record)
+        path = self.make_log(records=records)
+        self.client.call("sync", paths=[str(path)])
+
+        after = "1970-01-01T00:59:59.999500001+01:00"
+        before = timestamps["upper-at"][0]
+        included = {"lower-at", "lower-after", "millis", "numeric-upper", "upper-before"}
+        control = self.search(token)
+        control_ids = [hit["entryId"] for hit in control["hits"]]
+        self.assertEqual(set(control_ids), set(timestamps))
+        self.assertNotIn(control_ids[0], included)
+        for filters, expected in [
+            ({"after": after}, included | {"upper-at", "upper-after"}),
+            ({"before": before}, included | {"numeric-lower", "lower-before"}),
+            ({"after": after, "before": timestamps["lower-after"][0]}, {"lower-at"}),
+            ({"after": "1970-01-01T00:00:00.001500003Z",
+              "before": "1970-01-01T00:00:00.001500004Z"}, set()),
+            ({"after": "1969-12-31T23:59:59.999Z", "before": "1970-01-01T00:00:00.001Z"},
+             {"numeric-lower", "lower-before", "lower-at", "lower-after", "millis"}),
+        ]:
+            with self.subTest(filters=filters):
+                result = self.search(token, filters=filters)
+                self.assertEqual(result["total"], len(expected))
+                self.assertEqual({hit["entryId"] for hit in result["hits"]}, expected)
+
+        ranked = [name for name in control_ids if name in included]
+        for offset in (0, 2, 4, 6):
+            with self.subTest(offset=offset):
+                page = self.search(token, filters={"after": after, "before": before}, limit=2, offset=offset)
+                self.assertEqual(page["total"], len(included))
+                self.assertEqual([hit["entryId"] for hit in page["hits"]], ranked[offset:offset + 2])
+
+        for invalid_before in (timestamps["lower-at"][0], timestamps["lower-before"][0]):
+            with self.subTest(invalid_before=invalid_before):
+                response = self.client.request("search", query=token,
+                                               filters={"after": after, "before": invalid_before})
+                self.assertFalse(response["ok"])
+                self.assertEqual(response["error"]["code"], "INVALID_ARGUMENT")
+                self.assertIn("after must be earlier than before", response["error"]["message"])
+
+    def test_fractional_date_filters_keep_posix_projection(self):
+        token = "zzprojecteddate"
+        leap = "2016-12-31T23:59:60.000500001Z"
+        normal = "2017-01-01T00:00:00.000500002Z"
+        far = "9999-12-31T23:59:59.999500001Z"
+        path = self.make_log(records=[header(), *[
+            dict(user(name, token), timestamp=timestamp)
+            for name, timestamp in (("leap", leap), ("normal", normal), ("far", far))
+        ]])
+        self.client.call("sync", paths=[str(path)])
+        for after, before, expected in [
+            ("2017-01-01T00:00:00.000500001Z", normal, "leap"),
+            (far, "9999-12-31T23:59:59.999500001999Z", None),
+            (far, "9999-12-31T23:59:59.999500002999Z", "far"),
+        ]:
+            with self.subTest(after=after, before=before):
+                result = self.client.request("search", query=token, filters={"after": after, "before": before})
+                if expected is None:
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["error"]["code"], "INVALID_ARGUMENT")
+                else:
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(result["result"]["total"], 1)
+                    self.assertEqual([hit["entryId"] for hit in result["result"]["hits"]], [expected])
+
     def test_bounded_pages_and_invalid_requests_leave_helper_usable(self):
         text = "zzlargepage " + ("東京 🦀" * 30000)
         path = self.make_log(records=[header(), user("big", text)])

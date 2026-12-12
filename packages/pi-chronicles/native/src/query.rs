@@ -7,8 +7,10 @@ use base64::Engine;
 use serde_json::{Value, json};
 use std::{collections::HashSet, ops::Bound, time::Instant};
 use tantivy::{
-    DocAddress, Order, Searcher, Term,
-    collector::{Count, TopDocs},
+    DocAddress, DocId, Order, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyError, Term,
+    collector::{Collector, Count, SegmentCollector, TopDocs},
+    columnar::Column,
+    error::DataCorruption,
     query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery},
     schema::{Field, IndexRecordOption, TantivyDocument, Value as TantivyValue},
     snippet::SnippetGenerator,
@@ -23,6 +25,131 @@ fn exact(field: Field, value: &str) -> Box<dyn Query> {
     ))
 }
 
+fn metadata(doc: &TantivyDocument, field: Field) -> Result<EntryMetadata> {
+    serde_json::from_str(
+        doc.get_first(field)
+            .and_then(|v| v.as_str())
+            .context("corrupt stored entry metadata")?,
+    )
+    .context("corrupt stored entry metadata")
+}
+
+type Timestamp = (i64, u32);
+
+fn parse_timestamp(value: &str) -> Result<Timestamp, chrono::ParseError> {
+    let date = chrono::DateTime::parse_from_rfc3339(value)?;
+    // Keep the indexed POSIX millisecond projection, including for leap seconds.
+    Ok((
+        date.timestamp_millis(),
+        date.timestamp_subsec_nanos() % 1_000_000,
+    ))
+}
+
+#[derive(Clone)]
+struct FractionalDates {
+    searcher: Searcher,
+    metadata_field: Field,
+    after: Option<Timestamp>,
+    before: Option<Timestamp>,
+}
+
+// Pass only exact date matches to both TopDocs and Count.
+struct DateCollector<C> {
+    inner: C,
+    dates: FractionalDates,
+}
+
+struct DateSegmentCollector<C> {
+    inner: C,
+    dates: FractionalDates,
+    segment: SegmentOrdinal,
+    timestamps: Option<Column<i64>>,
+    error: Option<TantivyError>,
+}
+
+impl<C: Collector> Collector for DateCollector<C> {
+    type Fruit = C::Fruit;
+    type Child = DateSegmentCollector<C::Child>;
+
+    fn check_schema(&self, schema: &tantivy::schema::Schema) -> tantivy::Result<()> {
+        self.inner.check_schema(schema)
+    }
+
+    fn for_segment(
+        &self,
+        segment: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        Ok(DateSegmentCollector {
+            inner: self.inner.for_segment(segment, reader)?,
+            dates: self.dates.clone(),
+            segment,
+            timestamps: reader.fast_fields().column_opt("timestampMs")?,
+            error: None,
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        self.inner.requires_scoring()
+    }
+
+    fn merge_fruits(
+        &self,
+        fruits: Vec<<Self::Child as SegmentCollector>::Fruit>,
+    ) -> tantivy::Result<Self::Fruit> {
+        self.inner
+            .merge_fruits(fruits.into_iter().collect::<tantivy::Result<_>>()?)
+    }
+}
+
+impl<C> DateSegmentCollector<C> {
+    fn accepts(&self, doc: DocId) -> tantivy::Result<bool> {
+        let millis = self
+            .timestamps
+            .as_ref()
+            .and_then(|column| column.first(doc))
+            .ok_or_else(|| DataCorruption::comment_only("date match missing timestampMs"))?;
+        let after = self.dates.after.filter(|&(bound, _)| bound == millis);
+        let before = self.dates.before.filter(|&(bound, _)| bound == millis);
+        if after.is_none() && before.is_none() {
+            return Ok(true);
+        }
+
+        let address = DocAddress::new(self.segment, doc);
+        let stored = self.dates.searcher.doc::<TantivyDocument>(address)?;
+        let entry = metadata(&stored, self.dates.metadata_field)
+            .map_err(|error| DataCorruption::comment_only(format!("{error:#}")))?;
+        let date = entry
+            .timestamp
+            .as_deref()
+            .and_then(|value| parse_timestamp(value).ok())
+            .or_else(|| entry.timestamp_ms.map(|millis| (millis, 0)))
+            .filter(|date| date.0 == millis)
+            .ok_or_else(|| {
+                DataCorruption::comment_only("stored entry timestamp disagrees with timestampMs")
+            })?;
+        Ok(after.is_none_or(|bound| date >= bound) && before.is_none_or(|bound| date < bound))
+    }
+}
+
+impl<C: SegmentCollector> SegmentCollector for DateSegmentCollector<C> {
+    type Fruit = tantivy::Result<C::Fruit>;
+
+    fn collect(&mut self, doc: DocId, score: Score) {
+        if self.error.is_none() {
+            match self.accepts(doc) {
+                Ok(true) => self.inner.collect(doc, score),
+                Ok(false) => (),
+                Err(error) => self.error = Some(error),
+            }
+        }
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        self.error.map_or_else(|| Ok(self.inner.harvest()), Err)
+    }
+}
+
 impl Chronicles {
     fn entry_query(&self, source: &str, entry: &str) -> BooleanQuery {
         BooleanQuery::intersection(vec![
@@ -30,15 +157,6 @@ impl Chronicles {
             exact(self.fields.source_id, source),
             exact(self.fields.entry_id, entry),
         ])
-    }
-
-    fn metadata(&self, doc: &TantivyDocument) -> Result<EntryMetadata> {
-        serde_json::from_str(
-            doc.get_first(self.fields.metadata)
-                .and_then(|v| v.as_str())
-                .context("corrupt stored entry metadata")?,
-        )
-        .context("corrupt stored entry metadata")
     }
 
     fn find_entry(
@@ -78,7 +196,10 @@ impl Chronicles {
         // Computed v1 links live in entry metadata, not in the original JSON's
         // postings. Only inspect entry documents, never read the raw chunks.
         for &(_, address) in candidates.iter().take(MAX_CHILD_SCAN_ENTRIES) {
-            let child = self.metadata(&searcher.doc::<TantivyDocument>(address)?)?;
+            let child = metadata(
+                &searcher.doc::<TantivyDocument>(address)?,
+                self.fields.metadata,
+            )?;
             if child.parent_id.as_deref() == Some(parent_id) {
                 if children.len() == limit {
                     return Ok(json!({"children": children, "childrenTruncated": true}));
@@ -88,7 +209,10 @@ impl Chronicles {
         }
         if scan_truncated && children.len() < limit {
             // Keep ordinary v1 continuations reachable even past the scan cap.
-            let parent = self.metadata(&searcher.doc::<TantivyDocument>(parent_address)?)?;
+            let parent = metadata(
+                &searcher.doc::<TantivyDocument>(parent_address)?,
+                self.fields.metadata,
+            )?;
             let last_scanned_line = candidates[MAX_CHILD_SCAN_ENTRIES - 1].0;
             if let Some(next_line) = parent
                 .line
@@ -105,7 +229,10 @@ impl Chronicles {
                 let matches =
                     searcher.search(&following, &TopDocs::with_limit(1).order_by_score())?;
                 if let Some((_, address)) = matches.first() {
-                    let child = self.metadata(&searcher.doc::<TantivyDocument>(*address)?)?;
+                    let child = metadata(
+                        &searcher.doc::<TantivyDocument>(*address)?,
+                        self.fields.metadata,
+                    )?;
                     if child.parent_id.as_deref() == Some(parent_id) {
                         children.push(child);
                     }
@@ -152,7 +279,9 @@ impl Chronicles {
                 if let Some(field) = self.fields.exact(key) {
                     clauses.push((Occur::Must, exact(field, value)));
                 } else if key == "after" || key == "before" {
-                    let date = chrono::DateTime::parse_from_rfc3339(value).with_context(||format!("INVALID_ARGUMENT: filter {key} must be an ISO 8601 timestamp including timezone"))?.timestamp_millis();
+                    let date = parse_timestamp(value).with_context(|| {
+                        format!("INVALID_ARGUMENT: filter {key} must be an ISO 8601 timestamp including timezone")
+                    })?;
                     if key == "after" {
                         after = Some(date);
                     } else {
@@ -170,31 +299,51 @@ impl Chronicles {
             clauses.push((
                 Occur::Must,
                 Box::new(RangeQuery::new(
-                    after.map_or(Bound::Unbounded, |v| {
-                        Bound::Included(Term::from_field_i64(self.fields.timestamp, v))
+                    after.map_or(Bound::Unbounded, |(millis, _)| {
+                        Bound::Included(Term::from_field_i64(self.fields.timestamp, millis))
                     }),
-                    before.map_or(Bound::Unbounded, |v| {
-                        Bound::Excluded(Term::from_field_i64(self.fields.timestamp, v))
+                    before.map_or(Bound::Unbounded, |(millis, nanos)| {
+                        let term = Term::from_field_i64(self.fields.timestamp, millis);
+                        if nanos == 0 {
+                            Bound::Excluded(term)
+                        } else {
+                            Bound::Included(term)
+                        }
                     }),
                 )),
             ));
         }
         let query = BooleanQuery::new(clauses);
-        let (matches, total) = searcher.search(
-            &query,
-            &(
-                TopDocs::with_limit(limit)
-                    .and_offset(offset)
-                    .order_by_score(),
-                Count,
-            ),
-        )?;
+        let collector = (
+            TopDocs::with_limit(limit)
+                .and_offset(offset)
+                .order_by_score(),
+            Count,
+        );
+        let after = after.filter(|&(_, nanos)| nanos != 0);
+        let before = before.filter(|&(_, nanos)| nanos != 0);
+        let (matches, total) = if after.is_some() || before.is_some() {
+            searcher.search(
+                &query,
+                &DateCollector {
+                    inner: collector,
+                    dates: FractionalDates {
+                        searcher: searcher.clone(),
+                        metadata_field: self.fields.metadata,
+                        after,
+                        before,
+                    },
+                },
+            )?
+        } else {
+            searcher.search(&query, &collector)?
+        };
         let mut snippets = SnippetGenerator::create(&searcher, &query, self.fields.text)?;
         snippets.set_max_num_chars(360);
         let mut hits = Vec::with_capacity(matches.len());
         for (score, address) in matches {
             let doc = searcher.doc::<TantivyDocument>(address)?;
-            let mut hit = serde_json::to_value(self.metadata(&doc)?)?;
+            let mut hit = serde_json::to_value(metadata(&doc, self.fields.metadata)?)?;
             let text = doc
                 .get_first(self.fields.text)
                 .and_then(|v| v.as_str())
@@ -251,7 +400,7 @@ impl Chronicles {
             .find_entry(&searcher, source_id, entry_id)?
             .context("NOT_FOUND: archive entry not found")?;
         let doc = searcher.doc::<TantivyDocument>(address)?;
-        let entry = self.metadata(&doc)?;
+        let entry = metadata(&doc, self.fields.metadata)?;
         let total_raw = entry.raw_bytes as usize;
         if raw_offset > total_raw {
             bail!("INVALID_ARGUMENT: rawOffset exceeds totalRawBytes");
@@ -301,7 +450,7 @@ impl Chronicles {
                 break;
             };
             let doc = searcher.doc::<TantivyDocument>(address)?;
-            let meta = self.metadata(&doc)?;
+            let meta = metadata(&doc, self.fields.metadata)?;
             parent = meta.parent_id.clone();
             ancestors.push(meta);
         }
