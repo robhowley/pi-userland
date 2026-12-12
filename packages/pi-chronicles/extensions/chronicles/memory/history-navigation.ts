@@ -340,24 +340,28 @@ export async function readHistoricalContext(
   }
   // The anchor index is the count of returned ancestors, not the count of requested ancestors.
   const actualAnchorIndex = ancestors.length;
-  const raws = await Promise.all(
-    metas.map(async (meta) => {
-      signal?.throwIfAborted();
-      if (
-        key(meta) === key(initial.entry) &&
-        (args.rawOffset ?? 0) === 0 &&
-        rawLimit <= PREVIEW_BYTES
-      )
-        return initial;
-      return record(
+  // A full window can exceed the shared reader's queue if previews start together.
+  const raws: ReadRecord[] = [];
+  for (const meta of metas) {
+    signal?.throwIfAborted();
+    if (
+      key(meta) === key(initial.entry) &&
+      (args.rawOffset ?? 0) === 0 &&
+      rawLimit <= PREVIEW_BYTES
+    ) {
+      raws.push(initial);
+      continue;
+    }
+    raws.push(
+      record(
         await request(
           'read',
           { sourceId: meta.sourceId, entryId: meta.entryId, rawOffset: 0, rawLimit: PREVIEW_BYTES },
           signal,
         ),
-      );
-    }),
-  );
+      ),
+    );
+  }
   const entries: ContextEntry[] = [];
   for (let i = 0; i < metas.length; i++) {
     signal?.throwIfAborted();
