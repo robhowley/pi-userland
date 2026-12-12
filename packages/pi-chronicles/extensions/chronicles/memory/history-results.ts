@@ -347,6 +347,10 @@ export async function findHistorySessions(
   };
 }
 
+function showsHistoryMatch(link: LinkedSession): boolean {
+  return Boolean(link.matchedQuery && link.matchingEntries && link.references.length);
+}
+
 /** Fit the joined response in bytes, then advance only past groups still visible
  * independently or as expanded query matches under a retained knowledge hit.
  * May trim the input's knowledge hits and matching entry arrays in place.
@@ -376,11 +380,7 @@ export function fitSearchResponse(
   while (true) {
     const links = knowledge.flatMap((hit) => hit.linkedHistory ?? []);
     if (history && scanned) {
-      const shown = new Set(
-        links
-          .filter((link) => link.matchedQuery && link.matchingEntries && link.references.length)
-          .map((link) => link.sourceId),
-      );
+      const shown = new Set(links.filter(showsHistoryMatch).map((link) => link.sourceId));
       history.sessions = scanned.sessions
         .filter((group) => !shown.has(group.sourceId))
         .slice(0, independentLimit)
@@ -402,7 +402,9 @@ export function fitSearchResponse(
       else history.nextOffset = next;
     }
     const output = JSON.stringify(data);
-    if (Buffer.byteLength(output, 'utf8') <= maxBytes) return { data, output };
+    const outputBytes = Buffer.byteLength(output, 'utf8');
+    if (outputBytes <= maxBytes) return { data, output };
+    const truncationSaved = data.truncated ? 0 : 1; // false -> true
     data.truncated = true;
 
     const extra = [...(history?.sessions ?? []), ...links].find(
@@ -417,9 +419,20 @@ export function fitSearchResponse(
     } else if (history && history.sessions.length > 1) {
       independentLimit = history.sessions.length - 1;
     } else if (knowledge.length) {
-      const last = knowledge[knowledge.length - 1]!;
-      if (last.linkedHistory?.length) last.linkedHistory.pop();
-      else knowledge.pop();
+      const tail = knowledge[knowledge.length - 1]!.linkedHistory;
+      if (tail?.length) {
+        let keep = tail.length;
+        let bytes = outputBytes - truncationSaved;
+        do {
+          const link = tail[keep - 1]!;
+          // Removing an expanded match can change independent history and its cursor.
+          if (history && showsHistoryMatch(link)) break;
+          keep--;
+          bytes -= Buffer.byteLength(JSON.stringify(link), 'utf8') + (keep > 0 ? 1 : 0);
+        } while (keep > 0 && bytes > maxBytes);
+        // Always make the first removal, even when it needs a fresh history pass.
+        tail.length = Math.min(keep, tail.length - 1);
+      } else knowledge.pop();
     } else if (history?.sessions.length && !compact) {
       // Keep the first group to guarantee forward progress, even when its
       // excerpt and optional metadata must be omitted.

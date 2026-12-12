@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   attachLinkedHistory,
   findHistorySessions,
@@ -77,6 +77,124 @@ function knowledge(sourceId: string, count: number, snippet = ''): KnowledgeResu
     }),
   };
 }
+
+function citationHit(path: string, sourceIds: string[]): KnowledgeResultHit {
+  return {
+    source: 'knowledge',
+    bundle: 'project',
+    path,
+    historyCitations: sourceIds.map((sourceId) => ({
+      sourceId,
+      entryId: 'one',
+      resource: historyResource(sourceId, 'one'),
+      title: '史📖"\\\n'.repeat(48),
+    })),
+  };
+}
+
+function measureFit(...args: Parameters<typeof fitSearchResponse>) {
+  const stringify = vi.spyOn(JSON, 'stringify');
+  try {
+    const result = fitSearchResponse(...args);
+    return {
+      ...result,
+      full: stringify.mock.calls.filter(([value]) => Object.hasOwn(value, 'truncated')).length,
+      fragments: stringify.mock.calls.filter(([value]) => Object.hasOwn(value, 'references'))
+        .length,
+    };
+  } finally {
+    stringify.mockRestore();
+  }
+}
+
+describe('linked history response fitting', () => {
+  it('keeps the first fitting dense candidate without serializing a full result per link', async () => {
+    const hits = Array.from({ length: 20 }, (_, i) =>
+      citationHit(
+        `note-${i}.md`,
+        Array.from({ length: 64 }, (_, j) => `source-${i}-${j}`),
+      ),
+    );
+    const joined = await attachLinkedHistory(hits, [], 20);
+    const payload = { query: 'test', knowledge: { hits: joined.knowledge } };
+    const first = hits[0]!;
+    // Even the first hit alone exceeds the cap. The original trim order must
+    // drop all later hits before taking any links off that hit.
+    const candidate = (count: number) =>
+      JSON.stringify({
+        ...payload,
+        knowledge: { hits: [{ ...first, linkedHistory: first.linkedHistory!.slice(0, count) }] },
+        truncated: true,
+      });
+    expect(Buffer.byteLength(candidate(64), 'utf8')).toBeGreaterThan(CAP);
+    let keep = 63;
+    while (keep > 0 && Buffer.byteLength(candidate(keep), 'utf8') > CAP) keep--;
+    expect(keep).toBeGreaterThan(0);
+    const expected = candidate(keep);
+
+    const fitted = measureFit(payload, undefined, 20, CAP);
+    expect(fitted.output).toBe(expected);
+    expect(fitted.data.knowledge?.hits[0]?.linkedHistory).toHaveLength(keep);
+    expect(fitted.full).toBeLessThanOrEqual(2 * 20);
+    expect(fitted.fragments).toBe(20 * 64 - keep);
+  });
+
+  it('uses exact UTF-8 JSON bytes at the fit threshold without sizing fragments for an initial fit', async () => {
+    const hit = citationHit('unicode.md', ['a', 'b', 'c']);
+    await attachLinkedHistory([hit], [], 1);
+    const candidate = (count: number, truncated = true) => ({
+      knowledge: { hits: [{ ...hit, linkedHistory: hit.linkedHistory!.slice(0, count) }] },
+      truncated,
+    });
+    const initialBytes = Buffer.byteLength(JSON.stringify(candidate(3, false)), 'utf8');
+    const removeOneBytes = Buffer.byteLength(JSON.stringify(candidate(2)), 'utf8');
+    for (const [maxBytes, keep] of [
+      [initialBytes, 3],
+      [initialBytes - 1, 2], // The flag change alone fits, but removal still comes first.
+      [removeOneBytes, 2], // The flag and removed comma both count at equality.
+      [removeOneBytes - 1, 1],
+      [Buffer.byteLength(JSON.stringify(candidate(0)), 'utf8'), 0],
+    ] as const) {
+      const expected = candidate(keep, keep !== 3);
+      const fitted = measureFit({ knowledge: candidate(3).knowledge }, undefined, 1, maxBytes);
+      expect(fitted.output).toBe(JSON.stringify(expected));
+      expect(fitted.full).toBe(keep === 3 ? 1 : 2);
+      expect(fitted.fragments).toBe(3 - keep);
+    }
+  });
+
+  it.each([true, false])(
+    'recomputes visibility and the resume rank when the expanded link is removed (retained: %s)',
+    async (retained) => {
+      const fetch = paged(['a', 'b', 'c'].map((id) => record(id)));
+      const hit = citationHit('mixed.md', ['kept', 'a', 'suffix-1', 'suffix-2']);
+      const scanned = await findHistorySessions(fetch, 1, 0, linkedSourceIds([hit]));
+      await attachLinkedHistory([hit], scanned.sessions, 1);
+      const payload = (keep: number) => ({
+        query: 'test',
+        knowledge: { hits: [{ ...hit, linkedHistory: hit.linkedHistory!.slice(0, keep) }] },
+      });
+      const candidate = (keep: number) =>
+        JSON.stringify({
+          ...fitSearchResponse(payload(keep), scanned, 1, Infinity).data,
+          truncated: true,
+        });
+      const expected = candidate(retained ? 2 : 1);
+      const maxBytes = Buffer.byteLength(expected, 'utf8');
+      expect(Buffer.byteLength(candidate(retained ? 3 : 2), 'utf8')).toBeGreaterThan(maxBytes);
+      const fitted = measureFit(payload(4), scanned, 1, maxBytes);
+      expect(fitted.output).toBe(expected);
+      expect(fitted.full).toBe(retained ? 2 : 3);
+      expect(fitted.data.history?.sessions.map((group) => group.sourceId)).toEqual([
+        retained ? 'b' : 'a',
+      ]);
+      const nextOffset = fitted.data.history?.nextOffset;
+      expect(nextOffset).toBe(retained ? 2 : 1);
+      const next = (await search(fetch, 1, nextOffset)).data.history;
+      expect(next?.sessions.map((group) => group.sourceId)).toEqual([retained ? 'c' : 'b']);
+    },
+  );
+});
 
 describe('ranked history search and presentation seam', () => {
   it('continues at the first omitted distinct group even when the native batch exhausted all hits', async () => {
