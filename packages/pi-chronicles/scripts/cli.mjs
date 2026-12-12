@@ -2,7 +2,7 @@
 import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { finished } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { DaemonClient } from '../dist/extensions/chronicles/daemon-client.js';
@@ -60,17 +60,25 @@ try {
       try {
         const request = JSON.parse(line);
         id = request.id ?? null;
-        if (typeof request.op !== 'string') throw new Error('Request must have op.');
+        const { op } = request;
+        if (typeof op !== 'string') throw new Error('Request must have op.');
+        const requestArgs = Object.fromEntries(
+          Object.entries(request).filter(([key]) => !['id', 'op'].includes(key)),
+        );
+        let pathField;
+        if (op === 'sync') pathField = 'paths';
+        else if (op === 'scan' || op === 'scan_history') pathField = 'roots';
+        if (pathField && Array.isArray(requestArgs[pathField])) {
+          const cwd = process.cwd();
+          // Keep symlink/.. traversal for the filesystem, not path.join or path.resolve.
+          requestArgs[pathField] = requestArgs[pathField].map((path) =>
+            typeof path === 'string' && path !== '' && !isAbsolute(path) ? `${cwd}/${path}` : path,
+          );
+        }
         response = {
           id,
           ok: true,
-          result: await client.request(
-            request.op,
-            Object.fromEntries(
-              Object.entries(request).filter(([key]) => !['id', 'op'].includes(key)),
-            ),
-            outputClosed.signal,
-          ),
+          result: await client.request(op, requestArgs, outputClosed.signal),
         };
       } catch (error) {
         response = {

@@ -3,11 +3,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { createConnection } from 'node:net';
-import { basename, dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { expandPath, type RpcClient } from './native.js';
+import type { RpcClient } from './native.js';
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const STARTUP_TIMEOUT_MS = 12_000;
@@ -15,7 +16,12 @@ const TRANSIENT = new Set(['ENOENT', 'ECONNREFUSED', 'EAGAIN', 'EPIPE', 'ECONNRE
 
 /** Resolve aliases even before the daemon has created the index directory. */
 export function normalizeIndexDir(indexDir: string): string {
-  let directory = expandPath(indexDir);
+  // Keep path components intact until the filesystem follows any symlinks.
+  let directory = indexDir;
+  if (indexDir === '~' || indexDir.startsWith('~/')) {
+    directory = `${homedir() || '.'}${indexDir.slice(1)}`;
+  }
+  if (!isAbsolute(directory)) directory = `${process.cwd()}/${directory}`;
   const missing: string[] = [];
   for (;;) {
     try {

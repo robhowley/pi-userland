@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createConnection, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -149,6 +149,157 @@ const timer = setInterval(() => {
       for (const socket of sockets) socket.destroy();
       if (fixture.listening) await new Promise((done) => fixture.close(done));
       await rm(temp, { recursive: true, force: true });
+    }
+  });
+}
+
+function fixtureCli(home, indexDir) {
+  return (cwd, args, requests = []) => {
+    const child = spawnSync(process.execPath, [cliScript, ...args, '--index-dir', indexDir], {
+      cwd,
+      env: {
+        ...process.env,
+        HOME: home,
+        TMPDIR: home,
+        PI_CODING_AGENT_DIR: home,
+        PI_CHRONICLES_BIN: binary,
+      },
+      encoding: 'utf8',
+      timeout: 20_000,
+      input: requests.map((request, id) => `${JSON.stringify({ id, ...request })}\n`).join(''),
+    });
+    assert.equal(child.status, 0, child.stderr || String(child.error));
+    return child.stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  };
+}
+
+for (const [op, field] of [
+  ['sync', 'paths'],
+  ['scan', 'roots'],
+  ['scan_history', 'roots'],
+]) {
+  test(`CLI ${op} archives caller-relative and absolute paths`, nativeTest, async () => {
+    const temp = await realpath(await mkdtemp(join(tmpdir(), 'chr-')));
+    const starter = join(temp, 'starter');
+    const caller = join(temp, 'caller');
+    const cli = fixtureCli(temp, join(temp, 'index'));
+    const requestPath = (name) => (op === 'sync' ? `${name}.jsonl` : name);
+    const source = (cwd, name) =>
+      join(cwd, 'physical', op === 'sync' ? requestPath(name) : `${name}/session.jsonl`);
+    const writeSession = async (cwd, name, marker) => {
+      const file = source(cwd, name);
+      await mkdir(dirname(file), { recursive: true });
+      const records = [
+        { type: 'session', id: marker, cwd, version: 3, timestamp: '2026-12-09T00:00:00Z' },
+        {
+          type: 'message',
+          id: 'm1',
+          parentId: null,
+          timestamp: '2026-12-09T00:00:01Z',
+          message: { role: 'user', content: marker },
+        },
+      ];
+      await writeFile(file, records.map((record) => `${JSON.stringify(record)}\n`).join(''));
+    };
+    try {
+      for (const cwd of [starter, caller]) {
+        const subdir = join(cwd, 'physical', 'sub');
+        await mkdir(subdir, { recursive: true });
+        await symlink(subdir, join(cwd, 'link'));
+      }
+      await writeSession(starter, 'relative', 'starterlantern');
+      await writeSession(caller, 'relative', 'callerlantern');
+      await writeSession(caller, 'absolute', 'absolutelantern');
+      const [owner] = cli(starter, ['daemon', 'start']);
+      assert.equal(cli(caller, ['daemon', 'status'])[0].pid, owner.pid);
+      const ingest = {
+        op,
+        ...(op === 'scan_history' && {
+          historyPolicy: { agentDir: temp, cwd: caller, projectTrusted: true },
+        }),
+      };
+      const inputs = [
+        `link/../${requestPath('relative')}`,
+        `${caller}/link/../${requestPath('absolute')}`,
+      ];
+      const searches = ['callerlantern', 'absolutelantern', 'starterlantern'].map((query) => ({
+        op: 'search',
+        query,
+        filters: { role: 'user' },
+      }));
+      const [indexed, ...hits] = cli(caller, [], [{ ...ingest, [field]: inputs }, ...searches]);
+      assert.equal(indexed.ok, true, JSON.stringify(indexed.error));
+      assert.equal(indexed.result.added, 4, JSON.stringify(indexed.result));
+      assert.deepEqual(
+        hits.map(({ result }) => result.hits.map(({ sourcePath }) => sourcePath)),
+        [[source(caller, 'relative')], [source(caller, 'absolute')], []],
+      );
+
+      const edgeInputs = ['link', [42], ['']].map((input) => ({ ...ingest, [field]: input }));
+      const [notArray, notString, empty] = cli(caller, [], edgeInputs);
+      for (const response of [notArray, notString]) {
+        assert.equal(response.ok, false);
+        assert.match(response.error.message, new RegExp(`${field}.*string`));
+      }
+      assert.equal(empty.ok, true, JSON.stringify(empty.error));
+      assert.deepEqual(
+        op === 'sync'
+          ? empty.result.sources.map(({ sourcePath }) => sourcePath)
+          : empty.result.missingRoots,
+        [''],
+      );
+    } finally {
+      try {
+        cli(temp, ['daemon', 'stop']);
+      } finally {
+        await rm(temp, { recursive: true, force: true });
+      }
+    }
+  });
+}
+
+for (const [state, suffix] of [
+  ['existing', 'index'],
+  ['not yet created', 'new/leaf'],
+]) {
+  test(`daemon index aliases follow symlink parents (${state})`, nativeTest, async () => {
+    const temp = await realpath(await mkdtemp(join(tmpdir(), 'chr-')));
+    const home = join(temp, 'home');
+    const subdir = join(temp, 'physical', 'sub');
+    const physical = join(dirname(subdir), suffix);
+    const decoy = join(home, suffix);
+    const aliasCli = fixtureCli(home, `~/link/../${suffix}`);
+    const relativeCli = fixtureCli(home, `home/link/../${suffix}`);
+    const physicalCli = fixtureCli(home, physical);
+    try {
+      await mkdir(home);
+      await mkdir(subdir, { recursive: true });
+      await symlink(subdir, join(home, 'link'));
+      if (state === 'existing') {
+        await mkdir(physical);
+        await mkdir(decoy);
+      } else {
+        assert.equal(existsSync(dirname(physical)), false);
+      }
+
+      const [owner] = aliasCli(temp, ['daemon', 'start']);
+      assert.equal(relativeCli(temp, ['daemon', 'status'])[0].pid, owner.pid);
+      const [status] = relativeCli(temp, [], [{ op: 'status' }]);
+      assert.equal(status.ok, true, JSON.stringify(status.error));
+      assert.equal(status.result.indexDir, physical);
+      assert.equal(existsSync(join(decoy, '.daemon-owner.sqlite')), false);
+      assert.equal(physicalCli(temp, ['daemon', 'status'])[0].pid, owner.pid);
+      assert.deepEqual(relativeCli(temp, ['daemon', 'stop'])[0], { stopped: true, pid: owner.pid });
+      assert.deepEqual(physicalCli(temp, ['daemon', 'status'])[0], { running: false });
+    } finally {
+      try {
+        aliasCli(temp, ['daemon', 'stop']);
+      } finally {
+        await rm(temp, { recursive: true, force: true });
+      }
     }
   });
 }
