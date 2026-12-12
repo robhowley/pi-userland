@@ -17,6 +17,8 @@ use walkdir::WalkDir;
 
 const SAMPLE_BYTES: u64 = 4096;
 const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
+const RECORD_TOO_LARGE: &str =
+    "RECORD_TOO_LARGE: a session record exceeds 256 MiB; source checkpoint was not advanced";
 const REWRITE_SETTLE_MS: u64 = 1000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -141,9 +143,7 @@ fn read_record(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usize> {
             .position(|b| *b == b'\n')
             .map_or(available.len(), |n| n + 1);
         if line.len().saturating_add(n) > MAX_RECORD_BYTES {
-            bail!(
-                "RECORD_TOO_LARGE: a session record exceeds 256 MiB; source checkpoint was not advanced"
-            );
+            bail!(RECORD_TOO_LARGE);
         }
         let complete = available[n - 1] == b'\n';
         line.extend_from_slice(&available[..n]);
@@ -186,6 +186,21 @@ fn prefix_matches(file: &mut File, stamp: &Stamp, old: &Checkpoint, force: bool)
         return Ok(complete_digest(file, old.offset)? == old.digest);
     }
     Ok(true)
+}
+
+/// Find the append boundary in this snapshot, not in any later growth.
+fn append_end(file: &mut File, start: u64, mut end: u64) -> std::io::Result<u64> {
+    let mut buf = [0; 64 * 1024];
+    while end > start {
+        let n = (end - start).min(buf.len() as u64) as usize;
+        end -= n as u64;
+        file.seek(SeekFrom::Start(end))?;
+        file.read_exact(&mut buf[..n])?;
+        if let Some(lf) = buf[..n].iter().rposition(|&byte| byte == b'\n') {
+            return Ok(end + lf as u64 + 1);
+        }
+    }
+    Ok(start)
 }
 
 fn header_from(value: &Value) -> Option<Header> {
@@ -711,16 +726,30 @@ impl Chronicles {
         } else {
             0
         };
+        let changed_during_snapshot = || json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during snapshot","added":0});
+        let end = if append {
+            match append_end(&mut source, start, stamp.len) {
+                Ok(end) => end,
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(changed_during_snapshot());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            stamp.len
+        };
         let mut spool = tempfile::tempfile_in(&self.dir)?;
         source.seek(SeekFrom::Start(start))?;
-        let copied = std::io::copy(&mut (&mut source).take(stamp.len - start), &mut spool)?;
-        if copied != stamp.len - start
+        let copied = std::io::copy(&mut (&mut source).take(end - start), &mut spool)?;
+        if copied != end - start
             || stamp != Stamp::of(&canonical)?
             || stamp != Stamp::from_meta(&source.metadata()?)
         {
-            return Ok(
-                json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during snapshot","added":0}),
-            );
+            return Ok(changed_during_snapshot());
+        }
+        // The skipped tail still counts for the per-record limit and the durable stamp.
+        if append && stamp.len - end > MAX_RECORD_BYTES as u64 {
+            bail!(RECORD_TOO_LARGE);
         }
         spool.seek(SeekFrom::Start(0))?;
         let mut cp = if append {
@@ -892,5 +921,71 @@ impl Chronicles {
         Ok(
             json!({"sourcePath":source_path,"sourceId":source_id,"status":"indexed","added":added,"entries":cp.entries,"offset":cp.offset,"pendingBytes":stamp.len.saturating_sub(cp.offset),"rewritten":rewrite,"malformed":malformed,"diagnostics":diagnostics}),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn append_boundary_is_the_exact_copy_length_within_the_snapshot() {
+        let mut source = tempfile::tempfile().unwrap();
+        let old = b"already archived\n";
+        let complete = b"{malformed \xff}\r\n";
+        let partial = vec![b'x'; 150_000];
+        source.write_all(old).unwrap();
+        let start = old.len() as u64;
+        source.write_all(&partial).unwrap();
+        let len = source.stream_position().unwrap();
+        source.write_all(b"\n").unwrap();
+        assert_eq!(append_end(&mut source, start, len).unwrap() - start, 0);
+
+        source.seek(SeekFrom::Start(start)).unwrap();
+        source.write_all(complete).unwrap();
+        source.write_all(&partial).unwrap();
+        let len = source.stream_position().unwrap();
+        assert_eq!(
+            append_end(&mut source, start, len).unwrap() - start,
+            complete.len() as u64
+        );
+        source.set_len(len - 1).unwrap();
+        assert_eq!(
+            append_end(&mut source, start, len).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn partial_append_changes_only_the_persisted_stamp() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let index = temp.path().join("index");
+        let mut file = File::create(&path).unwrap();
+        writeln!(
+            file,
+            r#"{{"type":"session","id":"synthetic","cwd":"/synthetic/project"}}"#
+        )
+        .unwrap();
+        let sync = json!({"op":"sync","paths":[path]});
+        let mut engine = Chronicles::open(&index).unwrap();
+        let first = engine.handle(sync.clone()).unwrap();
+        let source = first["sources"][0]["sourceId"].as_str().unwrap();
+        let mut before = engine.checkpoint(source).unwrap().unwrap();
+        file.write_all(b"partial").unwrap();
+        let partial = engine.handle(sync).unwrap();
+        assert_eq!(partial["sources"][0]["added"], 0);
+        drop(engine);
+
+        let engine = Chronicles::open(&index).unwrap();
+        let after = engine.checkpoint(source).unwrap().unwrap();
+        assert_ne!(before.stamp, after.stamp);
+        assert_eq!(after.stamp, Stamp::of(&path).unwrap());
+        before.stamp = after.stamp.clone();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
     }
 }

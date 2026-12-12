@@ -181,22 +181,67 @@ class NativeE2E(unittest.TestCase):
                 self.assertEqual(self.read_all(hit), expected[hit["line"] - 1])
 
     def test_incremental_append_partial_utf8_restart_and_idempotency(self):
-        path = self.make_log(records=[header(), user("one", "zzfirstentry")])
-        self.client.call("sync", paths=[str(path)])
-        payload = encoded(user("two", "zzsecondentry 東京 🦀", "one"))
-        with path.open("ab") as stream:
-            stream.write(payload[:-4])
-        self.client.call("sync", paths=[str(path)])
-        self.assertEqual(self.search("zzsecondentry")["total"], 0)
+        project = self.base / "project"
+        project.mkdir()
+        agent = self.base / "agent"
+        agent.mkdir()
+        path = self.make_log(records=[dict(header(), cwd=str(project)), user("one", "zzfirstentry")])
+        policy = {"agentDir": str(agent), "cwd": str(project), "projectTrusted": True}
+
+        def sync():
+            return self.client.call("sync", paths=[str(path)], historyPolicy=policy)["sources"][0]
+
+        committed = sync()["offset"]
+        stamp = self.client.call("status")["opstamp"]
+        payload = encoded(user("two", "zzsecondentry " + "東京 🦀" * 20_000, "one"))[:-1] + b"\r\n"
+        at = 0
+        for end in (payload.index("東".encode()) + 1, len(payload) // 2, len(payload) - 1):
+            with path.open("ab") as stream:
+                stream.write(payload[at:end])
+            at = end
+            partial = sync()
+            self.assertEqual((partial["status"], partial["added"], partial["offset"], partial["pendingBytes"]),
+                             ("indexed", 0, committed, end))
+            stamp += 3  # One delete/add checkpoint transaction, no entry documents.
+            self.assertEqual(self.client.call("status")["opstamp"], stamp)
+            self.assertEqual(self.search("zzsecondentry")["total"], 0)
         self.client.close()
         self.client = self.open_client()
+        unchanged = sync()
+        self.assertEqual((unchanged["status"], unchanged["offset"], unchanged["pendingBytes"]),
+                         ("unchanged", committed, at))
+        self.assertEqual(self.client.call("status")["opstamp"], stamp)
         with path.open("ab") as stream:
-            stream.write(payload[-4:])
-        for _ in range(3):
-            self.client.call("sync", paths=[str(path)])
-        self.assertEqual(self.client.call("status")["entryCount"], 3)
+            stream.write(b"\n")
+        completed = sync()
+        self.assertEqual((completed["status"], completed["added"], completed["offset"], completed["pendingBytes"]),
+                         ("indexed", 1, committed + len(payload), 0))
+        finished = self.client.call("status")
+        self.assertEqual(finished["entryCount"], 3)
+        self.assertGreater(finished["opstamp"], stamp)
+        self.assertEqual(sync()["status"], "unchanged")
+        self.assertEqual(self.client.call("status")["opstamp"], finished["opstamp"])
         hit = self.search("zzsecondentry")["hits"][0]
-        self.assertEqual(self.read_all(hit, 7), payload[:-1].decode())
+        self.assertEqual((hit["byteOffset"], hit["byteLength"]), (committed, len(payload)))
+        self.assertEqual(self.read_all(hit, 65521), payload[:-1].decode())
+
+    def test_oversized_partial_append_does_not_advance_the_checkpoint(self):
+        path = self.make_log()
+        initial = self.client.call("sync", paths=[str(path)])["sources"][0]
+        ceiling = 256 * 1024 * 1024
+        with path.open("ab") as stream:
+            stream.truncate(initial["offset"] + ceiling)
+        partial = self.client.call("sync", paths=[str(path)])["sources"][0]
+        self.assertEqual((partial["status"], partial["offset"], partial["pendingBytes"]),
+                         ("indexed", initial["offset"], ceiling))
+        before = self.client.call("status")
+        with path.open("ab") as stream:
+            stream.write(b"x")
+        report = self.client.call("sync", paths=[str(path)])["sources"][0]
+        self.assertEqual(report["status"], "error")
+        self.assertIn("RECORD_TOO_LARGE", report["error"])
+        after = self.client.call("status")
+        self.assertEqual((after["opstamp"], after["entryCount"]), (before["opstamp"], 1))
 
     def test_parallel_writers_and_already_open_readers(self):
         path = self.make_log(records=[header(), user("one", "zzparallelfirst")])
