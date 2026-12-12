@@ -571,6 +571,9 @@ impl Chronicles {
         let size_bytes: u64 = walkdir::WalkDir::new(&self.dir)
             .follow_links(false)
             .into_iter()
+            .filter_entry(|entry| {
+                !(entry.depth() == 1 && entry.file_type().is_dir() && entry.file_name() == "okf")
+            })
             .filter_map(|v| v.ok())
             .filter(|v| v.file_type().is_file())
             .filter_map(|v| v.metadata().ok())
