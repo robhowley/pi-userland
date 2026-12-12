@@ -1,4 +1,4 @@
-import { watch, type FSWatcher } from 'node:fs';
+import { realpathSync, watch, type FSWatcher } from 'node:fs';
 import { dirname, basename, delimiter, join } from 'node:path';
 import { homedir } from 'node:os';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
@@ -44,7 +44,25 @@ interface ScanReport {
   added?: number;
   excluded?: number;
 }
+interface LiveReport {
+  path: string;
+  source: SourceReport | undefined;
+  added: number;
+  issue: string | undefined;
+}
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+function firstSourceError(scan?: ScanReport): SourceReport | undefined {
+  return scan?.sources?.find((source) => source.status === 'error');
+}
+
+function currentSyncIssue(source?: SourceReport): string | undefined {
+  if (source?.status === 'error')
+    return `Cannot index ${source.sourcePath ?? 'current session'}: ${source.error ?? 'native sync failed'}`;
+  if (source?.status === 'unchanged' || source?.status === 'indexed')
+    return source.pendingBytes ? 'Current session has an incomplete trailing record.' : undefined;
+  return `Current session sync incomplete: ${source?.status ?? 'unknown status'}${source?.reason ? ` (${source.reason})` : ''}.`;
+}
 
 /** Observes persisted files, never copies pre-persistence extension events. */
 export class ChroniclesRuntime {
@@ -55,7 +73,8 @@ export class ChroniclesRuntime {
   private debounce: ReturnType<typeof setTimeout> | undefined;
   private poll: ReturnType<typeof setInterval> | undefined;
   private scanTimer: ReturnType<typeof setInterval> | undefined;
-  private syncing: Promise<void> | undefined;
+  private syncing: Promise<LiveReport | undefined> | undefined;
+  private manualSyncs = 0;
   private scanning: Promise<ScanReport> | undefined;
   private scanningForced = false;
   private dirty = false;
@@ -64,7 +83,7 @@ export class ChroniclesRuntime {
   private closed = false;
   private stopPromise: Promise<void> | undefined;
   private file: string | undefined;
-  private syncIssue: string | undefined;
+  private lastSync: { issue: string | undefined } | undefined;
   private scanIssue: string | undefined;
 
   constructor(options: RuntimeOptions) {
@@ -141,46 +160,61 @@ export class ChroniclesRuntime {
     this.debounce.unref();
   }
 
-  private async syncCurrent(signal?: AbortSignal): Promise<void> {
+  private async syncCurrent(signal?: AbortSignal, force = false): Promise<LiveReport | undefined> {
+    if (force && this.stopping) throw new Error('Chronicles session has shut down.');
     if (this.debounce) clearTimeout(this.debounce);
     this.debounce = undefined;
     if (!this.file) return;
     const generation = this.capture.signal;
     // Check even when a writer is busy: revoke queued work on an idle poll, not just on Pi events.
     const policy = this.policy();
+    if (force && this.syncing) {
+      await this.syncing.catch((error: unknown) => {
+        if (generation.aborted) throw error;
+      });
+      generation.throwIfAborted();
+      return this.syncCurrent(signal, true);
+    }
     this.dirty = true;
     if (this.syncing) return this.syncing;
-    const work = async () => {
+    const work = async (): Promise<LiveReport | undefined> => {
       let historyPolicy = policy;
       while (this.dirty && !generation.aborted && this.file) {
         this.dirty = false;
+        const path = this.file;
         const result = (await this.request(
           'sync',
-          { paths: [this.file], ...(historyPolicy ? { historyPolicy } : {}) },
+          {
+            paths: [path],
+            ...(force ? { force } : {}),
+            ...(historyPolicy ? { historyPolicy } : {}),
+          },
           signal ? AbortSignal.any([signal, generation]) : generation,
-        )) as { sources?: SourceReport[] };
+        )) as { sources?: SourceReport[]; added?: number };
         if (generation.aborted) return;
         const source = result.sources?.[0];
-        if (source?.status === 'error')
-          throw new Error(
-            `Cannot index ${source.sourcePath ?? 'current session'}: ${source.error ?? 'native sync failed'}`,
-          );
-        this.syncIssue =
-          source?.status === 'unchanged' || source?.status === 'indexed'
-            ? source.pendingBytes
-              ? 'Current session has an incomplete trailing record.'
-              : undefined
-            : `Current session sync incomplete: ${source?.status ?? 'unknown status'}${source?.reason ? ` (${source.reason})` : ''}.`;
+        const issue = currentSyncIssue(source);
+        if (!force && source?.status === 'error') throw new Error(issue);
+        const live = { path, source, added: result.added ?? 0, issue };
+        this.lastSync = live;
+        if (force) return live;
         if (this.dirty) historyPolicy = this.policy();
       }
+      return undefined;
     };
     this.syncing = work()
       .catch((error: unknown) => {
-        if (!generation.aborted) this.issue('sync', message(error));
-        throw error;
+        const text = force
+          ? `Current session sync unconfirmed; changes may have committed: ${message(error)}`
+          : message(error);
+        if (!generation.aborted) this.issue('sync', text);
+        throw force && !generation.aborted ? new Error(text, { cause: error }) : error;
       })
       .finally(() => {
-        if (!generation.aborted) this.syncing = undefined;
+        if (!generation.aborted) {
+          this.syncing = undefined;
+          if (force && this.dirty) this.schedule();
+        }
       });
     return this.syncing;
   }
@@ -211,14 +245,68 @@ export class ChroniclesRuntime {
       } catch (error) {
         signal?.throwIfAborted();
         if (generation.aborted) throw error;
-        if (!this.syncIssue) issues.push(`Current session sync failed: ${message(error)}`);
+        if (!this.lastSync?.issue) issues.push(`Current session sync failed: ${message(error)}`);
       } finally {
         clearTimeout(timer);
       }
     } else await this.syncCurrent(signal);
-    if (this.syncIssue) issues.push(this.syncIssue);
+    if (this.lastSync?.issue) issues.push(this.lastSync.issue);
     if (mode === 'search' && this.scanIssue) issues.push(this.scanIssue);
     return issues;
+  }
+
+  async syncHistory() {
+    const generation = this.capture.signal;
+    // The command reports one outcome, including failures while it joins older work.
+    this.manualSyncs++;
+    try {
+      const live = await this.syncCurrent(undefined, true);
+      generation.throwIfAborted();
+      let scan: ScanReport | undefined;
+      let scanIssue: string | undefined;
+      try {
+        scan = await this.scan(true);
+        scanIssue = this.scanIssue;
+      } catch (error) {
+        if (generation.aborted || this.stopping) throw error;
+        scanIssue = `Bulk scan unconfirmed; changes may have committed: ${message(error)}`;
+      }
+      generation.throwIfAborted();
+      let current = live?.source;
+      let liveIssue = live?.issue;
+      if (live && scan?.sources?.length) {
+        let path = live.source?.sourcePath ?? live.path;
+        try {
+          // A file missing during live sync may exist by now. Bulk reports canonical paths.
+          path = realpathSync.native(live.path);
+        } catch {
+          // Keep the last observed path if the source is no longer available.
+        }
+        const later = scan.sources.find(
+          (source) => source.sourcePath === path && source.status !== 'excluded',
+        );
+        if (later) {
+          current = later;
+          liveIssue = currentSyncIssue(later);
+          if (this.lastSync === live) this.lastSync = { issue: liveIssue };
+        }
+      }
+      const firstError = firstSourceError(scan);
+      if (liveIssue && current?.status === 'error') {
+        // The scan summary already prints this exact reported source error.
+        if (current === firstError && current.error) liveIssue = undefined;
+        else if (!firstError && !scan?.errors)
+          liveIssue += '\nCheck source access and run /chronicles sync again.';
+      }
+      return {
+        scanned: scan?.scanned,
+        excluded: scan?.excluded,
+        added: (live?.added ?? 0) + (scan?.added ?? 0),
+        issues: [liveIssue, scanIssue].filter((issue) => issue !== undefined),
+      };
+    } finally {
+      this.manualSyncs--;
+    }
   }
 
   scan(force = false): Promise<ScanReport> {
@@ -254,19 +342,24 @@ export class ChroniclesRuntime {
       .then((result) => {
         generation.throwIfAborted();
         const scan = result as ScanReport;
-        const failed = scan.sources?.find((source) => source.status === 'error');
-        if (failed || scan.errors)
-          throw new Error(
-            `Chronicles scan encountered ${scan.errors ?? 1} source errors${failed?.sourcePath ? `; first: ${failed.sourcePath}` : ''}${failed?.error ? ` (${failed.error.slice(0, 512)})` : ''}. Run /chronicles sync after fixing source access.`,
-          );
+        const failed = firstSourceError(scan);
+        const sourceErrors =
+          failed || scan.errors
+            ? `Chronicles scan encountered ${scan.errors || 1} source errors${failed?.sourcePath ? `; first: ${failed.sourcePath}` : ''}${failed?.error ? ` (${failed.error.slice(0, 512)})` : ''}. Run /chronicles sync after fixing source access.`
+            : undefined;
+        if (sourceErrors && !force) throw new Error(sourceErrors);
         const incomplete = [
           scan.busy ? 'another scan is running' : '',
           scan.deferred ? `${scan.deferred} deferred files` : '',
           scan.missingRoots?.length ? `missing roots: ${scan.missingRoots.join(', ')}` : '',
         ].filter(Boolean);
-        this.scanIssue = incomplete.length
-          ? `History scan incomplete: ${incomplete.join('; ')}.`
-          : undefined;
+        this.scanIssue =
+          [
+            sourceErrors,
+            incomplete.length ? `History scan incomplete: ${incomplete.join('; ')}.` : undefined,
+          ]
+            .filter(Boolean)
+            .join('\n') || undefined;
         return scan;
       })
       .catch((error: unknown) => {
@@ -296,15 +389,15 @@ export class ChroniclesRuntime {
       syncing: !!this.syncing,
       scanning: !!this.scanning,
       scanIssue: this.scanIssue,
-      lastError: [this.scanIssue, this.syncIssue].filter(Boolean).join('\n'),
+      lastError: [this.scanIssue, this.lastSync?.issue].filter(Boolean).join('\n'),
     };
   }
 
   private issue(kind: 'sync' | 'scan', issue: string) {
-    if (issue === (kind === 'sync' ? this.syncIssue : this.scanIssue)) return;
-    if (kind === 'sync') this.syncIssue = issue;
+    const previous = kind === 'sync' ? this.lastSync?.issue : this.scanIssue;
+    if (kind === 'sync') this.lastSync = { issue };
     else this.scanIssue = issue;
-    if (!this.stopping) this.options.onError?.(issue);
+    if (issue !== previous && !this.stopping && !this.manualSyncs) this.options.onError?.(issue);
   }
 
   private clearObservers(): void {
@@ -327,7 +420,7 @@ export class ChroniclesRuntime {
     this.syncing = undefined;
     this.file = undefined;
     this.dirty = false;
-    this.syncIssue = undefined;
+    this.lastSync = undefined;
   }
 
   stop(): Promise<void> {

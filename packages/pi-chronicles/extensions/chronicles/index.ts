@@ -641,11 +641,8 @@ export default function chronicles(pi: ExtensionAPI): void {
           else ctx.ui.notify('Curated Markdown reconciled with the shared mmap index.', 'info');
         } else if (action === 'sync') {
           if (!history) throw new Error('History indexing disabled.');
-          const issues = await runtime.flush();
-          const result = await runtime.scan(true);
-          const scanIssue = runtime.state().scanIssue;
-          if (scanIssue) issues.push(scanIssue);
-          const summary = `${result.scanned ?? 0} files checked, ${result.added ?? 0} entries added${result.excluded ? `, ${result.excluded} excluded by policy` : ''}.`;
+          const { scanned, added, excluded, issues } = await runtime.syncHistory();
+          const summary = `${added} entries added, bulk files checked: ${scanned ?? 'unknown'}${excluded ? ` (${excluded} excluded by policy)` : ''}.`;
           ctx.ui.notify(
             `Historical sync ${issues.length ? 'incomplete' : 'complete'}: ${summary}${issues.length ? `\n${issues.join('\n')}` : ''}`,
             issues.length ? 'warning' : 'info',
