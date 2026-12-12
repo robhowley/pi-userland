@@ -44,11 +44,15 @@ Native binaries and compiled service JS are not checked in. Build both for your
 platform before loading the extension. `/reload` Pi after installing.
 This private package is **not published to npm**.
 
+`pi install` registers the extension with Pi but does not put `pi-chronicles`
+on your shell's `PATH`. Use the CLI in the built workspace checkout to
+[check or stop the writer daemon](#writer-daemon-lifecycle).
+
 `/chronicles status` shows the history index and memory bundle setup. The shared
-daemon starts lazily on the first history or memory request, remains running after
-Pi exits, and can be stopped with `pi-chronicles daemon stop`. The first
-session creates editable guidance and a starter personal OKF bundle. Eligible
-session logs are indexed in the background without requiring any saved memories.
+daemon starts lazily on the first history or memory request and remains running
+after Pi exits. The first session creates editable guidance and a starter
+personal OKF bundle. Eligible session logs are indexed in the background without
+requiring any saved memories.
 
 ## Agent tools
 
@@ -387,19 +391,31 @@ index), and a second startup attempt joins the existing owner instead of
 creating another writer. No system service, installation script, or manual boot
 is required.
 
+Set `CHRONICLES_CLI` to the absolute path to `scripts/cli.mjs` in your built
+workspace checkout. You can run these commands from any working directory:
+
 ```sh
-pi-chronicles daemon status  # check without starting one
-pi-chronicles daemon start   # ensure one is running
-pi-chronicles daemon stop    # graceful close of both index writers
+CHRONICLES_CLI=/absolute/path/to/pi-userland/packages/pi-chronicles/scripts/cli.mjs
+node "$CHRONICLES_CLI" daemon status  # check without starting one
+node "$CHRONICLES_CLI" daemon start   # ensure one is running
+node "$CHRONICLES_CLI" daemon stop    # graceful close of both index writers
 ```
 
-`pi-chronicles --index-dir PATH` remains a JSONL CLI, but **proxies through the
-daemon** rather than creating another writer. The Rust helper can still be run
-directly for debugging; its OS-held writer locks remain intact. After a crash,
-the next Pi request starts a new daemon; the existing Tantivy archive
-and OKF bundles stay on disk, and new requests reconcile from their durable
-sources. Startup holds an OS-backed SQLite writer lock on
-`.daemon-owner.sqlite`. Process exit releases the lock; stored PIDs do not
+For JSONL requests on stdin, the CLI **proxies through the daemon** rather than
+creating another writer:
+
+```sh
+node "$CHRONICLES_CLI" --index-dir /absolute/index/path
+```
+
+If `pi-chronicles` is already linked on your `PATH`, it still works as shorthand
+for `node "$CHRONICLES_CLI"`.
+
+The Rust helper can still be run directly for debugging; its OS-held writer
+locks remain intact. After a crash, the next Pi request starts a new daemon;
+the existing Tantivy archive and OKF bundles stay on disk, and new requests
+reconcile from their durable sources. Startup holds an OS-backed SQLite writer
+lock on `.daemon-owner.sqlite`. Process exit releases the lock; stored PIDs do not
 establish ownership. Do not remove or replace that file while the daemon is
 running. Index paths are resolved before choosing the private socket. No
 external network port is opened. Closing a Pi client cancels its local requests
@@ -411,8 +427,8 @@ does not prevent curated knowledge operations.
 Because the daemon persists across Pi lifetimes, stop it explicitly before
 upgrading the package or changing the daemon/runtime code. The next request
 will start the new version. Older builds do not participate in the new owner
-lock. `pi-chronicles daemon stop` acknowledges only after releasing the native
-helpers, OKF writer leases, listener and owner lock.
+lock. `node "$CHRONICLES_CLI" daemon stop` acknowledges only after releasing the
+native helpers, OKF writer leases, listener and owner lock.
 
 ## Storage and coordination
 
