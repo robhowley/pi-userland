@@ -218,6 +218,28 @@ async function readRoots(request: NativeRequest, header: EntryMeta, signal?: Abo
   };
 }
 
+async function originalHasEntry(
+  request: NativeRequest,
+  ref: HistoryEntryRef,
+  signal: AbortSignal | undefined,
+  originalEntries: Map<string, boolean>,
+): Promise<boolean> {
+  const id = key(ref);
+  const known = originalEntries.get(id);
+  if (known !== undefined) return known;
+  signal?.throwIfAborted();
+  let present = true;
+  try {
+    record(await request('read', { ...ref, rawLimit: 1, ancestors: 0 }, signal));
+  } catch (error) {
+    if ((error as { code?: string } | null)?.code !== 'NOT_FOUND') throw error;
+    present = false;
+  }
+  signal?.throwIfAborted();
+  originalEntries.set(id, present);
+  return present;
+}
+
 /** Find direct children indexed under a parentId. The first-created child in
  * the same source is the default continuation. Other in-file branches and
  * verified newly created children in a `parentSession` file are references.
@@ -227,6 +249,7 @@ async function childrenOf(
   parent: EntryMeta,
   signal: AbortSignal | undefined,
   parentIds: Map<string, string | undefined>,
+  originalEntries: Map<string, boolean>,
 ): Promise<{
   local: EntryMeta[];
   forks: EntryMeta[];
@@ -282,6 +305,18 @@ async function childrenOf(
     )
       continue;
     visited.add(key(hit));
+    // Pi can copy an entry with a different parent (for example when removing
+    // a label), and the local sibling list can be capped. Check the source ID
+    // and entry ID together rather than inferring absence from that list.
+    if (
+      await originalHasEntry(
+        request,
+        { sourceId: parent.sourceId, entryId: hit.entryId },
+        signal,
+        originalEntries,
+      )
+    )
+      continue;
     forks.push(hit);
   }
   forks.sort(
@@ -351,12 +386,13 @@ export async function readHistoricalContext(
   const metas: EntryMeta[] = [...ancestors, initial.entry];
   const visited = new Set(metas.map(key));
   const parentIds = new Map<string, string | undefined>();
+  const originalEntries = new Map<string, boolean>();
   const childCache = new Map<string, Awaited<ReturnType<typeof childrenOf>>>();
   async function children(meta: EntryMeta) {
     const k = key(meta);
     let result = childCache.get(k);
     if (!result) {
-      result = await childrenOf(request, meta, signal, parentIds);
+      result = await childrenOf(request, meta, signal, parentIds, originalEntries);
       childCache.set(k, result);
     }
     return result;

@@ -247,6 +247,97 @@ test('historical navigation follows ancestry, original path, and linked fork wit
   }
 });
 
+test('verified forks omit reparented copies and copies outside the local sibling cap', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chronicles-fork-copy-'));
+  const original = join(dir, 'original.jsonl');
+  const clone = join(dir, 'clone.jsonl');
+  const client = new Client(join(dir, 'index'));
+  try {
+    const anchor = entry('A', null, 'anchor');
+    const copied = entry('B', 'label', 'message after a label');
+    const crowded = entry('P', null, 'another anchor');
+    const siblings = Array.from({ length: 151 }, (_, i) =>
+      entry(`sibling-${i}`, 'P', 'matching sibling'),
+    );
+    const outsideCap = siblings[20];
+    await writeFile(
+      original,
+      lines([
+        session('original'),
+        anchor,
+        { type: 'label', id: 'label', parentId: 'A', targetId: 'A', label: 'original label' },
+        copied,
+        crowded,
+        ...siblings,
+      ]),
+    );
+    await writeFile(
+      clone,
+      lines([
+        session('clone', original),
+        anchor,
+        { ...copied, parentId: 'A' },
+        entry('F', 'A', 'new child'),
+        crowded,
+        outsideCap,
+        // Keep the copied sibling in the ranked window, but outside the local
+        // source-ordered selection. The larger segment wins these score ties.
+        ...chain(160),
+      ]),
+    );
+    const {
+      sources: [parent, fork],
+    } = await client.request('sync', { paths: [original, clone] });
+    await Promise.all([rm(original), rm(clone)]);
+    const reads = [];
+    const request = async (op, args) => {
+      if (op === 'read' && args.rawLimit === 1) reads.push([args.sourceId, args.entryId]);
+      return client.request(op, args);
+    };
+    const nav = (entryId, requestFn = request) =>
+      readHistoricalContext(requestFn, { sourceId: parent.sourceId, entryId, after: 0 });
+    const { context } = await nav('A');
+    assert.deepEqual(
+      context.entries[0].branches.map((b) => [b.kind, b.entryId]),
+      [
+        ['in-session', 'label'],
+        ['forked-session', 'F'],
+      ],
+    );
+    assert.deepEqual(reads[0], [fork.sourceId, '@header']);
+    assert.ok(reads.some(([sourceId, id]) => sourceId === parent.sourceId && id === 'B'));
+
+    reads.length = 0;
+    const local = await client.request('read', {
+      sourceId: parent.sourceId,
+      entryId: { childrenOf: 'P', limit: 13 },
+    });
+    assert.equal(local.childrenTruncated, true);
+    assert.ok(!local.children.some((e) => e.entryId === outsideCap.id));
+    const bounded = await nav('P');
+    assert.equal(bounded.context.entries[0].branchesTruncated, true);
+    // Visible local branches fill the display cap, so check that the copy was
+    // looked up in the original instead of being treated as a new fork.
+    assert.deepEqual(reads, [
+      [fork.sourceId, '@header'],
+      [parent.sourceId, outsideCap.id],
+    ]);
+
+    const unavailable = Object.assign(new Error('archive unavailable'), { code: 'UNAVAILABLE' });
+    await assert.rejects(
+      nav('A', (op, args) => {
+        if (op === 'read' && args.sourceId === parent.sourceId && args.entryId === 'B')
+          throw unavailable;
+        return client.request(op, args);
+      }),
+      unavailable,
+    );
+  } finally {
+    client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('fork navigation uses archived identity after alias retargeting and removal', async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'chronicles-fork-alias-')));
   const originalDir = join(dir, 'original');
