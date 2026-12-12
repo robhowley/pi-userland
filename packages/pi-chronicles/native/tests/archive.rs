@@ -319,9 +319,7 @@ fn archived_fork_header_keeps_only_a_resolved_parent_source_id() {
 fn append_partial_records_preserves_legacy_parents_and_malformed_bytes() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("session.jsonl");
-    let legacy = |id: &str, text: &str| {
-        json!({"type":"message","id":id,"message":{"role":"user","content":text}})
-    };
+    let legacy = |id: &str, text: &str| json!({"type":"message","id":id,"message":{"role":"user","content":text}});
     let mut header = header();
     header["version"] = json!(1);
     write_records(&path, &[header, legacy("a", "firstunique")]);

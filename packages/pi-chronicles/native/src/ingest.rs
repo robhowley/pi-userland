@@ -802,9 +802,7 @@ impl Chronicles {
         }
         cp.stamp = stamp.clone();
         cp.pending = None;
-        let invalid_replacement = || {
-            json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"replacement snapshot is incomplete or malformed","added":0})
-        };
+        let invalid_replacement = || json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"replacement snapshot is incomplete or malformed","added":0});
         if rewrite {
             // Pi rewrites a migrated file using truncate/write. Never erase the
             // existing archive on a partial, invalid, or newly observed snapshot.
