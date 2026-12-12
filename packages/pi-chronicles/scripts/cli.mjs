@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { finished } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { DaemonClient } from '../dist/extensions/chronicles/daemon-client.js';
 
@@ -40,7 +42,18 @@ try {
       throw new Error(`Unknown daemon command ${command}.`);
     console.log(JSON.stringify(await (command === 'stop' ? stopDaemon() : client.request('ping'))));
   } else {
-    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+    const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    const stdout = process.stdout;
+    const outputClosed = new AbortController();
+    // Accepted writes can still fail after the input loop ends.
+    finished(stdout, { readable: false }, (error) => {
+      outputClosed.abort();
+      input.close();
+      console.error(`pi-chronicles: ${error?.message ?? 'stdout closed.'}`);
+      process.exitCode = 1;
+    });
+    for await (const line of input) {
+      if (outputClosed.signal.aborted) break;
       if (!line.trim()) continue;
       let id = null;
       let response;
@@ -56,6 +69,7 @@ try {
             Object.fromEntries(
               Object.entries(request).filter(([key]) => !['id', 'op'].includes(key)),
             ),
+            outputClosed.signal,
           ),
         };
       } catch (error) {
@@ -65,7 +79,12 @@ try {
           error: { code: error.code ?? 'REQUEST_ERROR', message: error.message ?? String(error) },
         };
       }
-      process.stdout.write(`${JSON.stringify(response)}\n`);
+      if (outputClosed.signal.aborted) break;
+      if (!stdout.write(`${JSON.stringify(response)}\n`)) {
+        await once(stdout, 'drain', { signal: outputClosed.signal }).catch((error) => {
+          if (!outputClosed.signal.aborted) throw error;
+        });
+      }
     }
   }
 } catch (error) {

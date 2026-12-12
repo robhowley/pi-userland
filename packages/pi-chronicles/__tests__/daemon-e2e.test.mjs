@@ -3,7 +3,7 @@
 // No special test-only API is used. Requires macOS/Linux and a built helper.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { DaemonClient, daemonSocket } from '../dist/extensions/chronicles/daemon-client.js';
 import { daemonHasOwner } from '../dist/extensions/chronicles/service/server.js';
@@ -30,6 +31,127 @@ const nativeTest = {
 };
 const daemonScript = join(packageDir, 'scripts', 'daemon.mjs');
 const cliScript = join(packageDir, 'scripts', 'cli.mjs');
+
+for (const [name, closeOutput] of [
+  ['CLI proxy stdout resumes after drain', false],
+  ['CLI proxy stdout exits when closed', true],
+]) {
+  test(name, { skip: process.platform === 'win32', timeout: 10_000 }, async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'f52-'));
+    const indexDir = join(temp, 'i');
+    const agentDir = join(temp, 'a');
+    const fixtureSocket = join(temp, 's');
+    const preload = join(temp, 'fixture.mjs');
+    const large = 'x'.repeat(1024 * 1024);
+    const success = { ok: true, result: { raw: large } };
+    const failure = { ok: false, error: { code: 'FIXTURE_ERROR', message: large } };
+    const replies = [
+      ...(closeOutput ? [success, failure] : [failure, success]),
+      { ok: true, result: { raw: 'last\n🦀' } },
+    ];
+    const requests = [];
+    const sockets = new Set();
+    const fixture = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('error', () => socket.destroy());
+      socket.setEncoding('utf8');
+      let text = '';
+      socket.on('data', function respond(chunk) {
+        text += chunk;
+        if (!text.includes('\n')) return;
+        socket.off('data', respond);
+        const { id, args } = JSON.parse(text);
+        requests.push(args.entryId);
+        socket.end(`${JSON.stringify({ id, ...replies[args.entryId] })}\n`);
+      });
+    });
+    const line = (id) => `${JSON.stringify({ id, op: 'read', entryId: String(id) })}\n`;
+    let child;
+    let closed;
+    try {
+      await mkdir(agentDir);
+      // Redirect only this index's socket into the private temp dir and forbid daemon startup.
+      await writeFile(
+        preload,
+        `import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import net from 'node:net';
+const connect = net.createConnection;
+net.createConnection = net.connect = (path, ...args) => {
+  if (path !== process.env.EXPECTED_SOCKET) throw new Error('Unexpected fixture connect');
+  return connect(process.env.FIXTURE_SOCKET, ...args);
+};
+childProcess.spawn = () => { throw new Error('Unexpected fixture spawn'); };
+syncBuiltinESMExports();
+process.channel.unref();
+const timer = setInterval(() => {
+  if (!process.stdout.writableNeedDrain) return;
+  clearInterval(timer);
+  process.send('backpressured');
+}, 10).unref();
+`,
+      );
+      fixture.listen(fixtureSocket);
+      await once(fixture, 'listening');
+      child = spawn(process.execPath, ['--import', preload, cliScript, '--index-dir', indexDir], {
+        cwd: temp,
+        env: {
+          HOME: temp,
+          TMPDIR: temp,
+          PI_CODING_AGENT_DIR: agentDir,
+          EXPECTED_SOCKET: daemonSocket(indexDir),
+          FIXTURE_SOCKET: fixtureSocket,
+        },
+        stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+        timeout: 5000,
+        killSignal: 'SIGKILL',
+      });
+      closed = once(child, 'close');
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
+      child.stdin.on('error', () => {});
+      child.stdout.pause();
+      child.stdin.write(line(0));
+      const [message] = await Promise.race([
+        once(child, 'message'),
+        closed.then((status) =>
+          assert.fail(`CLI exited before backpressure: ${status}\n${stderr}`),
+        ),
+      ]);
+      assert.equal(message, 'backpressured');
+      const remaining = line(1) + line(2);
+      if (closeOutput) child.stdin.write(remaining);
+      else child.stdin.end(remaining);
+      await delay(250);
+      const paused = [...requests];
+      if (closeOutput) {
+        child.stdout.destroy();
+        assert.deepEqual(await closed, [1, null], stderr);
+        assert.match(stderr, /^pi-chronicles: [^\n]+\n$/);
+        assert.deepEqual(requests, ['0'], 'no further RPCs after stdout closes');
+      } else {
+        let stdout = '';
+        child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
+        child.stdout.resume();
+        assert.deepEqual(await closed, [0, null], stderr);
+        assert.equal(stderr, '');
+        const expected = replies
+          .map((reply, id) => `${JSON.stringify({ id, ...reply })}\n`)
+          .join('');
+        assert.ok(stdout === expected, 'complete ordered JSONL success and error envelopes');
+        assert.deepEqual(requests, ['0', '1', '2']);
+      }
+      assert.deepEqual(paused, ['0'], 'no next RPC while stdout is backpressured');
+    } finally {
+      if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await closed?.catch(() => {});
+      for (const socket of sockets) socket.destroy();
+      if (fixture.listening) await new Promise((done) => fixture.close(done));
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+}
 
 test(
   'guarded scans and live sync keep opted-out project records out of shared history',
