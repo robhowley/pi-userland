@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   ExtensionAPI,
   ExtensionToolContext,
@@ -39,8 +40,14 @@ async function fixtureRequest(op: string, args: Record<string, unknown> = {}) {
   const entry = rows.find(
     (row) => row.sourceId === args['sourceId'] && row.entryId === args['entryId'],
   );
-  if (op !== 'read' || !entry)
+  if (op !== 'read' || !entry) {
+    if (
+      op === 'read' &&
+      isDeepStrictEqual(args, { ...ref('fork-child'), rawLimit: 1, ancestors: 0 })
+    )
+      throw Object.assign(new Error('NOT_FOUND: archive entry not found'), { code: 'NOT_FOUND' });
     throw new Error(`Unexpected archive request: ${op} ${JSON.stringify(args)}`);
+  }
   const ancestors = [];
   let parentId = entry.parentId;
   let ancestorWarning: string | undefined;

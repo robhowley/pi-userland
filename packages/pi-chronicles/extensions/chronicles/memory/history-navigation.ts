@@ -208,7 +208,9 @@ async function readRoots(request: NativeRequest, header: EntryMeta, signal?: Abo
   if (prefix.truncated) return { local: [], localTruncated: true };
   const roots = prefix.hits
     .filter(
-      (hit) => hit.entryId !== '@header' && (hit.parentId == null || hit.parentId === '@header'),
+      (hit) =>
+        hit.entryId !== '@header' &&
+        (hit.parentId === null || hit.parentId === undefined || hit.parentId === '@header'),
     )
     .sort(byLine);
   const limit = MAX_BRANCHES + 1;
