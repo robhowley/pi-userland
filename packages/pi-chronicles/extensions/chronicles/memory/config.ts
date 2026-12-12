@@ -42,10 +42,17 @@ export function isDefaultPersonalBundle(config: MemoryConfig, bundle: MemoryBund
 }
 
 export function loadMemoryConfig(cwd: string, projectTrusted: boolean): MemoryConfig {
-  const { agentDir, globalSettings, projectSettings, errors, memory } = loadOptions(
-    cwd,
-    projectTrusted,
-  );
+  return memoryConfigFromOptions(loadOptions(cwd, projectTrusted));
+}
+
+export function memoryConfigFromOptions({
+  agentDir,
+  cwd,
+  globalSettings,
+  projectSettings,
+  errors,
+  memory,
+}: ReturnType<typeof loadOptions>): MemoryConfig {
   const defaultGuidanceFile = defaultGuidancePath(agentDir);
   if (!memory) {
     return {

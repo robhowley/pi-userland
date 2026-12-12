@@ -83,6 +83,8 @@ export function loadOptions(cwd: string, projectTrusted: boolean) {
   const projectEnabled = project.root ?? true;
   return {
     agentDir,
+    cwd,
+    projectTrusted,
     globalSettings,
     projectSettings,
     errors,
@@ -96,8 +98,13 @@ export function loadOptions(cwd: string, projectTrusted: boolean) {
   };
 }
 
-export function historyPolicy(cwd: string, projectTrusted: boolean) {
-  const { agentDir, history, errors } = loadOptions(cwd, projectTrusted);
+export function historyPolicy({
+  agentDir,
+  cwd,
+  projectTrusted,
+  history,
+  errors,
+}: ReturnType<typeof loadOptions>) {
   const failure = errors[0];
   if (failure)
     throw new Error(
@@ -107,5 +114,5 @@ export function historyPolicy(cwd: string, projectTrusted: boolean) {
 }
 
 export function historyEnabled(cwd: string, projectTrusted: boolean): boolean {
-  return historyPolicy(cwd, projectTrusted) !== undefined;
+  return historyPolicy(loadOptions(cwd, projectTrusted)) !== undefined;
 }

@@ -2,11 +2,12 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { Type, type Static } from '@sinclair/typebox';
 import { ChroniclesRuntime, runtimeOptions } from './capture.js';
 import { HistoryFilters, historySearchArgs, statusText } from './history-tools.js';
-import { historyPolicy } from './options.js';
+import { historyPolicy, loadOptions } from './options.js';
 import { blockedMemoryWrite, blockedMemoryWriteWithInvalidConfig } from './memory/access.js';
 import {
   isDefaultPersonalBundle,
   loadMemoryConfig,
+  memoryConfigFromOptions,
   resolveBundleSelection,
   type MemoryConfig,
 } from './memory/config.js';
@@ -361,7 +362,12 @@ export async function unifiedSearch(
 /** One Pi package, two indexes, one persistent writer daemon and mmap readers. */
 export default function chronicles(pi: ExtensionAPI): void {
   let current: ExtensionContext | undefined;
-  const policyFor = (ctx: ExtensionContext) => historyPolicy(ctx.cwd, ctx.isProjectTrusted());
+  const readOptions = (ctx: ExtensionContext) => loadOptions(ctx.cwd, ctx.isProjectTrusted());
+  const actionOptions = (ctx: ExtensionContext) => {
+    // Track-first actions must read settings inside hasHistory's suspend-on-error path.
+    let settings: ReturnType<typeof loadOptions> | undefined;
+    return () => (settings ??= readOptions(ctx));
+  };
   const options = runtimeOptions();
   const runtime = new ChroniclesRuntime({
     ...options,
@@ -369,7 +375,7 @@ export default function chronicles(pi: ExtensionAPI): void {
     historyPolicy: () => {
       if (!current) throw new Error('No current Pi project for history capture.');
       try {
-        const policy = policyFor(current);
+        const policy = historyPolicy(readOptions(current));
         if (!policy) throw new Error('History indexing disabled.');
         return policy;
       } catch (error) {
@@ -381,10 +387,10 @@ export default function chronicles(pi: ExtensionAPI): void {
   const memory = new RemoteMemorySearch(runtime);
   let lastNotice = '';
   const configFor = (ctx: ExtensionContext) => loadMemoryConfig(ctx.cwd, ctx.isProjectTrusted());
-  const hasHistory = (ctx: ExtensionContext) => {
+  const hasHistory = (ctx: ExtensionContext, optionsFor = readOptions) => {
     current = ctx;
     try {
-      if (policyFor(ctx)) return true;
+      if (historyPolicy(optionsFor(ctx))) return true;
     } catch (error) {
       runtime.suspend();
       throw error;
@@ -397,15 +403,16 @@ export default function chronicles(pi: ExtensionAPI): void {
     if (text !== lastNotice) ctx.ui.notify(text, 'warning');
     lastNotice = text;
   };
-  const track = (ctx: ExtensionContext) => {
-    const enabled = hasHistory(ctx);
+  const track = (ctx: ExtensionContext, optionsFor = readOptions) => {
+    const enabled = hasHistory(ctx, optionsFor);
     if (enabled) runtime.start(ctx.sessionManager.getSessionFile());
     return enabled;
   };
   pi.on('session_start', async (_event, ctx) => {
     try {
-      track(ctx);
-      const config = configFor(ctx);
+      const optionsFor = actionOptions(ctx);
+      track(ctx, optionsFor);
+      const config = memoryConfigFromOptions(optionsFor());
       if (config.enabled) await ensureMemorySetup(config);
       lastNotice = '';
     } catch (error) {
@@ -434,8 +441,9 @@ export default function chronicles(pi: ExtensionAPI): void {
   });
   pi.on('before_agent_start', async (event, ctx) => {
     try {
-      const config = configFor(ctx);
-      const history = hasHistory(ctx);
+      const optionsFor = actionOptions(ctx);
+      const config = memoryConfigFromOptions(optionsFor());
+      const history = hasHistory(ctx, optionsFor);
       const tools = pi.getActiveTools();
       const search = tools.includes('memory_search');
       const read = tools.includes('memory_read');
@@ -527,8 +535,10 @@ export default function chronicles(pi: ExtensionAPI): void {
       'Search both curated knowledge and full Pi history for prior decisions and evidence.',
     parameters: SearchParameters,
     async execute(_id, args: SearchInput, signal, _update, ctx) {
-      const history = track(ctx);
-      return unifiedSearch(args, configFor(ctx), history, memory, runtime, signal);
+      const optionsFor = actionOptions(ctx);
+      const history = track(ctx, optionsFor);
+      const config = memoryConfigFromOptions(optionsFor());
+      return unifiedSearch(args, config, history, memory, runtime, signal);
     },
   });
   pi.registerTool({

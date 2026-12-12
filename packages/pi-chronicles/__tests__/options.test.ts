@@ -1,3 +1,4 @@
+import { readFileSync, renameSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +16,11 @@ import {
 } from '../extensions/chronicles/memory/config.js';
 import { historyEnabled } from '../extensions/chronicles/options.js';
 
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return { ...fs, readFileSync: vi.fn(fs.readFileSync) };
+});
+
 let directory: string;
 let agent: string;
 let project: string;
@@ -31,6 +37,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.mocked(readFileSync).mockReset();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await rm(directory, { recursive: true, force: true });
@@ -52,9 +59,10 @@ function hooks() {
   const registerTool = vi.fn<ExtensionAPI['registerTool']>();
   const file = vi.fn<() => string | undefined>(() => join(project, 'session.jsonl'));
   const notify = vi.fn();
+  const isProjectTrusted = vi.fn(() => true);
   const ctx = {
     cwd: project,
-    isProjectTrusted: () => true,
+    isProjectTrusted,
     sessionManager: { getSessionFile: file },
     ui: { notify },
   } as unknown as ExtensionCommandContext & ExtensionToolContext;
@@ -63,15 +71,21 @@ function hooks() {
       handlers.set(event, fn),
     registerCommand,
     registerTool,
+    getActiveTools: () => ['memory_search'],
   } as unknown as ExtensionAPI);
   const tool = registerTool.mock.calls.find(([t]) => t.name === 'memory_search')![0];
   return {
     file,
     notify,
+    isProjectTrusted,
     fire: (event: string) => handlers.get(event)!({}, ctx),
+    beforeAgentStart: () =>
+      handlers.get('before_agent_start')!({ systemPrompt: 'Test prompt' }, ctx) as Promise<{
+        systemPrompt: string;
+      }>,
     command: (action: string) => registerCommand.mock.calls[0]![1].handler(action, ctx),
-    search: () =>
-      tool.execute('test', { source: 'history', query: 'test' }, undefined, undefined, ctx),
+    search: (source: 'history' | 'knowledge' = 'history') =>
+      tool.execute('test', { source, query: 'test' }, undefined, undefined, ctx),
   };
 }
 
@@ -246,6 +260,63 @@ describe('Chronicles enable settings', () => {
     },
   );
 
+  it.each(['session_start', 'before_agent_start', 'memory_search'])(
+    '%s uses one settings snapshot, then observes the next settings and trust',
+    async (action) => {
+      await settings('global', { history: off, memory: on });
+      await settings('project', { history: on, memory: on });
+      const replacement = join(project, '.pi', 'replacement.json');
+      const projectSettings = join(project, '.pi', 'settings.json');
+      await writeFile(replacement, JSON.stringify({ 'pi-chronicles': off }));
+      const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+      let replaced = false;
+      vi.mocked(readFileSync).mockImplementation((...args) => {
+        const result = fs.readFileSync(...args);
+        if (args[0] === projectSettings && !replaced) {
+          renameSync(replacement, projectSettings);
+          replaced = true;
+        }
+        return result;
+      });
+      vi.spyOn(DaemonClient.prototype, 'request').mockResolvedValue({
+        hits: [],
+        bundles: [],
+        warnings: [],
+        partial: false,
+      });
+      const ext = hooks();
+      ext.file.mockReturnValue(undefined);
+      const memory = join(agent, 'chronicles', 'memory');
+      const guidance = join(memory, 'guidance.md');
+      const run = async (enabled: boolean, history: boolean) => {
+        if (action === 'before_agent_start') {
+          const { systemPrompt } = await ext.beforeAgentStart();
+          expect(systemPrompt.includes('Session history is disabled.')).toBe(!history);
+          expect(systemPrompt.includes('No curated bundles are available.')).toBe(!enabled);
+        } else {
+          ext.file.mockClear();
+          if (action === 'session_start') await ext.fire(action);
+          else if (enabled) await ext.search('knowledge');
+          else await expect(ext.search('knowledge')).rejects.toThrow('Curated memory is disabled.');
+          expect(ext.file).toHaveBeenCalledTimes(history ? 1 : 0);
+        }
+        if (enabled) expect((await stat(guidance)).isFile()).toBe(true);
+        else await expect(stat(guidance)).rejects.toMatchObject({ code: 'ENOENT' });
+      };
+      try {
+        await run(true, true);
+        expect(replaced).toBe(true);
+        await rm(memory, { recursive: true });
+        await run(false, false); // The next action sees the replacement.
+        ext.isProjectTrusted.mockReturnValue(false);
+        await run(true, false); // The now untrusted project cannot disable global memory.
+        expect(ext.notify).not.toHaveBeenCalled();
+      } finally {
+        await ext.fire('session_shutdown');
+      }
+    },
+  );
+
   it.each(['off', 'unreadable'])(
     'revokes capture on an idle timer (%s), then restarts only on a valid hint',
     async (mode) => {
@@ -298,37 +369,43 @@ describe('Chronicles enable settings', () => {
     },
   );
 
-  it('cancels pending local work when an event sees invalid settings and never flushes it on shutdown', async () => {
-    vi.useFakeTimers();
-    await settings('global', { memory: off });
-    const signals: AbortSignal[] = [];
-    const request = vi
-      .spyOn(DaemonClient.prototype, 'request')
-      .mockImplementation(async (_op, _args, signal) => {
-        if (!signal) throw new Error('missing cancellation signal');
-        signals.push(signal);
-        return new Promise((_done, reject) =>
-          signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
-        );
-      });
-    const ext = hooks();
-    try {
-      await ext.fire('session_start');
-      await vi.advanceTimersByTimeAsync(350);
-      expect(request.mock.calls.map(([op]) => op)).toEqual(['scan_history', 'sync']);
-      await settings('project', { history: { disabled: false } });
-      await ext.fire('message_end');
-      expect(signals.every((signal) => signal.aborted)).toBe(true);
-      expect(ext.notify).toHaveBeenCalledWith(
-        expect.stringContaining('history.disabled is obsolete'),
-        'warning',
-      );
-    } finally {
-      await ext.fire('session_shutdown');
-      vi.useRealTimers();
-    }
-    expect(request).toHaveBeenCalledTimes(2);
-  });
+  it.each(['message_end', 'session_start', 'memory_search'])(
+    '%s cancels pending local work on invalid settings and never flushes it on shutdown',
+    async (action) => {
+      vi.useFakeTimers();
+      await settings('global', { memory: off });
+      const signals: AbortSignal[] = [];
+      const request = vi
+        .spyOn(DaemonClient.prototype, 'request')
+        .mockImplementation(async (_op, _args, signal) => {
+          if (!signal) throw new Error('missing cancellation signal');
+          signals.push(signal);
+          return new Promise((_done, reject) =>
+            signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true }),
+          );
+        });
+      const ext = hooks();
+      try {
+        await ext.fire('session_start');
+        await vi.advanceTimersByTimeAsync(350);
+        expect(request.mock.calls.map(([op]) => op)).toEqual(['scan_history', 'sync']);
+        await settings('project', { history: { disabled: false } });
+        if (action === 'memory_search')
+          await expect(ext.search()).rejects.toThrow('history.disabled');
+        else await ext.fire(action);
+        expect(signals.every((signal) => signal.aborted)).toBe(true);
+        if (action !== 'memory_search')
+          expect(ext.notify).toHaveBeenCalledWith(
+            expect.stringContaining('history.disabled is obsolete'),
+            'warning',
+          );
+      } finally {
+        await ext.fire('session_shutdown');
+        vi.useRealTimers();
+      }
+      expect(request).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it('searches committed history while backfill runs and retains a scan failure across successful live flushes', async () => {
     await settings('global', { memory: off });

@@ -1,5 +1,5 @@
 import { constants } from 'node:fs';
-import { access, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { access, lstat, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDefaultPersonalBundle, type MemoryConfig } from './config.js';
 
@@ -13,35 +13,49 @@ const PERSONAL_INDEX = [
   '',
 ].join('\n');
 
+async function entryExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return false;
+  }
+}
+
+async function writeNewFile(path: string, content: string | Buffer): Promise<void> {
+  try {
+    await writeFile(path, content, { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  }
+}
+
 export async function ensureMemorySetup(config: MemoryConfig): Promise<void> {
   if (!config.enabled) return;
-  if (config.guidanceFile === config.defaultGuidanceFile) {
-    await mkdir(dirname(config.defaultGuidanceFile), { recursive: true, mode: 0o700 });
-    try {
-      await writeFile(config.defaultGuidanceFile, await readFile(STARTER_GUIDANCE), {
-        flag: 'wx',
-        mode: 0o600,
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-  }
+  const { guidanceFile, defaultGuidanceFile } = config;
   try {
-    const info = await stat(config.guidanceFile);
+    const info = await stat(guidanceFile).catch(async (error: NodeJS.ErrnoException) => {
+      if (guidanceFile !== defaultGuidanceFile || error.code !== 'ENOENT') throw error;
+      // A dangling symlink still occupies this path.
+      if (!(await entryExists(guidanceFile))) {
+        await mkdir(dirname(guidanceFile), { recursive: true, mode: 0o700 });
+        await writeNewFile(guidanceFile, await readFile(STARTER_GUIDANCE));
+      }
+      return stat(guidanceFile);
+    });
     if (!info.isFile()) throw new Error('expected a regular Markdown file');
-    await access(config.guidanceFile, constants.R_OK);
+    await access(guidanceFile, constants.R_OK);
   } catch (error) {
     throw new Error(
-      `pi-chronicles: cannot read guidance at ${config.guidanceFile}. Create a readable Markdown file there or update pi-chronicles.memory.guidanceFile. ${error instanceof Error ? error.message : String(error)}`,
+      `pi-chronicles: cannot read guidance at ${guidanceFile}. Create a readable Markdown file there or update pi-chronicles.memory.guidanceFile. ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 
   const personal = config.bundles.find((bundle) => isDefaultPersonalBundle(config, bundle));
   if (!personal || config.readOnly || personal.readOnly) return;
+  const index = join(personal.path, 'index.md');
+  if (await entryExists(index)) return;
   await mkdir(personal.path, { recursive: true, mode: 0o700 });
-  try {
-    await writeFile(join(personal.path, 'index.md'), PERSONAL_INDEX, { flag: 'wx', mode: 0o600 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-  }
+  await writeNewFile(index, PERSONAL_INDEX);
 }
