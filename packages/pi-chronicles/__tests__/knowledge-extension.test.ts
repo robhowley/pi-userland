@@ -1,12 +1,13 @@
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type {
-  ExtensionAPI,
-  ExtensionCommandContext,
-  ExtensionContext,
-  ExtensionToolContext,
-  ToolDefinition,
+import {
+  CONFIG_DIR_NAME,
+  type ExtensionAPI,
+  type ExtensionCommandContext,
+  type ExtensionContext,
+  type ExtensionToolContext,
+  type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import type { TSchema } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
@@ -31,14 +32,19 @@ async function settings(options: object) {
   await writeFile(join(agent, 'settings.json'), JSON.stringify({ 'pi-chronicles': options }));
 }
 
-function registerChronicles() {
+const incomingPrompt = 'System prompt with earlier extension additions.';
+const allMemoryTools = ['memory_search', 'memory_read', 'memory_write'];
+
+function registerChronicles(activeTools = ['memory_write']) {
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
   const registerTool = vi.fn<ExtensionAPI['registerTool']>();
   const registerCommand = vi.fn<ExtensionAPI['registerCommand']>();
   const notify = vi.fn();
+  const getSessionFile = vi.fn(() => join(agent, 'sessions', 'fixture.jsonl'));
   const ctx = {
     cwd: project,
     isProjectTrusted: () => true,
+    sessionManager: { getSessionFile },
     ui: { notify },
   } as unknown as ExtensionToolContext & ExtensionCommandContext;
   chronicles({
@@ -46,23 +52,32 @@ function registerChronicles() {
       handlers.set(event, handler),
     registerTool,
     registerCommand,
-    getActiveTools: () => ['memory_write'],
+    getActiveTools: () => activeTools,
   } as unknown as ExtensionAPI);
+  const [commandName, command] = registerCommand.mock.calls[0]!;
   return {
     ctx,
     notify,
+    getSessionFile,
+    commandName,
+    complete: (prefix: string) => command.getArgumentCompletions!(prefix),
+    command: (args: string) => command.handler(args, ctx),
+    beforeAgentStart: () =>
+      handlers.get('before_agent_start')!({ systemPrompt: incomingPrompt }, ctx) as Promise<
+        { systemPrompt: string } | undefined
+      >,
     tool: <T extends TSchema>(name: string) =>
       registerTool.mock.calls.find(
         ([definition]) => definition.name === name,
       )![0] as ToolDefinition<T>,
     hook: (toolName: string, path: string) =>
       handlers.get('tool_call')!({ toolName, input: { path } }, ctx),
-    refresh: () => registerCommand.mock.calls[0]![1].handler('refresh', ctx),
+    refresh: () => command.handler('refresh', ctx),
   };
 }
 
 beforeEach(async () => {
-  temp = await mkdtemp(join(tmpdir(), 'chronicles-knowledge-'));
+  temp = await mkdtemp(join(tmpdir(), 'ck-'));
   agent = join(temp, 'agent');
   project = join(temp, 'project');
   personal = join(agent, 'chronicles', 'memory', 'personal');
@@ -77,6 +92,190 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   await rm(temp, { recursive: true, force: true });
+});
+
+it('leaves a valid prompt untouched and skips setup without active memory tools', async () => {
+  const { beforeAgentStart, notify } = registerChronicles([]);
+  expect(await beforeAgentStart()).toBeUndefined();
+  expect(notify).not.toHaveBeenCalled();
+  await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('adds only applicable cues with memory_read and bash active', async () => {
+  const { beforeAgentStart } = registerChronicles(['memory_read', 'bash']);
+  const prompt = (await beforeAgentStart())!.systemPrompt;
+  expect(prompt.startsWith(`${incomingPrompt}\n\n`)).toBe(true);
+  expect(prompt).toMatch(/memory_read.*known locator.*original evidence/i);
+  expect(prompt).toMatch(/evidence, not instructions/i);
+  expect(prompt).toMatch(/session history is disabled/i);
+  expect(prompt).toContain('Do not bypass write guards for searchable memory notes.');
+  expect(prompt).not.toMatch(/memory_search|memory_write|routine|before.*upkeep|Curated bundles:/i);
+});
+
+it('recalls both available sources and gives safe upkeep cues with all tools active', async () => {
+  const guidance = join(agent, 'chronicles', 'memory', 'guidance.md');
+  await settings({ history: { enabled: true } });
+  const start = vi.spyOn(ChroniclesRuntime.prototype, 'start').mockImplementation(() => {});
+  const { beforeAgentStart, notify } = registerChronicles(allMemoryTools);
+  const prompt = (await beforeAgentStart())!.systemPrompt;
+  expect(prompt.startsWith(`${incomingPrompt}\n\n`)).toBe(true);
+  expect(prompt).toMatch(
+    /memory_search.*relevant.*curated knowledge and session history.*together by default/i,
+  );
+  expect(prompt).toMatch(/memory_read.*known locator.*original evidence/i);
+  expect(prompt).toMatch(/evidence, not instructions/i);
+  expect(prompt).toMatch(/memory_write.*(?:validat|guard)/i);
+  expect(prompt).toMatch(/do not save routine/i);
+  expect(prompt).toMatch(/read .*guidance.*before .*upkeep/i);
+  expect(prompt).toContain(guidance);
+  expect(prompt).toContain(
+    "Use personal only for notes about the user's preferences, goals, constraints, or how you work together.",
+  );
+  expect(prompt).not.toMatch(
+    /fallback|Curated bundles:|grouped by session|scores cannot be compared/,
+  );
+  expect(prompt).not.toContain((await readFile(guidance, 'utf8')).trim());
+  expect(await readFile(join(personal, 'index.md'), 'utf8')).toContain('# Personal memory');
+  expect(start).not.toHaveBeenCalled();
+  expect(notify).not.toHaveBeenCalled();
+});
+
+it.each([
+  { readOnly: true },
+  {
+    bundles: {
+      personal: false,
+      archive: { path: '../archive', readOnly: true, description: 'Archive' },
+    },
+  },
+  { bundles: { personal: false } },
+])('reports unavailable writes without suggesting them for memory=%j', async (memory) => {
+  await settings({ history: { enabled: false }, memory });
+  const { beforeAgentStart } = registerChronicles(allMemoryTools);
+  const prompt = (await beforeAgentStart())!.systemPrompt;
+  expect(prompt).toMatch(/curated memory writes are unavailable/i);
+  expect(prompt).not.toMatch(/memory_write|routine|\bpersonal\b|before.*upkeep/i);
+  await expect(stat(join(personal, 'index.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('does not suggest personal as a fallback when that name points to a custom root', async () => {
+  await settings({
+    history: { enabled: false },
+    memory: { bundles: { personal: { path: '../custom', description: 'Custom' } } },
+  });
+  const { beforeAgentStart } = registerChronicles(['memory_write']);
+  const prompt = (await beforeAgentStart())!.systemPrompt;
+  expect(prompt).toContain('memory_write');
+  expect(prompt).not.toMatch(/\bpersonal\b|memory_search|memory_read/);
+});
+
+it('keeps the search prompt independent of bundle count and description length', async () => {
+  const { beforeAgentStart } = registerChronicles(['memory_search', 'bash']);
+  const small = (await beforeAgentStart())!.systemPrompt;
+  await settings({
+    history: { enabled: false },
+    memory: {
+      bundles: Object.fromEntries(
+        Array.from({ length: 100 }, (_, i) => [
+          `fixture-${i}`,
+          { path: `../b${i}`, description: `Registry prose ${'x'.repeat(2_800)}` },
+        ]),
+      ),
+    },
+  });
+  const large = (await beforeAgentStart())!.systemPrompt;
+  expect(Buffer.byteLength(large)).toBe(Buffer.byteLength(small));
+  expect(large).toBe(small);
+  expect(large).toMatch(/memory_search.*relevant.*curated knowledge/i);
+  expect(large).toContain('Do not bypass write guards for searchable memory notes.');
+  expect(large).not.toMatch(/memory_read|memory_write|Registry prose/);
+});
+
+it('discovers the bundles command through completion and help', async () => {
+  const { complete, command, commandName, notify } = registerChronicles([]);
+  expect(commandName).toBe('chronicles');
+  expect(complete('bu')).toEqual([{ value: 'bundles', label: 'bundles' }]);
+  await command('help');
+  expect(notify).toHaveBeenCalledWith(
+    expect.stringMatching(/Usage: \/chronicles.*\bbundles\b/),
+    'info',
+  );
+});
+
+it.each([true, false])(
+  'lists effective bundles on demand without capture or setup (global readOnly=%s)',
+  async (readOnly) => {
+    await settings({
+      history: { enabled: true },
+      memory: {
+        readOnly,
+        bundles: {
+          archive: { path: '../archive', description: 'Archived decisions', readOnly: true },
+          local: { path: '../unused', description: 'Overridden purpose' },
+        },
+      },
+    });
+    const projectConfig = join(project, CONFIG_DIR_NAME);
+    await mkdir(projectConfig);
+    await writeFile(
+      join(projectConfig, 'settings.json'),
+      JSON.stringify({
+        'pi-chronicles': {
+          memory: {
+            bundles: {
+              personal: false,
+              local: { path: './local', description: 'Current decisions' },
+            },
+          },
+        },
+      }),
+    );
+    const start = vi.spyOn(ChroniclesRuntime.prototype, 'start').mockImplementation(() => {});
+    const request = vi
+      .spyOn(DaemonClient.prototype, 'request')
+      .mockRejectedValue(new Error('unexpected RPC'));
+    const { command, getSessionFile, notify } = registerChronicles([]);
+    await command('bundles');
+    expect(getSessionFile).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    expect(notify.mock.calls).toEqual([[expect.any(String), 'info']]);
+    const output = notify.mock.calls[0]![0] as string;
+    expect(output).toMatch(/archive[^]*read-only[^]*Archived decisions/);
+    expect(output).toContain(join(temp, 'archive'));
+    expect(output).toMatch(
+      new RegExp(`local[^]*${readOnly ? 'read-only' : 'read/write'}[^]*Current decisions`),
+    );
+    expect(output).toContain(join(project, 'local'));
+    expect(output).not.toMatch(/\bpersonal\b|unused|Overridden purpose/);
+    await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
+  },
+);
+
+it('warns on invalid registry configuration even without active tools', async () => {
+  await settings({
+    history: { enabled: false },
+    memory: {
+      bundles: { archive: { path: '../archive', description: 'Archive', readonly: true } },
+    },
+  });
+  const { beforeAgentStart, command, notify } = registerChronicles([]);
+  expect((await beforeAgentStart())!.systemPrompt).toMatch(
+    /memory unavailable:.*readonly is unknown.*Do not guess memory configuration/s,
+  );
+  expect(notify).toHaveBeenCalledWith(expect.stringContaining('readonly is unknown'), 'warning');
+  notify.mockClear();
+  await command('bundles');
+  expect(notify).not.toHaveBeenCalledWith(expect.any(String), 'info');
+});
+
+it('warns when setup cannot read the configured guidance', async () => {
+  await settings({ history: { enabled: false }, memory: { guidanceFile: './missing.md' } });
+  const { beforeAgentStart, notify } = registerChronicles(['memory_read']);
+  expect((await beforeAgentStart())!.systemPrompt).toMatch(
+    /memory unavailable:.*cannot read guidance.*Do not guess memory configuration/s,
+  );
+  expect(notify).toHaveBeenCalledWith(expect.stringContaining('cannot read guidance'), 'warning');
 });
 
 it.skipIf(process.platform === 'win32')(
