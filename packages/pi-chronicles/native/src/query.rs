@@ -16,7 +16,8 @@ use tantivy::{
     snippet::SnippetGenerator,
 };
 
-const MAX_CHILD_SCAN_ENTRIES: usize = 4096;
+const MAX_CHILD_CANDIDATES: usize = 4096;
+const MAX_ROOT_SCAN_ENTRIES: usize = 1050;
 
 fn exact(field: Field, value: &str) -> Box<dyn Query> {
     Box::new(TermQuery::new(
@@ -172,6 +173,27 @@ impl Chronicles {
         Ok(matches.first().map(|(_, address)| *address))
     }
 
+    fn source_entries(&self, source_id: &str) -> BooleanQuery {
+        BooleanQuery::intersection(vec![
+            exact(self.fields.kind, "entry"),
+            exact(self.fields.source_id, source_id),
+        ])
+    }
+
+    fn after_line(&self, line: u64) -> RangeQuery {
+        RangeQuery::new(
+            Bound::Excluded(Term::from_field_u64(self.fields.line, line)),
+            Bound::Unbounded,
+        )
+    }
+
+    fn entry_metadata(&self, searcher: &Searcher, address: DocAddress) -> Result<EntryMetadata> {
+        metadata(
+            &searcher.doc::<TantivyDocument>(address)?,
+            self.fields.metadata,
+        )
+    }
+
     fn read_children(
         &self,
         searcher: &Searcher,
@@ -179,27 +201,55 @@ impl Chronicles {
         parent_id: &str,
         limit: usize,
     ) -> Result<Value> {
-        let parent_address = self
-            .find_entry(searcher, source_id, parent_id)?
+        let parents = searcher.search(
+            &self.entry_query(source_id, parent_id),
+            &TopDocs::with_limit(2).order_by_fast_field::<u64>("line", Order::Asc),
+        )?;
+        let &(_, address) = parents
+            .first()
             .context("NOT_FOUND: archive parent entry not found")?;
-        let source_entries = BooleanQuery::intersection(vec![
-            exact(self.fields.kind, "entry"),
-            exact(self.fields.source_id, source_id),
+        let parent = self.entry_metadata(searcher, address)?;
+        let source_entries = self.source_entries(source_id);
+        // String equality uses the original fast-column value, not postings.
+        let mut term = Term::from_field_json_path(self.fields.data, "parentId", false);
+        term.append_type_and_str(parent_id);
+        let mut links: Vec<Box<dyn Query>> = vec![Box::new(RangeQuery::new(
+            Bound::Included(term.clone()),
+            Bound::Included(term),
+        ))];
+        if parent.session_version < 2 {
+            let following = TermQuery::new(
+                Term::from_field_u64(self.fields.line, parent.line + 1),
+                IndexRecordOption::Basic,
+            );
+            let embedded_session = BooleanQuery::intersection(vec![
+                Box::new(source_entries.clone()),
+                Box::new(following.clone()),
+                exact(self.fields.entry_type, "session"),
+            ]);
+            // A repeated ID or a session row that did not advance the last ID
+            // can leave implicit children beyond the physical neighbor.
+            if parents.len() > 1 || searcher.search(&embedded_session, &Count)? > 0 {
+                links.push(Box::new(self.after_line(parent.line)));
+            } else {
+                links.push(Box::new(following));
+            }
+        }
+        // Take a single ordered prefix across both link types. A later exact
+        // hit cannot precede unseen candidates from the legacy fallback.
+        let query = BooleanQuery::intersection(vec![
+            Box::new(source_entries),
+            Box::new(BooleanQuery::union(links)),
         ]);
         let candidates = searcher.search(
-            &source_entries,
-            &TopDocs::with_limit(MAX_CHILD_SCAN_ENTRIES + 1)
+            &query,
+            &TopDocs::with_limit(MAX_CHILD_CANDIDATES + 1)
                 .order_by_fast_field::<u64>("line", Order::Asc),
         )?;
-        let scan_truncated = candidates.len() > MAX_CHILD_SCAN_ENTRIES;
         let mut children = Vec::new();
-        // Computed v1 links live in entry metadata, not in the original JSON's
-        // postings. Only inspect entry documents, never read the raw chunks.
-        for &(_, address) in candidates.iter().take(MAX_CHILD_SCAN_ENTRIES) {
-            let child = metadata(
-                &searcher.doc::<TantivyDocument>(address)?,
-                self.fields.metadata,
-            )?;
+        for &(_, address) in candidates.iter().take(MAX_CHILD_CANDIDATES) {
+            let child = self.entry_metadata(searcher, address)?;
+            // Arrays can match the string column; only stored links count.
             if child.parent_id.as_deref() == Some(parent_id) {
                 if children.len() == limit {
                     return Ok(json!({"children": children, "childrenTruncated": true}));
@@ -207,39 +257,36 @@ impl Chronicles {
                 children.push(child);
             }
         }
-        if scan_truncated && children.len() < limit {
-            // Keep ordinary v1 continuations reachable even past the scan cap.
-            let parent = metadata(
-                &searcher.doc::<TantivyDocument>(parent_address)?,
-                self.fields.metadata,
-            )?;
-            let last_scanned_line = candidates[MAX_CHILD_SCAN_ENTRIES - 1].0;
-            if let Some(next_line) = parent
-                .line
-                .checked_add(1)
-                .filter(|line| Some(*line) > last_scanned_line)
+        Ok(
+            json!({"children": children, "childrenTruncated": candidates.len() > MAX_CHILD_CANDIDATES}),
+        )
+    }
+
+    fn read_roots(&self, searcher: &Searcher, source_id: &str, limit: usize) -> Result<Value> {
+        let query = BooleanQuery::intersection(vec![
+            Box::new(self.source_entries(source_id)),
+            Box::new(self.after_line(1)),
+        ]);
+        let candidates = searcher.search(
+            &query,
+            &TopDocs::with_limit(MAX_ROOT_SCAN_ENTRIES + 1)
+                .order_by_fast_field::<u64>("line", Order::Asc),
+        )?;
+        let mut children = Vec::new();
+        for &(_, address) in candidates.iter().take(MAX_ROOT_SCAN_ENTRIES) {
+            let entry = self.entry_metadata(searcher, address)?;
+            if entry.entry_id != "@header"
+                && matches!(entry.parent_id.as_deref(), None | Some("@header"))
             {
-                let following = BooleanQuery::intersection(vec![
-                    Box::new(source_entries),
-                    Box::new(TermQuery::new(
-                        Term::from_field_u64(self.fields.line, next_line),
-                        IndexRecordOption::Basic,
-                    )),
-                ]);
-                let matches =
-                    searcher.search(&following, &TopDocs::with_limit(1).order_by_score())?;
-                if let Some((_, address)) = matches.first() {
-                    let child = metadata(
-                        &searcher.doc::<TantivyDocument>(*address)?,
-                        self.fields.metadata,
-                    )?;
-                    if child.parent_id.as_deref() == Some(parent_id) {
-                        children.push(child);
-                    }
+                if children.len() == limit {
+                    return Ok(json!({"children": children, "childrenTruncated": true}));
                 }
+                children.push(entry);
             }
         }
-        Ok(json!({"children": children, "childrenTruncated": scan_truncated}))
+        Ok(
+            json!({"children": children, "childrenTruncated": candidates.len() > MAX_ROOT_SCAN_ENTRIES}),
+        )
     }
 
     pub fn search(&mut self, request: &Value) -> Result<Value> {
@@ -368,24 +415,32 @@ impl Chronicles {
         let source_id = required_string(request, "sourceId")?;
         let selector = &request["entryId"];
         if let Some(fields) = selector.as_object() {
-            let parent_id = required_string(selector, "childrenOf")?;
             let limit = optional_u64(selector, "limit", 10, 50)? as usize;
             if limit == 0 {
                 bail!("INVALID_ARGUMENT: children limit must be at least 1");
             }
-            if fields
-                .keys()
-                .any(|key| key != "childrenOf" && key != "limit")
+            let roots = selector.get("roots").and_then(Value::as_bool) == Some(true);
+            let mode = if roots { "roots" } else { "childrenOf" };
+            if fields.keys().any(|key| key != mode && key != "limit")
                 || ["ancestors", "rawOffset", "rawLimit"]
                     .iter()
                     .any(|key| request.get(key).is_some())
             {
                 bail!(
-                    "INVALID_ARGUMENT: children selector only accepts sourceId, childrenOf, and limit"
+                    "INVALID_ARGUMENT: expected a roots or childrenOf selector and optional limit, without raw or ancestors options"
                 );
             }
+            let parent_id = if roots {
+                None
+            } else {
+                Some(required_string(selector, "childrenOf")?)
+            };
             self.reader.reload()?;
-            return self.read_children(&self.reader.searcher(), source_id, parent_id, limit);
+            let searcher = self.reader.searcher();
+            return match parent_id {
+                Some(id) => self.read_children(&searcher, source_id, id, limit),
+                None => self.read_roots(&searcher, source_id, limit),
+            };
         }
         let entry_id = required_string(request, "entryId")?;
         let ancestor_limit = optional_u64(request, "ancestors", 0, 50)? as usize;

@@ -4,7 +4,7 @@ import { fileURLToPath, URL } from 'node:url';
 import process from 'node:process';
 import console from 'node:console';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, realpath, writeFile, rm, symlink } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, realpath, writeFile, rm, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { readHistoricalContext } from '../dist/extensions/chronicles/memory/history-navigation.js';
@@ -421,27 +421,45 @@ test('header discovers a late reset or explicitly marks the root list as bounded
       [1100, true],
     ]) {
       const file = join(dir, `roots-${count}.jsonl`);
-      await writeFile(
-        file,
-        lines([session(`roots-${count}`), ...chain(count), entry('reset', null, 'late reset')]),
-      );
+      const [firstRoot, ...rest] = chain(count);
+      // The original root lands in an older segment than the other entries.
+      await writeFile(file, lines([session(`roots-${count}`), firstRoot]));
+      const firstSync = await client.request('sync', { paths: [file] });
+      const { sourceId } = firstSync.sources[0];
+      if (bounded) rest[100] = entry('early-reset', '@header', 'reset inside the prefix');
+      await appendFile(file, lines([...rest, entry('reset', null, 'late reset')]));
       const synced = await client.request('sync', { paths: [file] });
-      assert.equal(synced.added, count + 2);
-      const [{ sourceId }] = (
-        await client.request('search', {
-          query: '"late reset"',
-          filters: { sessionId: `roots-${count}` },
-        })
-      ).hits;
+      assert.equal(synced.added, count);
       await rm(file);
-      const result = await readHistoricalContext((op, args) => client.request(op, args), {
-        sourceId,
-        entryId: '@header',
-        after: 1,
+      const input = { sourceId, entryId: '@header', after: 1 };
+      const request = (op, args) => client.request(op, args);
+      const result = await readHistoricalContext(request, input);
+      const skewed = await readHistoricalContext((op, args) => {
+        if (op === 'read' && args.entryId?.roots === true) {
+          throw Object.assign(new Error('INVALID_ARGUMENT: childrenOf must be a string'), {
+            code: 'INVALID_ARGUMENT',
+          });
+        }
+        return request(op, args);
+      }, input);
+      assert.deepEqual(skewed, result);
+      const rejected = Object.assign(new Error('INVALID_ARGUMENT: invalid selector'), {
+        code: 'INVALID_ARGUMENT',
       });
+      await assert.rejects(
+        readHistoricalContext((op, args) => {
+          if (op === 'read' && args.entryId?.roots === true) throw rejected;
+          return request(op, args);
+        }, input),
+        rejected,
+      );
       const [header, first] = result.context.entries;
       assert.equal(first.entryId, 'row-0');
       if (bounded) {
+        assert.deepEqual(
+          header.branches.map((branch) => branch.entryId),
+          ['early-reset'],
+        );
         assert.equal(header.branchesTruncated, true);
         assert.ok(
           result.context.warnings.some((warning) => warning.includes('@header was bounded')),
@@ -457,7 +475,180 @@ test('header discovers a late reset or explicitly marks the root list as bounded
   }
 });
 
-test('legacy v1 follows a non-adjacent direct child beyond ranked paging and caps branch references', async () => {
+test('a truncated ranked sibling search still follows the first source line', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chronicles-sibling-order-'));
+  const file = join(dir, 'siblings.jsonl');
+  const client = new Client(join(dir, 'index'));
+  try {
+    const request = (op, args) => client.request(op, args);
+    const siblings = Array.from({ length: 151 }, (_, i) => entry(`child-${i}`, 'A', 'same text'));
+    await writeFile(file, lines([session('siblings'), entry('A', null, 'anchor'), siblings[0]]));
+    const {
+      sources: [{ sourceId }],
+    } = await request('sync', { paths: [file] });
+    await appendFile(file, lines(siblings.slice(1)));
+    assert.equal((await request('sync', { paths: [file] })).added, 150);
+    await rm(file);
+
+    const { context } = await readHistoricalContext(request, { sourceId, entryId: 'A', after: 1 });
+    assert.deepEqual(
+      context.entries.map((e) => [e.entryId, e.line]),
+      [
+        ['A', 2],
+        ['child-0', 3],
+      ],
+    );
+    assert.deepEqual(
+      context.entries[0].branches.map((e) => e.entryId),
+      siblings.slice(1, 13).map((e) => e.id),
+    );
+    assert.equal(context.entries[0].branchesTruncated, true);
+  } finally {
+    client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('navigation matches whole parent IDs even when text search cannot represent them', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chronicles-exact-parent-'));
+  const client = new Client(join(dir, 'index'));
+  try {
+    const request = (op, args) => client.request(op, args);
+    for (const [size, id] of [
+      [256, 'X'.repeat(255) + 'A'],
+      [257, 'X'.repeat(256) + 'B'],
+      [8200, 'X'.repeat(8199) + 'C'],
+      [3, '?!#'],
+    ]) {
+      const file = join(dir, `exact-${size}.jsonl`);
+      const padding = size === 8200 ? chain(4100) : [];
+      const arrays = Array.from({ length: 28 }, (_, i) =>
+        entry(`array-${i}`, [id], 'not a stored link'),
+      );
+      await writeFile(
+        file,
+        lines([
+          session(`exact-${size}`),
+          entry(id, null, 'exact anchor'),
+          ...arrays,
+          entry('object', { id }, 'not a string'),
+          entry('wrong-case', id.toLowerCase() + (size === 3 ? '!' : ''), 'not equal'),
+          ...padding,
+          entry('actual', id, 'only genuine child'),
+        ]),
+      );
+      const {
+        sources: [{ sourceId }],
+      } = await request('sync', { paths: [file] });
+      await rm(file);
+
+      const result = await readHistoricalContext(request, { sourceId, entryId: id, after: 1 });
+      assert.equal(result.entry.entryId, id);
+      assert.deepEqual(
+        result.context.entries.map((e) => e.entryId),
+        [id, 'actual'],
+      );
+      assert.equal(result.context.entries[1].line, padding.length + arrays.length + 5);
+      assert.equal(result.context.hasMoreAfter, false);
+      assert.deepEqual(result.context.entries[0].branches, []);
+      assert.equal(result.context.entries[0].branchesTruncated, size === 256 ? undefined : true);
+
+      const exact = await request('read', { sourceId, entryId: { childrenOf: id, limit: 1 } });
+      assert.deepEqual(
+        exact.children.map((child) => child.entryId),
+        ['actual'],
+      );
+      assert.equal(exact.childrenTruncated, false);
+    }
+  } finally {
+    client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('searchable Unicode, quoted and multi-token IDs keep verified forks', async () => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'chronicles-searchable-parent-')));
+  const original = join(dir, 'original.jsonl');
+  const fork = join(dir, 'fork.jsonl');
+  const client = new Client(join(dir, 'index'));
+  try {
+    const ids = ['café42', 'café "with" \\ punctuation', `${'山'.repeat(100)} short token`];
+    const rows = (prefix) =>
+      ids.flatMap((id, i) => [entry(id, null, 'anchor'), entry(`${prefix}-${i}`, id, 'child')]);
+    await writeFile(original, lines([session('original'), ...rows('local')]));
+    await writeFile(fork, lines([session('fork', original), ...rows('fork')]));
+    const request = (op, args) => client.request(op, args);
+    const {
+      sources: [local, linked],
+    } = await request('sync', { paths: [original, fork] });
+    await Promise.all([rm(original), rm(fork)]);
+    for (const [i, entryId] of ids.entries()) {
+      const { context } = await readHistoricalContext(request, {
+        sourceId: local.sourceId,
+        entryId,
+        after: 1,
+      });
+      assert.deepEqual(
+        context.entries.map((row) => row.entryId),
+        [entryId, `local-${i}`],
+      );
+      assert.deepEqual(context.entries[0].branches, [
+        {
+          sourceId: linked.sourceId,
+          entryId: `fork-${i}`,
+          kind: 'forked-session',
+          sessionId: 'fork',
+        },
+      ]);
+      assert.equal(context.entries[0].branchesTruncated, undefined);
+    }
+  } finally {
+    client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('exact selection does not page through an unbounded number of array decoys', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chronicles-array-decoys-'));
+  const client = new Client(join(dir, 'index'));
+  try {
+    const request = (op, args) => client.request(op, args);
+    const file = join(dir, 'array-decoys.jsonl');
+    const entryId = 'X'.repeat(257);
+    const arrays = Array.from({ length: 8192 }, (_, i) =>
+      entry(`array-${i}`, [entryId], 'not a link'),
+    );
+    await writeFile(
+      file,
+      lines([
+        session('array-decoys'),
+        entry(entryId, null, 'anchor'),
+        ...arrays,
+        entry('far', entryId, 'real link'),
+      ]),
+    );
+    const {
+      sources: [{ sourceId }],
+    } = await request('sync', { paths: [file] });
+    await rm(file);
+    const exact = await request('read', { sourceId, entryId: 'far', rawLimit: 1 });
+    assert.equal(exact.entry.parentId, entryId);
+    const { children, childrenTruncated } = await request('read', {
+      sourceId,
+      entryId: { childrenOf: entryId },
+    });
+    assert.deepEqual(children, []);
+    assert.equal(childrenTruncated, true);
+    const { context } = await readHistoricalContext(request, { sourceId, entryId, after: 1 });
+    assert.equal(context.afterReturned, 0);
+    assert.equal(context.hasMoreAfter, null);
+  } finally {
+    client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('legacy v1 follows explicit children beyond the metadata scan cap and caps branches', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'chronicles-late-legacy-'));
   const index = join(dir, 'index');
   const file = join(dir, 'legacy-long.jsonl');
@@ -465,9 +656,8 @@ test('legacy v1 follows a non-adjacent direct child beyond ranked paging and cap
   let client;
   try {
     const header = { ...session('legacy-long'), version: 1 };
-    const rows = legacyRows(1100);
-    // An explicit reset makes the next physical line unrelated to the first
-    // message. The first real child is after the old 1050-record scan limit.
+    const rows = legacyRows(4300);
+    // The reset is not a child, and the first real child is beyond the old cap.
     rows[1].parentId = null;
     const branches = Array.from({ length: 14 }, (_, i) =>
       entry(`branch-${i}`, '@line:2', 'alternative'),
@@ -503,7 +693,7 @@ test('legacy v1 follows a non-adjacent direct child beyond ranked paging and cap
     client = new Client(index);
     const request = (op, args) => client.request(op, args);
     if (!writer) await request('sync', sync);
-    const [{ sourceId }] = (await request('search', { query: '"chain message 1098"' })).hits;
+    const [{ sourceId }] = (await request('search', { query: '"chain message 4298"' })).hits;
     await rm(file);
     await rm(other);
 
@@ -516,7 +706,7 @@ test('legacy v1 follows a non-adjacent direct child beyond ranked paging and cap
       children.children.map((child) => child.entryId),
       ['far-child', 'branch-0'],
     );
-    assert.equal(children.children[0].line, 1103);
+    assert.equal(children.children[0].line, 4303);
     assert.equal(children.childrenTruncated, true);
     assert.equal(children.raw, undefined);
     await assert.rejects(request('read', { sourceId, entryId: { childrenOf: 'missing' } }), {
@@ -536,11 +726,11 @@ test('legacy v1 follows a non-adjacent direct child beyond ranked paging and cap
     );
 
     const implicit = (
-      await readHistoricalContext(request, { sourceId, entryId: '@line:1100', after: 1 })
+      await readHistoricalContext(request, { sourceId, entryId: '@line:4300', after: 1 })
     ).context;
     assert.deepEqual(
       implicit.entries.map((e) => e.entryId),
-      ['@line:1100', '@line:1101'],
+      ['@line:4300', '@line:4301'],
     );
     assert.equal(implicit.hasMoreAfter, false);
     assert.equal(implicit.entries[1].branchesTruncated, undefined);
@@ -550,37 +740,111 @@ test('legacy v1 follows a non-adjacent direct child beyond ranked paging and cap
   }
 });
 
-test('bounded legacy metadata lookup still verifies adjacent links and does not claim absence', async () => {
+test('legacy v1 follows a deep window and still verifies links around archival irregularities', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'chronicles-bounded-legacy-'));
   const file = join(dir, 'legacy-long.jsonl');
   const client = new Client(join(dir, 'index'));
   try {
-    const rows = legacyRows(4100);
+    const rows = legacyRows(8300);
+    rows[0] = { ...rows[0], id: 'duplicate' };
     rows[1].parentId = null;
-    const header = { ...session('legacy-bounded'), version: 1 };
+    rows[4998].id = 'duplicate';
+    rows[8199] = session('embedded');
+    rows[8200] = { ...session('embedded-other'), parentId: null };
+    const header = { ...session('legacy-long'), version: 1 };
+    // A malformed line is a real archived row, and v1 still computes links for it.
     await writeFile(
       file,
-      lines([header, ...rows, entry('far-child', '@line:2', 'past the metadata cap')]),
+      lines([header, ...rows, entry('late-explicit', '@line:8200', 'later alternative')]).replace(
+        JSON.stringify(rows[6100]),
+        'malformed',
+      ),
     );
     const request = (op, args) => client.request(op, args);
-    await request('sync', { paths: [file] });
-    const [{ sourceId }] = (await request('search', { query: '"chain message 4098"' })).hits;
+    const {
+      sources: [{ sourceId }],
+    } = await request('sync', { paths: [file] });
     await rm(file);
     const followed = (
-      await readHistoricalContext(request, { sourceId, entryId: '@line:4100', after: 1 })
+      await readHistoricalContext(request, {
+        sourceId,
+        entryId: '@line:6100',
+        before: 20,
+        after: 20,
+      })
     ).context;
     assert.deepEqual(
-      followed.entries.map((e) => e.entryId),
-      ['@line:4100', '@line:4101'],
+      followed.entries.map((e) => e.line),
+      Array.from({ length: 41 }, (_, i) => 6080 + i),
     );
-    const far = await request('read', { sourceId, entryId: 'far-child' });
-    assert.equal(far.entry.parentId, '@line:2');
+    assert.equal(followed.entries[22].type, '_malformed');
+    assert.deepEqual(followed.warnings, []);
+    assert.equal(followed.hasMoreAfter, true);
+
+    const { children, childrenTruncated } = await request('read', {
+      sourceId,
+      entryId: { childrenOf: '@line:8200' },
+    });
+    assert.deepEqual(
+      children.map((e) => e.entryId),
+      ['embedded', '@line:8203', 'late-explicit'],
+    );
+    assert.equal(childrenTruncated, false);
+
     const uncertain = (
-      await readHistoricalContext(request, { sourceId, entryId: '@line:2', after: 1 })
+      await readHistoricalContext(request, { sourceId, entryId: 'duplicate', after: 1 })
     ).context;
     assert.equal(uncertain.afterReturned, 0);
     assert.equal(uncertain.hasMoreAfter, null);
     assert.equal(uncertain.entries[0].branchesTruncated, true);
+  } finally {
+    client.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a bounded legacy prefix does not follow explicit links past unseen implicit links', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'chronicles-legacy-prefix-'));
+  const client = new Client(join(dir, 'index'));
+  try {
+    const request = (op, args) => client.request(op, args);
+    const entryId = 'legacy-parent';
+    for (const mode of ['duplicate', 'embedded']) {
+      const file = join(dir, `${mode}.jsonl`);
+      const fillers = Array.from({ length: 4100 }, (_, i) =>
+        mode === 'duplicate'
+          ? entry(`reset-${i}`, null, 'reset')
+          : { ...session(`embedded-${i}`), parentId: null },
+      );
+      await writeFile(
+        file,
+        lines([
+          { ...session(mode), version: 1 },
+          entry(entryId, null, 'anchor'),
+          ...fillers,
+          ...(mode === 'duplicate' ? [entry(entryId, null, 'duplicate ID')] : []),
+          entry('implicit', undefined, 'earlier link'),
+          entry('explicit', entryId, 'later link'),
+        ]),
+      );
+      const {
+        sources: [{ sourceId }],
+      } = await request('sync', { paths: [file] });
+      await rm(file);
+      const early = await request('read', { sourceId, entryId: 'implicit', rawLimit: 1 });
+      const late = await request('read', { sourceId, entryId: 'explicit', rawLimit: 1 });
+      assert.equal(early.entry.parentId, entryId);
+      assert.equal(early.entry.line + 1, late.entry.line);
+      const { children, childrenTruncated } = await request('read', {
+        sourceId,
+        entryId: { childrenOf: entryId },
+      });
+      assert.deepEqual(children, []);
+      assert.equal(childrenTruncated, true);
+      const { context } = await readHistoricalContext(request, { sourceId, entryId, after: 1 });
+      assert.equal(context.afterReturned, 0);
+      assert.equal(context.hasMoreAfter, null);
+    }
   } finally {
     client.close();
     await rm(dir, { recursive: true, force: true });
