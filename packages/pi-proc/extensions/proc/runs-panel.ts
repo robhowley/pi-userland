@@ -21,7 +21,7 @@ const statuses = {
 const baseOverlayWidth = 78;
 const maxOverlayWidth = 100;
 const trackingGap = 2;
-const maxVisibleRuns = 16;
+const minListRows = 16;
 const rowsPerYield = 1024;
 const idWidth = 8;
 const markWidth = Math.max(...Object.values(statuses).map(({ mark }) => visibleWidth(mark)));
@@ -354,7 +354,8 @@ export function registerRunsCommand(
                       (!tree ? 'Reading runs…' : partialInBody ? 'Partial results' : emptyMessage));
                 const messages = message ? wrapTextWithAnsi(message, cardCols) : [];
                 const bodyLength = rows.length + messages.length;
-                const height = Math.max(1, tui.terminal.rows - 2);
+                const terminalRows = tui.terminal.rows;
+                const height = Math.max(1, terminalRows - 2);
                 const showFooter = height > 1 && cols >= 3;
                 const bodySpace = height - Number(showFooter) - 1 - cardHeader.length;
                 // Drop spacing, then the frame, before taking rows from a small viewport.
@@ -378,11 +379,9 @@ export function registerRunsCommand(
                 }
                 const listSpace = runSpace - Number(showHeadings);
                 const listPadding =
-                  tree && listSpace >= maxVisibleRuns
-                    ? Math.max(0, maxVisibleRuns - bodyLength)
-                    : 0;
+                  tree && listSpace >= minListRows ? Math.max(0, minListRows - bodyLength) : 0;
                 const spare =
-                  listSpace - Math.min(rows.length, maxVisibleRuns) - messages.length - listPadding;
+                  listSpace - Math.min(rows.length, minListRows) - messages.length - listPadding;
                 const cardPadding = framed && rows.length > 0 && spare >= 1;
                 const bottomGap = cardPadding && spare >= 2;
                 const viewport =
@@ -400,16 +399,22 @@ export function registerRunsCommand(
                   line(theme.style(fit(title, cols), { fg: 'accent', bold: true })),
                   ...cardHeader.map(card),
                 ];
+                // Cap growth at 60% including the chrome, without shrinking the normal viewport.
+                const chromeHeight = height - viewport + header.length;
+                const runLimit = Math.max(
+                  minListRows,
+                  Math.floor(terminalRows * 0.6) - chromeHeight,
+                );
                 // On very short terminals, let the header scroll too so every row is reachable.
                 const lines = header.length < viewport ? header.splice(0) : [];
                 const space = viewport - lines.length;
                 const total = header.length + bodyLength;
-                // Even when a wrapped header scrolls, only runs count toward the cap.
-                const capRuns = rows.length > maxVisibleRuns;
-                lastOffset = Math.max(0, total - space, capRuns ? total - maxVisibleRuns : 0);
+                // When the header scrolls too, count it separately from the run limit.
+                const capRuns = rows.length > runLimit;
+                lastOffset = Math.max(0, total - space, capRuns ? total - runLimit : 0);
                 offset = Math.min(offset, lastOffset);
                 pageSize = capRuns
-                  ? Math.min(space, Math.max(0, header.length - offset) + maxVisibleRuns)
+                  ? Math.min(space, Math.max(0, header.length - offset) + runLimit)
                   : space;
                 const pageEnd = Math.min(total, offset + pageSize);
                 let showTrackingLegend = false;
