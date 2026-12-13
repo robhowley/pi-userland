@@ -13,7 +13,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OkfDiagnostic } from 'okf-search-native';
 import { isDefaultPersonalBundle, type MemoryConfig } from './config.js';
-import { isSearchableMemoryPath, MAX_DOCUMENT_BYTES } from './limits.js';
+import { isSearchableMemoryPath, MAX_DOCUMENT_BYTES, stripLeadingBom } from './limits.js';
 
 export interface MemoryWriteArgs {
   action?: 'save' | 'delete';
@@ -191,7 +191,13 @@ async function removeCreatedDirectories(
   }
 }
 
-/** Validate the exact full document before creating directories or publishing any bytes. */
+function belongsToBundle(name: string): Error {
+  return new Error(
+    `This path belongs to bundle ${JSON.stringify(name)}. Select that bundle explicitly.`,
+  );
+}
+
+/** Validate the full OKF content before creating directories or publishing any bytes. */
 export async function writeMemory(
   config: MemoryConfig,
   args: MemoryWriteArgs,
@@ -227,7 +233,10 @@ export async function writeMemory(
       );
     const { validateOkfDocument } = await import('okf-search-native');
     signal?.throwIfAborted();
-    const validation = validateOkfDocument({ path: documentPath, markdown });
+    const validation = validateOkfDocument({
+      path: documentPath,
+      markdown: stripLeadingBom(markdown),
+    });
     if (!validation.isValid) throw new Error(validationMessage(validation.errors));
   }
   signal?.throwIfAborted();
@@ -235,6 +244,7 @@ export async function writeMemory(
   const configuredFile = resolve(configuredRoot, ...parts);
   const root = await canonical(configuredRoot);
   const file = join(root, ...parts);
+  const nested: { name: string; root: string }[] = [];
   for (const other of config.bundles) {
     signal?.throwIfAborted();
     if (other.name === bundle.name) continue;
@@ -242,16 +252,23 @@ export async function writeMemory(
     // Retain lexical ownership checks when an unrelated registration is inaccessible.
     const otherRoot = await canonical(configuredOtherRoot).catch(() => configuredOtherRoot);
     if (
-      (contains(configuredRoot, configuredOtherRoot) &&
-        contains(configuredOtherRoot, configuredFile)) ||
-      (contains(root, otherRoot) && contains(otherRoot, file))
-    ) {
-      throw new Error(
-        `This path belongs to bundle ${JSON.stringify(other.name)}. Select that bundle explicitly.`,
-      );
+      contains(configuredRoot, configuredOtherRoot) &&
+      contains(configuredOtherRoot, configuredFile)
+    )
+      throw belongsToBundle(other.name);
+    if (contains(root, otherRoot)) {
+      if (contains(otherRoot, file)) throw belongsToBundle(other.name);
+      nested.push({ name: other.name, root: otherRoot });
     }
   }
   const existing = await checkTarget(root, parts, signal);
+  const physicalFile = nested.length ? await canonical(file).catch(() => file) : file;
+  signal?.throwIfAborted();
+  if (physicalFile !== file) {
+    for (const other of nested) {
+      if (contains(other.root, physicalFile)) throw belongsToBundle(other.name);
+    }
+  }
   const result = {
     action,
     bundle: bundle.name,

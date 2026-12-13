@@ -7,8 +7,10 @@ use std::{
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
-fn error_code(message: &str) -> &str {
-    [
+fn error_code(error: &anyhow::Error, is_search: bool) -> &'static str {
+    let message = error.to_string();
+    let category = message.split_once(": ").map(|(category, _)| category);
+    if let Some(code) = [
         "INVALID_ARGUMENT",
         "INVALID_QUERY",
         "UNKNOWN_OPERATION",
@@ -18,8 +20,19 @@ fn error_code(message: &str) -> &str {
         "RECORD_TOO_LARGE",
     ]
     .into_iter()
-    .find(|code| message.contains(code))
-    .unwrap_or("INDEX_ERROR")
+    .find(|&code| category == Some(code))
+    {
+        return code;
+    }
+    if is_search
+        && matches!(
+            error.downcast_ref::<tantivy::TantivyError>(),
+            Some(tantivy::TantivyError::InvalidArgument(_))
+        )
+    {
+        return "INVALID_QUERY";
+    }
+    "INDEX_ERROR"
 }
 
 fn main() {
@@ -119,11 +132,13 @@ fn run() -> anyhow::Result<()> {
                     if !id.is_string() && !id.is_number() {
                         json!({"id":id,"ok":false,"error":{"code":"INVALID_ARGUMENT","message":"id must be a string or number"}})
                     } else {
+                        let is_search = request.get("op").and_then(Value::as_str) == Some("search");
                         match engine.handle(request) {
                             Ok(result) => json!({"id":id,"ok":true,"result":result}),
                             Err(error) => {
+                                let code = error_code(&error, is_search);
                                 let message = format!("{error:#}");
-                                json!({"id":id,"ok":false,"error":{"code":error_code(&message),"message":message}})
+                                json!({"id":id,"ok":false,"error":{"code":code,"message":message}})
                             }
                         }
                     }

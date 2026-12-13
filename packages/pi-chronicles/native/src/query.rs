@@ -5,16 +5,23 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use serde_json::{Value, json};
-use std::{collections::HashSet, ops::Bound, time::Instant};
+use std::{collections::HashSet, ops::Bound, path::Path, time::Instant};
 use tantivy::{
     DocAddress, DocId, Order, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyError, Term,
     collector::{Collector, Count, SegmentCollector, TopDocs},
     columnar::Column,
+    directory::Directory,
     error::DataCorruption,
     query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RangeQuery, TermQuery},
-    schema::{Field, IndexRecordOption, TantivyDocument, Value as TantivyValue},
+    schema::{
+        Field, IndexRecordOption, OwnedValue, TantivyDocument, Value as TantivyValue,
+        document::{DeserializeError, DocumentDeserialize, DocumentDeserializer},
+    },
     snippet::SnippetGenerator,
 };
+
+#[cfg(test)]
+mod tests;
 
 const MAX_CHILD_CANDIDATES: usize = 4096;
 const MAX_ROOT_SCAN_ENTRIES: usize = 1050;
@@ -26,13 +33,39 @@ fn exact(field: Field, value: &str) -> Box<dyn Query> {
     ))
 }
 
-fn metadata(doc: &TantivyDocument, field: Field) -> Result<EntryMetadata> {
-    serde_json::from_str(
-        doc.get_first(field)
-            .and_then(|v| v.as_str())
-            .context("corrupt stored entry metadata")?,
-    )
-    .context("corrupt stored entry metadata")
+fn metadata(value: Option<&str>) -> Result<EntryMetadata> {
+    serde_json::from_str(value.context("corrupt stored entry metadata")?)
+        .context("corrupt stored entry metadata")
+}
+
+struct FirstStoredValue(Option<(Field, OwnedValue)>);
+
+impl DocumentDeserialize for FirstStoredValue {
+    fn deserialize<'de, D: DocumentDeserializer<'de>>(
+        mut doc: D,
+    ) -> Result<Self, DeserializeError> {
+        Ok(Self(doc.next_field()?))
+    }
+}
+
+fn stored_metadata(
+    searcher: &Searcher,
+    address: DocAddress,
+    field: Field,
+) -> tantivy::Result<Option<String>> {
+    // Chronicles writes metadata before the potentially large stored text.
+    // Accept any other field order through the usual full lookup.
+    let FirstStoredValue(first) = searcher.doc(address)?;
+    if let Some((first_field, OwnedValue::Str(value))) = first
+        && first_field == field
+    {
+        return Ok(Some(value));
+    }
+    let doc = searcher.doc::<TantivyDocument>(address)?;
+    Ok(doc
+        .get_first(field)
+        .and_then(|v| v.as_str())
+        .map(str::to_owned))
 }
 
 type Timestamp = (i64, u32);
@@ -117,8 +150,8 @@ impl<C> DateSegmentCollector<C> {
         }
 
         let address = DocAddress::new(self.segment, doc);
-        let stored = self.dates.searcher.doc::<TantivyDocument>(address)?;
-        let entry = metadata(&stored, self.dates.metadata_field)
+        let stored = stored_metadata(&self.dates.searcher, address, self.dates.metadata_field)?;
+        let entry = metadata(stored.as_deref())
             .map_err(|error| DataCorruption::comment_only(format!("{error:#}")))?;
         let date = entry
             .timestamp
@@ -152,6 +185,18 @@ impl<C: SegmentCollector> SegmentCollector for DateSegmentCollector<C> {
 }
 
 impl Chronicles {
+    fn query_searcher(&mut self) -> Result<Searcher> {
+        // Compare the entire atomically published metadata, including changes
+        // from segment merges. The snapshot must precede the reload: a racing
+        // commit may cause one extra reload, but cannot be missed.
+        let meta = self.index.directory().atomic_read(Path::new("meta.json"))?;
+        if meta != self.reader_meta {
+            self.reader.reload()?;
+            self.reader_meta = meta;
+        }
+        Ok(self.reader.searcher())
+    }
+
     fn entry_query(&self, source: &str, entry: &str) -> BooleanQuery {
         BooleanQuery::intersection(vec![
             exact(self.fields.kind, "entry"),
@@ -188,10 +233,7 @@ impl Chronicles {
     }
 
     fn entry_metadata(&self, searcher: &Searcher, address: DocAddress) -> Result<EntryMetadata> {
-        metadata(
-            &searcher.doc::<TantivyDocument>(address)?,
-            self.fields.metadata,
-        )
+        metadata(stored_metadata(searcher, address, self.fields.metadata)?.as_deref())
     }
 
     fn read_children(
@@ -300,8 +342,7 @@ impl Chronicles {
             bail!("INVALID_ARGUMENT: limit must be at least 1");
         }
         let offset = optional_u64(request, "offset", 0, 1000)? as usize;
-        self.reader.reload()?;
-        let searcher = self.reader.searcher();
+        let searcher = self.query_searcher()?;
         let text_query: Box<dyn Query> = if query_text.trim().is_empty() {
             Box::new(AllQuery)
         } else {
@@ -385,18 +426,26 @@ impl Chronicles {
         } else {
             searcher.search(&query, &collector)?
         };
-        let mut snippets = SnippetGenerator::create(&searcher, &query, self.fields.text)?;
-        snippets.set_max_num_chars(360);
+        let mut has_text_terms = false;
+        query.query_terms(&mut |term, _| has_text_terms |= term.field() == self.fields.text);
+        let snippets = if has_text_terms {
+            let mut generator = SnippetGenerator::create(&searcher, &query, self.fields.text)?;
+            generator.set_max_num_chars(360);
+            Some(generator)
+        } else {
+            None
+        };
         let mut hits = Vec::with_capacity(matches.len());
         for (score, address) in matches {
             let doc = searcher.doc::<TantivyDocument>(address)?;
-            let mut hit = serde_json::to_value(metadata(&doc, self.fields.metadata)?)?;
+            let value = doc.get_first(self.fields.metadata).and_then(|v| v.as_str());
+            let mut hit = serde_json::to_value(metadata(value)?)?;
             let text = doc
                 .get_first(self.fields.text)
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let snippet = snippets.snippet(text);
-            let fragment = snippet.fragment();
+            let snippet = snippets.as_ref().map(|generator| generator.snippet(text));
+            let fragment = snippet.as_ref().map_or("", |snippet| snippet.fragment());
             let preview: String = if fragment.is_empty() {
                 text.chars().take(360).collect()
             } else {
@@ -435,8 +484,7 @@ impl Chronicles {
             } else {
                 Some(required_string(selector, "childrenOf")?)
             };
-            self.reader.reload()?;
-            let searcher = self.reader.searcher();
+            let searcher = self.query_searcher()?;
             return match parent_id {
                 Some(id) => self.read_children(&searcher, source_id, id, limit),
                 None => self.read_roots(&searcher, source_id, limit),
@@ -449,13 +497,11 @@ impl Chronicles {
         if raw_limit == 0 {
             bail!("INVALID_ARGUMENT: rawLimit must be at least 1");
         }
-        self.reader.reload()?;
-        let searcher = self.reader.searcher();
+        let searcher = self.query_searcher()?;
         let address = self
             .find_entry(&searcher, source_id, entry_id)?
             .context("NOT_FOUND: archive entry not found")?;
-        let doc = searcher.doc::<TantivyDocument>(address)?;
-        let entry = metadata(&doc, self.fields.metadata)?;
+        let entry = self.entry_metadata(&searcher, address)?;
         let total_raw = entry.raw_bytes as usize;
         if raw_offset > total_raw {
             bail!("INVALID_ARGUMENT: rawOffset exceeds totalRawBytes");
@@ -504,8 +550,7 @@ impl Chronicles {
                 ancestor_error = Some("parent entry is missing from this source");
                 break;
             };
-            let doc = searcher.doc::<TantivyDocument>(address)?;
-            let meta = metadata(&doc, self.fields.metadata)?;
+            let meta = self.entry_metadata(&searcher, address)?;
             parent = meta.parent_id.clone();
             ancestors.push(meta);
         }
@@ -564,8 +609,7 @@ impl Chronicles {
     }
 
     pub fn status(&mut self) -> Result<Value> {
-        self.reader.reload()?;
-        let searcher = self.reader.searcher();
+        let searcher = self.query_searcher()?;
         let entry_count = searcher.search(&*exact(self.fields.kind, "entry"), &Count)?;
         let source_count = searcher.search(&*exact(self.fields.kind, "source"), &Count)?;
         let size_bytes: u64 = walkdir::WalkDir::new(&self.dir)

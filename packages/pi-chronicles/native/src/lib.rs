@@ -16,7 +16,7 @@ use std::{
 use tantivy::{
     Index, IndexReader, IndexWriter, ReloadPolicy, Term,
     collector::TopDocs,
-    directory::MmapDirectory,
+    directory::{Directory, MmapDirectory},
     query::{BooleanQuery, Occur, TermQuery},
     schema::{IndexRecordOption, TantivyDocument, Value as TantivyValue},
     tokenizer::{LowerCaser, RemoveLongFilter, SimpleTokenizer, TextAnalyzer},
@@ -29,7 +29,10 @@ pub struct Chronicles {
     pub(crate) dir: PathBuf,
     pub(crate) index: Index,
     pub(crate) reader: IndexReader,
+    reader_meta: Vec<u8>,
     pub(crate) fields: Fields,
+    #[cfg(test)]
+    fail_post_commit_reload: bool,
 }
 
 impl Chronicles {
@@ -87,6 +90,7 @@ impl Chronicles {
             #[cfg(unix)]
             File::open(&dir)?.sync_all()?;
         }
+        let reader_meta = index.directory().atomic_read(Path::new("meta.json"))?;
         let reader = index
             .reader_builder()
             .reload_policy(ReloadPolicy::Manual)
@@ -96,7 +100,10 @@ impl Chronicles {
             dir,
             index,
             reader,
+            reader_meta,
             fields,
+            #[cfg(test)]
+            fail_post_commit_reload: false,
         })
     }
 
@@ -104,9 +111,33 @@ impl Chronicles {
         Ok(self.index.writer_with_num_threads(1, 16_000_000)?)
     }
 
-    pub(crate) fn finish_writer(&mut self, mut writer: IndexWriter<TantivyDocument>) -> Result<()> {
-        writer.commit()?;
-        writer.wait_merging_threads()?;
+    pub(crate) fn finish_writer(
+        &mut self,
+        mut writer: IndexWriter<TantivyDocument>,
+        mut report: Value,
+    ) -> Result<Value> {
+        writer
+            .commit()
+            .context("write commit outcome not confirmed")?;
+        let merge = writer.wait_merging_threads().context("waiting for merges");
+        // A reload failure does not undo the commit. Reads and subsequent writes
+        // already reload before using checkpoints or entries.
+        let reload = self.reload_after_commit().context("refreshing the reader");
+        let warnings: Vec<_> = [merge, reload]
+            .into_iter()
+            .filter_map(|result| result.err().map(|error| format!("{error:#}")))
+            .collect();
+        if !warnings.is_empty() {
+            report["warning"] = json!(format!("Write committed; {}", warnings.join("; ")));
+        }
+        Ok(report)
+    }
+
+    fn reload_after_commit(&self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_post_commit_reload {
+            bail!("synthetic reload failure");
+        }
         self.reader.reload()?;
         Ok(())
     }
@@ -202,13 +233,12 @@ impl Chronicles {
         let _lock = locking::lock(&self.dir, "writer.lock", Some(Duration::from_secs(20)))?
             .expect("blocking lock");
         self.reader.reload()?;
-        let existed = self.checkpoint(source_id)?.is_some();
-        if existed {
-            let writer = self.writer()?;
-            writer.delete_term(Term::from_field_text(self.fields.source_id, source_id));
-            self.finish_writer(writer)?;
+        if self.checkpoint(source_id)?.is_none() {
+            return Ok(json!({"sourceId":source_id,"forgotten":false}));
         }
-        Ok(json!({"sourceId":source_id,"forgotten":existed}))
+        let writer = self.writer()?;
+        writer.delete_term(Term::from_field_text(self.fields.source_id, source_id));
+        self.finish_writer(writer, json!({"sourceId":source_id,"forgotten":true}))
     }
 }
 

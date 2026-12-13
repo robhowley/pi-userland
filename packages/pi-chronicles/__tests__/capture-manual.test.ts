@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ChroniclesRuntime, runtimeOptions } from '../extensions/chronicles/capture.js';
 import { DaemonClient } from '../extensions/chronicles/daemon-client.js';
 import chronicles from '../extensions/chronicles/index.js';
 import { NativeClient, nativeBinary } from '../extensions/chronicles/native.js';
@@ -116,6 +117,44 @@ describe.runIf(existsSync(binary))('manual history capture with the real native 
       (await native.request('search', { query, filters: { type: 'message' } })) as { total: number }
     ).total;
   }
+
+  it('manually syncs opted-in live history despite invalid curated-only settings', async () => {
+    await settings(agent, false);
+    const configureProject = (enabled: boolean) =>
+      writeFile(
+        join(project, '.pi', 'settings.json'),
+        JSON.stringify({
+          'pi-chronicles': { history: { enabled }, memory: { enabled: true, readOnly: 'typo' } },
+        }),
+      );
+    await configureProject(true);
+    await writeFile(current, jsonl(header('manual', project), message('1', 'manualmarker')));
+    await writeFile(
+      join(sessions, 'other.jsonl'),
+      jsonl(header('other', project), message('1', 'excludedmarker')),
+    );
+    const { start, request, command, notify } = extension();
+    await start();
+    await command();
+    expect(notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('Historical sync complete'),
+      'info',
+    );
+    expect(request.mock.calls.map(([op, args]) => [op, args?.['force']])).toEqual([
+      ['sync', true],
+      ['scan_history', true],
+    ]);
+    expect(await hits('manualmarker')).toBe(1);
+    expect(await hits('excludedmarker')).toBe(0);
+
+    await configureProject(false);
+    await appendFile(current, jsonl(message('2', 'disabledmarker')));
+    request.mockClear();
+    await command();
+    expect(notify).toHaveBeenLastCalledWith('pi-chronicles: History indexing disabled.', 'warning');
+    expect(request).not.toHaveBeenCalled();
+    expect(await hits('disabledmarker')).toBe(0);
+  });
 
   it('forces the live-only file after a held ordinary RPC without weakening stable-rewrite or bulk policy', async () => {
     await settings(agent, false);
@@ -311,6 +350,249 @@ describe.runIf(existsSync(binary))('manual history capture with the real native 
     ]);
     expect(await hits('confirmedmarker')).toBe(1);
   });
+
+  const maintenanceWarning = 'Write committed; refreshing the reader: synthetic reload failure';
+
+  // Inject the reporting fault at the acknowledgement, not by replacing the archive write.
+  function withMaintenanceWarning(reply: unknown, warning = maintenanceWarning) {
+    const { sources } = reply as { sources: { status: string; warning?: string }[] };
+    const committed = sources.find((source) => source.status === 'indexed');
+    expect(committed).toBeDefined();
+    committed!.warning = warning;
+    return reply;
+  }
+
+  it.each(['live', 'bulk', 'both'] as const)(
+    'reports a committed %s maintenance warning once without losing additions',
+    async (phase) => {
+      const { start, request, command, notify } = extension();
+      await start();
+      await Promise.all([
+        writeFile(current, jsonl(header('live', project), message('1', 'livemarker'))),
+        writeFile(
+          join(sessions, 'older.jsonl'),
+          jsonl(header('older', project), message('1', 'bulkmarker')),
+        ),
+      ]);
+      const warnAfterCommit: DaemonClient['request'] = async (op, args, signal) => {
+        const reply = await native.request(op, args, signal);
+        return phase === 'both' || (op === 'sync' ? phase === 'live' : phase === 'bulk')
+          ? withMaintenanceWarning(reply)
+          : reply;
+      };
+      request.mockImplementationOnce(warnAfterCommit).mockImplementationOnce(warnAfterCommit);
+
+      await command();
+      expect(await request.mock.results[0]?.value).toMatchObject({
+        added: 2,
+        sources: [{ status: 'indexed' }],
+      });
+      expect(await request.mock.results[1]?.value).toMatchObject({ added: 2, scanned: 2 });
+      expect(notify.mock.calls).toEqual([
+        [
+          `Historical sync complete with warnings: 4 entries added, bulk files checked: 2.\n${maintenanceWarning}`,
+          'warning',
+        ],
+      ]);
+      expect(await hits('livemarker')).toBe(1);
+      expect(await hits('bulkmarker')).toBe(1);
+    },
+  );
+
+  it('includes a maintenance warning from the ordinary pass joined by the command', async () => {
+    const { start, request, command, notify } = extension();
+    await start();
+    await writeFile(current, jsonl(header('live', project), message('1', 'livemarker')));
+    const held = gate();
+    request.mockImplementationOnce(async (op, args, signal) => {
+      const reply = await native.request(op, args, signal);
+      await held.promise;
+      return withMaintenanceWarning(reply);
+    });
+    await vi.advanceTimersByTimeAsync(350);
+    const manual = command();
+    held.resolve();
+    await manual;
+    expect(notify.mock.calls).toEqual([
+      [
+        `Historical sync complete with warnings: 0 entries added, bulk files checked: 1.\n${maintenanceWarning}`,
+        'warning',
+      ],
+    ]);
+    expect(await hits('livemarker')).toBe(1);
+  });
+
+  it('includes a repeated live warning from the joined pass when both forced passes are clean', async () => {
+    const { start, request, command, notify, hint } = extension();
+    await start();
+    const held = gate();
+    request
+      .mockImplementationOnce(async (op, args, signal) =>
+        withMaintenanceWarning(await native.request(op, args, signal)),
+      )
+      .mockImplementationOnce(async (op, args, signal) => {
+        const reply = await native.request(op, args, signal);
+        await held.promise;
+        return withMaintenanceWarning(reply);
+      });
+    await writeFile(current, jsonl(header('live', project), message('1', 'firstmarker')));
+    await vi.advanceTimersByTimeAsync(350);
+    await request.mock.results[0]?.value;
+    expect(notify.mock.calls).toEqual([[`pi-chronicles: ${maintenanceWarning}`, 'warning']]);
+    notify.mockClear();
+
+    await appendFile(current, jsonl(message('2', 'secondmarker')));
+    hint();
+    await vi.advanceTimersByTimeAsync(350);
+    const manual = command();
+    held.resolve();
+    await manual;
+    expect(request.mock.calls.map(([op, args]) => [op, args?.['force']])).toEqual([
+      ['sync', undefined],
+      ['sync', undefined],
+      ['sync', true],
+      ['scan_history', true],
+    ]);
+    expect(await request.mock.results[1]?.value).toMatchObject({ added: 1 });
+    expect(await request.mock.results[2]?.value).toMatchObject({
+      added: 0,
+      sources: [{ status: 'unchanged' }],
+    });
+    expect(await request.mock.results[3]?.value).toMatchObject({ added: 0, scanned: 1 });
+    expect(await hits('secondmarker')).toBe(1);
+    expect(notify.mock.calls).toEqual([
+      [
+        `Historical sync complete with warnings: 0 entries added, bulk files checked: 1.\n${maintenanceWarning}`,
+        'warning',
+      ],
+    ]);
+  });
+
+  it('reports the joined live commit warning once when forced live sync fails', async () => {
+    const { start, request, command, notify } = extension();
+    await start();
+    await writeFile(current, jsonl(header('live', project), message('1', 'livemarker')));
+    const held = gate();
+    const failure = new Error('synthetic forced RPC disconnect');
+    request
+      .mockImplementationOnce(async (op, args, signal) => {
+        const reply = await native.request(op, args, signal);
+        await held.promise;
+        return withMaintenanceWarning(reply);
+      })
+      .mockRejectedValueOnce(failure);
+    await vi.advanceTimersByTimeAsync(350);
+    const manual = command();
+    held.resolve();
+    await manual;
+    expect(request.mock.calls.map(([op, args]) => [op, args?.['force']])).toEqual([
+      ['sync', undefined],
+      ['sync', true],
+    ]);
+    expect(await request.mock.results[0]?.value).toMatchObject({ added: 2 });
+    expect(await hits('livemarker')).toBe(1);
+    const forcedFailure =
+      'pi-chronicles: Current session sync unconfirmed; changes may have committed: synthetic forced RPC disconnect';
+    expect(notify.mock.calls).toContainEqual([forcedFailure, 'warning']);
+    expect(notify.mock.calls).toEqual([
+      [`pi-chronicles: ${maintenanceWarning}`, 'warning'],
+      [forcedFailure, 'warning'],
+    ]);
+  });
+
+  it.each([false, true])(
+    'includes a repeated warning from a joined bulk pass (also has source error: %s)',
+    async (sourceError) => {
+      await writeFile(current, jsonl(header('live', project), message('1', 'firstmarker')));
+      const notify = vi.fn();
+      const capture = new ChroniclesRuntime({
+        ...runtimeOptions(),
+        onError: notify,
+        historyPolicy: () => ({ agentDir: agent, cwd: project, projectTrusted: true }),
+      });
+      stop = () => capture.stop();
+      const held = gate();
+      const request = vi
+        .spyOn(DaemonClient.prototype, 'request')
+        .mockImplementation(native.request.bind(native))
+        .mockImplementationOnce(async (op, args, signal) =>
+          withMaintenanceWarning(await native.request(op, args, signal)),
+        )
+        .mockImplementationOnce(async (op, args, signal) => {
+          const reply = await native.request(op, args, signal);
+          await held.promise;
+          return withMaintenanceWarning(reply);
+        });
+      await capture.scan();
+      expect(notify.mock.calls).toEqual([[maintenanceWarning]]);
+      notify.mockClear();
+
+      await appendFile(current, jsonl(message('2', 'secondmarker')));
+      if (sourceError) await writeFile(join(sessions, 'bad.jsonl'), jsonl(header('bad', '.')));
+      const automatic = capture.scan();
+      const automaticResult = sourceError
+        ? expect(automatic).rejects.toThrow('1 source errors')
+        : expect(automatic).resolves.toMatchObject({ added: 1 });
+      const manual = capture.syncHistory();
+      held.resolve();
+      await automaticResult;
+      const outcome = await manual;
+      expect(request.mock.calls.map(([op, args]) => [op, args?.['force']])).toEqual([
+        ['scan_history', false],
+        ['scan_history', false],
+        ['scan_history', true],
+      ]);
+      expect(outcome.issues).toHaveLength(sourceError ? 1 : 0);
+      expect(outcome.added).toBe(0);
+      expect(await hits('secondmarker')).toBe(1);
+      expect(notify).not.toHaveBeenCalled();
+      expect(outcome.warnings).toEqual([maintenanceWarning]);
+    },
+  );
+
+  it('reports changed automatic live maintenance warnings without repeating an identical warning', async () => {
+    const { start, request, notify, hint } = extension();
+    await start();
+    const warnAfterCommit: DaemonClient['request'] = async (op, args, signal) =>
+      withMaintenanceWarning(await native.request(op, args, signal));
+    request.mockImplementationOnce(warnAfterCommit).mockImplementationOnce(warnAfterCommit);
+    await writeFile(current, jsonl(header('live', project), message('1', 'firstmarker')));
+    await vi.advanceTimersByTimeAsync(350);
+    await request.mock.results[0]?.value;
+    await appendFile(current, jsonl(message('2', 'secondmarker')));
+    hint();
+    await vi.advanceTimersByTimeAsync(350);
+    await request.mock.results[1]?.value;
+    expect(notify.mock.calls).toEqual([[`pi-chronicles: ${maintenanceWarning}`, 'warning']]);
+    expect(await hits('secondmarker')).toBe(1);
+  });
+
+  it.each([false, true])(
+    'reports one bounded automatic bulk warning (also has source error: %s)',
+    async (sourceError) => {
+      const { start, request, notify } = extension();
+      const warning = maintenanceWarning + 'x'.repeat(1024);
+      await writeFile(current, jsonl(header('live', project), message('1', 'livemarker')));
+      if (sourceError) await writeFile(join(sessions, 'bad.jsonl'), jsonl(header('bad', '.')));
+      request.mockImplementationOnce(async (op, args, signal) =>
+        withMaintenanceWarning(await native.request(op, args, signal), warning),
+      );
+      await start();
+      expect(notify.mock.calls).toEqual([
+        [
+          sourceError
+            ? expect.stringMatching(
+                /History scan failed: Chronicles scan encountered 1 source errors[^\n]+\nWrite committed;/,
+              )
+            : `pi-chronicles: ${warning.slice(0, 512)}`,
+          'warning',
+        ],
+      ]);
+      expect(notify.mock.lastCall?.[0]).toContain(warning.slice(0, 512));
+      expect(notify.mock.lastCall?.[0]).not.toContain(warning.slice(0, 513));
+      expect(await hits('livemarker')).toBe(1);
+    },
+  );
 
   it('counts live and bulk additions exactly once, then reports zero on replay', async () => {
     const { start, command, notify } = extension();

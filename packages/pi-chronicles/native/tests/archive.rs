@@ -125,6 +125,52 @@ fn complete_current_and_legacy_schema_is_searchable_and_lossless() {
 }
 
 #[test]
+fn only_pi_content_blocks_lose_opaque_fields_in_search() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("session.jsonl");
+    write_records(
+        &path,
+        &[
+            header(),
+            json!({"type":"custom_message","id":"custom","content":[{"type":"image","data":"opaquecustomimage"}]}),
+            json!({"type":"context_edit","id":"edit","replacement":{"content":[{"type":"image","data":"opaqueeditimage"}]}}),
+            json!({"type":"compaction","id":"compact","systemMessage":{"content":[{"type":"text","text":"prompt","textSignature":"opaquecheckpointsignature"}]}}),
+            json!({"type":"custom","id":"other","message":{"content":[{"type":"image","data":"customlookalike"}]}}),
+        ],
+    );
+    let assistant = json!({"type":"message","id":"assistant","message":{"role":"assistant","content":[{
+        "type":"toolCall","id":"call","name":"tool","thoughtSignature":"opaquethoughtsignature",
+        "arguments":{"value":{"type":"image","data":"ordinarytypedimage"}}
+    }]}});
+    let raw = format!(" \t{assistant}  \r");
+    append(&path, format!("{raw}\n").as_bytes());
+    let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
+    let indexed = sync(&mut engine, &path);
+    for (query, count) in [
+        ("ordinarytypedimage", 1),
+        (
+            "data.message.content.arguments.value.data:ordinarytypedimage",
+            1,
+        ),
+        ("customlookalike", 1),
+        ("opaquecustomimage", 0),
+        ("opaqueeditimage", 0),
+        ("opaquecheckpointsignature", 0),
+        ("opaquethoughtsignature", 0),
+        (
+            "data.message.content.thoughtSignature:opaquethoughtsignature",
+            0,
+        ),
+    ] {
+        assert_eq!(search(&mut engine, query)["total"], count, "{query}");
+    }
+    assert_eq!(
+        read_all(&mut engine, source_id(&indexed), "assistant", 127),
+        raw.as_bytes()
+    );
+}
+
+#[test]
 fn automatic_scans_use_source_policy_before_ingest_or_rewrite() {
     let tmp = TempDir::new().unwrap();
     let agent = tmp.path().join("agent");
@@ -734,6 +780,60 @@ fn protocol_rejects_oversized_frames_and_recovers_at_next_line() {
     assert_eq!(lines[0]["error"]["code"], "INVALID_ARGUMENT");
     assert_eq!(lines[1]["id"], 2);
     assert_eq!(lines[1]["ok"], true);
+}
+
+#[test]
+fn protocol_error_codes_do_not_read_categories_from_caller_text() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("session.jsonl");
+    write_records(
+        &path,
+        &[
+            header(),
+            json!({"type":"custom","id":"flag","data":{"flag":true}}),
+        ],
+    );
+    let index = temp.path().join("index");
+    sync(&mut Chronicles::open(&index).unwrap(), &path);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-chronicles"))
+        .arg("--index-dir")
+        .arg(index)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"id":1,"op":"search","query":"ordinary_INVALID_ARGUMENT:value"}
+{"id":2,"op":"search","query":"data.data.flag:[false TO true]"}
+{"id":3,"op":"search","query":"data.data.flag:true","limit":-1}
+{"id":4,"op":"ordinary_INVALID_ARGUMENT"}
+"#,
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies: Vec<Value> = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let codes: Vec<_> = replies
+        .iter()
+        .map(|reply| reply["error"]["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "INVALID_QUERY",
+            "INVALID_QUERY",
+            "INVALID_ARGUMENT",
+            "UNKNOWN_OPERATION"
+        ]
+    );
 }
 
 #[test]

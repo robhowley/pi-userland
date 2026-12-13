@@ -543,15 +543,27 @@ impl Chronicles {
         let mut malformed = 0u64;
         let mut excluded = 0u64;
         let mut missing_roots = Vec::new();
+        let mut walked_dirs = HashSet::new();
+        let overlapping_roots_possible = roots.len() > 1;
         for root in roots {
-            if !Path::new(&root).exists() {
+            let root_path = Path::new(&root);
+            if !root_path.exists() {
                 missing_roots.push(root);
                 continue;
             }
-            for item in WalkDir::new(&root).follow_links(false) {
+            let resolved_root = if overlapping_roots_possible {
+                root_path.canonicalize().ok()
+            } else {
+                None
+            };
+            let mut dirs = Vec::new();
+            let mut walk_failed = false;
+            let mut walk = WalkDir::new(&root).follow_links(false).into_iter();
+            while let Some(item) = walk.next() {
                 let item = match item {
                     Ok(item) => item,
                     Err(error) => {
+                        walk_failed = true;
                         errors += 1;
                         if sources.len() < 100 {
                             sources.push(json!({"status":"error","error":error.to_string()}));
@@ -559,20 +571,34 @@ impl Chronicles {
                         continue;
                     }
                 };
+                if item.file_type().is_dir()
+                    && let Some(resolved_root) = &resolved_root
+                    && let Ok(relative) = item.path().strip_prefix(root_path)
+                {
+                    // WalkDir follows an explicitly named root, but no links below it.
+                    let physical = resolved_root.join(relative);
+                    if walked_dirs.contains(&physical) {
+                        walk.skip_current_dir();
+                    } else {
+                        dirs.push(physical);
+                    }
+                }
                 if !item.file_type().is_file()
                     || item.path().extension().and_then(|v| v.to_str()) != Some("jsonl")
                 {
                     continue;
                 }
-                let path = match item.path().canonicalize() {
-                    Ok(path) => path,
-                    Err(_) => item.path().to_path_buf(),
-                };
-                if !seen.insert(path.clone()) {
+                let resolved = item.path().canonicalize().ok();
+                let path = resolved.as_deref().unwrap_or(item.path());
+                if !seen.insert(path.to_path_buf()) {
                     continue;
                 }
                 scanned += 1;
-                let result = match self.sync_one(&path, force, policy, true) {
+                let result = match if resolved.is_some() {
+                    self.sync_resolved(path, force, policy, true)
+                } else {
+                    self.sync_one(path, force, policy, true)
+                } {
                     Ok(v) => v,
                     Err(error) => {
                         json!({"sourcePath":path.to_string_lossy(),"status":"error","error":format!("{error:#}")})
@@ -603,7 +629,22 @@ impl Chronicles {
                     )
                 {
                     sources.push(result);
+                } else if sources.len() == 100
+                    && result["warning"].is_string()
+                    && !sources.iter().any(|source| source["warning"].is_string())
+                {
+                    // Keep one warning in the bounded details without hiding the first error.
+                    let evict = sources
+                        .iter()
+                        .rposition(|source| source["status"] != "error")
+                        .unwrap_or(sources.len() - 1);
+                    sources.remove(evict);
+                    sources.push(result);
                 }
+            }
+            // An explicitly named child can still be readable after a failed parent walk.
+            if !walk_failed {
+                walked_dirs.extend(dirs);
             }
         }
         Ok(
@@ -627,34 +668,44 @@ impl Chronicles {
             }
             Err(e) => return Err(e).context("cannot resolve session path"),
         };
-        if !canonical.is_file() {
-            bail!("INVALID_ARGUMENT: session path is not a regular file");
+        self.sync_resolved(&canonical, force, policy, bulk)
+    }
+
+    fn sync_resolved(
+        &mut self,
+        canonical: &Path,
+        force: bool,
+        policy: Option<&HistoryPolicy>,
+        bulk: bool,
+    ) -> Result<Value> {
+        match std::fs::metadata(canonical) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => bail!("INVALID_ARGUMENT: session path is not a regular file"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(
+                    json!({"sourcePath":canonical.to_string_lossy(),"status":"missing","added":0}),
+                );
+            }
+            Err(error) => return Err(error).context("cannot inspect session path"),
         }
         let source_path = canonical
             .to_str()
             .context("session path must be UTF-8")?
             .to_string();
         let source_id = source_id_for_path(&source_path);
-        // Raw callers can skip the writer lock. Guarded callers must check the
-        // current settings against the source header even when bytes are unchanged.
-        self.reader.reload()?;
-        if policy.is_none()
-            && !force
-            && let Some(old) = self.checkpoint(&source_id)?
-            && old.pending.is_none()
-            && Stamp::of(&canonical)? == old.stamp
-        {
-            return Ok(
-                json!({"sourcePath":source_path,"sourceId":source_id,"status":"unchanged","added":0,"entries":old.entries,"offset":old.offset,"pendingBytes":old.stamp.len.saturating_sub(old.offset)}),
-            );
-        }
-        let _write_lock = locking::lock(&self.dir, "writer.lock", Some(Duration::from_secs(20)))?
-            .expect("blocking lock");
-        self.reader.reload()?;
-        let old = self.checkpoint(&source_id)?;
-        let mut source = File::open(&canonical)?;
+        let old = if !force || policy.is_some() {
+            self.reader.reload()?;
+            self.checkpoint(&source_id)?
+        } else {
+            None
+        };
+        let mut source = File::open(canonical)?;
         let stamp = Stamp::from_meta(&source.metadata()?);
-        if stamp != Stamp::of(&canonical)? {
+        let stable = |source: &File| -> Result<bool> {
+            Ok(stamp == Stamp::of(canonical)? && stamp == Stamp::from_meta(&source.metadata()?))
+        };
+        let changed_during_snapshot = || json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during snapshot","added":0});
+        if stamp != Stamp::of(canonical)? {
             return Ok(
                 json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed while opening","added":0}),
             );
@@ -691,14 +742,27 @@ impl Chronicles {
         if !allowed()? {
             return Ok(excluded());
         }
+        let unchanged = |old: &Checkpoint| json!({"sourcePath":source_path,"sourceId":source_id,"status":"unchanged","added":0,"entries":old.entries,"offset":old.offset,"pendingBytes":stamp.len.saturating_sub(old.offset)});
         if !force
             && let Some(old) = &old
             && old.pending.is_none()
             && stamp == old.stamp
         {
-            return Ok(
-                json!({"sourcePath":source_path,"sourceId":source_id,"status":"unchanged","added":0,"entries":old.entries,"offset":old.offset,"pendingBytes":stamp.len.saturating_sub(old.offset)}),
-            );
+            return if source_policy.is_none() || stable(&source)? {
+                Ok(unchanged(old))
+            } else {
+                Ok(changed_during_snapshot())
+            };
+        }
+        let _write_lock = locking::lock(&self.dir, "writer.lock", Some(Duration::from_secs(20)))?
+            .expect("blocking lock");
+        self.reader.reload()?;
+        let old = self.checkpoint(&source_id)?;
+        if !stable(&source)? {
+            return Ok(changed_during_snapshot());
+        }
+        if !allowed()? {
+            return Ok(excluded());
         }
         let append = match &old {
             Some(old)
@@ -715,10 +779,7 @@ impl Chronicles {
                 .as_ref()
                 .is_some_and(|old| old.pending.is_none() && old.stamp == stamp)
         {
-            let old = old.as_ref().unwrap();
-            return Ok(
-                json!({"sourcePath":source_path,"sourceId":source_id,"status":"unchanged","added":0,"entries":old.entries,"offset":old.offset,"pendingBytes":stamp.len.saturating_sub(old.offset)}),
-            );
+            return Ok(unchanged(old.as_ref().unwrap()));
         }
         let rewrite = old.is_some() && !append;
         let start = if append {
@@ -726,38 +787,20 @@ impl Chronicles {
         } else {
             0
         };
-        let changed_during_snapshot = || json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during snapshot","added":0});
-        let end = if append {
-            match append_end(&mut source, start, stamp.len) {
-                Ok(end) => end,
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Ok(changed_during_snapshot());
-                }
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            stamp.len
-        };
-        let mut spool = tempfile::tempfile_in(&self.dir)?;
-        source.seek(SeekFrom::Start(start))?;
-        let copied = std::io::copy(&mut (&mut source).take(end - start), &mut spool)?;
-        if copied != end - start
-            || stamp != Stamp::of(&canonical)?
-            || stamp != Stamp::from_meta(&source.metadata()?)
-        {
-            return Ok(changed_during_snapshot());
-        }
-        // The skipped tail still counts for the per-record limit and the durable stamp.
-        if append && stamp.len - end > MAX_RECORD_BYTES as u64 {
-            bail!(RECORD_TOO_LARGE);
-        }
-        spool.seek(SeekFrom::Start(0))?;
         let mut cp = if append {
             old.as_ref().unwrap().clone()
         } else {
+            // Raw candidates use the usual record limit, not the guarded 1 MiB header cap.
+            source.seek(SeekFrom::Start(0))?;
             let mut line = Vec::new();
-            let mut reader = BufReader::new(&mut spool);
-            if read_record(&mut reader, &mut line)? == 0 || line.last() != Some(&b'\n') {
+            read_record(
+                &mut BufReader::new((&mut source).take(stamp.len)),
+                &mut line,
+            )?;
+            if !stable(&source)? {
+                return Ok(changed_during_snapshot());
+            }
+            if line.last() != Some(&b'\n') {
                 return Ok(
                     json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"session header not yet complete","added":0}),
                 );
@@ -791,6 +834,27 @@ impl Chronicles {
                 pending: None,
             }
         };
+        let end = if append {
+            match append_end(&mut source, start, stamp.len) {
+                Ok(end) => end,
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(changed_during_snapshot());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            stamp.len
+        };
+        let mut spool = tempfile::tempfile_in(&self.dir)?;
+        source.seek(SeekFrom::Start(start))?;
+        let copied = std::io::copy(&mut (&mut source).take(end - start), &mut spool)?;
+        if copied != end - start || !stable(&source)? {
+            return Ok(changed_during_snapshot());
+        }
+        // The skipped tail still counts for the per-record limit and the durable stamp.
+        if append && stamp.len - end > MAX_RECORD_BYTES as u64 {
+            bail!(RECORD_TOO_LARGE);
+        }
         spool.seek(SeekFrom::Start(0))?;
         let mut line = Vec::new();
         {
@@ -824,7 +888,7 @@ impl Chronicles {
         let sample = SAMPLE_BYTES.min(cp.offset);
         cp.head_hash = hash_range(&mut source, 0, sample)?;
         cp.tail_hash = hash_range(&mut source, cp.offset - sample, sample)?;
-        if stamp != Stamp::of(&canonical)? || stamp != Stamp::from_meta(&source.metadata()?) {
+        if !stable(&source)? {
             return Ok(
                 json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during validation","added":0}),
             );
@@ -857,8 +921,8 @@ impl Chronicles {
                     &format!("source:{source_id}"),
                 ));
                 writer.add_document(pending_cp.document(self)?)?;
-                self.finish_writer(writer)?;
-                return Ok(
+                return self.finish_writer(
+                    writer,
                     json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"waiting for a second stable complete snapshot","retryAfterMs":REWRITE_SETTLE_MS,"added":0}),
                 );
             }
@@ -917,8 +981,8 @@ impl Chronicles {
         if !allowed()? {
             return Ok(excluded());
         }
-        self.finish_writer(writer)?;
-        Ok(
+        self.finish_writer(
+            writer,
             json!({"sourcePath":source_path,"sourceId":source_id,"status":"indexed","added":added,"entries":cp.entries,"offset":cp.offset,"pendingBytes":stamp.len.saturating_sub(cp.offset),"rewritten":rewrite,"malformed":malformed,"diagnostics":diagnostics}),
         )
     }
@@ -955,6 +1019,171 @@ mod tests {
             append_end(&mut source, start, len).unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn reports_committed_ingest_and_forget_after_reader_reload_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let index = temp.path().join("index");
+        write_header(&path, temp.path());
+        let mut engine = Chronicles::open(&index).unwrap();
+        engine.fail_post_commit_reload = true;
+        let result = engine.handle(json!({"op":"sync","paths":[path]})).unwrap();
+        let source = &result["sources"][0];
+        assert_eq!(source["status"], "indexed");
+        assert_eq!(result["added"], 1);
+        assert!(
+            source["warning"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic reload failure")
+        );
+        let source_id = source["sourceId"].as_str().unwrap();
+        let mut reader = Chronicles::open(&index).unwrap();
+        assert_eq!(
+            reader.handle(json!({"op":"status"})).unwrap()["entryCount"],
+            1
+        );
+        assert_eq!(reader.checkpoint(source_id).unwrap().unwrap().entries, 1);
+        let result = engine
+            .handle(json!({"op":"forget","sourceId":source_id}))
+            .unwrap();
+        assert_eq!(result["forgotten"], true);
+        assert!(
+            result["warning"]
+                .as_str()
+                .unwrap()
+                .starts_with("Write committed")
+        );
+        assert_eq!(
+            reader.handle(json!({"op":"status"})).unwrap()["entryCount"],
+            0
+        );
+        assert!(reader.checkpoint(source_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn scan_keeps_one_committed_warning_beyond_the_detail_limit_and_the_first_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let padding = temp.path().join("padding");
+        std::fs::create_dir(&padding).unwrap();
+        for i in 0..99 {
+            std::fs::write(padding.join(format!("{i}.jsonl")), "{}\n").unwrap();
+        }
+        let bad = temp.path().join("bad.jsonl");
+        write_header(&bad, Path::new("."));
+        let committed = temp.path().join("committed.jsonl");
+        let also_committed = temp.path().join("also-committed.jsonl");
+        write_header(&committed, temp.path());
+        write_header(&also_committed, temp.path());
+        let index = temp.path().join("index");
+        let mut engine = Chronicles::open(&index).unwrap();
+        engine.fail_post_commit_reload = true;
+        let result = engine
+            .handle(
+                json!({"op":"scan_history","roots":[padding,bad,committed,also_committed],
+                "historyPolicy":{"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}}),
+            )
+            .unwrap();
+        assert_eq!(result["detailsLimitedTo"], 100);
+        assert_eq!(result["scanned"], 102);
+        assert_eq!(result["indexed"], 2);
+        assert_eq!(result["added"], 2);
+        assert_eq!(result["errors"], 1);
+        let sources = result["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 100);
+        assert!(sources.iter().any(|source| source["status"] == "error"));
+        let warnings: Vec<_> = sources
+            .iter()
+            .filter(|source| source["warning"].is_string())
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(
+            warnings[0]["sourcePath"],
+            json!(committed.canonicalize().unwrap())
+        );
+        assert_eq!(warnings[0]["status"], "indexed");
+        assert_eq!(warnings[0]["added"], 1);
+        assert!(
+            warnings[0]["warning"]
+                .as_str()
+                .unwrap()
+                .contains("synthetic reload failure")
+        );
+        let mut reader = Chronicles::open(&index).unwrap();
+        assert_eq!(
+            reader.handle(json!({"op":"status"})).unwrap()["entryCount"],
+            2
+        );
+    }
+
+    fn write_header(path: &Path, project: &Path) {
+        let header = json!({"type":"session","id":"synthetic","cwd":project});
+        std::fs::write(path, format!("{header}\n")).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn overlapping_roots_keep_explicit_symlink_and_missing_root_coverage() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let nested = root.join("nested");
+        let external = temp.path().join("external");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&external).unwrap();
+        write_header(&root.join("a.jsonl"), temp.path());
+        write_header(&nested.join("b.jsonl"), temp.path());
+        write_header(&external.join("c.jsonl"), temp.path());
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&external, &link).unwrap();
+        let missing = root.join("missing");
+        let index = temp.path().join("index");
+        let mut engine = Chronicles::open(&index).unwrap();
+        for (roots, count, added) in [
+            (vec![&root, &nested, &missing], 2, 2),
+            (vec![&nested, &root, &link, &missing], 3, 1),
+            (vec![&root, &nested, &link, &missing], 3, 0),
+        ] {
+            let scan = engine.handle(json!({"op":"scan","roots":roots})).unwrap();
+            assert_eq!(scan["scanned"], count);
+            assert_eq!(scan["added"], added);
+            assert_eq!(scan["missingRoots"], json!([missing]));
+            assert_eq!(scan["errors"], 0);
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn raw_non_session_does_not_need_space_to_create_a_spool() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("other.jsonl");
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, r#"{{"type":"not-a-session"}}"#).unwrap();
+        file.set_len(50_380_800).unwrap();
+        let index = temp.path().join("index");
+        let mut engine = Chronicles::open(&index).unwrap();
+        // Existing leases remain writable, while creating files in the index is denied.
+        drop(locking::lock(&index, "scan.lock", None).unwrap());
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = engine.handle(json!({"op":"scan","roots":[path]}));
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(result.unwrap()["sources"][0]["status"], "not_session");
+    }
+
+    #[test]
+    fn raw_preflight_does_not_apply_the_guarded_header_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let header = json!({"type":"session","id":"synthetic","cwd":temp.path()});
+        let mut file = File::create(&path).unwrap();
+        file.write_all(&vec![b' '; 1024 * 1024]).unwrap();
+        writeln!(file, "{header}").unwrap();
+        let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
+        let result = engine.handle(json!({"op":"scan","roots":[path]})).unwrap();
+        assert_eq!(result["added"], 1);
+        assert_eq!(result["sources"][0]["status"], "indexed");
     }
 
     #[test]

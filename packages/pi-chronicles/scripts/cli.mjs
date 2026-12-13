@@ -5,20 +5,31 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { finished } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { DaemonClient } from '../dist/extensions/chronicles/daemon-client.js';
 
-const args = process.argv.slice(2);
-const indexArg = args.indexOf('--index-dir');
-const indexDir =
-  indexArg >= 0
-    ? args[indexArg + 1]
-    : (process.env.PI_CHRONICLES_DIR ?? join(homedir(), '.pi', 'chronicles'));
-if (!indexDir || (indexArg >= 0 && !args[indexArg + 1]))
-  throw new Error('--index-dir requires PATH');
-const command = args[0] === 'daemon' ? args[1] : undefined;
-const help = args.includes('--help') || args.includes('-h') || command === 'help';
-if (help) {
-  console.log(`pi-chronicles: shared writer daemon and JSONL request proxy
+let client;
+try {
+  const { values, positionals } = parseArgs({
+    options: {
+      'index-dir': { type: 'string', multiple: true },
+      help: { type: 'boolean', short: 'h' },
+    },
+    allowPositionals: true,
+  });
+  const firstIndexDir = values['index-dir']?.[0];
+  if (firstIndexDir === '') throw new Error('--index-dir requires PATH');
+  const [mode, command, extra] = positionals;
+  const help = values.help || command === 'help';
+  if (
+    mode !== undefined &&
+    (mode !== 'daemon' ||
+      extra !== undefined ||
+      !(command === undefined ? help : ['start', 'status', 'stop', 'help'].includes(command)))
+  )
+    throw new Error('Expected daemon start, status, or stop; see --help.');
+  if (help) {
+    console.log(`pi-chronicles: shared writer daemon and JSONL request proxy
 
   pi-chronicles daemon start    Start or connect to the shared writer
   pi-chronicles daemon status   Check daemon without starting it
@@ -28,19 +39,18 @@ if (help) {
 The index defaults to ~/.pi/chronicles (or PI_CHRONICLES_DIR).
 The daemon owns both the historical writer and the persistent OKF index writers.
 See docs/protocol.md for history operations and README.md for curated-memory tools.`);
-  process.exit(0);
-}
-const script = fileURLToPath(new URL('./daemon.mjs', import.meta.url));
-const client = new DaemonClient({
-  indexDir,
-  daemonScript: script,
-  autoStart: command !== 'status' && command !== 'stop',
-});
-try {
+    process.exit(0);
+  }
+  const indexDir =
+    firstIndexDir ?? (process.env.PI_CHRONICLES_DIR || join(homedir(), '.pi', 'chronicles'));
+  client = new DaemonClient({
+    indexDir,
+    daemonScript: fileURLToPath(new URL('./daemon.mjs', import.meta.url)),
+    autoStart: command !== 'status' && command !== 'stop',
+    timeoutMs: command === 'status' ? 1000 : undefined,
+  });
   if (command) {
-    if (!['start', 'status', 'stop'].includes(command))
-      throw new Error(`Unknown daemon command ${command}.`);
-    console.log(JSON.stringify(await (command === 'stop' ? stopDaemon() : client.request('ping'))));
+    console.log(JSON.stringify(await daemonCommand(command, client, indexDir)));
   } else {
     const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
     const stdout = process.stdout;
@@ -58,8 +68,19 @@ try {
       let id = null;
       let response;
       try {
-        const request = JSON.parse(line);
-        id = request.id ?? null;
+        // The reviver visits nested IDs too. Keep their values untouched and
+        // use the source token only for the parsed request's own numeric ID.
+        const numericIds = new WeakMap();
+        const request = JSON.parse(line, function (key, value, context) {
+          if (key === 'id' && typeof value === 'number') numericIds.set(this, context.source);
+          return value;
+        });
+        id = request?.id ?? null;
+        if (typeof id === 'number') id = JSON.rawJSON(numericIds.get(request));
+        else if (typeof id !== 'string')
+          throw Object.assign(new Error('id must be a string or number'), {
+            code: 'INVALID_ARGUMENT',
+          });
         const { op } = request;
         if (typeof op !== 'string') throw new Error('Request must have op.');
         const requestArgs = Object.fromEntries(
@@ -96,28 +117,28 @@ try {
     }
   }
 } catch (error) {
-  if (command === 'status' && ['ENOENT', 'ECONNREFUSED'].includes(error?.code)) {
-    console.log(JSON.stringify({ running: false }));
-  } else {
-    console.error(`pi-chronicles: ${error instanceof Error ? error.message : String(error)}`);
-    process.exitCode = 1;
-  }
+  console.error(`pi-chronicles: ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
 } finally {
-  await client.close();
+  await client?.close();
 }
 
-async function stopDaemon() {
+async function daemonCommand(command, client, indexDir) {
+  if (command === 'start') return client.request('ping');
+  const stop = command === 'stop';
   let response;
   try {
-    response = await client.request('shutdown');
+    response = await client.request(stop ? 'shutdown' : 'ping');
   } catch (error) {
+    if (!stop && error?.code === 'DAEMON_UNRESPONSIVE') return { state: 'unresponsive' };
     if (!['ENOENT', 'ECONNREFUSED'].includes(error?.code)) throw error;
     const { daemonHasOwner } = await import('../dist/extensions/chronicles/service/server.js');
-    if (daemonHasOwner(indexDir))
-      throw new Error('Daemon owns the index but is not accepting requests. Retry daemon stop.');
-    return { running: false };
+    if (!daemonHasOwner(indexDir)) return { running: false };
+    if (!stop) return { running: true, state: 'not-listening' };
+    throw new Error('Daemon owns the index but is not accepting requests. Retry daemon stop.');
   }
-  if (response?.stopped !== true)
+  if (stop && response?.stopped !== true)
     throw new Error('Daemon acknowledged shutdown without confirming ownership was released.');
+  if (!stop && response?.writer !== 'active') return { state: 'unresponsive' };
   return response;
 }

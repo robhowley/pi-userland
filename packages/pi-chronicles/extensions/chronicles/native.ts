@@ -43,8 +43,27 @@ export class NativeError extends Error {
   }
 }
 
+const MUTATIONS = new Set([
+  'sync',
+  'scan',
+  'scan_history',
+  'forget',
+  'knowledge_refresh',
+  'knowledge_search',
+  'shutdown',
+]);
+
+export function unacknowledgedMutation(op: string, error: Error): NativeError | undefined {
+  if (!MUTATIONS.has(op)) return undefined;
+  return new NativeError(
+    'OUTCOME_UNKNOWN',
+    `Chronicles ${op} may have committed; no acknowledgement received. ${error.message}`,
+  );
+}
+
 interface Pending {
   id: number;
+  op: string;
   resolve(value: unknown): void;
   reject(error: Error): void;
   dispose(): void;
@@ -58,7 +77,7 @@ export interface NativeClientOptions {
   timeoutMs?: number;
 }
 
-/** One warm native reader. Requests are serialized, with one retry after a process crash. */
+/** One warm native helper. Requests are serialized; interrupted reads can retry once. */
 export class NativeClient implements RpcClient {
   private child: ChildProcessWithoutNullStreams | undefined;
   private readonly children = new Set<ChildProcessWithoutNullStreams>();
@@ -153,8 +172,9 @@ export class NativeClient implements RpcClient {
       return Promise.reject(new NativeError('CLOSED', 'Chronicles is shutting down.'));
     if (signal?.aborted)
       return Promise.reject(new NativeError('ABORTED', 'Chronicles request cancelled.'));
-    const child = this.ensureChild();
     const id = ++this.sequence;
+    const packet = `${JSON.stringify({ ...args, id, op })}\n`;
+    const child = this.ensureChild();
     const timeoutMs =
       this.options.timeoutMs ??
       (op === 'scan' || op === 'scan_history' ? 15 * 60_000 : op === 'sync' ? 120_000 : 30_000);
@@ -172,6 +192,7 @@ export class NativeClient implements RpcClient {
         this.fail(child, new NativeError('ABORTED', 'Chronicles request cancelled.'));
       this.pending = {
         id,
+        op,
         resolve: resolvePromise,
         reject,
         dispose: () => {
@@ -180,7 +201,7 @@ export class NativeClient implements RpcClient {
         },
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      child.stdin.write(`${JSON.stringify({ ...args, id, op })}\n`, (error) => {
+      child.stdin.write(packet, (error) => {
         if (error)
           this.fail(
             child,
@@ -286,8 +307,13 @@ export class NativeClient implements RpcClient {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
     const pending = this.pending;
     this.pending = undefined;
-    pending?.dispose();
-    pending?.reject(error);
+    if (pending) {
+      pending.dispose();
+      // A spawn failure proves there was no helper to receive the frame.
+      pending.reject(
+        (error.code === 'SPAWN' ? undefined : unacknowledgedMutation(pending.op, error)) ?? error,
+      );
+    }
   }
 
   close(timeoutMs = 3000): Promise<void> {

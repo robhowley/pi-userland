@@ -1,6 +1,6 @@
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { getAgentDir, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { loadOptions, SETTINGS_KEY } from '../options.js';
 
@@ -313,10 +313,21 @@ function allowedFields(value: Record<string, unknown>, names: string[], location
 
 function canonicalPath(path: string): string {
   try {
-    return realpathSync(path);
+    for (let ancestor = path; ; ancestor = dirname(ancestor)) {
+      try {
+        return join(realpathSync(ancestor), relative(ancestor, path));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      // Keep the configured spelling for dangling symlinks.
+      if (
+        ancestor === dirname(ancestor) ||
+        lstatSync(ancestor, { throwIfNoEntry: false })?.isSymbolicLink()
+      )
+        return path;
+    }
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return path;
+    if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return path;
     throw new Error(`${SETTINGS_KEY}: cannot inspect bundle folder ${path}: ${String(error)}`);
   }
 }

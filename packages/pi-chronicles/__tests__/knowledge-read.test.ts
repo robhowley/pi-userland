@@ -1,14 +1,16 @@
-import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { blockedMemoryWrite } from '../extensions/chronicles/memory/access.js';
 import type { MemoryConfig } from '../extensions/chronicles/memory/config.js';
 import { MAX_DOCUMENT_BYTES } from '../extensions/chronicles/memory/limits.js';
 import { readKnowledge } from '../extensions/chronicles/memory/read.js';
+import { writeMemory } from '../extensions/chronicles/memory/write.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...original, open: vi.fn(original.open) };
+  return { ...original, open: vi.fn(original.open), realpath: vi.fn(original.realpath) };
 });
 
 const input = { bundle: 'fixture', path: 'note.md', lineCount: 1 };
@@ -31,6 +33,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   vi.mocked(open).mockReset();
+  vi.mocked(realpath).mockReset();
   await rm(root, { recursive: true, force: true });
 });
 
@@ -69,6 +72,83 @@ it.each([
     code: 'ERR_ENCODING_INVALID_ENCODED_DATA',
   });
 });
+
+it.each(['read', 'overwrite', 'create'] as const)(
+  'uses the resolved nested bundle owner for %s',
+  async (action) => {
+    const actualFs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const physicalRoot = await actualFs.realpath(root);
+    const nested = join(physicalRoot, 'nested');
+    const alternate = join(physicalRoot, 'alternate-spelling');
+    await Promise.all([mkdir(nested), mkdir(alternate)]);
+    config.bundles.push({ name: 'nested', path: nested, description: 'Nested', readOnly: true });
+    const relativeNote = 'alternate-spelling/fixture.md';
+    const requestedFile = join(physicalRoot, relativeNote);
+    const ownedFile = join(nested, 'fixture.md');
+    const original = '---\ntype: decision\n---\n# Existing fixture\n';
+    if (action !== 'create') {
+      await Promise.all([writeFile(ownedFile, original), writeFile(requestedFile, original)]);
+    }
+    // Simulate two spellings resolving to the same owner without relying on volume casing.
+    vi.mocked(realpath).mockImplementation(async (path, options) => {
+      if (path === alternate) return nested;
+      if (path === requestedFile && action !== 'create') return ownedFile;
+      return actualFs.realpath(path, options);
+    });
+    expect(await blockedMemoryWrite(config, requestedFile, physicalRoot)).toContain(
+      'bundle "nested" is read-only',
+    );
+    const locator = { bundle: input.bundle, path: relativeNote };
+    const result =
+      action === 'read'
+        ? readKnowledge(config, locator)
+        : writeMemory(config, { ...locator, markdown: `${original}Edited.\n` });
+    await expect.soft(result).rejects.toThrow('This path belongs to bundle "nested".');
+    if (action === 'create') {
+      await expect(readFile(requestedFile)).rejects.toMatchObject({ code: 'ENOENT' });
+    } else {
+      expect(await readFile(requestedFile, 'utf8')).toBe(original);
+      expect(await readFile(ownedFile, 'utf8')).toBe(original);
+    }
+  },
+);
+
+it.each([
+  ['read', 'file'],
+  ['read', 'directory'],
+  ['write', 'file'],
+  ['write', 'directory'],
+] as const)(
+  'rejects %s through a descendant %s symlink before resolving the target',
+  async (action, kind) => {
+    const physicalRoot = await realpath(root);
+    const nested = join(physicalRoot, 'nested');
+    const ownedFile = join(nested, 'fixture.md');
+    await mkdir(nested);
+    config.bundles.push({ name: 'nested', path: nested, description: 'Nested', readOnly: true });
+    const original = '---\ntype: decision\n---\n# Existing fixture\n';
+    await writeFile(ownedFile, original);
+    const alias = kind === 'file' ? 'alias.md' : 'alias';
+    await symlink(
+      kind === 'file' ? ownedFile : nested,
+      join(physicalRoot, alias),
+      kind === 'file' ? 'file' : 'dir',
+    );
+    const path = kind === 'file' ? alias : `${alias}/fixture.md`;
+    const locator = { bundle: input.bundle, path };
+    const realpaths = vi.mocked(realpath);
+    realpaths.mockClear();
+    const result =
+      action === 'read'
+        ? readKnowledge(config, locator)
+        : writeMemory(config, { ...locator, markdown: `${original}Edited.\n` });
+    await expect(result).rejects.toThrow(/descendant (?:symlink|symbolic link)/u);
+    expect(await readFile(ownedFile, 'utf8')).toBe(original);
+    const resolved = realpaths.mock.calls.map(([candidate]) => candidate);
+    expect(resolved).not.toContain(join(physicalRoot, path));
+    if (kind === 'directory') expect(resolved).not.toContain(join(physicalRoot, alias));
+  },
+);
 
 it('accepts a file exactly at the byte limit', async () => {
   const bytes = Buffer.alloc(MAX_DOCUMENT_BYTES, 'a');

@@ -269,6 +269,34 @@ it('warns on invalid registry configuration even without active tools', async ()
   expect(notify).not.toHaveBeenCalledWith(expect.any(String), 'info');
 });
 
+it('detects duplicate bundle folders through an alias before the shared leaf exists', async () => {
+  const actual = join(temp, 'actual');
+  const alias = join(temp, 'alias');
+  await mkdir(actual);
+  await symlink(actual, alias, 'dir');
+  const missing = 'missing/deeper';
+  const first = { path: join(alias, missing), description: 'Alias' };
+  const options = (second: string) => ({
+    memory: {
+      bundles: {
+        alias: first,
+        actual: { path: join(actual, second), description: 'Actual' },
+      },
+    },
+  });
+  await settings(options('missing/distinct'));
+  expect(loadMemoryConfig(project, true).bundles.map(({ name }) => name)).toEqual([
+    'actual',
+    'alias',
+    'personal',
+  ]);
+  await settings(options(missing));
+  expect(() => loadMemoryConfig(project, true)).toThrow(
+    /bundles "actual" and "alias" use the same folder/u,
+  );
+  await expect(stat(join(actual, 'missing'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
 it('warns when setup cannot read the configured guidance', async () => {
   await settings({ history: { enabled: false }, memory: { guidanceFile: './missing.md' } });
   const { beforeAgentStart, notify } = registerChronicles(['memory_read']);

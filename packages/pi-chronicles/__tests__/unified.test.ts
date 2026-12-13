@@ -86,7 +86,7 @@ describe('unified retrieval', () => {
   it('searches both stores with one invocation and keeps result sets separate', async () => {
     const cfg = await config();
     const { memory, runtime } = stubs();
-    const res = parsed(await unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime));
+    const res = parsed(await unifiedSearch({ query: 'timeout' }, () => cfg, true, memory, runtime));
     expect(res.knowledge.hits[0].read).toEqual({
       source: 'knowledge',
       bundle: 'project',
@@ -114,7 +114,9 @@ describe('unified retrieval', () => {
       cfg.enabled = disabled !== 'knowledge';
       const history = disabled !== 'history';
       const { memory, runtime } = stubs();
-      const res = parsed(await unifiedSearch({ query: 'timeout' }, cfg, history, memory, runtime));
+      const res = parsed(
+        await unifiedSearch({ query: 'timeout' }, () => cfg, history, memory, runtime),
+      );
       expect(res[disabled]).toBeUndefined();
       expect(memory.search).toHaveBeenCalledTimes(cfg.enabled ? 1 : 0);
       expect(runtime.request).toHaveBeenCalledTimes(history ? 1 : 0);
@@ -127,7 +129,7 @@ describe('unified retrieval', () => {
     const res = parsed(
       await unifiedSearch(
         { query: '', source: 'history', historyFilters: { role: 'user' } },
-        cfg,
+        () => cfg,
         true,
         memory,
         runtime,
@@ -154,7 +156,7 @@ describe('unified retrieval', () => {
       const search = (historyOffset: number) =>
         unifiedSearch(
           { query: 'timeout', source: 'history', limit: 2, historyOffset },
-          cfg,
+          () => cfg,
           true,
           memory,
           runtime,
@@ -185,7 +187,7 @@ describe('unified retrieval', () => {
     const search = async (historyOffset: number) => {
       const result = await unifiedSearch(
         { query: 'timeout', source: 'history', limit: 20, historyOffset },
-        cfg,
+        () => cfg,
         true,
         memory,
         runtime,
@@ -212,11 +214,11 @@ describe('unified retrieval', () => {
     const { memory, runtime } = stubs();
     const failure = new Error('index corrupted');
     vi.mocked(runtime.request).mockRejectedValue(failure);
-    const res = parsed(await unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime));
+    const res = parsed(await unifiedSearch({ query: 'timeout' }, () => cfg, true, memory, runtime));
     expect(res.knowledge.hits).toHaveLength(1);
     expect(res.partial[0]).toContain('index corrupted');
     const historyOnly = () =>
-      unifiedSearch({ query: 'timeout', source: 'history' }, cfg, true, memory, runtime);
+      unifiedSearch({ query: 'timeout', source: 'history' }, () => cfg, true, memory, runtime);
     await expect(historyOnly()).rejects.toBe(failure);
 
     vi.mocked(runtime.request).mockResolvedValue({ hits: [], total: 0, offset: 0 });
@@ -229,7 +231,14 @@ describe('unified retrieval', () => {
     const { memory, runtime } = stubs();
     const reason = new Error('cancelled before search');
     await expect(
-      unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime, AbortSignal.abort(reason)),
+      unifiedSearch(
+        { query: 'timeout' },
+        () => cfg,
+        true,
+        memory,
+        runtime,
+        AbortSignal.abort(reason),
+      ),
     ).rejects.toBe(reason);
     expect(memory.search).not.toHaveBeenCalled();
     expect(runtime.flush).not.toHaveBeenCalled();
@@ -257,7 +266,7 @@ describe('unified retrieval', () => {
         return { hits: [], total: 0, offset: 0 };
       });
       await expect(
-        unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime, controller.signal),
+        unifiedSearch({ query: 'timeout' }, () => cfg, true, memory, runtime, controller.signal),
       ).rejects.toBe(reason);
       expect(runtime.request).toHaveBeenCalledWith('search', expect.anything(), controller.signal);
     },
@@ -272,14 +281,14 @@ describe('unified retrieval', () => {
       throw new Error('connection ended');
     });
     await expect(
-      unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime, controller.signal),
+      unifiedSearch({ query: 'timeout' }, () => cfg, true, memory, runtime, controller.signal),
     ).rejects.toBe(reason);
     expect(memory.search).toHaveBeenCalledOnce();
   });
   it('rejects blank queries when curated knowledge would be searched', async () => {
     const cfg = await config();
     const { memory, runtime } = stubs();
-    await expect(unifiedSearch({ query: '' }, cfg, true, memory, runtime)).rejects.toThrow(
+    await expect(unifiedSearch({ query: '' }, () => cfg, true, memory, runtime)).rejects.toThrow(
       'nonblank',
     );
   });
@@ -313,7 +322,7 @@ describe('cross-source grouping', () => {
         ],
       });
       const result = parsed(
-        await unifiedSearch({ query: 'timeout', limit: 1 }, cfg, true, memory, runtime),
+        await unifiedSearch({ query: 'timeout', limit: 1 }, () => cfg, true, memory, runtime),
       );
       expect(result.truncated).toBe(true);
       expect(result.partial).toEqual([]);
@@ -391,7 +400,7 @@ describe('cross-source grouping', () => {
           }
         : { entry: { sourceId: 'src', sessionId: 'original' } },
     );
-    const res = parsed(await unifiedSearch({ query: 'timeout' }, cfg, true, memory, runtime));
+    const res = parsed(await unifiedSearch({ query: 'timeout' }, () => cfg, true, memory, runtime));
     expect(res.knowledge.hits[0].linkedHistory[0].sourceId).toBe('src');
     expect(res.knowledge.hits[0].linkedHistory[0].matchedQuery).toBe(true);
     expect(res.knowledge.hits[0].linkedHistory[0].references[0].resolution).toBe('matched');
@@ -426,7 +435,13 @@ describe('cross-source grouping', () => {
       entry: { sourceId: 'src', sessionId: 'original', sourcePath: '/sessions/original.jsonl' },
     });
     const res = parsed(
-      await unifiedSearch({ query: 'timeout', source: 'knowledge' }, cfg, true, memory, runtime),
+      await unifiedSearch(
+        { query: 'timeout', source: 'knowledge' },
+        () => cfg,
+        true,
+        memory,
+        runtime,
+      ),
     );
     expect(res.knowledge.hits[0].linkedHistory[0].references[0].resolution).toBe('verified');
     expect(res.knowledge.hits[0].linkedHistory[0].sessionId).toBe('original');
@@ -462,7 +477,9 @@ describe('cross-source grouping', () => {
       warnings: [],
       partial: false,
     } as never);
-    const res = parsed(await unifiedSearch({ query: 'timeout' }, cfg, false, memory, runtime));
+    const res = parsed(
+      await unifiedSearch({ query: 'timeout' }, () => cfg, false, memory, runtime),
+    );
     expect(res.knowledge.hits[0].linkedHistory[0].references[0].resolution).toBe('unavailable');
     expect(res.history).toBeUndefined();
     expect(runtime.request).not.toHaveBeenCalled();

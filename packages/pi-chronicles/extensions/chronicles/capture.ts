@@ -31,6 +31,7 @@ interface SourceReport {
   status?: string;
   sourcePath?: string;
   error?: string;
+  warning?: string;
   reason?: string;
   pendingBytes?: number;
 }
@@ -49,12 +50,17 @@ interface LiveReport {
   source: SourceReport | undefined;
   added: number;
   issue: string | undefined;
+  warning: string | undefined;
 }
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 function firstSourceError(scan?: ScanReport): SourceReport | undefined {
   return scan?.sources?.find((source) => source.status === 'error');
 }
+
+const sourceWarning = (source?: SourceReport) => source?.warning?.slice(0, 512) || undefined;
+const firstScanWarning = (scan?: ScanReport) =>
+  sourceWarning(scan?.sources?.find((source) => source.warning));
 
 function currentSyncIssue(source?: SourceReport): string | undefined {
   if (source?.status === 'error')
@@ -75,6 +81,7 @@ export class ChroniclesRuntime {
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private syncing: Promise<LiveReport | undefined> | undefined;
   private manualSyncs = 0;
+  private joinedWarning: string | undefined;
   private scanning: Promise<ScanReport> | undefined;
   private scanningForced = false;
   private dirty = false;
@@ -83,8 +90,9 @@ export class ChroniclesRuntime {
   private closed = false;
   private stopPromise: Promise<void> | undefined;
   private file: string | undefined;
-  private lastSync: { issue: string | undefined } | undefined;
+  private lastSync: Pick<LiveReport, 'issue' | 'warning'> | undefined;
   private scanIssue: string | undefined;
+  private scanWarning: string | undefined;
 
   constructor(options: RuntimeOptions) {
     this.options = options;
@@ -196,9 +204,12 @@ export class ChroniclesRuntime {
         const source = result.sources?.[0];
         const issue = currentSyncIssue(source);
         if (!force && source?.status === 'error') throw new Error(issue);
-        const live = { path, source, added: result.added ?? 0, issue };
+        const warning = sourceWarning(source);
+        const previousWarning = this.lastSync?.warning;
+        const live = { path, source, added: result.added ?? 0, issue, warning };
         this.lastSync = live;
         if (force) return live;
+        if (this.manualSyncs || warning !== previousWarning) this.notify(undefined, warning);
         if (this.dirty) historyPolicy = this.policy();
       }
       return undefined;
@@ -276,7 +287,10 @@ export class ChroniclesRuntime {
       }
     }
     if (this.lastSync?.issue) issues.push(this.lastSync.issue);
+    if (this.lastSync?.warning) issues.push(this.lastSync.warning);
     if (mode === 'search' && this.scanIssue) issues.push(this.scanIssue);
+    if (mode === 'search' && this.scanWarning && this.scanWarning !== this.lastSync?.warning)
+      issues.push(this.scanWarning);
     return issues;
   }
 
@@ -313,7 +327,7 @@ export class ChroniclesRuntime {
         if (later) {
           current = later;
           liveIssue = currentSyncIssue(later);
-          if (this.lastSync === live) this.lastSync = { issue: liveIssue };
+          if (this.lastSync === live) this.lastSync = { issue: liveIssue, warning: live.warning };
         }
       }
       const firstError = firstSourceError(scan);
@@ -328,9 +342,21 @@ export class ChroniclesRuntime {
         excluded: scan?.excluded,
         added: (live?.added ?? 0) + (scan?.added ?? 0),
         issues: [liveIssue, scanIssue].filter((issue) => issue !== undefined),
+        warnings: [...new Set([live?.warning, firstScanWarning(scan), this.joinedWarning])].filter(
+          (warning) => warning !== undefined,
+        ),
       };
+    } catch (error) {
+      if (!generation.aborted && !this.stopping && this.joinedWarning) {
+        // There is no command summary to carry the earlier committed warning.
+        const warning = this.joinedWarning;
+        this.joinedWarning = undefined;
+        this.options.onError?.(warning);
+      }
+      throw error;
     } finally {
       this.manualSyncs--;
+      if (!this.manualSyncs) this.joinedWarning = undefined;
     }
   }
 
@@ -358,6 +384,7 @@ export class ChroniclesRuntime {
       ...new Set([...this.options.sessionRoots, ...(this.file ? [dirname(this.file)] : [])]),
     ];
     this.scanningForced = force;
+    let warningToNotify: string | undefined;
     this.scanning = scanner
       .request(
         policy ? 'scan_history' : 'scan',
@@ -367,6 +394,9 @@ export class ChroniclesRuntime {
       .then((result) => {
         generation.throwIfAborted();
         const scan = result as ScanReport;
+        const warning = firstScanWarning(scan);
+        if (!force && (this.manualSyncs || warning !== this.scanWarning)) warningToNotify = warning;
+        this.scanWarning = warning;
         const failed = firstSourceError(scan);
         const sourceErrors =
           failed || scan.errors
@@ -385,11 +415,12 @@ export class ChroniclesRuntime {
           ]
             .filter(Boolean)
             .join('\n') || undefined;
+        if (warningToNotify) this.notify(undefined, warningToNotify);
         return scan;
       })
       .catch((error: unknown) => {
         if (!generation.aborted && !this.stopping)
-          this.issue('scan', `History scan failed: ${message(error)}`);
+          this.issue('scan', `History scan failed: ${message(error)}`, warningToNotify);
         throw error;
       })
       .finally(async () => {
@@ -414,15 +445,33 @@ export class ChroniclesRuntime {
       syncing: !!this.syncing,
       scanning: !!this.scanning,
       scanIssue: this.scanIssue,
-      lastError: [this.scanIssue, this.lastSync?.issue].filter(Boolean).join('\n'),
+      lastError: [
+        this.scanIssue,
+        this.lastSync?.issue,
+        this.scanWarning,
+        this.lastSync?.warning !== this.scanWarning ? this.lastSync?.warning : undefined,
+      ]
+        .filter(Boolean)
+        .join('\n'),
     };
   }
 
-  private issue(kind: 'sync' | 'scan', issue: string) {
+  private issue(kind: 'sync' | 'scan', issue: string, warning?: string) {
     const previous = kind === 'sync' ? this.lastSync?.issue : this.scanIssue;
-    if (kind === 'sync') this.lastSync = { issue };
+    if (kind === 'sync') this.lastSync = { issue, warning: undefined };
     else this.scanIssue = issue;
-    if (issue !== previous && !this.stopping && !this.manualSyncs) this.options.onError?.(issue);
+    this.notify(issue !== previous ? issue : undefined, warning);
+  }
+
+  private notify(issue: string | undefined, warning?: string) {
+    if (this.stopping) return;
+    if (this.manualSyncs) {
+      // A joined commit belongs in the command summary even if its notice would repeat.
+      this.joinedWarning ??= warning;
+      return;
+    }
+    const text = [issue, warning].filter(Boolean).join('\n');
+    if (text) this.options.onError?.(text);
   }
 
   private clearObservers(): void {

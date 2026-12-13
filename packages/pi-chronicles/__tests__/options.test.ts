@@ -8,6 +8,7 @@ import type {
   ExtensionToolContext,
 } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ChroniclesRuntime } from '../extensions/chronicles/capture.js';
 import { DaemonClient } from '../extensions/chronicles/daemon-client.js';
 import chronicles from '../extensions/chronicles/index.js';
 import {
@@ -84,8 +85,8 @@ function hooks() {
         systemPrompt: string;
       }>,
     command: (action: string) => registerCommand.mock.calls[0]![1].handler(action, ctx),
-    search: (source: 'history' | 'knowledge' = 'history') =>
-      tool.execute('test', { source, query: 'test' }, undefined, undefined, ctx),
+    search: (source: 'history' | 'knowledge' | 'all' = 'history', signal?: AbortSignal) =>
+      tool.execute('test', { source, query: 'test' }, signal, undefined, ctx),
   };
 }
 
@@ -259,6 +260,116 @@ describe('Chronicles enable settings', () => {
       expect(request).not.toHaveBeenCalled();
     },
   );
+
+  it.each(['history', 'all'] as const)(
+    'searches %s with invalid curated-only settings without weakening knowledge checks',
+    async (source) => {
+      await settings('project', { memory: { readOnly: 'typo' } });
+      const request = vi.spyOn(DaemonClient.prototype, 'request').mockResolvedValue({
+        hits: [{ sourceId: 'fixture', entryId: 'one', snippet: 'synthetic evidence' }],
+        total: 1,
+      });
+      const ext = hooks();
+      ext.file.mockReturnValue(undefined);
+      try {
+        const block = (await ext.search(source)).content[0]!;
+        if (block.type !== 'text') throw new Error('expected search text');
+        const result = JSON.parse(block.text.split('\n')[1]!);
+        expect(result.history.sessions).toMatchObject([{ sourceId: 'fixture' }]);
+        expect(result.knowledge).toBeUndefined();
+        const noLiveFile =
+          'No persisted session file; searching the archive without automatic reconciliation.';
+        expect(result.partial).toEqual(
+          source === 'history'
+            ? [noLiveFile]
+            : [expect.stringMatching(/^knowledge search failed: .*memory\.readOnly/), noLiveFile],
+        );
+        await expect(ext.search('knowledge')).rejects.toThrow('memory.readOnly');
+        await settings('project', { history: off, memory: { readOnly: 'typo' } });
+        await expect(ext.search('history')).rejects.toThrow('Historical indexing is disabled');
+        await expect(ext.search('all')).rejects.toThrow('memory.readOnly');
+        await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(request.mock.calls.map(([op]) => op)).toEqual(['search']);
+      } finally {
+        await ext.fire('session_shutdown');
+      }
+    },
+  );
+
+  it.each(['flush', 'first search RPC'] as const)(
+    'rejects invalid curated config when history fails at %s',
+    async (stage) => {
+      await settings('project', { memory: { readOnly: 'typo' } });
+      const failure = new Error(`synthetic ${stage} failure`);
+      const request = vi.spyOn(DaemonClient.prototype, 'request').mockRejectedValue(failure);
+      if (stage === 'flush')
+        vi.spyOn(ChroniclesRuntime.prototype, 'flush').mockRejectedValue(failure);
+      const ext = hooks();
+      ext.file.mockReturnValue(undefined);
+      try {
+        await expect(ext.search('all')).rejects.toThrow('memory.readOnly');
+        expect(request.mock.calls.map(([op]) => op)).toEqual(stage === 'flush' ? [] : ['search']);
+      } finally {
+        await ext.fire('session_shutdown');
+      }
+    },
+  );
+
+  it.each(['empty result', 'later page failure'] as const)(
+    'returns history despite invalid curated config with %s',
+    async (outcome) => {
+      await settings('project', { memory: { readOnly: 'typo' } });
+      const hasHits = outcome === 'later page failure';
+      const hits = hasHits
+        ? Array.from({ length: 20 }, (_, i) => ({ sourceId: 'fixture', entryId: `entry-${i}` }))
+        : [];
+      const request = vi
+        .spyOn(DaemonClient.prototype, 'request')
+        .mockRejectedValue(new Error('synthetic later page failure'))
+        .mockResolvedValueOnce({ hits, total: hasHits ? 21 : 0 });
+      const ext = hooks();
+      ext.file.mockReturnValue(undefined);
+      try {
+        const block = (await ext.search('all')).content[0]!;
+        if (block.type !== 'text') throw new Error('expected search text');
+        const result = JSON.parse(block.text.split('\n')[1]!);
+        expect(result.knowledge).toBeUndefined();
+        expect(result.history).toMatchObject({
+          sessions: hasHits ? [expect.objectContaining({ sourceId: 'fixture' })] : [],
+          totalMatches: hasHits ? 21 : 0,
+          scannedMatches: hits.length,
+        });
+        expect(result.partial).toEqual([
+          expect.stringMatching(/^knowledge search failed: .*memory\.readOnly/),
+          expect.stringContaining('No persisted session file'),
+          ...(hasHits ? ['history search incomplete: synthetic later page failure'] : []),
+        ]);
+        expect(request.mock.calls.map(([op, args]) => `${op}:${args?.['offset']}`)).toEqual(
+          hasHits ? ['search:0', 'search:20'] : ['search:0'],
+        );
+      } finally {
+        await ext.fire('session_shutdown');
+      }
+    },
+  );
+
+  it('preserves the abort reason when search fails with invalid curated config', async () => {
+    await settings('project', { memory: { readOnly: 'typo' } });
+    const controller = new AbortController();
+    const reason = new Error('cancelled during history search');
+    const request = vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async () => {
+      controller.abort(reason);
+      throw new Error('synthetic RPC failure');
+    });
+    const ext = hooks();
+    ext.file.mockReturnValue(undefined);
+    try {
+      await expect(ext.search('all', controller.signal)).rejects.toBe(reason);
+      expect(request).toHaveBeenCalledWith('search', expect.anything(), controller.signal);
+    } finally {
+      await ext.fire('session_shutdown');
+    }
+  });
 
   it.each(['session_start', 'before_agent_start', 'memory_search'])(
     '%s uses one settings snapshot, then observes the next settings and trust',

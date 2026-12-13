@@ -14,7 +14,12 @@ import type {
 } from 'okf-search-native';
 
 import type { MemoryBundle } from './config.js';
-import { MAX_DOCUMENT_BYTES } from './limits.js';
+import {
+  isReadableKnowledgePath,
+  isSearchableMemoryDirectory,
+  MAX_DOCUMENT_BYTES,
+  stripLeadingBom,
+} from './limits.js';
 import { inspectHistoryCitations, type HistoryCitation } from './provenance.js';
 
 const MAX_LIVE_VIEWS = 8;
@@ -22,6 +27,8 @@ const MAX_WARNINGS = 20;
 const MAX_WARNING_LENGTH = 500;
 const MAX_PREFLIGHT_ENTRIES = 128;
 const MAX_PREFLIGHT_BYTES = 4 * 1024 * 1024;
+const DEFAULT_SEARCH_LIMIT = 10; // okf-search-native 0.9
+const MAX_STALE_BACKFILL_HITS = 20;
 
 export interface MemoryHit extends OkfSearchHit {
   bundle: string;
@@ -82,7 +89,9 @@ async function readMarkdown(file: string, signal?: AbortSignal): Promise<string>
     }
     signal?.throwIfAborted();
     if (length > MAX_DOCUMENT_BYTES) throw new Error('larger than the 2 MiB file limit');
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+      bytes.subarray(0, length),
+    );
   } finally {
     await handle.close();
   }
@@ -125,7 +134,7 @@ export class MemorySearch {
   }
 
   private async persistentSearch(
-    selected: readonly MemoryBundle[],
+    key: string,
     documents: readonly OkfDocumentInput[],
     options: OkfSearchOptions | undefined,
     query: string,
@@ -137,9 +146,6 @@ export class MemorySearch {
     if (typeof api.openPersistentReader !== 'function') {
       throw new Error('okf-search-native >=0.9.0 is required for shared mmap readers/writers.');
     }
-    const key = createHash('sha256')
-      .update(JSON.stringify(selected.map((b) => [b.name, resolve(b.path)])))
-      .digest('hex');
     const indexPath = join(this.indexRoot, 'okf-live', key);
     signal?.throwIfAborted();
 
@@ -186,7 +192,7 @@ export class MemorySearch {
     this.views.set(key, view);
     const reader = view.reader;
     const desired = new Map(documents.map((doc) => [doc.path.slice(0, -3), doc]));
-    const changes = (): OkfPersistentBatchOperation[] => {
+    const changes = () => {
       const old = new Map<string, string>();
       let cursor: string | undefined;
       do {
@@ -202,9 +208,9 @@ export class MemorySearch {
       }
       // Source read warnings must not cause a destructive mass deletion.
       if (allowDeletes) for (const id of old.keys()) ops.push({ type: 'remove', documentId: id });
-      return ops;
+      return { ops, staleCount: allowDeletes ? 0 : old.size };
     };
-    const ops = changes();
+    const { ops, staleCount } = changes();
     if (ops.length) {
       // A persistent writer handle belongs exclusively to this daemon.
       // It stays open across searches and commits; other processes use mmap
@@ -228,6 +234,18 @@ export class MemorySearch {
       await reader.refresh();
     }
     signal?.throwIfAborted();
+    const { limit = DEFAULT_SEARCH_LIMIT } = options ?? {};
+    const extraHits = Math.min(staleCount, MAX_STALE_BACKFILL_HITS);
+    // Native ranks one hit per document. Keep zero and invalid limits on its validation path.
+    if (
+      extraHits &&
+      options !== null &&
+      Number.isSafeInteger(limit) &&
+      limit > 0 &&
+      Number.isSafeInteger(limit + extraHits)
+    ) {
+      return reader.search(query, { ...options, limit: limit + extraHits });
+    }
     return reader.search(query, options);
   }
 
@@ -321,16 +339,42 @@ export class MemorySearch {
       }
     }
     signal?.throwIfAborted();
+    const scopes = selected.map((bundle) => {
+      const configuredRoot = resolve(bundle.path);
+      const root = roots.get(configuredRoot) ?? configuredRoot;
+      const candidates = [...new Set(roots.values())].filter(
+        (other) =>
+          isWithin(root, other) &&
+          relative(root, other).split(sep).every(isSearchableMemoryDirectory),
+      );
+      // Neither the scan nor its key sees registrations behind an already pruned directory.
+      const excludedRoots = new Set(
+        candidates.filter((other) => !candidates.some((parent) => isWithin(parent, other))).sort(),
+      );
+      return { bundle, configuredRoot, root, excludedRoots };
+    });
+    const key = createHash('sha256')
+      .update(
+        JSON.stringify(
+          scopes.map(({ bundle, configuredRoot, root, excludedRoots }) =>
+            excludedRoots.size
+              ? [
+                  bundle.name,
+                  configuredRoot,
+                  [...excludedRoots].map((other) => relative(root, other)),
+                ]
+              : [bundle.name, configuredRoot],
+          ),
+        ),
+      )
+      .digest('hex');
     const documents: OkfDocumentInput[] = [];
     const markdownByPath = new Map<string, string>();
     const sources = new Map<string, Source>();
     const seen = new Set<string>();
 
-    for (const [bundleIndex, bundle] of selected.entries()) {
+    for (const [bundleIndex, { bundle, configuredRoot, root, excludedRoots }] of scopes.entries()) {
       signal?.throwIfAborted();
-      const configuredRoot = resolve(bundle.path);
-      const root = roots.get(configuredRoot) ?? configuredRoot;
-      const excludedRoots = new Set([...roots.values()].filter((other) => isWithin(root, other)));
       try {
         if (!(await stat(root)).isDirectory()) throw new Error('not a directory');
       } catch (error) {
@@ -358,11 +402,7 @@ export class MemorySearch {
           signal?.throwIfAborted();
           const file = join(directory, entry.name);
           if (entry.isDirectory()) {
-            if (
-              !entry.name.startsWith('.') &&
-              entry.name !== 'node_modules' &&
-              !excludedRoots.has(file)
-            ) {
+            if (isSearchableMemoryDirectory(entry.name) && !excludedRoots.has(file)) {
               await visit(file);
             }
             continue;
@@ -378,6 +418,10 @@ export class MemorySearch {
           }
           seen.add(file);
           const path = relative(root, file).split(sep).join('/');
+          if (!isReadableKnowledgePath(path)) {
+            warn(`${bundle.name}/${path}: skipped: invalid knowledge path.`);
+            continue;
+          }
           const identity = `bundle-${bundleIndex}/${path}`;
           let markdown: string;
           try {
@@ -389,7 +433,7 @@ export class MemorySearch {
             continue;
           }
           signal?.throwIfAborted();
-          const document = { path: identity, markdown };
+          const document = { path: identity, markdown: stripLeadingBom(markdown) };
           const validation = this.validateForScan(document, validateOkfDocument);
           if (!validation.isValid) {
             warn(
@@ -407,7 +451,7 @@ export class MemorySearch {
 
     signal?.throwIfAborted();
     const found = await this.persistentSearch(
-      selected,
+      key,
       documents,
       options,
       query,
@@ -415,11 +459,14 @@ export class MemorySearch {
       !scanIncomplete,
       signal,
     );
-    const hits = found.flatMap((hit): MemoryHit[] => {
+    const { limit = DEFAULT_SEARCH_LIMIT } = options ?? {};
+    const hits: MemoryHit[] = [];
+    for (const hit of found) {
+      if (hits.length >= limit) break;
       const source = sources.get(hit.path);
       if (!source) {
         warn(`Indexed document ${hit.path} no longer maps to a readable source; skipped.`);
-        return [];
+        continue;
       }
       let historyCitationsForHit: HistoryCitation[] = [];
       try {
@@ -432,8 +479,8 @@ export class MemorySearch {
           `${source.bundle}/${source.path}: cannot inspect history citations: ${message(error)}`,
         );
       }
-      return [{ ...hit, ...source, historyCitations: historyCitationsForHit }];
-    });
+      hits.push({ ...hit, ...source, historyCitations: historyCitationsForHit });
+    }
     signal?.throwIfAborted();
     if (warningCount > warnings.length) {
       warnings.push(`${warningCount - warnings.length} additional indexing warnings omitted.`);

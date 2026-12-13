@@ -3,7 +3,7 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { TextDecoder } from 'node:util';
 import type { MemoryConfig } from './config.js';
-import { isSearchableMemoryPath, MAX_DOCUMENT_BYTES } from './limits.js';
+import { isReadableKnowledgePath, MAX_DOCUMENT_BYTES } from './limits.js';
 
 export interface KnowledgeReadInput {
   bundle: string;
@@ -20,35 +20,33 @@ function splitsSurrogatePair(line: string, offset: number): boolean {
   return offset > 0 && (line.codePointAt(offset - 1) ?? 0) > 0xffff;
 }
 
+function assertBundleOwner(file: string, other: { name: string; root: string }): void {
+  const rel = relative(other.root, file);
+  if (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)))
+    throw new Error(`This path belongs to bundle ${JSON.stringify(other.name)}.`);
+}
+
 /** Read one registered, real-path-contained file; return bounded, line-addressable content. */
 export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadInput) {
   if (!config.enabled) throw new Error('Curated knowledge is disabled.');
   const bundle = config.bundles.find((item) => item.name === input.bundle);
   if (!bundle) throw new Error('Unknown memory bundle; use a bundle returned by memory_search.');
   const path = input.path;
-  if (
-    typeof path !== 'string' ||
-    !isSearchableMemoryPath(path) ||
-    path.startsWith('/') ||
-    path.includes('\\') ||
-    path.split('/').some((part) => part === '.' || part === '..' || part === '')
-  )
-    throw new Error('Invalid knowledge path.');
+  if (!isReadableKnowledgePath(path)) throw new Error('Invalid knowledge path.');
   const root = await realpath(bundle.path);
   const file = resolve(root, ...path.split('/'));
   const fromRoot = relative(root, file);
   if (!fromRoot || fromRoot === '..' || fromRoot.startsWith(`..${sep}`) || isAbsolute(fromRoot))
     throw new Error('Knowledge path escapes its bundle.');
   // The most specific registered bundle owns a nested path.
+  const nested: { name: string; root: string }[] = [];
   for (const other of config.bundles) {
     if (other.name === bundle.name) continue;
     const otherRoot = await realpath(other.path).catch(() => resolve(other.path));
-    const rel = relative(otherRoot, file);
-    if (
-      (rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) &&
-      otherRoot.length > root.length
-    )
-      throw new Error(`This path belongs to bundle ${JSON.stringify(other.name)}.`);
+    if (otherRoot.length <= root.length) continue;
+    const candidate = { name: other.name, root: otherRoot };
+    assertBundleOwner(file, candidate);
+    nested.push(candidate);
   }
   let cursor = root;
   for (const component of path.split('/')) {
@@ -57,6 +55,8 @@ export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadIn
     if (info.isSymbolicLink())
       throw new Error('Knowledge reads do not follow descendant symlinks.');
   }
+  const physicalFile = nested.length ? await realpath(file).catch(() => file) : file;
+  if (physicalFile !== file) for (const other of nested) assertBundleOwner(physicalFile, other);
   const startLine = input.startLine ?? 1;
   const lineCount = input.lineCount ?? 100;
   const columnOffset = input.columnOffset ?? 0;

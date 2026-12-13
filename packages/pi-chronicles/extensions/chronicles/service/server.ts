@@ -37,8 +37,9 @@ function asObject(value: unknown): Record<string, unknown> {
     throw new Error('Arguments must be an object.');
   return value as Record<string, unknown>;
 }
-function listBundles(value: unknown): MemoryBundle[] {
-  if (!Array.isArray(value) || value.length > 100) throw new Error('Invalid memory bundle list.');
+function listBundles(value: unknown, maxCount?: number): MemoryBundle[] {
+  if (!Array.isArray(value) || (maxCount !== undefined && value.length > maxCount))
+    throw new Error('Invalid memory bundle list.');
   return value.map((v) => {
     const b = asObject(v);
     if (typeof b['name'] !== 'string' || !b['name'] || typeof b['path'] !== 'string' || !b['path'])
@@ -172,6 +173,8 @@ class EngineOwner {
         return this.historyReader.request(op, args, undefined, connection);
       case 'scan': {
         const { roots, force, ...extra } = args;
+        if (Object.hasOwn(args, 'force') && typeof force !== 'boolean')
+          throw Object.assign(new Error('force must be boolean'), { code: 'INVALID_ARGUMENT' });
         if (!Array.isArray(roots) || !roots.every((v) => typeof v === 'string'))
           throw new Error('scan requires roots: string[].');
         // Only raw, operator-selected scans can share in-flight work. Guarded
@@ -193,7 +196,8 @@ class EngineOwner {
       }
       case 'knowledge_search':
       case 'knowledge_refresh': {
-        const bundles = listBundles(args['bundles']);
+        const bundles = listBundles(args['bundles'], 100);
+        // The ownership registry can be wider than the selected folders.
         const registered = listBundles(args['registeredBundles'] ?? args['bundles']);
         const query = op === 'knowledge_refresh' ? '' : args['query'];
         if (typeof query !== 'string') throw new Error('knowledge_search requires query string.');

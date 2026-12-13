@@ -8,11 +8,25 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import type { RpcClient } from './native.js';
+import { NativeError, unacknowledgedMutation, type RpcClient } from './native.js';
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const STARTUP_TIMEOUT_MS = 12_000;
+const SPAWN_THROTTLE_MS = 3000;
 const TRANSIENT = new Set(['ENOENT', 'ECONNREFUSED', 'EAGAIN', 'EPIPE', 'ECONNRESET']);
+const recentlySpawned = new Set<string>();
+
+class SocketFailure extends Error {
+  readonly code: string | undefined;
+
+  constructor(
+    error: NodeJS.ErrnoException,
+    readonly sent: boolean,
+  ) {
+    super(error.message, { cause: error });
+    this.code = error.code;
+  }
+}
 
 /** Resolve aliases even before the daemon has created the index directory. */
 export function normalizeIndexDir(indexDir: string): string {
@@ -64,7 +78,6 @@ export class DaemonClient implements RpcClient {
   private readonly lifetime = new AbortController();
   private readonly indexDir: string;
   private readonly socketPath: string;
-  private lastSpawnAt = 0;
   constructor(private readonly options: DaemonClientOptions) {
     this.indexDir = normalizeIndexDir(options.indexDir);
     this.socketPath = daemonSocket(this.indexDir);
@@ -72,14 +85,16 @@ export class DaemonClient implements RpcClient {
 
   private start(): void {
     if (this.options.autoStart === false) return;
-    // Throttle competing boots from the same client. The daemon owns an
-    // exclusive startup lease to arbitrate launches across Pi processes.
-    if (Date.now() - this.lastSpawnAt < 3000) return;
-    this.lastSpawnAt = Date.now();
+    // Throttle boots for the same index in this process. The daemon's lease
+    // still arbitrates launches across processes.
+    const indexDir = this.indexDir;
+    if (recentlySpawned.has(indexDir)) return;
+    recentlySpawned.add(indexDir);
+    setTimeout(() => recentlySpawned.delete(indexDir), SPAWN_THROTTLE_MS).unref();
     const entry =
       this.options.daemonScript ??
       fileURLToPath(new URL('../../scripts/daemon.mjs', import.meta.url));
-    const child = spawn(process.execPath, [entry, '--index-dir', this.indexDir], {
+    const child = spawn(process.execPath, [entry, '--index-dir', indexDir], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
@@ -107,6 +122,7 @@ export class DaemonClient implements RpcClient {
         signal ? AbortSignal.any([lifetime, signal]) : lifetime,
       );
     } catch (error) {
+      if (error instanceof NativeError && error.code === 'OUTCOME_UNKNOWN') throw error;
       lifetime.throwIfAborted();
       if (signal?.aborted) throw new Error('Chronicles request aborted.');
       throw error;
@@ -125,12 +141,17 @@ export class DaemonClient implements RpcClient {
       try {
         return await this.send(op, args, signal);
       } catch (cause) {
-        signal.throwIfAborted();
         error = cause;
-        const code = (cause as NodeJS.ErrnoException).code;
-        if (!code || !TRANSIENT.has(code) || this.options.autoStart === false) throw cause;
+        if (
+          !(cause instanceof SocketFailure) ||
+          !cause.code ||
+          !TRANSIENT.has(cause.code) ||
+          this.options.autoStart === false
+        )
+          throw cause;
+        signal.throwIfAborted();
         if (Date.now() >= deadline) break;
-        this.start();
+        if (!cause.sent) this.start();
         await delay(100, undefined, { signal });
       }
     }
@@ -164,6 +185,7 @@ export class DaemonClient implements RpcClient {
     return new Promise((done, fail) => {
       const socket = createConnection(this.socketPath);
       let settled = false;
+      let sent = false;
       let received = '';
       const decoder = new StringDecoder('utf8');
       const finish = (error?: Error, result?: unknown): void => {
@@ -175,28 +197,45 @@ export class DaemonClient implements RpcClient {
         if (error) fail(error);
         else done(result);
       };
-      const onAbort = (): void => finish(new Error('Chronicles request aborted.'));
+      const noReply = (error: Error): void =>
+        finish((sent ? unacknowledgedMutation(op, error) : undefined) ?? error);
+      const unanswered = (error: Error): void => {
+        // A nonstarting ping can distinguish a failed probe from an absent listener.
+        if (op === 'ping' && this.options.autoStart === false)
+          Object.assign(error, { code: 'DAEMON_UNRESPONSIVE' });
+        noReply(error);
+      };
+      const onAbort = (): void => noReply(new Error('Chronicles request aborted.'));
       const timer = setTimeout(
-        () => finish(new Error(`Chronicles ${op} exceeded ${timeoutMs} ms.`)),
+        () => unanswered(new Error(`Chronicles ${op} exceeded ${timeoutMs} ms.`)),
         timeoutMs,
       );
       signal.addEventListener('abort', onAbort, { once: true });
       socket.on('connect', () => {
-        if (!settled) socket.write(packet);
+        if (settled) return;
+        // A failed write callback cannot prove that the peer did not get a frame.
+        sent = true;
+        socket.write(packet);
       });
-      socket.on('error', (error: NodeJS.ErrnoException) => finish(error));
-      socket.on('end', () => {
-        if (!settled)
-          finish(
+      socket.on('error', (error: NodeJS.ErrnoException) => {
+        const failure = new SocketFailure(error, sent);
+        if (error.code === 'ECONNRESET' || error.code === 'EPIPE') unanswered(failure);
+        else noReply(failure);
+      });
+      socket.on('close', () => {
+        unanswered(
+          new SocketFailure(
             Object.assign(new Error('Chronicles daemon closed without responding.'), {
               code: 'ECONNRESET',
             }),
-          );
+            sent,
+          ),
+        );
       });
       socket.on('data', (chunk: Buffer) => {
         received += decoder.write(chunk);
         if (Buffer.byteLength(received, 'utf8') > MAX_RESPONSE_BYTES) {
-          finish(new Error('Chronicles daemon response exceeded 2 MiB.'));
+          unanswered(new Error('Chronicles daemon response exceeded 2 MiB.'));
           return;
         }
         const newline = received.indexOf('\n');
@@ -214,10 +253,11 @@ export class DaemonClient implements RpcClient {
           else {
             const error = new Error(envelope.error?.message ?? 'Daemon request failed.');
             Object.assign(error, { code: envelope.error?.code ?? 'DAEMON_ERROR' });
-            finish(error);
+            if (envelope.error?.code === 'RESPONSE_TOO_LARGE') noReply(error);
+            else finish(error);
           }
         } catch (error) {
-          finish(error instanceof Error ? error : new Error(String(error)));
+          unanswered(error instanceof Error ? error : new Error(String(error)));
         }
       });
     });

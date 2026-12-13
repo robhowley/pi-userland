@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdtemp, mkdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -44,7 +44,9 @@ describe.skipIf(process.platform === 'win32')('daemon transport', () => {
     const connection = new DaemonClient({ indexDir, autoStart: false });
     try {
       const accepted = once(listener, 'connection');
-      const pending = expect(connection.request('scan')).rejects.toThrow('client closed');
+      const pending = expect(connection.request('scan')).rejects.toMatchObject({
+        code: 'OUTCOME_UNKNOWN',
+      });
       const [peer] = await accepted;
       await once(peer, 'data');
       const disconnected = once(peer, 'close');
@@ -58,6 +60,57 @@ describe.skipIf(process.platform === 'win32')('daemon transport', () => {
       await new Promise<void>((resolve) => listener.close(() => resolve()));
     }
   });
+
+  it.each(['lost', 'application'])(
+    'does not replay a mutation after %s acknowledgement',
+    async (mode) => {
+      const indexDir = join(directory, 'index');
+      const socketPath = daemonSocket(indexDir);
+      await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });
+      const boot = join(directory, 'boot.mjs');
+      const marker = join(directory, 'booted');
+      await writeFile(
+        boot,
+        `import { writeFileSync } from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'booted');`,
+      );
+      let receipts = 0;
+      let forgotten = false;
+      const listener = createServer((peer) => {
+        peer.setEncoding('utf8');
+        let buffer = '';
+        peer.on('data', (chunk: string) => {
+          buffer += chunk;
+          if (!buffer.includes('\n')) return;
+          const { id } = JSON.parse(buffer) as { id: string };
+          receipts++;
+          if (mode === 'application' && receipts === 1) {
+            peer.end(
+              `${JSON.stringify({ id, ok: false, error: { code: 'EAGAIN', message: 'Application error' } })}\n`,
+            );
+          } else if (mode === 'lost' && receipts === 1) {
+            forgotten = true;
+            peer.end();
+          } else {
+            peer.end(`${JSON.stringify({ id, ok: true, result: { forgotten: !forgotten } })}\n`);
+          }
+        });
+      });
+      listener.listen(socketPath);
+      await once(listener, 'listening');
+      const connection = new DaemonClient({ indexDir, daemonScript: boot });
+      try {
+        await expect(connection.request('forget')).rejects.toMatchObject({
+          code: mode === 'lost' ? 'OUTCOME_UNKNOWN' : 'EAGAIN',
+        });
+        expect(receipts).toBe(1);
+        expect(forgotten).toBe(mode === 'lost');
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        await connection.close();
+        await new Promise<void>((resolve) => listener.close(() => resolve()));
+      }
+    },
+  );
 
   it('closing the client cancels all requests waiting for a daemon to start', async () => {
     const marker = join(directory, 'started');
@@ -82,13 +135,21 @@ describe.skipIf(process.platform === 'win32')('daemon transport', () => {
 
 const server = `
 import { createInterface } from 'node:readline';
-import { existsSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const directory = process.argv[process.argv.indexOf('--index-dir') + 1];
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   if (request.op === 'crashOnce' && !existsSync(join(directory, 'crashed'))) {
     writeFileSync(join(directory, 'crashed'), '1'); process.exit(17);
+  }
+  if (request.op === 'forget') {
+    const path = join(directory, 'forgotten');
+    const first = !existsSync(path);
+    appendFileSync(path, 'forget\\n');
+    if (first) process.exit(17);
+    process.stdout.write(JSON.stringify({id:request.id,ok:true,result:{forgotten:false}})+'\\n');
+    continue;
   }
   if (request.op === 'hang') await new Promise(() => { setInterval(() => {}, 1000); });
   if (request.op === 'slow') await new Promise(resolve => setTimeout(resolve, 120));
@@ -161,6 +222,15 @@ describe('native transport', () => {
     ]);
     expect((retried as { pid: number }).pid).toBe((next as { pid: number }).pid);
     expect((retried as { request: { op: string } }).request.op).toBe('crashOnce');
+  });
+
+  it('does not replay a mutation after an unacknowledged commit and starts a new helper for the next call', async () => {
+    const connection = client();
+    const before = (await connection.request('status')) as { pid: number };
+    await expect(connection.request('forget')).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' });
+    expect(await readFile(join(directory, 'index', 'forgotten'), 'utf8')).toBe('forget\n');
+    const after = (await connection.request('status')) as { pid: number };
+    expect(after.pid).not.toBe(before.pid);
   });
 
   it('keeps the process healthy after a native operation error', async () => {

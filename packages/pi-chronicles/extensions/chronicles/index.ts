@@ -150,7 +150,7 @@ function limitedResponse(
  */
 export async function unifiedSearch(
   args: SearchInput,
-  config: MemoryConfig,
+  loadConfig: () => MemoryConfig,
   historyAvailable: boolean,
   memory: Pick<MemorySearch, 'search'>,
   runtime: ChroniclesRuntime,
@@ -158,18 +158,29 @@ export async function unifiedSearch(
 ) {
   signal?.throwIfAborted();
   const source = args.source ?? 'all';
-  const doKnowledge = (source === 'all' || source === 'knowledge') && config.enabled;
   const doHistory = (source === 'all' || source === 'history') && historyAvailable;
-  if (source === 'knowledge' && !config.enabled) throw new Error('Curated memory is disabled.');
+  const partial: string[] = [];
+  let config: MemoryConfig | undefined;
+  let curatedConfigFailure: { error: unknown } | undefined;
+  if (source === 'all' || source === 'knowledge') {
+    try {
+      const loaded = loadConfig();
+      if (loaded.enabled) config = loaded;
+    } catch (error) {
+      if (!doHistory) throw error;
+      curatedConfigFailure = { error };
+      partial.push(`knowledge search failed: ${message(error)}`);
+    }
+  }
+  if (source === 'knowledge' && !config) throw new Error('Curated memory is disabled.');
   if (source === 'history' && !historyAvailable)
     throw new Error('Historical indexing is disabled.');
-  if (!doKnowledge && !doHistory) throw new Error('Both memory sources are disabled.');
-  if (doKnowledge && !args.query.trim())
+  if (!config && !doHistory) throw new Error('Both memory sources are disabled.');
+  if (config && !args.query.trim())
     throw new Error(
       'Knowledge search requires a nonblank query; use source="history" for a filtered browse.',
     );
   const limit = args.limit ?? 5;
-  const partial: string[] = [];
   const result: {
     query: string;
     source: string;
@@ -204,7 +215,7 @@ export async function unifiedSearch(
         }
       })()
     : undefined;
-  const knowledgeWork = doKnowledge
+  const knowledgeWork = config
     ? (async () => {
         try {
           await ensureMemorySetup(config);
@@ -323,6 +334,8 @@ export async function unifiedSearch(
     }
   }
   signal?.throwIfAborted();
+  // An empty or later-incomplete history scan is still a successful search.
+  if (curatedConfigFailure && !scanned) throw curatedConfigFailure.error;
   const lookup = canResolveLinks
     ? async (sourceId: string, entryId: string) => {
         const response = (await runtime.request(
@@ -537,8 +550,14 @@ export default function chronicles(pi: ExtensionAPI): void {
     async execute(_id, args: SearchInput, signal, _update, ctx) {
       const optionsFor = actionOptions(ctx);
       const history = track(ctx, optionsFor);
-      const config = memoryConfigFromOptions(optionsFor());
-      return unifiedSearch(args, config, history, memory, runtime, signal);
+      return unifiedSearch(
+        args,
+        () => memoryConfigFromOptions(optionsFor()),
+        history,
+        memory,
+        runtime,
+        signal,
+      );
     },
   });
   pi.registerTool({
@@ -657,6 +676,22 @@ export default function chronicles(pi: ExtensionAPI): void {
           return;
         }
         const history = track(ctx);
+        if (action === 'sync') {
+          if (!history) throw new Error('History indexing disabled.');
+          const { scanned, added, excluded, issues, warnings } = await runtime.syncHistory();
+          const summary = `${added} entries added, bulk files checked: ${scanned ?? 'unknown'}${excluded ? ` (${excluded} excluded by policy)` : ''}.`;
+          const outcome = issues.length
+            ? 'incomplete'
+            : warnings.length
+              ? 'complete with warnings'
+              : 'complete';
+          const details = [...issues, ...warnings];
+          ctx.ui.notify(
+            `Historical sync ${outcome}: ${summary}${details.length ? `\n${details.join('\n')}` : ''}`,
+            details.length ? 'warning' : 'info',
+          );
+          return;
+        }
         const config = configFor(ctx);
         if (action === 'help') ctx.ui.notify(usage, 'info');
         else if (action === 'init') {
@@ -672,14 +707,6 @@ export default function chronicles(pi: ExtensionAPI): void {
               'warning',
             );
           else ctx.ui.notify('Curated Markdown reconciled with the shared mmap index.', 'info');
-        } else if (action === 'sync') {
-          if (!history) throw new Error('History indexing disabled.');
-          const { scanned, added, excluded, issues } = await runtime.syncHistory();
-          const summary = `${added} entries added, bulk files checked: ${scanned ?? 'unknown'}${excluded ? ` (${excluded} excluded by policy)` : ''}.`;
-          ctx.ui.notify(
-            `Historical sync ${issues.length ? 'incomplete' : 'complete'}: ${summary}${issues.length ? `\n${issues.join('\n')}` : ''}`,
-            issues.length ? 'warning' : 'info',
-          );
         } else if (action === 'status') {
           const status = history
             ? statusText(await runtime.request('status'), runtime.state())

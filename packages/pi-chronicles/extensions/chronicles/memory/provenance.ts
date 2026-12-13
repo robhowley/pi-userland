@@ -1,4 +1,5 @@
 import { parseDocument } from 'yaml';
+import { stripLeadingBom } from './limits.js';
 
 /** A followable OKF `sources[].resource` that resolves to one archived Pi entry. */
 export interface HistoryCitation {
@@ -66,7 +67,7 @@ export function inspectHistoryCitations(markdown: string): {
   truncated: boolean;
 } {
   const citations: HistoryCitation[] = [];
-  const normalized = markdown.replace(/^\uFEFF/u, '');
+  const normalized = stripLeadingBom(markdown);
   const frontmatter = /^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/u.exec(
     normalized,
   );

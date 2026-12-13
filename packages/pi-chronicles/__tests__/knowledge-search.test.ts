@@ -1,16 +1,30 @@
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, open, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   createPersistentIndex,
+  openPersistentReader,
   openPersistentWriter,
+  type OkfSearchOptions,
   validateOkfDocument,
 } from 'okf-search-native';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { MemoryBundle } from '../extensions/chronicles/memory/config.js';
+import type { MemoryBundle, MemoryConfig } from '../extensions/chronicles/memory/config.js';
+import { readKnowledge } from '../extensions/chronicles/memory/read.js';
 import { MemorySearch } from '../extensions/chronicles/memory/search.js';
+import { writeMemory } from '../extensions/chronicles/memory/write.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>();
@@ -22,6 +36,7 @@ vi.mock('okf-search-native', async (importOriginal) => {
   return {
     ...original,
     createPersistentIndex: vi.fn(original.createPersistentIndex),
+    openPersistentReader: vi.fn(original.openPersistentReader),
     validateOkfDocument: vi.fn(original.validateOkfDocument),
   };
 });
@@ -50,12 +65,256 @@ const bundle = (name: string): MemoryBundle => ({
   readOnly: false,
 });
 const note = (source: MemoryBundle) => join(source.path, 'note.md');
+const configFor = (source: MemoryBundle): MemoryConfig => ({
+  enabled: true,
+  readOnly: false,
+  guidanceFile: join(directory, 'guidance.md'),
+  defaultGuidanceFile: join(directory, 'guidance.md'),
+  bundles: [source],
+  groups: [],
+});
 function indexFor(source: MemoryBundle): string {
   const key = createHash('sha256')
     .update(JSON.stringify([[source.name, source.path]]))
     .digest('hex');
   return join(indexRoot, 'okf-live', key);
 }
+
+it('round trips an imported BOM note with strict conformance and the BOM-free index fingerprint', async () => {
+  const source = bundle('source');
+  await mkdir(source.path);
+  const text = markdown('bomneedle');
+  const original = `\uFEFF${text}`;
+  await writeFile(note(source), original);
+  const result = await search.search('bomneedle', [source]);
+  expect(result).toMatchObject({
+    hits: [{ path: 'note.md', conformance: 'strict' }],
+    warnings: [],
+  });
+  const reader = await openPersistentReader(indexFor(source));
+  try {
+    expect(reader.listInventory({ limit: 1 }).entries).toMatchObject([
+      { fingerprint: `sha256:${createHash('sha256').update(text).digest('hex')}` },
+    ]);
+  } finally {
+    await reader.close();
+  }
+  const config = configFor(source);
+  const { bundle: name, path } = result.hits[0]!;
+  const { content } = await readKnowledge(config, { bundle: name, path });
+  expect(content).toBe(original);
+  const save = { bundle: name, path, markdown: content };
+  await expect(writeMemory(config, save)).resolves.toMatchObject({
+    changed: false,
+    conformance: 'strict',
+  });
+  const edited = `${content}One more line.\r\n`;
+  await expect(writeMemory(config, { ...save, markdown: edited })).resolves.toMatchObject({
+    changed: true,
+    bytes: Buffer.byteLength(edited),
+    conformance: 'strict',
+  });
+  expect(await readFile(note(source))).toEqual(Buffer.from(edited));
+  await expect(writeMemory(config, { ...save, markdown: `\uFEFF${content}` })).rejects.toThrow(
+    'strict OKF validation',
+  );
+});
+
+it.skipIf(process.platform === 'win32')(
+  'warns on an unsupported imported locator and returns a readable sibling',
+  async () => {
+    const source = bundle('source');
+    await mkdir(source.path);
+    const text = markdown('portableneedle');
+    const unsupported = 'imported\\guide.md';
+    await writeFile(join(source.path, unsupported), text);
+    await writeFile(join(source.path, 'readable sibling.md'), text);
+    const config = configFor(source);
+    await expect(readKnowledge(config, { bundle: source.name, path: unsupported })).rejects.toThrow(
+      'Invalid knowledge path',
+    );
+    const result = await search.search('portableneedle', [source]);
+    expect(result.hits.map((hit) => hit.path)).toEqual(['readable sibling.md']);
+    expect(result.partial).toBe(true);
+    expect(result.warnings).toEqual([expect.stringContaining(unsupported)]);
+    const { bundle: name, path } = result.hits[0]!;
+    await expect(readKnowledge(config, { bundle: name, path })).resolves.toMatchObject({
+      content: text,
+    });
+  },
+);
+
+it('backfills ranked matches on incomplete scans without consuming retained stale inventory', async () => {
+  const source = bundle('source');
+  await mkdir(source.path);
+  const visible = Array.from({ length: 11 }, (_, i) => `visible-${String(i).padStart(2, '0')}.md`);
+  const citations = Array.from(
+    { length: 65 },
+    (_, i) => `  - resource: 'pi-chronicles://entry/fixture/entry-${i}'`,
+  );
+  const contents = '---\ntype: decision\n---\n# Study\nOne occurrence of velvetmango here.\n';
+  await Promise.all(
+    visible.map((name, i) =>
+      writeFile(
+        join(source.path, name),
+        i === 1
+          ? contents.replace(
+              'type: decision\n',
+              `type: decision\nsources:\n${citations.join('\n')}\n`,
+            )
+          : contents,
+      ),
+    ),
+  );
+  await writeFile(join(source.path, 'best.md'), markdown('velvetmango velvetmango velvetmango'));
+  await writeFile(join(source.path, 'nonmatching.md'), markdown('unrelated'));
+  const query = (options?: OkfSearchOptions) => search.search('velvetmango', [source], options);
+  const initial = await query({ limit: 20, fields: ['title', 'body'], match: 'all' });
+  expect(initial.hits.map((hit) => hit.path)).toEqual(['best.md', ...visible]);
+  await Promise.all(['best.md', 'nonmatching.md'].map((name) => rm(join(source.path, name))));
+  const corrupt = join(source.path, 'invalid-utf8.md');
+  await writeFile(corrupt, Buffer.from([0xff]));
+  const reader = await openPersistentReader(indexFor(source));
+  try {
+    const one = await query({ limit: 1, fields: ['title', 'body'], match: 'all' });
+    const ten = await query();
+    expect.soft(one.hits).toEqual(initial.hits.slice(1, 2));
+    expect.soft(ten.hits.map((hit) => hit.path)).toEqual(visible.slice(0, 10));
+    expect(one.partial).toBe(true);
+    expect(one.warnings).toEqual([
+      expect.stringContaining('invalid-utf8.md'),
+      expect.stringContaining('bundle-0/best.md no longer maps'),
+    ]);
+    expect((await query({ limit: 0 })).hits).toEqual([]);
+    await expect(query({ limit: 0, fields: [] })).rejects.toThrow('fields');
+    await expect(query({ limit: -1 })).rejects.toThrow('options.limit');
+    await expect(query({ limit: null as unknown as number })).rejects.toThrow('options.limit');
+    expect(reader.lookup('bundle-0/best')).not.toBeNull();
+    expect(reader.lookup('bundle-0/nonmatching')).not.toBeNull();
+    await rm(corrupt);
+    expect((await query({ limit: 1 })).warnings).toEqual([]);
+    await reader.refresh();
+    expect(reader.lookup('bundle-0/best')).toBeNull();
+    expect(reader.lookup('bundle-0/nonmatching')).toBeNull();
+  } finally {
+    await reader.close();
+  }
+});
+
+it('caps extra native hits on incomplete scans with many retained stale documents', async () => {
+  const source = bundle('source');
+  await mkdir(source.path);
+  const stale = ['00-stale.md', ...Array.from({ length: 24 }, (_, i) => `stale-${i}.md`)];
+  await Promise.all(
+    stale.map((name) => writeFile(join(source.path, name), markdown('capfill capmiss'))),
+  );
+  await writeFile(join(source.path, '01-near.md'), markdown('capfill filler'));
+  await writeFile(join(source.path, 'zz-deep.md'), markdown('capmiss filler'));
+
+  const { openPersistentReader: openReader } =
+    await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+  const opened = vi.mocked(openPersistentReader);
+  opened.mockImplementationOnce(async (path) => {
+    const reader = await openReader(path);
+    vi.spyOn(reader, 'search');
+    return reader;
+  });
+  const query = (term: string, limit: number) =>
+    search.search(term, [source], { limit, fields: ['body'] });
+  const fullNear = await query('capfill', 26);
+  const fullDeep = await query('capmiss', 26);
+  expect(fullNear.hits.slice(0, 2).map((hit) => hit.path)).toEqual(['00-stale.md', '01-near.md']);
+  expect(fullDeep.hits).toHaveLength(26);
+  expect(fullDeep.hits[25]?.path).toBe('zz-deep.md');
+  const reader: Awaited<ReturnType<typeof openPersistentReader>> =
+    await opened.mock.results[0]!.value;
+  const nativeSearch = vi.mocked(reader.search);
+  const inventory = reader.listInventory({ limit: 100 }).entries;
+  expect(inventory).toHaveLength(27);
+  nativeSearch.mockClear();
+
+  await Promise.all(stale.map((name) => rm(join(source.path, name))));
+  await writeFile(join(source.path, 'invalid-utf8.md'), Buffer.from([0xff]));
+  const near = await query('capfill', 1);
+  const deep = await query('capmiss', 1);
+  const retained = reader.listInventory({ limit: 100 }).entries;
+  console.info('Bounded stale backfill:', {
+    nativeLimits: nativeSearch.mock.calls.map(([, options]) => options?.limit),
+    retainedDocuments: retained.length,
+    retainedStale: stale.length,
+    nearHits: near.hits.length,
+    deepHits: deep.hits.length,
+    deepPartial: deep.partial,
+    deepWarnings: deep.warnings.length,
+  });
+  expect.soft(nativeSearch.mock.calls).toEqual([
+    ['capfill', { limit: 21, fields: ['body'] }],
+    ['capmiss', { limit: 21, fields: ['body'] }],
+  ]);
+  expect(near.hits).toEqual(fullNear.hits.slice(1, 2));
+  expect.soft(deep.hits).toEqual([]);
+  expect(deep.partial).toBe(true);
+  expect(deep.warnings).toEqual(
+    expect.arrayContaining([
+      expect.stringContaining('invalid-utf8.md'),
+      expect.stringContaining('bundle-0/00-stale.md no longer maps'),
+    ]),
+  );
+  expect(retained).toEqual(inventory);
+});
+
+it('reuses separate views when only effective nested exclusions differ', async () => {
+  const source = bundle('source');
+  const nested = { ...bundle('nested'), path: join(source.path, 'child') };
+  const pruned = ['child/deeper', '.hidden/deeper', 'node_modules/deeper'].map((path) => ({
+    ...bundle(path),
+    path: join(source.path, path),
+  }));
+  for (const folder of [nested, ...pruned]) {
+    await mkdir(folder.path, { recursive: true });
+    await writeFile(note(folder), markdown('scopeneedle'));
+  }
+  await writeFile(note(source), markdown('scopeneedle'));
+  const { createPersistentIndex: create } =
+    await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+  const observeBatches = async (path: string) => {
+    const writer = await create(path);
+    vi.spyOn(writer, 'applyBatch');
+    return writer;
+  };
+  const created = vi.mocked(createPersistentIndex);
+  created.mockImplementationOnce(observeBatches).mockImplementationOnce(observeBatches);
+  const query = (...registered: MemoryBundle[]) =>
+    search.search('scopeneedle', [source], undefined, undefined, [source, ...registered]);
+  const all = await query();
+  expect(all.hits.map((hit) => hit.path).sort()).toEqual([
+    'child/deeper/note.md',
+    'child/note.md',
+    'note.md',
+  ]);
+  const withoutNested = await query(nested);
+  expect(withoutNested.hits.map((hit) => hit.path)).toEqual(['note.md']);
+  const unrestricted = indexFor(source);
+  const live = join(indexRoot, 'okf-live');
+  const dirs = (await readdir(live)).sort();
+  expect(dirs).toHaveLength(2);
+  const restricted = dirs.map((key) => join(live, key)).find((path) => path !== unrestricted)!;
+  expect(created.mock.calls).toEqual([[unrestricted], [restricted]]);
+  const fullWriter = await created.mock.results[0]!.value;
+  const restrictedWriter = await created.mock.results[1]!.value;
+  expect(fullWriter.applyBatch).toHaveBeenCalledTimes(1);
+  expect(restrictedWriter.applyBatch).toHaveBeenCalledTimes(1);
+
+  const unrelated = bundle('unrelated');
+  for (let i = 0; i < 2; i++) {
+    expect(await query(unrelated, ...pruned.slice(1))).toEqual(all);
+    expect(await query(...pruned, unrelated, nested)).toEqual(withoutNested);
+  }
+  expect((await readdir(live)).sort()).toEqual(dirs);
+  expect(created).toHaveBeenCalledTimes(2);
+  expect(fullWriter.applyBatch).toHaveBeenCalledTimes(1);
+  expect(restrictedWriter.applyBatch).toHaveBeenCalledTimes(1);
+});
 
 it('warns for distinct citations omitted from a real note, not duplicate references', async () => {
   const source = bundle('source');

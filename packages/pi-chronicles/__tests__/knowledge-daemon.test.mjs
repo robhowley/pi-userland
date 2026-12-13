@@ -22,7 +22,7 @@ const markdown = (term) => `---\ntype: decision\n---\n# ${term}\n${term}\n`;
 test(
   'curated daemon reconciles edits and deletes, and reopens a populated index after a crash',
   { timeout: 30_000 },
-  async () => {
+  async (t) => {
     verifyArtifacts();
     const temp = await mkdtemp(join(tmpdir(), 'chronicles-curated-daemon-'));
     const indexDir = join(temp, 'index');
@@ -115,6 +115,42 @@ test(
       } finally {
         await persisted.close();
       }
+      await t.test(
+        'searches one of 101 registered bundles without crossing nested ownership',
+        async () => {
+          await rm(broken);
+          const owned = join(source, 'one.md');
+          const nested = join(source, 'nested');
+          await mkdir(nested);
+          await writeFile(owned, markdown('sunflowerquill'));
+          await writeFile(join(nested, 'two.md'), markdown('sunflowerquill'));
+          const registeredBundles = [
+            ...bundles,
+            { name: 'nested', path: nested },
+            ...Array.from({ length: 99 }, (_, i) => ({
+              name: `other-${i}`,
+              path: join(temp, `other-${i}`),
+            })),
+          ];
+          const result = await client.request('knowledge_search', {
+            bundles,
+            registeredBundles,
+            query: 'sunflowerquill',
+          });
+          assert.equal(result.partial, false);
+          assert.deepEqual(
+            result.hits.map((hit) => hit.file),
+            [owned],
+          );
+          await assert.rejects(
+            client.request('knowledge_search', {
+              bundles: registeredBundles,
+              query: 'sunflowerquill',
+            }),
+            /Invalid memory bundle list/,
+          );
+        },
+      );
       await client.request('shutdown');
       await stop();
     } finally {

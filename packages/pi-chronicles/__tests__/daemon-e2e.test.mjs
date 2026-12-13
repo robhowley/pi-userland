@@ -31,6 +31,12 @@ const nativeTest = {
 };
 const daemonScript = join(packageDir, 'scripts', 'daemon.mjs');
 const cliScript = join(packageDir, 'scripts', 'cli.mjs');
+const runCli = (args, options = {}) =>
+  spawnSync(process.execPath, [cliScript, ...args], {
+    encoding: 'utf8',
+    timeout: 5000,
+    ...options,
+  });
 
 for (const [name, closeOutput] of [
   ['CLI proxy stdout resumes after drain', false],
@@ -152,6 +158,84 @@ const timer = setInterval(() => {
     }
   });
 }
+
+test('CLI validates IDs before dispatch and echoes numeric source tokens', nativeTest, async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'chronicles-cli-id-'));
+  const indexDir = join(temp, 'index');
+  const cli = (lines) => runCli(['--index-dir', indexDir], { input: `${lines.join('\n')}\n` });
+  const cleanup = new DaemonClient({ indexDir, autoStart: false, timeoutMs: 1000 });
+  try {
+    const invalid = cli(['{"op":"ping"}', '{"op":"ping","id":true}', '{"op":"ping","id":{}}']);
+    assert.equal(invalid.status, 0, invalid.stderr || String(invalid.error));
+    const errors = invalid.stdout.trim().split('\n').map(JSON.parse);
+    assert.deepEqual(
+      errors.map((reply) => reply.error?.code),
+      Array(3).fill('INVALID_ARGUMENT'),
+    );
+    assert.equal(existsSync(indexDir), false, 'invalid IDs must not start the daemon');
+
+    const valid = cli([
+      '{"id":9007199254740993,"op":"ping","nested":{"id":123}}',
+      '{"nested":{"id":123},"id":-0,"op":"ping"}',
+      '{"id":1.08e+999,"op":"search"}',
+      '{"id":"a\\u0062","op":"ping"}',
+    ]);
+    assert.equal(valid.status, 0, valid.stderr || String(valid.error));
+    const frames = valid.stdout.trim().split('\n');
+    for (const [i, literal] of ['9007199254740993', '-0', '1.08e+999'].entries())
+      assert.ok(frames[i].startsWith(`{"id":${literal},`), frames[i]);
+    assert.deepEqual(
+      frames.map((line) => JSON.parse(line).ok),
+      [true, true, false, true],
+    );
+    assert.equal(JSON.parse(frames[3]).id, 'ab');
+  } finally {
+    await cleanup.request('shutdown').catch(() => undefined);
+    await cleanup.close();
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test(
+  'CLI accepts index options before or after commands, and rejects malformed invocations',
+  {
+    skip: process.platform === 'win32',
+  },
+  async () => {
+    const home = await mkdtemp(join(tmpdir(), 'chronicles-cli-options-'));
+    try {
+      const env = { ...process.env, HOME: home, PI_CHRONICLES_DIR: '' };
+      const indexDir = join(home, 'index');
+      for (const args of [
+        ['--index-dir', indexDir, 'daemon', 'status'],
+        ['daemon', 'status', '--index-dir', indexDir],
+        ['daemon', 'status'],
+      ]) {
+        const status = runCli(args, { env });
+        assert.equal(status.status, 0, status.stderr || String(status.error));
+        assert.deepEqual(JSON.parse(status.stdout), { running: false });
+      }
+      for (const args of [
+        ['daemon'],
+        ['daemon', 'status', 'extra'],
+        ['--bogus'],
+        ['--index-dir', '--help'],
+      ]) {
+        const malformed = runCli(args, { env });
+        assert.equal(malformed.status, 1, String(malformed.error));
+        assert.equal(malformed.stdout, '');
+        assert.match(malformed.stderr, /^pi-chronicles: /);
+      }
+      const help = runCli(['--index-dir', indexDir, 'daemon', '-h'], { env });
+      assert.equal(help.status, 0, help.stderr || String(help.error));
+      assert.match(help.stdout, /daemon status/);
+      assert.equal(existsSync(join(home, '.pi')), false);
+      assert.equal(existsSync(indexDir), false);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
 
 function fixtureCli(home, indexDir) {
   return (cwd, args, requests = []) => {
@@ -418,6 +502,56 @@ test(
   },
 );
 
+test('cold clients for the same resolved index share a launch attempt', nativeTest, async () => {
+  const temp = await mkdtemp(join(tmpdir(), 'chronicles-launch-'));
+  const indexDir = join(temp, 'index');
+  const attempts = join(temp, 'attempts');
+  const starter = join(temp, 'start.mjs');
+  await writeFile(
+    starter,
+    `import { appendFileSync } from 'node:fs';
+import { setTimeout } from 'node:timers/promises';
+appendFileSync(${JSON.stringify(attempts)}, 'launch\\n');
+await setTimeout(450);
+await import(${JSON.stringify(new URL('../scripts/daemon.mjs', import.meta.url).href)});
+`,
+  );
+  const first = new DaemonClient({ indexDir, daemonScript: starter });
+  const second = new DaemonClient({ indexDir: `${indexDir}/.`, daemonScript: starter });
+  const cleanup = new DaemonClient({ indexDir, autoStart: false, timeoutMs: 1000 });
+  try {
+    const [a, b] = await Promise.all([first.request('ping'), second.request('ping')]);
+    assert.equal(a.pid, b.pid);
+    assert.equal(await readFile(attempts, 'utf8'), 'launch\n');
+  } finally {
+    await cleanup.request('shutdown').catch(() => undefined);
+    await Promise.all([first.close(), second.close(), cleanup.close()]);
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('raw scans reject present nonboolean force before sharing scan work', nativeTest, async () => {
+  const indexDir = await mkdtemp(join(tmpdir(), 'chronicles-scan-force-'));
+  const client = new DaemonClient({ indexDir, daemonScript, binary });
+  try {
+    await client.request('ping');
+    const roots = [];
+    const [report] = await Promise.all([
+      client.request('scan', { roots }),
+      assert.rejects(client.request('scan', { roots, force: null }), {
+        code: 'INVALID_ARGUMENT',
+      }),
+    ]);
+    assert.equal(report.scanned, 0);
+  } finally {
+    await new DaemonClient({ indexDir, autoStart: false, timeoutMs: 1000 })
+      .request('shutdown')
+      .catch(() => undefined);
+    await client.close();
+    await rm(indexDir, { recursive: true, force: true });
+  }
+});
+
 test(
   'one owner across Pi clients, recovery, live curated writer, original evidence',
   nativeTest,
@@ -601,7 +735,7 @@ test(
 );
 
 test(
-  'CLI stop does not report completion when an owner holds the lock but is not listening',
+  'CLI status and stop distinguish owned but not listening from absent',
   {
     skip: process.platform === 'win32',
   },
@@ -610,23 +744,71 @@ test(
     const lock = new DatabaseSync(join(indexDir, '.daemon-owner.sqlite'));
     try {
       lock.exec('BEGIN IMMEDIATE');
-      const stop = spawnSync(
-        process.execPath,
-        [cliScript, 'daemon', 'stop', '--index-dir', indexDir],
-        {
-          encoding: 'utf8',
-          timeout: 5000,
-        },
-      );
+      const args = ['--index-dir', indexDir];
+      const status = runCli(['daemon', 'status', ...args, '--index-dir', join(indexDir, 'other')]);
+      assert.equal(status.status, 0, status.stderr || String(status.error));
+      assert.deepEqual(JSON.parse(status.stdout), { running: true, state: 'not-listening' });
+      const stop = runCli(['daemon', 'stop', ...args]);
       assert.equal(stop.status, 1, String(stop.error));
       assert.equal(stop.stdout, '');
       assert.match(stop.stderr, /Daemon owns the index but is not accepting requests/);
-    } finally {
       lock.close();
+      const absent = runCli(['daemon', 'status', ...args]);
+      assert.equal(absent.status, 0, absent.stderr || String(absent.error));
+      assert.deepEqual(JSON.parse(absent.stdout), { running: false });
+      const invalidIndex = join(indexDir, '.daemon-owner.sqlite', 'not-a-directory');
+      const invalid = runCli(['daemon', 'status', '--index-dir', invalidIndex]);
+      assert.equal(invalid.status, 1, String(invalid.error));
+      assert.equal(invalid.stdout, '');
+      assert.match(invalid.stderr, /ENOTDIR/);
+    } finally {
+      if (lock.isOpen) lock.close();
       await rm(indexDir, { recursive: true, force: true });
     }
   },
 );
+
+for (const [behavior, onRequest] of [
+  ['stays silent', (socket) => socket.resume()],
+  ['sends malformed JSON', (socket) => socket.once('data', () => socket.end('not JSON\n'))],
+]) {
+  test(
+    `CLI status reports unresponsive when a listener ${behavior}`,
+    {
+      skip: process.platform === 'win32',
+      timeout: 10_000,
+    },
+    async () => {
+      const indexDir = await mkdtemp(join(tmpdir(), 'chronicles-daemon-unresponsive-'));
+      const socketPath = daemonSocket(indexDir);
+      const listener = createServer(onRequest);
+      try {
+        await mkdir(dirname(socketPath), { recursive: true, mode: 0o700 });
+        listener.listen(socketPath);
+        await once(listener, 'listening');
+        const child = spawn(
+          process.execPath,
+          [cliScript, 'daemon', 'status', '--index-dir', indexDir],
+          {
+            timeout: 4000,
+            killSignal: 'SIGKILL',
+          },
+        );
+        child.stdin.end();
+        let stdout = '';
+        let stderr = '';
+        child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
+        child.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
+        assert.deepEqual(await once(child, 'close'), [0, null], stderr);
+        assert.deepEqual(JSON.parse(stdout), { state: 'unresponsive' });
+        assert.equal(existsSync(join(indexDir, '.daemon-owner.sqlite')), false);
+      } finally {
+        if (listener.listening) await new Promise((resolveClose) => listener.close(resolveClose));
+        await rm(indexDir, { recursive: true, force: true });
+      }
+    },
+  );
+}
 
 test(
   'knowledge does not open corrupt history; history requests return the native failure',
@@ -674,6 +856,110 @@ test(
     } finally {
       await cleanup.request('shutdown').catch(() => undefined);
       await Promise.all([cleanup.close(), client.close()]);
+      await rm(temp, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'nonstarting ping and CLI status preserve a valid daemon rejection',
+  { skip: process.platform === 'win32', timeout: 10_000 },
+  async () => {
+    const temp = await mkdtemp(join(tmpdir(), 'f57-'));
+    const indexDir = join(temp, 'index');
+    const fixtureSocket = join(temp, 's');
+    const preload = join(temp, 'fixture.mjs');
+    const error = { code: 'FIXTURE_PING_REJECTED', message: 'Fixture refused ping while closing.' };
+    const requests = [];
+    const sockets = new Set();
+    const listener = createServer((socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+      socket.on('error', () => socket.destroy());
+      socket.setEncoding('utf8');
+      let text = '';
+      socket.on('data', function respond(chunk) {
+        text += chunk;
+        const newline = text.indexOf('\n');
+        if (newline < 0) return;
+        socket.off('data', respond);
+        const { id, op } = JSON.parse(text.slice(0, newline));
+        requests.push(op);
+        if (op === 'ping' && typeof id === 'string')
+          socket.end(`${JSON.stringify({ id, ok: false, error })}\n`);
+        else socket.destroy();
+      });
+    });
+    const runProbe = async (args) => {
+      const child = spawn(process.execPath, ['--import', preload, ...args], {
+        cwd: temp,
+        env: {
+          ...process.env,
+          HOME: temp,
+          TMPDIR: temp,
+          PI_CODING_AGENT_DIR: temp,
+          EXPECTED_SOCKET: daemonSocket(indexDir),
+          FIXTURE_SOCKET: fixtureSocket,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 4000,
+        killSignal: 'SIGKILL',
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
+      child.stderr.setEncoding('utf8').on('data', (chunk) => (stderr += chunk));
+      const exit = await once(child, 'close');
+      return { exit, stdout, stderr };
+    };
+    try {
+      await writeFile(
+        preload,
+        `import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import net from 'node:net';
+const connect = net.createConnection;
+net.createConnection = (path, ...args) => {
+  if (path !== process.env.EXPECTED_SOCKET) throw new Error('Unexpected fixture connect');
+  return connect(process.env.FIXTURE_SOCKET, ...args);
+};
+childProcess.spawn = () => { throw new Error('Unexpected fixture spawn'); };
+syncBuiltinESMExports();
+`,
+      );
+      listener.listen(fixtureSocket);
+      await once(listener, 'listening');
+      const clientModule = new URL(
+        '../dist/extensions/chronicles/daemon-client.js',
+        import.meta.url,
+      );
+      const client = await runProbe([
+        '--input-type=module',
+        '--eval',
+        `import { DaemonClient } from ${JSON.stringify(clientModule.href)};
+const client = new DaemonClient({ indexDir: process.argv[1], autoStart: false, timeoutMs: 1000 });
+try {
+  await client.request('ping');
+} catch ({ code, message }) {
+  console.log(JSON.stringify({ code, message }));
+} finally {
+  await client.close();
+}
+`,
+        indexDir,
+      ]);
+      const status = await runProbe([cliScript, 'daemon', 'status', '--index-dir', indexDir]);
+      assert.deepEqual(requests, ['ping', 'ping']);
+      assert.deepEqual(
+        { client, status },
+        {
+          client: { exit: [0, null], stdout: `${JSON.stringify(error)}\n`, stderr: '' },
+          status: { exit: [1, null], stdout: '', stderr: `pi-chronicles: ${error.message}\n` },
+        },
+      );
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      if (listener.listening) await new Promise((done) => listener.close(done));
       await rm(temp, { recursive: true, force: true });
     }
   },

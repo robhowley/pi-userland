@@ -158,33 +158,58 @@ pub fn string_at(value: &JsonValue, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// Keep arbitrary future fields, excluding only known opaque byte/signature payloads.
+/// Strip opaque fields only from Pi content blocks, not lookalikes in arbitrary JSON.
 /// The original, unsanitized bytes are stored separately and remain retrievable.
 pub fn searchable_json(value: &JsonValue) -> JsonValue {
-    match value {
-        JsonValue::Object(map) => {
-            let block_type = map.get("type").and_then(JsonValue::as_str);
-            JsonValue::Object(
-                map.iter()
-                    .filter_map(|(key, val)| {
-                        if matches!(
-                            (block_type, key.as_str()),
-                            (Some("image"), "data")
-                                | (Some("text"), "textSignature")
-                                | (Some("thinking"), "thinkingSignature")
-                                | (Some("toolCall"), "thoughtSignature")
-                        ) {
-                            None
-                        } else {
-                            Some((key.clone(), searchable_json(val)))
-                        }
-                    })
-                    .collect(),
-            )
+    let path: &[&str] = match value.get("type").and_then(JsonValue::as_str) {
+        Some("message") => &["message", "content"],
+        Some("custom_message") => &["content"],
+        Some("context_edit") => &["replacement", "content"],
+        Some("compaction") => &["systemMessage", "content"],
+        _ => return value.clone(),
+    };
+    copy_to_content(value, path)
+}
+
+fn copy_to_content(value: &JsonValue, path: &[&str]) -> JsonValue {
+    // Follow only the documented path, and skip opaque payloads before cloning.
+    match (path, value) {
+        ([key, rest @ ..], JsonValue::Object(map)) => JsonValue::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let field = if k == key {
+                        copy_to_content(v, rest)
+                    } else {
+                        v.clone()
+                    };
+                    (k.clone(), field)
+                })
+                .collect(),
+        ),
+        ([], JsonValue::Array(blocks)) => {
+            JsonValue::Array(blocks.iter().map(searchable_content_block).collect())
         }
-        JsonValue::Array(values) => JsonValue::Array(values.iter().map(searchable_json).collect()),
-        other => other.clone(),
+        _ => value.clone(),
     }
+}
+
+fn searchable_content_block(block: &JsonValue) -> JsonValue {
+    let Some(map) = block.as_object() else {
+        return block.clone();
+    };
+    let opaque_field = match map.get("type").and_then(JsonValue::as_str) {
+        Some("image") => "data",
+        Some("text") => "textSignature",
+        Some("thinking") => "thinkingSignature",
+        Some("toolCall") => "thoughtSignature",
+        _ => return block.clone(),
+    };
+    JsonValue::Object(
+        map.iter()
+            .filter(|(key, _)| *key != opaque_field)
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
 }
 
 pub fn collect_text(value: &JsonValue, out: &mut String) {
