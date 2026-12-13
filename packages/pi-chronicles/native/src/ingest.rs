@@ -893,6 +893,36 @@ impl Chronicles {
                 json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during validation","added":0}),
             );
         }
+        // A different file at the same path can reuse the archive only after
+        // validating every complete record, and without clearing a pending proof.
+        if rewrite
+            && replacement_valid
+            && let Some(old) = &old
+            && old.pending.is_none()
+            && stamp.identity != old.stamp.identity
+            && old.stamp.len == old.offset
+            && cp.offset == old.offset
+            && cp.digest == old.digest
+        {
+            if !allowed()? {
+                return Ok(excluded());
+            }
+            if !stable(&source)? {
+                return Ok(changed_during_snapshot());
+            }
+            let mut rebound = old.clone();
+            rebound.stamp = stamp;
+            let writer = self.writer()?;
+            writer.delete_term(Term::from_field_text(
+                self.fields.key,
+                &format!("source:{source_id}"),
+            ));
+            writer.add_document(rebound.document(self)?)?;
+            return self.finish_writer(
+                writer,
+                json!({"sourcePath":source_path,"sourceId":source_id,"status":"indexed","added":0,"entries":rebound.entries,"offset":rebound.offset,"pendingBytes":0,"rewritten":false,"malformed":0,"diagnostics":[]}),
+            );
+        }
         cp.stamp = stamp.clone();
         cp.pending = None;
         let invalid_replacement = || json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"replacement snapshot is incomplete or malformed","added":0});
