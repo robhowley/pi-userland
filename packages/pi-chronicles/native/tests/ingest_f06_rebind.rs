@@ -1,11 +1,13 @@
 #![cfg(unix)]
 
+use fs2::FileExt;
 use pi_chronicles::{Chronicles, schema::RAW_CHUNK_BYTES};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, thread, time::Duration};
 use tantivy::{
-    Index, Term,
+    Directory, Index, Term,
     collector::TopDocs,
+    directory::INDEX_WRITER_LOCK,
     query::TermQuery,
     schema::{IndexRecordOption, TantivyDocument, Value as TantivyValue},
 };
@@ -215,6 +217,120 @@ fn same_path_identical_complete_replacement_only_updates_the_stamp() {
     println!(
         "F06 replacement opstamp {before_stamp} -> {}; entry/chunk doc IDs unchanged; changed bytes rewrote all documents",
         before_stamp + 3
+    );
+}
+
+#[test]
+fn scan_rebinds_identical_replacement_after_peer_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().canonicalize().unwrap();
+    let index = project.join("index");
+    let peer_root = project.join("peer");
+    let replacement_root = project.join("replacement");
+    fs::create_dir(&peer_root).unwrap();
+    fs::create_dir(&replacement_root).unwrap();
+    let peer = peer_root.join("new.jsonl");
+    let path = replacement_root.join("existing.jsonl");
+    let header = json!({"type":"session","id":"archive","cwd":project});
+    let peer_header = json!({"type":"session","id":"peer","cwd":project});
+    let message = json!({"type":"message","id":"b","message":{"role":"user","content":"raw data"}});
+    let raw = format!(" {message}\r");
+    let original = format!("{header}\n{raw}\n");
+    fs::write(&path, &original).unwrap();
+    fs::write(&peer, format!("{peer_header}\n{raw}\n")).unwrap();
+    let mut engine = Chronicles::open(&index).unwrap();
+    let seed = sync(&mut engine, &path, Some(&project));
+    assert_eq!(seed["added"], 2, "{seed}");
+    let id = seed["sourceId"].as_str().unwrap();
+    let stamp = engine.status().unwrap()["opstamp"].as_u64().unwrap();
+    let seed_segments = Index::open_in_dir(&index)
+        .unwrap()
+        .searchable_segment_metas()
+        .unwrap();
+    let [seed_segment] = seed_segments.as_slice() else {
+        panic!("expected one seed segment");
+    };
+    let archived_header = read_header(&mut engine, id);
+    let archived_message = read_message(&mut engine, id);
+    assert_eq!(archived_message.1, raw.as_bytes());
+    replace(&path, original.as_bytes());
+
+    // One file per root makes visit order independent of directory enumeration.
+    let request = json!({"op":"scan_history","roots":[peer_root,replacement_root],
+        "historyPolicy":{"agentDir":project,"cwd":project,"projectTrusted":true}});
+    let start = engine
+        .handle(json!({"op":"_scan_start","request":request}))
+        .unwrap();
+    assert_eq!(start, json!({"done":false}));
+    let scan_lock = fs::File::open(index.join("scan.lock")).unwrap();
+    assert_eq!(
+        FileExt::try_lock_exclusive(&scan_lock).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    let step = engine.handle(json!({"op":"_scan_next"})).unwrap();
+    assert_eq!(
+        step["done"], true,
+        "both roots should finish in one step: {step}"
+    );
+    let report = &step["result"];
+    assert_eq!(report["errors"], 0, "{report}");
+    assert_eq!(report["scanned"], 2, "{report}");
+    assert_eq!(report["indexed"], 2, "{report}");
+    assert_eq!(report["added"], 2, "{report}");
+    let first = &report["sources"][0];
+    assert_eq!(first["sourcePath"], json!(peer));
+    assert_eq!(first["status"], "indexed");
+    assert_eq!(first["added"], 2);
+    let rebound = &report["sources"][1];
+    assert_eq!(rebound["sourcePath"], json!(path));
+    assert_eq!(rebound["sourceId"], id);
+    assert_eq!(rebound["status"], "indexed");
+    assert_eq!(rebound["added"], 0);
+    assert_eq!(rebound["rewritten"], false);
+
+    // Neither the scan lease nor either writer lock survives completion.
+    for name in ["scan.lock", "writer.lock"] {
+        let lock = fs::File::open(index.join(name)).unwrap();
+        FileExt::try_lock_exclusive(&lock).unwrap();
+    }
+    let committed = Index::open_in_dir(&index).unwrap();
+    assert!(
+        committed
+            .directory()
+            .acquire_lock(&INDEX_WRITER_LOCK)
+            .is_ok()
+    );
+    // Only the old checkpoint was deleted from the seed segment. Its two
+    // entries and two raw documents remain, and a cold reader sees the peer.
+    let original_segment = committed
+        .searchable_segment_metas()
+        .unwrap()
+        .into_iter()
+        .find(|segment| segment.id() == seed_segment.id())
+        .expect("rebind must preserve the original segment");
+    assert_eq!(
+        (
+            original_segment.num_deleted_docs(),
+            original_segment.num_docs()
+        ),
+        (1, 4)
+    );
+    let mut cold = Chronicles::open(&index).unwrap();
+    let status = cold.status().unwrap();
+    assert_eq!(status["sourceCount"], 2);
+    assert_eq!(status["entryCount"], 4);
+    assert_eq!(read_header(&mut cold, id), archived_header);
+    assert_eq!(read_message(&mut cold, id), archived_message);
+    let replay = cold.handle(request).unwrap();
+    assert_eq!(replay["busy"], false, "{replay}");
+    assert_eq!(replay["errors"], 0, "{replay}");
+    assert_eq!(replay["scanned"], 2, "{replay}");
+    assert_eq!(replay["unchanged"], 2, "{replay}");
+    assert_eq!(replay["added"], 0, "{replay}");
+    assert_eq!(cold.status().unwrap()["opstamp"], status["opstamp"]);
+    println!(
+        "scan opstamp {stamp} -> {}; both leases released; replay unchanged",
+        status["opstamp"]
     );
 }
 

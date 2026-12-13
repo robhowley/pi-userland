@@ -204,7 +204,7 @@ test('a queued history write accepted before disconnect still commits', options,
         .map((row) => JSON.stringify(row))
         .join('\n') + '\n',
     );
-    const blocked = hold(({ op }) => op === 'scan_history');
+    const blocked = hold(({ op }) => op === '_scan_start');
     const scan = request('scan_history', { roots: [root], historyPolicy });
     const { pid } = await blocked.reached;
     const args = { paths: [file], historyPolicy };
@@ -213,7 +213,7 @@ test('a queued history write accepted before disconnect still commits', options,
     await witness.admitted;
     assert.deepEqual(
       dispatches.map(({ op }) => op),
-      ['scan_history'],
+      ['_scan_start'],
     );
     blocked.release();
     await result(scan);
@@ -221,7 +221,8 @@ test('a queued history write accepted before disconnect still commits', options,
     assert.deepEqual(
       dispatches.map((call) => [call.op, call.pid]),
       [
-        ['scan_history', pid],
+        ['_scan_start', pid],
+        ['_scan_next', pid],
         ['sync', pid],
         ['sync', pid],
       ],

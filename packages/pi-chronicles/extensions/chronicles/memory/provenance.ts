@@ -62,7 +62,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  *
  * Other valid OKF source URLs/paths are ignored by this history adapter.
  */
-export function inspectHistoryCitations(markdown: string): {
+export function inspectHistoryCitations(
+  markdown: string,
+  limit = MAX_CITATIONS,
+): {
   citations: HistoryCitation[];
   truncated: boolean;
 } {
@@ -87,7 +90,7 @@ export function inspectHistoryCitations(markdown: string): {
     if (!locator) continue;
     const key = `${locator.sourceId}\0${locator.entryId}`;
     if (unique.has(key)) continue;
-    if (citations.length === MAX_CITATIONS) return { citations, truncated: true };
+    if (citations.length === limit) return { citations, truncated: true };
     unique.add(key);
     const id = candidate['id'];
     const title = candidate['title'];

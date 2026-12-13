@@ -5,6 +5,10 @@ import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { expandPath, type RpcClient } from './native.js';
 import { DaemonClient } from './daemon-client.js';
 
+const MAX_SCAN_ROOTS = 64; // Native cap per request.
+const SCAN_DETAIL_LIMIT = 100;
+type HistoryPolicy = { agentDir: string; cwd: string; projectTrusted: boolean };
+
 export interface RuntimeOptions {
   indexDir: string;
   sessionRoots: string[];
@@ -12,7 +16,7 @@ export interface RuntimeOptions {
   clientFactory?: () => RpcClient;
   onError?: (message: string) => void;
   /** Pi supplies a fresh policy before every write. Standalone fixture/manual clients have no Pi context. */
-  historyPolicy?: () => { agentDir: string; cwd: string; projectTrusted: boolean };
+  historyPolicy?: () => HistoryPolicy;
 }
 
 export function runtimeOptions(): RuntimeOptions {
@@ -35,15 +39,21 @@ interface SourceReport {
   reason?: string;
   pendingBytes?: number;
 }
-interface ScanReport {
-  errors?: number;
-  deferred?: number;
+const SCAN_COUNTS = [
+  'scanned',
+  'added',
+  'indexed',
+  'unchanged',
+  'excluded',
+  'deferred',
+  'errors',
+  'malformed',
+] as const;
+interface ScanReport extends Partial<Record<(typeof SCAN_COUNTS)[number], number>> {
   missingRoots?: string[];
   sources?: SourceReport[];
   busy?: boolean;
-  scanned?: number;
-  added?: number;
-  excluded?: number;
+  detailsLimitedTo?: number;
 }
 interface LiveReport {
   path: string;
@@ -61,6 +71,62 @@ function firstSourceError(scan?: ScanReport): SourceReport | undefined {
 const sourceWarning = (source?: SourceReport) => source?.warning?.slice(0, 512) || undefined;
 const firstScanWarning = (scan?: ScanReport) =>
   sourceWarning(scan?.sources?.find((source) => source.warning));
+
+function scanSourceIssue(scan: ScanReport): string | undefined {
+  const failed = firstSourceError(scan);
+  if (!failed && !scan.errors) return undefined;
+  return `Chronicles scan encountered ${scan.errors || 1} source errors${failed?.sourcePath ? `; first: ${failed.sourcePath}` : ''}${failed?.error ? ` (${failed.error.slice(0, 512)})` : ''}. Run /chronicles sync after fixing source access.`;
+}
+
+function scanIssues(scan: ScanReport, sourceIssue?: string, batchIssue?: string): string {
+  const incomplete = [
+    scan.busy ? 'another scan is running' : '',
+    scan.deferred ? `${scan.deferred} deferred files` : '',
+    scan.missingRoots?.length ? `missing roots: ${scan.missingRoots.join(', ')}` : '',
+  ].filter(Boolean);
+  return [
+    sourceIssue,
+    batchIssue,
+    incomplete.length ? `History scan incomplete: ${incomplete.join('; ')}.` : undefined,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function acknowledgedScan(scan: ScanReport): string {
+  return `Acknowledged scan totals: ${scan.added ?? 0} entries added, ${scan.scanned ?? 0} files checked, ${scan.excluded ?? 0} excluded by policy.`;
+}
+
+class ScanBatchError extends Error {
+  readonly outcomeUnknown: boolean;
+  readonly issue: string;
+
+  constructor(
+    readonly report: ScanReport,
+    readonly forced: boolean,
+    batch: number,
+    remaining: number,
+    cause: unknown,
+  ) {
+    const unknown =
+      typeof cause === 'object' &&
+      cause !== null &&
+      'code' in cause &&
+      cause.code === 'OUTCOME_UNKNOWN';
+    const suffix = remaining
+      ? `\n${remaining} later root${remaining === 1 ? '' : 's'} not dispatched.`
+      : '';
+    const batchIssue = `Bulk scan incomplete: batch ${batch} ${unknown ? 'not confirmed' : 'failed'}: ${message(cause)}${suffix}`;
+    const issue = scanIssues(report, scanSourceIssue(report), batchIssue);
+    super(`${issue}\n${acknowledgedScan(report)}`, { cause });
+    this.outcomeUnknown = unknown;
+    this.issue = issue;
+  }
+}
+
+function isUnconfirmedBatch(error: unknown): error is ScanBatchError {
+  return error instanceof ScanBatchError && error.outcomeUnknown;
+}
 
 function currentSyncIssue(source?: SourceReport): string | undefined {
   if (source?.status === 'error')
@@ -81,9 +147,11 @@ export class ChroniclesRuntime {
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private syncing: Promise<LiveReport | undefined> | undefined;
   private manualSyncs = 0;
+  private joinedScanIssue: string | undefined;
   private joinedWarning: string | undefined;
   private scanning: Promise<ScanReport> | undefined;
   private scanningForced = false;
+  private scanningBatched = false;
   private dirty = false;
   private capture = new AbortController();
   private stopping = false;
@@ -298,22 +366,40 @@ export class ChroniclesRuntime {
     const generation = this.capture.signal;
     // The command reports one outcome, including failures while it joins older work.
     this.manualSyncs++;
+    // Remember uncertainty from the ordinary pass even if it settles during live sync.
+    const earlier = this.scanningBatched && !this.scanningForced ? this.scanning : undefined;
+    const earlierUnconfirmed = earlier?.then(
+      () => undefined,
+      (error: unknown) => (isUnconfirmedBatch(error) ? error : undefined),
+    );
     try {
       const live = await this.syncCurrent('manual');
       generation.throwIfAborted();
       let scan: ScanReport | undefined;
       let scanIssue: string | undefined;
+      let reconcileLive = true;
       try {
+        if (earlierUnconfirmed && earlier !== this.scanning) {
+          const unconfirmed = await earlierUnconfirmed;
+          generation.throwIfAborted();
+          if (unconfirmed) throw unconfirmed;
+        }
         scan = await this.scan(true);
         scanIssue = this.scanIssue;
       } catch (error) {
         if (generation.aborted || this.stopping) throw error;
-        scanIssue = `Bulk scan unconfirmed; changes may have committed: ${message(error)}`;
+        if (error instanceof ScanBatchError) {
+          scan = error.report;
+          scanIssue = error.issue;
+          reconcileLive = error.forced;
+        } else {
+          scanIssue = `Bulk scan unconfirmed; changes may have committed: ${message(error)}`;
+        }
       }
       generation.throwIfAborted();
       let current = live?.source;
       let liveIssue = live?.issue;
-      if (live && scan?.sources?.length) {
+      if (live && reconcileLive && scan?.sources?.length) {
         let path = live.source?.sourcePath ?? live.path;
         try {
           // A file missing during live sync may exist by now. Bulk reports canonical paths.
@@ -341,22 +427,22 @@ export class ChroniclesRuntime {
         scanned: scan?.scanned,
         excluded: scan?.excluded,
         added: (live?.added ?? 0) + (scan?.added ?? 0),
-        issues: [liveIssue, scanIssue].filter((issue) => issue !== undefined),
+        issues: [liveIssue, scanIssue, this.joinedScanIssue].filter((issue) => issue !== undefined),
         warnings: [...new Set([live?.warning, firstScanWarning(scan), this.joinedWarning])].filter(
           (warning) => warning !== undefined,
         ),
       };
     } catch (error) {
-      if (!generation.aborted && !this.stopping && this.joinedWarning) {
-        // There is no command summary to carry the earlier committed warning.
-        const warning = this.joinedWarning;
-        this.joinedWarning = undefined;
-        this.options.onError?.(warning);
+      if (!generation.aborted && !this.stopping) {
+        // There is no command summary to carry the earlier scan outcome.
+        const notice = [this.joinedScanIssue, this.joinedWarning].filter(Boolean).join('\n');
+        this.joinedScanIssue = this.joinedWarning = undefined;
+        if (notice) this.options.onError?.(notice);
       }
       throw error;
     } finally {
       this.manualSyncs--;
-      if (!this.manualSyncs) this.joinedWarning = undefined;
+      if (!this.manualSyncs) this.joinedScanIssue = this.joinedWarning = undefined;
     }
   }
 
@@ -372,7 +458,9 @@ export class ChroniclesRuntime {
     if (this.scanning) {
       if (!force || this.scanningForced) return this.scanning;
       return this.scanning
-        .catch(() => undefined)
+        .catch((error: unknown) => {
+          if (isUnconfirmedBatch(error)) throw error;
+        })
         .then(() => {
           generation.throwIfAborted();
           return this.scan(true);
@@ -384,43 +472,45 @@ export class ChroniclesRuntime {
       ...new Set([...this.options.sessionRoots, ...(this.file ? [dirname(this.file)] : [])]),
     ];
     this.scanningForced = force;
+    const batched = roots.length > MAX_SCAN_ROOTS;
+    this.scanningBatched = batched;
     let warningToNotify: string | undefined;
-    this.scanning = scanner
-      .request(
-        policy ? 'scan_history' : 'scan',
-        { roots, force, ...(policy ? { historyPolicy: policy } : {}) },
+    const recordWarning = (scan: ScanReport) => {
+      const warning = firstScanWarning(scan);
+      if (!force && (this.manualSyncs || warning !== this.scanWarning)) warningToNotify = warning;
+      this.scanWarning = warning;
+    };
+    const request = (batch: string[], first: boolean) => {
+      const currentPolicy = first ? policy : this.policy();
+      return scanner.request(
+        currentPolicy ? 'scan_history' : 'scan',
+        { roots: batch, force, ...(currentPolicy ? { historyPolicy: currentPolicy } : {}) },
         generation,
-      )
-      .then((result) => {
+      ) as Promise<ScanReport>;
+    };
+    this.scanning = (
+      batched ? this.scanRootBatches(roots, request, generation, force) : request(roots, true)
+    )
+      .then((scan) => {
         generation.throwIfAborted();
-        const scan = result as ScanReport;
-        const warning = firstScanWarning(scan);
-        if (!force && (this.manualSyncs || warning !== this.scanWarning)) warningToNotify = warning;
-        this.scanWarning = warning;
-        const failed = firstSourceError(scan);
-        const sourceErrors =
-          failed || scan.errors
-            ? `Chronicles scan encountered ${scan.errors || 1} source errors${failed?.sourcePath ? `; first: ${failed.sourcePath}` : ''}${failed?.error ? ` (${failed.error.slice(0, 512)})` : ''}. Run /chronicles sync after fixing source access.`
-            : undefined;
-        if (sourceErrors && !force) throw new Error(sourceErrors);
-        const incomplete = [
-          scan.busy ? 'another scan is running' : '',
-          scan.deferred ? `${scan.deferred} deferred files` : '',
-          scan.missingRoots?.length ? `missing roots: ${scan.missingRoots.join(', ')}` : '',
-        ].filter(Boolean);
-        this.scanIssue =
-          [
-            sourceErrors,
-            incomplete.length ? `History scan incomplete: ${incomplete.join('; ')}.` : undefined,
-          ]
-            .filter(Boolean)
-            .join('\n') || undefined;
+        recordWarning(scan);
+        const sourceIssue = scanSourceIssue(scan);
+        if (sourceIssue && !force && !batched) throw new Error(sourceIssue);
+        const issue = scanIssues(scan, sourceIssue);
+        if (sourceIssue && !force) throw new Error(`${issue}\n${acknowledgedScan(scan)}`);
+        this.scanIssue = issue || undefined;
         if (warningToNotify) this.notify(undefined, warningToNotify);
         return scan;
       })
       .catch((error: unknown) => {
-        if (!generation.aborted && !this.stopping)
-          this.issue('scan', `History scan failed: ${message(error)}`, warningToNotify);
+        if (!generation.aborted && !this.stopping) {
+          if (error instanceof ScanBatchError) recordWarning(error.report);
+          const detail = message(error);
+          // The command suppresses this notice; a forced recheck may not see the same error.
+          if (batched && !force && this.manualSyncs && !isUnconfirmedBatch(error))
+            this.joinedScanIssue ??= `Earlier history scan failed: ${detail}`;
+          this.issue('scan', `History scan failed: ${detail}`, warningToNotify);
+        }
         throw error;
       })
       .finally(async () => {
@@ -431,6 +521,64 @@ export class ChroniclesRuntime {
         }
       });
     return this.scanning;
+  }
+
+  private async scanRootBatches(
+    roots: string[],
+    request: (batch: string[], first: boolean) => Promise<ScanReport>,
+    generation: AbortSignal,
+    force: boolean,
+  ): Promise<ScanReport> {
+    const sources: SourceReport[] = [];
+    const missingRoots: string[] = [];
+    const report: ScanReport = {
+      added: 0,
+      scanned: 0,
+      excluded: 0,
+      sources,
+      missingRoots,
+      busy: false,
+      detailsLimitedTo: SCAN_DETAIL_LIMIT,
+    };
+    // Explicit aliases still need their own policy/access check across requests.
+    // Counts describe acknowledged work; they do not count unique files.
+    for (let start = 0; start < roots.length; start += MAX_SCAN_ROOTS) {
+      generation.throwIfAborted();
+      if (this.stopping) throw new Error('Chronicles session has shut down.');
+      const end = Math.min(start + MAX_SCAN_ROOTS, roots.length);
+      let batch: ScanReport;
+      try {
+        batch = await request(roots.slice(start, end), start === 0);
+      } catch (error) {
+        if (generation.aborted || this.stopping) throw error;
+        throw new ScanBatchError(
+          report,
+          force,
+          start / MAX_SCAN_ROOTS + 1,
+          roots.length - end,
+          error,
+        );
+      }
+      for (const count of SCAN_COUNTS) report[count] = (report[count] ?? 0) + (batch[count] ?? 0);
+      report.busy ||= batch.busy ?? false;
+      missingRoots.push(...(batch.missingRoots ?? []));
+      for (const source of batch.sources ?? []) {
+        if (sources.length === SCAN_DETAIL_LIMIT) {
+          const firstError = sources.findIndex((detail) => detail.status === 'error');
+          const firstWarning = sources.findIndex((detail) => detail.warning);
+          if (
+            !(source.status === 'error' && firstError === -1) &&
+            !(source.warning && firstWarning === -1)
+          )
+            continue;
+          let evict = sources.length - 1;
+          while (evict === firstError || evict === firstWarning) evict--;
+          sources.splice(evict, 1);
+        }
+        sources.push(source);
+      }
+    }
+    return report;
   }
 
   request(op: string, args: Record<string, unknown> = {}, signal?: AbortSignal): Promise<unknown> {
@@ -492,6 +640,7 @@ export class ChroniclesRuntime {
     this.scanner = undefined;
     this.scanning = undefined;
     this.syncing = undefined;
+    this.joinedScanIssue = undefined;
     this.file = undefined;
     this.dirty = false;
     this.lastSync = undefined;

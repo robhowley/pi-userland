@@ -285,6 +285,7 @@ export async function findHistorySessions(
   offset: number,
   linkedSources: ReadonlySet<string> = new Set(),
   signal?: AbortSignal,
+  scanLimit = MAX_SCANNED_HISTORY_RECORDS,
 ): Promise<GroupedHistorySearch> {
   const hits: Record<string, unknown>[] = [];
   const firstOffsets = new Map<string, number>();
@@ -294,11 +295,11 @@ export async function findHistorySessions(
   let tookMs = 0;
   let pages = 0;
   let fetchError: string | undefined;
-  scan: while (hits.length < MAX_SCANNED_HISTORY_RECORDS && next <= MAX_HISTORY_OFFSET) {
+  scan: while (hits.length < scanLimit && next <= MAX_HISTORY_OFFSET) {
     signal?.throwIfAborted();
     const batchSize = Math.min(
       MAX_NATIVE_PAGE_SIZE,
-      MAX_SCANNED_HISTORY_RECORDS - hits.length,
+      scanLimit - hits.length,
       pages === 0 ? Math.max(20, limit * 4) : MAX_NATIVE_PAGE_SIZE,
     );
     const batchArgs = historyBatchArgs(batchSize, next);
@@ -363,6 +364,7 @@ export function fitSearchResponse(
   scanned: GroupedHistorySearch | undefined,
   limit: number,
   maxBytes: number,
+  excluded?: ReadonlySet<string>,
 ) {
   const history: Omit<GroupedHistorySearch, 'firstOffsets' | 'fetchError'> | undefined =
     scanned && {
@@ -380,7 +382,10 @@ export function fitSearchResponse(
   while (true) {
     const links = knowledge.flatMap((hit) => hit.linkedHistory ?? []);
     if (history && scanned) {
-      const shown = new Set(links.filter(showsHistoryMatch).map((link) => link.sourceId));
+      // Explicit continuation excludes the ORIGINAL curated scope even when fitting trims links.
+      const shown = new Set(
+        excluded ?? links.filter(showsHistoryMatch).map((link) => link.sourceId),
+      );
       history.sessions = scanned.sessions
         .filter((group) => !shown.has(group.sourceId))
         .slice(0, independentLimit)

@@ -3,6 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { unifiedSearch } from '../extensions/chronicles/index.js';
+import { Continuations } from '../extensions/chronicles/memory/continuation.js';
+import { historyCitations } from '../extensions/chronicles/memory/provenance.js';
+import { knowledgePage } from '../extensions/chronicles/memory/structured-pages.js';
 import { readKnowledge } from '../extensions/chronicles/memory/read.js';
 import type { MemoryConfig } from '../extensions/chronicles/memory/config.js';
 import type { MemorySearch } from '../extensions/chronicles/memory/search.js';
@@ -486,6 +489,145 @@ describe('cross-source grouping', () => {
   });
 });
 
+describe('explicit continuation', () => {
+  const warning = 'project/decisions/a.md: additional history citations omitted (limit 64).';
+  const resources = [
+    ...Array.from({ length: 63 }, (_, i) => `curated/entry-${i}`),
+    'curated-tail/entry',
+    'third/entry',
+  ];
+  const citations = historyCitations(
+    `---\nsources:\n${resources.map((resource) => `  - resource: pi-chronicles://entry/${resource}`).join('\n')}\n---\n`,
+  );
+
+  it('keeps trimmed first-64 curated links and emitted sources excluded without searching knowledge again', async () => {
+    const cfg = await config();
+    const { memory, runtime } = stubs();
+    historyRecords(
+      runtime,
+      ['curated', 'first', 'second', 'first', 'curated-tail', 'third'].map(entry),
+    );
+    const fixture = await memory.search('test', cfg.bundles);
+    vi.mocked(memory.search)
+      .mockClear()
+      .mockResolvedValue({
+        ...fixture,
+        warnings: [warning],
+        partial: true,
+        hits: [{ ...fixture.hits[0]!, snippet: '史'.repeat(12000), historyCitations: citations }],
+      });
+    const store = new Continuations();
+    const page = async (cursor?: string) => {
+      const run = store.open('history', cursor, 'scope', async () => {});
+      const result = await unifiedSearch(
+        { query: 'test', limit: 1 },
+        () => cfg,
+        true,
+        memory,
+        runtime,
+        undefined,
+        { run, flushWarnings: [] },
+      );
+      return JSON.parse(result.content[0]!.text.split('\n')[1]!);
+    };
+    const first = await page();
+    expect(first.knowledge).toMatchObject({ hits: [], warnings: [warning], partial: true });
+    expect(first.page.status).toBe('more');
+    const second = await page(first.page.cursor);
+    const third = await page(second.page.cursor);
+    expect(
+      [first, second, third].map((result) =>
+        result.history.sessions.map((s: { sourceId: string }) => s.sourceId),
+      ),
+    ).toEqual([['first'], ['second'], ['third']]);
+    expect([second.knowledge, third.knowledge]).toEqual([undefined, undefined]);
+    expect(third.page).toEqual({ mode: 'history', status: 'done' });
+    expect(memory.search).toHaveBeenCalledTimes(1);
+  });
+
+  it('continues curated ranks with only citation truncation and retries other partial results in place', async () => {
+    const cfg = await config();
+    const { memory } = stubs();
+    const fixture = await memory.search('test', cfg.bundles);
+    const hits = [
+      { ...fixture.hits[0]!, historyCitations: citations },
+      { ...fixture.hits[0]!, path: 'b.md', historyCitations: [] },
+    ];
+    const result = { ...fixture, hits, warnings: [warning], partial: true };
+    vi.mocked(memory.search).mockResolvedValue(result);
+    const store = new Continuations();
+    const page = async (cursor?: string) => {
+      const run = store.open('knowledge', cursor, 'scope', async () => {});
+      const res = await knowledgePage(run, { query: 'test', limit: 1 }, cfg, memory);
+      return JSON.parse(res.content[0]!.text.split('\n')[1]!);
+    };
+    const first = await page();
+    expect(first.knowledge).toMatchObject({
+      hits: [{ path: 'decisions/a.md' }],
+      warnings: [warning],
+      partial: true,
+    });
+    expect(first.page.status).toBe('more');
+
+    for (const warnings of [
+      [],
+      [warning, 'project: cannot read bundle /missing: ENOENT'],
+      [warning, '1 additional indexing warnings omitted.'],
+      [warning.replace(': additional', ': skipped: additional')],
+      [warning.replace('decisions/a.md', 'unreturned.md')],
+    ]) {
+      vi.mocked(memory.search).mockResolvedValueOnce({ ...result, warnings });
+      expect(await page(first.page.cursor)).toEqual({
+        knowledge: { hits: [], warnings, partial: true },
+        page: { mode: 'knowledge', status: 'retry' },
+      });
+    }
+
+    vi.mocked(memory.search).mockRejectedValueOnce(new Error('knowledge transport disconnected'));
+    await expect(page(first.page.cursor)).rejects.toThrow('knowledge transport disconnected');
+    const next = await page(first.page.cursor);
+    expect(next.knowledge).toMatchObject({
+      hits: [{ path: 'b.md' }],
+      warnings: [warning],
+      partial: true,
+    });
+    expect(next.page).toEqual({ mode: 'knowledge', status: 'done' });
+  });
+
+  it('pages only emitted curated hits and rejects a change at the unreturned end of the window', async () => {
+    const cfg = await config();
+    const { memory } = stubs();
+    const fixture = await memory.search('test', cfg.bundles);
+    const hits = Array.from({ length: 20 }, (_, i) => ({
+      ...fixture.hits[0]!,
+      path: `${i}.md`,
+      snippet: '📖'.repeat(1000),
+    }));
+    vi.mocked(memory.search)
+      .mockClear()
+      .mockImplementation(async () => ({ ...fixture, hits }));
+    const args = { query: 'test', limit: 20 };
+    const store = new Continuations();
+    const page = async (cursor?: string) => {
+      const run = store.open('knowledge', cursor, 'scope', async () => {});
+      const res = await knowledgePage(run, args, cfg, memory);
+      expect(Buffer.byteLength(res.content[0]!.text)).toBeLessThanOrEqual(32768);
+      return JSON.parse(res.content[0]!.text.split('\n')[1]!);
+    };
+    const first = await page();
+    const visible = first.knowledge.hits.length;
+    expect(visible).toBeGreaterThan(0);
+    expect(visible).toBeLessThan(20);
+    const next = await page(first.page.cursor);
+    expect(next.knowledge.hits[0].path).toBe(`${visible}.md`);
+    const asOf = vi.mocked(memory.search).mock.calls.map((call) => call[2]?.asOf);
+    expect(asOf[0]).toBeInstanceOf(Date);
+    expect(asOf[1]).toEqual(asOf[0]);
+    hits[19]!.path = 'new-tail.md';
+    await expect(page(first.page.cursor)).rejects.toThrow('restart paging');
+  });
+});
+
 describe('knowledge reads', () => {
   it('reads line-addressed content from a registered bundle', async () => {
     const cfg = await config();
@@ -508,8 +650,29 @@ describe('knowledge reads', () => {
     await expect(readKnowledge(cfg, { bundle: 'project', path: '../bad.md' })).rejects.toThrow(
       'Invalid',
     );
-    await expect(readKnowledge(cfg, { bundle: 'project', path: 'escape/a.md' })).rejects.toThrow(
-      'symlinks',
+    await expect(
+      readKnowledge(cfg, { bundle: 'project', path: 'escape/a.md', startLine: 0 }),
+    ).rejects.toThrow('symlinks');
+  });
+
+  it('checks raw line and column arguments after ownership but before decoding', async () => {
+    const cfg = await config();
+    const project = cfg.bundles[0]!;
+    const nested = join(project.path, 'nested');
+    await mkdir(nested);
+    cfg.bundles.push({ ...project, name: 'nested', path: nested });
+    await writeFile(join(nested, 'invalid.md'), Buffer.from([0xff]));
+    await expect(
+      readKnowledge(cfg, { bundle: 'project', path: 'nested/invalid.md', startLine: 0 }),
+    ).rejects.toThrow('This path belongs to bundle "nested".');
+    const locator = { bundle: 'nested', path: 'invalid.md' };
+    for (const args of [{ startLine: 0 }, { lineCount: 201 }]) {
+      await expect(readKnowledge(cfg, { ...locator, ...args })).rejects.toThrow(
+        'startLine must be positive and lineCount must be between 1 and 200.',
+      );
+    }
+    await expect(readKnowledge(cfg, { ...locator, columnOffset: -1 })).rejects.toThrow(
+      'columnOffset must be a nonnegative integer.',
     );
   });
 });

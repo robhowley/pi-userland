@@ -14,6 +14,7 @@ fn error_code(error: &anyhow::Error, is_search: bool) -> &'static str {
         "INVALID_ARGUMENT",
         "INVALID_QUERY",
         "UNKNOWN_OPERATION",
+        "CURSOR_LOST",
         "NOT_FOUND",
         "LOCK_TIMEOUT",
         "SCHEMA_MISMATCH",

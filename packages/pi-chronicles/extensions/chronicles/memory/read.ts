@@ -26,8 +26,10 @@ function assertBundleOwner(file: string, other: { name: string; root: string }):
     throw new Error(`This path belongs to bundle ${JSON.stringify(other.name)}.`);
 }
 
-/** Read one registered, real-path-contained file; return bounded, line-addressable content. */
-export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadInput) {
+async function knowledgeFile(
+  config: MemoryConfig,
+  input: Pick<KnowledgeReadInput, 'bundle' | 'path'>,
+) {
   if (!config.enabled) throw new Error('Curated knowledge is disabled.');
   const bundle = config.bundles.find((item) => item.name === input.bundle);
   if (!bundle) throw new Error('Unknown memory bundle; use a bundle returned by memory_search.');
@@ -57,21 +59,15 @@ export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadIn
   }
   const physicalFile = nested.length ? await realpath(file).catch(() => file) : file;
   if (physicalFile !== file) for (const other of nested) assertBundleOwner(physicalFile, other);
-  const startLine = input.startLine ?? 1;
-  const lineCount = input.lineCount ?? 100;
-  const columnOffset = input.columnOffset ?? 0;
-  if (
-    !Number.isSafeInteger(startLine) ||
-    startLine < 1 ||
-    !Number.isInteger(lineCount) ||
-    lineCount < 1 ||
-    lineCount > 200
-  )
-    throw new Error('startLine must be positive and lineCount must be between 1 and 200.');
-  if (!Number.isSafeInteger(columnOffset) || columnOffset < 0)
-    throw new Error('columnOffset must be a nonnegative integer.');
-  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  let text: string;
+  return { bundle: bundle.name, path, file };
+}
+
+async function readDocument(file: string) {
+  // Do not wait for a FIFO writer before stat() can reject a non-regular file.
+  const handle = await open(
+    file,
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
   try {
     const info = await handle.stat();
     const sizeError = 'Knowledge file is not a regular file or exceeds 2 MiB.';
@@ -92,13 +88,39 @@ export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadIn
     }
     if (length > MAX_DOCUMENT_BYTES) throw new Error(sizeError);
     // Treat a leading BOM as content.
-    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
       bytes.subarray(0, length),
     );
   } finally {
     await handle.close();
   }
-  const lines = text.split('\n');
+}
+
+export async function readKnowledgeDocument(
+  config: MemoryConfig,
+  input: Pick<KnowledgeReadInput, 'bundle' | 'path'>,
+) {
+  const { file } = await knowledgeFile(config, input);
+  return readDocument(file);
+}
+
+/** Read one registered, real-path-contained file; return bounded, line-addressable content. */
+export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadInput) {
+  const { bundle, path, file } = await knowledgeFile(config, input);
+  const startLine = input.startLine ?? 1;
+  const lineCount = input.lineCount ?? 100;
+  const columnOffset = input.columnOffset ?? 0;
+  if (
+    !Number.isSafeInteger(startLine) ||
+    startLine < 1 ||
+    !Number.isInteger(lineCount) ||
+    lineCount < 1 ||
+    lineCount > 200
+  )
+    throw new Error('startLine must be positive and lineCount must be between 1 and 200.');
+  if (!Number.isSafeInteger(columnOffset) || columnOffset < 0)
+    throw new Error('columnOffset must be a nonnegative integer.');
+  const lines = (await readDocument(file)).split('\n');
   const firstLine = lines[startLine - 1] ?? '';
   if (columnOffset > firstLine.length || splitsSurrogatePair(firstLine, columnOffset))
     throw new Error('columnOffset must be on a character boundary within startLine.');
@@ -130,7 +152,7 @@ export async function readKnowledge(config: MemoryConfig, input: KnowledgeReadIn
   const hasNext = lineNumber <= lines.length;
   return {
     source: 'knowledge',
-    bundle: bundle.name,
+    bundle,
     path,
     file,
     startLine,

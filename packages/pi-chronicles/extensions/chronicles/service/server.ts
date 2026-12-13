@@ -8,7 +8,7 @@ import type { OkfSearchOptions } from 'okf-search-native';
 import { daemonSocket, normalizeIndexDir } from '../daemon-client.js';
 import type { MemoryBundle } from '../memory/config.js';
 import { MemorySearch } from '../memory/search.js';
-import { NativeClient } from '../native.js';
+import { MAX_QUEUED_REQUESTS, NativeClient, NativeError, SCAN_TIMEOUT_MS } from '../native.js';
 
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
@@ -140,8 +140,141 @@ async function removeStaleSocket(path: string): Promise<void> {
   });
 }
 
+interface HistoryWrite {
+  waitForScan?: boolean;
+  op: string;
+  args: Record<string, unknown>;
+  resolve(value: unknown): void;
+  reject(error: unknown): void;
+}
+
+function scanReply(value: unknown, flag: 'done' | 'ready'): { result: unknown } | undefined {
+  const frame = asObject(value);
+  if (frame[flag] === false) return undefined;
+  if (frame[flag] === true && Object.hasOwn(frame, 'result')) return { result: frame['result'] };
+  throw new NativeError('PROTOCOL', `Invalid native scan reply (expected ${flag}).`);
+}
+
+class HistoryWriter {
+  private client: NativeClient;
+  private readonly queue: HistoryWrite[] = [];
+  private draining: Promise<void> | undefined;
+  private closing = false;
+
+  constructor(private readonly indexDir: string) {
+    this.client = new NativeClient({ indexDir });
+  }
+
+  request(op: string, args: Record<string, unknown>): Promise<unknown> {
+    if (this.closing)
+      return Promise.reject(new NativeError('CLOSED', 'Chronicles is shutting down.'));
+    if (this.queue.length + Number(!!this.draining) >= MAX_QUEUED_REQUESTS)
+      return Promise.reject(
+        new NativeError('BUSY', 'Chronicles request queue is full; retry shortly.'),
+      );
+    return new Promise((resolve, reject) => {
+      this.queue.push({ op, args, resolve, reject });
+      this.draining ??= this.drain();
+    });
+  }
+
+  private async drain(): Promise<void> {
+    for (let job; (job = this.queue.shift()); ) {
+      try {
+        job.resolve(
+          await (job.op === 'scan' || job.op === 'scan_history'
+            ? this.scan(job.op, job.args)
+            : this.client.request(job.op, job.args)),
+        );
+      } catch (error) {
+        job.reject(error);
+      }
+    }
+    this.draining = undefined;
+  }
+
+  private async scan(op: string, args: Record<string, unknown>): Promise<unknown> {
+    const deadline = AbortSignal.timeout(SCAN_TIMEOUT_MS);
+    const start = { request: { ...args, op } };
+    // Keep the public 1 MiB input contract. Select serial execution before
+    // dispatch if only the private wrapper would overflow the native frame.
+    if (!this.client.fitsNextFrame('_scan_start', start))
+      return this.client.request(op, args, deadline);
+    let frame: unknown;
+    try {
+      frame = await this.client.request('_scan_start', start, deadline);
+    } catch (error) {
+      // Only an explicit rejection before any scan work permits a serial fallback.
+      if (errorCode(error) === 'UNKNOWN_OPERATION') return this.client.request(op, args, deadline);
+      throw error;
+    }
+    try {
+      let done = scanReply(frame, 'done');
+      while (!done) {
+        done = scanReply(await this.client.request('_scan_next', {}, deadline), 'done');
+        if (!done && !deadline.aborted) await this.tryLive();
+      }
+      return done.result;
+    } catch (error) {
+      // Partial commits survive. Drop the cursor and await this generation's exit
+      // before serving queued work. Never restart the logical scan.
+      await this.client.close(1000);
+      this.client = new NativeClient({ indexDir: this.indexDir });
+      throw new NativeError(
+        'OUTCOME_UNKNOWN',
+        `Chronicles ${op} may have partially committed. ${errorText(error)}`,
+      );
+    }
+  }
+
+  private async tryLive(): Promise<void> {
+    const job = this.queue[0];
+    if (!job || job.waitForScan || job.op !== 'sync') return;
+    const { paths, historyPolicy, force } = job.args;
+    if (
+      !Array.isArray(paths) ||
+      paths.length !== 1 ||
+      typeof paths[0] !== 'string' ||
+      !historyPolicy ||
+      (force !== undefined && force !== false)
+    )
+      return;
+    if (!this.client.fitsNextFrame('_scan_sync', job.args)) {
+      job.waitForScan = true;
+      return;
+    }
+    try {
+      const ready = scanReply(await this.client.request('_scan_sync', job.args), 'ready');
+      if (!ready) return;
+      this.queue.shift();
+      job.resolve(ready.result);
+    } catch (error) {
+      // No frame was executed against a missing cursor. Keep this job for FIFO.
+      if (errorCode(error) === 'CURSOR_LOST') throw error;
+      this.queue.shift();
+      if (errorCode(error) === 'INVALID_ARGUMENT') {
+        job.reject(error);
+        return;
+      }
+      job.reject(
+        new NativeError(
+          'OUTCOME_UNKNOWN',
+          `Chronicles sync may have committed. ${errorText(error)}`,
+        ),
+      );
+      throw error;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    await this.draining;
+    await this.client.close(1000);
+  }
+}
+
 class EngineOwner {
-  private readonly historyWriter: NativeClient;
+  private readonly historyWriter: HistoryWriter;
   private readonly historyReader: NativeClient;
   private readonly knowledge: MemorySearch;
   private readonly scans = new Map<string, Promise<unknown>>();
@@ -149,7 +282,7 @@ class EngineOwner {
   constructor(indexDir: string) {
     // One permanent history-write client. The independent read-only helper
     // is not used for sync/scan/forget, so backfills do not block queries.
-    this.historyWriter = new NativeClient({ indexDir });
+    this.historyWriter = new HistoryWriter(indexDir);
     this.historyReader = new NativeClient({ indexDir });
     this.knowledge = new MemorySearch(join(indexDir, 'okf'));
   }
@@ -227,7 +360,7 @@ class EngineOwner {
   async close(): Promise<void> {
     await Promise.all([
       this.knowledge.close(),
-      this.historyWriter.close(1000),
+      this.historyWriter.close(),
       this.historyReader.close(1000),
     ]);
   }
@@ -323,6 +456,7 @@ export async function runDaemon(indexArg: string): Promise<void> {
     (closing ??= (async () => {
       // If a native close or filesystem read refuses to finish, let the OS
       // release ownership on exit. Never send a successful stop in that case.
+      const expires = performance.now() + SHUTDOWN_TIMEOUT_MS;
       const deadline = setTimeout(() => shutdownFailed('deadline exceeded'), SHUTDOWN_TIMEOUT_MS);
       try {
         lifetime.abort(new Error('Chronicles daemon is shutting down.'));
@@ -332,6 +466,7 @@ export async function runDaemon(indexArg: string): Promise<void> {
         // lock until that is done; no socket cleanup follows the handoff.
         server?.close();
         closeOtherSockets();
+        if (performance.now() >= expires) shutdownFailed('deadline exceeded');
         lease.close();
       } catch (error) {
         shutdownFailed(error);

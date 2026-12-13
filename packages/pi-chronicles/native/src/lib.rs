@@ -25,14 +25,22 @@ use tantivy::{
 pub const TANTIVY_VERSION: &str = "0.26.1";
 pub const DOCSTORE_CACHE_BLOCKS_PER_SEGMENT: usize = 8;
 
+#[cfg(test)]
+type BeforeScanCommit = dyn FnMut(&Path, &IndexWriter<TantivyDocument>) -> Result<()>;
+
 pub struct Chronicles {
     pub(crate) dir: PathBuf,
     pub(crate) index: Index,
     pub(crate) reader: IndexReader,
     reader_meta: Vec<u8>,
     pub(crate) fields: Fields,
+    scan_cursor: Option<ingest::Scan>,
     #[cfg(test)]
     fail_post_commit_reload: bool,
+    #[cfg(test)]
+    before_scan_commit: Option<Box<BeforeScanCommit>>,
+    #[cfg(test)]
+    scan_window_elapsed: Duration,
 }
 
 impl Chronicles {
@@ -102,8 +110,13 @@ impl Chronicles {
             reader,
             reader_meta,
             fields,
+            scan_cursor: None,
             #[cfg(test)]
             fail_post_commit_reload: false,
+            #[cfg(test)]
+            before_scan_commit: None,
+            #[cfg(test)]
+            scan_window_elapsed: ingest::SCAN_WINDOW_ELAPSED,
         })
     }
 
@@ -116,24 +129,21 @@ impl Chronicles {
         mut writer: IndexWriter<TantivyDocument>,
         mut report: Value,
     ) -> Result<Value> {
-        writer
-            .commit()
-            .context("write commit outcome not confirmed")?;
-        let merge = writer.wait_merging_threads().context("waiting for merges");
-        // A reload failure does not undo the commit. Reads and subsequent writes
-        // already reload before using checkpoints or entries.
-        let reload = self.reload_after_commit().context("refreshing the reader");
-        let warnings: Vec<_> = [merge, reload]
-            .into_iter()
-            .filter_map(|result| result.err().map(|error| format!("{error:#}")))
-            .collect();
-        if !warnings.is_empty() {
-            report["warning"] = json!(format!("Write committed; {}", warnings.join("; ")));
-        }
+        commit_writer(&mut writer)?;
+        warn_committed(
+            &mut report,
+            writer.wait_merging_threads().context("waiting for merges"),
+        );
+        warn_committed(
+            &mut report,
+            self.reload_after_commit().context("refreshing the reader"),
+        );
         Ok(report)
     }
 
     fn reload_after_commit(&self) -> Result<()> {
+        // A reload failure does not undo the commit. Reads and subsequent writes
+        // already reload before using checkpoints or entries.
         #[cfg(test)]
         if self.fail_post_commit_reload {
             bail!("synthetic reload failure");
@@ -178,6 +188,13 @@ impl Chronicles {
     }
 
     pub fn handle(&mut self, request: Value) -> Result<Value> {
+        // Start validates the original request through the same path as a direct scan.
+        let sliced = request["op"] == "_scan_start";
+        let request = if sliced {
+            &request["request"]
+        } else {
+            &request
+        };
         let object = request
             .as_object()
             .context("INVALID_ARGUMENT: request must be an object")?;
@@ -185,7 +202,13 @@ impl Chronicles {
             .get("op")
             .and_then(Value::as_str)
             .context("INVALID_ARGUMENT: op must be a string")?;
+        if sliced && !matches!(op, "scan" | "scan_history") {
+            bail!("INVALID_ARGUMENT: expected a scan request");
+        }
+        let visited_only = op == "_scan_sync";
+        let op = if visited_only { "sync" } else { op };
         let allowed: &[&str] = match op {
+            "_scan_next" => &[],
             "sync" => &["paths", "force", "historyPolicy"],
             "scan" => &["roots", "force"],
             "scan_history" => &["roots", "force", "historyPolicy"],
@@ -202,29 +225,38 @@ impl Chronicles {
             bail!("INVALID_ARGUMENT: unknown {op} argument {key:?}");
         }
         match op {
-            "sync" => self.sync_with_policy(
-                required_strings(&request, "paths")?,
-                optional_bool(&request, "force", false)?,
-                request
+            "_scan_next" => self.scan_next(),
+            "sync" => {
+                let paths = required_strings(request, "paths")?;
+                let force = optional_bool(request, "force", false)?;
+                let policy = request
                     .get("historyPolicy")
                     .map(ingest::HistoryPolicy::parse)
-                    .transpose()?
-                    .as_ref(),
-            ),
+                    .transpose()?;
+                if visited_only {
+                    let ([path], false, Some(policy)) = (paths.as_slice(), force, policy.as_ref())
+                    else {
+                        bail!("INVALID_ARGUMENT: expected one guarded nonforced sync path");
+                    };
+                    self.sync_visited(Path::new(path), policy)
+                } else {
+                    self.sync_with_policy(paths, force, policy.as_ref())
+                }
+            }
             "scan" | "scan_history" => self.scan_with_policy(
-                required_strings(&request, "roots")?,
-                optional_bool(&request, "force", false)?,
+                required_strings(request, "roots")?,
+                optional_bool(request, "force", false)?,
                 if op == "scan_history" {
                     Some(ingest::HistoryPolicy::parse(&request["historyPolicy"])?)
                 } else {
                     None
-                }
-                .as_ref(),
+                },
+                sliced,
             ),
-            "search" => self.search(&request),
-            "read" => self.read(&request),
+            "search" => self.search(request),
+            "read" => self.read(request),
             "status" => self.status(),
-            "forget" => self.forget(required_string(&request, "sourceId")?),
+            "forget" => self.forget(required_string(request, "sourceId")?),
             _ => bail!("UNKNOWN_OPERATION: unsupported operation {op:?}"),
         }
     }
@@ -239,6 +271,20 @@ impl Chronicles {
         let writer = self.writer()?;
         writer.delete_term(Term::from_field_text(self.fields.source_id, source_id));
         self.finish_writer(writer, json!({"sourceId":source_id,"forgotten":true}))
+    }
+}
+
+fn commit_writer(writer: &mut IndexWriter<TantivyDocument>) -> Result<()> {
+    writer
+        .commit()
+        .context("write commit outcome not confirmed")?;
+    Ok(())
+}
+
+fn warn_committed(report: &mut Value, result: Result<()>) {
+    if let Err(error) = result {
+        let previous = report["warning"].as_str().unwrap_or("Write committed");
+        report["warning"] = json!(format!("{previous}; {error:#}"));
     }
 }
 

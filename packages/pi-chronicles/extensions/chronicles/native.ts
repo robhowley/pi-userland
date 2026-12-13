@@ -5,8 +5,10 @@ import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 
+const MAX_REQUEST_BYTES = 1024 * 1024;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_QUEUED_REQUESTS = 32;
+export const MAX_QUEUED_REQUESTS = 32;
+export const SCAN_TIMEOUT_MS = 15 * 60_000;
 
 export function expandPath(path: string): string {
   return resolve(
@@ -47,6 +49,8 @@ const MUTATIONS = new Set([
   'sync',
   'scan',
   'scan_history',
+  '_scan_next',
+  '_scan_sync',
   'forget',
   'knowledge_refresh',
   'knowledge_search',
@@ -95,6 +99,15 @@ export class NativeClient implements RpcClient {
 
   constructor(options: NativeClientOptions) {
     this.options = options;
+  }
+
+  private packet(op: string, args: Record<string, unknown>, id: number): string {
+    return `${JSON.stringify({ ...args, id, op })}\n`;
+  }
+
+  // The history scheduler is the sole caller on its client, with no other frame queued.
+  fitsNextFrame(op: string, args: Record<string, unknown>): boolean {
+    return Buffer.byteLength(this.packet(op, args, this.sequence + 1)) <= MAX_REQUEST_BYTES;
   }
 
   request(
@@ -154,6 +167,7 @@ export class NativeClient implements RpcClient {
         if (
           !(error instanceof NativeError) ||
           !error.retryable ||
+          op === '_scan_start' ||
           attempt ||
           this.closing ||
           signal?.aborted
@@ -163,21 +177,31 @@ export class NativeClient implements RpcClient {
     }
   }
 
-  private perform(
+  private async perform(
     op: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (!this.child) {
+      if (op === '_scan_next' || op === '_scan_sync')
+        throw new NativeError('CURSOR_LOST', 'The native helper holding the scan has exited.');
+      // A replacement writer must not race the exit of the previous lock holder.
+      if (this.children.size) await this.waitForExits();
+    }
     if (this.closing)
       return Promise.reject(new NativeError('CLOSED', 'Chronicles is shutting down.'));
     if (signal?.aborted)
       return Promise.reject(new NativeError('ABORTED', 'Chronicles request cancelled.'));
     const id = ++this.sequence;
-    const packet = `${JSON.stringify({ ...args, id, op })}\n`;
+    const packet = this.packet(op, args, id);
     const child = this.ensureChild();
     const timeoutMs =
       this.options.timeoutMs ??
-      (op === 'scan' || op === 'scan_history' ? 15 * 60_000 : op === 'sync' ? 120_000 : 30_000);
+      (op === 'scan' || op === 'scan_history' || op === '_scan_start' || op === '_scan_next'
+        ? SCAN_TIMEOUT_MS
+        : op === 'sync' || op === '_scan_sync'
+          ? 120_000
+          : 30_000);
     return new Promise((resolvePromise, reject) => {
       const timeout = setTimeout(() => {
         this.fail(
@@ -231,7 +255,10 @@ export class NativeClient implements RpcClient {
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.child !== child) return;
       buffer += decoder.write(chunk);
-      if (Buffer.byteLength(buffer, 'utf8') > MAX_RESPONSE_BYTES) {
+      // The daemon still enforces its unchanged 2 MiB public response limit.
+      // Allow just the private done/ready/result wrapper and a wider step id here.
+      const limit = MAX_RESPONSE_BYTES + (this.pending?.op.startsWith('_scan_') ? 64 : 0);
+      if (Buffer.byteLength(buffer, 'utf8') > limit) {
         this.fail(
           child,
           new NativeError('PROTOCOL', 'Chronicles response exceeded the 2 MiB transport limit.'),
@@ -316,15 +343,19 @@ export class NativeClient implements RpcClient {
     }
   }
 
+  private waitForExits(): Promise<void[]> {
+    return Promise.all(
+      [...this.children].map((child) => new Promise<void>((done) => child.once('close', done))),
+    );
+  }
+
   close(timeoutMs = 3000): Promise<void> {
     if (this.closingPromise) return this.closingPromise;
     this.closing = true;
     this.closingPromise = (async () => {
       // Wait for even retired helpers to exit, not just for SIGKILL to be
       // sent, before the daemon can tell a caller its writers are released.
-      const exits = [...this.children].map(
-        (child) => new Promise<void>((done) => child.once('close', done)),
-      );
+      const exits = this.waitForExits();
       const child = this.child;
       const timeout =
         child &&
@@ -338,7 +369,7 @@ export class NativeClient implements RpcClient {
           );
         }, timeoutMs);
       child?.stdin.end();
-      await Promise.all(exits);
+      await exits;
       clearTimeout(timeout);
       if (this.exitHookInstalled) {
         process.off('exit', this.onParentExit);

@@ -140,13 +140,14 @@ async function readChildren(
   parent: EntryMeta,
   selector: { childrenOf: string } | { roots: true },
   signal: AbortSignal | undefined,
+  limit = MAX_BRANCHES + 1,
 ): Promise<{ local: EntryMeta[]; localTruncated: boolean }> {
   signal?.throwIfAborted();
   const page = (await request(
     'read',
     {
       sourceId: parent.sourceId,
-      entryId: { ...selector, limit: MAX_BRANCHES + 1 },
+      entryId: { ...selector, limit },
     },
     signal,
   )) as { children: EntryMeta[]; childrenTruncated: boolean };
@@ -185,9 +186,14 @@ async function searchAll(
   return { hits, truncated: total > hits.length };
 }
 
-async function readRoots(request: NativeRequest, header: EntryMeta, signal?: AbortSignal) {
+async function readRoots(
+  request: NativeRequest,
+  header: EntryMeta,
+  signal?: AbortSignal,
+  limit = MAX_BRANCHES + 1,
+) {
   try {
-    return await readChildren(request, header, { roots: true }, signal);
+    return await readChildren(request, header, { roots: true }, signal, limit);
   } catch (error) {
     const native = error as { code?: string; message?: string } | null;
     if (
@@ -213,7 +219,6 @@ async function readRoots(request: NativeRequest, header: EntryMeta, signal?: Abo
         (hit.parentId === null || hit.parentId === undefined || hit.parentId === '@header'),
     )
     .sort(byLine);
-  const limit = MAX_BRANCHES + 1;
   return {
     local: roots.slice(0, limit),
     localTruncated: prefix.hits.length === MAX_ROOT_SCAN_ENTRIES || roots.length > limit,
@@ -252,6 +257,7 @@ async function childrenOf(
   signal: AbortSignal | undefined,
   parentIds: Map<string, string | undefined>,
   originalEntries: Map<string, boolean>,
+  orderedPage = false,
 ): Promise<{
   local: EntryMeta[];
   forks: EntryMeta[];
@@ -259,13 +265,14 @@ async function childrenOf(
   forksTruncated?: boolean;
 }> {
   const forks: EntryMeta[] = [];
+  const localLimit = orderedPage ? PAGE_SIZE : MAX_BRANCHES + 1;
   if (parent.entryId === '@header') {
     // Session headers aren't tree nodes. Follow the first root in source order.
-    return { ...(await readRoots(request, parent, signal)), forks };
+    return { ...(await readRoots(request, parent, signal, localLimit)), forks };
   }
   const selector = { childrenOf: parent.entryId };
   if (parent.sessionVersion !== undefined && parent.sessionVersion < 2)
-    return { ...(await readChildren(request, parent, selector, signal)), forks };
+    return { ...(await readChildren(request, parent, selector, signal, localLimit)), forks };
   // Tantivy quotes escape the next literal character, not JSON control codes.
   const query = `data.parentId:"${parent.entryId.replace(/["\\]/gu, '\\$&')}"`;
   const global =
@@ -276,11 +283,13 @@ async function childrenOf(
   const forksTruncated =
     global.truncated || (candidates.length === 0 && !hasSearchToken(parent.entryId));
   const { local, localTruncated } = forksTruncated
-    ? await readChildren(request, parent, selector, signal)
+    ? await readChildren(request, parent, selector, signal, localLimit)
     : {
         local: candidates.filter((hit) => hit.sourceId === parent.sourceId).sort(byLine),
         localTruncated: false,
       };
+  // A relevance-truncated candidate set cannot prove the timestamp-ordered fork prefix.
+  if (orderedPage && forksTruncated) return { local, forks, localTruncated, forksTruncated };
   const originalIds = new Set(local.map((hit) => hit.entryId));
   const visited = new Set<string>();
   for (const hit of candidates) {
@@ -328,6 +337,47 @@ async function childrenOf(
       byLine(a, b),
   );
   return { local, forks, localTruncated, forksTruncated };
+}
+
+function alternatives(
+  direct: Awaited<ReturnType<typeof childrenOf>>,
+  followed?: HistoryEntryRef,
+): ConversationBranch[] {
+  function branch(child: EntryMeta, kind: ConversationBranch['kind']) {
+    return {
+      sourceId: child.sourceId,
+      entryId: child.entryId,
+      kind,
+      ...(child.sessionId ? { sessionId: child.sessionId } : {}),
+    };
+  }
+  return [
+    ...direct.local
+      .filter((child) => !followed || key(child) !== key(followed))
+      .map((child) => branch(child, 'in-session')),
+    ...direct.forks.map((child) => branch(child, 'forked-session')),
+  ];
+}
+
+export async function orderedBranches(
+  request: NativeRequest,
+  ref: HistoryEntryRef,
+  followedEntryId?: string,
+  signal?: AbortSignal,
+) {
+  const anchor = record(await request('read', { ...ref, rawLimit: 1, ancestors: 0 }, signal));
+  const direct = await childrenOf(request, anchor.entry, signal, new Map(), new Map(), true);
+  const rows = alternatives(
+    direct,
+    followedEntryId === undefined
+      ? undefined
+      : { sourceId: ref.sourceId, entryId: followedEntryId },
+  );
+  const seen = new Set<string>();
+  return {
+    rows: rows.filter((row) => !seen.has(key(row)) && seen.add(key(row))),
+    capped: Boolean(direct.localTruncated || direct.forksTruncated),
+  };
 }
 
 function brief(meta: EntryMeta, read: ReadRecord): ContextEntry {
@@ -443,26 +493,10 @@ export async function readHistoricalContext(
       warnings.push(
         `Branch search for ${meta.sourceId}/${meta.entryId} was bounded; additional successors or forks may exist.`,
       );
-    const followed = metas[i + 1];
-    const alternatives = [
-      ...direct.local
-        .filter((child) => !followed || key(child) !== key(followed))
-        .map((child) => ({
-          sourceId: child.sourceId,
-          entryId: child.entryId,
-          kind: 'in-session' as const,
-          ...(child.sessionId ? { sessionId: child.sessionId } : {}),
-        })),
-      ...direct.forks.map((child) => ({
-        sourceId: child.sourceId,
-        entryId: child.entryId,
-        kind: 'forked-session' as const,
-        ...(child.sessionId ? { sessionId: child.sessionId } : {}),
-      })),
-    ];
+    const branches = alternatives(direct, metas[i + 1]);
     const entry = brief(meta, raws[i]!);
-    entry.branches = alternatives.slice(0, MAX_BRANCHES);
-    if (alternatives.length > MAX_BRANCHES || bounded) entry.branchesTruncated = true;
+    entry.branches = branches.slice(0, MAX_BRANCHES);
+    if (branches.length > MAX_BRANCHES || bounded) entry.branchesTruncated = true;
     entries.push(entry);
   }
   const first = metas[0]!;

@@ -1,18 +1,23 @@
 use crate::{
-    Chronicles, locking,
+    Chronicles, commit_writer, locking,
     schema::{EntryMetadata, SCHEMA_VERSION, entry_document, raw_documents, string_at},
+    warn_committed,
 };
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs::{File, Metadata},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tantivy::{Term, schema::TantivyDocument};
+use tantivy::{
+    IndexWriter, Term,
+    merge_policy::{DefaultMergePolicy, MergePolicy, NoMergePolicy},
+    schema::TantivyDocument,
+};
 use walkdir::WalkDir;
 
 const SAMPLE_BYTES: u64 = 4096;
@@ -483,6 +488,348 @@ impl HistoryPolicy {
     }
 }
 
+const SCAN_WINDOW_ATTEMPTS: usize = 4;
+pub(super) const SCAN_WINDOW_ELAPSED: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct WriteWindow {
+    // Drop the Tantivy writer before releasing writer.lock, even on unwinding.
+    writer: Option<IndexWriter<TantivyDocument>>,
+    lease: Option<(locking::LockGuard, Instant)>,
+    attempts: usize,
+    last_commit: Option<Value>,
+}
+
+impl WriteWindow {
+    fn lock(&mut self, engine: &Chronicles) -> Result<()> {
+        if self.lease.is_none() {
+            let guard = locking::lock(&engine.dir, "writer.lock", Some(Duration::from_secs(20)))?
+                .expect("blocking lock");
+            self.lease = Some((guard, Instant::now()));
+            self.attempts = 1;
+        }
+        Ok(())
+    }
+
+    fn expired(&self, max_elapsed: Duration) -> bool {
+        self.attempts >= SCAN_WINDOW_ATTEMPTS
+            || self
+                .lease
+                .as_ref()
+                .is_some_and(|(_, started)| started.elapsed() >= max_elapsed)
+    }
+
+    fn take_writer(
+        &mut self,
+        engine: &Chronicles,
+        bulk: bool,
+    ) -> Result<IndexWriter<TantivyDocument>> {
+        if let Some(writer) = self.writer.take() {
+            return Ok(writer);
+        }
+        let writer = engine.writer()?;
+        if bulk {
+            // A failed commit can change the updater's in-memory committed segments
+            // before saving meta.json. Do not let any merge publish that state.
+            writer.set_merge_policy(Box::new(NoMergePolicy));
+        }
+        Ok(writer)
+    }
+
+    fn finish_source(
+        &mut self,
+        engine: &mut Chronicles,
+        mut writer: IndexWriter<TantivyDocument>,
+        mut report: Value,
+        bulk: bool,
+    ) -> Result<Value> {
+        if !bulk {
+            return engine.finish_writer(writer, report);
+        }
+        // Only return a writer to the window after a confirmed durable commit.
+        commit_writer(&mut writer)?;
+        self.writer = Some(writer);
+        warn_committed(
+            &mut report,
+            engine
+                .reload_after_commit()
+                .context("refreshing the reader"),
+        );
+        self.last_commit = Some(report.clone());
+        Ok(report)
+    }
+
+    fn close(&mut self, engine: &Chronicles, sources: &mut Vec<Value>) {
+        if let Some(mut report) = self.last_commit.take() {
+            let mut writer = self.writer.take();
+            let merge = (|| -> Result<()> {
+                let policy = DefaultMergePolicy::default();
+                let segments = engine.index.searchable_segment_metas()?;
+                if let Some(candidate) = policy
+                    .compute_merge_candidates(&segments)
+                    .into_iter()
+                    .next()
+                {
+                    let writer = match writer.as_mut() {
+                        Some(writer) => writer,
+                        // A staged or unconfirmed source discarded its writer.
+                        // Compact the committed data from a fresh writer instead.
+                        None => writer.insert(engine.writer()?),
+                    };
+                    // A successful merge triggers the normal default-policy
+                    // cascade, without a separate commit to start it.
+                    writer.set_merge_policy(Box::new(policy));
+                    writer.merge(&candidate.0).wait()?;
+                }
+                Ok(())
+            })();
+            warn_committed(&mut report, merge.context("merging scan window"));
+            if let Some(writer) = writer {
+                warn_committed(
+                    &mut report,
+                    writer.wait_merging_threads().context("waiting for merges"),
+                );
+            }
+            if report["warning"].is_string() {
+                if let Some(source) = sources
+                    .iter_mut()
+                    .find(|source| source["sourceId"] == report["sourceId"])
+                {
+                    *source = report;
+                } else {
+                    record_scan_source(sources, report);
+                }
+            }
+        }
+        *self = Self::default();
+    }
+}
+
+fn record_scan_source(sources: &mut Vec<Value>, result: Value) {
+    if sources.len() < 100 && !matches!(result["status"].as_str(), Some("unchanged" | "excluded")) {
+        sources.push(result);
+    } else if sources.len() == 100
+        && result["warning"].is_string()
+        && !sources.iter().any(|source| source["warning"].is_string())
+    {
+        // Keep one warning in the bounded details without hiding the first error.
+        let evict = sources
+            .iter()
+            .rposition(|source| source["status"] != "error")
+            .unwrap_or(sources.len() - 1);
+        sources.remove(evict);
+        sources.push(result);
+    }
+}
+
+struct RootWalk {
+    root: PathBuf,
+    resolved: Option<PathBuf>,
+    entries: walkdir::IntoIter,
+    dirs: Vec<PathBuf>,
+    failed: bool,
+}
+
+pub(crate) struct Scan {
+    _lease: locking::LockGuard,
+    roots: std::vec::IntoIter<String>,
+    overlapping_roots_possible: bool,
+    walk: Option<RootWalk>,
+    walked_dirs: HashSet<PathBuf>,
+    // Lexical fallback keys still deduplicate, but only canonical visits admit sync.
+    visits: HashMap<PathBuf, bool>,
+    policy: Option<HistoryPolicy>,
+    force: bool,
+    report: ScanReport,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanReport {
+    scanned: u64,
+    added: u64,
+    indexed: u64,
+    unchanged: u64,
+    deferred: u64,
+    errors: u64,
+    malformed: u64,
+    excluded: u64,
+    missing_roots: Vec<String>,
+    sources: Vec<Value>,
+}
+
+impl Scan {
+    fn start(
+        engine: &Chronicles,
+        roots: Vec<String>,
+        force: bool,
+        policy: Option<HistoryPolicy>,
+    ) -> Result<Option<Self>> {
+        if roots.len() > 64 {
+            bail!("INVALID_ARGUMENT: at most 64 scan roots");
+        }
+        Ok(
+            locking::lock(&engine.dir, "scan.lock", None)?.map(|lease| Self {
+                _lease: lease,
+                overlapping_roots_possible: roots.len() > 1,
+                roots: roots.into_iter(),
+                walk: None,
+                walked_dirs: HashSet::new(),
+                visits: HashMap::new(),
+                policy,
+                force,
+                report: ScanReport::default(),
+            }),
+        )
+    }
+
+    fn finish(self) -> Value {
+        let mut report = json!(self.report);
+        report["busy"] = json!(false);
+        report["detailsLimitedTo"] = json!(100);
+        report
+    }
+
+    // Only the walk and its scan lease survive a turn. A single source transaction
+    // and its merge wait are indivisible; neither bound is a wall-time guarantee.
+    fn advance(&mut self, engine: &mut Chronicles) -> bool {
+        let mut writes = WriteWindow::default();
+        #[cfg(not(test))]
+        let max_elapsed = SCAN_WINDOW_ELAPSED;
+        #[cfg(test)]
+        let max_elapsed = engine.scan_window_elapsed;
+        let report = &mut self.report;
+        let start = report.scanned;
+        let mut done = false;
+        for _ in 0..32 {
+            if report.scanned - start >= SCAN_WINDOW_ATTEMPTS as u64 {
+                break;
+            }
+            if writes.expired(max_elapsed) {
+                writes.close(engine, &mut report.sources);
+            }
+            let Some(walk) = &mut self.walk else {
+                let Some(root) = self.roots.next() else {
+                    done = true;
+                    break;
+                };
+                let path = Path::new(&root);
+                if !path.exists() {
+                    report.missing_roots.push(root);
+                    continue;
+                }
+                self.walk = Some(RootWalk {
+                    resolved: if self.overlapping_roots_possible {
+                        path.canonicalize().ok()
+                    } else {
+                        None
+                    },
+                    entries: WalkDir::new(path).follow_links(false).into_iter(),
+                    root: root.into(),
+                    dirs: Vec::new(),
+                    failed: false,
+                });
+                continue;
+            };
+            let Some(item) = walk.entries.next() else {
+                // Retry an explicitly named child if its parent walk failed.
+                if !walk.failed {
+                    self.walked_dirs.extend(walk.dirs.drain(..));
+                }
+                self.walk = None;
+                continue;
+            };
+            let item = match item {
+                Ok(item) => item,
+                Err(error) => {
+                    walk.failed = true;
+                    report.errors += 1;
+                    if report.sources.len() < 100 {
+                        report
+                            .sources
+                            .push(json!({"status":"error","error":error.to_string()}));
+                    }
+                    continue;
+                }
+            };
+            if item.file_type().is_dir()
+                && let Some(root) = &walk.resolved
+                && let Ok(relative) = item.path().strip_prefix(&walk.root)
+            {
+                // WalkDir follows an explicitly named root, but no links below it.
+                let physical = root.join(relative);
+                if self.walked_dirs.contains(&physical) {
+                    walk.entries.skip_current_dir();
+                } else {
+                    walk.dirs.push(physical);
+                }
+            }
+            if !item.file_type().is_file()
+                || item.path().extension().and_then(|v| v.to_str()) != Some("jsonl")
+            {
+                continue;
+            }
+            // Even a successful retry must deduplicate on the resolved identity.
+            // A failed resolution is reportable, but is never a live-write witness.
+            let path = item.path();
+            let resolution = path.canonicalize().or_else(|_| path.canonicalize());
+            let key = resolution.as_deref().unwrap_or(path);
+            let Entry::Vacant(visit) = self.visits.entry(key.to_owned()) else {
+                continue;
+            };
+            visit.insert(resolution.is_ok());
+            if writes.expired(max_elapsed) {
+                writes.close(engine, &mut report.sources);
+            }
+            writes.attempts += 1;
+            report.scanned += 1;
+            let result = source_result(
+                key,
+                match &resolution {
+                    Ok(canonical) => engine.sync_resolved(
+                        canonical,
+                        self.force,
+                        self.policy.as_ref(),
+                        true,
+                        &mut writes,
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(
+                        json!({"sourcePath":path.to_string_lossy(),"status":"missing","added":0}),
+                    ),
+                    Err(e) => Err(anyhow::anyhow!("cannot resolve session path: {e}")),
+                },
+            );
+            report.added += result["added"].as_u64().unwrap_or(0);
+            report.malformed += result["malformed"].as_u64().unwrap_or(0);
+            let status = result["status"].as_str().unwrap_or("");
+            match status {
+                "indexed" => report.indexed += 1,
+                "unchanged" => report.unchanged += 1,
+                "error" => report.errors += 1,
+                "deferred" | "rewrite_pending" | "missing" => report.deferred += 1,
+                "excluded" => report.excluded += 1,
+                _ => {}
+            }
+            if result["pendingBytes"].as_u64().unwrap_or(0) > 0 {
+                report.deferred += 1;
+            }
+            let close_window = writes.writer.is_none()
+                || matches!(status, "error" | "excluded")
+                || writes.expired(max_elapsed);
+            record_scan_source(&mut report.sources, result);
+            if close_window {
+                writes.close(engine, &mut report.sources);
+            }
+        }
+        writes.close(engine, &mut report.sources);
+        done
+    }
+}
+
+fn source_result(path: &Path, result: Result<Value>) -> Value {
+    result.unwrap_or_else(|error| json!({"sourcePath":path.to_string_lossy(),"status":"error","error":format!("{error:#}")}))
+}
+
 impl Chronicles {
     pub fn sync(&mut self, paths: Vec<String>, force: bool) -> Result<Value> {
         self.sync_with_policy(paths, force, None)
@@ -504,12 +851,11 @@ impl Chronicles {
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let result = match self.sync_one(Path::new(&path), force, policy, false) {
-                Ok(result) => result,
-                Err(error) => {
-                    json!({"sourcePath":path,"status":"error","error":format!("{error:#}")})
-                }
-            };
+            let path = Path::new(&path);
+            let result = source_result(
+                path,
+                self.sync_one(path, force, policy, false, &mut WriteWindow::default()),
+            );
             added += result.get("added").and_then(Value::as_u64).unwrap_or(0);
             sources.push(result);
         }
@@ -517,138 +863,71 @@ impl Chronicles {
     }
 
     pub fn scan(&mut self, roots: Vec<String>, force: bool) -> Result<Value> {
-        self.scan_with_policy(roots, force, None)
+        self.scan_with_policy(roots, force, None, false)
     }
 
     pub(crate) fn scan_with_policy(
         &mut self,
         roots: Vec<String>,
         force: bool,
-        policy: Option<&HistoryPolicy>,
+        policy: Option<HistoryPolicy>,
+        sliced: bool,
     ) -> Result<Value> {
-        if roots.len() > 64 {
-            bail!("INVALID_ARGUMENT: at most 64 scan roots");
-        }
-        let Some(_scan_lock) = locking::lock(&self.dir, "scan.lock", None)? else {
-            return Ok(json!({"busy":true,"scanned":0,"added":0,"sources":[]}));
+        let report = match Scan::start(self, roots, force, policy)? {
+            None => json!({"busy":true,"scanned":0,"added":0,"sources":[]}),
+            Some(scan) if sliced => {
+                self.scan_cursor = Some(scan);
+                return Ok(json!({"done":false}));
+            }
+            Some(mut scan) => {
+                while !scan.advance(self) {}
+                scan.finish()
+            }
         };
-        let mut seen = HashSet::new();
-        let mut sources = Vec::new();
-        let mut scanned = 0u64;
-        let mut added = 0u64;
-        let mut indexed = 0u64;
-        let mut unchanged = 0u64;
-        let mut deferred = 0u64;
-        let mut errors = 0u64;
-        let mut malformed = 0u64;
-        let mut excluded = 0u64;
-        let mut missing_roots = Vec::new();
-        let mut walked_dirs = HashSet::new();
-        let overlapping_roots_possible = roots.len() > 1;
-        for root in roots {
-            let root_path = Path::new(&root);
-            if !root_path.exists() {
-                missing_roots.push(root);
-                continue;
-            }
-            let resolved_root = if overlapping_roots_possible {
-                root_path.canonicalize().ok()
-            } else {
-                None
-            };
-            let mut dirs = Vec::new();
-            let mut walk_failed = false;
-            let mut walk = WalkDir::new(&root).follow_links(false).into_iter();
-            while let Some(item) = walk.next() {
-                let item = match item {
-                    Ok(item) => item,
-                    Err(error) => {
-                        walk_failed = true;
-                        errors += 1;
-                        if sources.len() < 100 {
-                            sources.push(json!({"status":"error","error":error.to_string()}));
-                        }
-                        continue;
-                    }
-                };
-                if item.file_type().is_dir()
-                    && let Some(resolved_root) = &resolved_root
-                    && let Ok(relative) = item.path().strip_prefix(root_path)
-                {
-                    // WalkDir follows an explicitly named root, but no links below it.
-                    let physical = resolved_root.join(relative);
-                    if walked_dirs.contains(&physical) {
-                        walk.skip_current_dir();
-                    } else {
-                        dirs.push(physical);
-                    }
-                }
-                if !item.file_type().is_file()
-                    || item.path().extension().and_then(|v| v.to_str()) != Some("jsonl")
-                {
-                    continue;
-                }
-                let resolved = item.path().canonicalize().ok();
-                let path = resolved.as_deref().unwrap_or(item.path());
-                if !seen.insert(path.to_path_buf()) {
-                    continue;
-                }
-                scanned += 1;
-                let result = match if resolved.is_some() {
-                    self.sync_resolved(path, force, policy, true)
-                } else {
-                    self.sync_one(path, force, policy, true)
-                } {
-                    Ok(v) => v,
-                    Err(error) => {
-                        json!({"sourcePath":path.to_string_lossy(),"status":"error","error":format!("{error:#}")})
-                    }
-                };
-                added += result.get("added").and_then(Value::as_u64).unwrap_or(0);
-                malformed += result.get("malformed").and_then(Value::as_u64).unwrap_or(0);
-                match result.get("status").and_then(Value::as_str).unwrap_or("") {
-                    "indexed" => indexed += 1,
-                    "unchanged" => unchanged += 1,
-                    "error" => errors += 1,
-                    "deferred" | "rewrite_pending" | "missing" => deferred += 1,
-                    "excluded" => excluded += 1,
-                    _ => {}
-                }
-                if result
-                    .get("pendingBytes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    > 0
-                {
-                    deferred += 1;
-                }
-                if sources.len() < 100
-                    && !matches!(
-                        result.get("status").and_then(Value::as_str),
-                        Some("unchanged" | "excluded")
-                    )
-                {
-                    sources.push(result);
-                } else if sources.len() == 100
-                    && result["warning"].is_string()
-                    && !sources.iter().any(|source| source["warning"].is_string())
-                {
-                    // Keep one warning in the bounded details without hiding the first error.
-                    let evict = sources
-                        .iter()
-                        .rposition(|source| source["status"] != "error")
-                        .unwrap_or(sources.len() - 1);
-                    sources.remove(evict);
-                    sources.push(result);
-                }
-            }
-            // An explicitly named child can still be readable after a failed parent walk.
-            if !walk_failed {
-                walked_dirs.extend(dirs);
-            }
+        Ok(if sliced {
+            json!({"done":true,"result":report})
+        } else {
+            report
+        })
+    }
+
+    pub(crate) fn scan_next(&mut self) -> Result<Value> {
+        let mut scan = self
+            .scan_cursor
+            .take()
+            .context("CURSOR_LOST: no active scan")?;
+        if scan.advance(self) {
+            Ok(json!({"done":true,"result":scan.finish()}))
+        } else {
+            self.scan_cursor = Some(scan);
+            Ok(json!({"done":false}))
         }
+    }
+
+    pub(crate) fn sync_visited(&mut self, path: &Path, policy: &HistoryPolicy) -> Result<Value> {
+        let scan = self
+            .scan_cursor
+            .as_ref()
+            .context("CURSOR_LOST: no active scan")?;
+        let Some(canonical) = path
+            .canonicalize()
+            .ok()
+            .filter(|p| scan.visits.get(p) == Some(&true))
+        else {
+            return Ok(json!({"ready":false}));
+        };
+        let result = source_result(
+            path,
+            self.sync_resolved(
+                &canonical,
+                false,
+                Some(policy),
+                false,
+                &mut WriteWindow::default(),
+            ),
+        );
         Ok(
-            json!({"busy":false,"scanned":scanned,"indexed":indexed,"unchanged":unchanged,"added":added,"deferred":deferred,"excluded":excluded,"errors":errors,"malformed":malformed,"missingRoots":missing_roots,"sources":sources,"detailsLimitedTo":100}),
+            json!({"ready":true,"result":{"added":result["added"].as_u64().unwrap_or(0), "sources":[result]}}),
         )
     }
 
@@ -658,6 +937,7 @@ impl Chronicles {
         force: bool,
         policy: Option<&HistoryPolicy>,
         bulk: bool,
+        writes: &mut WriteWindow,
     ) -> Result<Value> {
         let canonical = match path.canonicalize() {
             Ok(v) => v,
@@ -668,7 +948,7 @@ impl Chronicles {
             }
             Err(e) => return Err(e).context("cannot resolve session path"),
         };
-        self.sync_resolved(&canonical, force, policy, bulk)
+        self.sync_resolved(&canonical, force, policy, bulk, writes)
     }
 
     fn sync_resolved(
@@ -677,6 +957,7 @@ impl Chronicles {
         force: bool,
         policy: Option<&HistoryPolicy>,
         bulk: bool,
+        writes: &mut WriteWindow,
     ) -> Result<Value> {
         match std::fs::metadata(canonical) {
             Ok(metadata) if metadata.is_file() => {}
@@ -754,8 +1035,7 @@ impl Chronicles {
                 Ok(changed_during_snapshot())
             };
         }
-        let _write_lock = locking::lock(&self.dir, "writer.lock", Some(Duration::from_secs(20)))?
-            .expect("blocking lock");
+        writes.lock(self)?;
         self.reader.reload()?;
         let old = self.checkpoint(&source_id)?;
         if !stable(&source)? {
@@ -912,15 +1192,17 @@ impl Chronicles {
             }
             let mut rebound = old.clone();
             rebound.stamp = stamp;
-            let writer = self.writer()?;
+            let writer = writes.take_writer(self, bulk)?;
             writer.delete_term(Term::from_field_text(
                 self.fields.key,
                 &format!("source:{source_id}"),
             ));
             writer.add_document(rebound.document(self)?)?;
-            return self.finish_writer(
+            return writes.finish_source(
+                self,
                 writer,
                 json!({"sourcePath":source_path,"sourceId":source_id,"status":"indexed","added":0,"entries":rebound.entries,"offset":rebound.offset,"pendingBytes":0,"rewritten":false,"malformed":0,"diagnostics":[]}),
+                bulk,
             );
         }
         cp.stamp = stamp.clone();
@@ -945,19 +1227,24 @@ impl Chronicles {
                 if !allowed()? {
                     return Ok(excluded());
                 }
-                let writer = self.writer()?;
+                let writer = writes.take_writer(self, bulk)?;
                 writer.delete_term(Term::from_field_text(
                     self.fields.key,
                     &format!("source:{source_id}"),
                 ));
                 writer.add_document(pending_cp.document(self)?)?;
-                return self.finish_writer(
+                if bulk && !allowed()? {
+                    return Ok(excluded());
+                }
+                return writes.finish_source(
+                    self,
                     writer,
                     json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"waiting for a second stable complete snapshot","retryAfterMs":REWRITE_SETTLE_MS,"added":0}),
+                    bulk,
                 );
             }
         }
-        let writer = self.writer()?;
+        let writer = writes.take_writer(self, bulk)?;
         // Appends start at the committed offset; rewrites clear all old source documents.
         if rewrite {
             writer.delete_term(Term::from_field_text(self.fields.source_id, &source_id));
@@ -1008,12 +1295,18 @@ impl Chronicles {
         }
         let added = cp.entries - base_entries;
         writer.add_document(cp.document(self)?)?;
+        #[cfg(test)]
+        if bulk && let Some(before) = self.before_scan_commit.as_mut() {
+            before(canonical, &writer)?;
+        }
         if !allowed()? {
             return Ok(excluded());
         }
-        self.finish_writer(
+        writes.finish_source(
+            self,
             writer,
             json!({"sourcePath":source_path,"sourceId":source_id,"status":"indexed","added":added,"entries":cp.entries,"offset":cp.offset,"pendingBytes":stamp.len.saturating_sub(cp.offset),"rewritten":rewrite,"malformed":malformed,"diagnostics":diagnostics}),
+            bulk,
         )
     }
 }
@@ -1146,6 +1439,212 @@ mod tests {
             reader.handle(json!({"op":"status"})).unwrap()["entryCount"],
             2
         );
+    }
+
+    #[test]
+    fn scan_discards_reused_writer_after_staging_error_or_policy_veto() {
+        use std::sync::Arc;
+
+        for outcome in ["error", "excluded"] {
+            let temp = tempfile::tempdir().unwrap();
+            let project = temp.path().join("project");
+            std::fs::create_dir_all(project.join(".pi")).unwrap();
+            let settings = project.join(".pi/settings.json");
+            let index = temp.path().join("index");
+            let first = temp.path().join("first.jsonl");
+            let rejected = temp.path().join("rejected.jsonl");
+            let last = temp.path().join("last.jsonl");
+            for (path, cwd) in [
+                (&first, temp.path()),
+                (&rejected, &project),
+                (&last, temp.path()),
+            ] {
+                write_header(path, cwd);
+            }
+            let source_id =
+                |path: &Path| source_id_for_path(path.canonicalize().unwrap().to_str().unwrap());
+            let first_id = source_id(&first);
+            let rejected_id = source_id(&rejected);
+            let last_id = source_id(&last);
+            let scan = json!({"op":"scan_history","roots":[first,rejected,last],
+                "historyPolicy":{"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}});
+            let mut engine = Chronicles::open(&index).unwrap();
+            engine.scan_window_elapsed = Duration::MAX;
+            engine
+                .sync(vec![rejected.to_str().unwrap().into()], false)
+                .unwrap();
+            let before =
+                serde_json::to_value(engine.checkpoint(&rejected_id).unwrap().unwrap()).unwrap();
+            let appended = r#"{"type":"message","id":"new","message":{"role":"user","content":"stageduniquetext"}}"#;
+            writeln!(
+                File::options().append(true).open(&rejected).unwrap(),
+                "{appended}"
+            )
+            .unwrap();
+
+            let mut first_writer = None;
+            let index_at_stage = index.clone();
+            let first_at_stage = first.canonicalize().unwrap();
+            let rejected_at_stage = rejected.canonicalize().unwrap();
+            let first_id_at_stage = first_id.clone();
+            let settings_at_stage = settings.clone();
+            engine.before_scan_commit = Some(Box::new(move |path, writer| {
+                let identity = writer.get_merge_policy();
+                if path == first_at_stage {
+                    first_writer = Some(identity);
+                } else if path == rejected_at_stage {
+                    assert!(Arc::ptr_eq(first_writer.as_ref().unwrap(), &identity));
+                    assert!(locking::lock(&index_at_stage, "writer.lock", None)?.is_none());
+                    let mut observer = Chronicles::open(&index_at_stage)?;
+                    assert_eq!(observer.status()?["entryCount"], 2);
+                    assert_eq!(observer.checkpoint(&first_id_at_stage)?.unwrap().entries, 1);
+                    if outcome == "error" {
+                        bail!("synthetic staged failure");
+                    }
+                    std::fs::write(
+                        &settings_at_stage,
+                        r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
+                    )?;
+                } else {
+                    assert!(!Arc::ptr_eq(first_writer.as_ref().unwrap(), &identity));
+                }
+                Ok(())
+            }));
+
+            let result = engine.handle(scan.clone()).unwrap();
+            assert_eq!(result["scanned"], 3);
+            assert_eq!(result["indexed"], 2);
+            assert_eq!(result["added"], 2);
+            assert_eq!(result["errors"], u64::from(outcome == "error"));
+            assert_eq!(result["excluded"], u64::from(outcome == "excluded"));
+            if outcome == "error" {
+                assert_eq!(result["sources"][1]["status"], "error");
+                assert_eq!(result["sources"][1]["error"], "synthetic staged failure");
+            } else {
+                std::fs::remove_file(settings).unwrap();
+            }
+            assert!(
+                locking::lock(&index, "writer.lock", None)
+                    .unwrap()
+                    .is_some()
+            );
+            let mut observer = Chronicles::open(&index).unwrap();
+            assert_eq!(observer.status().unwrap()["entryCount"], 3);
+            assert_eq!(observer.checkpoint(&first_id).unwrap().unwrap().entries, 1);
+            assert_eq!(observer.checkpoint(&last_id).unwrap().unwrap().entries, 1);
+            assert_eq!(
+                serde_json::to_value(observer.checkpoint(&rejected_id).unwrap().unwrap()).unwrap(),
+                before
+            );
+            let search = json!({"op":"search","query":"stageduniquetext"});
+            assert_eq!(observer.handle(search.clone()).unwrap()["total"], 0);
+
+            engine.before_scan_commit = None;
+            let replay = engine.handle(scan.clone()).unwrap();
+            assert_eq!(replay["indexed"], 1);
+            assert_eq!(replay["unchanged"], 2);
+            assert_eq!(replay["added"], 1);
+            let replay = engine.handle(scan).unwrap();
+            assert_eq!(replay["unchanged"], 3);
+            assert_eq!(replay["added"], 0);
+            assert_eq!(observer.status().unwrap()["entryCount"], 4);
+            let after = observer.checkpoint(&rejected_id).unwrap().unwrap();
+            assert_eq!(after.entries, 2);
+            assert_eq!(after.offset, std::fs::metadata(&rejected).unwrap().len());
+            assert_eq!(observer.handle(search).unwrap()["total"], 1);
+            let entry = observer
+                .handle(json!({"op":"read","sourceId":rejected_id,"entryId":"new"}))
+                .unwrap();
+            assert_eq!(entry["raw"], appended);
+        }
+    }
+
+    #[test]
+    fn scan_window_discards_writer_when_commit_metadata_cannot_be_published() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index");
+        let first = temp.path().join("first.jsonl");
+        let second = temp.path().join("second.jsonl");
+        for path in [&first, &second] {
+            write_header(path, temp.path());
+        }
+        let mut engine = Chronicles::open(&index).unwrap();
+        let mut writes = WriteWindow::default();
+        let committed = engine
+            .sync_one(&first, false, None, true, &mut writes)
+            .unwrap();
+        let mut details = vec![committed];
+        let meta = index.join("meta.json");
+        let saved = index.join("saved-meta.json");
+        let (meta_at_stage, saved_at_stage) = (meta.clone(), saved.clone());
+        engine.before_scan_commit = Some(Box::new(move |_, _| {
+            std::fs::rename(&meta_at_stage, &saved_at_stage)?;
+            std::fs::create_dir(&meta_at_stage)?;
+            Ok(())
+        }));
+        let error = engine
+            .sync_one(&second, false, None, true, &mut writes)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("write commit outcome not confirmed"));
+        assert!(writes.writer.is_none());
+        writes.close(&engine, &mut details);
+        assert_eq!(details[0]["status"], "indexed");
+        assert!(
+            details[0]["warning"]
+                .as_str()
+                .unwrap()
+                .contains("merging scan window")
+        );
+        std::fs::remove_dir(&meta).unwrap();
+        std::fs::rename(&saved, &meta).unwrap();
+
+        let mut observer = Chronicles::open(&index).unwrap();
+        assert_eq!(observer.status().unwrap()["entryCount"], 1);
+        assert_eq!(
+            observer
+                .checkpoint(details[0]["sourceId"].as_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .entries,
+            1
+        );
+        engine.before_scan_commit = None;
+        let replay = engine
+            .handle(json!({"op":"scan","roots":[first,second]}))
+            .unwrap();
+        assert_eq!(replay["added"], 1);
+        assert_eq!(replay["unchanged"], 1);
+        assert_eq!(observer.status().unwrap()["entryCount"], 2);
+    }
+
+    #[test]
+    fn scan_windows_limit_reuse_to_four_attempts_and_run_default_compaction() {
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let roots: Vec<_> = (0..8)
+            .map(|i| {
+                let path = temp.path().join(format!("{i}.jsonl"));
+                write_header(&path, temp.path());
+                path
+            })
+            .collect();
+        let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
+        engine.scan_window_elapsed = Duration::MAX;
+        let mut previous = None;
+        let mut attempt = 0usize;
+        engine.before_scan_commit = Some(Box::new(move |_, writer| {
+            let identity = writer.get_merge_policy();
+            if let Some(previous) = &previous {
+                assert_eq!(Arc::ptr_eq(previous, &identity), !attempt.is_multiple_of(4));
+            }
+            previous = Some(identity);
+            attempt += 1;
+            Ok(())
+        }));
+        let result = engine.handle(json!({"op":"scan","roots":roots})).unwrap();
+        assert_eq!(result["added"], 8);
+        assert_eq!(result["indexed"], 8);
+        assert_eq!(engine.index.searchable_segment_metas().unwrap().len(), 1);
     }
 
     fn write_header(path: &Path, project: &Path) {
