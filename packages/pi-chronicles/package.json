@@ -41,7 +41,6 @@
     "native/Cargo.toml",
     "native/Cargo.lock",
     "native/bin",
-    "native/THIRD-PARTY-LICENSES.txt",
     "scripts/build-native.mjs",
     "scripts/native-artifacts.mjs",
     "scripts/cli.mjs",
