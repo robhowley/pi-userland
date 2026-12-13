@@ -29,7 +29,7 @@ Give Pi this prompt:
 
 </details>
 
-Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors.
+Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. **Resumed** means the launch requested an existing session, not that Pi reused it. Run `/proc ps` to see only verified running runs and their ancestors.
 
 <details>
 <summary>See the process ledger</summary>

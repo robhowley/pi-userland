@@ -64,8 +64,11 @@ function formatDuration(ms: number): string {
   return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
-function runDetails(run: RunTree['rows'][number]): string {
-  return run.mode === 'detached' ? 'detached' : '';
+function runDetails(run: RunTree['rows'][number], showResumed: boolean): string[] {
+  const details = [];
+  if (showResumed && run.resumeRequested) details.push('Resumed');
+  if (run.mode === 'detached') details.push('detached');
+  return details;
 }
 
 function panelInsets(width: number) {
@@ -123,6 +126,7 @@ function renderRun(
   theme: Theme,
   columns: ReturnType<typeof runColumns>,
   runLinks: (runId: string) => string,
+  showResumed: boolean,
 ): string {
   if (run.trackingUnconfirmed && columns.width <= markWidth) return theme.fg('warning', '!');
   const { mark, color } = statuses[run.status];
@@ -153,11 +157,14 @@ function renderRun(
     const gap = Math.min(trackingGap, columns.width - visibleWidth(line) - 1);
     line += ' '.repeat(gap) + theme.fg('warning', '!');
   }
-  const details = runDetails(run);
-  const suffix = columns.gap + details;
-  return details && visibleWidth(line + suffix) <= columns.width
-    ? line + theme.fg('toolOutput', suffix)
-    : line;
+  let gap = columns.gap;
+  for (const detail of runDetails(run, showResumed)) {
+    const suffix = gap + detail;
+    if (visibleWidth(line + suffix) > columns.width) break;
+    line += theme.fg('toolOutput', suffix);
+    gap = ' ';
+  }
+  return line;
 }
 
 export function registerRunsCommand(
@@ -179,8 +186,9 @@ export function registerRunsCommand(
       if (ctx.mode !== 'tui' || closePanel) return;
       const command = args.trim();
       const liveOnly = command === 'ps';
+      const showResumed = command === 'ls';
       const launcherSessionId =
-        liveOnly || command === 'ls' ? ctx.sessionManager.getSessionId() : undefined;
+        liveOnly || showResumed ? ctx.sessionManager.getSessionId() : undefined;
       let closed = false;
       let preferredWidth = baseOverlayWidth;
       let terminal: Terminal | undefined;
@@ -262,7 +270,8 @@ export function registerRunsCommand(
                 shownRows?.push(row);
                 if (row.trackingUnconfirmed) nextWidths.trackingUnconfirmed = true;
                 counts[row.status]++;
-                nextWidths.details = Math.max(nextWidths.details, visibleWidth(runDetails(row)));
+                const details = runDetails(row, showResumed).join(' ');
+                nextWidths.details = Math.max(nextWidths.details, visibleWidth(details));
                 if (nextWidths.agent < maxOverlayWidth) {
                   const indentWidth = row.depth ? 2 * row.depth + branchWidth : 0;
                   const nameWidth = visibleWidth(fit(runName(row), maxOverlayWidth));
@@ -424,7 +433,7 @@ export function registerRunsCommand(
                   if (index < 0) lines.push(header[i]!);
                   else if (row) {
                     if (row.trackingUnconfirmed) showTrackingLegend = true;
-                    lines.push(card(renderRun(row, theme, columns, runLinks)));
+                    lines.push(card(renderRun(row, theme, columns, runLinks, showResumed)));
                   } else
                     lines.push(
                       card(

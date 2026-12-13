@@ -12,6 +12,7 @@ export type RunTreeRun = {
   exitCode?: number | null;
   durationMs?: number;
   trackingUnconfirmed?: true;
+  resumeRequested?: true;
 };
 
 export type RunTree = {
@@ -157,6 +158,7 @@ export async function projectRunTree(
       runId,
       mode,
       ...(agent === undefined ? {} : { agent }),
+      ...(state.resumeRequested ? { resumeRequested: true } : {}),
     };
     // A missing or unreadable acknowledgement affects child tracking, not run status.
     const ready = await lstat(join(dir, trackingReadyFile)).catch(() => undefined);

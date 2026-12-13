@@ -407,6 +407,28 @@ test('a failed row fits links, duration, and detached on an 80-column terminal',
   await open;
 });
 
+test('ls keeps the failure and tracking marks, and only shows Resumed when it fits', async () => {
+  const row = {
+    ...root,
+    mode: 'detached',
+    status: 'failed',
+    durationMs: 60_000,
+    trackingUnconfirmed: true,
+    resumeRequested: true,
+  };
+  const h = harness(vi.fn().mockResolvedValue({ rows: [row], partial: false }));
+  const open = h.open();
+  await tick();
+  assert.match(h.view(100), /✕ .* ! Resumed detached +│/);
+  assert.match(h.view(), /✕ .* ! Resumed +│/);
+  assert.doesNotMatch(h.view(), /detached/);
+  const narrow = h.view(50);
+  assert.match(narrow, /✕ .*!/);
+  assert.doesNotMatch(narrow, /Resu|detached/);
+  h.host.panel.handleInput('\x1b');
+  await open;
+});
+
 const finishedRows = (count) =>
   Array.from({ length: count }, (_, i) => ({
     ...root,
@@ -420,8 +442,8 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   const branch = [
     {},
     { agent: 'Completed sibling', depth: 1, durationMs: 80_000 },
-    { agent: 'Intermediate', status: 'unknown', depth: 1 },
-    { agent: 'Worker', status: 'running', depth: 2 },
+    { agent: 'Intermediate', status: 'unknown', depth: 1, resumeRequested: true },
+    { agent: 'Worker', status: 'running', depth: 2, resumeRequested: true },
     { agent: 'Unknown sibling', status: 'unknown', depth: 2 },
     { agent: 'Live root', status: 'running' },
     { agent: 'Completed child', depth: 1 },
@@ -444,7 +466,7 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
     first,
     /✓ Director +00000000 prompt  stdout  stderr +│\n│ {6}↳ \? Intermediate +00000002 prompt  stdout  stderr +│\n│ {8}↳ ◷ Worker +00000003 prompt  stdout  stderr +│\n│ {4}◷ Live root +00000005 prompt  stdout  stderr +│/,
   );
-  assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll/);
+  assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll|Resumed/);
   assert.doesNotMatch(first, runRange);
 
   h.host.ui.terminal.rows = 6;
@@ -469,10 +491,11 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   h.host.ui.terminal.rows = 40;
   const history = h.open();
   await tick();
-  const full = h.view();
+  const full = h.view(100);
   assert.match(full, /Current session +1 running · 34 finished · 2 unknown/);
   assert.match(full, /Completed sibling +00000001 +01:20/);
   assert.match(full, /Unknown sibling +00000004/);
+  assert.match(full, /Worker +00000003 .* Resumed/);
   assert.match(full, /Completed child +00000006/);
   assert.match(full, /Archived root +00000007/);
   h.host.panel.handleInput('\x1b');

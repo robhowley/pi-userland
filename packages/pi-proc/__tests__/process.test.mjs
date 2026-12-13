@@ -76,7 +76,7 @@ console.log(JSON.stringify({ stdin, argv: process.argv.slice(2), cwd: process.cw
   { mode: 0o755 },
 );
 process.env.PI_PROC_BIN = binary;
-const { default: piProc } = await import('../extensions/proc/index.ts');
+const { default: piProc, readRunTree } = await import('../extensions/proc/index.ts');
 let tool;
 const hooks = new Map();
 const notifications = [];
@@ -213,6 +213,43 @@ test('relative PI_PROC_HOME supports a different child cwd and later run access'
   assert.equal(waited.runs[0].exitCode, 0);
   assert.equal(waited.runs[0].result, result.result);
   assert.equal(waited.runs[0].logPath, result.logPath);
+});
+
+test('launch intent survives completion and failure without a predecessor run', async () => {
+  const sessionDir = join(root, 'resume-label-sessions');
+  const saved = savedSession(sessionDir);
+  const id = saved.getSessionId();
+  const missing = join(sessionDir, 'new.jsonl');
+  assert.equal(existsSync(missing), false);
+  const args = ['--session-dir', sessionDir];
+  const expected = new Map();
+  for (const sessionId of [undefined, id, id.slice(0, 8), missing]) {
+    const result = await run({ sessionId, args });
+    const requested = sessionId !== undefined;
+    assert.equal(result.status, 'completed');
+    assert.equal(row(result.runId).resumeRequested, requested);
+    assert.deepEqual(JSON.parse(result.result).argv.slice(0, 3), [
+      '--print',
+      requested ? '--session' : '--session-id',
+      sessionId ?? result.sessionId,
+    ]);
+    expected.set(result.runId, {
+      resumeRequested: requested ? true : undefined,
+      status: 'finished',
+    });
+  }
+  const failed = await run({ sessionId: randomUUID(), args, prompt: 'LARGE_FAIL' });
+  assert.equal(failed.status, 'failed');
+  assert.equal(row(failed.runId).resumeRequested, true);
+  expected.set(failed.runId, { resumeRequested: true, status: 'failed' });
+
+  const { rows } = await readRunTree(ctx.sessionManager.getSessionId());
+  for (const [runId, projected] of expected) {
+    const run = rows.find((row) => row.runId === runId);
+    assert.equal(run?.resumeRequested, projected.resumeRequested);
+    assert.equal(run?.status, projected.status);
+    assert.equal(run?.depth, 0);
+  }
 });
 
 test.each(['TASK', 'LARGE_FAIL'])(

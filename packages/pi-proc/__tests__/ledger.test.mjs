@@ -48,6 +48,7 @@ const start = (fields = {}) => ({
   cwd: '/project',
   status: 'starting',
   startedAt: new Date().toISOString(),
+  resumeRequested: false,
   ...fields,
 });
 const keep = async () => true;
@@ -63,6 +64,77 @@ function sql(work) {
     db.close();
   }
 }
+
+// The v1 schema before launch intent was recorded. Keep this independent of RunLedger.
+function createPreColumnLedger() {
+  mkdirSync(home, { mode: 0o700 });
+  mkdirSync(join(home, 'runs'), { mode: 0o700 });
+  writeFileSync(path, '', { mode: 0o600 });
+  sql((db) =>
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE runs (
+        run_id TEXT PRIMARY KEY CHECK (length(run_id) = 36 AND run_id NOT GLOB '*[^0-9a-f-]*'),
+        parent_run_id TEXT CHECK (length(parent_run_id) = 36 AND parent_run_id NOT GLOB '*[^0-9a-f-]*' AND parent_run_id <> run_id),
+        launcher_session_id TEXT NOT NULL CHECK (length(trim(launcher_session_id)) > 0),
+        session_id TEXT NOT NULL CHECK (length(session_id) > 0),
+        cwd TEXT NOT NULL CHECK (substr(cwd, 1, 1) = '/'),
+        mode TEXT NOT NULL CHECK (mode IN ('sync', 'async', 'detached')),
+        status TEXT NOT NULL CHECK (status IN ('starting', 'running', 'completed', 'failed')),
+        started_at TEXT NOT NULL CHECK (julianday(started_at) IS NOT NULL),
+        agent TEXT CHECK (length(trim(agent)) > 0),
+        pid INTEGER CHECK (pid BETWEEN 1 AND 9007199254740991),
+        process_identity TEXT CHECK (length(process_identity) > 0),
+        finished_at TEXT,
+        exit_code INTEGER,
+        error TEXT,
+        owns_session INTEGER NOT NULL CHECK (owns_session IN (0, 1)),
+        revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+        CHECK (status <> 'running' OR pid IS NOT NULL)
+      ) STRICT;
+      CREATE INDEX runs_launcher ON runs(launcher_session_id, run_id);
+      CREATE INDEX runs_parent ON runs(parent_run_id, run_id);
+      CREATE INDEX runs_owner ON runs(session_id, run_id) WHERE owns_session = 1;
+      PRAGMA user_version = 1;`),
+  );
+}
+
+const legacyInsert = `INSERT INTO runs
+  (run_id, launcher_session_id, session_id, cwd, mode, status, started_at, owns_session)
+  VALUES (?, 'launcher', ?, '/project', 'sync', 'completed', '2026-12-10', 0)`;
+
+test('pre-column reads do not write; old prepared reads and inserts survive the first new write', async () => {
+  createPreColumnLedger();
+  const old = new DatabaseSync(path);
+  const history = randomUUID();
+  const oldLaunch = randomUUID();
+  const reader = client();
+  try {
+    const insert = old.prepare(legacyInsert);
+    const read = old.prepare('SELECT session_id, status, revision FROM runs WHERE run_id = ?');
+    const schema = () => old.prepare("SELECT sql FROM sqlite_schema WHERE name = 'runs'").get().sql;
+    const before = schema();
+    insert.run(history, 'history');
+    old.exec('BEGIN IMMEDIATE');
+    const saved = reader.read(history);
+    assert.equal(saved.resumeRequested, null);
+    assert.deepEqual(await reader.discover('launcher'), { runs: [saved], partial: false });
+    assert.equal(schema(), before);
+    old.exec('ROLLBACK');
+
+    const resumed = await reserve(start({ resumeRequested: true }));
+    assert.equal(old.prepare('PRAGMA user_version').get().user_version, 1);
+    assert.equal(read.get(resumed.runId).session_id, resumed.sessionId);
+    insert.run(oldLaunch, 'old client');
+    assert.equal(ledger.read(oldLaunch).resumeRequested, null);
+    assert.deepEqual(reader.read(history), saved);
+    assert.deepEqual(reader.read(resumed.runId), resumed);
+    assert.equal(resumed.resumeRequested, true);
+    assert.throws(() => old.exec('UPDATE runs SET resume_requested = 2'), /CHECK constraint/);
+  } finally {
+    old.close();
+  }
+});
 
 test('reads do not initialize storage; bootstrap publishes a private versioned WAL database', async () => {
   assert.equal(ledger.read(randomUUID()), undefined);
@@ -235,6 +307,7 @@ test('the schema rejects unsafe IDs, invalid launch metadata, ownership and life
       ['owns_session', -1],
       ['owns_session', null],
       ['revision', -1],
+      ['resume_requested', 2],
       ['exit_code', 'oops'],
     ]) {
       assert.throws(
@@ -434,51 +507,59 @@ test('BUSY retries yield to timers, then succeed or exhaust without partial writ
   }
 });
 
-test('independent processes racing on a fresh root all see one schema and keep every reservation', async () => {
-  const url = new URL('../extensions/proc/ledger.ts', import.meta.url).href;
-  const code = `import { RunLedger } from ${JSON.stringify(url)};
+test.each(['fresh', 'pre-column'])(
+  'independent first writers to a %s ledger keep every row',
+  async (store) => {
+    const history = randomUUID();
+    if (store === 'pre-column') {
+      createPreColumnLedger();
+      sql((db) => db.prepare(legacyInsert).run(history, 'history'));
+    }
+    const url = new URL('../extensions/proc/ledger.ts', import.meta.url).href;
+    const code = `import { RunLedger } from ${JSON.stringify(url)};
     const ledger = new RunLedger(process.argv[1]);
     process.send('ready');
     process.once('message', async state => { try {
       await ledger.reserve(state, async () => true, () => false);
     } finally { ledger.close(); process.disconnect(); } });`;
-  const processes = Array.from({ length: 8 }, () => {
-    const child = spawn(
-      process.execPath,
-      ['--experimental-strip-types', '--input-type=module', '-e', code, home],
-      {
-        stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
-      },
-    );
-    let error = '';
-    child.stderr.on('data', (chunk) => (error += chunk));
-    return {
-      child,
-      ready: once(child, 'message'),
-      done: once(child, 'close'),
-      error: () => error,
-      state: start(),
-    };
-  });
-  try {
-    await Promise.all(processes.map((p) => p.ready));
-    for (const p of processes) p.child.send(p.state);
-    await Promise.all(
-      processes.map(async (p) => assert.deepEqual(await p.done, [0, null], p.error())),
-    );
-    const found = await ledger.discover('launcher');
-    assert.equal(found.partial, false);
-    assert.deepEqual(
-      new Set(found.runs.map((r) => r.runId)),
-      new Set(processes.map((p) => p.state.runId)),
-    );
-  } finally {
-    for (const { child } of processes) child.kill();
-  }
-}, 15000);
+    const processes = Array.from({ length: 8 }, (_, i) => {
+      const child = spawn(
+        process.execPath,
+        ['--experimental-strip-types', '--input-type=module', '-e', code, home],
+        {
+          stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+        },
+      );
+      let error = '';
+      child.stderr.on('data', (chunk) => (error += chunk));
+      return {
+        child,
+        ready: once(child, 'message'),
+        done: once(child, 'close'),
+        error: () => error,
+        state: start({ resumeRequested: i % 2 === 0 }),
+      };
+    });
+    try {
+      await Promise.all(processes.map((p) => p.ready));
+      for (const p of processes) p.child.send(p.state);
+      await Promise.all(
+        processes.map(async (p) => assert.deepEqual(await p.done, [0, null], p.error())),
+      );
+      const found = await ledger.discover('launcher');
+      assert.equal(found.partial, false);
+      const expected = new Map(processes.map(({ state }) => [state.runId, state.resumeRequested]));
+      if (store === 'pre-column') expected.set(history, null);
+      assert.deepEqual(new Map(found.runs.map((r) => [r.runId, r.resumeRequested])), expected);
+    } finally {
+      for (const { child } of processes) child.kill();
+    }
+  },
+  15000,
+);
 
 test('discovery pages wide launches and descendants in one snapshot, ignores unrelated orphans and deduplicates cycles', async () => {
-  await ledger.initialize();
+  createPreColumnLedger();
   const external = randomUUID(),
     rootId = randomUUID(),
     cycle = randomUUID();
@@ -499,9 +580,9 @@ test('discovery pages wide launches and descendants in one snapshot, ignores unr
     }
     db.exec('COMMIT');
   });
-  const late = start({ launcherSessionId: 'mine', parentRunId: rootId });
+  const late = start({ launcherSessionId: 'mine', parentRunId: rootId, resumeRequested: true });
   const snapshot = ledger.discover('mine');
-  // The first page starts in a microtask. Interleave an independent write at its next I/O yield.
+  // The first page starts in a microtask. Add the column and a row at its next I/O yield.
   const write = new Promise((resolve, reject) =>
     setImmediate(() => reserve(late).then(resolve, reject)),
   );
@@ -509,9 +590,11 @@ test('discovery pages wide launches and descendants in one snapshot, ignores unr
   const expected = [rootId, cycle, ...wide, ...deep];
   assert.equal(found.partial, false, 'an existing parent outside the selection is not a gap');
   assert.equal(found.runs.length, expected.length);
+  assert.ok(found.runs.every((r) => r.resumeRequested === null));
   assert.deepEqual(new Set(found.runs.map((r) => r.runId)), new Set(expected));
   sql((db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(external));
   const next = await ledger.discover('mine');
   assert.equal(next.partial, true, 'a selected root now has a dangling parent');
   assert.equal(next.runs.length, expected.length + 1);
+  assert.equal(next.runs.find((r) => r.runId === late.runId).resumeRequested, true);
 });
