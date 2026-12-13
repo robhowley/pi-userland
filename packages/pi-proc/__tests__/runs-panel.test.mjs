@@ -412,7 +412,8 @@ const finishedRows = (count) =>
     ...root,
     runId: i.toString(16).padStart(8, '0') + root.runId.slice(8),
   }));
-const visibleRuns = (view) => [...view.matchAll(/✓ +Director +([0-9a-f]{8})/g)].map(([, id]) => id);
+const visibleRuns = (view) =>
+  [...view.matchAll(/[✓◷] +Director +([0-9a-f]{8})/g)].map(([, id]) => id);
 const shortIds = (rows) => rows.map((row) => row.runId.slice(0, 8));
 
 test('ps keeps running rows and their ancestors, refreshes them, and leaves history to ls', async () => {
@@ -498,7 +499,7 @@ test.each([false, true])('ps ignores hidden history (partial: %s)', async (parti
   await open;
 });
 
-test.each(['ls', 'ps'])('/proc %s reserves 16 list rows', async (command) => {
+test.each(['ls', 'ps'])('/proc %s keeps the 16-row floor', async (command) => {
   const empty =
     command === 'ps' ? /No verified running runs/ : /No tracked launches for this conversation/;
   for (const count of [0, 1, 15, 16, 17]) {
@@ -511,24 +512,26 @@ test.each(['ls', 'ps'])('/proc %s reserves 16 list rows', async (command) => {
     const open = h.open(command);
     await tick();
     const { panel } = h.host;
-    const ids = (view) => view.match(/\b[0-9a-f]{8}\b/g) ?? [];
     for (const height of [24, 60]) {
       ui.terminal.rows = height;
       const view = h.view();
       const listStart = count ? 4 : 3;
-      const list = view.split('\n').slice(listStart, listStart + 16);
-      assert.equal(list.length, 16);
-      assert.deepEqual(ids(list.join('\n')), shortIds(rows.slice(0, 16)));
+      const listLength = height === 24 ? 16 : Math.max(16, count);
+      const lines = view.split('\n');
+      const list = lines.slice(listStart, listStart + listLength);
+      const chrome = count ? (height === 24 ? 6 : 8) : 5;
+      assert.equal(lines.length, listLength + chrome);
+      assert.deepEqual(visibleRuns(view), shortIds(rows.slice(0, listLength)));
       if (!count) assert.match(list[0], empty);
       for (const blank of list.slice(Math.max(1, count))) assert.match(blank, /^│ +│$/);
       panel.handleInput('\x1b[6~'); // PageDown
-      if (count <= 16) {
+      if (count <= listLength) {
         assert.doesNotMatch(view, /scroll/);
         assert.equal(h.view(), view);
       } else {
         assert.match(view, /1–16 of 17 +│$/m);
         const last = h.view();
-        assert.deepEqual(ids(last), shortIds(rows.slice(1)));
+        assert.deepEqual(visibleRuns(last), shortIds(rows.slice(1)));
         assert.match(last, /2–17 of 17 +│$/m);
         panel.handleInput('\x1b[5~'); // PageUp
       }
@@ -614,13 +617,13 @@ test.each([
     panel.handleInput('\x1b[5~'); // PageUp uses the same run budget from the clamped offset.
     checkPage(4, 19);
     ui.terminal.rows = 80;
-    checkPage(4, 19);
-    panel.handleInput('\x1b[5~');
-    checkPage(1, 16);
+    const expanded = h.view();
+    assert.deepEqual(visibleRuns(expanded), shortIds(rows));
+    assert.doesNotMatch(expanded, runRange);
     if (partial) {
       const cramped = h.view(12);
       assert.match(cramped, /^Pi process …\nCurrent ses…\nPartial\nresults\n 35 finished\n/);
-      assert.match(cramped, /Esc · ↑↓$/);
+      assert.match(cramped, /Esc close$/);
       assert.doesNotMatch(cramped, runRange);
 
       ui.terminal.rows = 5;
@@ -638,6 +641,47 @@ test.each([
     await open;
   },
 );
+
+test.each([
+  ['ls', false, 28],
+  ['ps', true, 27],
+])('/proc %s grows and pages by visible runs', async (command, partial, capacity) => {
+  const rows = finishedRows(65).map((row) => ({
+    ...row,
+    status: command === 'ps' ? 'running' : 'finished',
+  }));
+  const h = harness(vi.fn().mockResolvedValue({ rows, partial }));
+  const { ui } = h.host;
+  ui.terminal.rows = 61;
+  const open = h.open(command);
+  await tick();
+  const { panel, options } = h.host;
+  assert.equal(options.width, 78);
+  assert.doesNotMatch(h.view(48), /prompt  stdout  stderr/);
+  assert.match(h.view(49), /prompt  stdout  stderr/);
+
+  const checkPage = (from, to, height = 36) => {
+    const view = h.view();
+    assert.equal(view.split('\n').length, height);
+    assert.deepEqual(visibleRuns(view), shortIds(rows.slice(from - 1, to)));
+    assert.match(view, new RegExp(`${from}–${to} of ${rows.length} +│$`, 'm'));
+  };
+  checkPage(1, capacity);
+  panel.handleInput('\x1b[6~'); // PageDown
+  checkPage(capacity + 1, 2 * capacity);
+  panel.handleInput('\x1b[6~');
+  checkPage(rows.length - capacity + 1, rows.length);
+  panel.handleInput('\x1b[5~'); // PageUp from the clamped last page.
+  const first = rows.length - 2 * capacity + 1;
+  checkPage(first, rows.length - capacity);
+
+  ui.terminal.rows = partial ? 25 : 24;
+  checkPage(first, first + 15, ui.terminal.rows - 2);
+  panel.handleInput('\x1b[5~');
+  checkPage(1, 16, ui.terminal.rows - 2);
+  panel.handleInput('\x1b');
+  await open;
+});
 
 test('a tall, skinny viewport can page wrapped counts without spending the run budget on them', async () => {
   const statuses = ['running', 'failed', 'finished', 'unknown'];
