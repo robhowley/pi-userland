@@ -1466,6 +1466,17 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.method === 'HEAD' && url.pathname === '/api/events') {
+    const owner = attachments.get(url.searchParams.get('channel'));
+    const selected = owner?.id === url.searchParams.get('attachmentId') && owner?.stream?.writable;
+    res.writeHead(selected ? 200 : 409, {
+      'Cache-Control': 'no-store',
+      ...(selected ? { 'X-Mirc-Stream': 'selected' } : {}),
+    });
+    res.end();
+    return;
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/events') {
     const ch = url.searchParams.get('channel');
     const isPiStream = url.searchParams.has('attachmentId');
