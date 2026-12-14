@@ -17,6 +17,8 @@ pi install npm:@robhowley/pi-mirc
 | `/mirc detach`     | Disconnect this session without stopping the shared board. `/mirc off` does the same. |
 | `/mirc help`       | Show command usage.                                                                   |
 
+Only one terminal session can attach to a channel at a time. If the name is taken, choose another or reuse it after the current session detaches or the board closes the channel with `/kill`.
+
 Open the URL shown by Pi. Use `http://127.0.0.1:8787` from the host by default. On the board, `/new work [prompt]` opens `#work` and starts its own Pi RPC worker in the board's working directory. The channel comes online only after Pi answers its startup check. If the worker fails to start, read its channel log, fix the executable or environment, then resend any undelivered prompt. An online worker still needs a configured model and credentials to answer prompts.
 
 Use `/stop` to abort a turn, `/kill` to close a channel, `/topic <text>` to set its topic, and `/theme list` to see the ten skins. Logs and worker sessions stay on the board host; `/kill` does not delete their files.
