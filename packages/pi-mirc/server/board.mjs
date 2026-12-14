@@ -17,6 +17,7 @@ const WORKER_CLI = process.env.PI_BOARD_PI;
 const HOST_CLI = process.env.PI_BOARD_HOST_CLI;
 const WORKER_START_TIMEOUT = 10_000;
 const HANDSHAKE_ID = 'mirc-ready';
+const ATTACH_STREAM_TIMEOUT = 3000;
 
 fs.mkdirSync(CHANNELS_DIR, { recursive: true });
 
@@ -152,11 +153,12 @@ function setChannelStatus(ch, statusText, busy = false, turnStart = null) {
   });
 }
 
-function detachChannel(ch, owner) {
+function detachChannel(ch, owner, text = `Terminal session detached from #${ch}`) {
   if (attachments.get(ch) !== owner) return;
   attachments.delete(ch);
+  clearTimeout(owner.pendingTimeout);
   owner.stream?.end();
-  appendMessage(ch, { kind: 'system', text: `Terminal session detached from #${ch}` });
+  appendMessage(ch, { kind: 'system', text });
   setChannelStatus(ch, 'detached', false);
 }
 
@@ -318,8 +320,16 @@ function sendPromptToChannel(ch, text, author = 'rob') {
   }
 
   if (info.type === 'attached') {
+    const stream = attachments.get(ch)?.stream;
+    if (!stream?.writable) {
+      appendMessage(ch, {
+        kind: 'system',
+        text: `Prompt not sent: no terminal is connected to #${ch}. Attach with /mirc #${ch}, then resend.`,
+      });
+      return;
+    }
     const entry = appendMessage(ch, { kind: 'chat', author, text });
-    attachments.get(ch)?.stream?.write(eventFrame('message', entry));
+    stream.write(eventFrame('message', entry));
     return;
   }
 
@@ -420,13 +430,15 @@ function handleCommand(ch, rawText, author = 'rob') {
         author: 'system',
         text: `Sent abort signal to pi-${ch}`,
       });
-    } else {
+    } else if (meta.channels[ch]?.type === 'attached') {
       const stream = attachments.get(ch)?.stream;
-      if (stream) {
+      if (stream?.writable) {
         stream.write(eventFrame('control', { channel: ch, action: 'abort' }));
+        appendMessage(ch, { kind: 'system', text: `Sent abort signal to attached session #${ch}` });
+      } else {
         appendMessage(ch, {
           kind: 'system',
-          text: `Sent abort signal to attached session #${ch}`,
+          text: `Nothing to stop: no terminal is connected to #${ch}.`,
         });
       }
     }
@@ -443,6 +455,7 @@ function handleCommand(ch, rawText, author = 'rob') {
     }
     const owner = attachments.get(target);
     attachments.delete(target);
+    clearTimeout(owner?.pendingTimeout);
     owner?.stream?.end(eventFrame('control', { channel: target, action: 'close' }));
     delete meta.channels[target];
     saveMeta(meta);
@@ -462,7 +475,7 @@ function handleCommand(ch, rawText, author = 'rob') {
 function isOnline(channel) {
   return (
     channel?.type === 'lobby' ||
-    (channel?.type === 'attached' && Boolean(attachments.get(channel.name)?.stream)) ||
+    (channel?.type === 'attached' && attachments.get(channel.name)?.stream?.writable === true) ||
     (channel?.type === 'rpc' && rpcWorkers.get(channel.name)?.ready === true)
   );
 }
@@ -1463,6 +1476,8 @@ const server = http.createServer(async (req, res) => {
         res.end('Attachment is no longer current or already has an event stream');
         return;
       }
+      clearTimeout(owner.pendingTimeout);
+      owner.pendingTimeout = null;
       owner.stream = res;
       res.once('close', () => detachChannel(ch, owner));
     } else {
@@ -1475,7 +1490,10 @@ const server = http.createServer(async (req, res) => {
       Connection: 'keep-alive',
     });
     res.write(': connected\n\n');
-    if (isPiStream) broadcast('channels', getChannelList());
+    if (isPiStream) {
+      broadcast('channels', getChannelList());
+      appendMessage(ch, { kind: 'system', text: `Terminal session attached to #${ch}` });
+    }
     return;
   }
 
@@ -1523,14 +1541,14 @@ const server = http.createServer(async (req, res) => {
       busy: false,
     };
     const attachmentId = randomUUID();
-    attachments.set(ch, { id: attachmentId, stream: null });
+    const owner = { id: attachmentId, stream: null, pendingTimeout: null };
+    attachments.set(ch, owner);
+    owner.pendingTimeout = setTimeout(() => {
+      if (!owner.stream)
+        detachChannel(ch, owner, `Terminal attachment to #${ch} expired before connecting.`);
+    }, ATTACH_STREAM_TIMEOUT);
     saveMeta(meta);
     broadcast('channels', getChannelList());
-    appendMessage(ch, {
-      kind: 'system',
-      author: 'system',
-      text: `Terminal session attached to #${ch}`,
-    });
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({ ok: true, channel: ch, attachmentId, lanUrl: `http://${LAN_IP}:${PORT}` }),
