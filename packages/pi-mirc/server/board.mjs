@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { performance } from 'node:perf_hooks';
 import {
   CONTROL_PROTOCOL,
   isCount,
@@ -271,9 +272,14 @@ function ensureRpcWorker(ch) {
   if (rpcWorkers.has(ch)) return rpcWorkers.get(ch);
 
   const cwd = info.cwd && fs.existsSync(info.cwd) ? info.cwd : process.cwd();
-  const executable = WORKER_CLI || (HOST_CLI ? process.execPath : 'pi');
-  const args = !WORKER_CLI && HOST_CLI ? [HOST_CLI] : [];
-  const rpcArgs = [...args, '--mode', 'rpc', '--session', channelSessionPath(ch)];
+  const hostEntry = !WORKER_CLI && HOST_CLI;
+  const executable = WORKER_CLI || (hostEntry ? process.execPath : 'pi');
+  const sessionFile = channelSessionPath(ch);
+  const existingSession = fs.existsSync(sessionFile);
+  const rpcArgs = [...(hostEntry ? [hostEntry] : []), '--mode', 'rpc', '--session', sessionFile];
+  const started = performance.now();
+  const elapsed = () => Math.round(performance.now() - started);
+  const stages = {};
   const proc = ownChild(spawn(executable, rpcArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'] }));
   const lifetime = new AbortController();
   const worker = {
@@ -290,6 +296,7 @@ function ensureRpcWorker(ch) {
     slashLookup: 0,
     ready: false,
     pending: [],
+    sendPrompt,
     prompting: 0,
     textAccum: '',
     turnStart: null,
@@ -300,46 +307,92 @@ function ensureRpcWorker(ch) {
   setChannelStatus(ch, 'starting...', false);
 
   let stderr = '';
+  let writeError;
   let buffer = '';
-  worker.startupDeadline = setTimeout(
-    () => stopWorker('no get_state response within 10 seconds'),
-    WORKER_START_TIMEOUT,
-  );
+  worker.startupDeadline = setTimeout(() => {
+    const output =
+      stages['first stdout'] === undefined
+        ? 'no stdout observed'
+        : 'stdout observed, but no matching get_state reply';
+    stopWorker(`timed out after ${WORKER_START_TIMEOUT / 1000} seconds: ${output}`);
+  }, WORKER_START_TIMEOUT);
 
-  function stopWorker(reason) {
+  function stopWorker(reason, { help = '', promptWriteFailed = false } = {}) {
     if (!releaseWorker(ch, worker)) return;
-    // No prompt has run while starting; do not leave a failed worker alive for the retry.
-    proc.kill(worker.ready ? 'SIGTERM' : 'SIGKILL');
+    // Do not leave a failed startup or an unusable pipe alive for the retry.
+    proc.kill(worker.ready && !promptWriteFailed ? 'SIGTERM' : 'SIGKILL');
     if (worker.ready) {
       setChannelStatus(ch, 'offline', false);
+      const recovery = promptWriteFailed
+        ? 'Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.'
+        : 'Send a message to restart it.';
       appendMessage(ch, {
         kind: 'system',
-        text: `pi-${ch} disconnected (${reason}). Send a message to restart it.`,
+        text: `pi-${ch} disconnected (${reason}). ${recovery}`,
       });
     } else {
       setChannelStatus(ch, 'startup failed', false);
-      const diagnostic = stderr.trim() ? `: ${stderr.trim()}` : '';
-      const unsent = worker.pending.length ? ' Queued messages were not sent.' : '';
-      const command = args[0] || executable;
+      const route = WORKER_CLI ? 'override' : hostEntry ? 'host Node + entry' : 'PATH fallback';
+      const entry = hostEntry ? `, host entry ${JSON.stringify(hostEntry)}` : '';
+      const diagnostic = [
+        `${route}: executable ${JSON.stringify(executable)}${entry}`,
+        `session file ${existingSession ? 'existed' : 'absent'} at launch`,
+        `stderr ${stderr.length ? 'present' : 'absent'}`,
+        ...Object.entries(stages).map(([stage, ms]) => `${stage} +${ms}ms`),
+        `failure +${elapsed()}ms`,
+      ];
+      if (writeError) diagnostic.push(`get_state write failed (${writeError})`);
+      const unsent = worker.pending.length;
+      const retry = `Use /new ${ch} without a prompt to check startup.`;
+      const resend = unsent
+        ? ` ${unsent} queued ${unsent === 1 ? 'prompt was' : 'prompts were'} not sent. Resend ${unsent === 1 ? 'it' : 'them'} explicitly if still needed.`
+        : '';
       appendMessage(ch, {
         kind: 'system',
-        text: `pi-${ch} failed to start (${command}; ${reason})${diagnostic}.${unsent} Check PI_MIRC_PI or PATH, then send a message to retry.`,
+        text: `pi-${ch} failed to start: ${reason}. (${diagnostic.join('; ')}) ${help}${retry}${resend}`,
       });
     }
   }
 
-  proc.on('error', (err) => stopWorker(err.message));
-  proc.stdin.on('error', (err) => {
-    // For a closed pipe, let close report the exit code and final stderr.
-    if (err.code !== 'EPIPE') stopWorker(err.message);
+  proc.on('error', (err) => {
+    if (worker.ready) return stopWorker(err.message);
+    let help = '';
+    if (['ENOENT', 'EACCES', 'ENOTDIR', 'ENOEXEC'].includes(err.code)) {
+      help = WORKER_CLI
+        ? 'Check that PI_MIRC_PI points to an executable. '
+        : hostEntry
+          ? 'Check the host Node executable. '
+          : "Check that pi is executable on the board's PATH. ";
+    }
+    stopWorker(`could not spawn worker (${err.code || 'unknown error code'})`, { help });
   });
-  proc.on('close', (code, signal) => stopWorker(signal || `exit ${code}`));
+  proc.stdin.on('error', (err) => {
+    if (!worker.ready) writeError = err.code || 'unknown error code';
+    // Normal prompt write callbacks handle their errors before this event.
+    // Otherwise let close report a broken pipe's exit status.
+    if (err.code !== 'EPIPE') {
+      stopWorker(worker.ready ? err.message : 'could not write to worker stdin');
+    }
+  });
+  proc.once('exit', () => {
+    if (!worker.ready) stages.exit = elapsed();
+  });
+  proc.on('close', (code, signal) => {
+    if (rpcWorkers.get(ch) !== worker) return;
+    if (worker.ready) return stopWorker(signal || `exit ${code}`);
+    const status = signal ? `signal ${signal}` : `exit ${code}`;
+    const help =
+      code === 1 && hostEntry && !fs.existsSync(path.resolve(cwd, hostEntry))
+        ? 'Check the host Pi entry path or restart the board from Pi. '
+        : '';
+    stopWorker(`worker exited before RPC ready (${status})`, { help });
+  });
   proc.stderr.setEncoding('utf8').on('data', (chunk) => {
-    // Keep startup diagnostics. Runtime stderr cannot be attributed to a
-    // request and may contain details from a private browser control.
+    // Preserve the startup stderr notice on success; a failure only reports presence.
     if (!worker.ready) stderr = (stderr + chunk).slice(-2000);
   });
   proc.stdout.setEncoding('utf8').on('data', (chunk) => {
+    if (!worker.ready) stages['first stdout'] ??= elapsed();
     buffer += chunk;
     let newline;
     while (rpcWorkers.get(ch) === worker && (newline = buffer.indexOf('\n')) !== -1) {
@@ -359,8 +412,11 @@ function ensureRpcWorker(ch) {
         event.id === HANDSHAKE_ID &&
         event.command === 'get_state'
       ) {
+        stages['matching get_state reply'] = elapsed();
         if (event.success !== true || typeof event.data?.sessionId !== 'string') {
-          stopWorker(event.error || 'invalid get_state response');
+          stopWorker(
+            event.success === false ? 'get_state was rejected' : 'malformed get_state reply',
+          );
           continue;
         }
         clearTimeout(worker.startupDeadline);
@@ -382,26 +438,39 @@ function ensureRpcWorker(ch) {
           worker.slashCommands = commands;
           broadcast('channels', getChannelList());
         });
-        for (const message of worker.pending.splice(0)) sendRpcPrompt(worker, message);
+        for (const message of worker.pending.splice(0)) worker.sendPrompt(message);
       }
     }
   });
   proc.once('spawn', () => {
-    proc.stdin.write(JSON.stringify({ type: 'get_state', id: HANDSHAKE_ID }) + '\n');
+    stages.spawn = elapsed();
+    stages['get_state write attempted'] = elapsed();
+    proc.stdin.write(JSON.stringify({ type: 'get_state', id: HANDSHAKE_ID }) + '\n', (err) => {
+      if (worker.ready) return;
+      if (err) writeError ??= err.code || 'unknown error code';
+      else stages['get_state write completed locally'] = elapsed();
+    });
   });
   return worker;
-}
 
-function sendRpcPrompt(worker, message) {
-  worker.prompting++;
-  worker.proc.stdin.write(
-    JSON.stringify({
-      type: 'prompt',
-      id: `mirc-send-${randomUUID()}`,
-      message,
-      streamingBehavior: 'steer',
-    }) + '\n',
-  );
+  function sendPrompt(message) {
+    worker.prompting++;
+    proc.stdin.write(
+      JSON.stringify({
+        type: 'prompt',
+        id: `mirc-send-${randomUUID()}`,
+        message,
+        streamingBehavior: 'steer',
+      }) + '\n',
+      (err) => {
+        if (err) {
+          stopWorker(`prompt write failed: ${err.code || 'unknown error code'}`, {
+            promptWriteFailed: true,
+          });
+        }
+      },
+    );
+  }
 }
 
 function handleRpcEvent(ch, worker, ev) {
@@ -513,7 +582,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
   if (info.type === 'rpc') {
     const worker = ensureRpcWorker(ch);
     appendMessage(ch, { kind: 'chat', author, text });
-    if (worker.ready) sendRpcPrompt(worker, text);
+    if (worker.ready) worker.sendPrompt(text);
     else worker.pending.push(text);
   }
 }
