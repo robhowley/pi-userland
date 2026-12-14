@@ -7,9 +7,11 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   CONTROL_PROTOCOL,
+  isCount,
   isPlainPrompt,
   parseAttachedResult,
   parseControl,
+  sessionReadout,
   THINKING_LEVELS,
 } from './control-protocol.mjs';
 import {
@@ -18,9 +20,11 @@ import {
   disconnectControls,
   discoverWorkerCommands,
   probeWorkerRpcSupport,
+  readWorkerState,
   runWorkerControl,
   runWorkerSlash,
   waitForReply,
+  workerReadout,
 } from './worker-controls.mjs';
 
 const PORT = Number(process.env.PI_MIRC_PORT || 8787);
@@ -225,6 +229,18 @@ function setChannelStatus(ch, statusText, busy = false, turnStart = null) {
   });
 }
 
+function updateReadout(target, next) {
+  const prior = target.readout;
+  if (
+    prior?.provider === next?.provider &&
+    prior?.modelId === next?.modelId &&
+    prior?.level === next?.level
+  )
+    return;
+  target.readout = next;
+  broadcast('channels', getChannelList());
+}
+
 function releaseAttachment(ch, owner, finalFrame) {
   if (attachments.get(ch) !== owner) return false;
   attachments.delete(ch);
@@ -265,6 +281,11 @@ function ensureRpcWorker(ch) {
     lifetime,
     verifiedRpc: probeWorkerRpcSupport(executable, rpcArgs, cwd, lifetime.signal),
     sessionSettings: false,
+    readout: null,
+    readoutRequest: 0,
+    updateReadout: (next) => {
+      if (rpcWorkers.get(ch) === worker) updateReadout(worker, next);
+    },
     slashCommands: new Map(),
     slashLookup: 0,
     ready: false,
@@ -344,6 +365,7 @@ function ensureRpcWorker(ch) {
         }
         clearTimeout(worker.startupDeadline);
         worker.ready = true;
+        worker.readout = workerReadout(event.data);
         setChannelStatus(ch, 'idle', false);
         appendMessage(ch, {
           kind: 'system',
@@ -386,6 +408,15 @@ function handleRpcEvent(ch, worker, ev) {
   const normalPromptReply =
     ev.command === 'prompt' && typeof ev.id === 'string' && ev.id.startsWith('mirc-send-');
   if (ev.type === 'response' && typeof ev.id === 'string') {
+    if (
+      ev.success === true &&
+      ev.command === 'prompt' &&
+      ev.data?.disposition === 'handled' &&
+      (normalPromptReply || worker.replies.get(ev.id)?.expected === 'prompt')
+    ) {
+      // An extension command or input hook can change models without starting a turn.
+      void readWorkerState(worker);
+    }
     // Consume even late/mismatched replies; never use the legacy error broadcast.
     if (ev.id.startsWith('mirc-control-')) {
       acceptWorkerReply(worker, ev);
@@ -428,8 +459,13 @@ function handleRpcEvent(ch, worker, ev) {
       appendMessage(ch, { kind: 'chat', author: `pi-${ch}`, text: finalText });
     }
     worker.textAccum = '';
+  } else if (ev.type === 'thinking_level_changed') {
+    // A model switch may also change thinking; read the pair, not a lone level.
+    void readWorkerState(worker);
   } else if (ev.type === 'agent_settled') {
     setChannelStatus(ch, 'idle', false);
+    // There is no RPC model-change event for switches that leave thinking alone.
+    void readWorkerState(worker);
   }
 }
 
@@ -703,6 +739,7 @@ function channelConnection(channel) {
     controlView: online ? (target?.view ?? null) : null,
     controls: online && (channel?.type === 'rpc' || target?.controls === CONTROL_PROTOCOL),
     sessionSettings: online && target?.sessionSettings === true,
+    readout: online ? (target?.readout ?? null) : null,
   };
 }
 
@@ -1364,13 +1401,28 @@ function renderHtml() {
 
     .quick-pills {
       display: flex;
+      flex-wrap: wrap;
+      align-items: center;
       gap: 6px;
       padding: 6px 10px 0 10px;
       background: var(--panel);
-      overflow-x: auto;
       flex-shrink: 0;
     }
-    [data-theme="erc"] .quick-pills { display: none; }
+    .quick-pills .pill { white-space: nowrap; }
+    .session-readout {
+      margin-inline-start: auto;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      text-align: right;
+      font: 12px var(--font-mono);
+      color: var(--text);
+    }
+    @media (min-width: 581px) {
+      .session-readout { flex: 1; min-width: 0; }
+    }
+    [data-theme="erc"] .quick-pills { background: var(--bg); }
+    [data-theme="erc"] .quick-pills .pill,
+    [data-theme="erc"] .quick-pills:has(.session-readout[hidden]) { display: none; }
 
     .pill {
       font-family: var(--font-mono);
@@ -1598,6 +1650,7 @@ function renderHtml() {
     <button class="pill" type="button" onclick="promptTopic()">/topic</button>
     <button class="pill" type="button" onclick="promptTheme()">/theme</button>
     <button class="pill" type="button" onclick="sendRaw('/kill')">/kill</button>
+    <span class="session-readout" id="sessionReadout" hidden></span>
   </div>
   <form class="composer" onsubmit="handleSubmit(event)">
     <span class="erc-prompt">ERC&gt;</span>
@@ -1737,6 +1790,11 @@ function renderHtml() {
       resetControls();
     }
     const hasSession = channel?.type === 'rpc' || channel?.type === 'attached';
+    const readout = hasSession && view && channel.readout;
+    const indicator = el('sessionReadout');
+    indicator.textContent = readout
+      ? \`(\${readout.provider}) [\${readout.modelId}] • [\${readout.level}]\` : '';
+    indicator.hidden = !readout;
     const available = !!view && channel?.controls === true;
     el('sessionToggle').hidden = !hasSession;
     el('delivery').hidden = !available || !channel?.busy;
@@ -2358,6 +2416,8 @@ async function handleRequest(req, res) {
       view: randomUUID(),
       controls: body.controls === CONTROL_PROTOCOL ? CONTROL_PROTOCOL : undefined,
       sessionSettings: body.controls === CONTROL_PROTOCOL && body.sessionSettings === true,
+      readout: null,
+      readoutRevision: 0,
       replies: new Map(),
     };
     attachments.set(ch, owner);
@@ -2391,6 +2451,15 @@ async function handleRequest(req, res) {
           });
         }
       } else {
+        if (
+          owner.stream?.writable &&
+          isCount(body.readoutRevision) &&
+          body.readoutRevision > owner.readoutRevision
+        ) {
+          owner.readoutRevision = body.readoutRevision;
+          const { provider, modelId, level } = body.readout ?? {};
+          updateReadout(owner, sessionReadout(provider, modelId, level));
+        }
         if (body.status !== undefined) setChannelStatus(ch, body.status, Boolean(body.busy));
         if (body.message) {
           appendMessage(ch, {

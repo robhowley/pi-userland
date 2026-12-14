@@ -11,6 +11,7 @@ export const THINKING_LEVELS = /** @type {const} */ ([
 ]);
 
 /** @typedef {(typeof THINKING_LEVELS)[number]} ThinkingLevel */
+/** @typedef {{provider: string, modelId: string, level: ThinkingLevel}} SessionReadout */
 /** @typedef {{action: 'steer' | 'followUp', text: string} | {action: 'clearQueue' | 'status' | 'compact'} | {action: 'rename', name: string} | {action: 'thinking', level: ThinkingLevel} | {action: 'model', provider: string, modelId: string}} Control */
 /** @typedef {'busy' | 'idle' | 'unsupported' | 'unverified' | 'failed' | 'timeout' | 'disconnected'} ControlError */
 /** @typedef {{ok: false, error: ControlError}} Failure */
@@ -50,6 +51,25 @@ export function isPlainPrompt(text) {
   return trimmed !== '' && !/^[/!]/.test(trimmed) && !trimmed.includes('!{');
 }
 
+/** @param {unknown} provider @param {unknown} modelId */
+function modelIdentity(provider, modelId) {
+  if (
+    typeof provider === 'string' &&
+    /^[\w.-]{1,64}$/.test(provider) &&
+    typeof modelId === 'string' &&
+    modelId.length <= 192 &&
+    /^[\w.-]+(?:[/:][\w.-]+)*$/.test(modelId)
+  ) {
+    return { provider, modelId };
+  }
+}
+
+/** @param {unknown} provider @param {unknown} modelId @param {unknown} level @returns {SessionReadout | null} */
+export function sessionReadout(provider, modelId, level) {
+  const model = modelIdentity(provider, modelId);
+  return model && isThinkingLevel(level) ? { ...model, level } : null;
+}
+
 /** @param {unknown} input @returns {Control | undefined} */
 export function parseControl(input) {
   if (!isRecord(input)) return;
@@ -75,16 +95,8 @@ export function parseControl(input) {
       if (isThinkingLevel(input['level'])) return { action: 'thinking', level: input['level'] };
       return;
     case 'model': {
-      const { provider, modelId } = input;
-      if (
-        typeof provider === 'string' &&
-        /^[\w.-]{1,64}$/.test(provider) &&
-        typeof modelId === 'string' &&
-        /^[\w.-]+(?:[/:][\w.-]+)*$/.test(modelId) &&
-        modelId.length <= 192
-      ) {
-        return { action: 'model', provider, modelId };
-      }
+      const model = modelIdentity(input['provider'], input['modelId']);
+      if (model) return { action: 'model', ...model };
     }
   }
 }
