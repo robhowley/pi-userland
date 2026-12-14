@@ -1427,6 +1427,8 @@ export default function piProc(pi: ExtensionAPI) {
     currentSessionId = session.id;
     statusUi = ctx.hasUI ? ctx.ui : undefined;
     updateStatus();
+    // Pi reports session hook errors without stopping the rest of startup.
+    await ledger.upgradeExisting();
   });
   pi.on('session_shutdown', async (_event, ctx) => {
     session = undefined;

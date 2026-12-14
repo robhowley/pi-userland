@@ -236,7 +236,7 @@ export class RunLedger {
           if (version === 0) db.exec(schema);
           else if (version !== 1) throw new Error(`Unsupported pi-proc ledger version: ${version}`);
         });
-      } else if (bootstrap && readOnly) {
+      } else if (bootstrap) {
         throw new BootstrapPending(
           `pi-proc ledger initialization is not complete: ${this.path}. Retry after initialization`,
         );
@@ -270,6 +270,13 @@ export class RunLedger {
     else this.writer = this.open('write');
     if (!this.writer) throw new Error(`Missing pi-proc ledger: ${this.path}`);
     return this.writer;
+  }
+
+  async upgradeExisting(): Promise<void> {
+    await retryLedger(() => {
+      if (this.writer) this.checkFile();
+      else this.open('write')?.close();
+    });
   }
 
   async initialize(signal?: AbortSignal): Promise<void> {

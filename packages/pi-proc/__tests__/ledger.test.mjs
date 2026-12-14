@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
@@ -15,9 +15,13 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { findPackageJSON } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { afterEach, beforeEach, test } from 'vitest';
 import { RunLedger } from '../extensions/proc/ledger.ts';
 
@@ -29,8 +33,8 @@ function client() {
   return value;
 }
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'pi-proc-ledger-'));
-  home = join(root, 'store #%?'); // Exercise SQLite URI escaping.
+  root = mkdtempSync(join(tmpdir(), 'pi-proc-ledger #%?-')); // Exercise SQLite URI escaping.
+  home = join(root, 'ledger');
   path = join(home, 'ledger.sqlite');
   ledger = client();
 });
@@ -103,6 +107,89 @@ const legacyInsert = `INSERT INTO runs
   (run_id, launcher_session_id, session_id, cwd, mode, status, started_at, owns_session)
   VALUES (?, 'launcher', ?, '/project', 'sync', 'completed', '2026-12-10', 0)`;
 
+function startPi() {
+  const cli = join(
+    dirname(findPackageJSON('@earendil-works/pi-coding-agent', import.meta.url)),
+    'dist/cli.js',
+  );
+  const extension = fileURLToPath(new URL('../extensions/proc/index.ts', import.meta.url));
+  const run = promisify(execFile)(
+    process.execPath,
+    [cli, '-p', '-ne', '-e', extension, '--no-session', '--offline', '--model', 'openai/gpt-4o'],
+    {
+      cwd: root,
+      timeout: 10000,
+      env: {
+        PATH: '/usr/bin:/bin',
+        HOME: root,
+        TMPDIR: root,
+        JITI_FS_CACHE: '0',
+        PI_CODING_AGENT_DIR: join(root, 'profile'),
+        PI_PROC_HOME: root,
+        PI_TELEMETRY: '0',
+        OPENAI_API_KEY: 'fixture-only',
+      },
+    },
+  );
+  run.child.stdin.end();
+  return run;
+}
+
+test('Pi session startup upgrades an existing ledger without launching a run or creating a fresh store', async () => {
+  assert.doesNotMatch((await startPi()).stderr, /Extension error/);
+  assert.equal(existsSync(home), false);
+
+  createPreColumnLedger();
+  sql((db) => db.prepare(legacyInsert).run(randomUUID(), 'history'));
+  const history = sql((db) => db.prepare('SELECT * FROM runs').get());
+  for (const { stderr } of await Promise.all([startPi(), startPi()])) {
+    assert.doesNotMatch(stderr, /Extension error/);
+  }
+  sql((db) => {
+    assert.deepEqual(
+      db
+        .prepare('SELECT * FROM runs')
+        .all()
+        .map((row) => ({ ...row })),
+      [{ ...history, resume_requested: null }],
+    );
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1);
+  });
+  assert.deepEqual(readdirSync(join(home, 'runs')), []);
+}, 15000);
+
+test('Pi reports invalid ledger storage without failing session startup', async () => {
+  createPreColumnLedger();
+  sql((db) => db.exec('PRAGMA user_version = 99'));
+  const { stderr } = await startPi();
+  assert.match(
+    stderr,
+    /Extension error .*: Uninitialized or unsupported pi-proc ledger version: 99/,
+  );
+  sql((db) => {
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 99);
+    assert.equal(
+      db.prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'resume_requested'").get(),
+      undefined,
+    );
+  });
+}, 15000);
+
+test('startup upgrade retries a busy writer, reports exhaustion, and needs no writer lock after upgrade', async () => {
+  createPreColumnLedger();
+  const blocker = new DatabaseSync(path);
+  try {
+    blocker.exec('BEGIN IMMEDIATE');
+    await assert.rejects(ledger.upgradeExisting(), /pi-proc ledger is busy/);
+    await Promise.all([ledger.upgradeExisting(), nextTurn().then(() => blocker.exec('ROLLBACK'))]);
+    assert.equal(blocker.prepare('SELECT resume_requested FROM runs').all().length, 0);
+    blocker.exec('BEGIN IMMEDIATE');
+    await ledger.upgradeExisting();
+  } finally {
+    blocker.close();
+  }
+});
+
 test('pre-column reads do not write; old prepared reads and inserts survive the first new write', async () => {
   createPreColumnLedger();
   const old = new DatabaseSync(path);
@@ -162,16 +249,17 @@ test('reads do not initialize storage; bootstrap publishes a private versioned W
   assert.deepEqual(readdirSync(join(home, 'runs')), []);
 });
 
-test('discovery waits for schema publication when the writer has only created the ledger file', async () => {
+test('startup upgrade and discovery wait for a first writer to publish the schema', async () => {
   mkdirSync(home, { mode: 0o700 });
   writeFileSync(path, '', { mode: 0o600 });
   const reader = client();
   assert.throws(() => reader.read(randomUUID()), /initialization is not complete/);
   const discovery = reader.discover('launcher');
+  const startup = client().upgradeExisting();
   assert.deepEqual(readdirSync(home), ['ledger.sqlite']);
   assert.equal(statSync(path).size, 0);
-  const row = await reserve();
-  assert.deepEqual(await discovery, { runs: [row], partial: false });
+  const [found, , row] = await Promise.all([discovery, startup, reserve()]);
+  assert.deepEqual(found, { runs: [row], partial: false });
 });
 
 test('discovery does not keep retrying an empty version-0 ledger indefinitely', async () => {
