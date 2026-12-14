@@ -320,6 +320,10 @@ test('a killed terminal drops buffered prompt and abort frames after a different
       'the killed terminal processes close',
     );
     expect(old.ui.setStatus).toHaveBeenLastCalledWith('mirc', undefined);
+    expect(old.ui.notify).not.toHaveBeenCalledWith(
+      expect.stringContaining('could not verify'),
+      'warning',
+    );
     expect.soft(old.sendUserMessage).not.toHaveBeenCalled();
     expect.soft(old.abort).not.toHaveBeenCalled();
 
@@ -338,40 +342,256 @@ test('a killed terminal drops buffered prompt and abort frames after a different
   }
 });
 
-test('a local reattach supersedes a prompt whose board confirmation is in flight', async () => {
+test.each(['selected', 'unverified'])(
+  'a local reattach supersedes a prompt with an in-flight check (%s)',
+  async (result) => {
+    harness = await setup();
+    await harness.startBoard();
+    const terminal = extension();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let confirmation: Response | undefined;
+    const fetch = vi.fn(async (...args: Parameters<typeof harness.fetchBoard>) => {
+      const res = await harness.fetchBoard(...args);
+      if (args[1]?.method === 'HEAD' && !confirmation) {
+        confirmation = res;
+        await held;
+        if (result === 'unverified') throw new TypeError('injected HEAD failure');
+      }
+      return res;
+    });
+    vi.stubGlobal('fetch', fetch);
+    try {
+      await terminal.command('Desk');
+      await send('desk', 'confirmed before local reattach');
+      const res = await waitFor(() => confirmation, 'board confirms the old stream');
+      expect(res.status).toBe(200);
+      await terminal.command('Desk');
+      expect(terminal.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+      release();
+
+      await send('desk', 'for the new local attachment');
+      await waitFor(() => terminal.sendUserMessage.mock.calls.length, 'new local prompt');
+      expect(terminal.sendUserMessage.mock.calls).toEqual([
+        ['for the new local attachment', undefined],
+      ]);
+      expect(terminal.ui.notify).not.toHaveBeenCalledWith(expect.any(String), 'warning');
+      expect(fetch.mock.calls.some(([url]) => String(url).endsWith('/api/bridge'))).toBe(false);
+    } finally {
+      release();
+      await terminal.command('detach');
+    }
+  },
+);
+
+test.each([
+  ['fetch rejection', () => Promise.reject(new TypeError('injected HEAD failure'))],
+  ['HTTP 503', () => Promise.resolve(new Response(null, { status: 503 }))],
+  ['missing selection header', () => Promise.resolve(new Response(null))],
+] as const)('relates delayed check notices (%s) to the exact browser requests', async (_, fail) => {
   harness = await setup();
   await harness.startBoard();
   const terminal = extension();
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => {
-    release = resolve;
+  let checks = 0;
+  const notices: Promise<Response>[] = [];
+  let releasePrompt!: () => void;
+  let releaseAbort!: () => void;
+  const gates = [
+    new Promise<void>((resolve) => {
+      releasePrompt = resolve;
+    }),
+    new Promise<void>((resolve) => {
+      releaseAbort = resolve;
+    }),
+  ];
+  vi.stubGlobal('fetch', (...args: Parameters<typeof harness.fetchBoard>) => {
+    if (args[1]?.method === 'HEAD' && ++checks <= 2) return fail();
+    if (new URL(args[0]).pathname !== '/api/bridge') return harness.fetchBoard(...args);
+    const response = (gates[notices.length] ?? Promise.resolve()).then(() =>
+      harness.fetchBoard(...args),
+    );
+    notices.push(response);
+    return response;
   });
-  let confirmation: Response | undefined;
-  vi.stubGlobal('fetch', async (...args: Parameters<typeof harness.fetchBoard>) => {
-    const res = await harness.fetchBoard(...args);
-    if (args[1]?.method === 'HEAD' && !confirmation) {
-      confirmation = res;
-      await held;
-    }
-    return res;
+  const browser = await harness.fetchBoard(`${harness.url}/api/events`, {
+    signal: AbortSignal.timeout(4000),
   });
+  expect(browser.status).toBe(200);
+  const reader = browser.body!.getReader();
   try {
+    const prompt = 'repeated browser prompt';
     await terminal.command('Desk');
-    await send('desk', 'confirmed before local reattach');
-    const res = await waitFor(() => confirmation, 'board confirms the old stream');
-    expect(res.status).toBe(200);
-    await terminal.command('Desk');
-    expect(terminal.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
-    release();
+    await send('desk', prompt);
+    await send('desk', '/stop');
+    await waitFor(() => notices.length >= 2, 'both unverified notices are held', 2000);
+    expect(terminal.sendUserMessage).not.toHaveBeenCalled();
+    expect(terminal.abort).not.toHaveBeenCalled();
 
-    await send('desk', 'for the new local attachment');
-    await waitFor(() => terminal.sendUserMessage.mock.calls.length, 'new local prompt');
-    expect(terminal.sendUserMessage.mock.calls).toEqual([
-      ['for the new local attachment', undefined],
+    await send('desk', prompt);
+    await send('desk', '/stop');
+    await waitFor(() => terminal.abort.mock.calls.length, 'fresh abort reaches the callback');
+    expect(terminal.sendUserMessage.mock.calls).toEqual([[prompt, undefined]]);
+    expect(terminal.abort).toHaveBeenCalledTimes(1);
+    expect(checks).toBe(4);
+    expect(await state('desk')).toMatchObject({ online: true });
+    expect.soft(terminal.ui.notify.mock.calls.filter(([, level]) => level === 'warning')).toEqual([
+      [expect.stringMatching(/ignored a browser prompt.*Enter the prompt here/), 'warning'],
+      [
+        expect.stringMatching(/ignored a browser abort.*Stop the turn from this terminal/),
+        'warning',
+      ],
     ]);
+
+    // Let the older notices arrive after the fresh actions, in reverse request order.
+    releaseAbort();
+    await notices[1];
+    releasePrompt();
+    await Promise.all(notices);
+    await send('desk', '/topic browser feed caught up');
+    const decoder = new TextDecoder();
+    let feed = '';
+    while (!feed.includes('Topic set to: browser feed caught up')) {
+      const part = await reader.read();
+      expect(part.done).toBe(false);
+      feed += decoder.decode(part.value, { stream: true });
+    }
+    const entries = Array.from(feed.matchAll(/^event: message\ndata: (.+)$/gm), ([, data]) =>
+      JSON.parse(data!),
+    );
+    const stop = 'Stop requested for attached session #desk';
+    const requests = entries.filter(({ text }) => text === prompt || text === stop);
+    const [firstPrompt, firstStop] = requests;
+    expect(requests.map(({ channel, kind, text }) => [channel, kind, text])).toEqual([
+      ['desk', 'chat', prompt],
+      ['desk', 'system', stop],
+      ['desk', 'chat', prompt],
+      ['desk', 'system', stop],
+    ]);
+    expect(new Set(requests.map(({ id }) => id)).size).toBe(4);
+    for (const { id, requestId } of requests) expect.soft(requestId).toBe(id);
+    const failures = entries.filter(({ text }) => text.includes('could not verify'));
+    expect.soft(failures).toEqual([
+      expect.objectContaining({
+        channel: 'desk',
+        kind: 'system',
+        requestId: firstStop.id,
+        text: expect.stringContaining('Abort ignored:'),
+      }),
+      expect.objectContaining({
+        channel: 'desk',
+        kind: 'system',
+        requestId: firstPrompt.id,
+        text: expect.stringContaining('Prompt ignored:'),
+      }),
+    ]);
+    expect(entries.indexOf(failures[0])).toBeGreaterThan(entries.indexOf(requests[3]));
+    expect(await messages('desk')).toEqual(entries);
+    expect(notices).toHaveLength(2);
+    expect(terminal.sendUserMessage.mock.calls).toEqual([[prompt, undefined]]);
+    expect(terminal.abort).toHaveBeenCalledTimes(1);
   } finally {
-    release();
+    releasePrompt();
+    releaseAbort();
+    await Promise.allSettled(notices);
+    await reader.cancel().catch(() => {});
     await terminal.command('detach');
+  }
+});
+
+test.each(['selected', 'unverified'])(
+  'requests without IDs still check ownership (%s)',
+  async (result) => {
+    harness = await setup();
+    await harness.startBoard();
+    const fetchBoard = harness.fetchBoard;
+    let checks = 0;
+    const fetch = vi.spyOn(harness, 'fetchBoard').mockImplementation(async (...args) => {
+      if (args[1]?.method === 'HEAD' && ++checks <= 2 && result === 'unverified') {
+        throw new TypeError('injected HEAD failure');
+      }
+      return fetchBoard(...args);
+    });
+    const terminal = extension();
+    let inject = true;
+    wrapFirstPiStream(async (reader) => {
+      if (!inject) return reader.read();
+      inject = false;
+      return {
+        done: false,
+        value: new TextEncoder().encode(
+          'event: message\ndata: {"channel":"desk","kind":"chat","author":"rob","text":"unlinked"}\n\n' +
+            'event: control\ndata: {"channel":"desk","action":"abort"}\n\n',
+        ),
+      };
+    });
+    try {
+      await terminal.command('Desk');
+      await send('desk', 'linked prompt');
+      await waitFor(
+        () => terminal.sendUserMessage.mock.calls.some(([text]) => text === 'linked prompt'),
+        'linked prompt reaches Pi',
+      );
+      const warnings = terminal.ui.notify.mock.calls.filter(([, level]) => level === 'warning');
+      if (result === 'selected') {
+        expect(terminal.sendUserMessage.mock.calls).toEqual([
+          ['unlinked', undefined],
+          ['linked prompt', undefined],
+        ]);
+        expect(terminal.abort).toHaveBeenCalledTimes(1);
+        expect(warnings).toEqual([]);
+      } else {
+        expect(terminal.sendUserMessage.mock.calls).toEqual([['linked prompt', undefined]]);
+        expect(terminal.abort).not.toHaveBeenCalled();
+        expect(warnings).toEqual([
+          [
+            expect.stringMatching(
+              /ignored a browser prompt.*could not verify.*Enter the prompt here/,
+            ),
+            'warning',
+          ],
+          [
+            expect.stringMatching(
+              /ignored a browser abort.*could not verify.*Stop the turn from this terminal/,
+            ),
+            'warning',
+          ],
+        ]);
+      }
+      expect(checks).toBe(3);
+      expect(fetch.mock.calls.some(([url]) => new URL(url).pathname === '/api/bridge')).toBe(false);
+    } finally {
+      await terminal.command('detach');
+      fetch.mockRestore();
+    }
+  },
+);
+
+test('bridge check notices need a selected stream for the same attachment ID', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const { channel, attachmentId } = (await harness.request('/api/attach', { channel: 'desk' })) as {
+    channel: string;
+    attachmentId: string;
+  };
+  const staleNotice = { channel, attachmentId, unverifiedAction: 'prompt', requestId: '123-abc' };
+  await harness.request('/api/bridge', staleNotice);
+  expect(await messages('desk')).not.toContainEqual(
+    expect.objectContaining({ text: expect.stringContaining('Prompt ignored:') }),
+  );
+
+  const replacement = extension();
+  try {
+    await send('lobby', '/kill desk');
+    await replacement.command('Desk');
+    expect(await state('desk')).toMatchObject({ online: true });
+    await harness.request('/api/bridge', staleNotice);
+    expect(await messages('desk')).not.toContainEqual(
+      expect.objectContaining({ text: expect.stringContaining('Prompt ignored:') }),
+    );
+  } finally {
+    await replacement.command('detach');
   }
 });
 

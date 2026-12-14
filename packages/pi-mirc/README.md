@@ -23,6 +23,8 @@ Open the URL shown by Pi. Use `http://127.0.0.1:8787` from the host by default. 
 
 Use `/stop` to abort a turn, `/kill` to close a channel, `/topic <text>` to set its topic, and `/theme list` to see the ten skins. Logs and worker sessions stay on the board host; `/kill` does not delete their files.
 
+A browser chat echo or stop request is not confirmation that Pi acted. An attached terminal checks that it still owns the channel before acting on each browser prompt or stop request. If that check fails unexpectedly, the terminal skips the action and warns you. If the terminal can send a notice back to the board and the same attachment is still selected, the notice shows the same request label as the original log row, even if it arrives later. Nothing is retried automatically. Check the terminal before trying again, or enter the prompt or stop the turn there if still needed.
+
 ## Run the board directly
 
 Use Node.js 20 or later and run `node /path/to/pi-mirc/server/board.mjs` from the project you want workers to use. The server is included in the package and does not need the original download or npm runtime dependencies. Stop a directly launched board with `Ctrl+C`. A board started by `/mirc` runs in the background and outlives the attaching session; stop its server process on the host when you are done.
