@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, test, vi } from 'vitest';
 import mirc from '../extensions/mirc/index.ts';
+import type { SessionReadout } from '../server/control-protocol.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { setup, waitFor } from './harness.mjs';
 
@@ -31,6 +32,7 @@ async function state(name: string) {
     controlView: string | null;
     sessionSettings: boolean;
     slashNames: string[];
+    readout: SessionReadout | null;
   }[];
   return list.find((c) => c.name === name);
 }
@@ -64,6 +66,7 @@ function extension(getSettings?: () => unknown, overrides: NodeJS.ProcessEnv = {
   const abort = vi.fn();
   const isIdle = vi.fn(() => true);
   const getThinkingLevel = vi.fn(() => 'off');
+  const getModel = vi.fn<() => { provider: string; id: string; baseUrl?: string } | undefined>();
   const setThinkingLevel = vi.fn();
   const setSessionName = vi.fn();
   const find = vi.fn();
@@ -90,6 +93,9 @@ function extension(getSettings?: () => unknown, overrides: NodeJS.ProcessEnv = {
     abort,
     compact,
     modelRegistry: { find },
+    get model() {
+      return getModel();
+    },
     hasPendingMessages: () => false,
   } as unknown as ExtensionCommandContext;
   const emit = (event: string, payload?: unknown) =>
@@ -107,6 +113,7 @@ function extension(getSettings?: () => unknown, overrides: NodeJS.ProcessEnv = {
     setSessionName,
     setThinkingLevel,
     getThinkingLevel,
+    getModel,
   };
 }
 
@@ -506,11 +513,7 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-    expect(commands.map(({ type }) => type).filter((type) => type !== 'get_commands')).toEqual([
-      'get_state',
-      'prompt',
-      'prompt',
-    ]);
+    expect(startupAndActions(commands, 'get_commands')).toEqual(['get_state', 'prompt', 'prompt']);
   } finally {
     await command('detach');
     await send('work', '/kill');
@@ -1253,10 +1256,7 @@ test.each(['missing executable', 'exit before handshake', 'RPC rejected'] as con
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-    expect(commands.map((r) => r.type).filter((type) => type !== 'get_commands')).toEqual([
-      'get_state',
-      'prompt',
-    ]);
+    expect(startupAndActions(commands, 'get_commands')).toEqual(['get_state', 'prompt']);
     expect(commands.find((r) => r.type === 'prompt').message).toBe('resubmitted ☎');
     await send('work', '/kill');
   },
@@ -1316,6 +1316,12 @@ test('/kill reaps a starting worker that ignores SIGTERM', async () => {
     }
   }
 });
+
+function startupAndActions(records: { type: string; id?: string }[], ...omit: string[]) {
+  return records
+    .filter(({ type, id }) => !omit.includes(type) && (type !== 'get_state' || id === 'mirc-ready'))
+    .map(({ type }) => type);
+}
 
 async function startControlWorker(version?: string) {
   const exe = path.join(harness.root, 'worker');
@@ -1523,7 +1529,7 @@ test.each([{ unsupported: true }, { commands: { name: 'broken reply' } }])(
         ok: false,
         error: 'slash-unavailable',
       });
-      expect((await worker.commands()).map(({ type }) => type)).toEqual([
+      expect(startupAndActions(await worker.commands())).toEqual([
         'get_state',
         'get_commands',
         'prompt',
@@ -1568,7 +1574,7 @@ test.each(['0.84.4', 'unknown'])(
           JSON.stringify(await messages('work')).includes('fixture received: plain prompt'),
         'legacy worker still receives plain prompts',
       );
-      expect((await worker.commands()).map(({ type }) => type)).toEqual(['get_state', 'prompt']);
+      expect(startupAndActions(await worker.commands())).toEqual(['get_state', 'prompt']);
     } finally {
       await send('work', '/kill');
     }
@@ -2445,7 +2451,10 @@ test('attach controls require capability and accept replies only from the select
   }
 });
 
-async function loadBrowser(fetch: (route: string, init?: RequestInit) => Promise<Response>) {
+async function loadBrowser(
+  fetch: (route: string, init?: RequestInit) => Promise<Response>,
+  initialChannel: string | null = null,
+) {
   const html = await (await harness.fetchBoard(`${harness.url}/`)).text();
   const script = html.match(/<script>([\s\S]*?)<\/script>/)![1]!;
   const focus: { current?: Element } = {};
@@ -2489,7 +2498,10 @@ async function loadBrowser(fetch: (route: string, init?: RequestInit) => Promise
       createElement: () => new Element(),
       querySelectorAll: () => [],
     },
-    localStorage: { getItem: () => null, setItem: vi.fn() },
+    localStorage: {
+      getItem: (name: string) => (name === 'pi_irc_channel' ? initialChannel : null),
+      setItem: vi.fn(),
+    },
     Option: class {},
     EventSource: class {
       addEventListener = listeners.set.bind(listeners);
@@ -2505,6 +2517,206 @@ async function loadBrowser(fetch: (route: string, init?: RequestInit) => Promise
     event: (name: string, data?: unknown) => listeners.get(name)!({ data: JSON.stringify(data) }),
   };
 }
+
+async function watchReadout(initialChannel: string) {
+  const browser = await loadBrowser(
+    (route) =>
+      route === '/api/channels'
+        ? harness.fetchBoard(harness.url + route)
+        : Promise.resolve(Response.json([])),
+    initialChannel,
+  );
+  const res = await harness.fetchBoard(`${harness.url}/api/events`);
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const pump = (async () => {
+    for (let part = await reader.read(); !part.done; part = await reader.read()) {
+      buffer += decoder.decode(part.value, { stream: true });
+      for (let end; (end = buffer.indexOf('\n\n')) !== -1; ) {
+        const frame = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const event = /^event: (status|channels)\ndata: (.+)$/.exec(frame);
+        if (event) browser.event(event[1]!, JSON.parse(event[2]!));
+      }
+    }
+  })();
+  const node = browser.node('sessionReadout');
+  return {
+    ...browser,
+    readout: node,
+    wait: (text: string) => waitFor(() => !node.hidden && node.textContent === text, text),
+    close: async () => {
+      await reader.cancel();
+      await pump;
+    },
+  };
+}
+
+test('the selected ready worker pushes effective settings and clears the readout for offline or unconfigured workers', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.configureCommands({ commands: [registered('ChangeModel')], exitOnAbort: true });
+  await worker.start('work');
+  const browser = await watchReadout('work');
+  try {
+    await browser.wait('(hidden-provider) [hidden-model] • [off]');
+    const original = (await state('work'))!;
+    expect(original.readout).toEqual({
+      provider: 'hidden-provider',
+      modelId: 'hidden-model',
+      level: 'off',
+    });
+    expect(JSON.stringify(original)).not.toMatch(
+      /apiKey|baseUrl|hidden\.invalid|private prior|session\.jsonl/,
+    );
+    expect(await send('work', '/thinking max', original.controlView)).toEqual({
+      ok: true,
+      level: 'high',
+    });
+    await browser.wait('(hidden-provider) [hidden-model] • [high]');
+
+    // A model control must read back the actual clamp, even without a notification.
+    await worker.configureCommands({
+      commands: [registered('ChangeModel')],
+      noThinkingEvent: true,
+    });
+    expect(
+      await control('work', 'model', { provider: 'custom', modelId: 'vendor/model:tag' }),
+    ).toEqual({ ok: true });
+    await browser.wait('(custom) [vendor/model:tag] • [off]');
+    await worker.configureCommands({
+      commands: [registered('ChangeModel')],
+      modelOnCommand: { provider: 'extension', id: 'same-thinking' },
+      levelOnRun: 'medium',
+      exitOnAbort: true,
+    });
+    expect(await send('work', '/ChangeModel', original.controlView)).toEqual({ ok: true });
+    await browser.wait('(extension) [same-thinking] • [off]');
+    await send('work', 'hold run');
+    await browser.wait('(extension) [same-thinking] • [medium]');
+    await browser.run("switchChannel('lobby')");
+    expect(browser.readout.hidden).toBe(true);
+    await browser.run("switchChannel('work')");
+    await browser.wait('(extension) [same-thinking] • [medium]');
+    await send('work', '/stop');
+    await waitFor(() => browser.readout.hidden, 'offline worker readout to clear');
+    expect(browser.readout.textContent).toBe('');
+    expect(await state('work')).toMatchObject({ status: 'offline', readout: null });
+
+    await worker.configureCommands({ noModel: true });
+    await worker.start('work');
+    const replacement = (await state('work'))!;
+    expect(replacement.controlView).not.toBe(original.controlView);
+    expect(replacement.readout).toBeNull();
+    expect(browser.readout.hidden).toBe(true);
+  } finally {
+    await browser.close();
+    await send('work', '/kill');
+  }
+});
+
+test('the attached terminal pushes live settings without accepting updates from an older revision or owner', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = extension();
+  terminal.getModel.mockReturnValue({
+    provider: 'terminal',
+    id: 'reasoning/model',
+    baseUrl: 'https://secret.invalid',
+  });
+  terminal.getThinkingLevel.mockReturnValue('medium');
+  let first!: {
+    channel: string;
+    attachmentId: string;
+    readoutRevision: number;
+    readout: SessionReadout;
+  };
+  vi.stubGlobal('fetch', (...args: Parameters<typeof harness.fetchBoard>) => {
+    if (!first && new URL(args[0]).pathname === '/api/bridge')
+      first = JSON.parse(args[1]!.body as string);
+    return harness.fetchBoard(...args);
+  });
+  await terminal.command('desk');
+  const browser = await watchReadout('desk');
+  try {
+    await browser.wait('(terminal) [reasoning/model] • [medium]');
+    expect(first.readout).toEqual({
+      provider: 'terminal',
+      modelId: 'reasoning/model',
+      level: 'medium',
+    });
+    terminal.getThinkingLevel.mockReturnValue('high');
+    await terminal.emit('thinking_level_select');
+    await browser.wait('(terminal) [reasoning/model] • [high]');
+    terminal.getModel.mockReturnValue({ provider: 'terminal', id: 'small' });
+    terminal.getThinkingLevel.mockReturnValue('off');
+    await terminal.emit('model_select');
+    await browser.wait('(terminal) [small] • [off]');
+    await harness.request('/api/bridge', first);
+    expect((await state('desk'))?.readout).toEqual({
+      provider: 'terminal',
+      modelId: 'small',
+      level: 'off',
+    });
+
+    const original = (await state('desk'))!;
+    terminal.setThinkingLevel.mockImplementation(() => {
+      terminal.getThinkingLevel.mockReturnValue('low');
+      void terminal.emit('thinking_level_select');
+    });
+    expect(await send('desk', '/thinking max', original.controlView)).toEqual({
+      ok: true,
+      level: 'low',
+    });
+    await browser.wait('(terminal) [small] • [low]');
+    await terminal.command('detach');
+    await waitFor(() => browser.readout.hidden, 'detached terminal readout to clear');
+    terminal.getModel.mockReturnValue({ provider: 'new', id: 'model' });
+    await terminal.command('desk');
+    await browser.wait('(new) [model] • [low]');
+    await harness.request('/api/bridge', { ...first, readoutRevision: 999 });
+    expect((await state('desk'))?.readout).toEqual({
+      provider: 'new',
+      modelId: 'model',
+      level: 'low',
+    });
+
+    // A fresh runtime snapshot that cannot be represented must not leave the old label.
+    terminal.getModel.mockReturnValue({ provider: 'new', id: 'x'.repeat(193) });
+    await terminal.emit('model_select');
+    await waitFor(() => browser.readout.hidden, 'invalid model readout to clear');
+    expect((await state('desk'))?.readout).toBeNull();
+  } finally {
+    await browser.close();
+    await terminal.command('detach');
+  }
+});
+
+test('browser renders readout text literally and only while its event stream is connected', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const browser = await loadBrowser(async () => Response.json([]), 'work');
+  const work = {
+    name: 'work',
+    type: 'rpc',
+    controlView: 'worker',
+    online: true,
+    readout: { provider: 'literal&', modelId: '<img onerror=alert(1)>', level: 'off' },
+  };
+  // Inject strings the server would reject to prove the DOM path itself never parses HTML.
+  await browser.run("switchChannel('work')");
+  browser.event('channels', [work]);
+  expect(browser.node('sessionReadout')).toMatchObject({
+    hidden: false,
+    textContent: '(literal&) [<img onerror=alert(1)>] • [off]',
+  });
+  expect(browser.node('sessionReadout')).not.toHaveProperty('innerHTML');
+  browser.event('error');
+  expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
+  browser.event('channels', [{ ...work, controlView: 'replacement', readout: null }]);
+  expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
+});
 
 test('browser controls discard a delayed result after switching or reopening the same channel name', async () => {
   harness = await setup();

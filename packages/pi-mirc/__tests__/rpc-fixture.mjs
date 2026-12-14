@@ -17,6 +17,12 @@ if (pidFile) {
 let ready = false;
 let busy = false;
 let level = 'off';
+let model = {
+  provider: 'hidden-provider',
+  id: 'hidden-model',
+  apiKey: 'secret',
+  baseUrl: 'https://hidden.invalid',
+};
 const queue = { steering: [], followUp: [] };
 const configFile = `${gate}.commands`;
 const holdReply = async (marker) => {
@@ -37,12 +43,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       sessionId: 'fixture',
       sessionName: 'private prior name',
       sessionFile: '/private/session.jsonl',
-      model: {
-        provider: 'hidden-provider',
-        id: 'hidden-model',
-        apiKey: 'secret',
-        baseUrl: 'https://hidden.invalid',
-      },
+      model: commandConfig.noModel ? undefined : model,
       isStreaming: busy || commandConfig.stateBusy === true,
       isCompacting: commandConfig.compacting === true,
       thinkingLevel: level,
@@ -90,12 +91,14 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       if (name === 'Refused' || (kind !== 'extension' && commandConfig.busyOnPrompt)) {
         send({ ...response, success: false, error: 'private slash error' });
       } else if (commandConfig.legacy) reply();
-      else
+      else {
+        if (commandConfig.modelOnCommand) model = commandConfig.modelOnCommand;
         reply({
           disposition:
             commandConfig.dispositions?.[name] ??
             (kind === 'extension' && name !== 'Unexpected' ? 'handled' : 'started'),
         });
+      }
       continue;
     }
     if (busy && !request.streamingBehavior) {
@@ -113,6 +116,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     send({ type: 'agent_start' });
     if (request.message === 'hold run') {
       busy = true;
+      if (commandConfig.levelOnRun) {
+        level = commandConfig.levelOnRun;
+        send({ type: 'thinking_level_changed', level });
+      }
       continue;
     }
     send({
@@ -138,7 +145,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (request.type === 'get_available_thinking_levels') {
     reply({ levels: ['off', 'high'] });
   } else if (request.type === 'set_thinking_level') {
+    const previous = level;
     level = request.level === 'off' ? 'off' : 'high';
+    if (previous !== level) send({ type: 'thinking_level_changed', level });
     reply();
   } else if (request.type === 'clear_queue') {
     send({ ...response, command: 'set_model', success: false, error: 'private wrong command' });
@@ -154,7 +163,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     if (request.modelId === 'refused') {
       send({ ...response, success: false, error: 'private provider error https://hidden.invalid' });
     } else {
-      reply({ id: request.modelId, provider: request.provider, baseUrl: 'https://hidden.invalid' });
+      model = { ...model, id: request.modelId, provider: request.provider };
+      if (level !== 'off') {
+        level = 'off';
+        if (!commandConfig.noThinkingEvent) send({ type: 'thinking_level_changed', level });
+      }
+      reply(model);
     }
   } else {
     throw new Error(`Unexpected fixture command: ${request.type}`);

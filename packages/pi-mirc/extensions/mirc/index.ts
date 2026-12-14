@@ -10,6 +10,7 @@ import {
   isControlId,
   isThinkingLevel,
   parseControl,
+  sessionReadout,
   supportsSessionSettings,
   type Control,
   type ControlResult,
@@ -18,7 +19,12 @@ import {
 const USAGE =
   '/mirc [channel] to start and attach; /mirc detach (or off) to disconnect; /mirc stop to stop the board.';
 
-type Attachment = { channel: string; attachmentId: string; controller: AbortController };
+type Attachment = {
+  channel: string;
+  attachmentId: string;
+  controller: AbortController;
+  readoutRevision: number;
+};
 
 function hostCli() {
   if (process.env['PI_CODING_AGENT'] !== 'true' || !process.argv[1]) return undefined;
@@ -210,6 +216,18 @@ export default function (pi: ExtensionAPI) {
     if (!attachment) return;
     const { channel, attachmentId } = attachment;
     return postUpdate('/api/bridge', { ...update, channel, attachmentId });
+  }
+
+  function publishReadout(ctx: ExtensionContext) {
+    if (!attachment) return;
+    const model = ctx.model;
+    const readout = sessionReadout(model?.provider, model?.id, pi.getThinkingLevel());
+    if (!readout && !attachment.readoutRevision) return;
+    return bridge({
+      readout,
+      // Thinking notifications aren't awaited by Pi; requests can arrive out of order.
+      readoutRevision: ++attachment.readoutRevision,
+    });
   }
 
   async function checkSelectedStream(eventsUrl: string) {
@@ -446,9 +464,11 @@ export default function (pi: ExtensionAPI) {
             channel: info.channel,
             attachmentId: info.attachmentId,
             controller: new AbortController(),
+            readoutRevision: 0,
           };
           attachment = current;
           await startEventStream(current, ctx);
+          if (attachment === current) await publishReadout(ctx);
           if (attachment === current && !ctx.isIdle()) await bridge({ status: 'busy', busy: true });
           if (attachment !== current) return;
           ctx.ui.setStatus('mirc', `IRC #${info.channel}`);
@@ -459,6 +479,14 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
         }
       }),
+  });
+
+  pi.on('model_select', (_event, ctx) => {
+    void publishReadout(ctx);
+  });
+
+  pi.on('thinking_level_select', (_event, ctx) => {
+    void publishReadout(ctx);
   });
 
   pi.on('input', async (event) => {

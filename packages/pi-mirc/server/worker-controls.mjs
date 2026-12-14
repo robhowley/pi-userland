@@ -8,6 +8,7 @@ import {
   isCount,
   isRecord,
   isThinkingLevel,
+  sessionReadout,
   supportsSessionSettings,
   THINKING_LEVELS,
 } from './control-protocol.mjs';
@@ -51,6 +52,19 @@ function rpc(worker, command, signal) {
   });
 }
 
+export function workerReadout(data) {
+  return sessionReadout(data?.model?.provider, data?.model?.id, data?.thinkingLevel);
+}
+
+export async function readWorkerState(worker, signal = worker.lifetime.signal) {
+  const request = ++worker.readoutRequest;
+  const reply = await rpc(worker, { type: 'get_state' }, signal);
+  if (request === worker.readoutRequest && !signal.aborted) {
+    worker.updateReadout(reply.ok ? workerReadout(reply.data) : null);
+  }
+  return reply;
+}
+
 const SIMPLE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const CONFLICT_SUFFIX = /:[1-9][0-9]*$/;
 
@@ -89,7 +103,7 @@ export async function discoverWorkerCommands(worker, reserved) {
 }
 
 export async function checkWorkerSlashIdle(worker) {
-  const reply = await rpc(worker, { type: 'get_state' }, worker.lifetime.signal);
+  const reply = await readWorkerState(worker);
   if (!reply.ok) return reply;
   const snapshot = state(reply.data);
   if (!snapshot) return failed('failed');
@@ -187,7 +201,7 @@ export async function runWorkerControl(worker, control, signal) {
     const reply = await rpc(worker, { type: 'set_thinking_level', level: control.level }, signal);
     if (!reply.ok) return reply;
   }
-  const current = await rpc(worker, { type: 'get_state' }, signal);
+  const current = await readWorkerState(worker, signal);
   if (!current.ok) return current;
   const snapshot = state(current.data);
   if (!snapshot) return failed('failed');
@@ -208,9 +222,11 @@ export async function runWorkerControl(worker, control, signal) {
       signal,
     );
     if (!reply.ok) return reply;
-    return reply.data?.provider === control.provider && reply.data.id === control.modelId
-      ? { ok: true }
-      : failed('failed');
+    if (reply.data?.provider !== control.provider || reply.data.id !== control.modelId)
+      return failed('failed');
+    // set_model returns a model, not the effective thinking level after switching.
+    void readWorkerState(worker);
+    return { ok: true };
   }
   const stats = await rpc(worker, { type: 'get_session_stats' }, signal);
   if (!stats.ok) return stats;
