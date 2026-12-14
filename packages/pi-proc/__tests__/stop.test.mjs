@@ -16,6 +16,7 @@ import fs, {
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import timers from 'node:timers/promises';
 import { afterAll, afterEach, test, vi } from 'vitest';
@@ -36,8 +37,9 @@ const { default: piProc } = await import('../extensions/proc/index.ts');
 const hooks = new Map();
 const notifications = [];
 let tool;
+let proc;
 piProc({
-  registerCommand() {},
+  registerCommand: (_name, command) => (proc = command),
   registerMessageRenderer() {},
   on: (event, callback) => hooks.set(event, callback),
   sendMessage: (message) => notifications.push(message),
@@ -260,6 +262,121 @@ test('graceful stop signals TERM, returns a terminal snapshot, and is idempotent
   assert.equal(stopped.runs[0].logPath, join(ledgerDir, 'runs', fixture.runId, 'stdout.log'));
   assertStopped(await stop(fixture.runId), fixture, 'already_exited');
 });
+
+test.each([
+  'running',
+  'exit marker',
+  'corrupt marker',
+  'deadline with corrupt marker',
+  'deadline with valid marker',
+  'non-regular marker',
+  'finished during read',
+  'unverifiable',
+])(
+  'k handles %s from the ledger overlay',
+  async (stateAtKeypress) => {
+    const fixture = await launch();
+    const other = await launch();
+    const { runId } = fixture;
+    const exitPath = join(ledgerDir, 'runs', runId, 'exit');
+    const ready = Promise.withResolvers();
+    const theme = { fg: (_color, text) => text, style: (text) => text };
+    const open = proc.handler('ps', {
+      ...ctx,
+      mode: 'tui',
+      ui: {
+        custom: (factory) =>
+          new Promise((done) => {
+            ready.resolve(
+              factory(
+                { terminal: { rows: 24, columns: 80 }, requestRender() {} },
+                theme,
+                undefined,
+                done,
+              ),
+            );
+          }),
+      },
+    });
+    const panel = await ready.promise;
+    const view = () => stripVTControlCharacters(panel.render(78).join('\n'));
+    try {
+      const id = runId.slice(0, 8);
+      const selected = new RegExp(`▸ .*${id}`);
+      await vi.waitFor(
+        () => {
+          const rendered = view();
+          assert.match(rendered, new RegExp(`◷ .*${id}`));
+          assert.match(rendered, new RegExp(`◷ .*${other.runId.slice(0, 8)}`));
+        },
+        { timeout: 4000 },
+      );
+      // This shared command instance may still require navigation after a prior stop.
+      panel.handleInput(selected.test(view()) ? '\x1b[A' : '\x1b[B');
+      assert.match(view(), selected);
+      const corrupt =
+        stateAtKeypress === 'corrupt marker' || stateAtKeypress === 'deadline with corrupt marker';
+      if (
+        stateAtKeypress === 'deadline with corrupt marker' ||
+        stateAtKeypress === 'deadline with valid marker'
+      ) {
+        withRunDb(ledgerDir, (db) =>
+          db
+            .prepare('UPDATE runs SET error = ?, revision = revision + 1 WHERE run_id = ?')
+            .run(timeoutError, runId),
+        );
+      }
+      if (stateAtKeypress === 'exit marker' || stateAtKeypress === 'deadline with valid marker')
+        writeFileSync(exitPath, '0');
+      if (corrupt) writeFileSync(exitPath, '1234');
+      if (stateAtKeypress === 'non-regular marker') mkdirSync(exitPath);
+      if (stateAtKeypress === 'unverifiable') replaceIdentity(runId, null, state(runId).pid);
+      panel.handleInput('k');
+      if (stateAtKeypress === 'finished during read') {
+        // Another observer finishes the ledger row while the panel checks the marker.
+        withRunDb(ledgerDir, (db) =>
+          db
+            .prepare(
+              `UPDATE runs SET status = 'completed', exit_code = 0, finished_at = ?,
+             revision = revision + 1 WHERE run_id = ?`,
+            )
+            .run(new Date().toISOString(), runId),
+        );
+      }
+      const label = {
+        running: 'Stopped',
+        'exit marker': 'Already exited',
+        'corrupt marker': 'Stop refused',
+        'deadline with corrupt marker': 'Stop refused',
+        'deadline with valid marker': 'Stopped',
+        'non-regular marker': 'Stop refused',
+        'finished during read': 'Already exited',
+        unverifiable: 'Stop refused',
+      }[stateAtKeypress];
+      await vi.waitFor(() => assert.match(view(), new RegExp(`${label}: ${id}`)), {
+        timeout: 4000,
+      });
+      if (corrupt) assert.match(view(), /Cannot read exit marker: Invalid exit marker/);
+      if (stateAtKeypress === 'non-regular marker')
+        assert.match(view(), /Cannot read exit marker: Exit marker is not/);
+      if (label === 'Stopped') {
+        assert.ok(existsSync(fixture.path + '.term'));
+        assert.equal(liveGroup(fixture.group).length, 0);
+      } else {
+        assert.ok(!existsSync(fixture.path + '.term'));
+        assert.ok(livePid(fixture.pid));
+      }
+      assert.ok(!existsSync(other.path + '.term'));
+      assert.ok(livePid(other.pid));
+    } finally {
+      panel.handleInput('\x1b');
+      await open;
+      if (stateAtKeypress === 'non-regular marker')
+        rmSync(exitPath, { recursive: true, force: true });
+    }
+  },
+  10000,
+);
 
 test('stop reports confirmed group death separately from a broken run snapshot', async () => {
   const fixture = await launch();

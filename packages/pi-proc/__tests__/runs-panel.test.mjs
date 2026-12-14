@@ -43,7 +43,7 @@ const links = 'prompt  stdout  stderr';
 const inlayBg = '\x1b[48;2;25;40;64m';
 const runRange = /\b\d+–\d+ of \d+\b/;
 
-function harness(readTree, runLinks = vi.fn(() => links)) {
+function harness(readTree, runLinks = vi.fn(() => links), stopRun = vi.fn()) {
   const host = {
     editor: { getText: () => '' },
     ui: {
@@ -71,11 +71,13 @@ function harness(readTree, runLinks = vi.fn(() => links)) {
     },
     readTree,
     runLinks,
+    stopRun,
   );
   const ctx = {
     mode: 'tui',
     sessionManager: { getSessionId: vi.fn(() => conversation) },
     ui: {
+      notify: vi.fn(),
       custom: (...args) => InteractiveMode.prototype.showExtensionCustom.call(host, ...args),
     },
   };
@@ -83,6 +85,7 @@ function harness(readTree, runLinks = vi.fn(() => links)) {
     host,
     ctx,
     command,
+    stopRun,
     open: (args = 'ls') => command.handler(args, ctx),
     shutdown: () => handlers.session_shutdown(),
     view(width = 78) {
@@ -161,10 +164,10 @@ test('the 80×14 ledger frames one inset, uninterrupted surface over the transcr
   assert.match(stripVTControlCharacters(headings), /^│ {6}Agent +Run ID +│$/);
   assert.ok(headings.includes(theme.getFgAnsi('dim')));
   assert.doesNotMatch(h.view(), /This conversation/);
-  assert.ok(footer.includes(theme.fg('dim', 'Esc close')));
+  assert.match(stripVTControlCharacters(footer), /Esc close · ↑↓ select · k stop/);
   assert.match(
     stripVTControlCharacters(first),
-    /^│ {4}◷ verifier +01234567 prompt  stdout  stderr +│$/,
+    /^│ {2}▸ ◷ verifier +01234567 prompt  stdout  stderr +│$/,
   );
   assert.ok(first.includes(theme.fg('text', 'verifier')));
   assert.ok(first.includes(theme.fg('muted', '01234567')));
@@ -262,12 +265,12 @@ test('the affected run carries the tracking warning and only its page has the le
       .filter((line) => line.includes(links))
       .map((line) => line.slice(1).replace(/ +│$/, '')),
     [
-      '    ✓ anon              38797b5b  01:30   prompt  stdout  stderr',
+      '  ▸ ✓ anon              38797b5b  01:30   prompt  stdout  stderr',
       '      ↳ ✓ anon          0d8a0521  00:54   prompt  stdout  stderr',
       '      ↳ ✕ anon          beb9ef49  00:02   prompt  stdout  stderr  !',
     ],
   );
-  assert.match(view, /Esc close +! Child tracking unconfirmed +│$/m);
+  assert.match(view, /Esc close · ↑↓ select +! Child tracking unconfirmed +│$/m);
   assert.doesNotMatch(view, /Partial results/);
   h.host.ui.terminal.rows = 40;
   for (const width of [1, 2, 15, 35, 45, 64, 78]) {
@@ -349,8 +352,8 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
     panel.handleInput('\x1b[6~'); // PageDown
     const bottom = h.view(width);
     assert.doesNotMatch(bottom, /01234567/);
-    assert.match(bottom, /^[│ ] {8}↳ ✕ second-o/m);
-    assert.match(bottom, /^[│ ](?: {14}| {16})↳ ✓ 長+… +41234567/m);
+    assert.match(bottom.replace('▸', ' '), /^[│ ] {8}↳ ✕ second-o/m);
+    assert.match(bottom.replace('▸', ' '), /^[│ ](?: {14}| {16})↳ ✓ 長+… +41234567/m);
     assertColumns(top, [0, 1, 2], idStart, durationCenter);
     assertColumns(bottom, [2, 3, 4], idStart, durationCenter);
     panel.handleInput('\x1b[5~'); // PageUp
@@ -359,7 +362,7 @@ test('agent and ancestry widths align IDs and durations across pages and resizes
   const narrow = h.view(36);
   assert.doesNotMatch(narrow, /Duration|01:05|00:00|100:05|detached|prompt|stdout|stderr/);
   assert.match(narrow, /scout-luna +01234567/);
-  assert.match(narrow, /^│ {5}↳ ✕ second-opinion +31234567/m);
+  assert.match(narrow, /^│ {6}↳ ✕ second-opinion +31234567/m);
   panel.handleInput('\x1b');
   await open;
 });
@@ -437,6 +440,13 @@ const finishedRows = (count) =>
 const visibleRuns = (view) =>
   [...view.matchAll(/[✓◷] +Director +([0-9a-f]{8})/g)].map(([, id]) => id);
 const shortIds = (rows) => rows.map((row) => row.runId.slice(0, 8));
+const selectedRuns = (view) =>
+  visibleRuns(
+    view
+      .split('\n')
+      .filter((line) => line.includes('▸'))
+      .join('\n'),
+  );
 
 test('ps keeps running rows and their ancestors, refreshes them, and leaves history to ls', async () => {
   const branch = [
@@ -549,8 +559,10 @@ test.each(['ls', 'ps'])('/proc %s keeps the 16-row floor', async (command) => {
       for (const blank of list.slice(Math.max(1, count))) assert.match(blank, /^│ +│$/);
       panel.handleInput('\x1b[6~'); // PageDown
       if (count <= listLength) {
-        assert.doesNotMatch(view, /scroll/);
-        assert.equal(h.view(), view);
+        assert.doesNotMatch(view, runRange);
+        assert.deepEqual(visibleRuns(h.view()), shortIds(rows));
+        assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(-1)));
+        panel.handleInput('\x1b[5~'); // PageUp
       } else {
         assert.match(view, /1–16 of 17 +│$/m);
         const last = h.view();
@@ -626,7 +638,7 @@ test.each([
     assert.ok(following.includes(inlayBg));
     if (partial) assert.ok(following.includes(theme.fg('warning', 'Partial results')));
     assert.equal(first.split('\n').length, height - 2);
-    assert.match(first, /^│ {2}Esc close · ↑↓ scroll · PgUp\/PgDn +1–16 of 35 {2}│$/m);
+    assert.match(first, /^│ {2}Esc close · ↑↓ select · PgUp\/PgDn +1–16 of 35 {2}│$/m);
     assert.deepEqual(visibleRuns(first), shortIds(rows.slice(0, 16)));
     const checkPage = (from, to) => {
       const view = h.view();
@@ -646,19 +658,15 @@ test.each([
     if (partial) {
       const cramped = h.view(12);
       assert.match(cramped, /^Pi process …\nCurrent ses…\nPartial\nresults\n 35 finished\n/);
-      assert.match(cramped, /Esc close$/);
+      assert.match(cramped, /Esc · ↑↓$/);
       assert.doesNotMatch(cramped, runRange);
 
       ui.terminal.rows = 5;
-      const headerOnly = h.view();
-      assert.deepEqual(visibleRuns(headerOnly), []);
-      assert.match(headerOnly, /Esc close · ↑↓ scroll · PgUp\/PgDn$/);
-      assert.doesNotMatch(headerOnly, runRange);
+      const shortView = h.view();
+      assert.deepEqual(selectedRuns(shortView), shortIds(rows.slice(16, 17)));
+      assert.match(shortView, /PgUp\/PgDn.*of 35$/);
       panel.handleInput('\x1b[6~');
-      const warningAndRun = h.view();
-      assert.match(warningAndRun, /Partial results/);
-      assert.deepEqual(visibleRuns(warningAndRun), shortIds(rows.slice(0, 1)));
-      assert.match(warningAndRun, /1–1 of 35$/);
+      assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(18, 19)));
     }
     panel.handleInput('\x1b');
     await open;
@@ -699,9 +707,11 @@ test.each([
   checkPage(first, rows.length - capacity);
 
   ui.terminal.rows = partial ? 25 : 24;
-  checkPage(first, first + 15, ui.terminal.rows - 2);
+  checkPage(capacity - 14, capacity + 1, ui.terminal.rows - 2);
+  assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(capacity, capacity + 1)));
   panel.handleInput('\x1b[5~');
   checkPage(1, 16, ui.terminal.rows - 2);
+  assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(capacity - 16, capacity - 15)));
   panel.handleInput('\x1b');
   await open;
 });
@@ -717,14 +727,15 @@ test('a tall, skinny viewport can page wrapped counts without spending the run b
   h.host.ui.terminal.columns = 3;
   const open = h.open();
   await tick();
-  const marks = (view) => view.split('\n').filter((line) => /^[◷✕✓?]$/.test(line));
+  const marks = (view) => view.split('\n').filter((line) => /^[▸◷✕✓?]$/.test(line));
   const first = h.view(1);
   assert.equal(first.split('\n').length, 38);
   assert.equal(marks(first).length, 0);
   h.host.panel.handleInput('\x1b[6~');
   const next = h.view(1);
   assert.ok(next.split('\n').length > 16);
-  assert.equal(marks(next).length, 16);
+  assert.equal(marks(next)[0], '▸');
+  assert.ok(marks(next).length <= 16);
   for (let i = 0; i < 2; i++) {
     h.host.panel.handleInput('\x1b[6~');
     assert.equal(marks(h.view(1)).length, 16);
@@ -732,12 +743,12 @@ test('a tall, skinny viewport can page wrapped counts without spending the run b
   h.host.panel.handleInput('\x1b[6~');
   const last = marks(h.view(1));
   assert.equal(last.length, 16);
-  assert.equal(last.at(-1), '✓');
+  assert.equal(last.at(-1), '▸');
   h.host.panel.handleInput('\x1b');
   await open;
 });
 
-test('compact dimensions keep old keys, wrapped counts and the last run reachable', async () => {
+test('compact dimensions keep the selection visible and the last run reachable', async () => {
   const rows = ['running', 'failed', 'finished', 'unknown'].map((status, i) => ({
     ...root,
     runId: `${i}1234567-0000-0000-0000-000000000000`,
@@ -758,30 +769,28 @@ test('compact dimensions keep old keys, wrapped counts and the last run reachabl
     assert.doesNotMatch(view, /[╭╮╰╯│]/);
     const [row, footer] = view.split('\n');
     assert.match(footer, /Esc.*↑↓/);
-    if (/Current session|\b1 (running|failed|finished|unknown)/.test(row)) {
-      assert.ok(panel.render(32)[0].includes(inlayBg));
-    }
+    assert.ok(panel.render(32)[0].includes(inlayBg));
     visited.push(row.trim());
     panel.handleInput('\x1b[B');
   }
-  assert.match(visited.join(' '), /Current session 1 running · 1 failed · 1 finished · 1 unknown/);
-  assert.match(visited.at(-1), /\? +Director +31234567$/);
+  assert.deepEqual(
+    visited.slice(0, 4).map((line) => line.slice(0, 2)),
+    ['▸◷', '▸✕', '▸✓', '▸?'],
+  );
+  assert.match(visited.at(-1), /^▸\? +Director +31234567$/);
 
   ui.terminal.rows = 1;
   ui.terminal.columns = 1;
   assert.equal(options.margin.top, 0);
   assert.equal(options.margin.left, 0);
   assert.equal(h.view(1).length, 1);
-  for (let i = 0; i < 100; i++) {
-    panel.handleInput('\x1b[6~'); // PageDown through even the one-cell fallback.
-    if (h.view(1) === '?') break;
-  }
-  assert.equal(h.view(1), '?');
+  panel.handleInput('\x1b[6~');
+  assert.equal(h.view(1), '▸');
   panel.handleInput('\x1b');
   await open;
 });
 
-test('the host keeps one panel open while statuses change, and all rows can be reached with scroll keys', async () => {
+test('the host keeps one panel open while statuses change and resizes preserve selection', async () => {
   const worker = {
     runId: 'bbbbbbbb-0000-0000-0000-000000000000',
     agent: 'Implementer',
@@ -832,16 +841,16 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   );
   assert.match(
     h.view(),
-    /\n│ {4}✓ Director +aaaaaaaa prompt  stdout  stderr +│\n│ {6}↳ ◷ Implementer +bbbbbbbb prompt  stdout  stderr detached +│\n│ {8}↳ ✕ Reviewer +cccccccc prompt  stdout  stderr +│\n│ {4}✓ anon +eeeeeeee prompt  stdout  stderr +│/,
+    /\n│ {2}▸ ✓ Director +aaaaaaaa prompt  stdout  stderr +│\n│ {6}↳ ◷ Implementer +bbbbbbbb prompt  stdout  stderr detached +│\n│ {8}↳ ✕ Reviewer +cccccccc prompt  stdout  stderr +│\n│ {4}✓ anon +eeeeeeee prompt  stdout  stderr +│/,
   );
   const [, , , , finished, running, failed] = panel.render(78);
   assert.ok(finished.includes(theme.fg('success', '✓')));
   assert.ok(running.includes('\x1b[34m◷\x1b[39m'));
   assert.ok(failed.includes(theme.fg('error', '✕')));
   assert.match(h.view(35), /↳ ◷ Implementer +bbbbbbbb/);
-  assert.match(h.view(15), /^↳ ◷ I… bbbbbbbb$/m);
-  assert.match(h.view(), /Esc close · ↑↓ scroll · PgUp\/PgDn/);
-  for (const [key, firstId] of [
+  assert.match(h.view(15), /^ ↳ ◷ … bbbbbbbb$/m);
+  assert.match(h.view(), /Esc close · ↑↓ select · PgUp\/PgDn · k stop/);
+  for (const [key, selectedId] of [
     ['\x1b[B', /bbbbbbbb/], // Down
     ['\x1b[6~', /ddd00001/], // PageDown
     ['\x1b[B', /ddd00002/], // Down
@@ -849,13 +858,17 @@ test('the host keeps one panel open while statuses change, and all rows can be r
     ['\x1b[A', /bbbbbbbb/], // Up
   ]) {
     panel.handleInput(key);
-    const [, , , , firstRun] = h.view().split('\n');
-    assert.match(firstRun, firstId);
+    const selected = h
+      .view()
+      .split('\n')
+      .filter((line) => line.includes('▸'));
+    assert.equal(selected.length, 1);
+    assert.match(selected[0], selectedId);
   }
   h.host.ui.terminal.rows = 4;
   h.view();
   for (let i = 0; i < 25; i++) panel.handleInput('\x1b[6~'); // PageDown
-  assert.match(h.view(), /^ +↳ \? 長+… +ddd00014 prompt  stdout  stderr$/m);
+  assert.match(h.view(), /^ +▸ +↳ \? 長+… +ddd00014 prompt  stdout  stderr$/m);
   h.host.ui.terminal.rows = 28;
   const resized = h.view().split('\n');
   assert.equal(resized.length, 25);
@@ -871,6 +884,219 @@ test('the host keeps one panel open while statuses change, and all rows can be r
   assert.equal(h.host.panel, undefined);
   await advance();
   assert.deepEqual(readTree.mock.calls, [[conversation], [conversation], [conversation]]);
+});
+
+test.each(['ls', 'ps'])(
+  '/proc %s stops only the painted selection by full run ID',
+  async (command) => {
+    const rows = finishedRows(3).map((row) => ({ ...row, status: 'running' }));
+    rows[1].runId = rows[0].runId.slice(0, -1) + '1'; // Displayed IDs alone are not unique.
+    const pending = Promise.withResolvers();
+    const stopRun = vi
+      .fn()
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValue({ outcome: 'stopped' });
+    const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }), undefined, stopRun);
+    const open = h.open(command);
+    await tick();
+    const { panel, ui } = h.host;
+    panel.handleInput('k'); // A snapshot arrived, but hasn't been painted.
+    h.view();
+    panel.handleInput('\x1b[B');
+    panel.handleInput('k'); // The newly selected row has not been painted yet either.
+    assert.deepEqual(stopRun.mock.calls, []);
+    const selected = h
+      .view()
+      .split('\n')
+      .filter((line) => visibleRuns(line).length > 0);
+    assert.deepEqual(
+      selected.map((line) => line.includes('▸')),
+      [false, true, false],
+    );
+    assert.match(h.view(), /↑↓ select · k stop/);
+    ui.terminal.rows++;
+    panel.handleInput('k'); // A resize is pending.
+    h.view(1);
+    panel.handleInput('k'); // A clipped row with no visible ID is not actionable.
+    assert.deepEqual(stopRun.mock.calls, []);
+    h.view();
+    panel.handleInput('\x1b[107;1:2u'); // Kitty repeat.
+    panel.handleInput('\x1b[200~k\x1b[201~'); // Pasted text isn't a key press.
+    assert.deepEqual(stopRun.mock.calls, []);
+    panel.handleInput('k');
+    assert.match(h.view(), /Stopping 00000000…/);
+    panel.handleInput('k');
+    panel.handleInput('\x1b[B');
+    assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(2)));
+    panel.handleInput('k'); // Don't start a second stop while the first is in flight.
+    pending.resolve({ outcome: 'stopped' });
+    await tick();
+    panel.handleInput('k'); // Legacy repeats cannot stop the newly selected row either.
+    assert.deepEqual(stopRun.mock.calls, [[rows[1].runId]]);
+    assert.match(h.view(), /Stopped: 00000000/);
+    assert.match(h.view(), /↑↓ before k/);
+    panel.handleInput('\x1b[1;1:2B'); // A Kitty Down repeat isn't a fresh press.
+    h.view();
+    panel.handleInput('k');
+    assert.deepEqual(stopRun.mock.calls, [[rows[1].runId]]);
+    panel.handleInput('\x1b[B'); // A new navigation press (clamped at the end) re-arms k.
+    assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(2)));
+    assert.match(h.view(), /k stop/);
+    panel.handleInput('k');
+    assert.deepEqual(stopRun.mock.calls, [[rows[1].runId], [rows[2].runId]]);
+    panel.handleInput('\x1b');
+    await open;
+  },
+);
+
+test('refresh keeps the selected ID through reorder, but removing it disarms even if it returns', async () => {
+  const [a, b, c] = finishedRows(3).map((row) => ({ ...row, status: 'running' }));
+  const readTree = vi.fn();
+  for (const rows of [
+    [a, b, c],
+    [b, a, c],
+    [a, c],
+    [b, a, c],
+  ])
+    readTree.mockResolvedValueOnce({ rows, partial: false });
+  const stopRun = vi.fn().mockResolvedValue({ outcome: 'refused', error: 'not verified' });
+  const h = harness(readTree, undefined, stopRun);
+  const open = h.open('ps');
+  await tick();
+  const { panel } = h.host;
+  assert.deepEqual(selectedRuns(h.view()), shortIds([a]));
+  panel.handleInput('\x1b[B');
+  assert.deepEqual(selectedRuns(h.view()), shortIds([b]));
+  await advance();
+  panel.handleInput('k'); // The old painting and current selection still name the same run.
+  await tick();
+  assert.deepEqual(visibleRuns(h.view()), shortIds([b, a, c]));
+  assert.deepEqual(selectedRuns(h.view()), shortIds([b]));
+  assert.deepEqual(stopRun.mock.calls, [[b.runId]]);
+
+  await advance();
+  panel.handleInput('k'); // The screen has not yet shown the disappearance.
+  assert.deepEqual(selectedRuns(h.view()), []);
+  panel.handleInput('k');
+  await advance();
+  assert.deepEqual(selectedRuns(h.view()), []);
+  panel.handleInput('k');
+  assert.deepEqual(stopRun.mock.calls, [[b.runId]]);
+  panel.handleInput('\x1b[B');
+  assert.deepEqual(selectedRuns(h.view()), shortIds([b]));
+  panel.handleInput('k');
+  assert.deepEqual(stopRun.mock.calls, [[b.runId], [b.runId]]);
+  panel.handleInput('\x1b');
+  await open;
+});
+
+test('loading, an empty list, and contextual or unverifiable rows cannot stop a run', async () => {
+  const rows = finishedRows(4).map((row, i) => ({
+    ...row,
+    status: ['finished', 'failed', 'unknown', 'running'][i],
+    depth: i,
+  }));
+  const readTree = vi
+    .fn()
+    .mockResolvedValueOnce({ rows: [], partial: false })
+    .mockResolvedValue({ rows, partial: false });
+  const stopRun = vi.fn().mockResolvedValue({ outcome: 'stopped' });
+  const h = harness(readTree, undefined, stopRun);
+  const open = h.open('ps');
+  await Promise.resolve();
+  const { panel } = h.host;
+  assert.match(h.view(), /Reading runs/);
+  panel.handleInput('k');
+  await tick();
+  assert.match(h.view(), /No verified running runs/);
+  panel.handleInput('k');
+  await advance();
+  assert.doesNotMatch(h.view(), /▸/);
+  panel.handleInput('k');
+  for (const row of rows.slice(0, 3)) {
+    panel.handleInput('\x1b[B');
+    assert.ok(
+      h
+        .view()
+        .split('\n')
+        .find((line) => line.includes('▸'))
+        .includes(row.runId.slice(0, 8)),
+    );
+    panel.handleInput('k');
+  }
+  assert.deepEqual(stopRun.mock.calls, []);
+  panel.handleInput('\x1b[B');
+  assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(-1)));
+  panel.handleInput('k');
+  assert.deepEqual(stopRun.mock.calls, [[rows[3].runId]]);
+  panel.handleInput('\x1b');
+  await open;
+});
+
+test.each([
+  [{ outcome: 'already_exited' }, /Already exited: aaaaaaaa/],
+  [
+    { outcome: 'refused', error: 'Cannot verify leader' },
+    /Stop refused: aaaaaaaa · Cannot verify leader/,
+  ],
+  [{ outcome: 'failed', error: 'group survived' }, /Stop failed: aaaaaaaa · group survived/],
+  [new Error('ledger unavailable'), /Stop failed: aaaaaaaa · ledger unavailable/],
+])('reports the stop outcome and keeps Esc working: %j', async (response, status) => {
+  const stopRun =
+    response instanceof Error
+      ? vi.fn().mockRejectedValue(response)
+      : vi.fn().mockResolvedValue(response);
+  const h = harness(
+    vi.fn().mockResolvedValue({ rows: [{ ...root, status: 'running' }], partial: false }),
+    undefined,
+    stopRun,
+  );
+  const open = h.open();
+  await tick();
+  const { panel } = h.host;
+  h.view();
+  panel.handleInput('k');
+  await tick();
+  assert.match(h.view(), status);
+  assert.match(h.view(), /Esc close/);
+  panel.handleInput('\x1b');
+  await open;
+});
+
+test('closing and reopening while stopping still requires navigation after it settles', async () => {
+  const rows = finishedRows(2).map((row) => ({ ...row, status: 'running' }));
+  const pending = Promise.withResolvers();
+  const stopRun = vi
+    .fn()
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValue({ outcome: 'stopped' });
+  const h = harness(vi.fn().mockResolvedValue({ rows, partial: false }), undefined, stopRun);
+  const open = h.open('ls');
+  await tick();
+  assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(0, 1)));
+  h.host.panel.handleInput('k');
+  h.host.panel.handleInput('\x1b');
+  await open;
+
+  const reopened = h.open('ps');
+  await tick();
+  h.view();
+  h.host.panel.handleInput('\x1b[B');
+  assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(1)));
+  h.host.ui.requestRender.mockClear();
+  pending.resolve({ outcome: 'stopped' });
+  await tick();
+  assert.deepEqual(h.ctx.ui.notify.mock.calls, [['Stopped: 00000000', 'info']]);
+  assert.deepEqual(h.host.ui.requestRender.mock.calls, []);
+  h.host.panel.handleInput('k');
+  assert.deepEqual(stopRun.mock.calls, [[rows[0].runId]]);
+  assert.match(h.view(), /↑↓ before k/);
+  h.host.panel.handleInput('\x1b[B');
+  assert.deepEqual(selectedRuns(h.view()), shortIds(rows.slice(1)));
+  h.host.panel.handleInput('k');
+  assert.deepEqual(stopRun.mock.calls, [[rows[0].runId], [rows[1].runId]]);
+  h.host.panel.handleInput('\x1b');
+  await reopened;
 });
 
 test('a reopened panel waits for the previous read, then reads fresh without repainting the old panel', async () => {

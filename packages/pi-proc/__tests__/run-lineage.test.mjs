@@ -347,7 +347,7 @@ function storeSnapshot(store) {
 
 const exitOf = (path) => (existsSync(path) ? readFileSync(path, 'utf8') : undefined);
 const short = (run) => run.runId.slice(0, 8);
-const rootRow = (run, glyph = '[◷✓]') => `^.│( +)${glyph} anon +${short(run)} +`;
+const rootRow = (run, glyph = '[◷✓]') => `^.│( +(?:▸ )?)${glyph} anon +${short(run)} +`;
 const scopeCount = (count) => new RegExp(`^.│ +Current session +${count} +│.$`, 'm');
 const fileLabels = 'prompt  stdout  stderr';
 
@@ -432,7 +432,8 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     const firstPanel = ui.session.prompt(command);
     await ui.see(heading);
     await ui.see(scopeCount('1 running'));
-    await ui.see(runningDirector);
+    await ui.see(new RegExp(`▸ ◷ anon +${short(director)} `));
+    await ui.see(/↑↓ select · k stop/);
     assertRunLinks(ui.rawOutput(), director, file);
     assert.deepEqual(storeSnapshot(store), beforeOpen);
 
@@ -461,6 +462,12 @@ test('real /proc ls and ps link tracked runs and ls follows a detached grandchil
     assert.ok(directorMatch.index < workerMatch.index && workerMatch.index < grandchildMatch.index);
     assert.equal(workerMatch[1].length, directorMatch[1].length + 2);
     assert.equal(grandchildMatch[1].length, workerMatch[1].length + 2);
+    ui.clearOutput();
+    ui.input('\x1b[B'); // Navigate with the real focused overlay and terminal input path.
+    await ui.see(new RegExp(`▸ +↳ ◷ anon +${short(worker)} `));
+    ui.clearOutput();
+    ui.input('\x1b[A');
+    await ui.see(new RegExp(`▸ ◷ anon +${short(director)} `));
     await expect
       .poll(() => existsSync(file(grandchild, 'tracking-ready')), { timeout: 8000 })
       .toBe(true);
