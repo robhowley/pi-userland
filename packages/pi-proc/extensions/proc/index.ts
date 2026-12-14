@@ -686,6 +686,11 @@ const runFields = {
   sessionId: Type.Optional(
     Type.String({ description: 'Resume saved context; distinct from a run ID.' }),
   ),
+  forkFrom: Type.Optional(
+    Type.String({
+      description: 'Fork by session file path or full/partial ID. Cannot combine with sessionId.',
+    }),
+  ),
   cwd: Type.Optional(Type.String()),
   agent: Type.Optional(
     Type.String({
@@ -1721,7 +1726,7 @@ export default function piProc(pi: ExtensionAPI) {
       'sync blocks until completion.',
       'async returns immediately and notifies the caller when finished.',
       'detached survives caller exit without notification.',
-      'Resume prior context with sessionId.',
+      'Resume prior context with sessionId or start a new session from saved context with forkFrom.',
       'Set timeoutMs on sync or async runs to stop the group on expiry.',
       'Use wait to synchronize runs; wait timeout and abort only stop waiting.',
       'Use stop with runIds to send TERM, then KILL after a fixed 1 second grace if needed.',
@@ -2096,8 +2101,12 @@ export default function piProc(pi: ExtensionAPI) {
           }
         }
         if (!params.prompt?.trim()) throw new Error('run requires a prompt');
-        const requestedSessionId = params.sessionId;
+        const { sessionId: requestedSessionId, forkFrom } = params;
         const resumeRequested = requestedSessionId !== undefined;
+        if (forkFrom !== undefined) {
+          if (resumeRequested) throw new Error('Specify forkFrom or sessionId, not both');
+          if (!forkFrom.trim()) throw new Error('forkFrom cannot be empty');
+        }
         if (resumeRequested && !requestedSessionId.trim())
           throw new Error('sessionId cannot be empty');
         const args = params.args ?? [];
@@ -2188,6 +2197,7 @@ export default function piProc(pi: ExtensionAPI) {
             // Keep owned controls before caller tokens: -- and dangling options cannot swallow them.
             // Put a session option directly after --print so it cannot consume a caller message.
             '--print',
+            ...(forkFrom === undefined ? [] : ['--fork', forkFrom]),
             resumeRequested ? '--session' : '--session-id',
             sessionId,
             ...args,

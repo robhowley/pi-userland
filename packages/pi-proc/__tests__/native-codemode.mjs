@@ -66,11 +66,12 @@ try {
       arguments: args,
     });
   assert.equal(tool.parameters.type, 'object'); // Provider-facing root must remain an object.
+  assert.equal(tool.parameters.properties.forkFrom.type, 'string');
   for (const args of [
     { action: 'run', prompt: 'worker', timeoutMs: 1 },
     { action: 'run', prompt: 'worker', mode: 'sync', timeoutMs: 2_147_483_647 },
     { action: 'run', prompt: 'worker', mode: 'async', timeoutMs: 2000 },
-    { action: 'run', prompt: 'worker', mode: 'detached' },
+    { action: 'run', prompt: 'worker', mode: 'detached', forkFrom: './source.jsonl' },
     { action: 'wait', runIds: [runId], timeoutMs: 0 },
     { action: 'wait', runIds: [runId], timeoutMs: 0.5 },
     { action: 'stop', runIds: [runId] },
@@ -125,7 +126,9 @@ try {
     const detached = input.split('} | {').find((branch) => branch.includes('mode: "detached"'));
     if (!input.includes('timeoutMs?: number') || !detached || detached.includes('timeoutMs'))
       throw new Error('missing run deadline discrimination: ' + declaration);
-    const run = await tools.pi_process({ action: 'run', prompt: 'fake worker smoke', timeoutMs: 2000 });
+    if (!input.includes('forkFrom?: string') || !detached.includes('forkFrom?: string'))
+      throw new Error('missing fork source parameter: ' + declaration);
+    const run = await tools.pi_process({ action: 'run', prompt: 'fake worker smoke', forkFrom: 'smoke-source', timeoutMs: 2000 });
     if (typeof run !== 'object' || run.action !== 'run' || run.status !== 'completed' || run.result !== 'worker prose, not JSON')
       throw new Error('run did not return an object with free-form worker text');
     const waited = await tools.pi_process({ action: 'wait', runIds: ['${runId}'], timeoutMs: 0 });

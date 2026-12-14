@@ -253,6 +253,27 @@ test('standalone -- preserves launch controls for fresh and resumed sessions', a
   assert.deepEqual(resumedArgs.messages, []);
 });
 
+test('fork preserves the source and caller tokens without turning literal --fork into an option', async () => {
+  const forkFrom = './sessions/source file.jsonl ';
+  const args = ['--append-system-prompt', '--fork', '--', '--fork', 'literal'];
+  const result = await run({ forkFrom, args });
+  const { argv } = JSON.parse(result.result);
+  assert.deepEqual(argv, [
+    '--print',
+    '--fork',
+    forkFrom,
+    '--session-id',
+    result.sessionId,
+    ...args,
+  ]);
+  const parsed = parseArgs(argv);
+  assert.equal(parsed.fork, forkFrom);
+  assert.equal(parsed.sessionId, result.sessionId);
+  assert.equal(parsed.session, undefined);
+  assert.deepEqual(parsed.appendSystemPrompt, ['--fork']);
+  assert.deepEqual(parsed.messages, ['--fork', 'literal']);
+});
+
 test.each([
   ['--provider'],
   ['--append-system-prompt'],
