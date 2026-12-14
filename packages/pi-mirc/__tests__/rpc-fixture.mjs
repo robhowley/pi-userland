@@ -8,6 +8,28 @@ if (process.argv.includes('--version')) {
   process.stdout.write(`${process.env.TEST_RPC_VERSION || '1.8.0'}\n`);
   process.exit(0);
 }
+const brokenPipePid = process.env.TEST_RPC_BROKEN_PIPE_PID;
+if (brokenPipePid && !fs.existsSync(brokenPipePid)) {
+  // Read the handshake without giving Node ownership of fd 0 through process.stdin.
+  const byte = Buffer.alloc(1);
+  let line = '';
+  while (fs.readSync(0, byte, 0, 1, null) === 1 && byte[0] !== 10) line += byte.toString();
+  const request = JSON.parse(line);
+  if (request.type !== 'get_state') throw new Error('Expected the startup handshake');
+  fs.closeSync(0);
+  process.on('SIGTERM', () => {});
+  fs.writeFileSync(brokenPipePid, String(process.pid));
+  setTimeout(() => process.exit(23), 8_000);
+  while (!fs.existsSync(gate)) await delay(15);
+  send({
+    type: 'response',
+    command: 'get_state',
+    id: request.id,
+    success: true,
+    data: { sessionId: 'fixture-broken-pipe-9db7' },
+  });
+  await new Promise(() => {}); // Stay alive until the board kills us or the timer fires.
+}
 if (pidFile) {
   process.on('SIGTERM', () => {});
   process.stdin.once('end', () => process.exit(0));
@@ -51,10 +73,21 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         queue.steering.length + queue.followUp.length + (commandConfig.pending ?? 0),
     };
     if (!ready) {
-      send({ ...response, id: 'not-the-request', data });
+      if (!process.argv.includes(process.env.TEST_RPC_SILENT_SESSION)) {
+        send({ ...response, id: 'not-the-request', data });
+        send({ ...response, command: 'wrong-command', data });
+      }
+      if (process.env.TEST_RPC_STARTUP_STDERR) {
+        process.stderr.write(`${process.env.TEST_RPC_STARTUP_STDERR}\n`);
+      }
       while (!fs.existsSync(gate)) await delay(15);
-      if (fs.readFileSync(gate, 'utf8') === 'reject') {
-        send({ ...response, success: false, error: 'fixture rejected get_state' });
+      const verdict = fs.readFileSync(gate, 'utf8');
+      if (verdict === 'reject') {
+        send({ ...response, success: false, error: 'fixture-rejected-RPC-payload-91e1' });
+        continue;
+      }
+      if (verdict === 'malformed') {
+        reply({ sessionId: 42, detail: 'fixture-malformed-RPC-payload-b601' });
         continue;
       }
       ready = true;
