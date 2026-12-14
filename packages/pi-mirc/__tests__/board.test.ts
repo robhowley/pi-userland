@@ -43,12 +43,31 @@ function extension() {
     isIdle: () => true,
     abort,
   } as unknown as ExtensionCommandContext;
-  return { command: (args: string) => handler(args, ctx), ui, on, sendUserMessage, abort };
+  const emit = (event: string, payload?: unknown) =>
+    on.mock.calls.find(([name]) => name === event)![1](payload, ctx);
+  return { command: (args: string) => handler(args, ctx), ui, emit, sendUserMessage, abort };
+}
+
+function wrapFirstPiStream(
+  read: (reader: ReadableStreamDefaultReader<Uint8Array>) => ReturnType<typeof reader.read>,
+) {
+  let streamUrl: string | URL | undefined;
+  vi.stubGlobal('fetch', async (...args: Parameters<typeof harness.fetchBoard>) => {
+    const res = await harness.fetchBoard(...args);
+    if (streamUrl || new URL(args[0]).pathname !== '/api/events' || !res.ok) return res;
+    streamUrl = args[0];
+    const reader = res.body!.getReader();
+    return {
+      ok: res.ok,
+      body: { getReader: () => ({ read: () => read(reader), cancel: () => reader.cancel() }) },
+    };
+  });
+  return () => streamUrl!;
 }
 
 test('/mirc reports a board bind failure, then starts, attaches and detaches on retry', async () => {
   harness = await setup();
-  const { command, ui, on, sendUserMessage } = extension();
+  const { command, ui, emit, sendUserMessage } = extension();
   await command('help');
   expect(ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('/mirc detach'), 'info');
   expect(await fs.stat(harness.env.TEST_BOARD_PID).catch(() => undefined)).toBeUndefined();
@@ -64,11 +83,14 @@ test('/mirc reports a board bind failure, then starts, attaches and detaches on 
     'info',
   );
   expect(await state('project')).toMatchObject({ type: 'attached', status: 'idle', online: true });
-  await harness.request('/api/bridge', {
-    channel: 'project',
-    author: 'rob',
-    message: 'terminal echo',
-  });
+  await emit('input', { source: 'interactive', text: 'terminal echo' });
+  expect(await messages('project')).toContainEqual(
+    expect.objectContaining({ author: 'rob', text: 'terminal echo', fromTerminal: true }),
+  );
+  await emit('agent_start');
+  expect(await state('project')).toMatchObject({ status: 'thinking...', busy: true, online: true });
+  await emit('agent_settled');
+  expect(await state('project')).toMatchObject({ status: 'idle', busy: false, online: true });
   await send('project', 'from browser');
   await waitFor(() => sendUserMessage.mock.calls.length, 'browser input forwarded');
   expect(sendUserMessage.mock.calls).toEqual([['from browser', undefined]]);
@@ -77,8 +99,7 @@ test('/mirc reports a board bind failure, then starts, attaches and detaches on 
   expect(ui.notify).toHaveBeenLastCalledWith('Detached from #project', 'info');
   await command('Desk');
   expect(await state('desk')).toMatchObject({ type: 'attached', online: true });
-  const [shutdown] = on.mock.calls.find(([event]) => event === 'session_shutdown')!.slice(1);
-  await shutdown();
+  await emit('session_shutdown');
   expect(await state('desk')).toMatchObject({ status: 'detached', online: false });
 });
 
@@ -125,6 +146,179 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
   }
 });
 
+test('a second terminal cannot take a live channel and can reuse it after owner detach', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const owner = extension();
+  const other = extension();
+  try {
+    await owner.command('Desk');
+    await owner.emit('agent_start');
+    await other.command('#dEsK');
+    expect
+      .soft(other.ui.notify)
+      .toHaveBeenLastCalledWith(
+        expect.stringMatching(/#desk.*already attached.*Choose a different channel/),
+        'error',
+      );
+    expect.soft(await state('desk')).toMatchObject({ status: 'thinking...', online: true });
+    await send('desk', 'for the current owner');
+    await send('desk', '/stop');
+    await waitFor(() => owner.abort.mock.calls.length, 'current owner receives abort');
+    expect(owner.sendUserMessage.mock.calls).toEqual([['for the current owner', undefined]]);
+    expect.soft(other.sendUserMessage).not.toHaveBeenCalled();
+    expect.soft(other.abort).not.toHaveBeenCalled();
+    await owner.command('detach');
+    await other.command('desk');
+    expect(other.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    await send('desk', 'for the new owner');
+    await send('desk', '/stop');
+    await waitFor(() => other.abort.mock.calls.length, 'new owner receives abort');
+    expect(other.sendUserMessage).toHaveBeenLastCalledWith('for the new owner', undefined);
+    expect(owner.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(owner.abort).toHaveBeenCalledTimes(1);
+  } finally {
+    await owner.command('detach');
+    await other.command('detach');
+  }
+});
+
+test('a killed terminal cannot bridge or detach its replacement while its close is unread', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const old = extension();
+  const replacement = extension();
+  let releaseRead!: () => void;
+  const held = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  wrapFirstPiStream(async (reader) => {
+    await held;
+    return reader.read();
+  });
+  try {
+    await old.command('Desk');
+    expect(old.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    await send('lobby', '/kill desk');
+    await replacement.command('Desk');
+    expect(await state('desk')).toMatchObject({ status: 'idle', online: true });
+    expect(old.ui.notify).not.toHaveBeenCalledWith(expect.stringContaining('Closed #desk'), 'info');
+
+    await old.emit('input', { source: 'interactive', text: 'old terminal echo' });
+    await old.emit('agent_start');
+    expect
+      .soft(await messages('desk'))
+      .not.toContainEqual(expect.objectContaining({ text: 'old terminal echo' }));
+    expect.soft(await state('desk')).toMatchObject({ status: 'idle', busy: false, online: true });
+    await old.emit('session_shutdown');
+    expect(await state('desk')).toMatchObject({ status: 'idle', online: true });
+
+    await replacement.emit('input', { source: 'interactive', text: 'new terminal echo' });
+    expect(await messages('desk')).toContainEqual(
+      expect.objectContaining({ text: 'new terminal echo', fromTerminal: true }),
+    );
+    await send('desk', 'for the replacement with close still unread');
+    await send('desk', '/stop');
+    await waitFor(() => replacement.abort.mock.calls.length, 'replacement receives abort');
+    expect(replacement.sendUserMessage.mock.calls).toEqual([
+      ['for the replacement with close still unread', undefined],
+    ]);
+    expect(old.sendUserMessage).not.toHaveBeenCalled();
+    expect(old.abort).not.toHaveBeenCalled();
+  } finally {
+    releaseRead();
+    await old.command('detach');
+    await replacement.command('detach');
+  }
+});
+
+test('only the selected stream can deliver, and buffered frames cannot follow a local reattach', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = extension();
+  let releaseRead!: () => void;
+  const held = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  let buffered: Buffer | undefined;
+  const oldStream = wrapFirstPiStream(async (reader) => {
+    // Return the real prompt, abort, and close together, after the terminal has reattached.
+    const chunks = [];
+    for (let part = await reader.read(); !part.done; part = await reader.read()) {
+      chunks.push(part.value);
+    }
+    buffered = Buffer.concat(chunks);
+    await held;
+    return { done: false, value: buffered };
+  });
+  async function expectOldStreamRejected() {
+    const res = await harness.fetchBoard(oldStream(), { signal: AbortSignal.timeout(1000) });
+    await res.body?.cancel();
+    expect(res.status).toBe(409);
+  }
+  try {
+    await terminal.command('Desk');
+    await expectOldStreamRejected();
+    await send('desk', 'buffered for the old attachment');
+    await send('desk', '/stop');
+    await send('lobby', '/kill desk');
+    const frames = await waitFor(() => buffered?.toString(), 'old stream ends with close');
+    expect(frames).toMatch(
+      /buffered for the old attachment[\s\S]*"action":"abort"[\s\S]*"action":"close"/,
+    );
+    await terminal.command('Desk');
+    await expectOldStreamRejected();
+    releaseRead();
+
+    await send('desk', 'for the new attachment');
+    await send('desk', '/stop');
+    await waitFor(() => terminal.abort.mock.calls.length, 'new attachment receives abort');
+    expect(terminal.sendUserMessage.mock.calls).toEqual([['for the new attachment', undefined]]);
+    expect(terminal.abort).toHaveBeenCalledTimes(1);
+    expect(terminal.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    expect(terminal.ui.notify).not.toHaveBeenCalledWith(
+      expect.stringContaining('Closed #desk'),
+      'info',
+    );
+    expect(await state('desk')).toMatchObject({ status: 'idle', online: true });
+  } finally {
+    releaseRead();
+    await terminal.command('detach');
+  }
+});
+
+test('losing the selected stream frees the channel for the next terminal', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const { channel, attachmentId } = (await harness.request('/api/attach', { channel: 'desk' })) as {
+    channel: string;
+    attachmentId: string;
+  };
+  expect(await state('desk')).toMatchObject({ online: false });
+  const params = new URLSearchParams({ channel, attachmentId });
+  const signal = new AbortController();
+  try {
+    const stream = await harness.fetchBoard(`${harness.url}/api/events?${params}`, {
+      signal: signal.signal,
+    });
+    expect(stream.ok).toBe(true);
+    expect(await state('desk')).toMatchObject({ status: 'idle', online: true });
+    signal.abort();
+    await waitFor(async () => (await state('desk'))?.status === 'detached', 'lost stream release');
+    expect(await state('desk')).toMatchObject({ online: false, busy: false });
+  } finally {
+    signal.abort();
+  }
+  const next = extension();
+  try {
+    await next.command('Desk');
+    expect(next.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    expect(await state('desk')).toMatchObject({ status: 'idle', online: true });
+  } finally {
+    await next.command('detach');
+  }
+});
+
 test('/kill clears the old attachment without detaching or prompting through its replacement', async () => {
   harness = await setup();
   await harness.startBoard();
@@ -147,8 +341,7 @@ test('/kill clears the old attachment without detaching or prompting through its
       1500,
     );
     expect(old.ui.setStatus).toHaveBeenLastCalledWith('mirc', undefined);
-    const [, shutdown] = old.on.mock.calls.find(([event]) => event === 'session_shutdown')!;
-    await shutdown();
+    await old.emit('session_shutdown');
     await send('desk', 'for the replacement');
     await waitFor(
       () => replacement.sendUserMessage.mock.calls.length,

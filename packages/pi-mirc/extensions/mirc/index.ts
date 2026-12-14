@@ -7,6 +7,8 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 
 const USAGE = '/mirc [channel] to start the board and attach; /mirc detach (or off) to disconnect.';
 
+type Attachment = { channel: string; attachmentId: string; controller: AbortController };
+
 function hostCli() {
   if (process.env['PI_CODING_AGENT'] !== 'true' || !process.argv[1]) return undefined;
   try {
@@ -25,8 +27,14 @@ export default function (pi: ExtensionAPI) {
   const boardScript =
     process.env['PI_BOARD_SCRIPT'] ||
     fileURLToPath(new URL('../../server/board.mjs', import.meta.url));
-  let attachedChannel: string | null = null;
-  let sseAbort: AbortController | null = null;
+  let attachment: Attachment | undefined;
+  let pendingChange = Promise.resolve();
+
+  function changeAttachment(change: () => Promise<void>) {
+    const result = pendingChange.then(change);
+    pendingChange = result.catch(() => {});
+    return result;
+  }
 
   async function health(): Promise<string | undefined> {
     try {
@@ -116,27 +124,33 @@ export default function (pi: ExtensionAPI) {
   }
 
   function clearAttachment() {
-    const channel = attachedChannel;
-    attachedChannel = null;
-    sseAbort?.abort();
-    sseAbort = null;
-    return channel;
+    const current = attachment;
+    attachment = undefined;
+    current?.controller.abort();
+    return current;
   }
 
   async function detach() {
-    const channel = clearAttachment();
-    if (channel) await postUpdate('/api/detach', { channel });
+    const current = clearAttachment();
+    if (!current) return;
+    const { channel, attachmentId } = current;
+    await postUpdate('/api/detach', { channel, attachmentId });
     return channel;
   }
 
-  async function startEventStream(channel: string, ctx: ExtensionContext) {
-    sseAbort?.abort();
-    const controller = new AbortController();
-    sseAbort = controller;
+  function bridge(update: Record<string, unknown>) {
+    if (!attachment) return;
+    const { channel, attachmentId } = attachment;
+    return postUpdate('/api/bridge', { ...update, channel, attachmentId });
+  }
+
+  async function startEventStream(current: Attachment, ctx: ExtensionContext) {
+    const { channel, attachmentId, controller } = current;
+    const params = new URLSearchParams({ channel, attachmentId });
     const timer = setTimeout(() => controller.abort(), 1500);
     let res: Response;
     try {
-      res = await fetch(`${baseUrl}/api/events`, { signal: controller.signal });
+      res = await fetch(`${baseUrl}/api/events?${params}`, { signal: controller.signal });
     } finally {
       clearTimeout(timer);
     }
@@ -149,12 +163,12 @@ export default function (pi: ExtensionAPI) {
     void (async () => {
       let buf = '';
       try {
-        while (!controller.signal.aborted) {
+        while (attachment === current) {
           const { done, value } = await reader.read();
-          if (done || controller.signal.aborted) break;
+          if (done || attachment !== current) break;
           buf += decoder.decode(value, { stream: true });
           let split;
-          while ((split = buf.indexOf('\n\n')) !== -1) {
+          while (attachment === current && (split = buf.indexOf('\n\n')) !== -1) {
             const frame = buf.slice(0, split).split('\n');
             buf = buf.slice(split + 2);
             const event = frame
@@ -178,7 +192,7 @@ export default function (pi: ExtensionAPI) {
             } else if (event === 'control' && payload.action === 'abort') {
               ctx.abort();
             } else if (event === 'control' && payload.action === 'close') {
-              // The board already closed this channel. A detach request could hit its replacement.
+              // The board already released this attachment.
               clearAttachment();
               ctx.ui.setStatus('mirc', undefined);
               ctx.ui.notify(`Closed #${channel} on the board. Run /mirc to attach again.`, 'info');
@@ -190,10 +204,15 @@ export default function (pi: ExtensionAPI) {
         // Report unexpected stream closure below; an explicit detach is silent.
       } finally {
         await reader.cancel().catch(() => {});
-        if (sseAbort === controller && !controller.signal.aborted) {
-          await detach();
-          ctx.ui.setStatus('mirc', undefined);
-          ctx.ui.notify('mPiRC disconnected. Run /mirc to attach again.', 'warning');
+        if (attachment === current) {
+          // Keep a reattach from racing the detach request if the server has not seen EOF yet.
+          void changeAttachment(async () => {
+            if (attachment !== current) return;
+            const detached = detach();
+            ctx.ui.setStatus('mirc', undefined);
+            ctx.ui.notify('mPiRC disconnected. Run /mirc to attach again.', 'warning');
+            await detached;
+          });
         }
       }
     })();
@@ -201,46 +220,63 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand('mirc', {
     description: USAGE,
-    handler: async (args, ctx) => {
-      const sub = args.trim();
-      if (sub === 'help') {
-        ctx.ui.notify(USAGE, 'info');
-        return;
-      }
-      if (sub === 'off' || sub === 'detach') {
-        const channel = await detach();
-        ctx.ui.setStatus('mirc', undefined);
-        ctx.ui.notify(channel ? `Detached from #${channel}` : 'No mPiRC channel attached.', 'info');
-        return;
-      }
+    handler: (args, ctx) =>
+      changeAttachment(async () => {
+        const sub = args.trim();
+        if (sub === 'help') {
+          ctx.ui.notify(USAGE, 'info');
+          return;
+        }
+        if (sub === 'off' || sub === 'detach') {
+          const channel = await detach();
+          ctx.ui.setStatus('mirc', undefined);
+          ctx.ui.notify(
+            channel ? `Detached from #${channel}` : 'No mPiRC channel attached.',
+            'info',
+          );
+          return;
+        }
 
-      try {
-        const lanUrl = await ensureServerRunning(ctx.cwd);
-        const channel = sub || path.basename(ctx.cwd);
-        await detach();
-        const res = await postJson('/api/attach', {
-          channel,
-          cwd: ctx.cwd,
-          topic: `Terminal session in ${ctx.cwd}`,
-        });
-        const info = (await res.json()) as { channel?: string; lanUrl?: string };
-        if (!info.channel) throw new Error('Board did not return an attached channel.');
-        attachedChannel = info.channel;
-        await startEventStream(info.channel, ctx);
-        ctx.ui.setStatus('mirc', `IRC #${info.channel}`);
-        ctx.ui.notify(`Attached to #${info.channel} → ${info.lanUrl || lanUrl}`, 'info');
-      } catch (err) {
-        await detach();
-        ctx.ui.setStatus('mirc', undefined);
-        ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
-      }
-    },
+        try {
+          const lanUrl = await ensureServerRunning(ctx.cwd);
+          const channel = sub || path.basename(ctx.cwd);
+          await detach();
+          const res = await postJson('/api/attach', {
+            channel,
+            cwd: ctx.cwd,
+            topic: `Terminal session in ${ctx.cwd}`,
+          });
+          const info = (await res.json()) as {
+            channel?: string;
+            attachmentId?: string;
+            lanUrl?: string;
+          };
+          if (!info.channel || !info.attachmentId) {
+            throw new Error(
+              'Board did not return an attachment ID. Restart the board and retry /mirc.',
+            );
+          }
+          const current = {
+            channel: info.channel,
+            attachmentId: info.attachmentId,
+            controller: new AbortController(),
+          };
+          attachment = current;
+          await startEventStream(current, ctx);
+          if (attachment !== current) return;
+          ctx.ui.setStatus('mirc', `IRC #${info.channel}`);
+          ctx.ui.notify(`Attached to #${info.channel} → ${info.lanUrl || lanUrl}`, 'info');
+        } catch (err) {
+          await detach();
+          ctx.ui.setStatus('mirc', undefined);
+          ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
+        }
+      }),
   });
 
   pi.on('input', async (event) => {
-    if (attachedChannel && event.source !== 'extension' && !event.text.startsWith('/')) {
-      await postUpdate('/api/bridge', {
-        channel: attachedChannel,
+    if (event.source !== 'extension' && !event.text.startsWith('/')) {
+      await bridge({
         author: 'rob',
         kind: 'chat',
         message: event.text,
@@ -250,36 +286,29 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on('agent_start', async () => {
-    if (attachedChannel)
-      await postUpdate('/api/bridge', {
-        channel: attachedChannel,
-        status: 'thinking...',
-        busy: true,
-      });
+    await bridge({ status: 'thinking...', busy: true });
   });
 
   pi.on('tool_execution_start', async (event) => {
-    if (!attachedChannel) return;
+    if (!attachment) return;
     const args = event.args as Record<string, unknown> | undefined;
     const hint = String(args?.['path'] || args?.['command'] || '').slice(0, 48);
-    await postUpdate('/api/bridge', {
-      channel: attachedChannel,
+    await bridge({
       status: `running ${event.toolName}${hint ? ` (${hint})` : ''}...`,
       busy: true,
     });
   });
 
   pi.on('message_end', async (event) => {
-    if (!attachedChannel || event.message.role !== 'assistant') return;
+    if (!attachment || event.message.role !== 'assistant') return;
     const text = event.message.content
       .filter((block) => block.type === 'text')
       .map((block) => block.text)
       .join('\n')
       .trim();
     if (text) {
-      await postUpdate('/api/bridge', {
-        channel: attachedChannel,
-        author: `pi-${attachedChannel}`,
+      await bridge({
+        author: `pi-${attachment.channel}`,
         kind: 'chat',
         message: text,
       });
@@ -287,11 +316,12 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on('agent_settled', async () => {
-    if (attachedChannel)
-      await postUpdate('/api/bridge', { channel: attachedChannel, status: 'idle', busy: false });
+    await bridge({ status: 'idle', busy: false });
   });
 
-  pi.on('session_shutdown', async () => {
-    await detach();
-  });
+  pi.on('session_shutdown', () =>
+    changeAttachment(async () => {
+      await detach();
+    }),
+  );
 }

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 
 const PORT = Number(process.env.PI_BOARD_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
@@ -83,10 +84,15 @@ for (const channel of Object.values(meta.channels)) {
 }
 
 const rpcWorkers = new Map();
+const attachments = new Map();
 const sseClients = new Set();
 
+function eventFrame(event, payload) {
+  return `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+}
+
 function broadcast(event, payload) {
-  const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+  const data = eventFrame(event, payload);
   for (const res of sseClients) {
     try {
       res.write(data);
@@ -144,6 +150,14 @@ function setChannelStatus(ch, statusText, busy = false, turnStart = null) {
     online: isOnline(meta.channels[ch]),
     turnStart: meta.channels[ch]?.turnStart || null,
   });
+}
+
+function detachChannel(ch, owner) {
+  if (attachments.get(ch) !== owner) return;
+  attachments.delete(ch);
+  owner.stream?.end();
+  appendMessage(ch, { kind: 'system', text: `Terminal session detached from #${ch}` });
+  setChannelStatus(ch, 'detached', false);
 }
 
 function ensureRpcWorker(ch) {
@@ -304,7 +318,8 @@ function sendPromptToChannel(ch, text, author = 'rob') {
   }
 
   if (info.type === 'attached') {
-    appendMessage(ch, { kind: 'chat', author, text });
+    const entry = appendMessage(ch, { kind: 'chat', author, text });
+    attachments.get(ch)?.stream?.write(eventFrame('message', entry));
     return;
   }
 
@@ -405,13 +420,15 @@ function handleCommand(ch, rawText, author = 'rob') {
         author: 'system',
         text: `Sent abort signal to pi-${ch}`,
       });
-    } else if (meta.channels[ch]?.type === 'attached') {
-      broadcast('control', { channel: ch, action: 'abort' });
-      appendMessage(ch, {
-        kind: 'system',
-        author: 'system',
-        text: `Sent abort signal to attached session #${ch}`,
-      });
+    } else {
+      const stream = attachments.get(ch)?.stream;
+      if (stream) {
+        stream.write(eventFrame('control', { channel: ch, action: 'abort' }));
+        appendMessage(ch, {
+          kind: 'system',
+          text: `Sent abort signal to attached session #${ch}`,
+        });
+      }
     }
     return {};
   }
@@ -424,9 +441,9 @@ function handleCommand(ch, rawText, author = 'rob') {
       rpcWorkers.delete(target);
       worker.proc.kill(worker.ready ? 'SIGTERM' : 'SIGKILL');
     }
-    if (meta.channels[target]?.type === 'attached') {
-      broadcast('control', { channel: target, action: 'close' });
-    }
+    const owner = attachments.get(target);
+    attachments.delete(target);
+    owner?.stream?.end(eventFrame('control', { channel: target, action: 'close' }));
     delete meta.channels[target];
     saveMeta(meta);
     broadcast('channels', getChannelList());
@@ -445,7 +462,7 @@ function handleCommand(ch, rawText, author = 'rob') {
 function isOnline(channel) {
   return (
     channel?.type === 'lobby' ||
-    (channel?.type === 'attached' && channel.status !== 'detached') ||
+    (channel?.type === 'attached' && Boolean(attachments.get(channel.name)?.stream)) ||
     (channel?.type === 'rpc' && rpcWorkers.get(channel.name)?.ready === true)
   );
 }
@@ -1437,14 +1454,28 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/events') {
+    const ch = url.searchParams.get('channel');
+    const isPiStream = url.searchParams.has('attachmentId');
+    if (isPiStream) {
+      const owner = attachments.get(ch);
+      if (!owner || owner.id !== url.searchParams.get('attachmentId') || owner.stream) {
+        res.writeHead(409);
+        res.end('Attachment is no longer current or already has an event stream');
+        return;
+      }
+      owner.stream = res;
+      res.once('close', () => detachChannel(ch, owner));
+    } else {
+      sseClients.add(res);
+      res.once('close', () => sseClients.delete(res));
+    }
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
     });
     res.write(': connected\n\n');
-    sseClients.add(res);
-    req.on('close', () => sseClients.delete(res));
+    if (isPiStream) broadcast('channels', getChannelList());
     return;
   }
 
@@ -1469,13 +1500,16 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/attach') {
     const body = await readJsonBody(req);
     const ch = sanitizeChannel(body.channel || path.basename(body.cwd || 'terminal'));
-    if (ch === 'lobby' || meta.channels[ch]?.type === 'rpc') {
-      const reason = ch === 'lobby' ? 'reserved' : 'an RPC worker channel';
+    const conflict =
+      (ch === 'lobby' && 'reserved') ||
+      (meta.channels[ch]?.type === 'rpc' && 'an RPC worker channel') ||
+      (attachments.has(ch) && 'already attached to another Pi session');
+    if (conflict) {
       res.writeHead(409, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           ok: false,
-          error: `#${ch} is ${reason}. Choose a different channel for /mirc.`,
+          error: `#${ch} is ${conflict}. Choose a different channel for /mirc.`,
         }),
       );
       return;
@@ -1488,6 +1522,8 @@ const server = http.createServer(async (req, res) => {
       status: 'idle',
       busy: false,
     };
+    const attachmentId = randomUUID();
+    attachments.set(ch, { id: attachmentId, stream: null });
     saveMeta(meta);
     broadcast('channels', getChannelList());
     appendMessage(ch, {
@@ -1496,44 +1532,30 @@ const server = http.createServer(async (req, res) => {
       text: `Terminal session attached to #${ch}`,
     });
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, channel: ch, lanUrl: `http://${LAN_IP}:${PORT}` }));
+    res.end(
+      JSON.stringify({ ok: true, channel: ch, attachmentId, lanUrl: `http://${LAN_IP}:${PORT}` }),
+    );
     return;
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/detach') {
+  if (req.method === 'POST' && ['/api/detach', '/api/bridge'].includes(url.pathname)) {
     const body = await readJsonBody(req);
-    const ch = sanitizeChannel(body.channel || '');
-    if (meta.channels[ch]?.type === 'attached') {
-      appendMessage(ch, {
-        kind: 'system',
-        author: 'system',
-        text: `Terminal session detached from #${ch}`,
-      });
-      setChannelStatus(ch, 'detached', false);
-    }
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true }));
-    return;
-  }
-
-  if (req.method === 'POST' && url.pathname === '/api/bridge') {
-    const body = await readJsonBody(req);
-    const ch = sanitizeChannel(body.channel || '');
-    if (!ch || !meta.channels[ch]) {
-      res.writeHead(404);
-      res.end('Channel not found');
-      return;
-    }
-    if (body.status !== undefined) {
-      setChannelStatus(ch, body.status, Boolean(body.busy));
-    }
-    if (body.message) {
-      appendMessage(ch, {
-        kind: body.kind || 'chat',
-        author: body.author || `pi-${ch}`,
-        text: body.message,
-        fromTerminal: true,
-      });
+    const ch = body.channel;
+    const owner = attachments.get(ch);
+    if (owner && owner.id === body.attachmentId) {
+      if (url.pathname === '/api/detach') {
+        detachChannel(ch, owner);
+      } else {
+        if (body.status !== undefined) setChannelStatus(ch, body.status, Boolean(body.busy));
+        if (body.message) {
+          appendMessage(ch, {
+            kind: body.kind || 'chat',
+            author: body.author || `pi-${ch}`,
+            text: body.message,
+            fromTerminal: true,
+          });
+        }
+      }
     }
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true }));
