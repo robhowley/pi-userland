@@ -1,35 +1,33 @@
 # Synthetic Pi session fixtures
 
-All records were authored for this package. They contain no real user sessions,
-provider output, credentials, or working-project data. Paths under `/synthetic`
-are illustrative and need not exist. The image payload is synthetic base64;
-tests should preserve it as an opaque value rather than decode it as an image.
+From `packages/pi-chronicles`, run `python3 __tests__/fixtures/generate.py` to
+regenerate the fixtures deterministically. This overwrites the four checked-in
+JSONL files, `expected.json`, and `lifecycle.json`.
 
-Regenerate deterministically with `python3 __tests__/fixtures/generate.py`.
-`expected.json` records exact byte sizes, SHA-256 digests, source counts,
-graph references, and unique marker occurrences. Each `searchMarkers` item
-declares whether its token belongs in searchable text or only in preserved raw
-JSON. These are coverage expectations, not claims that any particular test ran.
+All records are synthetic. They contain no real user sessions, provider output,
+credentials, or project data. `/synthetic` paths need not exist. Preserve the
+synthetic base64 image payload as opaque data; it is not a real image.
 
-| File | Coverage |
+| File | What's in it |
 | --- | --- |
-| `full-v3.jsonl` | Every current entry type; all normal message roles; system patches; calls and results; usage; context edits; compaction; multiple branches and roots; images and signatures; Unicode; future fields, roles, and entries |
+| `full-v3.jsonl` | System patches, messages, tool calls and results, usage, context edits, compaction, branches and roots, images and signatures, Unicode, and future fields, roles, and entries |
 | `legacy-v1.jsonl` | Missing version, IDs, and parents; `firstKeptEntryIndex` |
-| `legacy-v2.jsonl` | Tree IDs and legacy `hookMessage` role |
+| `legacy-v2.jsonl` | Tree IDs and the legacy `hookMessage` role |
 | `fork-v3.jsonl` | Parent-session reference and copied entry IDs scoped to a different source |
 
-The v3 corpus intentionally includes unknown future entry/message fields, runtime
-summary roles serialized as messages, every current assistant stop reason, and
-one semantically invalid context-edit target. They exercise tolerant archival
-preservation; they are not all examples of records Pi itself normally emits.
+The v3 inputs include several assistant stop reasons, summary roles serialized
+as messages, and an invalid context-edit target. Use the unusual records to
+check tolerant preservation, not as examples of normal Pi output.
 
-Lifecycle tests should copy these files to a temporary directory before
-appending, truncating, replacing, removing, or partially writing them. Do not
-mutate the checked-in fixtures.
+`expected.json` lists byte sizes, SHA-256 digests, per-file line and entry counts,
+graph references, and marker occurrences. Each `searchMarkers` item says whether
+its token is searchable or raw-only. These are expectations, not test results.
 
-`lifecycle.json` supplies deterministic byte strings and transition recipes for
-first-write/append/replay, a partial final record completed after restart,
-same-size edits preserving timestamps, truncation/inode replacement, and a
-malformed complete line. Counts include the header and exclude malformed lines.
-Each caller must assert the implementation's documented reconciliation policy;
-the recipes do not make mutations by themselves.
+Test on copies in a temporary directory. Never append to, truncate, replace,
+remove, or partially write the checked-in fixtures during tests.
+
+`lifecycle.json` gives byte strings and recipes for first write and append/replay,
+completion of a partial record after restart, same-size edits preserving
+modification times, truncation and inode replacement, and a malformed complete
+line. Complete-record counts include the header but exclude malformed lines.
+The caller applies the steps and asserts the documented reconciliation behavior.
