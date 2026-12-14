@@ -3,7 +3,17 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { VERSION, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import {
+  CONTROL_PROTOCOL,
+  failed,
+  isControlId,
+  isThinkingLevel,
+  parseControl,
+  supportsSessionSettings,
+  type Control,
+  type ControlResult,
+} from '../../server/control-protocol.mjs';
 
 const USAGE = '/mirc [channel] to start the board and attach; /mirc detach (or off) to disconnect.';
 
@@ -160,6 +170,50 @@ export default function (pi: ExtensionAPI) {
     return 'unverified';
   }
 
+  async function runControl(ctx: ExtensionContext, control: Control): Promise<ControlResult> {
+    if (ctx.mode !== 'tui' && ctx.mode !== 'rpc') return failed('unsupported');
+    switch (control.action) {
+      case 'steer':
+      case 'followUp':
+        if (ctx.isIdle()) return failed('idle');
+        pi.sendUserMessage(control.text, {
+          deliverAs: control.action,
+          expandPromptTemplates: false,
+        });
+        // This API returns void. Do not promise the message was queued or started.
+        return { ok: true, disposition: 'submitted' };
+      case 'status': {
+        const level = pi.getThinkingLevel();
+        return isThinkingLevel(level) ? { ok: true, level, busy: !ctx.isIdle() } : failed('failed');
+      }
+      case 'rename':
+        pi.setSessionName(control.name);
+        return { ok: true };
+      case 'compact':
+        if (!ctx.isIdle() || ctx.hasPendingMessages()) return failed('busy');
+        return new Promise((resolve) =>
+          ctx.compact({
+            onComplete: () => resolve({ ok: true }),
+            onError: () => resolve(failed('failed')),
+          }),
+        );
+      case 'thinking': {
+        if (!supportsSessionSettings(VERSION)) return failed('unsupported');
+        pi.setThinkingLevel(control.level);
+        const level = pi.getThinkingLevel();
+        return isThinkingLevel(level) ? { ok: true, level } : failed('failed');
+      }
+      case 'model': {
+        if (!supportsSessionSettings(VERSION)) return failed('unsupported');
+        if (!ctx.isIdle() || ctx.hasPendingMessages()) return failed('busy');
+        const model = ctx.modelRegistry.find(control.provider, control.modelId);
+        return model && (await pi.setModel(model)) ? { ok: true } : failed('failed');
+      }
+      case 'clearQueue':
+        return failed('unsupported');
+    }
+  }
+
   async function startEventStream(current: Attachment, ctx: ExtensionContext) {
     const { channel, attachmentId, controller } = current;
     const eventsUrl = `${baseUrl}/api/events?${new URLSearchParams({ channel, attachmentId })}`;
@@ -204,7 +258,30 @@ export default function (pi: ExtensionAPI) {
               payload.author === 'rob' &&
               !payload.fromTerminal;
             const isAbort = event === 'control' && payload.action === 'abort';
-            if (isPrompt || isAbort) {
+            if (event === 'session-control') {
+              const control = parseControl(payload.control);
+              const id: unknown = payload.id;
+              if (!control || !isControlId(id)) continue;
+              const selection = await checkSelectedStream(
+                `${eventsUrl}&controlId=${encodeURIComponent(id)}`,
+              );
+              if (attachment !== current || selection === 'unselected') continue;
+              void (async () => {
+                const result =
+                  selection === 'selected'
+                    ? await runControl(ctx, control).catch(() => failed('failed'))
+                    : failed('unverified');
+                if (attachment === current) {
+                  await postUpdate('/api/control-result', {
+                    channel,
+                    attachmentId,
+                    id,
+                    action: control.action,
+                    result,
+                  });
+                }
+              })();
+            } else if (isPrompt || isAbort) {
               // Buffered frames may have been written before the board released this attachment.
               const selection = await checkSelectedStream(eventsUrl);
               if (attachment !== current || selection === 'unselected') continue;
@@ -289,6 +366,7 @@ export default function (pi: ExtensionAPI) {
             channel,
             cwd: ctx.cwd,
             topic: `Terminal session in ${ctx.cwd}`,
+            controls: CONTROL_PROTOCOL,
           });
           const info = (await res.json()) as {
             channel?: string;
@@ -307,6 +385,7 @@ export default function (pi: ExtensionAPI) {
           };
           attachment = current;
           await startEventStream(current, ctx);
+          if (attachment === current && !ctx.isIdle()) await bridge({ status: 'busy', busy: true });
           if (attachment !== current) return;
           ctx.ui.setStatus('mirc', `IRC #${info.channel}`);
           ctx.ui.notify(`Attached to #${info.channel} → ${info.lanUrl || lanUrl}`, 'info');

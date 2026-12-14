@@ -47,6 +47,12 @@ function launchRpc(harness, args) {
   };
 }
 
+async function control(harness, channel, action, args = {}) {
+  const current = (await harness.request('/api/channels')).find((c) => c.name === channel);
+  assert(current?.online && current.controls && current.controlView);
+  return harness.request('/api/control', { channel, view: current.controlView, action, ...args });
+}
+
 async function checkWorker(harness, name) {
   await harness.request('/api/send', { channel: 'lobby', text: `/new ${name}` });
   const channel = await waitFor(
@@ -75,9 +81,38 @@ async function checkWorker(harness, name) {
   assert.equal(response.record.id, 'mirc-ready');
   assert.equal(response.record.success, true);
   assert.equal(response.record.data.messageCount, 0);
+  const status = await control(harness, name, 'status');
+  assert.deepEqual(status, {
+    ok: true,
+    busy: false,
+    compacting: false,
+    level: 'off',
+    pending: 0,
+    messages: 0,
+    toolCalls: 0,
+    tokens: 0,
+    levels: ['off'],
+  });
+  assert.deepEqual(await control(harness, name, 'clearQueue'), {
+    ok: true,
+    steering: 0,
+    followUp: 0,
+  });
+  assert.deepEqual(await control(harness, name, 'rename', { name: 'Isolated worker' }), {
+    ok: true,
+  });
+  assert.deepEqual(await control(harness, name, 'thinking', { level: 'high' }), {
+    ok: true,
+    level: 'off',
+  });
+  assert.deepEqual(
+    await control(harness, name, 'model', { provider: 'missing', modelId: 'unknown' }),
+    { ok: false, error: 'failed' },
+  );
+  assert.deepEqual(await control(harness, name, 'compact'), { ok: false, error: 'failed' });
   await harness.request('/api/send', { channel: name, text: '/kill' });
   console.log(
-    `${name}: ${response.entry} returned ${response.record.id} get_state success with an empty session`,
+    `${name}: ${response.entry} returned ${response.record.id} and verified bounded controls on an empty session`,
   );
 }
 
@@ -90,6 +125,7 @@ try {
       [
         'pack',
         '--json',
+        '--offline',
         '--ignore-scripts',
         '--userconfig',
         '/dev/null',
@@ -161,6 +197,28 @@ try {
       await new Promise((resolve) => foreign.close(resolve));
     }
     await command('attach', '/mirc Desk', 'Attached to #desk');
+    assert.deepEqual(await control(viaExtension, 'desk', 'status'), {
+      ok: true,
+      busy: false,
+      level: 'off',
+    });
+    assert.deepEqual(await control(viaExtension, 'desk', 'rename', { name: 'Isolated terminal' }), {
+      ok: true,
+    });
+    const renamed = await parent.send({ id: 'renamed-attached', type: 'get_state' });
+    assert.equal(renamed.data.sessionName, 'Isolated terminal');
+    assert.deepEqual(await control(viaExtension, 'desk', 'thinking', { level: 'high' }), {
+      ok: true,
+      level: 'off',
+    });
+    assert.deepEqual(
+      await control(viaExtension, 'desk', 'model', { provider: 'missing', modelId: 'unknown' }),
+      { ok: false, error: 'failed' },
+    );
+    assert.deepEqual(await control(viaExtension, 'desk', 'compact'), {
+      ok: false,
+      error: 'failed',
+    });
     assert(
       await fs.readFile(viaExtension.env.TEST_BOARD_PID, 'utf8'),
       'Track the detached server for cleanup',

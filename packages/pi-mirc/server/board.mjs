@@ -1,10 +1,24 @@
-/* global process, console, setTimeout, clearTimeout, URL */
+/* global process, console, setTimeout, clearTimeout, URL, AbortController */
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import {
+  CONTROL_PROTOCOL,
+  isPlainPrompt,
+  parseAttachedResult,
+  parseControl,
+  THINKING_LEVELS,
+} from './control-protocol.mjs';
+import {
+  acceptWorkerReply,
+  disconnectControls,
+  probeSessionSettings,
+  runWorkerControl,
+  waitForReply,
+} from './worker-controls.mjs';
 
 const PORT = Number(process.env.PI_BOARD_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
@@ -151,7 +165,7 @@ function setChannelStatus(ch, statusText, busy = false, turnStart = null) {
     channel: ch,
     status: statusText,
     busy,
-    online: isOnline(meta.channels[ch]),
+    ...channelConnection(meta.channels[ch]),
     turnStart: meta.channels[ch]?.turnStart || null,
   });
 }
@@ -159,6 +173,7 @@ function setChannelStatus(ch, statusText, busy = false, turnStart = null) {
 function detachChannel(ch, owner, text = `Terminal session detached from #${ch}`) {
   if (attachments.get(ch) !== owner) return;
   attachments.delete(ch);
+  disconnectControls(owner);
   clearTimeout(owner.pendingTimeout);
   owner.stream?.end();
   appendMessage(ch, { kind: 'system', text });
@@ -173,11 +188,21 @@ function ensureRpcWorker(ch) {
   const cwd = info.cwd && fs.existsSync(info.cwd) ? info.cwd : process.cwd();
   const executable = WORKER_CLI || (HOST_CLI ? process.execPath : 'pi');
   const args = !WORKER_CLI && HOST_CLI ? [HOST_CLI] : [];
-  const proc = spawn(executable, [...args, '--mode', 'rpc', '--session', channelSessionPath(ch)], {
-    cwd,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  const worker = { proc, ready: false, pending: [], textAccum: '', turnStart: null };
+  const rpcArgs = [...args, '--mode', 'rpc', '--session', channelSessionPath(ch)];
+  const proc = spawn(executable, rpcArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  const versionCheck = new AbortController();
+  const worker = {
+    proc,
+    versionCheck,
+    sessionSettings: probeSessionSettings(executable, rpcArgs, cwd, versionCheck.signal),
+    ready: false,
+    pending: [],
+    prompting: 0,
+    textAccum: '',
+    turnStart: null,
+    view: randomUUID(),
+    replies: new Map(),
+  };
   rpcWorkers.set(ch, worker);
   setChannelStatus(ch, 'starting...', false);
 
@@ -192,6 +217,8 @@ function ensureRpcWorker(ch) {
     clearTimeout(deadline);
     if (rpcWorkers.get(ch) !== worker) return;
     rpcWorkers.delete(ch);
+    disconnectControls(worker);
+    versionCheck.abort();
     // No prompt has run while starting; do not leave a failed worker alive for the retry.
     proc.kill(worker.ready ? 'SIGTERM' : 'SIGKILL');
     if (worker.ready) {
@@ -219,10 +246,9 @@ function ensureRpcWorker(ch) {
   });
   proc.on('close', (code, signal) => stopWorker(signal || `exit ${code}`));
   proc.stderr.setEncoding('utf8').on('data', (chunk) => {
+    // Keep startup diagnostics. Runtime stderr cannot be attributed to a
+    // request and may contain details from a private browser control.
     if (!worker.ready) stderr = (stderr + chunk).slice(-2000);
-    else if (rpcWorkers.get(ch) === worker && chunk.trim()) {
-      appendMessage(ch, { kind: 'system', author: 'stderr', text: chunk.trim() });
-    }
   });
   proc.stdout.setEncoding('utf8').on('data', (chunk) => {
     buffer += chunk;
@@ -268,13 +294,35 @@ function ensureRpcWorker(ch) {
 }
 
 function sendRpcPrompt(worker, message) {
+  worker.prompting++;
   worker.proc.stdin.write(
-    JSON.stringify({ type: 'prompt', message, streamingBehavior: 'steer' }) + '\n',
+    JSON.stringify({
+      type: 'prompt',
+      id: `mirc-send-${randomUUID()}`,
+      message,
+      streamingBehavior: 'steer',
+    }) + '\n',
   );
 }
 
 function handleRpcEvent(ch, worker, ev) {
-  if (ev.type === 'response' && ev.success === false) {
+  const normalPromptReply =
+    ev.command === 'prompt' && typeof ev.id === 'string' && ev.id.startsWith('mirc-send-');
+  if (ev.type === 'response' && typeof ev.id === 'string') {
+    // Consume even late/mismatched replies; never use the legacy error broadcast.
+    if (ev.id.startsWith('mirc-control-')) {
+      acceptWorkerReply(worker, ev);
+      return;
+    }
+    if (normalPromptReply) {
+      worker.prompting = Math.max(0, worker.prompting - 1);
+    }
+  }
+  if (
+    ev.type === 'response' &&
+    ev.success === false &&
+    (ev.command === 'abort' || normalPromptReply)
+  ) {
     appendMessage(ch, {
       kind: 'system',
       text: `Pi ${ev.command} failed: ${ev.error || 'unknown error'}`,
@@ -322,8 +370,18 @@ function sendPromptToChannel(ch, text, author = 'rob') {
     return;
   }
 
+  const owner = attachments.get(ch);
+  const controlAction = (owner || rpcWorkers.get(ch))?.controlAction;
+  if (controlAction === 'model' || controlAction === 'compact') {
+    appendMessage(ch, {
+      kind: 'system',
+      text: 'Prompt not sent: wait for the session control to finish, then resend.',
+    });
+    return;
+  }
+
   if (info.type === 'attached') {
-    const stream = attachments.get(ch)?.stream;
+    const stream = owner?.stream;
     if (!stream?.writable) {
       appendMessage(ch, {
         kind: 'system',
@@ -390,6 +448,13 @@ function handleCommand(ch, rawText, author = 'rob') {
   if (cmd === '/new') {
     const target = sanitizeChannel(parts[1] || `task-${Date.now().toString().slice(-4)}`);
     const initialPrompt = parts.slice(2).join(' ').trim();
+    if (initialPrompt && !isPlainPrompt(initialPrompt)) {
+      appendMessage(ch, {
+        kind: 'system',
+        text: 'Use plain prompt text after /new <channel>, not a slash or shell command.',
+      });
+      return {};
+    }
     if (!meta.channels[target]) {
       meta.channels[target] = {
         name: target,
@@ -458,10 +523,13 @@ function handleCommand(ch, rawText, author = 'rob') {
     const worker = rpcWorkers.get(target);
     if (worker) {
       rpcWorkers.delete(target);
+      disconnectControls(worker);
+      worker.versionCheck.abort();
       worker.proc.kill(worker.ready ? 'SIGTERM' : 'SIGKILL');
     }
     const owner = attachments.get(target);
     attachments.delete(target);
+    disconnectControls(owner);
     clearTimeout(owner?.pendingTimeout);
     owner?.stream?.end(eventFrame('control', { channel: target, action: 'close' }));
     delete meta.channels[target];
@@ -487,22 +555,93 @@ function isOnline(channel) {
   );
 }
 
-function getChannelList() {
-  return Object.values(meta.channels).map((c) => ({ ...c, online: isOnline(c) }));
+function channelConnection(channel) {
+  const online = isOnline(channel);
+  const target =
+    channel?.type === 'attached' ? attachments.get(channel.name) : rpcWorkers.get(channel?.name);
+  return {
+    online,
+    controlView: online ? (target?.view ?? null) : null,
+    controls: online && (channel?.type === 'rpc' || target?.controls === CONTROL_PROTOCOL),
+  };
 }
 
-function readJsonBody(req) {
+function getChannelList() {
+  return Object.values(meta.channels).map((c) => ({ ...c, ...channelConnection(c) }));
+}
+
+function readJsonBody(req, limit = Infinity) {
   return new Promise((resolve) => {
     let body = '';
-    req.on('data', (chunk) => (body += chunk.toString()));
+    let length = 0;
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => {
+      length += chunk.length;
+      if (length <= limit) body += chunk;
+    });
+    req.on('error', () => resolve({}));
     req.on('end', () => {
       try {
-        resolve(JSON.parse(body || '{}'));
+        resolve(length <= limit ? (JSON.parse(body || '{}') ?? {}) : {});
       } catch {
         resolve({});
       }
     });
   });
+}
+
+function controlResponse(res, result, status = 200) {
+  if (res.destroyed) return;
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(result));
+}
+
+async function handleBrowserControl(req, res) {
+  const body = await readJsonBody(req, 64 * 1024);
+  if (res.destroyed) return;
+  const control = parseControl(body);
+  if (!control) return controlResponse(res, { ok: false, error: 'invalid' }, 400);
+  const channel = typeof body.channel === 'string' ? meta.channels[body.channel] : undefined;
+  if (!channel || (channel.type !== 'rpc' && channel.type !== 'attached')) {
+    return controlResponse(res, { ok: false, error: 'channel' }, 409);
+  }
+  const ch = channel.name;
+  const worker = rpcWorkers.get(ch);
+  const owner = attachments.get(ch);
+  if (!isOnline(channel)) return controlResponse(res, { ok: false, error: 'offline' }, 409);
+  const target = worker || owner;
+  if (body.view !== target.view)
+    return controlResponse(res, { ok: false, error: 'disconnected' }, 409);
+  if (owner && (owner.controls !== CONTROL_PROTOCOL || control.action === 'clearQueue')) {
+    const error = control.action === 'clearQueue' ? 'mode' : 'legacy';
+    return controlResponse(res, { ok: false, error }, 409);
+  }
+  if (target.control) return controlResponse(res, { ok: false, error: 'pending' }, 409);
+
+  // Once dispatched, the wait belongs to this Pi target, not the HTTP client.
+  const controller = new AbortController();
+  target.control = controller;
+  target.controlAction = control.action;
+  try {
+    const result = worker
+      ? await runWorkerControl(worker, control, controller.signal)
+      : await waitForReply(owner, control.action, controller.signal, (id) => {
+          owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
+        });
+    if (controller.signal.aborted)
+      return controlResponse(res, { ok: false, error: 'disconnected' }, 409);
+    if (
+      result.ok &&
+      (control.action === 'steer' || control.action === 'followUp') &&
+      result.disposition !== 'handled'
+    ) {
+      appendMessage(ch, { kind: 'chat', author: 'rob', text: control.text });
+    }
+    controlResponse(res, result);
+  } finally {
+    target.control = undefined;
+    target.controlAction = undefined;
+  }
 }
 
 function renderHtml() {
@@ -1142,6 +1281,45 @@ function renderHtml() {
       cursor: pointer;
     }
     [data-theme="erc"] button.send { display: none; }
+
+    .session-panel {
+      padding: 6px 10px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      max-height: 40dvh;
+      overflow: auto;
+      flex-shrink: 0;
+    }
+    .session-group, .delivery {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 6px;
+      align-items: center;
+    }
+    .session-group + .session-group { margin-top: 4px; }
+    .session-group label, .group-label, .control-result {
+      font: 12px var(--font-mono);
+      color: var(--text);
+    }
+    .group-label { color: var(--human); font-weight: bold; }
+    .session-group input[type="text"] { flex: 0 1 15em; padding: 3px 6px; }
+    .session-group .pill, .delivery .pill, #sessionToggle { color: var(--text); min-height: 28px; }
+    [data-theme="mirc"] .session-group .pill,
+    [data-theme="mirc"] .delivery .pill,
+    [data-theme="mirc"] #sessionToggle { color: #000; }
+    .pill:disabled, .session-group select:disabled { opacity: .55; cursor: default; }
+    .session-panel :focus-visible, #sessionToggle:focus-visible, .delivery :focus-visible {
+      outline: 2px solid var(--status);
+      outline-offset: 1px;
+    }
+    .control-result { margin: 4px 0 0; overflow-wrap: anywhere; }
+    .control-result:empty { display: none; }
+    [hidden] { display: none !important; }
+    @media (max-width: 580px) {
+      .composer { flex-wrap: wrap; }
+      .delivery { flex-basis: 100%; }
+      .session-group input[type="text"] { flex: 1 1 8em; }
+    }
   </style>
 </head>
 <body data-theme="default">
@@ -1204,8 +1382,34 @@ function renderHtml() {
         <option value="glowingbear">glowingbear</option>
       </select>
       <span class="badge" id="typeBadge">lobby</span>
+      <button class="pill" type="button" id="sessionToggle" aria-expanded="false" aria-controls="sessionPanel" onclick="toggleSession()" hidden>Session</button>
     </div>
   </div>
+
+  <section class="session-panel" id="sessionPanel" aria-label="Session controls" hidden>
+    <div class="session-group">
+      <span class="group-label">[run]</span>
+      <button class="pill" type="button" data-control="status" onclick="runControl('status')">Refresh status</button>
+      <button class="pill" type="button" id="clearQueue" data-control="clearQueue" onclick="runControl('clearQueue')">Clear queues</button>
+      <button class="pill" type="button" data-control="compact" onclick="compactSession()">Compact</button>
+      <span class="control-result">Compaction uses the current model.</span>
+    </div>
+    <form class="session-group" onsubmit="submitControl(event, 'rename')">
+      <label class="group-label" for="sessionName">[name]</label>
+      <input id="sessionName" type="text" maxlength="120" placeholder="New session name" autocomplete="off" required />
+      <button class="pill" type="submit" data-control="rename">Rename</button>
+    </form>
+    <form class="session-group" onsubmit="submitControl(event, 'thinking')">
+      <label class="group-label" for="thinkingLevel">[thinking]</label>
+      <select class="theme-select" id="thinkingLevel"></select>
+      <button class="pill" type="submit" data-control="thinking">Set thinking</button>
+    </form>
+    <form class="session-group" onsubmit="submitControl(event, 'model')">
+      <label class="group-label" for="sessionModel">[model]</label>
+      <input id="sessionModel" type="text" maxlength="257" placeholder="provider/model-id" autocomplete="off" required />
+      <button class="pill" type="submit" data-control="model">Set model</button>
+    </form>
+  </section>
 
   <div class="bitchx-banner" id="bitchxBanner"></div>
 
@@ -1215,6 +1419,7 @@ function renderHtml() {
   </div>
 
   <div class="status-line" id="statusLine"></div>
+  <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
   <div class="quick-pills">
     <button class="pill" type="button" onclick="promptNew()">+ /new</button>
     <button class="pill" type="button" onclick="sendRaw('/stop')">/stop</button>
@@ -1226,6 +1431,10 @@ function renderHtml() {
     <span class="erc-prompt">ERC&gt;</span>
     <input id="input" type="text" placeholder="Message channel, /new <name>, or /theme..." autocomplete="off" />
     <button class="send" type="submit">Send</button>
+    <div class="delivery" id="delivery" hidden>
+      <button class="pill" type="button" data-control="steer" onclick="runControl('steer')" title="Send after the current assistant turn">Steer</button>
+      <button class="pill" type="button" data-control="followUp" onclick="runControl('followUp')" title="Send after the run finishes">Follow up</button>
+    </div>
   </form>
 
 <script>
@@ -1233,6 +1442,13 @@ function renderHtml() {
   let currentTheme = localStorage.getItem("pi_irc_theme") || "default";
   let channels = [];
   let timerHandle = null;
+  let channelUpdates = 0;
+  let controlsConnected = false;
+  let controlView = null;
+  let controlEpoch = 0;
+  let controlRequest;
+  const thinkingLevels = ${JSON.stringify(THINKING_LEVELS)};
+  const el = (id) => document.getElementById(id);
 
   function applyTheme(theme) {
     currentTheme = theme;
@@ -1289,6 +1505,161 @@ function renderHtml() {
       \`;
 
       updateStatus(cur.name, cur.status, cur.busy, cur.turnStart);
+    }
+    renderControls();
+  }
+
+  function setThinkingOptions(levels, selected) {
+    const select = el('thinkingLevel');
+    const previous = selected || select.value;
+    select.replaceChildren(...levels.map(level => new Option(level, level)));
+    if (levels.includes(previous)) select.value = previous;
+  }
+
+  function showControlResult(text) {
+    el('controlResult').textContent = text;
+    el('controlNotice').hidden = !text;
+  }
+
+  function resetControls() {
+    controlEpoch++;
+    controlRequest?.abort();
+    controlRequest = undefined;
+    el('sessionPanel').hidden = true;
+    el('sessionToggle').setAttribute('aria-expanded', 'false');
+    el('sessionName').value = '';
+    el('sessionModel').value = '';
+    setThinkingOptions(thinkingLevels, 'off');
+    showControlResult('');
+  }
+
+  function renderControls() {
+    const channel = channels.find(c => c.name === currentChannel);
+    const view = controlsConnected ? channel?.controlView || null : null;
+    if (view !== controlView) {
+      controlView = view;
+      resetControls();
+    }
+    const hasSession = channel?.type === 'rpc' || channel?.type === 'attached';
+    const available = !!view && channel?.controls === true;
+    el('sessionToggle').hidden = !hasSession;
+    el('delivery').hidden = !available || !channel?.busy;
+    el('clearQueue').hidden = channel?.type !== 'rpc';
+    for (const button of document.querySelectorAll('[data-control]')) {
+      const action = button.dataset.control;
+      button.disabled = !available || !!controlRequest ||
+        ((action === 'compact' || action === 'model') && channel?.busy);
+    }
+  }
+
+  function toggleSession() {
+    const panel = el('sessionPanel');
+    panel.hidden = !panel.hidden;
+    el('sessionToggle').setAttribute('aria-expanded', String(!panel.hidden));
+    if (panel.hidden) return;
+    const channel = channels.find(c => c.name === currentChannel);
+    if (!controlView) showControlResult('Session offline. Reconnect before using controls.');
+    else if (!channel?.controls) showControlResult('This terminal needs an updated /mirc extension.');
+    else if (!controlRequest) void runControl('status');
+  }
+
+  function submitControl(event, action) {
+    event.preventDefault();
+    void runControl(action);
+  }
+
+  function compactSession() {
+    if (confirm('Compact this session using its current model?')) void runControl('compact');
+  }
+
+  const controlErrors = {
+    invalid: 'Enter plain prompt text, a valid name, or a known provider/model ID.',
+    channel: 'Select a worker or attached terminal.',
+    offline: 'Session offline. Reconnect and try again.',
+    disconnected: 'Session connection changed. Check it before retrying.',
+    legacy: 'Update the terminal extension and run /mirc again.',
+    mode: 'Queue clearing is only available for browser workers.',
+    pending: 'A session control is already in progress.',
+    busy: 'Wait for the session and any queued work to finish.',
+    idle: 'The terminal is idle. Use Send to start a new turn.',
+    unsupported: 'This Pi version or mode does not support this session control safely.',
+    unverified: 'The terminal could not verify its board connection. Check /mirc before retrying.',
+    timeout: 'No confirmation from Pi. Check the session before retrying.',
+  };
+  const controlFailures = {
+    compact: 'Compaction failed or was declined. It can require more conversation history.',
+    model: 'Model not changed. Check the provider and model ID in Pi.',
+  };
+
+  async function runControl(action) {
+    const channel = channels.find(c => c.name === currentChannel);
+    if (!controlView || !channel?.controls || controlRequest) return;
+    const args = {};
+    const input = el('input');
+    if (action === 'steer' || action === 'followUp') {
+      if (!input.value.trim()) { input.focus(); return; }
+      args.text = input.value;
+    } else if (action === 'rename') args.name = el('sessionName').value;
+    else if (action === 'thinking') args.level = el('thinkingLevel').value;
+    else if (action === 'model') {
+      const model = el('sessionModel').value.trim();
+      const separator = model.indexOf('/');
+      if (separator < 1) { showControlResult('Enter provider/model-id.'); return; }
+      args.provider = model.slice(0, separator);
+      args.modelId = model.slice(separator + 1);
+    }
+    const epoch = controlEpoch;
+    const request = new AbortController();
+    controlRequest = request;
+    renderControls();
+    showControlResult(action === 'compact' ? 'Compacting with the current model…' : 'Waiting for Pi…');
+    try {
+      const res = await fetch('/api/control', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: currentChannel, view: controlView, action, ...args }),
+        signal: request.signal,
+      });
+      const data = await res.json();
+      if (epoch !== controlEpoch) return;
+      if (!data.ok) {
+        showControlResult(controlErrors[data.error] || controlFailures[action] || 'Pi did not complete that action. Check the session before retrying.');
+        return;
+      }
+      if (action === 'status') {
+        setThinkingOptions(data.levels || thinkingLevels, data.level);
+        const state = data.compacting ? 'Compacting' : data.busy ? 'Busy' : 'Idle';
+        const counts = channel.type === 'rpc'
+          ? \` · \${data.pending} queued · \${data.messages} messages · \${data.toolCalls} tool calls · \${data.tokens} tokens\`
+          : '';
+        showControlResult(\`[\${state}] Thinking: \${data.level}\${counts}\`);
+      } else if (action === 'steer' || action === 'followUp') {
+        if (input.value === args.text) input.value = '';
+        showControlResult({
+          queued: action === 'steer' ? 'Steer queued.' : 'Follow-up queued.',
+          started: 'The worker was idle and started a new turn.',
+          handled: 'Pi handled the message without queuing it.',
+          submitted: 'Message submitted to the terminal.',
+        }[data.disposition]);
+      } else if (action === 'clearQueue') {
+        showControlResult(\`Cleared \${data.steering} steering and \${data.followUp} follow-up messages.\`);
+      } else if (action === 'rename') {
+        if (el('sessionName').value === args.name) el('sessionName').value = '';
+        showControlResult('Session renamed.');
+      } else if (action === 'compact') showControlResult('Compaction complete.');
+      else if (action === 'thinking') {
+        el('thinkingLevel').value = data.level;
+        showControlResult('Effective thinking: ' + data.level + '.');
+      } else if (action === 'model') {
+        setThinkingOptions(thinkingLevels, 'off');
+        showControlResult('Model changed for this session. Refresh status for thinking levels.');
+      }
+    } catch {
+      if (epoch === controlEpoch) showControlResult('Lost contact with the board. Check the session before retrying.');
+    } finally {
+      if (controlRequest === request) {
+        controlRequest = undefined;
+        renderControls();
+      }
     }
   }
 
@@ -1370,11 +1741,13 @@ function renderHtml() {
   }
 
   async function switchChannel(name) {
+    if (currentChannel !== name) resetControls();
     currentChannel = name;
     localStorage.setItem("pi_irc_channel", name);
     renderTabs();
     const res = await fetch(\`/api/messages?channel=\${encodeURIComponent(name)}\`);
     const msgs = await res.json();
+    if (name !== currentChannel) return;
     const log = document.getElementById("log");
     log.innerHTML = "";
     msgs.forEach((m, idx) => {
@@ -1389,8 +1762,10 @@ function renderHtml() {
   }
 
   async function loadChannels() {
+    const updates = channelUpdates;
     const res = await fetch("/api/channels");
-    channels = await res.json();
+    const list = await res.json();
+    if (updates === channelUpdates) channels = list;
     if (!channels.some(c => c.name === currentChannel)) {
       currentChannel = "lobby";
     }
@@ -1439,12 +1814,19 @@ function renderHtml() {
 
   const es = new EventSource("/api/events");
   es.addEventListener("message", (e) => appendMsgDom(JSON.parse(e.data)));
+  es.addEventListener("error", () => {
+    controlsConnected = false;
+    renderControls();
+  });
   es.addEventListener("channels", (e) => {
+    controlsConnected = true;
+    channelUpdates++;
     channels = JSON.parse(e.data);
     renderTabs();
   });
   es.addEventListener("status", (e) => {
     const s = JSON.parse(e.data);
+    channelUpdates++;
     const ch = channels.find(c => c.name === s.channel);
     if (ch) { Object.assign(ch, s); renderTabs(); }
   });
@@ -1492,7 +1874,11 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'HEAD' && url.pathname === '/api/events') {
     const owner = attachments.get(url.searchParams.get('channel'));
-    const selected = owner?.id === url.searchParams.get('attachmentId') && owner?.stream?.writable;
+    const controlId = url.searchParams.get('controlId');
+    const selected =
+      owner?.id === url.searchParams.get('attachmentId') &&
+      owner?.stream?.writable &&
+      (controlId === null || owner.replies.has(controlId));
     res.writeHead(selected ? 200 : 409, {
       'Cache-Control': 'no-store',
       ...(selected ? { 'X-Mirc-Stream': 'selected' } : {}),
@@ -1528,6 +1914,8 @@ const server = http.createServer(async (req, res) => {
     if (isPiStream) {
       broadcast('channels', getChannelList());
       appendMessage(ch, { kind: 'system', text: `Terminal session attached to #${ch}` });
+    } else {
+      res.write(eventFrame('channels', getChannelList()));
     }
     return;
   }
@@ -1547,6 +1935,23 @@ const server = http.createServer(async (req, res) => {
 
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ ok: true, ...result }));
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/control') {
+    await handleBrowserControl(req, res);
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/control-result') {
+    const body = await readJsonBody(req, 4096);
+    const owner = attachments.get(body.channel);
+    const pending =
+      owner?.id === body.attachmentId && owner?.stream?.writable && owner.replies.get(body.id);
+    const result =
+      pending && pending.expected === body.action && parseAttachedResult(body.action, body.result);
+    if (result) pending.finish(result);
+    controlResponse(res, result ? { ok: true } : { ok: false }, result ? 200 : 409);
     return;
   }
 
@@ -1576,7 +1981,14 @@ const server = http.createServer(async (req, res) => {
       busy: false,
     };
     const attachmentId = randomUUID();
-    const owner = { id: attachmentId, stream: null, pendingTimeout: null };
+    const owner = {
+      id: attachmentId,
+      stream: null,
+      pendingTimeout: null,
+      view: randomUUID(),
+      controls: body.controls === CONTROL_PROTOCOL ? CONTROL_PROTOCOL : undefined,
+      replies: new Map(),
+    };
     attachments.set(ch, owner);
     owner.pendingTimeout = setTimeout(() => {
       if (!owner.stream)
