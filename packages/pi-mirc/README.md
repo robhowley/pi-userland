@@ -14,6 +14,7 @@ pi install ./packages/pi-mirc
 
 - In Pi, run `/mirc` to start or reuse the board and attach to a channel named after your current folder. Use `/mirc my-session` to pick a name. Each channel accepts one attached terminal.
 - Open the URL Pi shows, or `http://127.0.0.1:8787` on the host. `/mirc detach` disconnects your session but leaves the board running.
+- In Pi on the board's host, run `/mirc stop` to stop the whole board, even if you aren't attached. This stops its RPC workers and disconnects browsers and terminal attachments without quitting those terminals or deleting history. Run `/mirc` to start it again.
 - On the board, `/new work [prompt]` starts a separate Pi RPC worker in the board's working directory. It needs a configured model and credentials to answer.
 - `/stop` aborts a turn, `/kill` closes a channel without deleting logs, and `/theme list` lists the skins.
 
@@ -27,7 +28,7 @@ Add this to Pi's `settings.json` (or a trusted project's `.pi/settings.json`):
 { "mirc": { "enableLocalHostname": true } }
 ```
 
-Reload Pi's settings (`/reload`), stop any running board, then run `/mirc` to start it again. Reusing a board does not change its advertisement. `/mirc detach` or quitting Pi leaves the board and its advertisement running.
+Reload Pi's settings (`/reload`), run `/mirc stop`, then run `/mirc` to start the board again. Reusing a board does not change its advertisement. `/mirc detach` or quitting Pi leaves the board and its advertisement running.
 
 Try `http://mirc.local:8787` from a device on the same trusted LAN. With `PI_MIRC_PORT=9000`, use `http://mirc.local:9000` instead. The hostname needs macOS Bonjour (`dns-sd`), a LAN interface the device can reach, and a network and client that support `.local` resolution. If the name does not reach this board, for example because another device owns it, use the IP URL that Pi shows.
 
@@ -43,7 +44,7 @@ This is off by default and ignored by Pi versions without `pi.getSettings()`. A 
 
 ## Run the board directly
 
-With Node.js 20+, run `node /path/to/pi-mirc/server/board.mjs` from the project you want workers to use. `Ctrl+C` stops a foreground board. If `/mirc` started it in the background, stop the server process on the host.
+With Node.js 20+, run `node /path/to/pi-mirc/server/board.mjs` from the project you want workers to use. `/mirc stop` works for both a directly launched board and a background board, using the same `PI_MIRC_PORT`. If an older board doesn't support the command, use `Ctrl+C` in its launch terminal or stop the known board process on the host, then run `/mirc` to restart.
 
 | Setting          | Default or purpose                                                     |
 | ---------------- | ---------------------------------------------------------------------- |

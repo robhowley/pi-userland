@@ -101,6 +101,14 @@ for (const channel of Object.values(meta.channels)) {
 const rpcWorkers = new Map();
 const attachments = new Map();
 const sseClients = new Set();
+const ownedChildren = new Map();
+
+function ownChild(child) {
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  ownedChildren.set(child, closed);
+  void closed.then(() => ownedChildren.delete(child));
+  return child;
+}
 
 function eventFrame(event, payload) {
   return `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -170,14 +178,28 @@ function setChannelStatus(ch, statusText, busy = false, turnStart = null) {
   });
 }
 
-function detachChannel(ch, owner, text = `Terminal session detached from #${ch}`) {
-  if (attachments.get(ch) !== owner) return;
+function releaseAttachment(ch, owner, finalFrame) {
+  if (attachments.get(ch) !== owner) return false;
   attachments.delete(ch);
   disconnectControls(owner);
   clearTimeout(owner.pendingTimeout);
-  owner.stream?.end();
+  owner.stream?.end(finalFrame);
+  return true;
+}
+
+function detachChannel(ch, owner, text = `Terminal session detached from #${ch}`) {
+  if (!releaseAttachment(ch, owner)) return;
   appendMessage(ch, { kind: 'system', text });
   setChannelStatus(ch, 'detached', false);
+}
+
+function releaseWorker(ch, worker) {
+  if (rpcWorkers.get(ch) !== worker) return false;
+  rpcWorkers.delete(ch);
+  clearTimeout(worker.startupDeadline);
+  disconnectControls(worker);
+  worker.versionCheck.abort();
+  return true;
 }
 
 function ensureRpcWorker(ch) {
@@ -189,7 +211,7 @@ function ensureRpcWorker(ch) {
   const executable = WORKER_CLI || (HOST_CLI ? process.execPath : 'pi');
   const args = !WORKER_CLI && HOST_CLI ? [HOST_CLI] : [];
   const rpcArgs = [...args, '--mode', 'rpc', '--session', channelSessionPath(ch)];
-  const proc = spawn(executable, rpcArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  const proc = ownChild(spawn(executable, rpcArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'] }));
   const versionCheck = new AbortController();
   const worker = {
     proc,
@@ -208,17 +230,13 @@ function ensureRpcWorker(ch) {
 
   let stderr = '';
   let buffer = '';
-  const deadline = setTimeout(
+  worker.startupDeadline = setTimeout(
     () => stopWorker('no get_state response within 10 seconds'),
     WORKER_START_TIMEOUT,
   );
 
   function stopWorker(reason) {
-    clearTimeout(deadline);
-    if (rpcWorkers.get(ch) !== worker) return;
-    rpcWorkers.delete(ch);
-    disconnectControls(worker);
-    versionCheck.abort();
+    if (!releaseWorker(ch, worker)) return;
     // No prompt has run while starting; do not leave a failed worker alive for the retry.
     proc.kill(worker.ready ? 'SIGTERM' : 'SIGKILL');
     if (worker.ready) {
@@ -274,7 +292,7 @@ function ensureRpcWorker(ch) {
           stopWorker(event.error || 'invalid get_state response');
           continue;
         }
-        clearTimeout(deadline);
+        clearTimeout(worker.startupDeadline);
         worker.ready = true;
         setChannelStatus(ch, 'idle', false);
         appendMessage(ch, {
@@ -522,16 +540,12 @@ function handleCommand(ch, rawText, author = 'rob') {
     if (target === 'lobby') return {};
     const worker = rpcWorkers.get(target);
     if (worker) {
-      rpcWorkers.delete(target);
-      disconnectControls(worker);
-      worker.versionCheck.abort();
+      releaseWorker(target, worker);
       worker.proc.kill(worker.ready ? 'SIGTERM' : 'SIGKILL');
     }
     const owner = attachments.get(target);
-    attachments.delete(target);
-    disconnectControls(owner);
-    clearTimeout(owner?.pendingTimeout);
-    owner?.stream?.end(eventFrame('control', { channel: target, action: 'close' }));
+    if (owner)
+      releaseAttachment(target, owner, eventFrame('control', { channel: target, action: 'close' }));
     delete meta.channels[target];
     saveMeta(meta);
     broadcast('channels', getChannelList());
@@ -598,7 +612,7 @@ function controlResponse(res, result, status = 200) {
 
 async function handleBrowserControl(req, res) {
   const body = await readJsonBody(req, 64 * 1024);
-  if (res.destroyed) return;
+  if (!listening || res.destroyed) return;
   const control = parseControl(body);
   if (!control) return controlResponse(res, { ok: false, error: 'invalid' }, 400);
   const channel = typeof body.channel === 'string' ? meta.channels[body.channel] : undefined;
@@ -1843,20 +1857,38 @@ function renderHtml() {
 
 const lan = getLanAddress();
 const LAN_IP = lan?.address ?? '127.0.0.1';
+const hostStop = `mirc-stop-v1:${randomUUID()}`;
 let listening = false;
 
-const server = http.createServer(async (req, res) => {
+async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // Host and proxy headers cannot authorize a stop. Browser POSTs cannot omit Origin
+  // and set this custom header, and there is no CORS authorization for the route.
+  const local = req.socket.remoteAddress === '127.0.0.1' && req.headers.origin === undefined;
+
+  if (req.method === 'GET' && url.pathname === '/api/health') {
+    return controlResponse(
+      res,
+      {
+        ok: listening,
+        lanUrl: `http://${LAN_IP}:${PORT}`,
+        ...(local ? { mircHostStop: hostStop } : {}),
+      },
+      listening ? 200 : 503,
+    );
+  }
+  if (!listening) return controlResponse(res, { ok: false, error: 'Board is not ready.' }, 503);
+
+  if (req.method === 'POST' && url.pathname === '/api/host/stop') {
+    if (!local || req.headers['x-mirc-host-stop'] !== hostStop)
+      return controlResponse(res, { ok: false, error: 'Host stop forbidden.' }, 403);
+    await stopBoard(res);
+    return;
+  }
 
   if (req.method === 'GET' && url.pathname === '/') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(renderHtml());
-    return;
-  }
-
-  if (req.method === 'GET' && url.pathname === '/api/health') {
-    res.writeHead(listening ? 200 : 503, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: listening, lanUrl: `http://${LAN_IP}:${PORT}` }));
     return;
   }
 
@@ -1930,6 +1962,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && url.pathname === '/api/send') {
     const body = await readJsonBody(req);
+    if (!listening) return controlResponse(res, { ok: false, error: 'Board is stopping.' }, 503);
     const ch = sanitizeChannel(body.channel || 'lobby');
     const text = String(body.text || '').trim();
     const author = String(body.author || 'rob').trim();
@@ -1965,6 +1998,7 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && url.pathname === '/api/attach') {
     const body = await readJsonBody(req);
+    if (!listening) return controlResponse(res, { ok: false, error: 'Board is stopping.' }, 503);
     const ch = sanitizeChannel(body.channel || path.basename(body.cwd || 'terminal'));
     const conflict =
       (ch === 'lobby' && 'reserved') ||
@@ -2046,7 +2080,49 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(404);
   res.end('Not found');
-});
+}
+
+const server = http.createServer(handleRequest);
+const localServer = LAN_IP !== '127.0.0.1' ? http.createServer(handleRequest) : undefined;
+const listeners = localServer ? [server, localServer] : [server];
+const stopSignals = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+
+function stopOnSignal(signal) {
+  if (listening) void stopBoard(undefined, signal);
+}
+
+async function stopBoard(response, signal) {
+  listening = false;
+  for (const listener of listeners) listener.close();
+  for (const [ch, owner] of attachments) releaseAttachment(ch, owner);
+  for (const res of sseClients) res.end();
+  for (const [ch, worker] of rpcWorkers) releaseWorker(ch, worker);
+
+  for (const child of ownedChildren.keys()) child.kill();
+  const force = setTimeout(() => {
+    for (const child of ownedChildren.keys()) {
+      child.kill('SIGKILL');
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }
+  }, 1000);
+  await Promise.all(ownedChildren.values());
+  clearTimeout(force);
+
+  // Acknowledge only after both listeners stopped accepting and the children were reaped.
+  if (response && !response.destroyed) {
+    await new Promise((resolve) => {
+      response.once('close', resolve);
+      response.setHeader('Connection', 'close');
+      controlResponse(response, { stopped: hostStop });
+    });
+  }
+  // Drop any remaining requests (e.g. clients still uploading a body).
+  for (const listener of listeners) listener.closeAllConnections();
+  for (const stopSignal of stopSignals) process.off(stopSignal, stopOnSignal);
+  if (signal) process.kill(process.pid, signal);
+}
 
 function listen(listener, host) {
   return new Promise((resolve, reject) => {
@@ -2071,35 +2147,17 @@ function advertiseLocal({ name, address }) {
   }
   // Bonjour is optional. Neither starting nor keeping this process proves the name resolves.
   registrar.on('error', () => {});
-
-  let exitSignal;
-  let killTimeout;
-  const forceStop = () => registrar.kill('SIGKILL');
-  function stop(signal) {
-    if (exitSignal) return;
-    exitSignal = signal;
-    registrar.kill();
-    killTimeout = setTimeout(forceStop, 1000);
-  }
-  const signals = ['SIGHUP', 'SIGINT', 'SIGTERM'];
-  for (const signal of signals) process.on(signal, stop);
-  process.once('exit', forceStop);
-  registrar.once('close', () => {
-    clearTimeout(killTimeout);
-    for (const signal of signals) process.off(signal, stop);
-    process.off('exit', forceStop);
-    // The child has been reaped. Restore the board's normal signal exit.
-    if (exitSignal) process.kill(process.pid, exitSignal);
-  });
+  ownChild(registrar);
 }
 
 try {
   await listen(server, LAN_IP);
-  if (LAN_IP !== '127.0.0.1') {
-    const localServer = http.createServer((req, res) => server.emit('request', req, res));
-    await listen(localServer, '127.0.0.1');
-  }
+  if (localServer) await listen(localServer, '127.0.0.1');
   listening = true;
+  for (const signal of stopSignals) process.on(signal, stopOnSignal);
+  process.once('exit', () => {
+    for (const child of ownedChildren.keys()) child.kill('SIGKILL');
+  });
   console.log(`mPiRC LAN URL:   http://${LAN_IP}:${PORT}`);
   console.log(`mPiRC host URL:  http://127.0.0.1:${PORT}`);
 } catch (err) {

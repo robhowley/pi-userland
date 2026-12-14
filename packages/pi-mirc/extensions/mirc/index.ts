@@ -15,7 +15,8 @@ import {
   type ControlResult,
 } from '../../server/control-protocol.mjs';
 
-const USAGE = '/mirc [channel] to start the board and attach; /mirc detach (or off) to disconnect.';
+const USAGE =
+  '/mirc [channel] to start and attach; /mirc detach (or off) to disconnect; /mirc stop to stop the board.';
 
 type Attachment = { channel: string; attachmentId: string; controller: AbortController };
 
@@ -59,6 +60,58 @@ export default function (pi: ExtensionAPI) {
       // No healthy board listening yet.
     }
     return undefined;
+  }
+
+  async function stopBoard(ctx: ExtensionContext) {
+    try {
+      const probe = await fetch(`${baseUrl}/api/health`, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(1000),
+      }).catch((err: NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) => {
+        if (err.code === 'ECONNREFUSED' || err.cause?.code === 'ECONNREFUSED') return undefined;
+        throw err;
+      });
+      if (!probe) {
+        ctx.ui.notify(`No mPiRC board is running at ${baseUrl}.`, 'info');
+        return;
+      }
+      if (!probe.ok) {
+        await probe.body?.cancel();
+        throw new Error(`health check returned HTTP ${probe.status}`);
+      }
+      const health = (await probe.json()) as { ok?: unknown; mircHostStop?: unknown } | null;
+      if (health?.ok !== true) throw new Error('the listener did not report a healthy board');
+      const capability = health.mircHostStop;
+      if (typeof capability !== 'string' || !/^mirc-stop-v1:[a-f0-9-]{36}$/.test(capability)) {
+        ctx.ui.notify(
+          `The listener at ${baseUrl} does not support /mirc stop. If it is an older mPiRC board, stop it in its launch terminal (Ctrl+C) or stop the known board process on this host, then run /mirc to restart.`,
+          'warning',
+        );
+        return;
+      }
+
+      const response = await fetch(`${baseUrl}/api/host/stop`, {
+        method: 'POST',
+        headers: { 'X-Mirc-Host-Stop': capability },
+        redirect: 'error',
+        signal: AbortSignal.timeout(3500),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`stop request returned HTTP ${response.status}`);
+      }
+      const receipt = (await response.json()) as { stopped?: unknown } | null;
+      if (receipt?.stopped !== capability) throw new Error('invalid stop confirmation');
+      clearAttachment();
+      ctx.ui.setStatus('mirc', undefined);
+      ctx.ui.notify('Stopped the mPiRC board. Run /mirc to start it again.', 'info');
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      ctx.ui.notify(
+        `Could not confirm mPiRC stopped at ${baseUrl}: ${reason}. Check the board on this host before retrying.`,
+        'error',
+      );
+    }
   }
 
   async function ensureServerRunning(cwd: string): Promise<string> {
@@ -351,6 +404,10 @@ export default function (pi: ExtensionAPI) {
         const sub = args.trim();
         if (sub === 'help') {
           ctx.ui.notify(USAGE, 'info');
+          return;
+        }
+        if (sub === 'stop') {
+          await stopBoard(ctx);
           return;
         }
         if (sub === 'off' || sub === 'detach') {
