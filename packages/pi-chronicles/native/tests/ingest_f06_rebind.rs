@@ -375,6 +375,8 @@ fn rebind_does_not_skip_incomplete_malformed_or_pending_replacement_validation()
     for (index_name, bytes) in [("complete", &original), ("malformed", &bad)] {
         let index = temp.path().join(index_name);
         fs::write(&path, bytes).unwrap();
+        // Keep the committed inode alive so a later replacement cannot reuse it.
+        let _original_file = fs::File::open(&path).unwrap();
         let mut engine = Chronicles::open(&index).unwrap();
         let first = sync(&mut engine, &path, None);
         assert_eq!(first["added"], 2, "{first}");
