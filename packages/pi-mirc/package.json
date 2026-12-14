@@ -1,7 +1,8 @@
 {
   "name": "@robhowley/pi-mirc",
   "version": "0.1.0",
-  "description": "Retro IRC-style LAN board for Pi workers and attached sessions.",
+  "description": "IRC-style webui for pi rpc and attached tui sessions. UX skins for several of the IRC classics.",
+  "private": true,
   "type": "module",
   "license": "MIT",
   "files": [
@@ -10,9 +11,6 @@
     "README.md",
     "LICENSE"
   ],
-  "publishConfig": {
-    "access": "public"
-  },
   "keywords": [
     "pi-package",
     "pi-userland"

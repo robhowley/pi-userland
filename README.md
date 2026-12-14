@@ -12,10 +12,10 @@ Small, focused Pi packages that improve your environment without adding unnecess
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | [`pi-proc`](packages/pi-proc/README.md) | One Pi process primitive for all your agent orchestration. Run, resume, wait. The rest is just a skill. |
 | [`pi-merge-ready`](packages/pi-merge-ready/README.md)             | See if your pull request is ready, what’s blocking it, and let Pi fix what it can.                                                                                                                     |
-| [`pi-mirc`](packages/pi-mirc/README.md) | Retro IRC-style LAN board for Pi workers and attached sessions. |
 | [`pi-remembrancer`](packages/pi-remembrancer/README.md)           | Track and review commitments across Pi sessions to keep your personal Taskwarrior TODO list current.                                                                                                        |
 | [`pi-openrouter`](packages/pi-openrouter/README.md)               | OpenRouter usage/account overlays, model sync, api key management, and session tagging for Pi.                                                                                                         |
 | [`pi-cmux-junction`](packages/pi-cmux-junction/README.md)         | Fork and run parallel Pi sessions in isolated Git worktrees and cmux workspaces, with fast session jumping and safe teardown.                                                                          |
+| [`pi-mirc`](packages/pi-mirc/README.md) | IRC-style webui for pi rpc and attached tui sessions. UX skins for several of the IRC classics. |
 | [`pi-spinner-verbs`](packages/pi-spinner-verbs/README.md)         | Customizes thinking text with themed verbs (e.g., "Paying the iron price...", "With fire and blood...") for sessions with more personality.                                                            |
 | [`pi-yolo-seatbelt`](packages/pi-yolo-seatbelt/README.md)         | Configurable guardrails for destructive commands. Keep the YOLO workflow but avoid bash catastrophe.                                                                                                   |
 
@@ -26,6 +26,8 @@ Small, focused Pi packages that improve your environment without adding unnecess
 ```shell
 pi install npm:@robhowley/[name-of-package]
 ```
+
+`pi-mirc` isn't published to npm. See its [local install instructions](packages/pi-mirc/README.md#install-and-connect).
 
 ### The full bundle
 
