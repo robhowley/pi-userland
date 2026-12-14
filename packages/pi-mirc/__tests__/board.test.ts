@@ -50,9 +50,10 @@ async function control(
   return res.json() as Promise<{ ok: boolean; error?: string }>;
 }
 
-function extension() {
-  for (const [key, value] of Object.entries(harness.env)) vi.stubEnv(key, value);
-  vi.stubEnv('PI_BOARD_SCRIPT', undefined);
+function extension(getSettings?: () => unknown, overrides: NodeJS.ProcessEnv = {}) {
+  for (const [key, value] of Object.entries({ ...harness.env, ...overrides }))
+    vi.stubEnv(key, value);
+  vi.stubEnv('PI_MIRC_SCRIPT', undefined);
   vi.stubGlobal('fetch', harness.fetchBoard);
   const registerCommand = vi.fn<ExtensionAPI['registerCommand']>();
   const on = vi.fn();
@@ -73,6 +74,7 @@ function extension() {
     setThinkingLevel,
     getThinkingLevel,
     setModel,
+    getSettings,
   } as unknown as ExtensionAPI);
   expect(registerCommand.mock.calls.map(([name]) => name)).toEqual(['mirc']);
   const handler = registerCommand.mock.calls[0]![1].handler;
@@ -178,6 +180,175 @@ test('/mirc reports a board bind failure, then starts, attaches and detaches on 
   expect(await state('desk')).toMatchObject({ status: 'detached', online: false });
 });
 
+test('/mirc uses port 8787 when only the obsolete port variable is set', async () => {
+  harness = await setup();
+  const { command } = extension(undefined, { PI_MIRC_PORT: undefined, PI_BOARD_PORT: '9000' });
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(Response.json({ error: 'no test attachment' }, { status: 409 }));
+  vi.stubGlobal('fetch', fetch);
+
+  await command('desk');
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+    'http://127.0.0.1:8787/api/health',
+    'http://127.0.0.1:8787/api/attach',
+  ]);
+});
+
+const lan = '192.0.2.25';
+
+async function registrations() {
+  const log = await fs.readFile(harness.env.TEST_BONJOUR_LOG, 'utf8');
+  return log
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as { args: string[]; pid?: number });
+}
+
+function alive(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
+    throw err;
+  }
+}
+
+async function expectNoBonjour() {
+  await expect(fs.stat(harness.env.TEST_BONJOUR_LOG)).rejects.toMatchObject({ code: 'ENOENT' });
+}
+
+test('Bonjour starts after both listeners bind and outlives an attachment, not the board', async () => {
+  harness = await setup();
+  const getSettings = vi.fn(() => ({ mirc: { advertiseLocal: true } }));
+  const { command, ui, emit } = extension(getSettings);
+  vi.stubEnv('TEST_LAN_IP', lan);
+  vi.stubEnv('TEST_BONJOUR', 'running');
+  vi.stubEnv('PI_BOARD_PORT', 'obsolete'); // Only the configured PI_MIRC_PORT should affect startup.
+
+  await command('desk'); // The harness still holds the loopback port, so only the LAN bind succeeds.
+  expect(ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('EADDRINUSE'), 'error');
+  await expectNoBonjour();
+  await harness.releasePort();
+  await command('desk');
+  expect(ui.notify).toHaveBeenLastCalledWith(
+    `Attached to #desk → http://${lan}:${harness.port}`,
+    'info',
+  );
+  const records = await registrations();
+  const registrarPid = records[0]!.pid!;
+  const boardPid = await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8');
+  expect(records).toEqual([
+    {
+      args: [
+        '-i',
+        'testLan',
+        '-P',
+        'mirc',
+        '_http._tcp',
+        'local',
+        String(harness.port),
+        'mirc.local.',
+        lan,
+      ],
+      pid: expect.any(Number),
+    },
+  ]);
+
+  await command('detach');
+  expect(await state('desk')).toMatchObject({ online: false });
+  expect(alive(registrarPid)).toBe(true);
+  getSettings.mockReturnValue({ mirc: { advertiseLocal: false } });
+  getSettings.mockClear();
+  await command('another');
+  expect(await state('another')).toMatchObject({ online: true });
+  await emit('session_shutdown');
+  expect(await state('another')).toMatchObject({ online: false });
+  expect(getSettings).not.toHaveBeenCalled();
+  expect(await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8')).toBe(boardPid);
+  expect(await registrations()).toEqual(records);
+  expect(alive(registrarPid)).toBe(true);
+
+  process.kill(Number(boardPid), 'SIGTERM');
+  await waitFor(() => !alive(Number(boardPid)), 'board exit');
+  expect(alive(registrarPid)).toBe(false);
+});
+
+test.each([
+  ['no settings API', undefined],
+  ['no setting', () => ({})],
+  ['false', () => ({ mirc: { advertiseLocal: false } })],
+  ['a non-boolean', () => ({ mirc: { advertiseLocal: 'true' } })],
+] as const)('/mirc ignores an inherited Bonjour flag with %s', async (_label, getSettings) => {
+  harness = await setup();
+  await harness.releasePort();
+  const { command, ui, emit } = extension(getSettings);
+  vi.stubEnv('TEST_LAN_IP', lan);
+  vi.stubEnv('TEST_BONJOUR', 'missing');
+  vi.stubEnv('PI_MIRC_ADVERTISE_LOCAL', '1');
+  await command('desk');
+  expect(ui.notify).toHaveBeenLastCalledWith(
+    `Attached to #desk → http://${lan}:${harness.port}`,
+    'info',
+  );
+  await expectNoBonjour();
+  await emit('session_shutdown');
+});
+
+test.each([
+  ['direct launch by default', { TEST_LAN_IP: lan, TEST_BONJOUR: 'missing' }],
+  [
+    'unsupported platform',
+    { TEST_LAN_IP: lan, TEST_BONJOUR: 'unsupported', PI_MIRC_ADVERTISE_LOCAL: '1' },
+  ],
+  ['loopback only', { TEST_BONJOUR: 'missing', PI_MIRC_ADVERTISE_LOCAL: '1' }],
+] as const)('Bonjour does not start on %s', async (_label, env) => {
+  harness = await setup();
+  await harness.startBoard(env);
+  await expectNoBonjour();
+});
+
+test.each(['missing', 'exit'])(
+  'the IP URL and attachment still work if Bonjour is %s',
+  async (bonjour) => {
+    harness = await setup();
+    await harness.releasePort();
+    const { command, ui, emit } = extension(() => ({ mirc: { advertiseLocal: true } }));
+    vi.stubEnv('TEST_LAN_IP', lan);
+    vi.stubEnv('TEST_BONJOUR', bonjour);
+    await command('desk');
+    const { pid } = (await registrations())[0]!;
+    if (bonjour === 'exit') await waitFor(() => !alive(pid!), 'registrar exit');
+    else expect(pid).toBeUndefined();
+    expect(await harness.request('/api/health')).toEqual({
+      ok: true,
+      lanUrl: `http://${lan}:${harness.port}`,
+    });
+    expect(ui.notify).toHaveBeenLastCalledWith(
+      `Attached to #desk → http://${lan}:${harness.port}`,
+      'info',
+    );
+    expect(await state('desk')).toMatchObject({ online: true });
+    await emit('session_shutdown');
+  },
+);
+
+test.each(['SIGINT', 'SIGHUP'] as const)('the board reaps Bonjour on %s', async (signal) => {
+  harness = await setup();
+  const board = await harness.startBoard({
+    TEST_LAN_IP: lan,
+    TEST_BONJOUR: 'running',
+    PI_MIRC_ADVERTISE_LOCAL: '1',
+  });
+  const { pid } = (await registrations())[0]!;
+  board.child.kill(signal);
+  await board.closed;
+  expect(board.child.signalCode).toBe(signal);
+  expect(alive(pid!)).toBe(false);
+});
+
 test('/mirc cannot replace the lobby or a running RPC worker', async () => {
   harness = await setup();
   const exe = path.join(harness.root, 'worker');
@@ -187,7 +358,7 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
     mode: 0o755,
   });
   await fs.writeFile(gate, 'ready');
-  await harness.startBoard({ PI_BOARD_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
+  await harness.startBoard({ PI_MIRC_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
   const { command, ui } = extension();
   await send('lobby', '/new work initial worker prompt');
   try {
@@ -798,9 +969,9 @@ test('/kill clears the old attachment without detaching or prompting through its
 
 test('loaded attached sessions are detached until Pi attaches again', async () => {
   harness = await setup();
-  await fs.mkdir(harness.env.PI_BOARD_DIR);
+  await fs.mkdir(harness.env.PI_MIRC_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_BOARD_DIR, 'meta.json'),
+    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
     JSON.stringify({
       channels: {
         desk: { name: 'desk', type: 'attached', status: 'thinking...', busy: true, turnStart: 123 },
@@ -882,7 +1053,7 @@ test.each(['missing executable', 'exit before handshake', 'RPC rejected'] as con
       await install();
       await fs.writeFile(gate, 'reject');
     }
-    await harness.startBoard({ PI_BOARD_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
+    await harness.startBoard({ PI_MIRC_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
     expect(await send('lobby', '/new work unsent')).toMatchObject({ switchTo: 'work' });
     await waitFor(
       async () => (await state('work'))?.status === 'startup failed',
@@ -937,7 +1108,7 @@ test('a live child that never answers the matching handshake times out offline',
   await fs.writeFile(exe, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, {
     mode: 0o755,
   });
-  await harness.startBoard({ PI_BOARD_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
+  await harness.startBoard({ PI_MIRC_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
   await send('lobby', '/new silent');
   await waitFor(() => fs.readFile(wire, 'utf8').catch(() => undefined), 'outbound get_state');
   expect(await state('silent')).toMatchObject({ status: 'starting...', online: false });
@@ -960,20 +1131,11 @@ test('/kill reaps a starting worker that ignores SIGTERM', async () => {
     mode: 0o755,
   });
   await harness.startBoard({
-    PI_BOARD_PI: exe,
+    PI_MIRC_PI: exe,
     TEST_STUBBORN_PID: pidFile,
     TEST_RPC_WIRE: path.join(harness.root, 'wire'),
     TEST_RPC_GATE: path.join(harness.root, 'gate'),
   });
-  function alive(pid: number) {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ESRCH') return false;
-      throw err;
-    }
-  }
   try {
     await send('lobby', '/new stubborn');
     const pid = Number(
@@ -1002,7 +1164,7 @@ async function startControlWorker(version?: string) {
   });
   await fs.writeFile(gate, 'ready');
   await harness.startBoard({
-    PI_BOARD_PI: exe,
+    PI_MIRC_PI: exe,
     TEST_RPC_GATE: gate,
     TEST_RPC_WIRE: wire,
     TEST_RPC_VERSION: version,

@@ -1,7 +1,9 @@
 // Never open a test listener on the LAN. With TEST_LAN_IP set, record the
 // requested LAN bind and substitute a second, ephemeral loopback socket.
+const childProcess = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
+const { syncBuiltinESMExports } = require('node:module');
 const net = require('node:net');
 const os = require('node:os');
 const { guardBoardFetch, identityHeader } = require('./board-fetch.cjs');
@@ -13,6 +15,32 @@ const entry = script && fs.existsSync(script) && fs.realpathSync(script);
 const token = process.env.TEST_BOARD_TOKEN;
 if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
   fs.writeFileSync(process.env.TEST_BOARD_PID, String(process.pid));
+  const bonjour = process.env.TEST_BONJOUR;
+  if (bonjour) {
+    Object.defineProperty(process, 'platform', {
+      value: bonjour === 'unsupported' ? 'linux' : 'darwin',
+    });
+  }
+  const spawn = childProcess.spawn;
+  childProcess.spawn = function (command, args, options) {
+    if (!/(^|\/)dns-sd$/.test(command)) return spawn(command, args, options);
+    // Stub every registrar attempt, even when the test expects none.
+    const child =
+      bonjour === 'running' || bonjour === 'exit'
+        ? spawn(
+            process.execPath,
+            ['-e', `setTimeout(() => process.exit(1), ${bonjour === 'exit' ? 0 : 8000})`],
+            options,
+          )
+        : spawn(`${process.env.TEST_BONJOUR_LOG}.missing`, [], options);
+    fs.appendFileSync(
+      process.env.TEST_BONJOUR_LOG,
+      JSON.stringify({ args, pid: child.pid }) + '\n',
+    );
+    return child;
+  };
+  syncBuiltinESMExports();
+
   if (token) {
     const createServer = http.createServer;
     http.createServer = function (...args) {
@@ -31,7 +59,7 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     };
   }
 } else if (token) {
-  const fetchBoard = guardBoardFetch(`http://127.0.0.1:${process.env.PI_BOARD_PORT}`, token);
+  const fetchBoard = guardBoardFetch(`http://127.0.0.1:${process.env.PI_MIRC_PORT}`, token);
   // Pi installs Undici's globals during startup. That assignment must not remove the guard.
   Object.defineProperty(globalThis, 'fetch', {
     configurable: false,

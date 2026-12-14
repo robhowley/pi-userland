@@ -42,13 +42,14 @@ export async function setup(script = boardScript) {
     PI_CODING_AGENT_DIR: agent,
     PI_OFFLINE: '1',
     PATH: '/usr/bin:/bin',
-    PI_BOARD_PORT: String(port),
-    PI_BOARD_DIR: path.join(root, 'board'),
+    PI_MIRC_PORT: String(port),
+    PI_MIRC_DIR: path.join(root, 'board'),
     NODE_OPTIONS: `--require ${JSON.stringify(fileURLToPath(new URL('./loopback.cjs', import.meta.url)))}`,
     TEST_BOARD_SCRIPT: await fs.realpath(script),
     TEST_BOARD_PID: pidFile,
     TEST_BOARD_TOKEN: randomUUID(),
     TEST_BOARD_BINDS: path.join(root, 'binds'),
+    TEST_BONJOUR_LOG: path.join(root, 'bonjour.jsonl'),
     TEST_PI_WIRE: path.join(root, 'pi-wire.jsonl'),
   };
 
