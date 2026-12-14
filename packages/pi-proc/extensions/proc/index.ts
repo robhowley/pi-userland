@@ -1427,6 +1427,8 @@ export default function piProc(pi: ExtensionAPI) {
     currentSessionId = session.id;
     statusUi = ctx.hasUI ? ctx.ui : undefined;
     updateStatus();
+    // Pi reports session hook errors without stopping the rest of startup.
+    await ledger.upgradeExisting();
   });
   pi.on('session_shutdown', async (_event, ctx) => {
     session = undefined;
@@ -1894,7 +1896,9 @@ export default function piProc(pi: ExtensionAPI) {
 
         if (signal?.aborted) throw new Error('Run aborted before launch');
         if (!params.prompt?.trim()) throw new Error('run requires a prompt');
-        if (params.sessionId !== undefined && !params.sessionId.trim())
+        const requestedSessionId = params.sessionId;
+        const resumeRequested = requestedSessionId !== undefined;
+        if (resumeRequested && !requestedSessionId.trim())
           throw new Error('sessionId cannot be empty');
         const args = params.args ?? [];
         const parsed = parseArgs(args);
@@ -1932,29 +1936,28 @@ export default function piProc(pi: ExtensionAPI) {
           parsed.appendSystemPrompt === undefined
             ? agent.instructions
             : undefined;
-        const sessionId = params.sessionId ?? randomUUID();
+        const sessionId = requestedSessionId ?? randomUUID();
         const launcherSessionId = ctx.sessionManager.getSessionId();
-        const conflicts =
-          params.sessionId === undefined
-            ? undefined
-            : await resumeReferences(cwd, sessionId, parsed.sessionDir);
+        const conflicts = resumeRequested
+          ? await resumeReferences(cwd, sessionId, parsed.sessionDir)
+          : undefined;
         if (signal?.aborted) throw new Error('Run aborted before launch');
         const runId = randomUUID();
         const mode = params.mode ?? 'sync';
         const dir = join(runsDir, runId);
-        const state: State = {
-          runId,
-          parentRunId: resolve(getAgentDir()) === profile ? (managedParent?.runId ?? null) : null,
-          launcherSessionId,
-          sessionId,
-          cwd,
-          mode,
-          status: 'starting',
-          startedAt: new Date().toISOString(),
-          ...(params.agent === undefined ? {} : { agent: params.agent }),
-        };
         let record: RunRecord | undefined = await ledger.reserve(
-          state,
+          {
+            runId,
+            parentRunId: resolve(getAgentDir()) === profile ? (managedParent?.runId ?? null) : null,
+            launcherSessionId,
+            sessionId,
+            resumeRequested,
+            cwd,
+            mode,
+            status: 'starting',
+            startedAt: new Date().toISOString(),
+            ...(params.agent === undefined ? {} : { agent: params.agent }),
+          },
           async (owner) => ownsSession(await inspect(owner.runId, owner)),
           conflicts ?? (() => false), // Exact ownership (including fresh UUIDs) is checked by reserve.
           signal,
@@ -1977,9 +1980,8 @@ export default function piProc(pi: ExtensionAPI) {
             // Keep owned controls before caller tokens: -- and dangling options cannot swallow them.
             // Put a session option directly after --print so it cannot consume a caller message.
             '--print',
-            ...(params.sessionId !== undefined
-              ? ['--session', sessionId]
-              : ['--session-id', sessionId]),
+            resumeRequested ? '--session' : '--session-id',
+            sessionId,
             ...args,
           ];
           const child = spawn(

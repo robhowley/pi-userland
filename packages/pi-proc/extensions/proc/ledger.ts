@@ -20,7 +20,11 @@ export interface State {
   exitCode?: number | null;
   error?: string;
 }
-export type RunRecord = State & { revision: number; ownsSession: boolean };
+export type RunRecord = State & {
+  revision: number;
+  ownsSession: boolean;
+  resumeRequested: boolean | null;
+};
 
 type Completion = {
   status: 'completed' | 'failed';
@@ -35,6 +39,7 @@ const capacity = 64;
 // A full wave of launches can each reserve, record a PID, and mark running.
 const reservationAttempts = capacity * 3 + 1;
 const batch = 128;
+const resumeColumn = 'resume_requested INTEGER CHECK (resume_requested IN (0, 1))';
 const schema = `
   CREATE TABLE runs (
     run_id TEXT PRIMARY KEY CHECK (length(run_id) = 36 AND run_id NOT GLOB '*[^0-9a-f-]*'),
@@ -53,6 +58,7 @@ const schema = `
     error TEXT,
     owns_session INTEGER NOT NULL CHECK (owns_session IN (0, 1)),
     revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    ${resumeColumn},
     CHECK (status <> 'running' OR pid IS NOT NULL)
   ) STRICT;
   CREATE INDEX runs_launcher ON runs(launcher_session_id, run_id);
@@ -60,10 +66,21 @@ const schema = `
   CREATE INDEX runs_owner ON runs(session_id, run_id) WHERE owns_session = 1;
   PRAGMA user_version = 1;`;
 
-const columns = `run_id AS runId, parent_run_id AS parentRunId, launcher_session_id AS launcherSessionId,
+const baseColumns = `run_id AS runId, parent_run_id AS parentRunId, launcher_session_id AS launcherSessionId,
   session_id AS sessionId, cwd, mode, status, started_at AS startedAt, agent, pid,
   process_identity AS processIdentity, finished_at AS finishedAt, exit_code AS exitCode, error,
   owns_session AS ownsSession, revision`;
+const columns = `${baseColumns}, resume_requested AS resumeRequested`;
+
+function hasResumeColumn(db: DatabaseSync): boolean {
+  return !!db
+    .prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'resume_requested'")
+    .get();
+}
+
+function readColumns(db: DatabaseSync): string {
+  return hasResumeColumn(db) ? columns : `${baseColumns}, NULL AS resumeRequested`;
+}
 
 function record(row: Record<string, SQLOutputValue>): RunRecord {
   for (const key of ['agent', 'pid', 'processIdentity', 'finishedAt', 'error']) {
@@ -72,7 +89,11 @@ function record(row: Record<string, SQLOutputValue>): RunRecord {
   if (row['exitCode'] === null && (row['status'] === 'starting' || row['status'] === 'running')) {
     delete row['exitCode'];
   }
-  return { ...row, ownsSession: row['ownsSession'] === 1 } as RunRecord;
+  return {
+    ...row,
+    ownsSession: row['ownsSession'] === 1,
+    resumeRequested: row['resumeRequested'] === null ? null : row['resumeRequested'] === 1,
+  } as RunRecord;
 }
 
 // Older SQLite builds can lose committed data during concurrent WAL resets. Refuse
@@ -215,7 +236,7 @@ export class RunLedger {
           if (version === 0) db.exec(schema);
           else if (version !== 1) throw new Error(`Unsupported pi-proc ledger version: ${version}`);
         });
-      } else if (bootstrap && readOnly) {
+      } else if (bootstrap) {
         throw new BootstrapPending(
           `pi-proc ledger initialization is not complete: ${this.path}. Retry after initialization`,
         );
@@ -226,7 +247,13 @@ export class RunLedger {
       } else if (db.prepare('PRAGMA journal_mode').get()?.['journal_mode'] !== 'wal') {
         throw new Error('Expected WAL for initialized pi-proc ledger');
       }
-      db.prepare(`SELECT ${columns} FROM runs LIMIT 0`).all();
+      db.prepare(`SELECT ${baseColumns} FROM runs LIMIT 0`).all();
+      if (!readOnly && !hasResumeColumn(db)) {
+        // Keep v1 so older binaries can still read and insert their explicit columns.
+        immediate(db, () => {
+          if (!hasResumeColumn(db)) db.exec(`ALTER TABLE runs ADD COLUMN ${resumeColumn}`);
+        });
+      }
       privateEntry(`${this.path}-wal`);
       privateEntry(`${this.path}-shm`);
       this.file = file;
@@ -245,6 +272,13 @@ export class RunLedger {
     return this.writer;
   }
 
+  async upgradeExisting(): Promise<void> {
+    await retryLedger(() => {
+      if (this.writer) this.checkFile();
+      else this.open('write')?.close();
+    });
+  }
+
   async initialize(signal?: AbortSignal): Promise<void> {
     await retryLedger(() => {
       if (this.writer) this.checkFile();
@@ -261,18 +295,21 @@ export class RunLedger {
 
   read(runId: string): RunRecord | undefined {
     if (!/^[0-9a-f-]{36}$/.test(runId)) throw new Error(`Invalid run ID: ${runId}`);
-    const db = this.writer ? this.db() : this.open('read');
+    const cached = this.writer !== undefined;
+    const db = cached ? this.db() : this.open('read');
     if (!db) return undefined;
     try {
-      const row = db.prepare(`SELECT ${columns} FROM runs WHERE run_id = ?`).get(runId);
+      if (!cached) db.exec('BEGIN'); // Read the schema and row in the same snapshot.
+      const projection = cached ? columns : readColumns(db);
+      const row = db.prepare(`SELECT ${projection} FROM runs WHERE run_id = ?`).get(runId);
       return row && record(row);
     } finally {
-      if (db !== this.writer) db.close();
+      if (!cached) db.close();
     }
   }
 
   async reserve(
-    state: State,
+    state: State & { resumeRequested: boolean },
     keepOwner: (candidate: RunRecord) => Promise<boolean>,
     conflicts: (candidate: RunRecord) => boolean,
     signal?: AbortSignal,
@@ -330,8 +367,8 @@ export class RunLedger {
             db
               .prepare(
                 `INSERT INTO runs
-            (run_id, parent_run_id, launcher_session_id, session_id, cwd, mode, status, started_at, agent, owns_session)
-            VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, 1) RETURNING ${columns}`,
+            (run_id, parent_run_id, launcher_session_id, session_id, cwd, mode, status, started_at, agent, owns_session, resume_requested)
+            VALUES (?, ?, ?, ?, ?, ?, 'starting', ?, ?, 1, ?) RETURNING ${columns}`,
               )
               .get(
                 state.runId,
@@ -342,6 +379,7 @@ export class RunLedger {
                 state.mode,
                 state.startedAt,
                 state.agent ?? null,
+                Number(state.resumeRequested),
               )!,
           );
         });
@@ -417,10 +455,11 @@ export class RunLedger {
       // A private connection keeps this snapshot stable across yields without capturing
       // reentrant writes on our normal connection. Closing it ends the read transaction.
       db.exec('BEGIN');
+      const projection = readColumns(db);
       const seen = new Set<string>();
       const parentExists = db.prepare('SELECT 1 FROM runs WHERE run_id = ?');
       const page = (key: string) =>
-        db.prepare(`SELECT ${columns} FROM runs
+        db.prepare(`SELECT ${projection} FROM runs
         WHERE ${key} = ? AND run_id > ? ORDER BY run_id LIMIT ${batch}`);
       const launches = page('launcher_session_id');
       const children = page('parent_run_id');
