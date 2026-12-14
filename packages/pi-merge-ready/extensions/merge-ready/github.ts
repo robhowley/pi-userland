@@ -9,6 +9,7 @@ import type {
   PullRequestLifecycle,
 } from './types.js';
 import type { MergeReadyExec } from './git.js';
+import { gitHubHeadRepositoryIds } from './github-stack-route.js';
 import {
   classifyGitHubCliFailureReason,
   getErrorMessage,
@@ -594,7 +595,7 @@ function normalizePullRequest(
     return null;
   }
 
-  return {
+  const pullRequest: MergeReadyGitHubPullRequest = {
     lifecycle,
     number,
     title,
@@ -617,6 +618,11 @@ function normalizePullRequest(
     reviewRequests: normalizeReviewRequests(value['reviewRequests'], issueContext, issues),
     author: normalizeAuthor(value['author'], issueContext, issues),
   };
+  const rawHeadRepository = value['headRepository'];
+  const headRepositoryId =
+    isRecord(rawHeadRepository) && readOptionalString(rawHeadRepository['id']);
+  if (headRepositoryId) gitHubHeadRepositoryIds.set(pullRequest, headRepositoryId);
+  return pullRequest;
 }
 
 function normalizeHeadRepository(

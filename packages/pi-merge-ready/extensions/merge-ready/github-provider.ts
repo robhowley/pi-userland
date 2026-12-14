@@ -30,7 +30,10 @@ import type {
   MergeReadySignals,
 } from './types.js';
 
-export function createGitHubProvider(exec: MergeReadyExec): MergeReadyProvider {
+export function createGitHubProvider(
+  exec: MergeReadyExec,
+  onAmbientOpenPullRequest?: (pr: MergeReadyGitHubPullRequest) => void,
+): MergeReadyProvider {
   return {
     id: 'github',
     matchUrl(url) {
@@ -48,7 +51,7 @@ export function createGitHubProvider(exec: MergeReadyExec): MergeReadyProvider {
       return parseGitHubRemoteUrl(remote.url);
     },
     read(input) {
-      return readGitHubProvider(exec, input);
+      return readGitHubProvider(exec, input, onAmbientOpenPullRequest);
     },
   };
 }
@@ -56,6 +59,7 @@ export function createGitHubProvider(exec: MergeReadyExec): MergeReadyProvider {
 async function readGitHubProvider(
   exec: MergeReadyExec,
   input: MergeReadyProviderReadInput,
+  onAmbientOpenPullRequest?: (pr: MergeReadyGitHubPullRequest) => void,
 ): Promise<MergeReadyProviderReadResult> {
   const deadline = Date.now() + input.timeoutMs;
   const pullRequestFacts = await fetchMergeReadyGitHubPullRequestFacts({
@@ -144,6 +148,7 @@ async function readGitHubProvider(
     ...conversationIssueMessages(conversations),
   ];
 
+  if (input.mode === 'ambient') onAmbientOpenPullRequest?.(githubPr);
   return {
     kind: 'found',
     pullRequest: { ...pullRequest, lifecycle: 'open' },

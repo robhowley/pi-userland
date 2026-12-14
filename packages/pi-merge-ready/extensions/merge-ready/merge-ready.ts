@@ -1,4 +1,6 @@
 import { discoverMergeReadyGitContext, type MergeReadyExec } from './git.js';
+import { pinGitHubStackRoute } from './github-stack-route.js';
+import type { MergeReadyGitHubPullRequest } from './github.js';
 import type {
   MergeReadyProviderEvidence,
   MergeReadyProviderReadResult,
@@ -64,9 +66,9 @@ export async function getMergeReadyStatus(
   options: GetMergeReadyStatusOptions,
 ): Promise<MergeReadyStatus> {
   const generatedAt = options.generatedAt ?? options.now?.() ?? new Date();
-  const providers = createMergeReadyProviders(options.exec, options.providers);
 
   if (options.url !== undefined) {
+    const providers = createMergeReadyProviders(options.exec, options.providers);
     const selection = resolveMergeReadyProviderForUrl(options.url, providers);
     const target: MergeReadyUrlTarget = selection
       ? { mode: 'url', ...selection.target }
@@ -74,14 +76,17 @@ export async function getMergeReadyStatus(
     return getUrlStatus(options, generatedAt, target, selection);
   }
 
-  return getCurrentBranchStatus(options, generatedAt, providers);
+  return getCurrentBranchStatus(options, generatedAt);
 }
 
 async function getCurrentBranchStatus(
   options: GetMergeReadyStatusOptions,
   generatedAt: string | Date,
-  providers: readonly MergeReadyProvider[],
 ): Promise<MergeReadyStatus> {
+  let githubPr: MergeReadyGitHubPullRequest | undefined;
+  const providers = createMergeReadyProviders(options.exec, options.providers, (pr) => {
+    githubPr = pr;
+  });
   const { facts: gitFacts, selectedRemote } = await discoverMergeReadyGitContext({
     exec: options.exec,
     ...withOptionalCwd(options.cwd),
@@ -106,7 +111,9 @@ async function getCurrentBranchStatus(
     },
     options.timeout,
   );
-  return createStatusFromProviderResult(result, target, generatedAt);
+  const status = createStatusFromProviderResult(result, target, generatedAt);
+  if (githubPr) pinGitHubStackRoute(status, githubPr, gitFacts.repository.root);
+  return status;
 }
 
 async function getUrlStatus(

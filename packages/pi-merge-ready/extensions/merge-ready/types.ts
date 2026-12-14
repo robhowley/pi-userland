@@ -48,6 +48,7 @@ export type MergeReadyPullRequest = {
   headRefName: string;
   baseRefName: string;
   headRepository?: MergeReadyRepositoryIdentity;
+  mergeRoute?: 'stack';
 };
 
 export type MergeReadyBooleanSignal = 'yes' | 'no' | 'unknown';

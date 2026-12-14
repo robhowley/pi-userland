@@ -226,7 +226,7 @@ export function deriveMergeReadySummary(context: MergeReadyBadgeContext): string
   }
 
   if (context.pr) {
-    return 'Ready to merge';
+    return context.pr.mergeRoute === 'stack' ? 'PR ready · Merge via stack' : 'Ready to merge';
   }
 
   return 'No pull request found';

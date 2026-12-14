@@ -300,6 +300,37 @@ describe('auto repair through the existing poller', () => {
     expect(r.text()).toBe('dim:🟠 #64 Repairing · CI');
   });
 
+  it('polls a stack-routed PR without starting repair and reports when that PR is ready', async () => {
+    const r = runtime();
+    await r.event('session_start');
+    await r.toggle();
+
+    const prWithStackRoute = { ...pr, mergeRoute: 'stack' as const };
+    const { generatedAt, signals } = ready();
+    const snapshots = [
+      ['running', 'Checks running'],
+      ['failing', 'Checks failing'],
+      ['passing', 'PR ready · Merge via stack'],
+    ] as const;
+    const reads = r.getStatus.mock.calls.length;
+    r.exec.mockClear();
+    for (const [checks, caption] of snapshots) {
+      r.status(
+        createMergeReadyStatus({
+          generatedAt,
+          target,
+          pr: prWithStackRoute,
+          signals: { ...signals, checks },
+        }),
+      );
+      await r.poll();
+      expect(r.text()).toContain(caption);
+    }
+    expect(r.getStatus).toHaveBeenCalledTimes(reads + snapshots.length);
+    expect(r.exec).not.toHaveBeenCalled();
+    expect(r.sendUserMessage).not.toHaveBeenCalled();
+  });
+
   it.each(['busy', 'pending'] as const)(
     'does not send or queue while %s; settlement freshly rechecks before dispatch',
     async (state) => {
