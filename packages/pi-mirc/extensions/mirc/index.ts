@@ -144,7 +144,7 @@ export default function (pi: ExtensionAPI) {
     return postUpdate('/api/bridge', { ...update, channel, attachmentId });
   }
 
-  async function isSelectedStream(eventsUrl: string) {
+  async function checkSelectedStream(eventsUrl: string) {
     try {
       const res = await fetch(eventsUrl, {
         method: 'HEAD',
@@ -152,10 +152,12 @@ export default function (pi: ExtensionAPI) {
         redirect: 'error',
         signal: AbortSignal.timeout(1000),
       });
-      return res.ok && res.headers.get('X-Mirc-Stream') === 'selected';
+      if (res.status === 409) return 'unselected';
+      if (res.status === 200 && res.headers.get('X-Mirc-Stream') === 'selected') return 'selected';
     } catch {
-      return false;
+      // A request failure does not tell us whether the board released the attachment.
     }
+    return 'unverified';
   }
 
   async function startEventStream(current: Attachment, ctx: ExtensionContext) {
@@ -204,8 +206,30 @@ export default function (pi: ExtensionAPI) {
             const isAbort = event === 'control' && payload.action === 'abort';
             if (isPrompt || isAbort) {
               // Buffered frames may have been written before the board released this attachment.
-              const selected = await isSelectedStream(eventsUrl);
-              if (!selected || attachment !== current) continue;
+              const selection = await checkSelectedStream(eventsUrl);
+              if (attachment !== current || selection === 'unselected') continue;
+              if (selection === 'unverified') {
+                const requestId = payload.id;
+                const hasRequestId = typeof requestId === 'string' && requestId.trim() !== '';
+                const action = isPrompt ? 'prompt' : 'abort';
+                const reference = hasRequestId ? ` for request ${requestId}` : '';
+                const next = isPrompt
+                  ? 'Enter the prompt here if still needed.'
+                  : 'Stop the turn from this terminal if still needed.';
+                ctx.ui.notify(
+                  `mPiRC ignored a browser ${action} for #${channel}: could not verify the attachment${reference}. ${next}`,
+                  'warning',
+                );
+                if (hasRequestId) {
+                  void postUpdate('/api/bridge', {
+                    channel,
+                    attachmentId,
+                    unverifiedAction: action,
+                    requestId,
+                  });
+                }
+                continue;
+              }
               if (isPrompt) {
                 pi.sendUserMessage(payload.text, ctx.isIdle() ? undefined : { deliverAs: 'steer' });
               } else {

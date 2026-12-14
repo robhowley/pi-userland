@@ -112,14 +112,17 @@ function channelSessionPath(ch) {
 }
 
 function appendMessage(ch, msg) {
+  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const requestId = msg.browserRequest ? id : msg.requestId;
   const entry = {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id,
     ts: new Date().toISOString(),
     channel: ch,
     kind: msg.kind || 'chat',
     author: msg.author || 'system',
     text: msg.text || '',
     ...(msg.fromTerminal ? { fromTerminal: true } : {}),
+    ...(requestId ? { requestId } : {}),
   };
   fs.appendFileSync(channelLogPath(ch), JSON.stringify(entry) + '\n', 'utf8');
   broadcast('message', entry);
@@ -328,7 +331,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
       });
       return;
     }
-    const entry = appendMessage(ch, { kind: 'chat', author, text });
+    const entry = appendMessage(ch, { kind: 'chat', author, text, browserRequest: true });
     stream.write(eventFrame('message', entry));
     return;
   }
@@ -433,8 +436,12 @@ function handleCommand(ch, rawText, author = 'rob') {
     } else if (meta.channels[ch]?.type === 'attached') {
       const stream = attachments.get(ch)?.stream;
       if (stream?.writable) {
-        stream.write(eventFrame('control', { channel: ch, action: 'abort' }));
-        appendMessage(ch, { kind: 'system', text: `Sent abort signal to attached session #${ch}` });
+        const { id } = appendMessage(ch, {
+          kind: 'system',
+          text: `Stop requested for attached session #${ch}`,
+          browserRequest: true,
+        });
+        stream.write(eventFrame('control', { channel: ch, action: 'abort', id }));
       } else {
         appendMessage(ch, {
           kind: 'system',
@@ -1341,6 +1348,12 @@ function renderHtml() {
       }
       div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span><pre>\${escapeHtml(m.text)}</pre>\`;
     }
+    if (m.requestId) {
+      const reference = document.createElement("span");
+      reference.className = "ts";
+      reference.textContent = " [request " + m.requestId + "]";
+      (div.querySelector("pre") || div).appendChild(reference);
+    }
     log.appendChild(div);
     log.scrollTop = log.scrollHeight;
   }
@@ -1574,6 +1587,15 @@ const server = http.createServer(async (req, res) => {
     if (owner && owner.id === body.attachmentId) {
       if (url.pathname === '/api/detach') {
         detachChannel(ch, owner);
+      } else if (body.unverifiedAction === 'prompt' || body.unverifiedAction === 'abort') {
+        if (owner.stream?.writable && typeof body.requestId === 'string' && body.requestId.trim()) {
+          const action = body.unverifiedAction === 'prompt' ? 'Prompt' : 'Abort';
+          appendMessage(ch, {
+            kind: 'system',
+            requestId: body.requestId,
+            text: `${action} ignored: the terminal could not verify its attachment to #${ch}. Check the terminal before trying again.`,
+          });
+        }
       } else {
         if (body.status !== undefined) setChannelStatus(ch, body.status, Boolean(body.busy));
         if (body.message) {
