@@ -112,21 +112,6 @@ Press Ctrl+O during a `wait` to see which workers are still running and open the
 - **Stop or resume a worker.** Ask Pi to stop it or resume it with more work once it finishes.
 - **Close Pi.** If a worker needs to outlive the session, ask Pi to run it detached. It won’t send a completion notice back.
 
-### Fork a session
-
-```js
-const fork = await pi_process({
-  action: 'run',
-  forkFrom: sourceSessionId,
-  prompt: 'Explore an alternative implementation',
-  mode: 'async',
-});
-```
-
-Use `forkFrom` instead of `sessionId`. Pi looks up full or partial IDs in the worker's session storage and resolves relative session file paths from the worker's `cwd`. The fork gets a new `sessionId`. After successful completion, pass that ID as `sessionId` on a later run with the same `cwd` and session storage.
-
-A launch result does not confirm the fork succeeded. Check completion or `wait` on `fork.runId` for Pi's error if the source is missing or invalid. The source is not locked, so there is no snapshot guarantee if another process writes to it during the fork.
-
 ## Agent files are just configuration
 
 Want a different model, a named agent, or a specific working directory for a worker? Just ask Pi.
