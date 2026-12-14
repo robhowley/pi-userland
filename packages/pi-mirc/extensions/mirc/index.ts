@@ -144,13 +144,27 @@ export default function (pi: ExtensionAPI) {
     return postUpdate('/api/bridge', { ...update, channel, attachmentId });
   }
 
+  async function isSelectedStream(eventsUrl: string) {
+    try {
+      const res = await fetch(eventsUrl, {
+        method: 'HEAD',
+        headers: { 'Cache-Control': 'no-cache' },
+        redirect: 'error',
+        signal: AbortSignal.timeout(1000),
+      });
+      return res.ok && res.headers.get('X-Mirc-Stream') === 'selected';
+    } catch {
+      return false;
+    }
+  }
+
   async function startEventStream(current: Attachment, ctx: ExtensionContext) {
     const { channel, attachmentId, controller } = current;
-    const params = new URLSearchParams({ channel, attachmentId });
+    const eventsUrl = `${baseUrl}/api/events?${new URLSearchParams({ channel, attachmentId })}`;
     const timer = setTimeout(() => controller.abort(), 1500);
     let res: Response;
     try {
-      res = await fetch(`${baseUrl}/api/events?${params}`, { signal: controller.signal });
+      res = await fetch(eventsUrl, { signal: controller.signal });
     } finally {
       clearTimeout(timer);
     }
@@ -182,15 +196,21 @@ export default function (pi: ExtensionAPI) {
             if (!event || !data) continue;
             const payload = JSON.parse(data);
             if (payload.channel !== channel) continue;
-            if (
+            const isPrompt =
               event === 'message' &&
               payload.kind === 'chat' &&
               payload.author === 'rob' &&
-              !payload.fromTerminal
-            ) {
-              pi.sendUserMessage(payload.text, ctx.isIdle() ? undefined : { deliverAs: 'steer' });
-            } else if (event === 'control' && payload.action === 'abort') {
-              ctx.abort();
+              !payload.fromTerminal;
+            const isAbort = event === 'control' && payload.action === 'abort';
+            if (isPrompt || isAbort) {
+              // Buffered frames may have been written before the board released this attachment.
+              const selected = await isSelectedStream(eventsUrl);
+              if (!selected || attachment !== current) continue;
+              if (isPrompt) {
+                pi.sendUserMessage(payload.text, ctx.isIdle() ? undefined : { deliverAs: 'steer' });
+              } else {
+                ctx.abort();
+              }
             } else if (event === 'control' && payload.action === 'close') {
               // The board already released this attachment.
               clearAttachment();
