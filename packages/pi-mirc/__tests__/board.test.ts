@@ -949,9 +949,13 @@ test('default header and all skins ship with the original LAN plus loopback list
   const html = await (
     await harness.fetchBoard(`${harness.url}/`, { signal: AbortSignal.timeout(1000) })
   ).text();
-  expect(html).toMatch(
-    /<body data-theme="default">[\s\S]*<header class="startup">[\s\S]*░▒▓<\/span>mPiRC/,
-  );
+  expect(html).toContain('<body data-theme="default">');
+  const startup = html.match(/<header class="startup">([\s\S]*?)<\/header>/)?.[1];
+  expect(startup).toMatch(/<h1[^>]*aria-label="mPiRC">/);
+  expect(startup).toMatch(/<span[^>]*aria-hidden="true">[^<]*█/);
+  expect(startup).toMatch(/<span[^>]*aria-hidden="true">[^<]*╚/);
+  expect(startup).toContain('<code>/new &lt;channel&gt;</code> here');
+  expect(startup).toContain('<code>/mirc [channel]</code> in Pi');
   expect([...html.matchAll(/<option value="([a-z]+)">/g)].map((match) => match[1])).toEqual([
     'default',
     'bitchx',
