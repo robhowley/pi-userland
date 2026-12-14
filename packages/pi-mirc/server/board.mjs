@@ -1,4 +1,4 @@
-/* global process, console, setTimeout, clearTimeout, URL, AbortController */
+/* global process, console, setTimeout, clearTimeout, setInterval, clearInterval, URL, AbortController */
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,6 +32,7 @@ const HOST_CLI = process.env.PI_MIRC_HOST_CLI;
 const WORKER_START_TIMEOUT = 10_000;
 const HANDSHAKE_ID = 'mirc-ready';
 const ATTACH_STREAM_TIMEOUT = 3000;
+const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
 
 fs.mkdirSync(CHANNELS_DIR, { recursive: true });
 
@@ -1911,6 +1912,13 @@ const server = http.createServer(async (req, res) => {
       Connection: 'keep-alive',
     });
     res.write(': connected\n\n');
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed && !res.closed && !res.writableNeedDrain) {
+        res.write(': heartbeat\n\n');
+      }
+    }, SSE_HEARTBEAT_INTERVAL).unref();
+    res.once('close', () => clearInterval(heartbeat));
+
     if (isPiStream) {
       broadcast('channels', getChannelList());
       appendMessage(ch, { kind: 'system', text: `Terminal session attached to #${ch}` });
