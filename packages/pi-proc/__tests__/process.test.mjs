@@ -1138,6 +1138,62 @@ test.each([0, 31])(
   },
 );
 
+test('a run deadline claims the run while an explicit stop is still pending', async () => {
+  const release = gate();
+  const prompt = `TERM_GATE:${release}`;
+  const timeoutMs = 60_000;
+  const reason = `Pi run timed out after ${timeoutMs} ms`;
+  const nativeSetTimeout = setTimeout;
+  let expire;
+  const timer = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, ms, ...args) => {
+    if (ms === timeoutMs) expire = callback;
+    return nativeSetTimeout(callback, ms, ...args);
+  });
+  const kill = vi.spyOn(process, 'kill');
+  let runIds;
+  let pid;
+  let stopping;
+  let stopped;
+  let signals;
+  try {
+    const { runId } = await run({ mode: 'async', prompt, timeoutMs });
+    runIds = [runId];
+    pid = row(runId).pid;
+    assert.equal(typeof expire, 'function');
+    await vi.waitFor(() => assert.ok(existsSync(`${release}.ready`)));
+    stopping = call({ action: 'stop', runIds }).then((result) => (stopped = result));
+    await vi.waitFor(() => assert.ok(existsSync(`${release}.term`)));
+
+    // Fire the actual deadline callback only after the explicit stop sent TERM.
+    expire();
+    const poll = await call({ action: 'wait', runIds, timeoutMs: 0 });
+    assert.equal(stopped, undefined, 'the stop still owns cleanup');
+    assert.equal(row(runId).error, reason, 'the deadline was committed before stop finished');
+    assert.equal(poll.runs[0].status, 'running');
+    assert.equal(poll.runs[0].error, reason);
+  } finally {
+    writeFileSync(release, 'release');
+    try {
+      await stopping;
+      signals = kill.mock.calls.filter(([target, signal]) => target === -pid && signal !== 0);
+    } finally {
+      kill.mockRestore();
+      timer.mockRestore();
+    }
+  }
+  const [{ outcome, ...finished }] = stopped.runs;
+  assert.equal(outcome, 'stopped');
+  assert.equal(finished.status, 'failed');
+  assert.equal(finished.error, reason);
+  assert.equal(finished.exitCode, 0);
+  assert.equal(JSON.parse(finished.result).stdin, prompt);
+  assert.deepEqual(signals, [[-pid, 'SIGTERM']]);
+  assert.deepEqual(await call({ action: 'wait', runIds, timeoutMs: 0 }), {
+    runs: [finished],
+    timedOut: false,
+  });
+});
+
 test('parent exit keeps ownership until a cooperatively terminating process group is gone', async () => {
   const release = gate();
   const ready = `${release}.ready`;

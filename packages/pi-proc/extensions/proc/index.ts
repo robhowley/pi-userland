@@ -361,6 +361,12 @@ const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 type StopOutcome = 'stopped' | 'already_exited' | 'refused' | 'failed';
 type RunExpiry = { reason: string; stillRunning: () => boolean };
 
+async function claimDeadline(initial: RunRecord, { reason, stillRunning }: RunExpiry) {
+  if (await ledger.noteDeadline(initial, reason, stillRunning)) return true;
+  if (!stillRunning() || terminal.has(requireRun(initial.runId).status)) return false;
+  throw new Error('Run changed before its deadline could be recorded');
+}
+
 async function terminateGroup(initial: RunRecord, expiry?: RunExpiry) {
   let outcome: StopOutcome = 'already_exited';
   let error: string | undefined;
@@ -389,11 +395,7 @@ async function terminateGroup(initial: RunRecord, expiry?: RunExpiry) {
     }
     return true;
   };
-  if (expiry && !(await ledger.noteDeadline(initial, expiry.reason, expiry.stillRunning))) {
-    if (!expiry.stillRunning() || terminal.has(requireRun(initial.runId).status))
-      return { outcome };
-    throw new Error('Run changed before its deadline could be recorded');
-  }
+  if (expiry && !(await claimDeadline(initial, expiry))) return { outcome };
   try {
     if (!initial.pid && !terminal.has(initial.status))
       throw new Error('Run has not recorded a process group leader yet');
@@ -501,13 +503,14 @@ function readRunExit(id: string): string | undefined {
 
 async function expireRun(runId: string, timeoutMs: number, wrapperExited: () => boolean) {
   const stillRunning = () => !wrapperExited() && readRunExit(runId) === undefined;
-  const stopping = stoppingGroups.get(runId);
-  // A stop already in progress gets to finish its own grace period first.
-  if (stopping && !(await stopping).error) return;
   const state = requireRun(runId);
   if (terminal.has(state.status) || !stillRunning()) return;
   const reason = `${deadlineErrorPrefix}${timeoutMs} ms`;
-  const { outcome, error } = await stopGroup(state, { reason, stillRunning });
+  const expiry = { reason, stillRunning };
+  const stopping = stoppingGroups.get(runId);
+  // Claim the deadline now, but let an existing stop finish its own grace period.
+  if (stopping && !(await claimDeadline(state, expiry))) return;
+  const { outcome, error } = await (stopping ?? stopGroup(state, expiry));
   if (error) {
     await ledger.noteDeadline(requireRun(runId), `${reason}; cleanup ${outcome}: ${error}`);
   }

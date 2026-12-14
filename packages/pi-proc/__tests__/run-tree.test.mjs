@@ -14,7 +14,7 @@ import {
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterAll, beforeAll, beforeEach, test, vi } from 'vitest';
-import { RunLedger } from '../extensions/proc/ledger.ts';
+import { deadlineErrorPrefix, RunLedger } from '../extensions/proc/ledger.ts';
 import { projectRunTree } from '../extensions/proc/run-tree.ts';
 
 const session = 'launcher-session';
@@ -526,6 +526,9 @@ test.skipIf(!['darwin', 'linux'].includes(process.platform))(
         setIdentity.run(mismatch, id);
         assert.equal(statusOf(await readRunTree(session), id), 'unknown');
         setIdentity.run(processIdentity, id);
+        assert.ok(await ledger.noteDeadline(ledger.read(id), `${deadlineErrorPrefix}100 ms`));
+        marker(id, '0');
+        assert.equal(statusOf(await readRunTree(session), id), 'running');
         worker.stdin.end('quit\n');
         await exited;
         const dead = await readRunTree(session);
