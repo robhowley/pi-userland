@@ -29,9 +29,7 @@ Give Pi this prompt:
 
 </details>
 
-Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors.
-
-Use ↑/↓ and Page Up/Page Down to move the `▸` selection. Press `k` to stop the selected running run immediately, using the same process-group checks as `pi_process stop`. Finished or unverifiable runs cannot be stopped from the list. If the selected run disappears on refresh, use a navigation key before stopping another run. After any stop attempt, wait for its outcome and press a navigation key before using `k` again, even if you reopened the list. Esc closes the list.
+Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors. To stop a running worker in either view, select it and press `k`.
 
 <details>
 <summary>See the process ledger</summary>
