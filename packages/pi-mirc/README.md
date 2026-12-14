@@ -24,7 +24,7 @@ Seeing a prompt in chat is not proof it reached Pi. If Pi can't verify the attac
 Add this to Pi's `settings.json` (or a trusted project's `.pi/settings.json`):
 
 ```json
-{ "mirc": { "advertiseLocal": true } }
+{ "mirc": { "enableLocalHostname": true } }
 ```
 
 Reload Pi's settings (`/reload`), stop any running board, then run `/mirc` to start it again. Reusing a board does not change its advertisement. `/mirc detach` or quitting Pi leaves the board and its advertisement running.

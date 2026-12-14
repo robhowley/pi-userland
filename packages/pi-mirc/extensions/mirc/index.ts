@@ -65,14 +65,14 @@ export default function (pi: ExtensionAPI) {
     const existing = await health();
     if (existing) return existing;
 
-    const settings = pi.getSettings?.() as { mirc?: { advertiseLocal?: unknown } } | undefined;
+    const settings = pi.getSettings?.() as { mirc?: { enableLocalHostname?: unknown } } | undefined;
     const child = spawn(process.execPath, [boardScript], {
       cwd,
       detached: true,
       env: {
         ...process.env,
         PI_MIRC_HOST_CLI: hostCli(),
-        PI_MIRC_ADVERTISE_LOCAL: settings?.mirc?.advertiseLocal === true ? '1' : '0',
+        PI_MIRC_ADVERTISE_LOCAL: settings?.mirc?.enableLocalHostname === true ? '1' : '0',
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     });

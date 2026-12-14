@@ -165,7 +165,7 @@ try {
     const obsolete = path.join(viaExtension.root, 'obsolete');
     await fs.writeFile(
       path.join(viaExtension.env.PI_CODING_AGENT_DIR, 'settings.json'),
-      '{"mirc":{"advertiseLocal":true}}',
+      '{"mirc":{"enableLocalHostname":true}}',
     );
     await viaExtension.releasePort();
     const parent = launchRpc(viaExtension, ['--no-session', '--no-extensions', '-e', packed], {
