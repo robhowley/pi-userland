@@ -15,6 +15,12 @@ const entry = script && fs.existsSync(script) && fs.realpathSync(script);
 const token = process.env.TEST_BOARD_TOKEN;
 if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
   fs.writeFileSync(process.env.TEST_BOARD_PID, String(process.pid));
+  const heartbeatMs = Number(process.env.TEST_SSE_HEARTBEAT_MS);
+  if (heartbeatMs) {
+    const setInterval = globalThis.setInterval;
+    globalThis.setInterval = (callback, ms, ...args) =>
+      setInterval(callback, ms === 15_000 ? heartbeatMs : ms, ...args);
+  }
   const bonjour = process.env.TEST_BONJOUR;
   if (bonjour) {
     Object.defineProperty(process, 'platform', {

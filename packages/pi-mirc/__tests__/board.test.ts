@@ -896,6 +896,44 @@ test('prompts without a selected Pi stream get visible feedback, not chat or que
   }
 });
 
+test('idle terminal and browser event streams receive a heartbeat without logging it', async () => {
+  harness = await setup();
+  await harness.startBoard({ TEST_SSE_HEARTBEAT_MS: '50' });
+  const { channel, attachmentId } = (await harness.request('/api/attach', { channel: 'desk' })) as {
+    channel: string;
+    attachmentId: string;
+  };
+  const params = new URLSearchParams({ channel, attachmentId });
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]);
+  try {
+    const terminalUrl = `${harness.url}/api/events?${params}`;
+    const browserUrl = `${harness.url}/api/events`;
+    const terminal = await harness.fetchBoard(terminalUrl, { signal });
+    const browser = await harness.fetchBoard(browserUrl, { signal });
+    await Promise.all(
+      [terminal, browser].map(async (stream) => {
+        expect(stream.ok).toBe(true);
+        const reader = stream.body!.getReader();
+        const decoder = new TextDecoder();
+        let frames = '';
+        while (!frames.includes(': heartbeat\n\n')) {
+          const { done, value } = await reader.read();
+          if (done) throw new Error('Event stream closed before its heartbeat');
+          frames += decoder.decode(value, { stream: true });
+        }
+        expect(frames).toMatch(/^: connected\n\n[\s\S]*: heartbeat\n\n/);
+      }),
+    );
+    expect(await messages('desk')).toEqual([
+      expect.objectContaining({ kind: 'system', text: 'Terminal session attached to #desk' }),
+    ]);
+    expect(await messages('lobby')).toEqual([]);
+  } finally {
+    controller.abort();
+  }
+});
+
 test('losing the selected stream frees the channel for the next terminal', async () => {
   harness = await setup();
   await harness.startBoard();
