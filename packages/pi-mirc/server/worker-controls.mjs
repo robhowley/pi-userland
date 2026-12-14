@@ -1,6 +1,8 @@
 /* global setTimeout, clearTimeout */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { accessSync, constants, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import {
   failed,
   isCount,
@@ -49,33 +51,72 @@ function rpc(worker, command, signal) {
   });
 }
 
+const SIMPLE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const CONFLICT_SUFFIX = /:[1-9][0-9]*$/;
+
 export async function discoverWorkerCommands(worker, reserved) {
-  const names = new Set();
-  if (!(await worker.verifiedRpc)) return names;
+  const commands = new Map();
   const reply = await rpc(worker, { type: 'get_commands' }, worker.lifetime.signal);
-  if (!reply.ok || !Array.isArray(reply.data?.commands)) return names;
-  for (const command of reply.data.commands.slice(0, 1024)) {
+  if (!reply.ok || !Array.isArray(reply.data?.commands)) return commands;
+  const entries = reply.data.commands.slice(0, 1024);
+  // An extension wins even if the board cannot offer it. A prompt template
+  // with a colon is not eligible and must not hide a valid skill invocation.
+  const registered = new Set(entries.filter((c) => c?.source === 'extension').map((c) => c.name));
+  const seen = new Set();
+  for (const command of entries) {
+    const { name, source: kind, sourceInfo } = command ?? {};
+    if (typeof name !== 'string' || name.length > 70 || seen.has(name)) continue;
+    if (kind === 'extension') {
+      if (!SIMPLE_NAME.test(name.replace(CONFLICT_SUFFIX, ''))) continue;
+    } else if (kind === 'prompt') {
+      if (registered.has(name) || !SIMPLE_NAME.test(name)) continue;
+    } else if (kind === 'skill') {
+      if (registered.has(name) || !name.startsWith('skill:') || !SIMPLE_NAME.test(name.slice(6)))
+        continue;
+    } else continue;
+    seen.add(name);
     if (
-      command?.source !== 'extension' ||
-      command.sourceInfo?.source === 'builtin' ||
-      typeof command.name !== 'string' ||
-      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(command.name) ||
-      reserved.has(command.name.toLowerCase())
+      sourceInfo?.source === 'builtin' ||
+      reserved.has(name.toLowerCase().replace(CONFLICT_SUFFIX, ''))
     )
       continue;
-    names.add(command.name);
-    if (names.size === 128) break;
+    const path = sourceInfo?.path;
+    if (kind === 'skill' && (typeof path !== 'string' || !isAbsolute(path))) continue;
+    commands.set(name, kind === 'skill' ? { kind, path } : { kind });
+    if (commands.size === 128) break;
   }
-  return names;
+  return commands;
 }
 
-export async function runWorkerSlash(worker, message) {
+export async function checkWorkerSlashIdle(worker) {
+  const reply = await rpc(worker, { type: 'get_state' }, worker.lifetime.signal);
+  if (!reply.ok) return reply;
+  const snapshot = state(reply.data);
+  if (!snapshot) return failed('failed');
+  return snapshot.busy || snapshot.compacting || snapshot.pending ? failed('busy') : { ok: true };
+}
+
+export async function runWorkerSlash(worker, command, message) {
+  if (command.kind === 'skill') {
+    // Pi otherwise submits literal input when its cached skill file cannot be read.
+    // The file can still change after this check; Pi offers no atomic command-only RPC.
+    try {
+      if (!statSync(command.path).isFile()) return { ok: false, error: 'slash-skill' };
+      accessSync(command.path, constants.R_OK);
+    } catch {
+      return { ok: false, error: 'slash-skill' };
+    }
+  }
   worker.prompting++;
   try {
     // Never give Pi permission to queue unhandled slash text as a message.
     const reply = await rpc(worker, { type: 'prompt', message }, worker.lifetime.signal);
     if (!reply.ok) return reply;
-    return reply.data?.disposition === 'handled' ? { ok: true } : failed('failed');
+    if (reply.data?.disposition === 'handled') return { ok: true };
+    if (command.kind !== 'extension' && reply.data?.disposition === 'started') {
+      return { ok: true, disposition: 'started' };
+    }
+    return failed('failed');
   } finally {
     worker.prompting--;
   }

@@ -29,6 +29,7 @@ async function state(name: string) {
     name: string;
     status: string;
     controlView: string | null;
+    sessionSettings: boolean;
     slashNames: string[];
   }[];
   return list.find((c) => c.name === name);
@@ -1355,6 +1356,8 @@ async function chatEchoes(channel: string, text: string) {
 }
 
 const registered = (name: string) => ({ source: 'extension', name });
+const template = (name: string) => ({ source: 'prompt', name });
+const skill = (name: string, path: string) => ({ source: 'skill', name, sourceInfo: { path } });
 const bundled = (name: string) => ({ ...registered(name), sourceInfo: { source: 'builtin' } });
 
 async function waitForNames(channel: string) {
@@ -1374,10 +1377,9 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
     hold: true,
     commands: [
       null,
-      { source: 'prompt', name: 'write' },
-      { source: 'skill', name: 'skill:tool' },
       { source: 'plugin', name: 'plugin' },
       ...builtinNames.map(bundled),
+      registered('skill:hidden'),
       {
         ...registered('Inspect'),
         description: 'private description',
@@ -1387,9 +1389,18 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
       ...[
         'Inspect',
         maxName,
+        'Look:1',
+        'Look:2',
+        'Look:01',
+        'Look:0',
         'a'.repeat(65),
         'miRC',
         'mirc:2',
+        'new:1',
+        'RELOAD:3',
+        'settings:1',
+        'mcp:2',
+        'llama',
         'theMe',
         'NEW',
         'topic',
@@ -1425,8 +1436,14 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
         'écho',
         'white space',
         'with/slash',
-        ...moreNames,
       ].map(registered),
+      ...['Inspect', 'WorkerInfo', 'Draft', 'skill:tool', 'Look:3', 'settings'].map(template),
+      skill('skill:tool', '/private/skill/SKILL.md'),
+      skill('skill:hidden', '/private/skill/SKILL.md'),
+      skill('skill:relative', 'SKILL.md'),
+      skill('unprefixed', '/private/skill/SKILL.md'),
+      skill('Skill:wrong', '/private/skill/SKILL.md'),
+      ...moreNames.map(template),
     ],
   });
   const browser = await harness.fetchBoard(`${harness.url}/api/events`, {
@@ -1446,7 +1463,15 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
       error: 'slash-unavailable',
     });
     await worker.releaseReply('commands-reply');
-    const expected = ['Inspect', maxName, ...moreNames.slice(0, 126)];
+    const expected = [
+      'Inspect',
+      maxName,
+      'Look:1',
+      'Look:2',
+      'Draft',
+      'skill:tool',
+      ...moreNames.slice(0, 122),
+    ];
     expect(await waitForNames('work')).toEqual(expected);
     for (const name of builtinNames) {
       expect(await send('work', '/' + name, view)).toEqual({
@@ -1461,7 +1486,8 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
       expect(part.done).toBe(false);
       frames += decoder.decode(part.value, { stream: true });
     }
-    const hiddenMetadata = /wrongReply|private (?:description|content)|"sourceInfo"|cmd-126/;
+    const hiddenMetadata =
+      /wrongReply|private (?:description|content)|\/private\/skill|"sourceInfo"|cmd-122/;
     expect(frames).not.toMatch(hiddenMetadata);
     expect(JSON.stringify(await harness.request('/api/channels'))).not.toMatch(hiddenMetadata);
     expect(await control('work', 'status')).toMatchObject({ ok: true });
@@ -1524,8 +1550,13 @@ test.each(['0.84.4', 'unknown'])(
         ok: false,
         error: 'unsupported',
       });
-      const { slashNames, controlView } = (await state('work'))!;
+      const { slashNames, controlView, sessionSettings } = (await state('work'))!;
       expect(slashNames).toEqual([]);
+      expect(sessionSettings).toBe(false);
+      expect(await send('work', '/thinking high', controlView)).toEqual({
+        ok: false,
+        error: 'slash-unavailable',
+      });
       expect(await send('work', '/Inspect', controlView)).toEqual({
         ok: false,
         error: 'slash-unavailable',
@@ -1546,10 +1577,17 @@ test.each(['0.84.4', 'unknown'])(
 
 test.each([
   {
-    config: { commands: [{ source: 'prompt', name: 'Inspect' }, registered('Other')] },
+    config: { commands: [registered('Other'), template('Inspect')] },
+    expected: ['Other', 'Inspect'],
+  },
+  {
+    config: { commands: [bundled('Inspect'), registered('Other'), template('Inspect')] },
     expected: ['Other'],
   },
-  { config: { commands: [bundled('Inspect'), registered('Other')] }, expected: ['Other'] },
+  {
+    config: { commands: [registered('Other'), template('inspect')] },
+    expected: ['Other', 'inspect'],
+  },
   { config: { commands: { name: 'broken reply' } }, expected: [] },
   { config: { unsupported: true }, expected: [] },
 ])(
@@ -1568,7 +1606,7 @@ test.each([
         error: 'slash-unavailable',
       });
       expect((await state('work'))?.slashNames).toEqual(expected);
-      expect(await send('work', '/Inspect', view)).toEqual({
+      expect(await send('work', '/NoSuchCommand', view)).toEqual({
         ok: false,
         error: 'slash-unavailable',
       });
@@ -1647,7 +1685,7 @@ test('slash send invokes only the exact worker name, preserves args and never qu
     ]) {
       expect(await send('work', text, view)).toEqual(unknown);
     }
-    for (const text of ['!printf nope', '   !!printf nope']) {
+    for (const text of ['!printf nope', '   !!printf nope', '/Inspect !{printf nope}']) {
       expect(await send('work', text, view)).toEqual({ ok: false, error: 'shell-command' });
     }
     expect(await send('work', '/Inspect ' + 'x'.repeat(8192), view)).toEqual({
@@ -1702,6 +1740,192 @@ test('slash send invokes only the exact worker name, preserves args and never qu
     );
   } finally {
     expect(await send('work', '/KiLl')).toEqual({ ok: true, switchTo: 'lobby' });
+  }
+});
+
+test('prompt and skill slash use native prompt dispositions and an exact readable skill path', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  const skillPath = path.join(harness.root, 'SKILL.md');
+  const stalePath = path.join(harness.root, 'missing', 'SKILL.md');
+  await fs.writeFile(skillPath, 'Harmless fixture');
+  const commands = [
+    registered('Echo:1'),
+    registered('Shadowed'),
+    template('Shadowed'),
+    template('Draft'),
+    template('Handled'),
+    template('Queued'),
+    skill('skill:Example', skillPath),
+  ];
+  await worker.configureCommands({
+    commands,
+    dispositions: { Handled: 'handled', Queued: 'queued' },
+  });
+  await worker.start('work');
+  try {
+    expect(await waitForNames('work')).toEqual([
+      'Echo:1',
+      'Shadowed',
+      'Draft',
+      'Handled',
+      'Queued',
+      'skill:Example',
+    ]);
+    const view = (await state('work'))!.controlView;
+    const unavailable = { ok: false, error: 'slash-unavailable' };
+    expect(await send('work', '/draft', view)).toEqual(unavailable);
+    expect(await send('work', '/skill:example', view)).toEqual(unavailable);
+    expect(await send('work', '/skill:Example !{printf nope}', view)).toEqual({
+      ok: false,
+      error: 'shell-command',
+    });
+    expect(await send('work', '/Echo:1', view)).toEqual({ ok: true });
+    expect(await send('work', '/Shadowed', view)).toEqual({ ok: true });
+    expect(await send('work', '/Draft\t "quoted args"\t  end  ', view)).toEqual({
+      ok: true,
+      disposition: 'started',
+    });
+    expect(await send('work', '/Handled', view)).toEqual({ ok: true });
+    expect(await send('work', '/Queued', view)).toEqual({ ok: false, error: 'failed' });
+    expect(await send('work', '/skill:Example\u00a0  original  ', view)).toEqual({
+      ok: true,
+      disposition: 'started',
+    });
+
+    // Check the fresh path even when the browser name and its kind did not change.
+    await worker.configureCommands({
+      commands: [...commands.slice(0, -1), skill('skill:Example', stalePath)],
+    });
+    expect(await send('work', '/skill:Example', view)).toEqual({ ok: false, error: 'slash-skill' });
+    await worker.configureCommands({ commands });
+    if (process.getuid?.()) {
+      await fs.chmod(skillPath, 0o000);
+      expect(await send('work', '/skill:Example', view)).toEqual({
+        ok: false,
+        error: 'slash-skill',
+      });
+    }
+    await fs.rm(skillPath);
+    expect(await send('work', '/skill:Example', view)).toEqual({ ok: false, error: 'slash-skill' });
+    await fs.mkdir(skillPath);
+    expect(await send('work', '/skill:Example', view)).toEqual({ ok: false, error: 'slash-skill' });
+    expect((await worker.commands()).filter(({ type }) => type === 'prompt')).toEqual(
+      [
+        '/Echo:1',
+        '/Shadowed',
+        '/Draft  "quoted args"\t  end  ',
+        '/Handled',
+        '/Queued',
+        '/skill:Example   original  ',
+      ].map((message) => ({
+        id: expect.stringMatching(/^mirc-control-/),
+        type: 'prompt',
+        message,
+      })),
+    );
+    expect(JSON.stringify(await messages('work'))).not.toMatch(
+      /\/Draft|\/skill:Example|Harmless fixture|SKILL\.md/,
+    );
+  } finally {
+    await send('work', '/kill');
+  }
+});
+
+test('prompt forms reject known runs, maintenance and pending work without granting queue permission', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  const commands = [template('Draft')];
+  await worker.configureCommands({ commands });
+  await worker.start('work');
+  try {
+    await waitForNames('work');
+    const view = (await state('work'))!.controlView;
+    const busy = { ok: false, error: 'busy' };
+    await send('work', 'hold run');
+    await waitFor(async () => (await state('work'))?.status === 'thinking...', 'busy worker');
+    expect(await send('work', '/Draft', view)).toEqual(busy);
+    await send('work', '/stop');
+    await waitFor(async () => (await state('work'))?.status === 'idle', 'aborted worker');
+    for (const config of [{ stateBusy: true }, { compacting: true }, { pending: 1 }]) {
+      await worker.configureCommands({ commands, ...config });
+      expect(await send('work', '/Draft', view)).toEqual(busy);
+    }
+    await worker.configureCommands({ commands, holdState: true });
+    const checking = send('work', '/Draft', view);
+    await waitFor(
+      async () => (await worker.commands()).filter(({ type }) => type === 'get_state').length === 5,
+      'prompt waiting on idle check',
+    );
+    await send('work', 'hold run');
+    await waitFor(
+      async () => (await state('work'))?.status === 'thinking...',
+      'worker busy after idle snapshot',
+    );
+    await worker.releaseReply('state-reply');
+    expect(await checking).toEqual(busy);
+    await send('work', '/stop');
+    await waitFor(async () => (await state('work'))?.status === 'idle', 'aborted worker');
+    await worker.configureCommands({ commands, busyOnPrompt: true });
+    expect(await send('work', '/Draft raced', view)).toEqual({ ok: false, error: 'failed' });
+    expect((await worker.commands()).filter(({ message }) => message?.startsWith('/'))).toEqual([
+      { id: expect.stringMatching(/^mirc-control-/), type: 'prompt', message: '/Draft raced' },
+    ]);
+  } finally {
+    await send('work', '/kill');
+  }
+});
+
+test('a template removed during the idle check is never sent as literal input', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.configureCommands({ commands: [template('Draft')], holdState: true });
+  await worker.start('work');
+  try {
+    expect(await waitForNames('work')).toEqual(['Draft']);
+    const view = (await state('work'))!.controlView;
+    const checking = send('work', '/Draft harmless', view);
+    await waitFor(
+      async () =>
+        (await worker.commands()).some(
+          ({ type, id }) => type === 'get_state' && id !== 'mirc-ready',
+        ),
+      'template waiting on idle check',
+    );
+    await worker.configureCommands({ commands: [], holdState: true });
+    await worker.releaseReply('state-reply');
+    expect(await checking).toEqual({ ok: false, error: 'slash-unavailable' });
+    expect((await state('work'))?.slashNames).toEqual([]);
+    expect((await worker.commands()).some(({ type }) => type === 'prompt')).toBe(false);
+  } finally {
+    await send('work', '/kill');
+  }
+});
+
+test('an older registry reply cannot restore a command removed by a newer lookup', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.configureCommands({ commands: [registered('Inspect')] });
+  await worker.start('work');
+  try {
+    await waitForNames('work');
+    const view = (await state('work'))!.controlView;
+    await worker.configureCommands({ hold: true, commands: [registered('Inspect')] });
+    const older = send('work', '/Inspect', view);
+    await waitFor(
+      async () =>
+        (await worker.commands()).filter(({ type }) => type === 'get_commands').length === 2,
+      'older lookup pending',
+    );
+    await worker.configureCommands({ commands: [registered('Fresh')] });
+    const unavailable = { ok: false, error: 'slash-unavailable' };
+    expect(await send('work', '/Inspect', view)).toEqual(unavailable);
+    await worker.releaseReply('commands-reply');
+    expect(await older).toEqual(unavailable);
+    expect((await state('work'))?.slashNames).toEqual(['Fresh']);
+    expect((await worker.commands()).some(({ type }) => type === 'prompt')).toBe(false);
+  } finally {
+    await send('work', '/kill');
   }
 });
 
@@ -1762,8 +1986,24 @@ test('attached terminals receive board stop and plain prompts, but not worker sl
   await terminal.command('desk');
   try {
     const view = (await state('desk'))!.controlView;
-    expect((await state('desk'))?.slashNames).toEqual([]);
-    expect(await send('desk', '/Inspect', view)).toEqual({ ok: false, error: 'slash-unavailable' });
+    expect(await state('desk')).toMatchObject({ slashNames: [], sessionSettings: true });
+    for (const text of ['/Inspect', '/settings', '/tree', '/scoped-models']) {
+      expect(await send('desk', text, view)).toEqual({ ok: false, error: 'slash-unavailable' });
+    }
+    const model = { provider: 'known', id: 'model' };
+    terminal.find.mockReturnValue(model);
+    terminal.setModel.mockResolvedValue(true);
+    expect(await send('desk', '/model', view)).toEqual({ ok: false, error: 'slash-usage' });
+    expect(await send('desk', '/model known/model', (await state('work'))!.controlView)).toEqual({
+      ok: false,
+      error: 'disconnected',
+    });
+    expect(await send('desk', '/model known/model', view)).toEqual({ ok: true });
+    expect(terminal.find).toHaveBeenCalledExactlyOnceWith('known', 'model');
+    expect(terminal.setModel).toHaveBeenCalledExactlyOnceWith(model);
+    expect(await send('desk', '/thinking high', view)).toEqual({ ok: true, level: 'off' });
+    expect(terminal.setThinkingLevel).toHaveBeenCalledExactlyOnceWith('high');
+    expect(terminal.sendUserMessage).not.toHaveBeenCalled();
     expect(await send('desk', '/mirc stop', (await state('work'))!.controlView)).toEqual({
       ok: false,
       error: 'slash-unavailable',
@@ -1781,6 +2021,66 @@ test('attached terminals receive board stop and plain prompts, but not worker sl
     );
   } finally {
     await terminal.command('detach');
+    await send('work', '/kill');
+  }
+});
+
+test('worker setting aliases require explicit valid args and share the control lock and view', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.2.0');
+  await worker.configureCommands({
+    holdControls: true,
+    commands: [registered('model:1'), template('thinking')],
+  });
+  await worker.start('work');
+  try {
+    await waitFor(async () => (await state('work'))?.sessionSettings, 'verified worker settings');
+    const view = (await state('work'))!.controlView;
+    for (const text of [
+      '/model',
+      '/model unqualified',
+      '/model known/',
+      '/model known/model extra',
+      '/thinking',
+      '/thinking HIGH',
+      '/thinking unsupported',
+    ]) {
+      expect(await send('work', text, view)).toEqual({ ok: false, error: 'slash-usage' });
+    }
+    for (const text of ['/model:1', '/MODEL known/model', '/settings', '/tree', '/scoped-models']) {
+      expect(await send('work', text, view)).toEqual({ ok: false, error: 'slash-unavailable' });
+    }
+    expect(await send('work', '/thinking high', 'stale')).toEqual({
+      ok: false,
+      error: 'disconnected',
+    });
+    const model = send('work', '/model\tknown/vendor/model:tag ', view);
+    await waitFor(
+      async () => (await worker.commands()).some(({ type }) => type === 'set_model'),
+      'model alias dispatched',
+    );
+    expect(await control('work', 'status')).toEqual({ ok: false, error: 'pending' });
+    expect(await send('work', '/thinking high', view)).toEqual({ ok: false, error: 'pending' });
+    await worker.releaseReply('model');
+    expect(await model).toEqual({ ok: true });
+    expect(await send('work', '/model known/refused', view)).toEqual({
+      ok: false,
+      error: 'failed',
+    });
+    expect(await send('work', '/thinking max', view)).toEqual({ ok: true, level: 'high' });
+    const wire = await worker.commands();
+    expect(wire.filter(({ type }) => type === 'set_model')).toEqual([
+      { id: expect.any(String), type: 'set_model', provider: 'known', modelId: 'vendor/model:tag' },
+      { id: expect.any(String), type: 'set_model', provider: 'known', modelId: 'refused' },
+    ]);
+    expect(wire.filter(({ type }) => type === 'set_thinking_level')).toEqual([
+      { id: expect.any(String), type: 'set_thinking_level', level: 'max' },
+    ]);
+    expect(wire.some(({ type }) => type === 'prompt')).toBe(false);
+    expect(JSON.stringify(await messages('work'))).not.toMatch(
+      /\/model|\/thinking|hidden\.invalid/,
+    );
+  } finally {
     await send('work', '/kill');
   }
 });
@@ -2029,7 +2329,11 @@ test('attach controls require capability and accept replies only from the select
   harness = await setup();
   await harness.startBoard();
   async function attach(channel: string, controls?: number) {
-    const owner = (await harness.request('/api/attach', { channel, controls })) as {
+    const owner = (await harness.request('/api/attach', {
+      channel,
+      controls,
+      sessionSettings: true,
+    })) as {
       channel: string;
       attachmentId: string;
     };
@@ -2046,6 +2350,13 @@ test('attach controls require capability and accept replies only from the select
       ok: false,
       error: 'legacy',
     });
+    const legacyState = (await state('legacy'))!;
+    expect(legacyState.sessionSettings).toBe(false);
+    expect(await send('legacy', '/thinking high', legacyState.controlView)).toEqual({
+      ok: false,
+      error: 'slash-unavailable',
+    });
+    const view = (await state('desk'))!.controlView;
     async function nextId() {
       let frames = '';
       while (!/event: session-control\ndata:.*\n\n/.test(frames)) {
@@ -2112,13 +2423,17 @@ test('attach controls require capability and accept replies only from the select
     expect(await chatEchoes('desk', text)).toHaveLength(1);
     expect(await chatEchoes('legacy', text)).toHaveLength(0);
 
-    const leaving = control('desk', 'status');
+    const leaving = send('desk', '/thinking high', view);
     const oldId = await nextId();
     await harness.request('/api/detach', terminal.owner);
     expect(await leaving).toEqual({ ok: false, error: 'disconnected' });
     const replacement = await attach('desk', 1);
     try {
-      const late = await answer(replacement.owner, 'status', result, oldId);
+      expect(await send('desk', '/thinking high', view)).toEqual({
+        ok: false,
+        error: 'disconnected',
+      });
+      const late = await answer(replacement.owner, 'thinking', { ok: true, level: 'high' }, oldId);
       expect(late.status).toBe(409);
       await late.body?.cancel();
     } finally {
@@ -2356,6 +2671,106 @@ test('browser completes only the slash token, preserves args and draft, and neve
   await sent;
   expect(input.value).toBe('/ta draft');
   expect(node('controlResult').textContent).toBe('');
+});
+
+test('browser ranks slash matches, scopes setting aliases and distinguishes a started turn', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const lobby = { name: 'lobby', type: 'lobby' };
+  const work = {
+    name: 'work',
+    type: 'rpc',
+    controlView: 'work-view',
+    controls: true,
+    sessionSettings: true,
+    slashNames: ['TeaXSt', 'TestExtra', 'TeST', 'Test', 'skill:sample'],
+  };
+  const desk = {
+    name: 'desk',
+    type: 'attached',
+    controlView: 'desk-view',
+    controls: true,
+    sessionSettings: true,
+  };
+  const legacy = { ...desk, name: 'legacy', controlView: 'legacy-view', sessionSettings: false };
+  const channels = [lobby, work, desk, legacy];
+  const requests: unknown[] = [];
+  let slashResult: object = { ok: true, disposition: 'started' };
+  const { node, run, event } = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json(channels);
+    if (route === '/api/send') {
+      requests.push(JSON.parse(init!.body as string));
+      return Response.json(slashResult);
+    }
+    return Response.json([]);
+  });
+  const input = node('input');
+  const list = node('slashList');
+  const suggestions = () => list.children.map((option) => option.textContent);
+  function type(draft: string, caret = draft.length) {
+    input.focus();
+    input.value = draft;
+    input.selectionEnd = caret;
+    run('updateDraft()');
+  }
+  const submit = () =>
+    run('handleSubmit(submitEvent)', { submitEvent: { preventDefault: vi.fn() } });
+  event('channels', channels);
+  await run("switchChannel('work')");
+  type('/test  keep args', 5);
+  expect(suggestions()).toEqual(['/TeST', '/Test', '/TestExtra', '/TeaXSt']);
+  expect(input.attributes.get('aria-activedescendant')).toBe(list.children[0]?.id);
+  list.children[0]!.onclick!();
+  expect(input.value).toBe('/TeST  keep args');
+  type('/Test');
+  expect(suggestions().slice(0, 2)).toEqual(['/Test', '/TeST']);
+  type('/sksp');
+  expect(suggestions()).toEqual(['/skill:sample']);
+  type('/');
+  expect(suggestions().slice(0, 8)).toEqual([
+    '/new',
+    '/theme',
+    '/topic',
+    '/stop',
+    '/abort',
+    '/kill',
+    '/model <provider/model-id>',
+    '/thinking <level>',
+  ]);
+  type('/mo');
+  const oldModel = list.children[0]!;
+  await run("switchChannel('desk')");
+  expect(suggestions()).toEqual(['/model <provider/model-id>']);
+  oldModel.onclick!();
+  expect(input.value).toBe('/mo');
+  list.children[0]!.onclick!();
+  expect(input.value).toBe('/model ');
+  expect(requests).toEqual([]);
+  slashResult = { ok: false, error: 'slash-usage' };
+  await submit();
+  expect(node('controlResult').textContent).toBe(
+    'Use /model <provider/model-id> or the Session controls.',
+  );
+  expect(input.value).toBe('/model ');
+  type('/thnk');
+  expect(suggestions()).toEqual(['/thinking <level>']);
+  type('/mo');
+  event('status', { channel: 'desk', controlView: desk.controlView, busy: true });
+  expect(suggestions()).toEqual([]);
+  await run("switchChannel('legacy')");
+  type('/');
+  expect(suggestions()).toEqual(['/new', '/theme', '/topic', '/stop', '/abort', '/kill']);
+
+  await run("switchChannel('work')");
+  slashResult = { ok: true, disposition: 'started' };
+  type('/skill:sample label');
+  await submit();
+  expect(input.value).toBe('');
+  expect(node('controlResult').textContent).toBe('Pi started a new turn.');
+  slashResult = { ok: true };
+  type('/TeST arg');
+  await submit();
+  expect(node('controlResult').textContent).toBe('Pi handled the command.');
 });
 
 test('default header and all skins ship with the original LAN plus loopback listener requests', async () => {
