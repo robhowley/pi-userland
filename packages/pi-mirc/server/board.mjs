@@ -706,45 +706,46 @@ function renderHtml() {
       height: 100dvh;
     }
 
-    /* mPiRC splash: brushed dialog trim around a 16-color ANSI nameplate. */
+    /* The face and its drawn shadow share the same monospace grid. */
     .startup {
-      display: flex;
-      flex-wrap: wrap;
+      --startup-rule: #557386;
+      display: grid;
+      grid-template-columns: max-content 1fr;
       align-items: center;
-      gap: 8px 22px;
+      column-gap: 18px;
       flex: none;
-      padding: 8px 12px 10px;
-      color: #08083b;
-      background: #c0c0c0;
-      border-top: 2px solid #ffffff;
-      border-bottom: 2px solid #5a5875;
-      font: 12px Tahoma, 'MS Sans Serif', sans-serif;
+      margin: 8px 10px 6px;
+      border: 3px double var(--startup-rule);
+      background: #10202a;
+      color: #d6e5e7;
+      font: 12px/1.4 Menlo, 'DejaVu Sans Mono', Consolas, monospace;
     }
     .startup-logo {
+      display: grid;
+      margin: 6px 10px 3px;
+      color: #d1f6ed;
+      font-size: min(14px, 3.5vw);
+      font-weight: normal;
+      line-height: 1;
+      font-variant-ligatures: none;
+      white-space: pre;
+    }
+    .startup-logo > span { grid-area: 1 / 1; }
+    .startup-shadow { color: #629eaa; }
+    .startup-label { margin: 0 10px 0 0; color: #acc4ce; }
+    .startup-copy {
+      grid-column: 1 / -1;
       display: flex;
-      align-items: center;
-      gap: 11px;
-      width: fit-content;
-      margin: 0;
-      padding: 3px 14px 7px 8px;
-      background: #08083b;
-      color: #ffee71;
-      border: 2px solid #ffffff;
-      border-top-color: #5a5875;
-      border-left-color: #5a5875;
-      font: 900 clamp(30px, 7vw, 45px)/1 'Courier New', monospace;
-      letter-spacing: -0.07em;
-      text-shadow: 2px 2px #ef63c6, 4px 4px #5a5875;
-      white-space: nowrap;
+      flex-wrap: wrap;
+      gap: 2px 16px;
+      padding: 3px 10px;
+      border-top: 3px double var(--startup-rule);
     }
-    .startup-blocks {
-      color: #6de1ed;
-      font: 12px/1 'Courier New', monospace;
-      letter-spacing: 0;
-      text-shadow: 2px 2px #5a5875;
+    .startup-copy code { color: #efd58e; font: inherit; }
+    @media (max-width: 580px) {
+      .startup { grid-template-columns: minmax(0, 1fr); }
+      .startup-label { margin: 0 10px 5px; }
     }
-    .startup-copy { display: grid; gap: 3px; }
-    .startup-copy code { font: 12px 'Courier New', monospace; font-weight: bold; }
 
     /* mIRC Win95 Title Bar & Toolbar */
     .mirc-chrome { display: none; flex-shrink: 0; }
@@ -1169,10 +1170,20 @@ function renderHtml() {
   <div class="gb-hotlist" id="gbHotlist"></div>
 
   <header class="startup">
-    <h1 class="startup-logo"><span class="startup-blocks" aria-hidden="true">░▒▓</span>mPiRC</h1>
+    <h1 class="startup-logo" aria-label="mPiRC"><span aria-hidden="true">         ████▄   ▄   ████▄   ▄████
+▄██▄██▄  ██  █       ██  █   ██
+██ █ ██  ████▀   █   ████▀   ██
+██ █ ██  ██      █   ██ ▀█▄  ██
+██ █ ██  ██     ▄█▄  ██   ▀█ ▀████</span><span class="startup-shadow" aria-hidden="true">
+           ╔═ ╗   ╕    ╔═ ╗    ╔══╝
+  ║ ║  ║      ║           ╝    ║
+  ║ ║  ║   ╔══╝   ║    ║       ║
+  ║ ║  ║   ║           ║ ╚        ╗
+ ╚╝╚╝╚═╝  ╚╝     ╚═╝  ╚╝  ╚╝  ╚═══╝</span></h1>
+    <p class="startup-label"><span aria-hidden="true">[ </span>Pi workers &amp; attached sessions<span aria-hidden="true"> ]</span></p>
     <div class="startup-copy">
-      <strong>Pi workers &amp; attached sessions</strong>
-      <span><code>/new &lt;channel&gt;</code> here · <code>/mirc [channel]</code> in Pi</span>
+      <span><code>/new &lt;channel&gt;</code> here</span>
+      <span><code>/mirc [channel]</code> in Pi</span>
     </div>
   </header>
 
