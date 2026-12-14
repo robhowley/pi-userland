@@ -1,0 +1,58 @@
+// Never open a test listener on the LAN. With TEST_LAN_IP set, record the
+// requested LAN bind and substitute a second, ephemeral loopback socket.
+const fs = require('node:fs');
+const http = require('node:http');
+const net = require('node:net');
+const os = require('node:os');
+const { guardBoardFetch, identityHeader } = require('./board-fetch.cjs');
+const lanIp = process.env.TEST_LAN_IP;
+os.networkInterfaces = () =>
+  lanIp ? { testLan: [{ family: 'IPv4', internal: false, address: lanIp }] } : {};
+const script = process.argv[1];
+const entry = script && fs.existsSync(script) && fs.realpathSync(script);
+const token = process.env.TEST_BOARD_TOKEN;
+if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
+  fs.writeFileSync(process.env.TEST_BOARD_PID, String(process.pid));
+  if (token) {
+    const createServer = http.createServer;
+    http.createServer = function (...args) {
+      const server = createServer.apply(this, args);
+      server.prependListener('request', (_req, res) => res.setHeader(identityHeader, token));
+      return server;
+    };
+  }
+  if (lanIp) {
+    const listen = net.Server.prototype.listen;
+    net.Server.prototype.listen = function (port, host, ...args) {
+      fs.appendFileSync(process.env.TEST_BOARD_BINDS, `${host}:${port}\n`);
+      return host === lanIp
+        ? listen.call(this, 0, '127.0.0.1', ...args)
+        : listen.call(this, port, host, ...args);
+    };
+  }
+} else if (token) {
+  const fetchBoard = guardBoardFetch(`http://127.0.0.1:${process.env.PI_BOARD_PORT}`, token);
+  // Pi installs Undici's globals during startup. That assignment must not remove the guard.
+  Object.defineProperty(globalThis, 'fetch', {
+    configurable: false,
+    get: () => fetchBoard,
+    set: () => {},
+  });
+}
+
+// For the installed-Pi smoke, record RPC state responses without changing the stream.
+if (process.env.TEST_PI_WIRE && process.argv.includes('rpc')) {
+  const write = process.stdout.write;
+  process.stdout.write = function (chunk, ...args) {
+    let record;
+    try {
+      record = JSON.parse(String(chunk));
+    } catch {
+      /* not a JSON record */
+    }
+    if (record?.type === 'response' && record.command === 'get_state') {
+      fs.appendFileSync(process.env.TEST_PI_WIRE, `${JSON.stringify({ entry, record })}\n`);
+    }
+    return write.call(this, chunk, ...args);
+  };
+}
