@@ -1,0 +1,202 @@
+// From repo root: node packages/pi-mirc/__tests__/smoke-pi.mjs /absolute/path/to/pi [cmux-shim-dir]
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setup, waitFor } from './harness.mjs';
+
+const [pi, shimDir] = process.argv.slice(2);
+assert(pi && path.isAbsolute(pi), 'Pass the exact absolute Pi executable path');
+if (shimDir) assert(path.isAbsolute(shimDir), 'Pass an absolute cmux shim directory');
+
+function launchRpc(harness, args) {
+  const proc = harness.launch(pi, ['--mode', 'rpc', ...args], {
+    PATH: [shimDir, '/usr/bin:/bin'].filter(Boolean).join(':'),
+    CMUX_PI_HOOKS_DISABLED: '1',
+  });
+  const records = [];
+  let buf = '';
+  proc.child.stdin.on('error', () => {}); // A failed launch is reported with its exit and stderr below.
+  proc.child.stdout.setEncoding('utf8').on('data', (text) => {
+    buf += text;
+    let newline;
+    while ((newline = buf.indexOf('\n')) !== -1) {
+      const line = buf.slice(0, newline);
+      buf = buf.slice(newline + 1);
+      if (line.trim()) records.push(JSON.parse(line));
+    }
+  });
+  return {
+    records,
+    async send(command) {
+      proc.child.stdin.write(`${JSON.stringify(command)}\n`);
+      return waitFor(() => {
+        if (proc.child.exitCode !== null)
+          throw new Error(`Pi exited (${proc.child.exitCode}): ${proc.stderr()}`);
+        return records.find((r) => r.type === 'response' && r.id === command.id);
+      }, command.id);
+    },
+    async shutdown() {
+      proc.child.stdin.end();
+      assert.equal(await proc.closed, 0, proc.stderr());
+    },
+  };
+}
+
+async function checkWorker(harness, name) {
+  await harness.request('/api/send', { channel: 'lobby', text: `/new ${name}` });
+  const channel = await waitFor(
+    async () => {
+      const channels = await harness.request('/api/channels');
+      const state = channels.find((c) => c.name === name);
+      if (state?.status === 'startup failed') {
+        throw new Error(JSON.stringify(await harness.request(`/api/messages?channel=${name}`)));
+      }
+      return state?.online && state;
+    },
+    `${name} RPC ready`,
+    12_000,
+  );
+  const messages = await harness.request(`/api/messages?channel=${name}`);
+  assert.equal(channel.status, 'idle');
+  assert(messages.some((m) => m.text.includes('RPC ready')));
+  const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  const response = wire.find(({ record }) =>
+    record.data?.sessionFile?.endsWith(`/${name}.pi.jsonl`),
+  );
+  assert(response, JSON.stringify(wire));
+  assert.equal(response.record.id, 'mirc-ready');
+  assert.equal(response.record.success, true);
+  assert.equal(response.record.data.messageCount, 0);
+  await harness.request('/api/send', { channel: name, text: '/kill' });
+  console.log(
+    `${name}: ${response.entry} returned ${response.record.id} get_state success with an empty session`,
+  );
+}
+
+const vacuum = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-mirc-pack-'));
+try {
+  const cwd = fileURLToPath(new URL('..', import.meta.url));
+  const [pack] = JSON.parse(
+    execFileSync(
+      'npm',
+      [
+        'pack',
+        '--json',
+        '--ignore-scripts',
+        '--userconfig',
+        '/dev/null',
+        '--cache',
+        path.join(vacuum, 'cache'),
+        '--pack-destination',
+        vacuum,
+      ],
+      { cwd, encoding: 'utf8' },
+    ),
+  );
+  execFileSync('tar', ['-xzf', path.join(vacuum, pack.filename), '-C', vacuum]);
+  const packed = path.join(vacuum, 'package');
+  const board = path.join(packed, 'server', 'board.mjs');
+
+  const standalone = await setup(board);
+  try {
+    const sessionFile = path.join(standalone.root, 'direct.pi.jsonl');
+    const direct = launchRpc(standalone, ['--session', sessionFile, '--no-extensions']);
+    const state = await direct.send({ id: 'direct-cli-handshake', type: 'get_state' });
+    assert.equal(state.success, true);
+    assert.equal(state.command, 'get_state');
+    assert.equal(state.data.sessionFile, sessionFile);
+    assert.equal(state.data.messageCount, 0);
+    await direct.shutdown();
+    console.log(`Direct CLI: ${pi} returned get_state for a new isolated --session path`);
+    await standalone.startBoard({ PI_BOARD_PI: pi });
+    await checkWorker(standalone, 'standalone');
+  } finally {
+    await standalone.cleanup();
+  }
+
+  const viaExtension = await setup(board);
+  try {
+    await viaExtension.releasePort();
+    const parent = launchRpc(viaExtension, ['--no-session', '--no-extensions', '-e', packed]);
+    const commands = await parent.send({ id: 'commands', type: 'get_commands' });
+    assert.equal(commands.success, true);
+    assert.deepEqual(
+      commands.data.commands.map((c) => c.name),
+      ['mirc'],
+    );
+    async function command(id, text, notification) {
+      const result = await parent.send({ id, type: 'prompt', message: text });
+      assert.equal(result.data?.disposition, 'handled', JSON.stringify(parent.records));
+      assert(
+        parent.records.some((r) => r.method === 'notify' && r.message.includes(notification)),
+        JSON.stringify(parent.records),
+      );
+    }
+    await command('help', '/mirc help', '/mirc detach');
+    // Exercise the guard inside the installed Pi, not just in the test runner.
+    const foreignRequests = [];
+    const foreign = http.createServer((req, res) => {
+      foreignRequests.push(`${req.method} ${req.url}`);
+      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify({ ok: true, channel: 'desk' }));
+    });
+    foreign.listen(viaExtension.port, '127.0.0.1');
+    await once(foreign, 'listening');
+    try {
+      await command('foreign', '/mirc Desk', 'EADDRINUSE');
+      assert(
+        foreignRequests.length > 0 && foreignRequests.every((req) => req === 'GET /api/health'),
+        JSON.stringify(foreignRequests),
+      );
+      console.log('Packed extension: foreign listener received health probes only');
+    } finally {
+      await new Promise((resolve) => foreign.close(resolve));
+    }
+    await command('attach', '/mirc Desk', 'Attached to #desk');
+    assert(
+      await fs.readFile(viaExtension.env.TEST_BOARD_PID, 'utf8'),
+      'Track the detached server for cleanup',
+    );
+    await checkWorker(viaExtension, 'extension-started');
+    await command('detach', '/mirc detach', 'Detached from #desk');
+    await command('default-channel', '/mirc', 'Attached to #project');
+    await command('off', '/mirc off', 'Detached from #project');
+    await command(
+      'lobby-conflict',
+      '/mirc lobby',
+      '#lobby is reserved. Choose a different channel',
+    );
+    await command('reattach', '/mirc reattach', 'Attached to #reattach');
+    await viaExtension.request('/api/send', { channel: 'lobby', text: '/kill reattach' });
+    await waitFor(
+      () =>
+        parent.records.some((r) => r.method === 'notify' && r.message.includes('Closed #reattach')),
+      'Pi sees attachment closure',
+    );
+    assert.equal(
+      parent.records.filter((r) => r.method === 'setStatus' && r.statusKey === 'mirc').at(-1)
+        ?.statusText,
+      undefined,
+    );
+    await command('already-closed', '/mirc detach', 'No mPiRC channel attached.');
+    await command('reuse-name', '/mirc reattach', 'Attached to #reattach');
+    await parent.shutdown();
+    const channels = await viaExtension.request('/api/channels');
+    assert(channels.find((c) => c.name === 'reattach' && c.status === 'detached' && !c.online));
+    console.log(
+      `Packed extension: only /mirc registered; conflict, close, help, attach, detach, off and shutdown worked with ${shimDir ? 'cmux shim-only Pi PATH' : 'no Pi executable on PATH'}`,
+    );
+  } finally {
+    await viaExtension.cleanup();
+  }
+} finally {
+  await fs.rm(vacuum, { recursive: true, force: true });
+}

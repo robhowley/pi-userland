@@ -1,6 +1,7 @@
 {
   "packages/pi-cmux-junction": "1.1.0",
   "packages/pi-merge-ready": "2.2.0",
+  "packages/pi-mirc": "0.1.0",
   "packages/pi-openrouter": "0.14.5",
   "packages/pi-proc": "1.5.0",
   "packages/pi-remembrancer": "0.7.1",

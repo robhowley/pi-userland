@@ -1,0 +1,48 @@
+{
+  "name": "@robhowley/pi-mirc",
+  "version": "0.1.0",
+  "description": "Retro IRC-style LAN board for Pi workers and attached sessions.",
+  "type": "module",
+  "license": "MIT",
+  "files": [
+    "extensions",
+    "server",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-userland"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/mirc"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/robhowley/pi-userland.git",
+    "directory": "packages/pi-mirc"
+  },
+  "homepage": "https://github.com/robhowley/pi-userland/tree/main/packages/pi-mirc",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "eslint extensions/ server/ __tests__/*.test.ts",
+    "format:check": "prettier --check extensions/ server/ __tests__/ README.md package.json tsconfig.json",
+    "format:write": "prettier --write extensions/ server/ __tests__/ README.md package.json tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run __tests__"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.2.0",
+    "@types/node": "^22.15.17"
+  }
+}
