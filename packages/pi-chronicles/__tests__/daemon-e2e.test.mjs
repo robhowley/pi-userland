@@ -841,6 +841,8 @@ test(
       for (const [op, args] of [
         ['status', {}],
         ['scan', { roots: [notes] }],
+        // A frame larger than the stdin pipe buffer is still being written when startup fails.
+        ['status', { padding: 'x'.repeat(1024 * 1024 - 1024) }],
       ]) {
         await assert.rejects(client.request(op, args), {
           message: /incompatible or corrupt chronicles\.json/,

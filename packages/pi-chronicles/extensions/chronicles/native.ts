@@ -68,6 +68,7 @@ export function unacknowledgedMutation(op: string, error: Error): NativeError | 
 interface Pending {
   id: number;
   op: string;
+  pipeError?: NativeError;
   resolve(value: unknown): void;
   reject(error: Error): void;
   dispose(): void;
@@ -206,10 +207,11 @@ export class NativeClient implements RpcClient {
       const timeout = setTimeout(() => {
         this.fail(
           child,
-          new NativeError(
-            'TIMEOUT',
-            `Chronicles ${op} exceeded ${timeoutMs} ms. Source logs remain available for retry.`,
-          ),
+          this.pending?.pipeError ??
+            new NativeError(
+              'TIMEOUT',
+              `Chronicles ${op} exceeded ${timeoutMs} ms. Source logs remain available for retry.`,
+            ),
         );
       }, timeoutMs);
       const onAbort = (): void =>
@@ -226,11 +228,7 @@ export class NativeClient implements RpcClient {
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       child.stdin.write(packet, (error) => {
-        if (error)
-          this.fail(
-            child,
-            new NativeError('TRANSPORT', `Chronicles pipe failed: ${error.message}`, true),
-          );
+        if (error) this.failPipe(child, error);
       });
       if (signal?.aborted) onAbort();
     });
@@ -304,9 +302,7 @@ export class NativeClient implements RpcClient {
     child.stderr.on('data', (chunk: Buffer) => {
       stderr = (stderr + chunk.toString('utf8')).slice(-8192);
     });
-    child.stdin.on('error', (error) =>
-      this.fail(child, new NativeError('TRANSPORT', error.message, true)),
-    );
+    child.stdin.on('error', (error) => this.failPipe(child, error));
     child.on('error', (error: NodeJS.ErrnoException) => {
       const message =
         error.code === 'ENOENT'
@@ -316,16 +312,32 @@ export class NativeClient implements RpcClient {
     });
     child.on('close', (code, signal) => {
       this.children.delete(child);
+      const diagnostic = stderr.trim();
+      const pipeError = this.pending?.pipeError;
       this.fail(
         child,
-        new NativeError(
-          'EXIT',
-          `Chronicles exited (${signal ?? code ?? 'unknown'})${stderr.trim() ? `: ${stderr.trim()}` : '.'}`,
-          true,
-        ),
+        pipeError && !diagnostic
+          ? pipeError
+          : new NativeError(
+              'EXIT',
+              `Chronicles exited (${signal ?? code ?? 'unknown'})${diagnostic ? `: ${diagnostic}` : '.'}`,
+              true,
+            ),
       );
     });
     return child;
+  }
+
+  private failPipe(child: ChildProcessWithoutNullStreams, error: NodeJS.ErrnoException): void {
+    if (this.child !== child) return;
+    const failure = new NativeError('TRANSPORT', `Chronicles pipe failed: ${error.message}`, true);
+    if (error.code === 'EPIPE' && this.pending) {
+      // A startup failure can close stdin before stderr drains. The existing
+      // request deadline bounds the wait for the child's close event.
+      this.pending.pipeError ??= failure;
+      return;
+    }
+    this.fail(child, failure);
   }
 
   private fail(child: ChildProcessWithoutNullStreams, error: NativeError): void {
