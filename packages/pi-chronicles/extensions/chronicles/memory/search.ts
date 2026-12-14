@@ -20,6 +20,7 @@ import {
   MAX_DOCUMENT_BYTES,
   stripLeadingBom,
 } from './limits.js';
+import { isSectionIdRejection, rejectedUpserts, SECTION_ID_LIMIT } from './persistence-check.js';
 import { inspectHistoryCitations, type HistoryCitation } from './provenance.js';
 
 const MAX_LIVE_VIEWS = 8;
@@ -41,6 +42,8 @@ export interface MemorySearchResult {
   bundles: string[];
   warnings: string[];
   partial: boolean;
+  /** There were native exclusions, but no warning that makes the ranked page incomplete. */
+  completeWithExclusions?: true;
 }
 
 interface Source {
@@ -108,6 +111,9 @@ export class MemorySearch {
     { markdown: string; validation: OkfValidationResult; bytes: number }
   >();
   private preflightBytes = 0;
+  // Healthy scans must not evict the evidence for unchanged rejected inputs.
+  private readonly rejected = new Map<string, string>();
+  private rejectedBytes = 0;
   private tail: Promise<void> = Promise.resolve();
   private closing: Promise<void> | undefined;
   constructor(private readonly indexRoot: string) {}
@@ -124,6 +130,8 @@ export class MemorySearch {
     return (this.closing ??= this.tail.then(async () => {
       this.preflights.clear();
       this.preflightBytes = 0;
+      this.rejected.clear();
+      this.rejectedBytes = 0;
       const outcomes = await Promise.allSettled(
         [...this.views].map(([key, view]) => this.closeView(key, view)),
       );
@@ -133,12 +141,33 @@ export class MemorySearch {
     }));
   }
 
+  private rememberRejected({ path, markdown }: OkfDocumentInput): void {
+    const bytes = 2 * (path.length + markdown.length);
+    if (bytes > MAX_PREFLIGHT_BYTES) return;
+    const previous = this.rejected.get(path);
+    if (previous !== undefined) {
+      this.rejected.delete(path);
+      this.rejectedBytes -= 2 * (path.length + previous.length);
+    }
+    while (
+      this.rejected.size >= MAX_PREFLIGHT_ENTRIES ||
+      this.rejectedBytes + bytes > MAX_PREFLIGHT_BYTES
+    ) {
+      const [oldPath, oldMarkdown] = this.rejected.entries().next().value!;
+      this.rejected.delete(oldPath);
+      this.rejectedBytes -= 2 * (oldPath.length + oldMarkdown.length);
+    }
+    this.rejected.set(path, markdown);
+    this.rejectedBytes += bytes;
+  }
+
   private async persistentSearch(
     key: string,
     documents: readonly OkfDocumentInput[],
     options: OkfSearchOptions | undefined,
     query: string,
     warn: (text: string) => void,
+    exclude: (input: OkfDocumentInput) => void,
     allowDeletes: boolean,
     signal?: AbortSignal,
   ): Promise<OkfSearchHit[]> {
@@ -201,35 +230,83 @@ export class MemorySearch {
         cursor = page.nextCursor;
       } while (cursor);
       const ops: OkfPersistentBatchOperation[] = [];
+      const replaced = new Set<string>();
       for (const [id, doc] of desired) {
-        const fingerprint = `sha256:${createHash('sha256').update(doc.markdown, 'utf8').digest('hex')}`;
-        if (old.get(id) !== fingerprint) ops.push({ type: 'upsert', input: doc });
+        const previous = old.get(id);
         old.delete(id);
+        if (this.rejected.get(doc.path) === doc.markdown) {
+          exclude(doc);
+          if (previous !== undefined) ops.push({ type: 'remove', documentId: id });
+          continue;
+        }
+        const fingerprint = `sha256:${createHash('sha256').update(doc.markdown, 'utf8').digest('hex')}`;
+        if (previous !== fingerprint) {
+          ops.push({ type: 'upsert', input: doc });
+          if (previous !== undefined) replaced.add(id);
+        }
       }
       // Source read warnings must not cause a destructive mass deletion.
       if (allowDeletes) for (const id of old.keys()) ops.push({ type: 'remove', documentId: id });
-      return { ops, staleCount: allowDeletes ? 0 : old.size };
+      return { ops, replaced, staleCount: allowDeletes ? 0 : old.size };
     };
-    const { ops, staleCount } = changes();
+    const { ops, replaced, staleCount } = changes();
     if (ops.length) {
       // A persistent writer handle belongs exclusively to this daemon.
       // It stays open across searches and commits; other processes use mmap
       // readers without contending on the writer lock.
       const writer = view.writer ?? (await api.openPersistentWriter(indexPath));
       view.writer = writer;
+      let refreshError: string | undefined;
       try {
-        const outcome = await writer.applyBatch(ops);
-        if (outcome.refreshError) {
-          warn(`OKF committed, writer needs reopen: ${outcome.refreshError}`);
-          await writer.close();
-          view.writer = undefined;
+        try {
+          ({ refreshError } = await writer.applyBatch(ops));
+        } catch (error) {
+          if (!isSectionIdRejection(api, error, indexPath)) throw error;
+          const rejected = await rejectedUpserts(
+            api,
+            ops.filter((op) => op.type === 'upsert'),
+            signal,
+          );
+          if (!rejected.size) throw error;
+          // A readable but unindexable source supersedes its own stale hit.
+          // Unknown/absent sources still obey the incomplete-scan delete rule.
+          const accepted = ops.flatMap<OkfPersistentBatchOperation>((op) => {
+            if (op.type !== 'upsert' || !rejected.has(op)) return [op];
+            const id = op.input.path.slice(0, -3);
+            return replaced.has(id) ? [{ type: 'remove', documentId: id }] : [];
+          });
+          signal?.throwIfAborted();
+          if (accepted.length) ({ refreshError } = await writer.applyBatch(accepted));
+          for (const { input } of rejected) {
+            this.rememberRejected(input);
+            exclude(input);
+          }
         }
       } catch (error) {
         // An uncertain or unusable commit must be reconciled from the
         // published inventory on a subsequent call; never blindly replay.
-        await writer.close();
         view.writer = undefined;
+        try {
+          await writer.close();
+        } catch (closeError) {
+          throw new AggregateError(
+            [error, closeError],
+            `${message(error)}; writer close failed: ${message(closeError)}`,
+          );
+        }
         throw error;
+      }
+      if (refreshError) {
+        const diagnostic = `OKF committed, writer needs reopen: ${refreshError}`;
+        view.writer = undefined;
+        try {
+          await writer.close();
+        } catch (error) {
+          throw new Error(`${diagnostic}; writer close failed: ${message(error)}`, {
+            cause: error,
+          });
+        }
+        warn(diagnostic);
       }
       await reader.refresh();
     }
@@ -321,9 +398,13 @@ export class MemorySearch {
     );
     const warnings: string[] = [];
     let warningCount = 0;
+    const paging = { hasExclusions: false, blocked: false, degraded: new Set<string>() };
     let scanIncomplete = false;
-    const warn = (text: string): void => {
+    const warn = (text: string, kind?: 'exclusion' | 'citation-cap' | 'degraded'): void => {
       warningCount += 1;
+      // An undisplayed warning still counts when deciding whether the page is complete.
+      paging.hasExclusions ||= kind === 'exclusion';
+      paging.blocked ||= kind === undefined;
       if (warnings.length < MAX_WARNINGS) {
         warnings.push(
           text.length > MAX_WARNING_LENGTH ? `${text.slice(0, MAX_WARNING_LENGTH)}…` : text,
@@ -436,8 +517,10 @@ export class MemorySearch {
           const document = { path: identity, markdown: stripLeadingBom(markdown) };
           const validation = this.validateForScan(document, validateOkfDocument);
           if (!validation.isValid) {
+            if (validation.isIndexable) paging.degraded.add(identity);
             warn(
               `${bundle.name}/${path}: ${validation.isIndexable ? 'degraded metadata' : 'skipped'}: ${validation.errors.map((error) => error.message).join('; ')}`,
+              validation.isIndexable ? 'degraded' : undefined,
             );
             if (!validation.isIndexable) continue;
           }
@@ -456,6 +539,14 @@ export class MemorySearch {
       options,
       query,
       warn,
+      ({ path }) => {
+        const source = sources.get(path)!;
+        warn(`${source.bundle}/${source.path}: skipped: ${SECTION_ID_LIMIT}.`, 'exclusion');
+        // Keep the note's metadata diagnostic, but it no longer describes an admitted input.
+        paging.degraded.delete(path);
+        sources.delete(path);
+        markdownByPath.delete(path);
+      },
       !scanIncomplete,
       signal,
     );
@@ -473,7 +564,10 @@ export class MemorySearch {
         const inspected = inspectHistoryCitations(markdownByPath.get(hit.path) ?? '');
         historyCitationsForHit = inspected.citations;
         if (inspected.truncated)
-          warn(`${source.bundle}/${source.path}: additional history citations omitted (limit 64).`);
+          warn(
+            `${source.bundle}/${source.path}: additional history citations omitted (limit 64).`,
+            'citation-cap',
+          );
       } catch (error) {
         warn(
           `${source.bundle}/${source.path}: cannot inspect history citations: ${message(error)}`,
@@ -489,7 +583,12 @@ export class MemorySearch {
       hits,
       bundles: selected.map((bundle) => bundle.name),
       warnings,
-      partial: warningCount > 0 || warnings.length > 0,
+      partial: warningCount > 0,
+      ...(paging.hasExclusions &&
+        !paging.blocked &&
+        paging.degraded.size === 0 && {
+          completeWithExclusions: true,
+        }),
     };
   }
 }

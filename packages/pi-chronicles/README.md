@@ -223,6 +223,16 @@ read-only bundle guards are also enforced. Arbitrary shell commands are not an
 OS sandbox and cannot be blocked reliably by the extension. An `indexWarning`
 means the file change succeeded but daemon reconciliation is incomplete or pending.
 
+Before publishing a changed save, Chronicles checks the native section ID limit
+with the identity used by the all-bundle refresh (or the single-bundle identity
+if the registry is too large for that selection). It uses the stored spelling
+of existing path components. Rejection leaves the old file untouched. This does
+not promise indexing in every selection or on filesystems that rewrite new
+names, or rule out a later refresh failure. If a direct edit exceeds the limit
+in a searched selection, search names that note, omits it and any stale version,
+and keeps healthy hits. These exclusions and citation caps do not prevent paging;
+a corrected note can appear again.
+
 The assistant decides what is worth saving using an editable guidance document.
 It should reconcile with existing notes, distinguish ideas from accepted decisions
 and verified outcomes, and link memories to exact history `sourceId` and `entryId`

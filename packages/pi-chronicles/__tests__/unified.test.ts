@@ -8,7 +8,7 @@ import { historyCitations } from '../extensions/chronicles/memory/provenance.js'
 import { knowledgePage } from '../extensions/chronicles/memory/structured-pages.js';
 import { readKnowledge } from '../extensions/chronicles/memory/read.js';
 import type { MemoryConfig } from '../extensions/chronicles/memory/config.js';
-import type { MemorySearch } from '../extensions/chronicles/memory/search.js';
+import { MemorySearch } from '../extensions/chronicles/memory/search.js';
 import type { ChroniclesRuntime } from '../extensions/chronicles/capture.js';
 
 const dirs: string[] = [];
@@ -543,6 +543,63 @@ describe('explicit continuation', () => {
     expect([second.knowledge, third.knowledge]).toEqual([undefined, undefined]);
     expect(third.page).toEqual({ mode: 'history', status: 'done' });
     expect(memory.search).toHaveBeenCalledTimes(1);
+  });
+
+  it('continues combined pages with known exclusions and capped citations, but retries an incomplete scan', async () => {
+    const cfg = await config();
+    const { runtime } = stubs();
+    historyRecords(runtime, [entry('first'), entry('second')]);
+    const folder = cfg.bundles[0]!.path;
+    await mkdir(join(folder, 'decisions'));
+    const sources = resources.map((resource) => `  - resource: pi-chronicles://entry/${resource}`);
+    await writeFile(
+      join(folder, 'decisions/a.md'),
+      `---\ntype: decision\nsources:\n${sources.join('\n')}\n---\n# Study\nsharedneedle\n`,
+    );
+    await writeFile(
+      join(folder, 'bad.md'),
+      `---\ntype: decision\n---\n# ${'x'.repeat(65520)}\nsharedneedle\n`,
+    );
+    const memory = new MemorySearch(join(folder, '.test-index'));
+    const exclusion = expect.stringContaining('project/bad.md: skipped: sectionId');
+    const store = new Continuations();
+    const page = async (cursor?: string) => {
+      const run = store.open('history', cursor, 'scope', async () => {});
+      const response = await unifiedSearch(
+        { query: 'sharedneedle', limit: 1 },
+        () => cfg,
+        true,
+        memory,
+        runtime,
+        undefined,
+        { run, flushWarnings: [] },
+      );
+      return JSON.parse(response.content[0]!.text.split('\n')[1]!);
+    };
+    try {
+      const first = await page();
+      expect(first).toMatchObject({
+        knowledge: { hits: [{ path: 'decisions/a.md' }], warnings: [exclusion, warning] },
+        history: { sessions: [{ sourceId: 'first' }] },
+        page: { status: 'more' },
+      });
+      expect(await page(first.page.cursor)).toMatchObject({
+        history: { sessions: [{ sourceId: 'second' }] },
+        page: { status: 'done' },
+      });
+      await writeFile(join(folder, 'broken.md'), Buffer.from([0xff]));
+      const incomplete = await page();
+      expect(incomplete).toMatchObject({
+        knowledge: {
+          hits: [{ path: 'decisions/a.md' }],
+          warnings: [expect.stringContaining('broken.md'), exclusion, warning],
+        },
+        page: { status: 'retry' },
+      });
+      expect(incomplete.history).not.toHaveProperty('nextOffset');
+    } finally {
+      await memory.close();
+    }
   });
 
   it('continues curated ranks with only citation truncation and retries other partial results in place', async () => {

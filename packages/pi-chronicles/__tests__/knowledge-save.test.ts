@@ -7,6 +7,7 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   symlink,
@@ -29,7 +30,12 @@ import { MemorySearch } from '../extensions/chronicles/memory/search.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>();
-  return { ...original, open: vi.fn(original.open), rename: vi.fn(original.rename) };
+  return {
+    ...original,
+    open: vi.fn(original.open),
+    realpath: vi.fn(original.realpath),
+    rename: vi.fn(original.rename),
+  };
 });
 
 const note = (term: string) => `---\ntype: decision\n---\n# ${term}\n${term}\n`;
@@ -114,6 +120,42 @@ function registerSaveTool() {
 }
 
 const version = () => lstat(file, { bigint: true });
+
+it('rejects a strictly valid but unindexable replacement before publication or refresh', async () => {
+  const { execute, request } = registerSaveTool();
+  await execute(save);
+  const before = await version();
+  request.mockClear();
+  vi.mocked(rename).mockClear();
+  // At bundle-2/note, one byte over native's 65530-byte section identity limit.
+  const tooLong = `\uFEFF${note('x'.repeat(65517))}`;
+  await expect(execute({ ...save, markdown: tooLong })).rejects.toThrow(
+    /personal\/note\.md.*sectionId.*No file was changed/u,
+  );
+  expect(await readFile(file, 'utf8')).toBe(previous);
+  expect((await version()).ino).toBe(before.ino);
+  expect(rename).not.toHaveBeenCalled();
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('surfaces filesystem errors while resolving the exact save identity', async () => {
+  const { execute, request } = registerSaveTool();
+  await execute(save);
+  request.mockClear();
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  const failure = Object.assign(new Error('synthetic path resolution failure'), { code: 'EIO' });
+  vi.mocked(realpath).mockImplementation(async (...args) => {
+    if (args[0] === file) throw failure;
+    return fs.realpath(...args);
+  });
+  try {
+    await expect(execute({ ...save, markdown: edited })).rejects.toBe(failure);
+    expect(await readFile(file, 'utf8')).toBe(previous);
+    expect(request).not.toHaveBeenCalled();
+  } finally {
+    vi.mocked(realpath).mockImplementation(fs.realpath);
+  }
+});
 
 it('skips publication and refresh on three strictly valid, byte-identical saves', async () => {
   const { execute, request } = registerSaveTool();

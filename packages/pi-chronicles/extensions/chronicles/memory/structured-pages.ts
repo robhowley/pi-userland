@@ -24,7 +24,7 @@ export function knowledgeOptions(args: SearchInput, limit: number, asOf = args.a
 }
 
 export function knowledgeSearchNeedsRetry(result: MemorySearchResult): boolean {
-  if (!result.partial) return false;
+  if (!result.partial || result.completeWithExclusions) return false;
   // Match full diagnostics to capped hits. A ': ' inside the locator would make the prefix ambiguous.
   return (
     !result.warnings.length ||

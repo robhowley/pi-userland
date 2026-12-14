@@ -5,6 +5,7 @@ import {
   open,
   readdir,
   readFile,
+  realpath,
   rm,
   stat,
   utimes,
@@ -15,6 +16,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   createPersistentIndex,
+  OkfPersistentError,
   openPersistentReader,
   openPersistentWriter,
   type OkfSearchOptions,
@@ -119,6 +121,205 @@ it('round trips an imported BOM note with strict conformance and the BOM-free in
     'strict OKF validation',
   );
 });
+
+it('uses a reachable save identity without requiring rejected default selections to pass', async () => {
+  const source = bundle('source');
+  const earlier = Array.from({ length: 100 }, (_, i) => bundle(`earlier-${i}`));
+  const config = configFor(source);
+  const boundary = markdown('x'.repeat(65530 - 'bundle-0/note#'.length));
+  const save = { bundle: source.name, path: 'note.md', markdown: boundary };
+  config.bundles = [source, ...earlier.slice(0, 10)];
+  await expect(writeMemory(config, save)).rejects.toThrow(/sectionId.*No file was changed/u);
+  await expect(stat(note(source))).rejects.toMatchObject({ code: 'ENOENT' });
+
+  // A 101-bundle registry is legal, but cannot be selected as one daemon view.
+  config.bundles = [source, ...earlier];
+  await expect(writeMemory(config, save)).resolves.toMatchObject({ changed: true });
+  expect(await readFile(note(source), 'utf8')).toBe(boundary);
+  const single = await search.search('', [source], { limit: 0 }, undefined, config.bundles);
+  expect(single.warnings).toEqual([]);
+  const reader = await openPersistentReader(indexFor(source));
+  try {
+    expect(reader.lookup('bundle-0/note')).not.toBeNull();
+  } finally {
+    await reader.close();
+  }
+  const larger = config.bundles.slice(0, 11);
+  await Promise.all(larger.slice(1).map(({ path }) => mkdir(path)));
+  const wide = await search.search('', larger, { limit: 0 }, undefined, config.bundles);
+  expect(wide.warnings).toEqual([expect.stringContaining('source/note.md: skipped: sectionId')]);
+  expect(await search.search('', [source], { limit: 0 }, undefined, config.bundles)).toEqual(
+    single,
+  );
+});
+
+it.for(['existing leaf', 'existing ancestor', 'new leaf'] as const)(
+  'probes native limits with the stored spelling of an aliased %s',
+  async (target, { skip }) => {
+    const source = bundle('source');
+    const suffix = target === 'existing leaf' ? '.md' : '';
+    const stored = `e\u0301${suffix}`;
+    const nfc = `\u00e9${suffix}`;
+    const original = markdown('oldvelvet');
+    await mkdir(source.path);
+    if (suffix) await writeFile(join(source.path, stored), original);
+    else await mkdir(join(source.path, stored));
+    const entry = (await readdir(source.path))[0]!;
+    const alias = entry === nfc ? stored : nfc;
+    try {
+      await realpath(join(source.path, alias));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return skip();
+      throw error;
+    }
+    const leaf = suffix ? '' : '/note.md';
+    const path = `${alias}${leaf}`;
+    const discoveredPath = `${entry}${leaf}`;
+    const file = join(source.path, discoveredPath);
+    if (target === 'existing ancestor') await writeFile(file, original);
+    const limit = 65530 - Buffer.byteLength(`bundle-0/${discoveredPath.slice(0, -3)}#`);
+    const config = configFor(source);
+    const save = (length: number) =>
+      writeMemory(config, { bundle: source.name, path, markdown: markdown('x'.repeat(length)) });
+    await expect(save(limit + 1)).rejects.toThrow('No file was changed.');
+    if (target === 'new leaf') await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    else expect(await readFile(file, 'utf8')).toBe(original);
+
+    expect(await save(limit)).toMatchObject({ path, changed: true });
+    expect(await readFile(file, 'utf8')).toBe(markdown('x'.repeat(limit)));
+    expect(await save(limit)).toMatchObject({ path, changed: false });
+    expect((await search.search('', [source], { limit: 0 })).warnings).toEqual([]);
+    const reader = await openPersistentReader(indexFor(source));
+    try {
+      expect(reader.lookup(`bundle-0/${discoveredPath.slice(0, -3)}`)).not.toBeNull();
+    } finally {
+      await reader.close();
+    }
+  },
+);
+
+it('warns once for an unindexable exact version and keeps unrelated incomplete inventory', async () => {
+  const source = bundle('source');
+  await mkdir(source.path);
+  await writeFile(note(source), markdown('stalevelvet'));
+  const missing = join(source.path, 'missing.md');
+  await writeFile(missing, markdown('keepinventory'));
+  const query = (term: string) => search.search(term, [source], { limit: 1 });
+  expect((await query('stalevelvet')).hits).toHaveLength(1);
+  await rm(missing);
+  const broken = join(source.path, 'broken.md');
+  await writeFile(broken, Buffer.from([0xff]));
+  await writeFile(note(source), `\uFEFF${markdown('x'.repeat(65517))}`);
+  await writeFile(join(source.path, 'healthy.md'), markdown('stalevelvet'));
+  const create = vi.mocked(createPersistentIndex);
+  create.mockClear();
+  const mixed = await query('stalevelvet');
+  expect(mixed.hits.map((hit) => hit.path)).toEqual(['healthy.md']);
+  expect(mixed.warnings).toEqual([
+    expect.stringContaining('source/broken.md: skipped'),
+    expect.stringMatching(/^source\/note\.md: skipped:.*sectionId/u),
+  ]);
+  expect(mixed).toMatchObject({ partial: true });
+  expect(mixed).not.toHaveProperty('completeWithExclusions');
+  expect(create).toHaveBeenCalledTimes(1); // One private writer for both changed upserts.
+  const [scratch] = create.mock.calls[0]!;
+  await expect(stat(scratch)).rejects.toMatchObject({ code: 'ENOENT' });
+  const reader = await openPersistentReader(indexFor(source));
+  try {
+    expect(reader.lookup('bundle-0/note')).toBeNull();
+    expect(reader.lookup('bundle-0/missing')).not.toBeNull();
+    expect(await query('stalevelvet')).toEqual(mixed);
+    expect(create).toHaveBeenCalledTimes(1); // No repeated scratch check on unchanged bytes.
+    await rm(broken);
+    expect(await query('stalevelvet')).toMatchObject({
+      partial: true,
+      completeWithExclusions: true,
+      warnings: [mixed.warnings[1]],
+    });
+    await writeFile(note(source), markdown('correctedvelvet'));
+    expect(await query('correctedvelvet')).toMatchObject({
+      partial: false,
+      hits: [{ path: 'note.md' }],
+      warnings: [],
+    });
+    await reader.refresh();
+    expect(reader.lookup('bundle-0/note')).not.toBeNull();
+    expect(reader.lookup('bundle-0/missing')).toBeNull();
+  } finally {
+    await reader.close();
+  }
+});
+
+it('does not publish a healthy subset when scratch storage fails during diagnosis', async () => {
+  const source = bundle('source');
+  await mkdir(source.path);
+  await writeFile(note(source), markdown('oldvelvet'));
+  const query = (term: string) => search.search(term, [source]);
+  expect((await query('oldvelvet')).hits).toHaveLength(1);
+  await writeFile(note(source), markdown('x'.repeat(65517)));
+  await writeFile(join(source.path, 'new.md'), markdown('newvelvet'));
+  const blocker = join(directory, 'not-a-directory');
+  await writeFile(blocker, 'synthetic storage obstruction');
+  const api = await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+  vi.mocked(createPersistentIndex).mockImplementationOnce(() =>
+    api.createPersistentIndex(join(blocker, 'index')),
+  );
+  await expect(query('newvelvet')).rejects.toMatchObject({ code: 'ERR_OKF_WRITE' });
+  const reader = await openPersistentReader(indexFor(source));
+  try {
+    expect(reader.lookup('bundle-0/note')).not.toBeNull();
+    expect(reader.lookup('bundle-0/new')).toBeNull();
+  } finally {
+    await reader.close();
+  }
+  expect((await query('newvelvet')).hits).toMatchObject([{ path: 'new.md' }]);
+});
+
+it.each(['other cache error', 'uncertain commit', 'confirmed refresh error'] as const)(
+  'does not replay a live batch after %s',
+  async (failure) => {
+    const source = bundle('source');
+    await mkdir(source.path);
+    await writeFile(note(source), markdown('livevelvet'));
+    const indexPath = indexFor(source);
+    const api = await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+    vi.mocked(createPersistentIndex).mockImplementationOnce(async (path) => {
+      const writer = await api.createPersistentIndex(path);
+      const apply = writer.applyBatch.bind(writer);
+      vi.spyOn(writer, 'applyBatch').mockImplementationOnce(async (ops) => {
+        if (failure === 'other cache error') return apply([...ops, ops[0]!]);
+        const outcome = await apply(ops);
+        if (failure === 'uncertain commit')
+          throw new OkfPersistentError('ERR_OKF_COMMIT_UNCERTAIN', indexPath);
+        return { ...outcome, refreshError: 'synthetic writer refresh failure' };
+      });
+      return writer;
+    });
+    const query = () => search.search('livevelvet', [source]);
+    if (failure === 'confirmed refresh error') {
+      expect(await query()).toMatchObject({
+        partial: true,
+        warnings: ['OKF committed, writer needs reopen: synthetic writer refresh failure'],
+        hits: [{ path: 'note.md' }],
+      });
+    } else {
+      await expect(query()).rejects.toMatchObject({
+        code: failure === 'uncertain commit' ? 'ERR_OKF_COMMIT_UNCERTAIN' : 'ERR_OKF_CACHE_INVALID',
+      });
+    }
+    const create = vi.mocked(createPersistentIndex);
+    expect(create).toHaveBeenCalledTimes(1);
+    const writer = await create.mock.results[0]!.value;
+    expect(writer.applyBatch).toHaveBeenCalledTimes(1);
+    const reader = await openPersistentReader(indexPath);
+    try {
+      expect(reader.lookup('bundle-0/note') !== null).toBe(failure !== 'other cache error');
+    } finally {
+      await reader.close();
+    }
+    expect(await query()).toMatchObject({ partial: false, hits: [{ path: 'note.md' }] });
+  },
+);
 
 it.skipIf(process.platform === 'win32')(
   'warns on an unsupported imported locator and returns a readable sibling',

@@ -13,7 +13,13 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OkfDiagnostic } from 'okf-search-native';
 import { isDefaultPersonalBundle, type MemoryConfig } from './config.js';
-import { isSearchableMemoryPath, MAX_DOCUMENT_BYTES, stripLeadingBom } from './limits.js';
+import {
+  isSearchableMemoryPath,
+  MAX_DOCUMENT_BYTES,
+  MAX_SELECTED_BUNDLES,
+  stripLeadingBom,
+} from './limits.js';
+import { SECTION_ID_LIMIT, withScratchIndex } from './persistence-check.js';
 
 export interface MemoryWriteArgs {
   action?: 'save' | 'delete';
@@ -217,6 +223,7 @@ export async function writeMemory(
   const action = requestedAction ?? 'save';
   if (action !== 'save' && action !== 'delete')
     throw new Error('Memory action must be save or delete.');
+  let normalized: string | undefined;
   let bytes: Buffer | undefined;
   if (action === 'delete') {
     if (markdown !== undefined) throw new Error('Delete does not accept Markdown content.');
@@ -233,10 +240,8 @@ export async function writeMemory(
       );
     const { validateOkfDocument } = await import('okf-search-native');
     signal?.throwIfAborted();
-    const validation = validateOkfDocument({
-      path: documentPath,
-      markdown: stripLeadingBom(markdown),
-    });
+    normalized = stripLeadingBom(markdown);
+    const validation = validateOkfDocument({ path: documentPath, markdown: normalized });
     if (!validation.isValid) throw new Error(validationMessage(validation.errors));
   }
   signal?.throwIfAborted();
@@ -295,6 +300,34 @@ export async function writeMemory(
     assertSameTarget(compared, await checkTarget(root, parts, signal));
     return { ...saved, changed: false };
   }
+
+  // Discovery uses directory-entry spelling, which can differ from the write
+  // locator even when both resolve to the same file. Keep the authorized locator
+  // for publication and use the stored spelling of existing components to probe.
+  signal?.throwIfAborted();
+  const discoveredPath = relative(root, await canonical(file))
+    .split(sep)
+    .join('/');
+
+  // Use the identity of the post-save all-bundle refresh when that selection is
+  // admitted. Otherwise check the bundle on its own, not an unreachable rank
+  // or an arbitrary larger selection. Search checks each actual selection.
+  const ordinal =
+    config.bundles.length <= MAX_SELECTED_BUNDLES
+      ? config.bundles.filter(({ name }) => name < bundle.name).length
+      : 0;
+  const api = await import('okf-search-native');
+  signal?.throwIfAborted();
+  await withScratchIndex(api, async (check) => {
+    signal?.throwIfAborted();
+    const input = { path: `bundle-${ordinal}/${discoveredPath}`, markdown: normalized! };
+    const rejection = await check([{ type: 'upsert', input }]);
+    if (rejection)
+      throw new Error(
+        `${bundle.name}/${documentPath}: cannot persist OKF document: ${SECTION_ID_LIMIT}. No file was changed.`,
+        { cause: rejection },
+      );
+  });
 
   const parent = dirname(file);
   const personal = isDefaultPersonalBundle(config, bundle);

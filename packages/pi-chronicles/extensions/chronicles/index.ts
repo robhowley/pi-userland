@@ -321,7 +321,11 @@ export async function unifiedSearch(
             };
             if (continuation) knowledgeNeedsRetry = knowledgeSearchNeedsRetry(search);
             if (search.partial)
-              partial.push('knowledge search incomplete; inspect knowledge warnings.');
+              partial.push(
+                search.completeWithExclusions
+                  ? 'knowledge search skipped unindexable notes; inspect knowledge warnings.'
+                  : 'knowledge search incomplete; inspect knowledge warnings.',
+              );
           } catch (error) {
             signal?.throwIfAborted();
             if (source === 'knowledge') throw error;

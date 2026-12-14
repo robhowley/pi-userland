@@ -7,6 +7,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { OkfSearchOptions } from 'okf-search-native';
 import { daemonSocket, normalizeIndexDir } from '../daemon-client.js';
 import type { MemoryBundle } from '../memory/config.js';
+import { MAX_SELECTED_BUNDLES } from '../memory/limits.js';
 import { MemorySearch } from '../memory/search.js';
 import { MAX_QUEUED_REQUESTS, NativeClient, NativeError, SCAN_TIMEOUT_MS } from '../native.js';
 
@@ -329,7 +330,7 @@ class EngineOwner {
       }
       case 'knowledge_search':
       case 'knowledge_refresh': {
-        const bundles = listBundles(args['bundles'], 100);
+        const bundles = listBundles(args['bundles'], MAX_SELECTED_BUNDLES);
         // The ownership registry can be wider than the selected folders.
         const registered = listBundles(args['registeredBundles'] ?? args['bundles']);
         const query = op === 'knowledge_refresh' ? '' : args['query'];

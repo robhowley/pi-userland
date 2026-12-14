@@ -1,4 +1,15 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -14,7 +25,11 @@ import { Value } from '@sinclair/typebox/value';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ChroniclesRuntime } from '../extensions/chronicles/capture.js';
 import { DaemonClient } from '../extensions/chronicles/daemon-client.js';
-import chronicles, { type ReadInput, type ReadParameters } from '../extensions/chronicles/index.js';
+import chronicles, {
+  type ReadInput,
+  type ReadParameters,
+  type SearchParameters,
+} from '../extensions/chronicles/index.js';
 import { loadMemoryConfig } from '../extensions/chronicles/memory/config.js';
 import type { writeParameters } from '../extensions/chronicles/memory/parameters.js';
 import type { readKnowledge } from '../extensions/chronicles/memory/read.js';
@@ -427,6 +442,212 @@ it('executes the registered write tool and guards generic writes and edits', asy
   });
   expect(await readFile(file, 'utf8')).toBe(markdown);
 });
+
+const daemonBuilt =
+  existsSync(new URL('../dist/extensions/chronicles/service/server.js', import.meta.url)) &&
+  existsSync(
+    new URL(`../native/bin/${process.platform}-${process.arch}/pi-chronicles`, import.meta.url),
+  );
+
+it.runIf(daemonBuilt)(
+  'isolates a direct edit in ordinary and paged tools through a fresh daemon',
+  async () => {
+    const { ctx, tool } = registerChronicles(allMemoryTools);
+    const write = tool<typeof writeParameters>('memory_write');
+    const search = tool<typeof SearchParameters>('memory_search');
+    const save = {
+      bundle: 'personal',
+      path: 'note.md',
+      markdown: `${markdown}staletangerine sharedneedle\n`,
+    };
+    const execute = (args: typeof save) =>
+      write.execute('fixture', args, undefined, undefined, ctx);
+    const query = async (args: Parameters<typeof search.execute>[1]) => {
+      const result = await search.execute('fixture', args, undefined, undefined, ctx);
+      const content = result.content[0];
+      if (content?.type !== 'text') throw new Error('Expected a text result');
+      return JSON.parse(content.text.split('\n')[1]!);
+    };
+    const client = new DaemonClient({ indexDir: join(temp, 'index'), autoStart: false });
+    const note = join(personal, save.path);
+    const broken = join(personal, 'broken.md');
+    const args = { query: 'sharedneedle', source: 'knowledge', limit: 1 } as const;
+    const paged = (cursor?: string) =>
+      query({ ...args, page: { mode: 'knowledge', ...(cursor ? { cursor } : {}) } });
+    const tooLong = `\uFEFF---\ntype: decision\n---\n# ${'x'.repeat(65517)}\nsharedneedle\n`;
+    const exclusion = expect.stringMatching(/^personal\/note\.md: skipped:.*sectionId/u);
+    const cap = 'personal/healthy-a.md: additional history citations omitted (limit 64).';
+    const sources = Array.from(
+      { length: 65 },
+      (_, i) => `  - resource: 'pi-chronicles://entry/fixture/entry-${i}'`,
+    );
+    try {
+      expect((await execute(save)).details).toMatchObject({ changed: true, conformance: 'strict' });
+      expect(await client.request('ping')).toHaveProperty('pid');
+      expect((await query(args)).knowledge.hits).toMatchObject([{ path: 'note.md' }]);
+      await expect(execute({ ...save, markdown: tooLong })).rejects.toThrow('No file was changed.');
+      expect(await readFile(note, 'utf8')).toBe(save.markdown);
+      await writeFile(note, tooLong);
+      await writeFile(
+        join(personal, 'healthy-a.md'),
+        `${markdown.replace('type: decision\n', `type: decision\nsources:\n${sources.join('\n')}\n`)}sharedneedle\n`,
+      );
+      await writeFile(join(personal, 'healthy-b.md'), `${markdown}sharedneedle\n`);
+      const ordinary = await query(args);
+      expect(ordinary.knowledge).toMatchObject({
+        hits: [{ path: expect.stringMatching(/^healthy-/u) }],
+        warnings: expect.arrayContaining([exclusion]),
+        partial: true,
+      });
+      expect((await query({ ...args, query: 'staletangerine' })).knowledge.hits).toEqual([]);
+      const first = await paged();
+      expect(first.knowledge).toMatchObject({
+        hits: [{ path: expect.stringMatching(/^healthy-/u) }],
+        warnings: [exclusion, cap],
+        partial: true,
+      });
+      expect(first.page.status).toBe('more');
+      await writeFile(broken, Buffer.from([0xff]));
+      expect((await query(args)).knowledge).toMatchObject({
+        hits: [{ path: expect.stringMatching(/^healthy-/u) }],
+        warnings: expect.arrayContaining([expect.stringContaining('broken.md'), exclusion]),
+      });
+      expect(await paged(first.page.cursor)).toMatchObject({
+        knowledge: { hits: [], warnings: [expect.stringContaining('broken.md'), exclusion, cap] },
+        page: { status: 'retry' },
+      });
+      await rm(broken);
+      const second = await paged(first.page.cursor);
+      expect(second.page.status).toBe('done');
+      expect([first.knowledge.hits[0].path, second.knowledge.hits[0].path].sort()).toEqual([
+        'healthy-a.md',
+        'healthy-b.md',
+      ]);
+      await writeFile(
+        note,
+        tooLong.replace('type: decision\n', 'type: decision\nstatus: bogus!\n'),
+      );
+      const metadata = expect.stringMatching(/^personal\/note\.md: degraded metadata:/u);
+      const degraded = (await query(args)).knowledge;
+      expect(degraded.hits).toMatchObject([{ path: expect.stringMatching(/^healthy-/u) }]);
+      expect(degraded.warnings.slice(0, 2)).toEqual([metadata, exclusion]);
+      const completed = await paged();
+      expect(completed).toMatchObject({
+        knowledge: {
+          hits: [{ path: expect.stringMatching(/^healthy-/u) }],
+          warnings: [metadata, exclusion, cap],
+        },
+        page: { status: 'more' },
+      });
+      const unrelated = join(personal, 'unrelated.md');
+      for (const [text, diagnostic] of [
+        [
+          markdown.replace('type: decision\n', 'type: decision\nstatus: bogus!\n'),
+          'degraded metadata',
+        ],
+        ['---\ntitle: No type\n---\n# Unrelated\n', 'skipped'],
+      ] as const) {
+        await writeFile(unrelated, text);
+        expect(await paged(completed.page.cursor)).toMatchObject({
+          knowledge: {
+            hits: [],
+            warnings: [
+              metadata,
+              expect.stringContaining(`unrelated.md: ${diagnostic}:`),
+              exclusion,
+              cap,
+            ],
+          },
+          page: { status: 'retry' },
+        });
+      }
+      await rm(unrelated);
+      expect((await paged(completed.page.cursor)).page.status).toBe('done');
+
+      await writeFile(note, `${markdown}correctedtangerine\n`);
+      expect((await query({ ...args, query: 'correctedtangerine' })).knowledge).toMatchObject({
+        hits: [{ path: 'note.md' }],
+        warnings: [],
+        partial: false,
+      });
+    } finally {
+      await client.request('shutdown').catch(() => undefined);
+      await client.close();
+    }
+  },
+  30_000,
+);
+
+it.runIf(daemonBuilt)(
+  'keeps aliased source bytes and admits the exact discovered boundary through a fresh daemon',
+  async ({ skip }) => {
+    const stored = 'e\u0301';
+    const nfc = '\u00e9';
+    const parent = join(personal, stored);
+    await mkdir(parent, { recursive: true });
+    const discovery = (await readdir(personal))[0]!;
+    const alias = discovery === nfc ? stored : nfc;
+    try {
+      await stat(join(personal, alias));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return skip();
+      throw error;
+    }
+    const { ctx, tool } = registerChronicles(allMemoryTools);
+    const write = tool<typeof writeParameters>('memory_write');
+    const save = (path: string, text: string) =>
+      write.execute(
+        'fixture',
+        {
+          bundle: 'personal',
+          path,
+          markdown: text,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+    const boundary = (leaf: string, extra: number) => {
+      const length = 65530 - Buffer.byteLength(`bundle-0/${discovery}/${leaf}#`) + extra;
+      return `---\ntype: decision\n---\naliasneedle\n\n# ${'x'.repeat(length)}\n`;
+    };
+    const client = new DaemonClient({ indexDir: join(temp, 'index'), autoStart: false });
+    try {
+      const path = `${alias}/note.md`;
+      const note = join(parent, 'note.md');
+      expect((await save(path, markdown)).details).toMatchObject({ path, changed: true });
+      expect(await client.request('ping')).toHaveProperty('pid');
+      await expect(save(path, boundary('note', 1))).rejects.toThrow('No file was changed.');
+      expect(await readFile(note, 'utf8')).toBe(markdown);
+      await expect(save(`${alias}/fresh.md`, boundary('fresh', 1))).rejects.toThrow(
+        'No file was changed.',
+      );
+      await expect(stat(join(parent, 'fresh.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+      const admitted = await save(path, boundary('note', 0));
+      expect(admitted.details).toMatchObject({ path, changed: true });
+      expect(admitted.details).not.toHaveProperty('indexWarning');
+      const search = tool<typeof SearchParameters>('memory_search');
+      const result = await search.execute(
+        'fixture',
+        { source: 'knowledge', query: 'aliasneedle' },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const text = result.content[0];
+      if (text?.type !== 'text') throw new Error('Expected a text result');
+      expect(JSON.parse(text.text.split('\n')[1]!).knowledge).toMatchObject({
+        hits: [{ path: `${discovery}/note.md` }],
+        warnings: [],
+        partial: false,
+      });
+    } finally {
+      await client.request('shutdown').catch(() => undefined);
+      await client.close();
+    }
+  },
+  30_000,
+);
 
 it('still rejects obsolete options while identifying only targets protected by write guards', async () => {
   await settings({

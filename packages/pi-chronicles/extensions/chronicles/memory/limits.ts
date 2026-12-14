@@ -1,4 +1,5 @@
 export const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024;
+export const MAX_SELECTED_BUNDLES = 100;
 
 /** OKF parsing ignores one leading UTF-8 BOM. Keep it in the source bytes. */
 export function stripLeadingBom(markdown: string): string {
