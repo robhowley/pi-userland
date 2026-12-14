@@ -281,6 +281,64 @@ class NativeE2E(unittest.TestCase):
         self.assertEqual(self.search("zzbeforeoverwrite")["total"], 0)
         self.assertEqual(self.client.call("status")["entryCount"], 2)
 
+    def test_rewrite_timer_continuity_across_helper_restart(self):
+        project = self.base / "project"
+        project.mkdir()
+        agent = self.base / "agent"
+        agent.mkdir()
+        policy = {"agentDir": str(agent), "cwd": str(project), "projectTrusted": True}
+
+        for mode in ("incomplete", "malformed", "uninterrupted"):
+            with self.subTest(mode=mode):
+                head = dict(header(mode), cwd=str(project))
+                old = user("message", "zzbefore" + mode)
+                new = user("message", "zzafter" + mode)
+                path = self.make_log(mode, [head, old])
+
+                def sync():
+                    return self.client.call("sync", paths=[str(path)], historyPolicy=policy)["sources"][0]
+
+                def assert_archive(present, absent):
+                    hits = self.search(present["message"]["content"])["hits"]
+                    self.assertEqual(len(hits), 1)
+                    self.assertEqual(self.read_all(hits[0]), encoded(present)[:-1].decode())
+                    self.assertEqual(self.search(absent["message"]["content"])["total"], 0)
+
+                seeded = sync()
+                replacement = encoded(head) + encoded(new)
+                path.write_bytes(replacement)
+                self.assertEqual(sync()["status"], "rewrite_pending")
+                assert_archive(old, new)
+                time.sleep(1.05)
+
+                opstamp = self.client.call("status")["opstamp"]
+                if mode != "uninterrupted":
+                    bad_tail = b'{"type":' if mode == "incomplete" else b'{"type":\n'
+                    path.write_bytes(replacement + bad_tail)
+                    sync()
+                    assert_archive(old, new)
+
+                prior = self.client.process
+                self.client.close()
+                self.assertEqual(prior.returncode, 0)
+                self.client = self.open_client()
+                self.assertNotEqual(self.client.process.pid, prior.pid)
+
+                if mode != "uninterrupted":
+                    reset_opstamp = self.client.call("status")["opstamp"]
+                    path.write_bytes(replacement)
+                    first = sync()
+                    assert_archive(old, new)
+                    self.assertGreater(reset_opstamp, opstamp)
+                    self.assertEqual(first["retryAfterMs"], 1000)
+                    time.sleep(1.05)
+
+                settled = sync()
+                self.assertTrue(settled["rewritten"], settled)
+                self.assertEqual(settled["offset"], len(replacement))
+                self.assertEqual(settled["sourceId"], seeded["sourceId"])
+                assert_archive(new, old)
+
     def test_forced_scan_detects_preserved_stat_middle_edit(self):
         rows = [header(), user("first", "a" * 6000), user("middle", "zzoldmiddlevalue"), user("last", "b" * 6000)]
         path = self.make_log(records=rows)

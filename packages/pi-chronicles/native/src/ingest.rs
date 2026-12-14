@@ -26,6 +26,17 @@ const RECORD_TOO_LARGE: &str =
     "RECORD_TOO_LARGE: a session record exceeds 256 MiB; source checkpoint was not advanced";
 const REWRITE_SETTLE_MS: u64 = 1000;
 
+#[derive(Debug)]
+struct RecordTooLarge;
+
+impl std::fmt::Display for RecordTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(RECORD_TOO_LARGE)
+    }
+}
+
+impl std::error::Error for RecordTooLarge {}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Stamp {
     len: u64,
@@ -77,6 +88,8 @@ pub struct PendingRewrite {
     digest: String,
     bytes: u64,
     since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stamp: Option<Stamp>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -94,9 +107,16 @@ pub struct Checkpoint {
     pub header: Header,
     pub last_entry_id: Option<String>,
     pub pending: Option<PendingRewrite>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rewrite_observed: bool,
 }
 
 impl Checkpoint {
+    fn needs_full_prefix(&self) -> bool {
+        // Older checkpoints may have a pending candidate without the flag.
+        self.rewrite_observed || self.pending.is_some()
+    }
+
     fn document(&self, engine: &Chronicles) -> Result<TantivyDocument> {
         let mut doc = TantivyDocument::default();
         doc.add_text(engine.fields.kind, "source");
@@ -148,7 +168,7 @@ fn read_record(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usize> {
             .position(|b| *b == b'\n')
             .map_or(available.len(), |n| n + 1);
         if line.len().saturating_add(n) > MAX_RECORD_BYTES {
-            bail!(RECORD_TOO_LARGE);
+            return Err(RecordTooLarge.into());
         }
         let complete = available[n - 1] == b'\n';
         line.extend_from_slice(&available[..n]);
@@ -185,9 +205,8 @@ fn prefix_matches(file: &mut File, stamp: &Stamp, old: &Checkpoint, force: bool)
     {
         return Ok(false);
     }
-    // A complete validation is available for externally edited logs. Pi's own
-    // appends do not change the prefix; migrations change its header/IDs or inode.
-    if force || stamp.len <= old.stamp.len {
+    // Once a rewrite has been observed, matching samples no longer prove append.
+    if force || old.needs_full_prefix() || stamp.len <= old.stamp.len {
         return Ok(complete_digest(file, old.offset)? == old.digest);
     }
     Ok(true)
@@ -591,10 +610,11 @@ impl WriteWindow {
                 );
             }
             if report["warning"].is_string() {
-                if let Some(source) = sources
-                    .iter_mut()
-                    .find(|source| source["sourceId"] == report["sourceId"])
-                {
+                // Error reports have a path but no source ID.
+                if let Some(source) = sources.iter_mut().find(|source| {
+                    source["sourceId"] == report["sourceId"]
+                        && source["sourcePath"] == report["sourcePath"]
+                }) {
                     *source = report;
                 } else {
                     record_scan_source(sources, report);
@@ -827,7 +847,12 @@ impl Scan {
 }
 
 fn source_result(path: &Path, result: Result<Value>) -> Value {
-    result.unwrap_or_else(|error| json!({"sourcePath":path.to_string_lossy(),"status":"error","error":format!("{error:#}")}))
+    let mut report =
+        result.unwrap_or_else(|error| json!({"status":"error","error":format!("{error:#}")}));
+    if report["status"] == "error" {
+        report["sourcePath"] = json!(path.to_string_lossy());
+    }
+    report
 }
 
 impl Chronicles {
@@ -1026,7 +1051,7 @@ impl Chronicles {
         let unchanged = |old: &Checkpoint| json!({"sourcePath":source_path,"sourceId":source_id,"status":"unchanged","added":0,"entries":old.entries,"offset":old.offset,"pendingBytes":stamp.len.saturating_sub(old.offset)});
         if !force
             && let Some(old) = &old
-            && old.pending.is_none()
+            && !old.needs_full_prefix()
             && stamp == old.stamp
         {
             return if source_policy.is_none() || stable(&source)? {
@@ -1044,20 +1069,73 @@ impl Chronicles {
         if !allowed()? {
             return Ok(excluded());
         }
+        let save_rewrite_observation = |engine: &mut Self,
+                                        writes: &mut WriteWindow,
+                                        source: &File,
+                                        pending: Option<PendingRewrite>,
+                                        report: Value| {
+            let old = old.as_ref().expect("rewrite has a committed checkpoint");
+            if pending.is_none() && old.rewrite_observed && old.pending.is_none() {
+                return Ok(report);
+            }
+            if !allowed()? {
+                return Ok(excluded());
+            }
+            if !stable(source)? {
+                return Ok(changed_during_snapshot());
+            }
+            let mut observed = old.clone();
+            observed.rewrite_observed = true;
+            observed.pending = pending;
+            let writer = writes.take_writer(engine, bulk)?;
+            writer.delete_term(Term::from_field_text(
+                engine.fields.key,
+                &format!("source:{source_id}"),
+            ));
+            writer.add_document(observed.document(engine)?)?;
+            if !allowed()? {
+                return Ok(excluded());
+            }
+            if !stable(source)? {
+                return Ok(changed_during_snapshot());
+            }
+            writes.finish_source(engine, writer, report, bulk)
+        };
+        let preflight_error =
+            |engine: &mut Self, writes: &mut WriteWindow, source: &File, rewrite, error| {
+                if rewrite {
+                    save_rewrite_observation(
+                        engine,
+                        writes,
+                        source,
+                        None,
+                        source_result(canonical, Err(error)),
+                    )
+                } else {
+                    Err(error)
+                }
+            };
         let append = match &old {
             Some(old)
                 if source_policy
                     .as_ref()
                     .is_none_or(|(_, cwd)| cwd == Path::new(&old.header.cwd)) =>
             {
-                prefix_matches(&mut source, &stamp, old, force)?
+                match prefix_matches(&mut source, &stamp, old, force) {
+                    Ok(append) => append,
+                    Err(error) => {
+                        // The committed prefix could not have contained an oversized record.
+                        let rewrite = error.is::<RecordTooLarge>();
+                        return preflight_error(self, writes, &source, rewrite, error);
+                    }
+                }
             }
             _ => false,
         };
         if append
             && old
                 .as_ref()
-                .is_some_and(|old| old.pending.is_none() && old.stamp == stamp)
+                .is_some_and(|old| !old.needs_full_prefix() && old.stamp == stamp)
         {
             return Ok(unchanged(old.as_ref().unwrap()));
         }
@@ -1071,32 +1149,46 @@ impl Chronicles {
             old.as_ref().unwrap().clone()
         } else {
             // Raw candidates use the usual record limit, not the guarded 1 MiB header cap.
-            source.seek(SeekFrom::Start(0))?;
             let mut line = Vec::new();
-            read_record(
-                &mut BufReader::new((&mut source).take(stamp.len)),
-                &mut line,
-            )?;
+            let header_read = (|| {
+                source.seek(SeekFrom::Start(0))?;
+                read_record(
+                    &mut BufReader::new((&mut source).take(stamp.len)),
+                    &mut line,
+                )
+            })();
+            if let Err(error) = header_read {
+                return preflight_error(self, writes, &source, rewrite, error);
+            }
             if !stable(&source)? {
                 return Ok(changed_during_snapshot());
             }
-            if line.last() != Some(&b'\n') {
-                return Ok(
-                    json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"session header not yet complete","added":0}),
-                );
-            }
-            let value: Value = match serde_json::from_slice(&line) {
-                Ok(v) => v,
-                Err(_) => {
-                    return Ok(
-                        json!({"sourcePath":source_path,"sourceId":source_id,"status":if rewrite {"rewrite_pending"} else {"not_session"},"reason":"invalid session header","added":0}),
-                    );
+            let invalid_header = |status, reason| json!({"sourcePath":source_path,"sourceId":source_id,"status":status,"reason":reason,"added":0});
+            let status = if rewrite {
+                "rewrite_pending"
+            } else {
+                "not_session"
+            };
+            let header = if line.last() != Some(&b'\n') {
+                Err(invalid_header(
+                    "deferred",
+                    "session header not yet complete",
+                ))
+            } else {
+                match serde_json::from_slice(&line) {
+                    Err(_) => Err(invalid_header(status, "invalid session header")),
+                    Ok(value) => header_from(&value).ok_or_else(|| {
+                        invalid_header(status, "first record is not a Pi session header")
+                    }),
                 }
             };
-            let Some(header) = header_from(&value) else {
-                return Ok(
-                    json!({"sourcePath":source_path,"sourceId":source_id,"status":if rewrite {"rewrite_pending"} else {"not_session"},"reason":"first record is not a Pi session header","added":0}),
-                );
+            let header = match header {
+                Ok(header) => header,
+                // Unlike raw ingest, guarded ingest cannot write without a valid header.
+                Err(report) if rewrite && source_policy.is_none() => {
+                    return save_rewrite_observation(self, writes, &source, None, report);
+                }
+                Err(report) => return Ok(report),
             };
             Checkpoint {
                 version: SCHEMA_VERSION,
@@ -1112,6 +1204,7 @@ impl Chronicles {
                 header,
                 last_entry_id: None,
                 pending: None,
+                rewrite_observed: false,
             }
         };
         let end = if append {
@@ -1133,41 +1226,48 @@ impl Chronicles {
         }
         // The skipped tail still counts for the per-record limit and the durable stamp.
         if append && stamp.len - end > MAX_RECORD_BYTES as u64 {
-            bail!(RECORD_TOO_LARGE);
+            return Err(RecordTooLarge.into());
         }
-        spool.seek(SeekFrom::Start(0))?;
         let mut line = Vec::new();
-        {
-            let mut reader = BufReader::new(&mut spool);
-            while read_record(&mut reader, &mut line)? > 0 {
-                if line.last() != Some(&b'\n') {
-                    break;
-                }
-                cp.digest = hash_chain_next(&cp.digest, &line)?;
-                cp.offset += line.len() as u64;
-            }
-        }
-        let matching_pending = old
-            .as_ref()
-            .and_then(|old| old.pending.as_ref())
-            .filter(|p| p.digest == cp.digest && p.bytes == cp.offset);
-        let mut replacement_valid = cp.offset == stamp.len;
-        // A matching pending digest and length already came from a complete, valid snapshot.
-        if rewrite && replacement_valid && matching_pending.is_none() {
+        let validation = (|| -> Result<_> {
             spool.seek(SeekFrom::Start(0))?;
-            let mut reader = BufReader::new(&mut spool);
-            while read_record(&mut reader, &mut line)? > 0 {
-                if !serde_json::from_slice::<Value>(&line)
-                    .is_ok_and(|value| record_type(&value).is_some())
-                {
-                    replacement_valid = false;
-                    break;
+            {
+                let mut reader = BufReader::new(&mut spool);
+                while read_record(&mut reader, &mut line)? > 0 {
+                    if line.last() != Some(&b'\n') {
+                        break;
+                    }
+                    cp.digest = hash_chain_next(&cp.digest, &line)?;
+                    cp.offset += line.len() as u64;
                 }
             }
-        }
-        let sample = SAMPLE_BYTES.min(cp.offset);
-        cp.head_hash = hash_range(&mut source, 0, sample)?;
-        cp.tail_hash = hash_range(&mut source, cp.offset - sample, sample)?;
+            let matching_pending = old
+                .as_ref()
+                .and_then(|old| old.pending.as_ref())
+                .filter(|p| p.digest == cp.digest && p.bytes == cp.offset);
+            let mut replacement_valid = cp.offset == stamp.len;
+            // A matching pending digest and length already came from a complete, valid snapshot.
+            if rewrite && replacement_valid && matching_pending.is_none() {
+                spool.seek(SeekFrom::Start(0))?;
+                let mut reader = BufReader::new(&mut spool);
+                while read_record(&mut reader, &mut line)? > 0 {
+                    if !serde_json::from_slice::<Value>(&line)
+                        .is_ok_and(|value| record_type(&value).is_some())
+                    {
+                        replacement_valid = false;
+                        break;
+                    }
+                }
+            }
+            let sample = SAMPLE_BYTES.min(cp.offset);
+            cp.head_hash = hash_range(&mut source, 0, sample)?;
+            cp.tail_hash = hash_range(&mut source, cp.offset - sample, sample)?;
+            Ok((matching_pending, replacement_valid))
+        })();
+        let (matching_pending, replacement_valid) = match validation {
+            Ok(validated) => validated,
+            Err(error) => return preflight_error(self, writes, &source, rewrite, error),
+        };
         if !stable(&source)? {
             return Ok(
                 json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during validation","added":0}),
@@ -1192,6 +1292,7 @@ impl Chronicles {
             }
             let mut rebound = old.clone();
             rebound.stamp = stamp;
+            rebound.rewrite_observed = false;
             let writer = writes.take_writer(self, bulk)?;
             writer.delete_term(Term::from_field_text(
                 self.fields.key,
@@ -1207,40 +1308,36 @@ impl Chronicles {
         }
         cp.stamp = stamp.clone();
         cp.pending = None;
+        cp.rewrite_observed = false;
         let invalid_replacement = || json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"replacement snapshot is incomplete or malformed","added":0});
         if rewrite {
             // Pi rewrites a migrated file using truncate/write. Never erase the
             // existing archive on a partial, invalid, or newly observed snapshot.
             if !replacement_valid {
-                return Ok(invalid_replacement());
-            }
-            let settled = matching_pending
-                .is_some_and(|p| now_ms().saturating_sub(p.since_ms) >= REWRITE_SETTLE_MS);
-            if !settled {
-                let mut pending_cp = old.as_ref().unwrap().clone();
-                let since = matching_pending.map_or_else(now_ms, |p| p.since_ms);
-                pending_cp.pending = Some(PendingRewrite {
-                    digest: cp.digest.clone(),
-                    bytes: cp.offset,
-                    since_ms: since,
-                });
-                if !allowed()? {
-                    return Ok(excluded());
-                }
-                let writer = writes.take_writer(self, bulk)?;
-                writer.delete_term(Term::from_field_text(
-                    self.fields.key,
-                    &format!("source:{source_id}"),
-                ));
-                writer.add_document(pending_cp.document(self)?)?;
-                if bulk && !allowed()? {
-                    return Ok(excluded());
-                }
-                return writes.finish_source(
+                return save_rewrite_observation(
                     self,
-                    writer,
+                    writes,
+                    &source,
+                    None,
+                    invalid_replacement(),
+                );
+            }
+            // Matching bytes can reuse validation, but a timer belongs to one observed stamp.
+            let continuous = matching_pending.filter(|p| p.stamp.as_ref() == Some(&stamp));
+            let observed_at = now_ms();
+            let since_ms = continuous.map_or(observed_at, |p| p.since_ms);
+            if observed_at.saturating_sub(since_ms) < REWRITE_SETTLE_MS {
+                return save_rewrite_observation(
+                    self,
+                    writes,
+                    &source,
+                    Some(PendingRewrite {
+                        digest: cp.digest.clone(),
+                        bytes: cp.offset,
+                        since_ms,
+                        stamp: Some(stamp.clone()),
+                    }),
                     json!({"sourcePath":source_path,"sourceId":source_id,"status":"rewrite_pending","reason":"waiting for a second stable complete snapshot","retryAfterMs":REWRITE_SETTLE_MS,"added":0}),
-                    bulk,
                 );
             }
         }
