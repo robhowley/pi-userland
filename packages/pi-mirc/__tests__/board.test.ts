@@ -114,9 +114,13 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
   await fs.writeFile(gate, 'ready');
   await harness.startBoard({ PI_BOARD_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
   const { command, ui } = extension();
-  await send('lobby', '/new work');
+  await send('lobby', '/new work initial worker prompt');
   try {
-    await waitFor(async () => (await state('work'))?.status === 'idle', 'worker ready');
+    await waitFor(
+      async () =>
+        JSON.stringify(await messages('work')).includes('fixture received: initial worker prompt'),
+      'worker replies to the /new prompt',
+    );
     await command('#LoBBy');
     expect(ui.notify).toHaveBeenLastCalledWith(
       expect.stringMatching(/#lobby.*Choose a different channel/),
@@ -139,7 +143,7 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-    expect(commands.map(({ type }) => type)).toEqual(['get_state', 'prompt']);
+    expect(commands.map(({ type }) => type)).toEqual(['get_state', 'prompt', 'prompt']);
   } finally {
     await command('detach');
     await send('work', '/kill');
@@ -284,6 +288,78 @@ test('only the selected stream can deliver, and buffered frames cannot follow a 
   } finally {
     releaseRead();
     await terminal.command('detach');
+  }
+});
+
+test('an abandoned reservation expires without disturbing a live replacement', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  await harness.request('/api/attach', { channel: 'other' });
+  await send('lobby', '/kill other');
+  const live = extension();
+  const next = extension();
+  try {
+    await live.command('other');
+    const { channel, attachmentId } = (await harness.request('/api/attach', {
+      channel: 'desk',
+    })) as {
+      channel: string;
+      attachmentId: string;
+    };
+    expect(await state('desk')).toMatchObject({ online: false });
+    await waitFor(
+      async () => (await state('desk'))?.status === 'detached',
+      'abandoned reservation to be released',
+      5000,
+    );
+    await next.command('Desk');
+    expect(await state('desk')).toMatchObject({ type: 'attached', status: 'idle', online: true });
+    const stale = await harness.fetchBoard(
+      `${harness.url}/api/events?${new URLSearchParams({ channel, attachmentId })}`,
+      { signal: AbortSignal.timeout(1000) },
+    );
+    await stale.body?.cancel();
+    expect(stale.status).toBe(409);
+    await send('other', 'for the still-connected terminal');
+    await waitFor(() => live.sendUserMessage.mock.calls.length, 'unrelated live prompt', 1000);
+    expect(live.sendUserMessage.mock.calls).toEqual([
+      ['for the still-connected terminal', undefined],
+    ]);
+    expect(next.sendUserMessage).not.toHaveBeenCalled();
+  } finally {
+    await live.command('detach');
+    await next.command('detach');
+  }
+}, 7000);
+
+test('prompts without a selected Pi stream get visible feedback, not chat or queued delivery', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const { channel, attachmentId } = (await harness.request('/api/attach', { channel: 'desk' })) as {
+    channel: string;
+    attachmentId: string;
+  };
+  await send('desk', 'before stream selection');
+  expect(await send('lobby', '/new desk before stream via command')).toMatchObject({
+    switchTo: 'desk',
+  });
+  await send('desk', '/stop');
+  await harness.request('/api/detach', { channel, attachmentId });
+  await send('desk', 'while detached');
+  const log = (await messages('desk')) as { kind: string; text: string }[];
+  expect(log.filter(({ kind }) => kind === 'chat')).toEqual([]);
+  const system = log.filter(({ kind }) => kind === 'system').map(({ text }) => text);
+  expect(system.filter((text) => text.includes('Prompt not sent'))).toHaveLength(3);
+  expect(system).toContainEqual(expect.stringContaining('Nothing to stop'));
+
+  const next = extension();
+  try {
+    await next.command('Desk');
+    await send('desk', 'after stream selection');
+    await waitFor(() => next.sendUserMessage.mock.calls.length, 'live prompt', 1000);
+    expect(next.sendUserMessage.mock.calls).toEqual([['after stream selection', undefined]]);
+  } finally {
+    await next.command('detach');
   }
 });
 
