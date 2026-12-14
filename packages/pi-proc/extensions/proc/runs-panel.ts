@@ -66,7 +66,7 @@ function formatDuration(ms: number): string {
 
 function runDetails(run: RunTree['rows'][number], showResumed: boolean): string[] {
   const details = [];
-  if (showResumed && run.resumeRequested) details.push('Resumed');
+  if (showResumed && run.resumeRequested) details.push('resumed');
   if (run.mode === 'detached') details.push('detached');
   return details;
 }

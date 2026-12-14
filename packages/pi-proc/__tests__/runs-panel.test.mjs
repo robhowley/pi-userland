@@ -407,7 +407,7 @@ test('a failed row fits links, duration, and detached on an 80-column terminal',
   await open;
 });
 
-test('ls keeps the failure and tracking marks, and only shows Resumed when it fits', async () => {
+test('ls keeps the failure and tracking marks, and only shows resumed when it fits', async () => {
   const row = {
     ...root,
     mode: 'detached',
@@ -419,12 +419,12 @@ test('ls keeps the failure and tracking marks, and only shows Resumed when it fi
   const h = harness(vi.fn().mockResolvedValue({ rows: [row], partial: false }));
   const open = h.open();
   await tick();
-  assert.match(h.view(100), /✕ .* ! Resumed detached +│/);
-  assert.match(h.view(), /✕ .* ! Resumed +│/);
+  assert.match(h.view(100), /✕ .* ! resumed detached +│/);
+  assert.match(h.view(), /✕ .* ! resumed +│/);
   assert.doesNotMatch(h.view(), /detached/);
   const narrow = h.view(50);
   assert.match(narrow, /✕ .*!/);
-  assert.doesNotMatch(narrow, /Resu|detached/);
+  assert.doesNotMatch(narrow, /resu|detached/);
   h.host.panel.handleInput('\x1b');
   await open;
 });
@@ -466,7 +466,7 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
     first,
     /✓ Director +00000000 prompt  stdout  stderr +│\n│ {6}↳ \? Intermediate +00000002 prompt  stdout  stderr +│\n│ {8}↳ ◷ Worker +00000003 prompt  stdout  stderr +│\n│ {4}◷ Live root +00000005 prompt  stdout  stderr +│/,
   );
-  assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll|Resumed/);
+  assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll|resumed/);
   assert.doesNotMatch(first, runRange);
 
   h.host.ui.terminal.rows = 6;
@@ -495,7 +495,7 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.match(full, /Current session +1 running · 34 finished · 2 unknown/);
   assert.match(full, /Completed sibling +00000001 +01:20/);
   assert.match(full, /Unknown sibling +00000004/);
-  assert.match(full, /Worker +00000003 .* Resumed/);
+  assert.match(full, /Worker +00000003 .* resumed/);
   assert.match(full, /Completed child +00000006/);
   assert.match(full, /Archived root +00000007/);
   h.host.panel.handleInput('\x1b');
