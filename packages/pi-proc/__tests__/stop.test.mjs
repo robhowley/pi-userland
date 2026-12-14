@@ -9,12 +9,15 @@ import fs, {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import timers from 'node:timers/promises';
 import { afterAll, afterEach, test, vi } from 'vitest';
 import { Value } from '@sinclair/typebox/value';
 import { openTestLedger, seedRun, withRunDb } from './ledger-fixture.mjs';
@@ -97,6 +100,20 @@ const livePid = (pid) => processTable().some((row) => row.pid === pid);
 const launched = [];
 const workers = new Set();
 
+function trackFixture(run, path, detached) {
+  // Track the real group before any test deliberately corrupts its persisted PID.
+  const fixture = { ...run, path, group: state(run.runId).pid, detached };
+  launched.push(fixture);
+  return fixture;
+}
+
+async function readyFixture(fixture) {
+  const file = fixture.path + '.ready';
+  await until(() => existsSync(file), 'fixture installed its TERM handlers');
+  Object.assign(fixture, JSON.parse(readFileSync(file, 'utf8')));
+  return fixture;
+}
+
 async function launch(options = {}, send = call) {
   const path = join(root, randomUUID());
   const run = await send({
@@ -104,13 +121,33 @@ async function launch(options = {}, send = call) {
     mode: 'detached',
     prompt: JSON.stringify({ path, behavior: 'graceful', ...options }),
   });
-  // Track the real group before any test deliberately corrupts its persisted PID.
-  const saved = state(run.runId);
-  const fixture = { ...run, path, group: saved.pid, detached: options.detached };
-  launched.push(fixture);
-  await until(() => existsSync(path + '.ready'), 'fixture installed its TERM handlers');
-  Object.assign(fixture, JSON.parse(readFileSync(path + '.ready', 'utf8')));
-  return fixture;
+  return readyFixture(trackFixture(run, path, options.detached));
+}
+
+async function launchSyncDeadline({ workerOptions, ...params }, signal, onRunning) {
+  const path = join(root, randomUUID());
+  const preview = Promise.withResolvers();
+  const response = tool.execute(
+    'sync-deadline',
+    {
+      action: 'run',
+      prompt: JSON.stringify({ path, behavior: 'graceful', ...workerOptions }),
+      ...params,
+    },
+    signal,
+    ({ details }) => {
+      const fixture = trackFixture(details.runningPreview, path);
+      preview.resolve(fixture);
+      onRunning?.(fixture);
+    },
+    ctx,
+  );
+  const fixture = await Promise.race([
+    preview.promise,
+    response.then((result) => assert.fail(result.content[0].text)),
+  ]);
+  await readyFixture(fixture);
+  return { fixture, response };
 }
 
 async function worker() {
@@ -522,6 +559,425 @@ test('async stop consumes its terminal completion without duplicate notification
   assert.equal(resumed.sessionId, fixture.sessionId);
   assert.equal(ownsSession(resumed.runId), 1);
   assert.equal(ownsSession(fixture.runId), 0);
+});
+
+test('run deadline rejects invalid values and detached mode before admission or launch', async () => {
+  const rows = () => withRunDb(ledgerDir, (db) => db.prepare('SELECT * FROM runs').all());
+  const runsDir = join(ledgerDir, 'runs');
+  const before = { rows: rows(), artifacts: readdirSync(runsDir).sort() };
+  const spawn = vi.spyOn(childProcess, 'spawn');
+  syncBuiltinESMExports();
+  try {
+    const base = { action: 'run', prompt: 'unused' };
+    for (const timeoutMs of [0, -1, 1.5, 2_147_483_648, Infinity, NaN, '42', null]) {
+      const params = { ...base, timeoutMs };
+      assert.equal(Value.Check(tool.parameters, params), false);
+      const response = await execute(params);
+      assert.equal(response.isError, true);
+      assert.match(response.content[0].text, /timeoutMs must be an integer/);
+    }
+    const detached = { ...base, mode: 'detached' };
+    assert.ok(Value.Check(tool.parameters, detached));
+    assert.equal(Value.Check(tool.parameters, { ...detached, timeoutMs: 1 }), false);
+    const rejected = await execute({ ...detached, timeoutMs: 1 });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.content[0].text, /Detached runs do not support timeoutMs/);
+    assert.ok(Value.Check(tool.parameters, { ...base, timeoutMs: 1 }));
+    assert.ok(Value.Check(tool.parameters, { action: 'wait', timeoutMs: 0 }));
+    assert.ok(Value.Check(tool.parameters, { action: 'wait', timeoutMs: 1.5 }));
+    assert.equal(spawn.mock.calls.length, 0);
+    assert.deepEqual({ rows: rows(), artifacts: readdirSync(runsDir).sort() }, before);
+  } finally {
+    spawn.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('normal completion clears an unrefed deadline armed after wrapper release', async () => {
+  const timeoutMs = 2_147_483_647;
+  const runsDir = join(ledgerDir, 'runs');
+  const before = new Set(readdirSync(runsDir));
+  const nativeSetTimeout = setTimeout;
+  let armed;
+  const timers = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, ms, ...args) => {
+    const handle = nativeSetTimeout(callback, ms, ...args);
+    if (ms === timeoutMs) {
+      const id = readdirSync(runsDir).find((id) => !before.has(id));
+      armed = {
+        handle,
+        status: state(id)?.status,
+        released: existsSync(join(runsDir, id, 'start')),
+      };
+    }
+    return handle;
+  });
+  const clear = vi.spyOn(globalThis, 'clearTimeout');
+  try {
+    const { fixture, response } = await launchSyncDeadline({ timeoutMs });
+    writeFileSync(fixture.path + '.release', 'release');
+    const finished = decode(await response);
+    assert.equal(finished.status, 'completed');
+    assert.equal(finished.exitCode, 0);
+    assert.equal(finished.error, undefined);
+    assert.ok(!existsSync(fixture.path + '.term'));
+    assert.equal(armed.status, 'running');
+    assert.equal(armed.released, true);
+    assert.equal(armed.handle.hasRef(), false);
+    await until(
+      () => clear.mock.calls.some(([handle]) => handle === armed.handle),
+      'deadline cleared',
+    );
+  } finally {
+    timers.mockRestore();
+    clear.mockRestore();
+  }
+});
+
+const runDeadlineMs = 1000;
+const timeoutError = `Pi run timed out after ${runDeadlineMs} ms`;
+
+test('a normal exit observed while the deadline attempts to signal wins reconciliation', async () => {
+  const { RunLedger } = await import('../extensions/proc/ledger.ts');
+  const noteDeadline = RunLedger.prototype.noteDeadline;
+  let fixture;
+  const claim = vi
+    .spyOn(RunLedger.prototype, 'noteDeadline')
+    .mockImplementationOnce(async function (...args) {
+      writeFileSync(fixture.path + '.release', 'release');
+      const exit = join(ledgerDir, 'runs', fixture.runId, 'exit');
+      await until(() => existsSync(exit), 'normal exit during deadline setup');
+      return noteDeadline.apply(this, args);
+    });
+  try {
+    const pending = await launchSyncDeadline({ timeoutMs: runDeadlineMs });
+    fixture = pending.fixture;
+    const finished = decode(await pending.response);
+    assert.equal(claim.mock.calls.length, 1, 'deadline attempted cleanup before the normal exit');
+    assert.equal(finished.status, 'completed');
+    assert.equal(finished.exitCode, 0);
+    assert.equal(finished.error, undefined);
+    assert.ok(!existsSync(fixture.path + '.term'));
+  } finally {
+    claim.mockRestore();
+  }
+});
+
+test.each([{}, { mode: 'sync' }])('sync run %j reports actual exit on deadline', async (mode) => {
+  const { fixture, response } = await launchSyncDeadline({ ...mode, timeoutMs: runDeadlineMs });
+  const { action, ...finished } = decode(await response);
+  assert.equal(action, 'run');
+  assert.equal(finished.status, 'failed');
+  assert.equal(finished.error, timeoutError);
+  assert.equal(finished.exitCode, 0, 'cooperative TERM exit is not replaced with a synthetic code');
+  assert.equal(finished.result, 'worker ready');
+  assert.ok(existsSync(fixture.path + '.term'));
+  assert.equal(liveGroup(fixture.group).length, 0);
+  const waited = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
+  assert.deepEqual(waited, { runs: [finished], timedOut: false });
+});
+
+test('async deadline persists failure for another Pi waiter and notifies exactly once', async () => {
+  const before = notifications.length;
+  const waitFromAnotherPi = await worker();
+  const fixture = await launch({}, (params) =>
+    call({ ...params, mode: 'async', timeoutMs: runDeadlineMs }),
+  );
+  const runIds = [fixture.runId];
+  const poll = await call({ action: 'wait', runIds, timeoutMs: 0 });
+  assert.equal(poll.timedOut, true);
+  assert.equal(poll.runs[0].status, 'running');
+  assert.ok(!existsSync(fixture.path + '.term'), 'poll did not signal a live worker');
+  const waited = await waitFromAnotherPi({ action: 'wait', runIds, timeoutMs: 3000 });
+  const [finished] = waited.runs;
+  assert.equal(finished.status, 'failed');
+  assert.equal(finished.error, timeoutError);
+  assert.equal(finished.exitCode, 0);
+  assert.equal(finished.result, 'worker ready');
+  await until(() => notifications.length > before, 'timeout completion notification');
+  const [notice] = notifications[before].details.runs;
+  assert.equal(notice.runId, fixture.runId);
+  assert.equal(notice.summary, timeoutError);
+  assert.equal(notice.status, 'failed');
+  assert.equal(notice.exitCode, 0);
+  assert.deepEqual(await call({ action: 'wait', runIds, timeoutMs: 0 }), waited);
+  assert.equal(notifications.length, before + 1);
+});
+
+test('stop racing a deadline shares escalation and releases the session only after group exit', async () => {
+  const before = notifications.length;
+  const nativeKill = process.kill;
+  const signals = [];
+  let fixture;
+  let atTerm;
+  const kill = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+    if (signal === 'SIGTERM' || signal === 'SIGKILL') signals.push([pid, signal]);
+    if (pid === -fixture?.group && signal === 'SIGTERM') atTerm = state(fixture.runId);
+    return nativeKill(pid, signal);
+  });
+  try {
+    fixture = await launch({ descendant: 'ignore' }, (params) =>
+      call({ ...params, mode: 'async', timeoutMs: runDeadlineMs }),
+    );
+    await until(() => existsSync(fixture.path + '.descendant.term'), 'deadline sent group TERM');
+    assert.equal(
+      atTerm?.error,
+      timeoutError,
+      'a separate SQLite connection sees the committed reason before TERM',
+    );
+    const pending = stop(fixture.runId);
+    const waited = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
+    assert.equal(waited.runs[0].status, 'running', 'descendant still lives during TERM grace');
+    assert.equal(ownsSession(fixture.runId), 1);
+    const response = await pending;
+    assertStopped(response, fixture);
+    assert.equal(response.runs[0].status, 'failed');
+    assert.equal(response.runs[0].error, timeoutError);
+    assert.equal(
+      response.runs[0].exitCode,
+      null,
+      'SIGKILL prevents the wrapper reporting an exit code',
+    );
+    assert.deepEqual(signals, [
+      [-fixture.group, 'SIGTERM'],
+      [-fixture.group, 'SIGKILL'],
+    ]);
+    const resumed = await launch({}, (params) => call({ ...params, sessionId: fixture.sessionId }));
+    assert.equal(ownsSession(fixture.runId), 0);
+    await stop(resumed.runId);
+    assert.equal(notifications.length, before, 'explicit stop consumed the deadline completion');
+  } finally {
+    kill.mockRestore();
+  }
+}, 10000);
+
+test('an unverifiable deadline does not claim the group stopped or release its session', async () => {
+  const { fixture, response } = await launchSyncDeadline(
+    { timeoutMs: runDeadlineMs },
+    undefined,
+    ({ runId, group }) => replaceIdentity(runId, null, group),
+  );
+  const refused = decode(await response);
+  assert.equal(refused.status, 'running');
+  assert.match(refused.error, /timed out .*cleanup refused: No process identity/);
+  assert.ok(livePid(fixture.pid));
+  assert.ok(!existsSync(fixture.path + '.term'));
+  const waited = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
+  assert.equal(waited.timedOut, true);
+  assert.equal(waited.runs[0].error, refused.error);
+  const resume = await execute({ action: 'run', sessionId: fixture.sessionId, prompt: 'unused' });
+  assert.equal(resume.isError, true);
+  assert.match(resume.content[0].text, /already running/);
+  writeFileSync(fixture.path + '.release', 'release');
+  const finished = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 3000 });
+  assert.equal(finished.runs[0].status, 'failed');
+  assert.equal(finished.runs[0].exitCode, 0);
+  assert.equal(finished.runs[0].error, refused.error);
+});
+
+test('a lost leader prevents escalation and a recorded exit cannot hide a live descendant', async () => {
+  const { fixture, response } = await launchSyncDeadline({
+    timeoutMs: runDeadlineMs,
+    workerOptions: { descendant: 'ignore' },
+  });
+  await until(() => existsSync(fixture.path + '.descendant.term'), 'group received deadline TERM');
+  process.kill(fixture.group, 'SIGKILL'); // Kill just the leader, not the group.
+  await until(() => !livePid(fixture.group), 'leader exited before escalation');
+  writeFileSync(join(ledgerDir, 'runs', fixture.runId, 'exit'), '0');
+  const poll = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
+  assert.equal(poll.timedOut, true, 'exit artifact is not proof of deadline cleanup');
+  assert.equal(poll.runs[0].status, 'running');
+  const unresolved = decode(await response);
+  assert.equal(unresolved.status, 'running');
+  assert.match(unresolved.error, /timed out .*cleanup failed: Cannot verify process group leader/);
+  assert.ok(livePid(fixture.child), 'no KILL without the original leader identity');
+  assert.equal(ownsSession(fixture.runId), 1);
+  writeFileSync(fixture.path + '.release', 'release');
+  await until(() => !liveGroup(fixture.group).length, 'fixture released surviving group work');
+  const waited = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
+  assert.equal(waited.runs[0].status, 'failed');
+  assert.equal(waited.runs[0].exitCode, 0);
+  assert.equal(waited.runs[0].error, unresolved.error);
+}, 10000);
+
+test('async deadline observes a surviving group after close and notifies once it really exits', async () => {
+  const before = notifications.length;
+  const fixture = await launch({ descendant: 'ignore' }, (params) =>
+    call({ ...params, mode: 'async', timeoutMs: runDeadlineMs }),
+  );
+  await until(() => existsSync(fixture.path + '.descendant.term'), 'group received deadline TERM');
+  process.kill(fixture.group, 'SIGKILL'); // Kill just the leader, not the group.
+  await until(
+    () => state(fixture.runId).error?.includes('cleanup failed'),
+    'escalation refused without leader',
+    5000,
+  );
+  assert.equal(state(fixture.runId).status, 'running');
+  assert.ok(livePid(fixture.child));
+  assert.equal(notifications.length, before);
+
+  // No pi_process wait/stop or admission call to reconcile the now empty group.
+  writeFileSync(fixture.path + '.release', 'release');
+  await until(
+    () => notifications.length > before,
+    'completion after the surviving descendant exits',
+    7000,
+  );
+  const saved = state(fixture.runId);
+  assert.equal(saved.status, 'failed');
+  assert.equal(liveGroup(fixture.group).length, 0);
+  const [notice] = notifications[before].details.runs;
+  assert.equal(notice.runId, fixture.runId);
+  assert.equal(notice.status, 'failed');
+  assert.equal(notice.exitCode, null);
+  assert.match(notice.summary, /timed out .*cleanup failed: Cannot verify process group leader/);
+  assert.equal(notifications.length, before + 1);
+}, 15000);
+
+test.each(['initial close', 'surviving descendant'])(
+  'session shutdown cancels unrefed SQLite finish retries after deadline (%s)',
+  async (phase) => {
+    const before = notifications.length;
+    const blocked = new DatabaseSync(join(ledgerDir, 'ledger.sqlite'));
+    const { RunLedger } = await import('../extensions/proc/ledger.ts');
+    let fixture;
+    let finishingFixture = false;
+    const attempts = [];
+    const nativeFinish = RunLedger.prototype.finish;
+    const finish = vi.spyOn(RunLedger.prototype, 'finish').mockImplementation(function (...args) {
+      if (args[0].runId !== fixture?.runId) return nativeFinish.apply(this, args);
+      finishingFixture = true;
+      try {
+        const pending = nativeFinish.apply(this, args);
+        attempts.push(pending);
+        return pending;
+      } finally {
+        finishingFixture = false;
+      }
+    });
+    const diagnostic = vi.spyOn(console, 'error');
+    const nativeDelay = timers.setTimeout;
+    const timeoutCount = () =>
+      process.getActiveResourcesInfo().filter((type) => type === 'Timeout').length;
+    const retryReferences = [];
+    const delays = vi.spyOn(timers, 'setTimeout').mockImplementation((...args) => {
+      if (!finishingFixture) return nativeDelay(...args);
+      const before = timeoutCount();
+      const pending = nativeDelay(...args);
+      retryReferences.push(timeoutCount() - before);
+      return pending;
+    });
+    syncBuiltinESMExports();
+    const nativeKill = process.kill;
+    const kill = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (phase === 'initial close' && pid === -fixture?.group && signal === 'SIGTERM') {
+        blocked.exec('BEGIN IMMEDIATE'); // The deadline is committed, but close cannot finish.
+      }
+      return nativeKill(pid, signal);
+    });
+    try {
+      const descendant = phase === 'surviving descendant' ? 'ignore' : undefined;
+      fixture = await launch({ descendant }, (params) =>
+        call({ ...params, mode: 'async', timeoutMs: runDeadlineMs }),
+      );
+      if (descendant) {
+        await until(
+          () => existsSync(fixture.path + '.descendant.term'),
+          'deadline sent group TERM',
+        );
+        process.kill(fixture.group, 'SIGKILL'); // Only the leader exits.
+        await until(
+          () => state(fixture.runId).error?.includes('cleanup failed'),
+          'pending group after escalation',
+          5000,
+        );
+        assert.ok(livePid(fixture.child));
+        blocked.exec('BEGIN IMMEDIATE');
+        writeFileSync(fixture.path + '.release', 'release');
+        await until(() => !liveGroup(fixture.group).length, 'surviving descendant exited');
+        // Wake the existing wait observer without waiting on its fallback interval.
+        writeFileSync(join(ledgerDir, 'runs', fixture.runId, 'exit'), '0');
+      }
+      await until(() => retryReferences.length > 0, 'real SQLite finish attempt is blocked', 7000);
+      const saved = state(fixture.runId);
+      assert.equal(saved.status, 'running');
+      assert.deepEqual(retryReferences, [0], 'the SQLite retry adds no referenced timer');
+      await hooks.get('session_shutdown')({}, ctx);
+      blocked.exec('ROLLBACK');
+      await assert.rejects(attempts[0], { name: 'AbortError' });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(state(fixture.runId), saved, 'the ended session did not persist a finish');
+      assert.equal(attempts.length, 1, 'no final background inspect after shutdown');
+      assert.equal(notifications.length, before);
+      assert.equal(diagnostic.mock.calls.length, 0, 'expected observer abort is not logged');
+    } finally {
+      kill.mockRestore();
+      blocked.close();
+      delays.mockRestore();
+      syncBuiltinESMExports();
+      finish.mockRestore();
+      diagnostic.mockRestore();
+      await hooks.get('session_start')({}, ctx);
+    }
+  },
+  16000,
+);
+
+test('a rejected deadline write sends no signal and reports an async diagnostic, not completion', async () => {
+  const before = notifications.length;
+  const fixture = await launch({}, (params) =>
+    call({ ...params, mode: 'async', timeoutMs: runDeadlineMs }),
+  );
+  withRunDb(ledgerDir, (db) =>
+    db.exec(`
+    CREATE TRIGGER reject_deadline_write BEFORE UPDATE ON runs
+    WHEN NEW.run_id = '${fixture.runId}' AND NEW.error LIKE 'Pi run timed out after %'
+    BEGIN SELECT RAISE(ABORT, 'injected deadline write failure'); END;
+  `),
+  );
+  try {
+    await until(
+      () => notifications.length > before,
+      'deadline write failure is visible to the caller',
+    );
+    const diagnostic = notifications[before];
+    assert.equal(diagnostic.customType, 'pi-proc-deadline-error');
+    assert.match(
+      diagnostic.content,
+      /Could not enforce run timeout: .*injected deadline write failure/,
+    );
+    assert.ok(diagnostic.content.includes(fixture.runId));
+    assert.equal(state(fixture.runId).status, 'running');
+    assert.equal(state(fixture.runId).error, undefined);
+    assert.ok(livePid(fixture.pid));
+    assert.ok(!existsSync(fixture.path + '.term'));
+  } finally {
+    withRunDb(ledgerDir, (db) => db.exec('DROP TRIGGER reject_deadline_write'));
+  }
+  writeFileSync(fixture.path + '.release', 'release');
+  await until(() => notifications.length > before + 1, 'normal completion after release');
+  const [notice] = notifications[before + 1].details.runs;
+  assert.equal(notice.runId, fixture.runId);
+  assert.equal(notice.status, 'completed');
+  assert.equal(notice.exitCode, 0);
+});
+
+test('abort of a released sync caller stops only its wait and leaves the deadline in force', async () => {
+  const controller = new AbortController();
+  const { fixture, response } = await launchSyncDeadline(
+    { timeoutMs: runDeadlineMs },
+    controller.signal,
+    () => controller.abort(),
+  );
+  assert.equal(decode(await response).status, 'running');
+  assert.ok(!existsSync(fixture.path + '.term'));
+  await until(
+    () => state(fixture.runId).status === 'failed',
+    'deadline reconciled after caller abort',
+  );
+  const waited = await call({ action: 'wait', runIds: [fixture.runId], timeoutMs: 0 });
+  assert.equal(waited.runs[0].error, timeoutError);
+  assert.equal(waited.runs[0].status, 'failed');
+  assert.ok(existsSync(fixture.path + '.term'));
 });
 
 test('wait timeout and abort only stop waiting; a later explicit stop still terminates the group', async () => {

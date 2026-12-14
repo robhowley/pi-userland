@@ -71,17 +71,19 @@ Then run `/reload` in Pi, followed by `/skill:proc-fanout <goal>`.
 One tool, `pi_process`:
 
 ```ts
+type RunInput = {
+  action: 'run';
+  prompt: string;
+  sessionId?: string; // resume by ID or file path
+  cwd?: string; // relative to the caller
+  model?: string; // provider/model:thinking
+  agent?: string; // named configuration
+  args?: string[]; // native Pi CLI flags
+};
+
 type PiProcessInput =
-  | {
-      action: 'run';
-      prompt: string;
-      mode?: 'sync' | 'async' | 'detached'; // default: sync
-      sessionId?: string; // resume by ID or file path
-      cwd?: string; // relative to the caller
-      model?: string; // provider/model:thinking
-      agent?: string; // named configuration
-      args?: string[]; // native Pi CLI flags
-    }
+  | (RunInput & { mode?: 'sync' | 'async'; timeoutMs?: number }) // default: sync
+  | (RunInput & { mode: 'detached'; timeoutMs?: never })
   | {
       action: 'wait';
       runIds: string[];
@@ -103,8 +105,10 @@ Press Ctrl+O during a `wait` to see which workers are still running and open the
 
 <img src="https://raw.githubusercontent.com/robhowley/pi-userland/main/packages/pi-proc/img/live-wait-card.png" alt="Expanded wait card with one running worker and one completed worker, elapsed times, and links to each prompt and log" width="800">
 
-- **Wait or keep going.** Ask Pi to wait for the results or to keep going and tell you when they’re ready.
-- **Stop or resume a worker.** Ask Pi to stop it or resume it with more work once it finishes. Canceling a wait does not stop the worker.
+- **Set a run deadline.** For sync and async runs, `timeoutMs` is an integer from 1 to 2,147,483,647 ms, measured from wrapper release. If the run is still active at expiry, Pi records the timeout before attempting the same verified group cleanup as `stop`: TERM, then KILL if needed after one second. A recorded timeout means the deadline was reached, not that a signal was sent. After confirmed group exit the run reports failure even if its observed exit code is zero. Until then, `run` (sync) and `wait` can report a pending run with a diagnostic.
+- **Deadline limits.** If the ledger is unavailable at expiry and Pi cannot record the timeout, it does not send a deadline signal. The worker may keep running, and a later `wait` may report normal completion. There is no durable retry or timeout schedule. Async observation after wrapper exit lasts only while the launching session and process are active.
+- **Wait or keep going.** A `wait` timeout only limits how long that call waits; `0` polls. Canceling a wait or an already launched sync call does not stop the worker or remove its run deadline.
+- **Stop or resume a worker.** Ask Pi to stop it or resume it with more work once it finishes.
 - **Close Pi.** If a worker needs to outlive the session, ask Pi to run it detached. It won’t send a completion notice back.
 
 ## Agent files are just configuration
