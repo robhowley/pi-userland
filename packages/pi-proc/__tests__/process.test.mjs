@@ -45,6 +45,12 @@ writeFileSync(
   `#!/usr/bin/env node
 const fs = require('node:fs');
 const stdin = fs.readFileSync(0, 'utf8');
+const argv = process.argv.slice(2);
+const fork = argv.indexOf('--fork');
+if (fork !== -1 && argv[fork + 1] === 'missing-fork-id') {
+  console.error("No session found matching 'missing-fork-id'");
+  process.exit(1);
+}
 if (stdin.startsWith('TERM_GATE:')) {
   const path = stdin.slice(10);
   process.on('SIGTERM', () => fs.writeFileSync(path + '.term', 'terminating'));
@@ -71,7 +77,7 @@ if (stdin === 'LARGE_FAIL') {
   fs.writeFileSync(2, 'y'.repeat(8192) + 'ERR_END');
   process.exit(31);
 }
-console.log(JSON.stringify({ stdin, argv: process.argv.slice(2), cwd: process.cwd() }));
+console.log(JSON.stringify({ stdin, argv, cwd: process.cwd() }));
 `,
   { mode: 0o755 },
 );
@@ -250,6 +256,64 @@ test('launch intent survives completion and failure without a predecessor run', 
     assert.equal(run?.status, projected.status);
     assert.equal(run?.depth, 0);
   }
+});
+
+test('async fork owns a new destination even while its source is owned', async () => {
+  const sourceRelease = gate();
+  const forkRelease = gate();
+  const source = await run({ mode: 'async', prompt: `GATE:${sourceRelease}` });
+  try {
+    const sourceOwner = row(source.runId);
+    assert.equal(sourceOwner.ownsSession, true);
+    const forked = await run({
+      forkFrom: source.sessionId,
+      mode: 'async',
+      prompt: `GATE:${forkRelease}`,
+    });
+    assert.notEqual(forked.sessionId, source.sessionId);
+    const destination = row(forked.runId);
+    assert.equal(destination.sessionId, forked.sessionId);
+    assert.equal(destination.resumeRequested, false);
+    assert.equal(destination.ownsSession, true);
+    const earlyResume = await execute({
+      action: 'run',
+      prompt: 'TASK',
+      sessionId: forked.sessionId,
+    });
+    assert.equal(earlyResume.isError, true);
+    assert.match(earlyResume.content[0].text, /already running/);
+
+    writeFileSync(forkRelease, 'release');
+    const waited = await call({ action: 'wait', runIds: [forked.runId], timeoutMs: 3000 });
+    const [finished] = waited.runs;
+    assert.equal(finished.runId, forked.runId);
+    assert.equal(finished.sessionId, forked.sessionId);
+    assert.equal(finished.status, 'completed');
+    assert.deepEqual(row(source.runId), sourceOwner);
+
+    const resumed = await run({ sessionId: finished.sessionId });
+    assert.equal(resumed.status, 'completed');
+    assert.equal(row(resumed.runId).resumeRequested, true);
+    assert.deepEqual(JSON.parse(resumed.result).argv, ['--print', '--session', forked.sessionId]);
+    assert.equal(row(forked.runId).ownsSession, false);
+  } finally {
+    writeFileSync(forkRelease, 'release');
+    writeFileSync(sourceRelease, 'release');
+    await call({ action: 'wait', runIds: [source.runId], timeoutMs: 3000 });
+  }
+});
+
+test('async fork launch does not hide a missing source failure at completion', async () => {
+  const forked = await run({ forkFrom: 'missing-fork-id', mode: 'async' });
+  assert.equal(forked.status, 'running');
+  const waited = await call({ action: 'wait', runIds: [forked.runId], timeoutMs: 3000 });
+  const [failed] = waited.runs;
+  assert.equal(failed.runId, forked.runId);
+  assert.equal(failed.sessionId, forked.sessionId);
+  assert.equal(failed.status, 'failed');
+  assert.equal(failed.exitCode, 1);
+  assert.equal(failed.error, "No session found matching 'missing-fork-id'");
+  assert.equal(row(forked.runId).resumeRequested, false);
 });
 
 test.each(['TASK', 'LARGE_FAIL'])(
@@ -603,7 +667,7 @@ test('real timeout and cancellation stop waiting, not the child or eventual noti
   assert.equal(notifications.at(-1).message.details.runs[0].runId, launched.runId);
 });
 
-test('pre-aborted and blank-session runs create no run and spawn nothing', async () => {
+test('pre-aborted and invalid session selections create no run and spawn nothing', async () => {
   const storedIds = () =>
     withRunDb(ledgerDir, (db) => db.prepare('SELECT run_id FROM runs ORDER BY run_id').all());
   const before = readdirSync(runs);
@@ -612,10 +676,17 @@ test('pre-aborted and blank-session runs create no run and spawn nothing', async
   const response = await execute({ action: 'run', prompt: 'TASK' }, signal);
   assert.equal(response.isError, true);
   assert.equal(response.content[0].text, 'pi_process: Run aborted before launch');
-  for (const sessionId of ['', ' \n\t']) {
-    const invalid = await execute({ action: 'run', prompt: 'TASK', sessionId });
+  for (const [params, message] of [
+    [{ sessionId: '' }, 'sessionId cannot be empty'],
+    [{ sessionId: ' \n\t' }, 'sessionId cannot be empty'],
+    [{ forkFrom: '' }, 'forkFrom cannot be empty'],
+    [{ forkFrom: ' \n\t' }, 'forkFrom cannot be empty'],
+    [{ forkFrom: 'source', sessionId: 'resume' }, 'Specify forkFrom or sessionId, not both'],
+    [{ forkFrom: 'source', args: ['--fork', 'other'] }, 'Pi manages --fork; remove it from args'],
+  ]) {
+    const invalid = await execute({ action: 'run', prompt: 'TASK', ...params });
     assert.equal(invalid.isError, true);
-    assert.equal(invalid.content[0].text, 'pi_process: sessionId cannot be empty');
+    assert.equal(invalid.content[0].text, `pi_process: ${message}`);
   }
   assert.deepEqual(readdirSync(runs), before);
   assert.deepEqual(storedIds(), beforeIds);

@@ -75,6 +75,7 @@ type RunInput = {
   action: 'run';
   prompt: string;
   sessionId?: string; // resume by ID or file path
+  forkFrom?: string; // fork by path or full/partial ID, instead of sessionId
   cwd?: string; // relative to the caller
   model?: string; // provider/model:thinking
   agent?: string; // named configuration
