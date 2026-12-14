@@ -7,7 +7,7 @@ import { runInNewContext } from 'node:vm';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, test, vi } from 'vitest';
 import mirc from '../extensions/mirc/index.ts';
-import { identityHeader } from './board-fetch.cjs';
+import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { setup, waitFor } from './harness.mjs';
 
 let harness: Awaited<ReturnType<typeof setup>>;
@@ -323,7 +323,7 @@ test.each(['missing', 'exit'])(
     const { pid } = (await registrations())[0]!;
     if (bonjour === 'exit') await waitFor(() => !alive(pid!), 'registrar exit');
     else expect(pid).toBeUndefined();
-    expect(await harness.request('/api/health')).toEqual({
+    expect(await harness.request('/api/health')).toMatchObject({
       ok: true,
       lanUrl: `http://${lan}:${harness.port}`,
     });
@@ -348,6 +348,119 @@ test.each(['SIGINT', 'SIGHUP'] as const)('the board reaps Bonjour on %s', async 
   await board.closed;
   expect(board.child.signalCode).toBe(signal);
   expect(alive(pid!)).toBe(false);
+});
+
+test('host stop refuses browser and LAN requests without disconnecting Pi', async () => {
+  harness = await setup();
+  const lanPortFile = path.join(harness.root, 'lan-port');
+  await harness.startBoard({ TEST_LAN_IP: lan, TEST_BOARD_LAN_PORT: lanPortFile });
+  const lanOrigin = `http://127.0.0.1:${await fs.readFile(lanPortFile, 'utf8')}`;
+  const lanFetch = guardBoardFetch(lanOrigin, harness.env.TEST_BOARD_TOKEN);
+  const lanHealth = await (await lanFetch(`${lanOrigin}/api/health`)).json();
+  expect(lanHealth).not.toHaveProperty('mircHostStop');
+  const { mircHostStop } = (await harness.request('/api/health')) as { mircHostStop: string };
+  expect(mircHostStop).toMatch(/^mirc-stop-v1:/);
+  const header = { 'X-Mirc-Host-Stop': mircHostStop };
+  const terminal = extension();
+  await terminal.command('desk');
+  const localStop = `${harness.url}/api/host/stop`;
+  const post = { method: 'POST', signal: AbortSignal.timeout(3000) };
+  const responses = await Promise.all([
+    harness.fetchBoard(localStop, post),
+    harness.fetchBoard(localStop, { ...post, headers: { ...header, Origin: harness.url } }),
+    harness.fetchBoard(localStop, { ...post, headers: { 'X-Mirc-Host-Stop': 'old-instance' } }),
+    lanFetch(`${lanOrigin}/api/host/stop`, {
+      ...post,
+      headers: { ...header, Host: `127.0.0.1:${harness.port}`, 'X-Forwarded-For': '127.0.0.1' },
+    }),
+  ]);
+  for (const response of responses) {
+    expect(response.status).toBe(403);
+    expect(response.headers.get('Access-Control-Allow-Origin')).toBeNull();
+    await response.body?.cancel();
+  }
+  const preflight = await harness.fetchBoard(localStop, {
+    method: 'OPTIONS',
+    signal: post.signal,
+    headers: {
+      Origin: 'http://other.invalid',
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'x-mirc-host-stop',
+    },
+  });
+  expect(preflight.status).toBe(404);
+  expect(preflight.headers.get('Access-Control-Allow-Headers')).toBeNull();
+  await preflight.body?.cancel();
+  await send('desk', 'still attached');
+  await waitFor(() => terminal.sendUserMessage.mock.calls.length, 'prompt after refused stops');
+  expect(terminal.sendUserMessage).toHaveBeenCalledWith('still attached', undefined);
+  await terminal.command('detach');
+});
+
+test('/mirc stop reaps a busy worker and Bonjour, ends streams and allows restart with history', async () => {
+  harness = await setup();
+  const exe = path.join(harness.root, 'worker');
+  const wire = path.join(harness.root, 'wire');
+  const gate = path.join(harness.root, 'gate');
+  const pidFile = path.join(harness.root, 'worker.pid');
+  await fs.writeFile(exe, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, {
+    mode: 0o755,
+  });
+  await fs.writeFile(gate, 'ready');
+  const board = await harness.startBoard({
+    TEST_LAN_IP: lan,
+    TEST_BONJOUR: 'running',
+    PI_MIRC_ADVERTISE_LOCAL: '1',
+    PI_MIRC_PI: exe,
+    TEST_RPC_WIRE: wire,
+    TEST_RPC_GATE: gate,
+    TEST_STUBBORN_PID: pidFile,
+  });
+
+  const attached = extension();
+  await attached.command('desk');
+  await attached.emit('input', { source: 'interactive', text: 'retained after shutdown' });
+  const browser = await harness.fetchBoard(`${harness.url}/api/events`, {
+    signal: AbortSignal.timeout(4500),
+  });
+  expect(browser.status).toBe(200);
+  const frames = browser.text();
+  await send('lobby', '/new work hold run');
+  await waitFor(async () => (await state('work'))?.status === 'thinking...', 'worker busy');
+  const workerPid = Number(await fs.readFile(pidFile, 'utf8'));
+  const registrarPid = (await registrations())[0]!.pid!;
+  expect(alive(workerPid)).toBe(true);
+  expect(alive(registrarPid)).toBe(true);
+
+  const unattached = extension();
+  await unattached.command('stop');
+  expect(unattached.ui.notify).toHaveBeenLastCalledWith(
+    expect.stringContaining('Stopped the mPiRC board'),
+    'info',
+  );
+  expect(alive(workerPid)).toBe(false);
+  expect(alive(registrarPid)).toBe(false);
+  expect(await frames).toContain(': connected');
+  await waitFor(
+    () => attached.ui.notify.mock.calls.some(([message]) => message.includes('disconnected')),
+    'the other terminal sees the board disconnect',
+  );
+  expect(attached.abort).not.toHaveBeenCalled();
+  expect(await board.closed).toBe(0);
+  await unattached.command('stop');
+  expect(unattached.ui.notify).toHaveBeenLastCalledWith(
+    expect.stringContaining('No mPiRC board is running'),
+    'info',
+  );
+
+  await harness.startBoard();
+  expect(await state('work')).toMatchObject({ status: 'offline', online: false });
+  expect(await messages('desk')).toContainEqual(
+    expect.objectContaining({ text: 'retained after shutdown' }),
+  );
+  await attached.command('desk');
+  expect(await state('desk')).toMatchObject({ status: 'idle', online: true });
+  await attached.command('detach');
 });
 
 test('/mirc cannot replace the lobby or a running RPC worker', async () => {

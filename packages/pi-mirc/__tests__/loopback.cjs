@@ -59,9 +59,17 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     const listen = net.Server.prototype.listen;
     net.Server.prototype.listen = function (port, host, ...args) {
       fs.appendFileSync(process.env.TEST_BOARD_BINDS, `${host}:${port}\n`);
-      return host === lanIp
-        ? listen.call(this, 0, '127.0.0.1', ...args)
-        : listen.call(this, port, host, ...args);
+      if (host !== lanIp) return listen.call(this, port, host, ...args);
+      if (process.env.TEST_BOARD_LAN_PORT) {
+        this.once('listening', () => {
+          fs.writeFileSync(process.env.TEST_BOARD_LAN_PORT, String(this.address().port));
+        });
+        // Simulate a LAN peer on the substituted socket, without a real LAN connection.
+        this.prependListener('request', (req) => {
+          Object.defineProperty(req.socket, 'remoteAddress', { value: lanIp });
+        });
+      }
+      return listen.call(this, 0, '127.0.0.1', ...args);
     };
   }
 } else if (token) {
@@ -85,7 +93,10 @@ if (process.env.TEST_PI_WIRE && process.argv.includes('rpc')) {
       /* not a JSON record */
     }
     if (record?.type === 'response' && record.command === 'get_state') {
-      fs.appendFileSync(process.env.TEST_PI_WIRE, `${JSON.stringify({ entry, record })}\n`);
+      fs.appendFileSync(
+        process.env.TEST_PI_WIRE,
+        `${JSON.stringify({ entry, pid: process.pid, record })}\n`,
+      );
     }
     return write.call(this, chunk, ...args);
   };

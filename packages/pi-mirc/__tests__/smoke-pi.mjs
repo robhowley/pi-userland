@@ -7,6 +7,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { identityHeader } from './board-fetch.cjs';
 import { setup, waitFor } from './harness.mjs';
 
 const [pi, shimDir] = process.argv.slice(2);
@@ -46,6 +47,18 @@ function launchRpc(harness, args, env = {}) {
       assert.equal(await proc.closed, 0, proc.stderr());
     },
   };
+}
+
+async function command(piRpc, id, text, notification) {
+  const start = piRpc.records.length;
+  const result = await piRpc.send({ id, type: 'prompt', message: text });
+  assert.equal(result.data?.disposition, 'handled', JSON.stringify(piRpc.records));
+  assert(
+    piRpc.records
+      .slice(start)
+      .some((r) => r.method === 'notify' && r.message.includes(notification)),
+    JSON.stringify(piRpc.records),
+  );
 }
 
 async function control(harness, channel, action, args = {}) {
@@ -111,10 +124,10 @@ async function checkWorker(harness, name) {
     { ok: false, error: 'failed' },
   );
   assert.deepEqual(await control(harness, name, 'compact'), { ok: false, error: 'failed' });
-  await harness.request('/api/send', { channel: name, text: '/kill' });
   console.log(
     `${name}: ${response.entry} returned ${response.record.id} and verified bounded controls on an empty session`,
   );
+  return response.pid;
 }
 
 const vacuum = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-mirc-pack-'));
@@ -153,8 +166,17 @@ try {
     assert.equal(state.data.messageCount, 0);
     await direct.shutdown();
     console.log(`Direct CLI: ${pi} returned get_state for a new isolated --session path`);
-    await standalone.startBoard({ PI_MIRC_PI: pi });
-    await checkWorker(standalone, 'standalone');
+    const boardProcess = await standalone.startBoard({ PI_MIRC_PI: pi });
+    const workerPid = await checkWorker(standalone, 'standalone');
+    const unattached = launchRpc(standalone, ['--no-session', '--no-extensions', '-e', packed]);
+    await command(unattached, 'stop-standalone', '/mirc stop', 'Stopped the mPiRC board');
+    assert.equal(await boardProcess.closed, 0, boardProcess.stderr());
+    assert.throws(() => process.kill(workerPid, 0), { code: 'ESRCH' });
+    await command(unattached, 'stop-down', '/mirc stop', 'No mPiRC board is running');
+    await unattached.shutdown();
+    console.log(
+      'Packed extension: unattached /mirc stop reaped a standalone board and its real Pi worker',
+    );
   } finally {
     await standalone.cleanup();
   }
@@ -184,39 +206,33 @@ try {
       commands.data.commands.map((c) => c.name),
       ['mirc'],
     );
-    async function command(id, text, notification) {
-      const result = await parent.send({ id, type: 'prompt', message: text });
-      assert.equal(result.data?.disposition, 'handled', JSON.stringify(parent.records));
-      assert(
-        parent.records.some((r) => r.method === 'notify' && r.message.includes(notification)),
-        JSON.stringify(parent.records),
-      );
-    }
-    await command('help', '/mirc help', '/mirc detach');
+    const mirc = (id, text, notification) => command(parent, id, text, notification);
+    await mirc('help', '/mirc help', '/mirc detach');
     // Exercise the guard inside the installed Pi, not just in the test runner.
     const foreignRequests = [];
+    let legacy = false;
     const foreign = http.createServer((req, res) => {
       foreignRequests.push(`${req.method} ${req.url}`);
+      if (legacy) res.setHeader(identityHeader, viaExtension.env.TEST_BOARD_TOKEN);
       res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
-      res.end(JSON.stringify({ ok: true, channel: 'desk' }));
+      res.end(JSON.stringify({ ok: true, lanUrl: viaExtension.url }));
     });
     foreign.listen(viaExtension.port, '127.0.0.1');
     await once(foreign, 'listening');
     try {
-      await command('foreign', '/mirc Desk', 'EADDRINUSE');
+      await mirc('foreign', '/mirc Desk', 'EADDRINUSE');
+      await mirc('foreign-stop', '/mirc stop', 'Could not confirm mPiRC stopped');
+      legacy = true;
+      await mirc('legacy-stop', '/mirc stop', 'does not support /mirc stop');
       assert(
         foreignRequests.length > 0 && foreignRequests.every((req) => req === 'GET /api/health'),
         JSON.stringify(foreignRequests),
       );
-      console.log('Packed extension: foreign listener received health probes only');
+      console.log('Packed extension: foreign and legacy listeners received health probes only');
     } finally {
       await new Promise((resolve) => foreign.close(resolve));
     }
-    await command(
-      'attach',
-      '/mirc Desk',
-      `Attached to #desk → http://${lanIp}:${viaExtension.port}`,
-    );
+    await mirc('attach', '/mirc Desk', `Attached to #desk → http://${lanIp}:${viaExtension.port}`);
     await assert.rejects(fs.stat(obsolete), { code: 'ENOENT' });
     const registration = JSON.parse(await fs.readFile(viaExtension.env.TEST_BONJOUR_LOG, 'utf8'));
     assert.deepEqual(registration.args.slice(-3), [
@@ -251,16 +267,13 @@ try {
       'Track the detached server for cleanup',
     );
     await checkWorker(viaExtension, 'extension-started');
+    await viaExtension.request('/api/send', { channel: 'extension-started', text: '/kill' });
     console.log('Packed extension: legacy env keys ignored; Bonjour stub used the custom port');
-    await command('detach', '/mirc detach', 'Detached from #desk');
-    await command('default-channel', '/mirc', 'Attached to #project');
-    await command('off', '/mirc off', 'Detached from #project');
-    await command(
-      'lobby-conflict',
-      '/mirc lobby',
-      '#lobby is reserved. Choose a different channel',
-    );
-    await command('reattach', '/mirc reattach', 'Attached to #reattach');
+    await mirc('detach', '/mirc detach', 'Detached from #desk');
+    await mirc('default-channel', '/mirc', 'Attached to #project');
+    await mirc('off', '/mirc off', 'Detached from #project');
+    await mirc('lobby-conflict', '/mirc lobby', '#lobby is reserved. Choose a different channel');
+    await mirc('reattach', '/mirc reattach', 'Attached to #reattach');
     await viaExtension.request('/api/send', { channel: 'lobby', text: '/kill reattach' });
     await waitFor(
       () =>
@@ -272,14 +285,27 @@ try {
         ?.statusText,
       undefined,
     );
-    await command('already-closed', '/mirc detach', 'No mPiRC channel attached.');
-    await command('reuse-name', '/mirc reattach', 'Attached to #reattach');
+    await mirc('already-closed', '/mirc detach', 'No mPiRC channel attached.');
+    await mirc('reuse-name', '/mirc reattach', 'Attached to #reattach');
     await parent.shutdown();
     const channels = await viaExtension.request('/api/channels');
     assert(channels.find((c) => c.name === 'reattach' && c.status === 'detached' && !c.online));
     console.log(
       `Packed extension: only /mirc registered; conflict, close, help, attach, detach, off and shutdown worked with ${shimDir ? 'cmux shim-only Pi PATH' : 'no Pi executable on PATH'}`,
     );
+
+    const attached = launchRpc(viaExtension, ['--no-session', '--no-extensions', '-e', packed]);
+    await command(attached, 'reuse-board', '/mirc reattach', 'Attached to #reattach');
+    await command(attached, 'stop-reused', '/mirc stop', 'Stopped the mPiRC board');
+    assert.equal(
+      attached.records.filter((r) => r.method === 'setStatus' && r.statusKey === 'mirc').at(-1)
+        ?.statusText,
+      undefined,
+    );
+    await command(attached, 'restart', '/mirc reattach', 'Attached to #reattach');
+    await command(attached, 'stop-restart', '/mirc stop', 'Stopped the mPiRC board');
+    await attached.shutdown();
+    console.log('Packed extension: attached /mirc stop worked on a reused board and after restart');
   } finally {
     await viaExtension.cleanup();
   }
