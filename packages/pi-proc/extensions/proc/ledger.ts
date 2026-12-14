@@ -35,6 +35,8 @@ type Completion = {
   processIdentity?: string;
 };
 
+export const deadlineErrorPrefix = 'Pi run timed out after ';
+
 const capacity = 64;
 // A full wave of launches can each reserve, record a PID, and mark running.
 const reservationAttempts = capacity * 3 + 1;
@@ -109,7 +111,7 @@ function requireSafeSQLite(): void {
 // A writer creates the private file before it commits the schema.
 class BootstrapPending extends Error {}
 
-async function retryLedger<T>(work: () => T, signal?: AbortSignal): Promise<T> {
+async function retryLedger<T>(work: () => T, signal?: AbortSignal, ref = true): Promise<T> {
   const deadline = performance.now() + 2000;
   for (let delay = 4; ; delay = Math.min(delay * 2, 64)) {
     signal?.throwIfAborted();
@@ -122,7 +124,10 @@ async function retryLedger<T>(work: () => T, signal?: AbortSignal): Promise<T> {
       if (!bootstrap && !busy) throw error;
       const remaining = deadline - performance.now();
       if (remaining > 0) {
-        await setTimeout(Math.min(remaining, delay + Math.random() * delay), undefined, { signal });
+        await setTimeout(Math.min(remaining, delay + Math.random() * delay), undefined, {
+          signal,
+          ref,
+        });
         if (performance.now() < deadline) continue;
       }
       if (bootstrap) throw error;
@@ -396,21 +401,27 @@ export class RunLedger {
     expected: RunRecord,
     set: string,
     where: string,
-    ...values: SQLInputValue[]
+    values: SQLInputValue[],
+    shouldUpdate?: () => boolean,
+    backgroundSignal?: AbortSignal,
   ): Promise<RunRecord | undefined> {
-    return retryLedger(() => {
-      const row = this.db()
-        .prepare(
+    return retryLedger(
+      () => {
+        const statement = this.db().prepare(
           `UPDATE runs SET ${set}, revision = revision + 1
         WHERE run_id = ? AND revision = ? AND ${where} RETURNING ${columns}`,
-        )
-        .get(...values, expected.runId, expected.revision);
-      return row && record(row);
-    });
+        );
+        if (shouldUpdate && !shouldUpdate()) return undefined;
+        const row = statement.get(...values, expected.runId, expected.revision);
+        return row && record(row);
+      },
+      backgroundSignal,
+      !backgroundSignal,
+    );
   }
 
   recordPid(expected: RunRecord, pid: number): Promise<RunRecord | undefined> {
-    return this.update(expected, 'pid = ?', "status = 'starting' AND pid IS NULL", pid);
+    return this.update(expected, 'pid = ?', "status = 'starting' AND pid IS NULL", [pid]);
   }
 
   markRunning(expected: RunRecord, processIdentity?: string): Promise<RunRecord | undefined> {
@@ -418,32 +429,47 @@ export class RunLedger {
       expected,
       "status = 'running', process_identity = ?",
       "status = 'starting' AND pid IS NOT NULL",
-      processIdentity ?? null,
+      [processIdentity ?? null],
     );
   }
 
-  finish(expected: RunRecord, observation: Completion): Promise<RunRecord | undefined> {
+  finish(
+    expected: RunRecord,
+    observation: Completion,
+    backgroundSignal?: AbortSignal,
+  ): Promise<RunRecord | undefined> {
     return this.update(
       expected,
       `status = ?, finished_at = ?, exit_code = ?, error = coalesce(?, error),
       pid = coalesce(pid, ?), process_identity = coalesce(process_identity, ?)`,
       "status IN ('starting', 'running')",
-      observation.status,
-      observation.finishedAt,
-      observation.exitCode ?? null,
-      observation.error ?? null,
-      observation.pid ?? null,
-      observation.processIdentity ?? null,
+      [
+        observation.status,
+        observation.finishedAt,
+        observation.exitCode ?? null,
+        observation.error ?? null,
+        observation.pid ?? null,
+        observation.processIdentity ?? null,
+      ],
+      undefined,
+      backgroundSignal,
     );
+  }
+
+  noteDeadline(expected: RunRecord, error: string, stillRunning?: () => boolean) {
+    // Record the decision before TERM. A concurrent finish using the old revision
+    // must re-read, and a failed write cannot send a signal or leave a false success.
+    return this.update(expected, 'error = ?', "status = 'running'", [error], stillRunning);
   }
 
   noteParentExit(runId: string): void {
     this.db()
       .prepare(
         `UPDATE runs SET error = 'Parent Pi process exited', revision = revision + 1
-      WHERE run_id = ? AND status IN ('starting', 'running') AND error IS NOT 'Parent Pi process exited'`,
+      WHERE run_id = ? AND status IN ('starting', 'running') AND error IS NOT 'Parent Pi process exited'
+        AND coalesce(error, '') NOT LIKE ?`,
       )
-      .run(runId);
+      .run(runId, `${deadlineErrorPrefix}%`);
   }
 
   async discover(launcherSessionId: string): Promise<{ runs: RunRecord[]; partial: boolean }> {

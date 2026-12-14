@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import type { RunRecord } from './ledger.ts';
+import { deadlineErrorPrefix, type RunRecord } from './ledger.ts';
 
 export type RunTreeRun = {
   runId: string;
@@ -171,12 +171,15 @@ export async function projectRunTree(
         // A recorded finish is when the exit was observed, not necessarily when it happened.
         ...(finishedAtMs === undefined ? {} : { durationMs: finishedAtMs - startedAtMs }),
       };
-    try {
-      const exitCode = await readExit(dir);
-      if (exitCode !== undefined)
-        return { ...row, status: exitCode === 0 ? 'finished' : 'failed', exitCode };
-    } catch {
-      tree.partial = true;
+    // Deadline cleanup still needs group exit evidence even if the wrapper wrote an exit code.
+    if (!state.error?.startsWith(deadlineErrorPrefix)) {
+      try {
+        const exitCode = await readExit(dir);
+        if (exitCode !== undefined)
+          return { ...row, status: exitCode === 0 ? 'finished' : 'failed', exitCode };
+      } catch {
+        tree.partial = true;
+      }
     }
     if (state.processIdentity) {
       if (probes >= maxProbes || probeMs >= probeBudgetMs) tree.partial = true;

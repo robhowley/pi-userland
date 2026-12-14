@@ -58,6 +58,31 @@ try {
   let ctx;
   const tool = wrapRegisteredTool(registered, { createToolContext: () => ctx });
   const results = [];
+  const validate = (args) =>
+    validateToolArguments(tool, {
+      type: 'toolCall',
+      id: 'validate-deadline',
+      name: tool.name,
+      arguments: args,
+    });
+  assert.equal(tool.parameters.type, 'object'); // Provider-facing root must remain an object.
+  for (const args of [
+    { action: 'run', prompt: 'worker', timeoutMs: 1 },
+    { action: 'run', prompt: 'worker', mode: 'sync', timeoutMs: 2_147_483_647 },
+    { action: 'run', prompt: 'worker', mode: 'async', timeoutMs: 2000 },
+    { action: 'run', prompt: 'worker', mode: 'detached' },
+    { action: 'wait', runIds: [runId], timeoutMs: 0 },
+    { action: 'wait', runIds: [runId], timeoutMs: 0.5 },
+    { action: 'stop', runIds: [runId] },
+  ])
+    assert.deepEqual(validate(args), args);
+  for (const args of [
+    { mode: 'detached', timeoutMs: 2000 },
+    { timeoutMs: 0 },
+    { timeoutMs: 0.5 },
+    { timeoutMs: 2_147_483_648 },
+  ])
+    assert.throws(() => validate({ action: 'run', prompt: 'invalid', ...args }));
   ctx = {
     cwd: root,
     hasUI: false,
@@ -96,7 +121,11 @@ try {
     const declaration = await describeTool('pi_process');
     if (!declaration.includes('Promise<') || !declaration.includes('timedOut') || !declaration.includes('outcome'))
       throw new Error('missing return schema: ' + declaration);
-    const run = await tools.pi_process({ action: 'run', prompt: 'fake worker smoke' });
+    const input = declaration.split('Promise<')[0];
+    const detached = input.split('} | {').find((branch) => branch.includes('mode: "detached"'));
+    if (!input.includes('timeoutMs?: number') || !detached || detached.includes('timeoutMs'))
+      throw new Error('missing run deadline discrimination: ' + declaration);
+    const run = await tools.pi_process({ action: 'run', prompt: 'fake worker smoke', timeoutMs: 2000 });
     if (typeof run !== 'object' || run.action !== 'run' || run.status !== 'completed' || run.result !== 'worker prose, not JSON')
       throw new Error('run did not return an object with free-form worker text');
     const waited = await tools.pi_process({ action: 'wait', runIds: ['${runId}'], timeoutMs: 0 });
@@ -107,6 +136,10 @@ try {
     const stoppedRun = stopped.runs?.[0];
     if (stopped.action !== 'stop' || stoppedRun?.outcome !== 'already_exited' || stoppedRun.exitCode !== null || stoppedRun.error !== 'persisted diagnostic')
       throw new Error('stop did not return an object matching the stored run');
+    let invalidDeadline = false;
+    try { await tools.pi_process({ action: 'run', prompt: 'invalid', mode: 'detached', timeoutMs: 2000 }); }
+    catch (error) { invalidDeadline = true; }
+    if (!invalidDeadline) throw new Error('detached deadline was accepted');
     let rejected = false;
     try { await tools.pi_process({ action: 'wait' }); }
     catch (error) { rejected = error.message === 'pi_process: wait requires runIds'; }

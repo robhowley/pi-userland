@@ -20,6 +20,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   Container,
   hyperlink,
@@ -40,7 +41,7 @@ import {
   type ExtensionAPI,
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
-import { RunLedger, type RunRecord, type State } from './ledger.ts';
+import { deadlineErrorPrefix, RunLedger, type RunRecord, type State } from './ledger.ts';
 import { projectRunTree, trackingReadyFile, type RunTree } from './run-tree.ts';
 import { registerRunsCommand } from './runs-panel.ts';
 
@@ -358,8 +359,15 @@ function groupAlive(pid?: number): boolean {
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 type StopOutcome = 'stopped' | 'already_exited' | 'refused' | 'failed';
+type RunExpiry = { reason: string; stillRunning: () => boolean };
 
-async function stopRun(initial: State) {
+async function claimDeadline(initial: RunRecord, { reason, stillRunning }: RunExpiry) {
+  if (await ledger.noteDeadline(initial, reason, stillRunning)) return true;
+  if (!stillRunning() || terminal.has(requireRun(initial.runId).status)) return false;
+  throw new Error('Run changed before its deadline could be recorded');
+}
+
+async function terminateGroup(initial: RunRecord, expiry?: RunExpiry) {
   let outcome: StopOutcome = 'already_exited';
   let error: string | undefined;
   let signaled = false;
@@ -374,8 +382,10 @@ async function stopRun(initial: State) {
   };
   const signalGroup = (signal: 'SIGTERM' | 'SIGKILL') => {
     verify();
+    if (signal === 'SIGTERM' && expiry && !expiry.stillRunning()) return false;
     process.kill(-initial.pid!, signal);
     signaled = true;
+    return true;
   };
   const waitForExit = async (ms: number) => {
     const deadline = Date.now() + ms;
@@ -385,11 +395,12 @@ async function stopRun(initial: State) {
     }
     return true;
   };
+  if (expiry && !(await claimDeadline(initial, expiry))) return { outcome };
   try {
     if (!initial.pid && !terminal.has(initial.status))
       throw new Error('Run has not recorded a process group leader yet');
     if (groupAlive(initial.pid)) {
-      signalGroup('SIGTERM');
+      if (!signalGroup('SIGTERM')) return { outcome };
       // Cancellation cannot abandon cleanup once signaling has begun.
       if (!(await waitForExit(1000))) {
         try {
@@ -423,6 +434,22 @@ async function stopRun(initial: State) {
       error = `Cannot verify process group: ${String(confirmation)}`;
     }
   }
+  return { outcome, error };
+}
+
+const stoppingGroups = new Map<string, ReturnType<typeof terminateGroup>>();
+function stopGroup(initial: RunRecord, expiry?: RunExpiry) {
+  const { runId } = initial;
+  const existing = stoppingGroups.get(runId);
+  if (existing) return existing;
+  const stopping = terminateGroup(initial, expiry).finally(() => stoppingGroups.delete(runId));
+  stoppingGroups.set(runId, stopping);
+  return stopping;
+}
+
+async function stopRun(initial: RunRecord) {
+  // If a deadline could not even claim the row, this explicit stop can still try.
+  const { outcome, error } = await stopGroup(initial).catch(() => stopGroup(initial));
   // inspect reads the latest state. Never write an awaited/stale launch snapshot.
   try {
     return { ...result(await inspect(initial.runId)), outcome, ...(error ? { error } : {}) };
@@ -464,21 +491,44 @@ export async function readRunTree(launcherSessionId: string): Promise<RunTree> {
   }
 }
 
-async function inspect(id: string, state = requireRun(id)): Promise<RunRecord> {
-  const readExit = () => {
-    try {
-      return readFileSync(join(runsDir, id, 'exit'), 'utf8');
-    } catch (error) {
-      // Reservation precedes artifact creation, so even the directory can be absent.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return undefined;
-    }
-  };
+function readRunExit(id: string): string | undefined {
+  try {
+    return readFileSync(join(runsDir, id, 'exit'), 'utf8');
+  } catch (error) {
+    // Reservation precedes artifact creation, so even the directory can be absent.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+async function expireRun(runId: string, timeoutMs: number, wrapperExited: () => boolean) {
+  const stillRunning = () => !wrapperExited() && readRunExit(runId) === undefined;
+  const state = requireRun(runId);
+  if (terminal.has(state.status) || !stillRunning()) return;
+  const reason = `${deadlineErrorPrefix}${timeoutMs} ms`;
+  const expiry = { reason, stillRunning };
+  const stopping = stoppingGroups.get(runId);
+  // Claim the deadline now, but let an existing stop finish its own grace period.
+  if (stopping && !(await claimDeadline(state, expiry))) return;
+  const { outcome, error } = await (stopping ?? stopGroup(state, expiry));
+  if (error) {
+    await ledger.noteDeadline(requireRun(runId), `${reason}; cleanup ${outcome}: ${error}`);
+  }
+}
+
+async function inspect(
+  id: string,
+  state?: RunRecord,
+  backgroundSignal?: AbortSignal,
+): Promise<RunRecord> {
+  backgroundSignal?.throwIfAborted();
+  state ??= requireRun(id);
   for (let attempt = 0; !terminal.has(state.status); attempt++) {
     if (attempt === 8) throw new Error(`Run kept changing during inspection: ${id}`);
-    let exit = readExit();
+    let exit = readRunExit(id);
     let gone = false;
-    if (exit === undefined) {
+    const timedOut = state.error?.startsWith(deadlineErrorPrefix);
+    if (exit === undefined || timedOut) {
       const starting =
         state.status === 'starting' && Date.now() - Date.parse(state.startedAt) < 10000;
       try {
@@ -489,26 +539,36 @@ async function inspect(id: string, state = requireRun(id)): Promise<RunRecord> {
       }
       // Completion may have been recorded while the OS liveness probes ran.
       // Once the group is gone, its wrapper cannot still publish a later exit.
-      if (gone) exit = readExit();
+      if (gone && exit === undefined) exit = readRunExit(id);
+      // A deadline concerns the whole group, not just the direct child's exit code.
+      if (timedOut && !gone) return state;
     }
     if (exit === undefined && !gone) return state;
     const code = Number(exit);
-    const finished = await ledger.finish(state, {
-      status: code === 0 ? 'completed' : 'failed',
-      finishedAt: new Date().toISOString(),
-      ...(exit === undefined
-        ? { error: state.error || 'Pi process exited without reporting completion' }
-        : { exitCode: Number.isInteger(code) ? code : null }),
-    });
+    const finished = await ledger.finish(
+      state,
+      {
+        status: code === 0 && !timedOut ? 'completed' : 'failed',
+        finishedAt: new Date().toISOString(),
+        ...(exit === undefined
+          ? { error: state.error || 'Pi process exited without reporting completion' }
+          : { exitCode: Number.isInteger(code) ? code : null }),
+      },
+      backgroundSignal,
+    );
     if (finished) return finished;
+    backgroundSignal?.throwIfAborted();
     state = requireRun(id); // Re-observe only if the winner is still nonterminal.
   }
   return state;
 }
 
-async function inspectAfterClose(runId: string): Promise<RunRecord> {
+async function inspectAfterClose(
+  runId: string,
+  backgroundSignal?: AbortSignal,
+): Promise<RunRecord> {
   try {
-    return await inspect(runId);
+    return await inspect(runId, undefined, backgroundSignal);
   } catch (error) {
     // Reads may throw SQLite's error directly; writes wrap it after their busy budget.
     const sqlite = error instanceof Error ? (error.cause ?? error) : error;
@@ -516,8 +576,9 @@ async function inspectAfterClose(runId: string): Promise<RunRecord> {
     if (code === undefined || (code & 255) !== 5) throw error;
   }
   // Re-read once so a concurrent wait or stop can publish the terminal snapshot first.
-  await pause(50);
-  return inspect(runId);
+  if (backgroundSignal) await delay(50, undefined, { signal: backgroundSignal, ref: false });
+  else await pause(50);
+  return inspect(runId, undefined, backgroundSignal);
 }
 
 function wrapperReady(child: ChildProcess): Promise<Error | undefined> | undefined {
@@ -556,7 +617,12 @@ function tail(path: string, maxBytes: number): string | undefined {
   return `${size > length ? '[truncated; see log]\n' : ''}${buf.toString('utf8').trim()}`;
 }
 
-function result(state: State) {
+type RunResult = Pick<State, 'runId' | 'sessionId' | 'status' | 'exitCode' | 'error'> & {
+  result?: string;
+  logPath?: string;
+};
+
+function result(state: State): RunResult {
   const dir = join(runsDir, state.runId);
   return {
     runId: state.runId,
@@ -574,9 +640,84 @@ function result(state: State) {
             : {}),
           logPath: join(dir, 'stdout.log'),
         }
-      : {}),
+      : { ...(state.error?.startsWith(deadlineErrorPrefix) ? { error: state.error } : {}) }),
   };
 }
+
+const maxRunTimeoutMs = 2_147_483_647;
+const managedMode = Type.Union([Type.Literal('sync'), Type.Literal('async')]);
+const detachedMode = Type.Literal('detached');
+const runFields = {
+  prompt: Type.Optional(Type.String()),
+  sessionId: Type.Optional(
+    Type.String({ description: 'Resume saved context; distinct from a run ID.' }),
+  ),
+  cwd: Type.Optional(Type.String()),
+  agent: Type.Optional(
+    Type.String({
+      description: 'Named Markdown configuration for run; project first, then user.',
+    }),
+  ),
+  model: Type.Optional(
+    Type.String({ description: 'Pi model identifier, optionally with :thinking.' }),
+  ),
+  args: Type.Optional(
+    Type.Array(Type.String(), {
+      description:
+        'Native Pi CLI tokens, forwarded unchanged. Use separate option/value tokens for built-ins; wrapper-owned flags are excluded.',
+    }),
+  ),
+};
+const runIdsField = Type.Optional(
+  Type.Array(Type.String(), { description: 'Execution IDs returned by run, not session IDs.' }),
+);
+const runTimeoutField = Type.Optional(
+  Type.Integer({
+    minimum: 1,
+    maximum: maxRunTimeoutMs,
+    description: 'Managed run deadline in ms from wrapper release. Stops the group on expiry.',
+  }),
+);
+const waitTimeoutField = Type.Optional(
+  Type.Number({ minimum: 0, description: 'Wait timeout: 0 polls; never stops processes.' }),
+);
+const processParameters = Type.Union(
+  [
+    Type.Object({
+      action: Type.Literal('run'),
+      ...runFields,
+      mode: Type.Optional(managedMode),
+      timeoutMs: runTimeoutField,
+    }),
+    Type.Object(
+      { action: Type.Literal('run'), ...runFields, mode: detachedMode, runIds: runIdsField },
+      { additionalProperties: false },
+    ),
+    Type.Object({
+      action: Type.Literal('wait'),
+      runIds: runIdsField,
+      timeoutMs: waitTimeoutField,
+      agent: runFields.agent,
+    }),
+    Type.Object({ action: Type.Literal('stop'), runIds: runIdsField, agent: runFields.agent }),
+  ],
+  {
+    // Providers that strip root combinators still require an object with named properties.
+    type: 'object',
+    required: ['action'],
+    properties: {
+      action: Type.Union([Type.Literal('run'), Type.Literal('wait'), Type.Literal('stop')]),
+      ...runFields,
+      mode: Type.Optional(Type.Union([Type.Literal('sync'), Type.Literal('async'), detachedMode])),
+      runIds: runIdsField,
+      timeoutMs: Type.Number({
+        minimum: 0,
+        description:
+          'run: integer 1 to 2147483647, sync or async only. wait: 0 polls; never kills.',
+      }),
+    },
+  },
+);
 
 const runIdentity = { runId: Type.String(), sessionId: Type.String() };
 const terminalOutput = {
@@ -590,6 +731,7 @@ const runSnapshots = [
   {
     ...runIdentity,
     status: Type.Union([Type.Literal('starting'), Type.Literal('running')]),
+    error: Type.Optional(Type.String({ description: 'Deadline diagnostic for a live run.' })),
   },
   { ...runIdentity, status: Type.Literal('completed'), ...terminalOutput },
   {
@@ -759,10 +901,13 @@ async function wait(
   signal?: AbortSignal,
   onProgress?: (states: State[]) => void,
   onSettled?: (states: State[]) => void,
+  background = false,
 ) {
   const deadline = timeoutMs === undefined ? Infinity : Date.now() + timeoutMs;
+  const backgroundSignal = background ? signal : undefined;
+  const observe = (id: string) => inspect(id, undefined, backgroundSignal);
   const states = new Map<string, RunRecord>();
-  for (const id of new Set(ids)) states.set(id, await inspect(id));
+  for (const id of new Set(ids)) states.set(id, await observe(id));
   const pending = new Set(ids.filter((id) => !terminal.has(states.get(id)!.status)));
   if (pending.size && timeoutMs !== 0 && !signal?.aborted) {
     onProgress?.([...states.values()]);
@@ -780,6 +925,7 @@ async function wait(
     const fallback = setInterval(() => {
       for (const id of pending) refresh(id);
     }, fallbackMs);
+    if (background) fallback.unref();
     let expired = false;
     const timeout =
       timeoutMs === undefined
@@ -810,6 +956,7 @@ async function wait(
               watcher.close();
               refresh(id);
             });
+            if (background) watcher.unref();
             watchers.push(watcher);
           } catch {
             /* Fallback handles platforms where file watching is unavailable. */
@@ -827,7 +974,7 @@ async function wait(
         const id = changed.values().next().value!;
         changed.delete(id);
         if (!pending.has(id)) continue;
-        const state = await inspect(id);
+        const state = await observe(id);
         states.set(id, state);
         if (terminal.has(state.status)) {
           pending.delete(id);
@@ -842,9 +989,11 @@ async function wait(
       signal?.removeEventListener('abort', onWake);
     }
   }
+  // Public waits still snapshot on abort; a background observer cannot write after shutdown.
+  backgroundSignal?.throwIfAborted();
   // An exit may race a timeout or a dropped filesystem notification.
   for (const id of pending) {
-    const state = await inspect(id);
+    const state = await observe(id);
     states.set(id, state);
     if (terminal.has(state.status)) pending.delete(id);
   }
@@ -1106,7 +1255,6 @@ function runFiles(logs: unknown, promptPath: unknown, padding: number) {
   };
 }
 
-type RunResult = ReturnType<typeof result>;
 type RunningPreview = Pick<RunResult, 'runId' | 'sessionId'> & { status: 'running' };
 
 function runDetails(
@@ -1308,6 +1456,7 @@ export default function piProc(pi: ExtensionAPI) {
         id: string;
         manager: ExtensionContext['sessionManager'];
         isIdle: ExtensionContext['isIdle'];
+        completionObserver: AbortController;
       }
     | undefined;
   const unreportedRuns = new Set<string>();
@@ -1329,6 +1478,7 @@ export default function piProc(pi: ExtensionAPI) {
   const isCurrent = (origin: typeof session) =>
     origin !== undefined && session === origin && origin.manager.getSessionId() === origin.id;
   const clearCompletions = () => {
+    session?.completionObserver.abort();
     if (completionTimer) clearTimeout(completionTimer);
     completionTimer = undefined;
     completions.clear();
@@ -1406,6 +1556,24 @@ export default function piProc(pi: ExtensionAPI) {
     scheduleCompletions(origin);
   };
 
+  const reportDeadlineError = (runId: string, error: string, origin: typeof session) => {
+    const content = `pi-proc: ${runId}: ${error}`;
+    console.error(content);
+    if (!isCurrent(origin) || !unreportedRuns.has(runId)) return;
+    try {
+      pi.sendMessage(
+        {
+          customType: 'pi-proc-deadline-error',
+          content: `${content}\nGroup cleanup or the stored result could not be confirmed. Use pi_process wait to check the run.`,
+          display: true,
+        },
+        { deliverAs: 'followUp', triggerTurn: true },
+      );
+    } catch (cause) {
+      console.error('pi-proc: Could not send deadline diagnostic:', cause);
+    }
+  };
+
   pi.on('session_start', async (_event, ctx) => {
     if (managedParent && resolve(getAgentDir()) === profile) {
       try {
@@ -1422,6 +1590,7 @@ export default function piProc(pi: ExtensionAPI) {
       id: ctx.sessionManager.getSessionId(),
       manager: ctx.sessionManager,
       isIdle: ctx.isIdle,
+      completionObserver: new AbortController(),
     };
     closeRequested = false;
     currentSessionId = session.id;
@@ -1431,8 +1600,8 @@ export default function piProc(pi: ExtensionAPI) {
     await ledger.upgradeExisting();
   });
   pi.on('session_shutdown', async (_event, ctx) => {
-    session = undefined;
     clearCompletions();
+    session = undefined;
     if (ctx.hasUI) ctx.ui.setStatus('pi-proc', undefined);
     statusUi = undefined;
     currentSessionId = undefined;
@@ -1482,52 +1651,13 @@ export default function piProc(pi: ExtensionAPI) {
       'async returns immediately and notifies the caller when finished.',
       'detached survives caller exit without notification.',
       'Resume prior context with sessionId.',
-      'Use wait to synchronize runs; timeout and abort only stop waiting.',
+      'Set timeoutMs on sync or async runs to stop the group on expiry.',
+      'Use wait to synchronize runs; wait timeout and abort only stop waiting.',
       'Use stop with runIds to send TERM, then KILL after a fixed 1 second grace if needed.',
       'Stop refuses live groups whose recorded shell identity cannot be verified.',
       'You own orchestration decisions.',
     ].join(' '),
-    parameters: Type.Object({
-      action: Type.Union([Type.Literal('run'), Type.Literal('wait'), Type.Literal('stop')], {
-        description: 'run starts or resumes; wait synchronizes; stop terminates existing groups.',
-      }),
-      prompt: Type.Optional(Type.String()),
-      mode: Type.Optional(
-        Type.Union([Type.Literal('sync'), Type.Literal('async'), Type.Literal('detached')], {
-          description:
-            'Default: sync. async notifies on completion; detached survives parent exit.',
-        }),
-      ),
-      sessionId: Type.Optional(
-        Type.String({ description: 'Resume saved context; distinct from a run ID.' }),
-      ),
-      cwd: Type.Optional(Type.String()),
-      agent: Type.Optional(
-        Type.String({
-          description: 'Named Markdown configuration for run; project first, then user.',
-        }),
-      ),
-      model: Type.Optional(
-        Type.String({ description: 'Pi model identifier, optionally with :thinking.' }),
-      ),
-      args: Type.Optional(
-        Type.Array(Type.String(), {
-          description:
-            'Native Pi CLI tokens, forwarded unchanged. Use separate option/value tokens for built-ins; wrapper-owned flags are excluded.',
-        }),
-      ),
-      runIds: Type.Optional(
-        Type.Array(Type.String(), {
-          description: 'Execution IDs returned by run, not session IDs.',
-        }),
-      ),
-      timeoutMs: Type.Optional(
-        Type.Number({
-          minimum: 0,
-          description: 'Wait timeout: 0 polls; omitted waits indefinitely; never kills processes.',
-        }),
-      ),
-    }),
+    parameters: processParameters,
     renderCall(args, theme, context) {
       const input = args ?? {};
       let header = 'pi_process';
@@ -1548,6 +1678,9 @@ export default function piProc(pi: ExtensionAPI) {
         else if (context.argsComplete) header += ' sync';
         const label = typeof input.agent === 'string' ? input.agent : input.model;
         if (typeof label === 'string' && label.trim()) header += ` · ${excerpt(label)}`;
+        if ('timeoutMs' in input && typeof input.timeoutMs === 'number') {
+          header += ` · deadline ${input.timeoutMs} ms`;
+        }
       }
       if (!context.argsComplete) header += ' · Preparing…';
       else if (context.executionStarted && context.isPartial) {
@@ -1558,7 +1691,8 @@ export default function piProc(pi: ExtensionAPI) {
               ? ' · Waiting…'
               : ' · Running…';
       }
-      const prompt = typeof input.prompt === 'string' ? excerpt(input.prompt, 80) : '';
+      const prompt =
+        'prompt' in input && typeof input.prompt === 'string' ? excerpt(input.prompt, 80) : '';
       const call = new Container();
       call.addChild(processText(header, false, (line) => theme.fg('toolTitle', line)));
       if (prompt) call.addChild(processText(prompt, false, (line) => theme.fg('dim', line)));
@@ -1665,7 +1799,10 @@ export default function piProc(pi: ExtensionAPI) {
         if (failure) {
           if (typeof failure.exitCode === 'number') summary += ` · exit ${failure.exitCode}`;
           summary += `\n${excerpt(failure.error || failure.result || 'No error details')}`;
-        } else if (running) summary += '\nWait ended with pending runs';
+        } else if (running) {
+          const diagnostic = runs.find((item) => item.error)?.error;
+          summary += `\n${diagnostic ? excerpt(diagnostic) : 'Wait ended with pending runs'}`;
+        }
       } else if (run) {
         if (run.status === 'failed') {
           summary = `✕ Failed${typeof run.exitCode === 'number' ? ` · exit ${run.exitCode}` : ''}\n${excerpt(run.error || run.result || 'No error details')}`;
@@ -1677,6 +1814,7 @@ export default function piProc(pi: ExtensionAPI) {
           color = 'success';
         } else {
           summary = `${run.status === 'starting' ? 'Starting' : 'Still running'} · ${excerpt(run.runId.slice(0, 8))}`;
+          if (run.error) summary += `\n${excerpt(run.error)}`;
         }
       } else {
         summary = excerpt(raw) || 'No result text';
@@ -1895,6 +2033,14 @@ export default function piProc(pi: ExtensionAPI) {
         }
 
         if (signal?.aborted) throw new Error('Run aborted before launch');
+        const mode = params.mode ?? 'sync';
+        const timeoutMs = 'timeoutMs' in params ? params.timeoutMs : undefined;
+        if (timeoutMs !== undefined) {
+          if (mode === 'detached') throw new Error('Detached runs do not support timeoutMs');
+          if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > maxRunTimeoutMs) {
+            throw new Error(`Run timeoutMs must be an integer between 1 and ${maxRunTimeoutMs}`);
+          }
+        }
         if (!params.prompt?.trim()) throw new Error('run requires a prompt');
         const requestedSessionId = params.sessionId;
         const resumeRequested = requestedSessionId !== undefined;
@@ -1943,7 +2089,6 @@ export default function piProc(pi: ExtensionAPI) {
           : undefined;
         if (signal?.aborted) throw new Error('Run aborted before launch');
         const runId = randomUUID();
-        const mode = params.mode ?? 'sync';
         const dir = join(runsDir, runId);
         let record: RunRecord | undefined = await ledger.reserve(
           {
@@ -1966,6 +2111,15 @@ export default function piProc(pi: ExtensionAPI) {
         let spawned: ChildProcess | undefined;
         let identity: string | undefined;
         let started = false;
+        let closed = false;
+        const wrapperExited = () =>
+          closed ||
+          (spawned !== undefined && (spawned.exitCode !== null || spawned.signalCode !== null));
+        let deadlineTimer: NodeJS.Timeout | undefined;
+        let deadlineCleanup: Promise<void> | undefined;
+        let deadlineFailure: string | undefined;
+        const deadlineWake =
+          timeoutMs !== undefined && mode === 'sync' ? new AbortController() : undefined;
         try {
           if (signal?.aborted) throw new Error('Run aborted before launch');
           mkdirSync(dir, { mode: 0o700 });
@@ -2014,23 +2168,45 @@ export default function piProc(pi: ExtensionAPI) {
           // POSIX detached process groups are distinct from pi-proc's detached *mode*.
           if (mode !== 'detached') trackOwnedChild(child, runId);
           children.set(runId, child);
-          let closed = false;
           const checkWrapper = () => {
-            if (closed || child.exitCode !== null || child.signalCode !== null)
-              throw new Error('Pi wrapper exited before start');
+            if (wrapperExited()) throw new Error('Pi wrapper exited before start');
           };
           child.once('close', () => {
             closed = true;
+            clearTimeout(deadlineTimer);
             releaseOwnedChild(child);
             children.delete(runId);
+            const backgroundSignal =
+              mode === 'async' && deadlineCleanup ? origin?.completionObserver.signal : undefined;
             // The child is gone, but reconciliation still needs the ledger across retries.
             ledgerUsers++;
             void (async () => {
               try {
                 if (visibleRuns.delete(runId)) updateStatus();
               } finally {
-                if (started && mode === 'async') {
-                  queueCompletion(await inspectAfterClose(runId), origin);
+                if (started && (mode === 'async' || deadlineCleanup)) {
+                  if (deadlineCleanup) await deadlineCleanup;
+                  const state = await inspectAfterClose(runId, backgroundSignal);
+                  if (mode === 'async') {
+                    if (
+                      !terminal.has(state.status) &&
+                      state.error?.startsWith(deadlineErrorPrefix) &&
+                      backgroundSignal &&
+                      isCurrent(origin) &&
+                      unreportedRuns.has(runId)
+                    ) {
+                      // A wrapper can close while a descendant is still alive. Observe it
+                      // like wait does, but never keep the launcher or session alive for it.
+                      await wait(
+                        [runId],
+                        undefined,
+                        backgroundSignal,
+                        undefined,
+                        ([observed]) => queueCompletion(observed!, origin),
+                        true,
+                      );
+                    } else queueCompletion(state, origin);
+                  }
                 }
               }
             })()
@@ -2038,9 +2214,21 @@ export default function piProc(pi: ExtensionAPI) {
                 ledgerUsers--;
                 closeIdleLedger();
               })
-              .catch((error) =>
-                console.error(`pi-proc: Could not handle completion for ${runId}:`, error),
-              );
+              .catch((error: unknown) => {
+                if (
+                  backgroundSignal?.aborted &&
+                  (error === backgroundSignal.reason ||
+                    (error instanceof Error && error.cause === backgroundSignal.reason))
+                )
+                  return;
+                if (mode === 'async' && deadlineCleanup && !deadlineFailure) {
+                  reportDeadlineError(
+                    runId,
+                    `Could not read the deadline result: ${String(error)}`,
+                    origin,
+                  );
+                } else console.error(`pi-proc: Could not handle completion for ${runId}:`, error);
+              });
           });
           if (mode !== 'sync') child.unref();
           // Arm the pipe before yielding. A failed readiness result must remain observable
@@ -2096,6 +2284,21 @@ export default function piProc(pi: ExtensionAPI) {
           }
           throw error;
         }
+        if (timeoutMs !== undefined) {
+          deadlineTimer = setTimeout(() => {
+            ledgerUsers++;
+            deadlineCleanup = expireRun(runId, timeoutMs, wrapperExited)
+              .catch((error: unknown) => {
+                deadlineFailure = `Could not enforce run timeout: ${String(error)}`;
+                if (mode === 'async') reportDeadlineError(runId, deadlineFailure, origin);
+              })
+              .finally(() => {
+                deadlineWake?.abort(); // Wake sync even if cleanup could not prove group exit.
+                ledgerUsers--;
+                closeIdleLedger();
+              });
+          }, timeoutMs).unref();
+        }
         if (mode === 'async' && isCurrent(origin)) unreportedRuns.add(runId);
         if (mode !== 'sync' && ctx.hasUI && isCurrent(origin)) {
           currentSessionId = launcherSessionId;
@@ -2120,11 +2323,22 @@ export default function piProc(pi: ExtensionAPI) {
               }
             }
           : undefined;
-        const output =
-          mode === 'sync'
-            ? { action: 'run', ...(await wait([runId], undefined, signal, publishRunning)).runs[0] }
-            : { action: 'run', runId, sessionId, status: 'running', mode };
-        return { ...encodeOutput(output), details };
+        if (mode !== 'sync') {
+          return {
+            ...encodeOutput({ action: 'run', runId, sessionId, status: 'running', mode }),
+            details,
+          };
+        }
+        const waitSignal =
+          deadlineWake && signal
+            ? AbortSignal.any([signal, deadlineWake.signal])
+            : (deadlineWake?.signal ?? signal);
+        const { runs } = await wait([runId], undefined, waitSignal, publishRunning);
+        if (deadlineCleanup && !signal?.aborted) {
+          await deadlineCleanup;
+          if (deadlineFailure && !signal?.aborted) throw new Error(deadlineFailure);
+        }
+        return { ...encodeOutput({ action: 'run', ...runs[0] }), details };
       } catch (error) {
         return {
           content: [
