@@ -19,6 +19,14 @@ pi install ./packages/pi-mirc
 
 Seeing a prompt in chat is not proof it reached Pi. If Pi can't verify the attachment, it skips the action and warns in the terminal. The browser gets a notice if reachable. Nothing retries automatically.
 
+## Browser session controls
+
+- **Send** keeps its normal behavior: it starts a turn when idle and steers an active run. While busy, **Steer** sends the composer text after the current turn and **Follow up** waits for the run to finish. If the worker becomes idle first, it starts a turn; an idle attached terminal asks you to use Send. An attached terminal confirms submission, not queue placement.
+- **Session** shows current status and thinking level. Workers also show message, tool call, token, and queue counts. **Clear queues** removes queued messages from the worker without stopping its current turn; it never returns the removed text. `/stop` works as before.
+- Rename the current session without changing its channel. **Compact** uses the current model to summarize the session and requires an idle session. The browser shows completion or failure, not the summary.
+- Enter a known `provider/model-id` to change models. Model and thinking changes apply only to the current session, not Pi defaults. The board withholds those changes if it cannot verify Pi 1.2 or newer in the 1.x series. No model catalogue or attached session name is shown.
+- Attached controls need the current `/mirc` extension and board. Reconnect after updating. If an action times out or disconnects, check Pi before retrying: Pi may already have received it.
+
 ## Run the board directly
 
 With Node.js 20+, run `node /path/to/pi-mirc/server/board.mjs` from the project you want workers to use. `Ctrl+C` stops a foreground board. If `/mirc` started it in the background, stop the server process on the host.

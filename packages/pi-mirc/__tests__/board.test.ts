@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, test, vi } from 'vitest';
 import mirc from '../extensions/mirc/index.ts';
@@ -10,6 +11,10 @@ import { identityHeader } from './board-fetch.cjs';
 import { setup, waitFor } from './harness.mjs';
 
 let harness: Awaited<ReturnType<typeof setup>>;
+
+// The unpacked 1.2 dev module has an unstamped VERSION. The real installed
+// host export is covered by the packed smoke.
+vi.mock('@earendil-works/pi-coding-agent', () => ({ VERSION: '1.2.0' }));
 
 afterEach(async () => {
   vi.unstubAllEnvs();
@@ -20,10 +25,30 @@ afterEach(async () => {
 const fixture = fileURLToPath(new URL('./rpc-fixture.mjs', import.meta.url));
 const messages = (channel: string) => harness.request(`/api/messages?channel=${channel}`);
 async function state(name: string) {
-  const list = (await harness.request('/api/channels')) as { name: string; status: string }[];
+  const list = (await harness.request('/api/channels')) as {
+    name: string;
+    status: string;
+    controlView: string | null;
+  }[];
   return list.find((c) => c.name === name);
 }
 const send = (channel: string, text: string) => harness.request('/api/send', { channel, text });
+
+async function control(
+  channel: string,
+  action: string,
+  args: Record<string, unknown> = {},
+  signal = AbortSignal.timeout(7000),
+) {
+  const view = (await state(channel))?.controlView;
+  const res = await harness.fetchBoard(`${harness.url}/api/control`, {
+    method: 'POST',
+    body: JSON.stringify({ channel, view, action, ...args }),
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+  });
+  return res.json() as Promise<{ ok: boolean; error?: string }>;
+}
 
 function extension() {
   for (const [key, value] of Object.entries(harness.env)) vi.stubEnv(key, value);
@@ -33,19 +58,51 @@ function extension() {
   const on = vi.fn();
   const sendUserMessage = vi.fn();
   const abort = vi.fn();
-  mirc({ registerCommand, on, sendUserMessage } as unknown as ExtensionAPI);
+  const isIdle = vi.fn(() => true);
+  const getThinkingLevel = vi.fn(() => 'off');
+  const setThinkingLevel = vi.fn();
+  const setSessionName = vi.fn();
+  const find = vi.fn();
+  const setModel = vi.fn();
+  const compact = vi.fn<ExtensionCommandContext['compact']>();
+  mirc({
+    registerCommand,
+    on,
+    sendUserMessage,
+    setSessionName,
+    setThinkingLevel,
+    getThinkingLevel,
+    setModel,
+  } as unknown as ExtensionAPI);
   expect(registerCommand.mock.calls.map(([name]) => name)).toEqual(['mirc']);
   const handler = registerCommand.mock.calls[0]![1].handler;
   const ui = { notify: vi.fn(), setStatus: vi.fn() };
   const ctx = {
     cwd: harness.cwd,
+    mode: 'tui',
     ui,
-    isIdle: () => true,
+    isIdle,
     abort,
+    compact,
+    modelRegistry: { find },
+    hasPendingMessages: () => false,
   } as unknown as ExtensionCommandContext;
   const emit = (event: string, payload?: unknown) =>
     on.mock.calls.find(([name]) => name === event)![1](payload, ctx);
-  return { command: (args: string) => handler(args, ctx), ui, emit, sendUserMessage, abort };
+  return {
+    command: (args: string) => handler(args, ctx),
+    ui,
+    emit,
+    sendUserMessage,
+    abort,
+    isIdle,
+    compact,
+    find,
+    setModel,
+    setSessionName,
+    setThinkingLevel,
+    getThinkingLevel,
+  };
 }
 
 function wrapFirstPiStream(
@@ -934,6 +991,473 @@ test('/kill reaps a starting worker that ignores SIGTERM', async () => {
       await waitFor(() => !alive(pid), 'stubborn worker cleanup', 2000);
     }
   }
+});
+
+async function startControlWorker(version?: string) {
+  const exe = path.join(harness.root, 'worker');
+  const gate = path.join(harness.root, 'gate');
+  const wire = path.join(harness.root, 'wire');
+  await fs.writeFile(exe, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, {
+    mode: 0o755,
+  });
+  await fs.writeFile(gate, 'ready');
+  await harness.startBoard({
+    PI_BOARD_PI: exe,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_WIRE: wire,
+    TEST_RPC_VERSION: version,
+  });
+  const start = async (name: string) => {
+    await send('lobby', `/new ${name}`);
+    await waitFor(async () => (await state(name))?.controlView, `${name} ready`);
+  };
+  const commands = async () =>
+    (await fs.readFile(wire, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  return { start, commands, releaseReply: () => fs.writeFile(`${gate}.reply`, '') };
+}
+
+async function chatEchoes(channel: string, text: string) {
+  const log = (await messages(channel)) as { kind: string; author: string; text: string }[];
+  return log.filter(
+    (entry) => entry.kind === 'chat' && entry.author === 'rob' && entry.text === text,
+  );
+}
+
+test('worker controls route prompt modes, project counts, and never echo raw model, history or provider data', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.start('work');
+  try {
+    expect(await control('work', 'steer', { text: 'idle prompt' })).toEqual({
+      ok: true,
+      disposition: 'started',
+    });
+    await send('work', 'hold run');
+    await waitFor(async () => (await state('work'))?.status === 'thinking...', 'fixture busy');
+    await send('work', 'normal still steers');
+    expect(
+      await control('work', 'steer', { text: 'explicit steer', streamingBehavior: 'followUp' }),
+    ).toEqual({ ok: true, disposition: 'queued' });
+    expect(await control('work', 'followUp', { text: 'explicit follow-up' })).toEqual({
+      ok: true,
+      disposition: 'queued',
+    });
+    expect(await control('work', 'status')).toEqual({
+      ok: true,
+      busy: true,
+      compacting: false,
+      pending: 3,
+      messages: 9,
+      toolCalls: 3,
+      tokens: 42,
+      level: 'off',
+      levels: ['off', 'high'],
+    });
+    expect(await control('work', 'compact')).toEqual({ ok: false, error: 'busy' });
+    expect(await control('work', 'clearQueue')).toEqual({ ok: true, steering: 2, followUp: 1 });
+    await send('work', '/stop');
+    await waitFor(async () => (await state('work'))?.status === 'idle', 'abort settles');
+    expect(await control('work', 'rename', { name: '  New name  ' })).toEqual({ ok: true });
+    expect(await control('work', 'thinking', { level: 'max' })).toEqual({
+      ok: true,
+      level: 'high',
+    });
+    expect(await control('work', 'model', { provider: 'known', modelId: 'owner/model' })).toEqual({
+      ok: true,
+    });
+    expect(await control('work', 'model', { provider: 'known', modelId: 'refused' })).toEqual({
+      ok: false,
+      error: 'failed',
+    });
+    expect(await control('work', 'compact', { customInstructions: 'should not be sent' })).toEqual({
+      ok: true,
+    });
+    for (const action of [
+      'get_messages',
+      'get_available_models',
+      'bash',
+      'switch_session',
+      'set_auto_retry',
+    ]) {
+      expect(await control('work', action)).toEqual({ ok: false, error: 'invalid' });
+    }
+    for (const text of ['/private-command', '!shell', 'inline !{command}']) {
+      expect(await control('work', 'followUp', { text })).toEqual({ ok: false, error: 'invalid' });
+      await send('lobby', `/new unsafe ${text}`);
+    }
+    expect(await state('unsafe')).toBeUndefined();
+    expect(JSON.stringify(await messages('work'))).not.toMatch(
+      /private (?:provider|prior|compaction|wrong)|hidden\.invalid|New name/,
+    );
+    const wire = await worker.commands();
+    expect(
+      wire
+        .filter((command) => command.type === 'prompt')
+        .map(({ message, streamingBehavior }) => [message, streamingBehavior]),
+    ).toEqual([
+      ['idle prompt', 'steer'],
+      ['hold run', 'steer'],
+      ['normal still steers', 'steer'],
+      ['explicit steer', 'steer'],
+      ['explicit follow-up', 'followUp'],
+    ]);
+    expect(wire).toContainEqual({ type: 'compact', id: expect.stringMatching(/^mirc-control-/) });
+    expect(wire).toContainEqual({
+      type: 'set_session_name',
+      name: 'New name',
+      id: expect.stringMatching(/^mirc-control-/),
+    });
+    expect(wire.map(({ id }) => id).filter((id) => id?.startsWith('mirc-control-'))).toHaveLength(
+      new Set(wire.map(({ id }) => id).filter((id) => id?.startsWith('mirc-control-'))).size,
+    );
+  } finally {
+    await send('work', '/kill');
+  }
+});
+
+test('browser close leaves a dispatched worker follow-up pending and echoes it once on acceptance', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.start('one');
+  await worker.start('two');
+  try {
+    const text = 'held follow-up';
+    await send('one', 'hold run');
+    const browser = new AbortController();
+    const pending = control('one', 'followUp', { text }, browser.signal).catch((err) => err);
+    await waitFor(
+      async () => (await worker.commands()).some((c) => c.message === text),
+      'follow-up dispatched',
+    );
+    browser.abort();
+    expect(await pending).toMatchObject({ name: 'AbortError' });
+    expect(await control('two', 'status')).toMatchObject({ ok: true });
+    expect(await control('one', 'status')).toEqual({ ok: false, error: 'pending' });
+    expect(await chatEchoes('one', text)).toHaveLength(0);
+    await worker.releaseReply();
+    await waitFor(async () => (await chatEchoes('one', text)).length, 'accepted follow-up echo');
+    expect(await control('one', 'status')).toMatchObject({ ok: true, pending: 1 });
+    expect(await chatEchoes('one', text)).toHaveLength(1);
+    expect(await chatEchoes('two', text)).toHaveLength(0);
+    expect((await worker.commands()).filter((c) => c.message === text)).toHaveLength(1);
+  } finally {
+    await send('one', '/kill');
+    await send('two', '/kill');
+  }
+});
+
+test('settings mutations are withheld on older workers; a real deadline releases the lock without echoing a late reply', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.1.0');
+  await worker.start('one');
+  await worker.start('two');
+  try {
+    const view = (await state('one'))!.controlView;
+    expect(await control('lobby', 'status')).toEqual({ ok: false, error: 'channel' });
+    expect(await control('two', 'status', { view })).toEqual({ ok: false, error: 'disconnected' });
+    expect(await control('one', 'thinking', { level: 'high' })).toEqual({
+      ok: false,
+      error: 'unsupported',
+    });
+    expect(await control('one', 'model', { provider: 'known', modelId: 'model' })).toEqual({
+      ok: false,
+      error: 'unsupported',
+    });
+    const text = 'held follow-up';
+    await send('one', 'hold run');
+    expect(await control('one', 'followUp', { text })).toEqual({ ok: false, error: 'timeout' });
+    await worker.releaseReply();
+    expect(await control('one', 'status')).toMatchObject({ ok: true, pending: 1 });
+    expect(await chatEchoes('one', text)).toHaveLength(0);
+    expect((await worker.commands()).map((c) => c.type)).not.toContain('set_model');
+    expect((await worker.commands()).map((c) => c.type)).not.toContain('set_thinking_level');
+    await send('one', '/kill');
+    await worker.start('one');
+    expect(await control('one', 'status', { view })).toEqual({ ok: false, error: 'disconnected' });
+  } finally {
+    await send('one', '/kill');
+    await send('two', '/kill');
+  }
+}, 10000);
+
+test('attached controls recheck the selected stream and use the extension API, with no attached stats or session names', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = extension();
+  const guardedFetch = harness.fetchBoard;
+  let failHead = false;
+  const fetch = vi.spyOn(harness, 'fetchBoard').mockImplementation(async (...args) => {
+    if (failHead && args[1]?.method === 'HEAD' && new URL(args[0]).searchParams.has('controlId'))
+      throw new Error('HEAD unavailable');
+    return guardedFetch(...args);
+  });
+  vi.stubGlobal('fetch', fetch);
+  try {
+    await terminal.command('desk');
+    expect(await control('desk', 'status')).toEqual({ ok: true, busy: false, level: 'off' });
+    expect(await control('desk', 'clearQueue')).toEqual({ ok: false, error: 'mode' });
+    expect(await control('desk', 'steer', { text: 'idle' })).toEqual({ ok: false, error: 'idle' });
+    expect(terminal.sendUserMessage).not.toHaveBeenCalled();
+    terminal.isIdle.mockReturnValue(false);
+    for (const action of ['steer', 'followUp']) {
+      expect(await control('desk', action, { text: 'queued via API' })).toEqual({
+        ok: true,
+        disposition: 'submitted',
+      });
+      expect(terminal.sendUserMessage).toHaveBeenLastCalledWith('queued via API', {
+        deliverAs: action,
+        expandPromptTemplates: false,
+      });
+    }
+    expect(await control('desk', 'compact')).toEqual({ ok: false, error: 'busy' });
+    expect(terminal.compact).not.toHaveBeenCalled();
+    terminal.isIdle.mockReturnValue(true);
+    terminal.getThinkingLevel.mockReturnValue('high');
+    expect(await control('desk', 'thinking', { level: 'max' })).toEqual({
+      ok: true,
+      level: 'high',
+    });
+    expect(terminal.setThinkingLevel).toHaveBeenCalledWith('max');
+    failHead = true;
+    expect(await control('desk', 'rename', { name: 'not written' })).toEqual({
+      ok: false,
+      error: 'unverified',
+    });
+    expect(terminal.setSessionName).not.toHaveBeenCalled();
+    failHead = false;
+    expect(await control('desk', 'rename', { name: 'New name' })).toEqual({ ok: true });
+    expect(terminal.setSessionName).toHaveBeenCalledWith('New name');
+    const model = { provider: 'known', id: 'model', baseUrl: 'https://hidden.invalid' };
+    terminal.find.mockReturnValue(model);
+    terminal.setModel.mockResolvedValue(true);
+    expect(await control('desk', 'model', { provider: 'known', modelId: 'model' })).toEqual({
+      ok: true,
+    });
+    expect(terminal.find).toHaveBeenCalledExactlyOnceWith('known', 'model');
+    expect(terminal.setModel).toHaveBeenCalledExactlyOnceWith(model);
+    const compact = control('desk', 'compact', { customInstructions: 'never sent' });
+    const options = await waitFor(
+      () => terminal.compact.mock.calls[0]?.[0],
+      'compaction requested',
+    );
+    expect(options.customInstructions).toBeUndefined();
+    const blocked = 'browser send during compaction';
+    await send('desk', blocked);
+    await send('desk', '/stop');
+    await waitFor(() => terminal.abort.mock.calls.length, 'stop is not blocked by compaction');
+    expect(terminal.sendUserMessage.mock.calls.some(([text]) => text === blocked)).toBe(false);
+    expect(await chatEchoes('desk', blocked)).toHaveLength(0);
+    options.onError(new Error('private provider error'));
+    expect(await compact).toEqual({ ok: false, error: 'failed' });
+    const success = control('desk', 'compact');
+    const finished = await waitFor(
+      () => terminal.compact.mock.calls[1]?.[0],
+      'second compaction requested',
+    );
+    finished.onComplete({ summary: 'private summary', firstKeptEntryId: 'entry', tokensBefore: 5 });
+    expect(await success).toEqual({ ok: true });
+    expect(JSON.stringify(await messages('desk'))).not.toMatch(/New name|private|hidden\.invalid/);
+  } finally {
+    await terminal.command('detach');
+  }
+  expect(await control('desk', 'status')).toEqual({ ok: false, error: 'offline' });
+});
+
+test('attach controls require capability and accept replies only from the selected owner and expected action', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  async function attach(channel: string, controls?: number) {
+    const owner = (await harness.request('/api/attach', { channel, controls })) as {
+      channel: string;
+      attachmentId: string;
+    };
+    const stream = await harness.fetchBoard(
+      `${harness.url}/api/events?${new URLSearchParams(owner)}`,
+    );
+    const reader = stream.body!.getReader();
+    return { owner, reader };
+  }
+  const legacy = await attach('legacy');
+  const terminal = await attach('desk', 1);
+  try {
+    expect(await control('legacy', 'rename', { name: 'not allowed' })).toEqual({
+      ok: false,
+      error: 'legacy',
+    });
+    async function nextId() {
+      let frames = '';
+      while (!/event: session-control\ndata:.*\n\n/.test(frames)) {
+        const part = await terminal.reader.read();
+        expect(part.done).toBe(false);
+        frames += new TextDecoder().decode(part.value);
+      }
+      const { id } = JSON.parse(frames.match(/event: session-control\ndata: (.*)\n/)![1]!);
+      expect(id).toMatch(/^mirc-control-/);
+      return id;
+    }
+    const request = control('desk', 'status');
+    const id = await nextId();
+    const answer = (owner: object, action: string, result: object, replyId = id) =>
+      harness.fetchBoard(`${harness.url}/api/control-result`, {
+        method: 'POST',
+        body: JSON.stringify({ ...owner, id: replyId, action, result }),
+      });
+    const result = {
+      ok: true,
+      busy: false,
+      level: 'off',
+      name: 'private',
+      model: { secret: true },
+    };
+    const wrongOwner = await answer({ ...legacy.owner, channel: 'desk' }, 'status', result);
+    expect(wrongOwner.status).toBe(409);
+    await wrongOwner.body?.cancel();
+    const wrongAction = await answer(terminal.owner, 'compact', result);
+    expect(wrongAction.status).toBe(409);
+    await wrongAction.body?.cancel();
+    const badShape = await answer(terminal.owner, 'status', { ...result, level: 'private' });
+    expect(badShape.status).toBe(409);
+    await badShape.body?.cancel();
+    const valid = await answer(terminal.owner, 'status', result);
+    expect(valid.status).toBe(200);
+    await valid.body?.cancel();
+    expect(await request).toEqual({ ok: true, busy: false, level: 'off' });
+    const duplicate = await answer(terminal.owner, 'status', result);
+    expect(duplicate.status).toBe(409);
+    await duplicate.body?.cancel();
+    expect(JSON.stringify(await messages('desk'))).not.toContain('private');
+
+    const text = 'terminal follow-up';
+    const browser = new AbortController();
+    const submitted = control('desk', 'followUp', { text }, browser.signal).catch((err) => err);
+    const promptId = await nextId();
+    browser.abort();
+    expect(await submitted).toMatchObject({ name: 'AbortError' });
+    const selected = await harness.fetchBoard(
+      `${harness.url}/api/events?${new URLSearchParams({ ...terminal.owner, controlId: promptId })}`,
+      { method: 'HEAD' },
+    );
+    expect(selected.status).toBe(200);
+    expect(await control('desk', 'status')).toEqual({ ok: false, error: 'pending' });
+    const accepted = await answer(
+      terminal.owner,
+      'followUp',
+      { ok: true, disposition: 'submitted' },
+      promptId,
+    );
+    expect(accepted.status).toBe(200);
+    await accepted.body?.cancel();
+    expect(await chatEchoes('desk', text)).toHaveLength(1);
+    expect(await chatEchoes('legacy', text)).toHaveLength(0);
+
+    const leaving = control('desk', 'status');
+    const oldId = await nextId();
+    await harness.request('/api/detach', terminal.owner);
+    expect(await leaving).toEqual({ ok: false, error: 'disconnected' });
+    const replacement = await attach('desk', 1);
+    try {
+      const late = await answer(replacement.owner, 'status', result, oldId);
+      expect(late.status).toBe(409);
+      await late.body?.cancel();
+    } finally {
+      await replacement.reader.cancel();
+    }
+  } finally {
+    await terminal.reader.cancel();
+    await legacy.reader.cancel();
+  }
+});
+
+test('browser controls discard a delayed result after switching or reopening the same channel name', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const html = await (await harness.fetchBoard(`${harness.url}/`)).text();
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)![1]!;
+  function element() {
+    return {
+      value: '',
+      textContent: '',
+      hidden: true,
+      setAttribute: vi.fn(),
+      replaceChildren: vi.fn(),
+      classList: { add: vi.fn(), remove: vi.fn() },
+      focus: vi.fn(),
+    };
+  }
+  const elements = new Map<string, ReturnType<typeof element>>();
+  function node(id: string) {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id)!;
+  }
+  const listeners = new Map<string, (event: { data: string }) => void>();
+  const lobby = { name: 'lobby', type: 'lobby' };
+  const work = {
+    name: 'work',
+    type: 'rpc',
+    controlView: 'first generation',
+    controls: true,
+    busy: true,
+  };
+  const desk = {
+    name: 'desk',
+    type: 'attached',
+    controlView: 'attached generation',
+    controls: true,
+  };
+  let complete!: (response: Response) => void;
+  let requestInit: RequestInit | undefined;
+  const browser = {
+    AbortController,
+    document: { body: node('body'), getElementById: node, querySelectorAll: () => [] },
+    localStorage: { getItem: () => null, setItem: vi.fn() },
+    Option: class {},
+    EventSource: class {
+      addEventListener = listeners.set.bind(listeners);
+    },
+    setInterval: () => 1,
+    clearInterval: vi.fn(),
+    fetch: async (route: string, init?: RequestInit) => {
+      if (route === '/api/channels') return Response.json([lobby, work, desk]);
+      if (route === '/api/control') {
+        requestInit = init;
+        return new Promise<Response>((resolve) => {
+          complete = resolve;
+        });
+      }
+      return Response.json([]);
+    },
+  };
+  await runInNewContext(script, browser);
+  const channels = (data: unknown) => listeners.get('channels')!({ data: JSON.stringify(data) });
+  channels([lobby, work, desk]);
+  await runInNewContext("switchChannel('work')", browser);
+  expect(node('delivery').hidden).toBe(false);
+  node('input').value = 'draft to steer';
+  const steer = runInNewContext("runControl('steer')", browser);
+  expect(JSON.parse(requestInit!.body as string)).toEqual({
+    channel: 'work',
+    view: 'first generation',
+    action: 'steer',
+    text: 'draft to steer',
+  });
+  await runInNewContext("switchChannel('desk')", browser);
+  expect(requestInit!.signal!.aborted).toBe(true);
+  expect(node('clearQueue').hidden).toBe(true);
+  complete(Response.json({ ok: true, disposition: 'queued' }));
+  await steer;
+  expect(node('controlResult').textContent).toBe('');
+  expect(node('input').value).toBe('draft to steer');
+  await runInNewContext("switchChannel('work')", browser);
+  const status = runInNewContext("runControl('status')", browser);
+  channels([lobby, desk]);
+  channels([lobby, { ...work, controlView: 'replacement generation' }, desk]);
+  expect(requestInit!.signal!.aborted).toBe(true);
+  complete(Response.json({ ok: true, level: 'high', pending: 999 }));
+  await status;
+  expect(node('controlResult').textContent).toBe('');
 });
 
 test('default header and all skins ship with the original LAN plus loopback listener requests', async () => {
