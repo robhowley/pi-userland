@@ -2,6 +2,7 @@ import { setImmediate } from 'node:timers/promises';
 import { stripVTControlCharacters } from 'node:util';
 import type { ExtensionAPI, Theme } from '@earendil-works/pi-coding-agent';
 import {
+  isKeyRepeat,
   matchesKey,
   rgbColor,
   type Terminal,
@@ -9,6 +10,7 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
 } from '@earendil-works/pi-tui';
+import type { StopOutcome } from './index.js';
 import type { RunTree } from './run-tree.js';
 
 const statuses = {
@@ -171,9 +173,11 @@ export function registerRunsCommand(
   pi: ExtensionAPI,
   readTree: (launcherSessionId: string) => Promise<RunTree>,
   runLinks: (runId: string) => string,
+  stopRun: (runId: string) => Promise<{ outcome: StopOutcome; error?: string }>,
 ) {
   let closePanel: (() => void) | undefined;
   let reading: Promise<RunTree> | undefined;
+  let stopState: 'ready' | 'stopping' | 'needs-navigation' = 'ready';
   pi.on('session_shutdown', () => closePanel?.());
 
   pi.registerCommand('proc', {
@@ -209,6 +213,54 @@ export function registerRunsCommand(
             let offset = 0;
             let pageSize = 1;
             let lastOffset = 0;
+            let firstVisibleRun = 0;
+            // Undefined allows the first load to select a row. -1 means navigation must rearm it.
+            let selectedIndex: number | undefined;
+            let visibleStop: { runId: string; rows: number; columns: number } | undefined;
+            let hasRunning = false;
+            let stopStatus:
+              | { text: string; color: 'muted' | 'success' | 'warning' | 'error' }
+              | undefined;
+            const stopSelected = async (runId: string) => {
+              stopState = 'stopping';
+              const id = runId.slice(0, idWidth);
+              stopStatus = { text: `Stopping ${id}…`, color: 'muted' };
+              tui.requestRender();
+              try {
+                const { outcome, error } = await stopRun(runId);
+                const label = {
+                  stopped: 'Stopped',
+                  already_exited: 'Already exited',
+                  refused: 'Stop refused',
+                  failed: 'Stop failed',
+                }[outcome];
+                stopStatus = {
+                  text: `${label}: ${id}${error ? ` · ${singleLine(error)}` : ''}`,
+                  color:
+                    outcome === 'refused' ? 'warning' : outcome === 'failed' ? 'error' : 'success',
+                };
+              } catch (error) {
+                stopStatus = {
+                  text: `Stop failed: ${id} · ${singleLine(error instanceof Error ? error.message : String(error))}`,
+                  color: 'error',
+                };
+              } finally {
+                // Plain terminal repeats look like new presses, even after reopening.
+                stopState = 'needs-navigation';
+                if (closed || tui.terminal.rows <= 3) {
+                  ctx.ui.notify(
+                    stopStatus.text,
+                    stopStatus.color === 'success'
+                      ? 'info'
+                      : stopStatus.color === 'warning'
+                        ? 'warning'
+                        : 'error',
+                  );
+                } else {
+                  tui.requestRender();
+                }
+              }
+            };
             const close = () => {
               if (closed) return;
               dispose();
@@ -230,6 +282,8 @@ export function registerRunsCommand(
               } catch (error) {
                 if (!closed) {
                   tree = undefined;
+                  selectedIndex = -1;
+                  hasRunning = false;
                   summary = '';
                   preferredWidth = baseOverlayWidth;
                   readError = `Cannot read ledger: ${singleLine(error instanceof Error ? error.message : String(error))}`;
@@ -295,7 +349,15 @@ export function registerRunsCommand(
                 .filter(([, count]) => count > 0)
                 .map(([status, count]) => `${count} ${status}`)
                 .join(' · ');
-              tree = shownRows ? { rows: shownRows, partial: snapshot.partial } : snapshot;
+              const rows = shownRows ?? snapshot.rows;
+              const selectedId = tree?.rows[selectedIndex ?? -1]?.runId;
+              if (selectedId !== undefined) {
+                selectedIndex = rows.findIndex((row) => row.runId === selectedId);
+              } else if (!rows.length) {
+                selectedIndex = -1;
+              }
+              tree = shownRows ? { rows, partial: snapshot.partial } : snapshot;
+              hasRunning = counts.running > 0;
               readError = undefined;
               tui.requestRender();
               schedule(1000);
@@ -311,16 +373,44 @@ export function registerRunsCommand(
                   close();
                   return;
                 }
-                let step: number;
-                if (matchesKey(data, 'down')) step = 1;
-                else if (matchesKey(data, 'up')) step = -1;
-                else if (matchesKey(data, 'pageDown')) step = pageSize;
-                else if (matchesKey(data, 'pageUp')) step = -pageSize;
-                else return;
-                offset = Math.min(lastOffset, Math.max(0, offset + step));
+                const rows = tree?.rows ?? [];
+                if (matchesKey(data, 'k')) {
+                  if (isKeyRepeat(data)) return;
+                  if (!tree) selectedIndex ??= -1;
+                  const row = rows[selectedIndex ?? -1];
+                  if (
+                    stopState === 'ready' &&
+                    row?.status === 'running' &&
+                    row.runId === visibleStop?.runId &&
+                    visibleStop.rows === tui.terminal.rows &&
+                    visibleStop.columns === tui.terminal.columns
+                  ) {
+                    void stopSelected(row.runId);
+                  }
+                  return;
+                }
+                const page = matchesKey(data, 'pageDown') ? 1 : matchesKey(data, 'pageUp') ? -1 : 0;
+                const step = page
+                  ? page * pageSize
+                  : matchesKey(data, 'down')
+                    ? 1
+                    : matchesKey(data, 'up')
+                      ? -1
+                      : 0;
+                if (!step) return;
+                if (rows.length) {
+                  const index = selectedIndex ?? -1;
+                  selectedIndex = Math.min(
+                    rows.length - 1,
+                    index < 0 ? firstVisibleRun : Math.max(0, index + step),
+                  );
+                  if (stopState === 'needs-navigation' && !isKeyRepeat(data)) stopState = 'ready';
+                }
+                if (page || !rows.length) offset = Math.min(lastOffset, Math.max(0, offset + step));
                 tui.requestRender();
               },
               render(width: number) {
+                visibleStop = undefined;
                 if (width <= 0) return [];
                 const { roomForFrame, inset, cols, cardInset, cardCols } = panelInsets(width);
                 const rows = tree?.rows ?? [];
@@ -366,10 +456,13 @@ export function registerRunsCommand(
                 const terminalRows = tui.terminal.rows;
                 const height = Math.max(1, terminalRows - 2);
                 const showFooter = height > 1 && cols >= 3;
-                const bodySpace = height - Number(showFooter) - 1 - cardHeader.length;
+                const extraStopLine = showFooter && stopStatus && height > 2 ? 1 : 0;
+                const bodySpace =
+                  height - Number(showFooter) - extraStopLine - 1 - cardHeader.length;
                 // Drop spacing, then the frame, before taking rows from a small viewport.
                 const framed = roomForFrame && bodySpace - 2 >= Math.min(bodyLength, 3);
-                const columns = runColumns(cardCols, widths);
+                // Use the inset for the arrow, or reserve one column when there is no inset.
+                const columns = runColumns(cardCols - Number(!cardInset && cardCols > 1), widths);
                 const runSpace = bodySpace - (framed ? 2 : 0);
                 // Keep headings only if there's room for all runs or at least six underneath.
                 const showHeadings =
@@ -384,7 +477,7 @@ export function registerRunsCommand(
                     center('Run ID', columns.id),
                     durationHeading,
                   );
-                  cardHeader.push(theme.fg('dim', headings));
+                  cardHeader.push(theme.fg('dim', (cardInset ? '' : ' ') + headings));
                 }
                 const listSpace = runSpace - Number(showHeadings);
                 const listPadding =
@@ -396,17 +489,18 @@ export function registerRunsCommand(
                 const viewport =
                   height -
                   Number(showFooter) -
+                  extraStopLine -
                   (framed ? 2 : 0) -
                   Number(cardPadding) -
                   Number(bottomGap);
                 const edge = framed ? theme.fg('border', '│') : roomForFrame ? ' ' : '';
                 const line = (content: string) => edge + inset + pad(content, cols) + inset + edge;
                 const bg = theme.appearance === 'light' ? lightInlay : darkInlay;
-                const card = (content: string) =>
-                  line(theme.style(cardInset + pad(content, cardCols) + cardInset, { bg }));
+                const card = (content: string, left = cardInset) =>
+                  line(theme.style(left + pad(content, cardCols) + cardInset, { bg }));
                 const header = [
                   line(theme.style(fit(title, cols), { fg: 'accent', bold: true })),
-                  ...cardHeader.map(card),
+                  ...cardHeader.map((content) => card(content)),
                 ];
                 // Cap growth at 60% including the chrome, without shrinking the normal viewport.
                 const chromeHeight = height - viewport + header.length;
@@ -421,11 +515,27 @@ export function registerRunsCommand(
                 // When the header scrolls too, count it separately from the run limit.
                 const capRuns = rows.length > runLimit;
                 lastOffset = Math.max(0, total - space, capRuns ? total - runLimit : 0);
+                // If only the header fits initially, leave it readable until navigation.
+                if (selectedIndex === undefined && rows.length)
+                  selectedIndex = header.length < space ? 0 : -1;
+                if (selectedIndex !== undefined && selectedIndex >= 0) {
+                  const position = header.length + selectedIndex;
+                  offset = Math.max(
+                    Math.min(offset, position),
+                    position - space + 1,
+                    selectedIndex >= runLimit ? position - runLimit + 1 : 0,
+                  );
+                }
                 offset = Math.min(offset, lastOffset);
-                pageSize = capRuns
-                  ? Math.min(space, Math.max(0, header.length - offset) + runLimit)
-                  : space;
-                const pageEnd = Math.min(total, offset + pageSize);
+                pageSize = Math.min(space, runLimit);
+                const pageEnd = Math.min(
+                  total,
+                  offset +
+                    (capRuns
+                      ? Math.min(space, Math.max(0, header.length - offset) + runLimit)
+                      : space),
+                );
+                firstVisibleRun = Math.max(0, offset - header.length);
                 let showTrackingLegend = false;
                 for (let i = offset; i < pageEnd; i++) {
                   const index = i - header.length;
@@ -433,7 +543,30 @@ export function registerRunsCommand(
                   if (index < 0) lines.push(header[i]!);
                   else if (row) {
                     if (row.trackingUnconfirmed) showTrackingLegend = true;
-                    lines.push(card(renderRun(row, theme, columns, runLinks, showResumed)));
+                    const selected = index === selectedIndex;
+                    const arrow = selected ? theme.fg('accent', '▸') : ' ';
+                    const content = columns.width
+                      ? renderRun(row, theme, columns, runLinks, showResumed)
+                      : '';
+                    lines.push(
+                      card(
+                        cardInset
+                          ? content
+                          : cardCols > 1
+                            ? arrow + content
+                            : selected
+                              ? arrow
+                              : content,
+                        cardInset ? arrow + cardInset.slice(1) : '',
+                      ),
+                    );
+                    // Do not target a row that hasn't been painted with its arrow and ID.
+                    if (selected && row.status === 'running' && columns.id === idWidth)
+                      visibleStop = {
+                        runId: row.runId,
+                        rows: terminalRows,
+                        columns: tui.terminal.columns,
+                      };
                   } else
                     lines.push(
                       card(
@@ -449,14 +582,27 @@ export function registerRunsCommand(
                 if (cardPadding) lines.push(card(''));
                 if (bottomGap) lines.push(line(''));
                 if (showFooter) {
-                  const hints = lastOffset
-                    ? ['Esc close · ↑↓ scroll · PgUp/PgDn', 'Esc · ↑↓ · PgUp/PgDn', 'Esc · ↑↓']
-                    : ['Esc close'];
-                  const firstRun = Math.max(0, offset - header.length);
+                  const canStop = hasRunning && columns.id === idWidth;
+                  const stopHint = canStop && stopState === 'ready' ? ' · k stop' : '';
+                  const needsNavigation = canStop && stopState === 'needs-navigation';
+                  const selectHint = needsNavigation ? '↑↓ before k' : '↑↓ select';
+                  const shortSelectHint = needsNavigation ? selectHint : '↑↓';
+                  const pageHint = lastOffset ? ' · PgUp/PgDn' : '';
+                  const hints = rows.length
+                    ? [
+                        `Esc close · ${selectHint}${pageHint}${stopHint}`,
+                        `Esc · ${shortSelectHint}${pageHint}${stopHint}`,
+                        `Esc · ${shortSelectHint}${stopHint}`,
+                        ...(stopHint ? ['Esc · k stop'] : []),
+                        'Esc · ↑↓',
+                      ]
+                    : lastOffset
+                      ? ['Esc close · ↑↓ scroll · PgUp/PgDn', 'Esc · ↑↓ · PgUp/PgDn', 'Esc · ↑↓']
+                      : ['Esc close'];
                   const afterLastRun = Math.min(rows.length, pageEnd - header.length);
                   const range =
-                    lastOffset && firstRun < afterLastRun
-                      ? `${firstRun + 1}–${afterLastRun} of ${rows.length}`
+                    lastOffset && firstVisibleRun < afterLastRun
+                      ? `${firstVisibleRun + 1}–${afterLastRun} of ${rows.length}`
                       : '';
                   const legend = showTrackingLegend
                     ? ['! Child tracking unconfirmed', '! Tracking unconfirmed', '! Tracking'].find(
@@ -471,14 +617,17 @@ export function registerRunsCommand(
                   const footer = helpWithRange
                     ? pad(helpWithRange, helpSpace) + range
                     : (hints.find((hint) => visibleWidth(hint) <= footerSpace) ?? 'Esc');
-                  lines.push(
-                    line(
-                      legend
-                        ? theme.fg('dim', pad(footer, cols - visibleWidth(legend))) +
-                            theme.fg('warning', legend)
-                        : theme.fg('dim', footer),
-                    ),
-                  );
+                  if (stopStatus)
+                    lines.push(line(theme.fg(stopStatus.color, fit(stopStatus.text, cols))));
+                  if (!stopStatus || extraStopLine)
+                    lines.push(
+                      line(
+                        legend
+                          ? theme.fg('dim', pad(footer, cols - visibleWidth(legend))) +
+                              theme.fg('warning', legend)
+                          : theme.fg('dim', footer),
+                      ),
+                    );
                 }
                 if (!framed) return lines;
                 const rule = '─'.repeat(width - 2);

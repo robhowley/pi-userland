@@ -42,7 +42,7 @@ import {
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
 import { deadlineErrorPrefix, RunLedger, type RunRecord, type State } from './ledger.ts';
-import { projectRunTree, trackingReadyFile, type RunTree } from './run-tree.ts';
+import { projectRunTree, readExit, trackingReadyFile, type RunTree } from './run-tree.ts';
 import { registerRunsCommand } from './runs-panel.ts';
 
 const managedRunEnv = 'PI_PROC_MANAGED_RUN';
@@ -358,7 +358,7 @@ function groupAlive(pid?: number): boolean {
 }
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-type StopOutcome = 'stopped' | 'already_exited' | 'refused' | 'failed';
+export type StopOutcome = 'stopped' | 'already_exited' | 'refused' | 'failed';
 type RunExpiry = { reason: string; stillRunning: () => boolean };
 
 async function claimDeadline(initial: RunRecord, { reason, stillRunning }: RunExpiry) {
@@ -447,7 +447,41 @@ function stopGroup(initial: RunRecord, expiry?: RunExpiry) {
   return stopping;
 }
 
-async function stopRun(initial: RunRecord) {
+async function stopRun(initial: RunRecord, runningOnly?: true) {
+  if (runningOnly) {
+    const { runId, revision } = initial;
+    let exitCode: number | undefined;
+    // A normal exit marker makes a run ineligible before the ledger records the finish.
+    if (initial.status === 'running') {
+      try {
+        exitCode = await readExit(join(runsDir, runId));
+      } catch (error) {
+        return {
+          runId,
+          status: initial.status,
+          outcome: 'refused' as const,
+          error: `Cannot read exit marker: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+      // Completion or a deadline could have been recorded during the marker read.
+      initial = requireRun(runId);
+    }
+    const { status } = initial;
+    if (
+      terminal.has(status) ||
+      (exitCode !== undefined && !initial.error?.startsWith(deadlineErrorPrefix))
+    )
+      return { runId, status, outcome: 'already_exited' as const };
+    if (status !== 'running')
+      return { runId, status, outcome: 'refused' as const, error: 'Run is not running' };
+    if (initial.revision !== revision)
+      return {
+        runId,
+        status,
+        outcome: 'refused' as const,
+        error: 'Run changed while checking its exit marker',
+      };
+  }
   // If a deadline could not even claim the row, this explicit stop can still try.
   const { outcome, error } = await stopGroup(initial).catch(() => stopGroup(initial));
   // inspect reads the latest state. Never write an awaited/stale launch snapshot.
@@ -1357,15 +1391,20 @@ function isCompletionRun(value: unknown): value is CompletionRun {
 }
 
 export default function piProc(pi: ExtensionAPI) {
-  registerRunsCommand(pi, readRunTree, (runId) => {
-    const dir = join(runsDir, runId);
-    return fileLinks(
-      { stdout: join(dir, 'stdout.log'), stderr: join(dir, 'stderr.log') },
-      join(dir, 'prompt.txt'),
-    )
-      .map(({ text }) => text)
-      .join('  ');
-  });
+  registerRunsCommand(
+    pi,
+    readRunTree,
+    (runId) => {
+      const dir = join(runsDir, runId);
+      return fileLinks(
+        { stdout: join(dir, 'stdout.log'), stderr: join(dir, 'stderr.log') },
+        join(dir, 'prompt.txt'),
+      )
+        .map(({ text }) => text)
+        .join('  ');
+    },
+    async (runId) => (await stopRuns([runId], { runningOnly: true }))[0]!,
+  );
   pi.registerMessageRenderer('pi-proc-completion', (message, { expanded, outputPad }, theme) => {
     const details = message.details;
     const supplied =
@@ -1639,6 +1678,38 @@ export default function piProc(pi: ExtensionAPI) {
     completionTimer = undefined;
     scheduleCompletions(session);
   });
+
+  async function stopRuns(
+    runIds: string[],
+    { signal, runningOnly }: { signal?: AbortSignal | undefined; runningOnly?: true } = {},
+  ) {
+    const origin = session;
+    ledgerUsers++;
+    try {
+      // Validate the whole request before any signals, including nonexistent records.
+      const states = [...new Set(runIds)].map(requireRun);
+      if (signal?.aborted) throw new Error('Stop aborted before signaling');
+      const stopping = new Set(states.map((state) => state.runId));
+      activeWaits.add(stopping);
+      try {
+        const runs = await Promise.all(states.map((state) => stopRun(state, runningOnly)));
+        if (isCurrent(origin)) {
+          for (const run of runs) {
+            if (!terminal.has(run.status)) continue;
+            unreportedRuns.delete(run.runId);
+            completions.delete(run.runId);
+          }
+        }
+        return runs;
+      } finally {
+        activeWaits.delete(stopping);
+        scheduleCompletions(origin);
+      }
+    } finally {
+      ledgerUsers--;
+      closeIdleLedger();
+    }
+  }
 
   pi.registerTool({
     name: 'pi_process',
@@ -1917,25 +1988,8 @@ export default function piProc(pi: ExtensionAPI) {
         if (params.action === 'stop') {
           if (params.agent !== undefined) throw new Error('agent is only supported for run');
           if (!params.runIds?.length) throw new Error('stop requires runIds');
-          // Validate the whole request before any signals, including nonexistent records.
-          const states = [...new Set(params.runIds)].map(requireRun);
-          if (signal?.aborted) throw new Error('Stop aborted before signaling');
-          const stopping = new Set(states.map((state) => state.runId));
-          activeWaits.add(stopping);
-          try {
-            const runs = await Promise.all(states.map(stopRun));
-            if (isCurrent(origin)) {
-              for (const run of runs) {
-                if (!terminal.has(run.status)) continue;
-                unreportedRuns.delete(run.runId);
-                completions.delete(run.runId);
-              }
-            }
-            return { ...encodeOutput({ action: 'stop', runs }), details: undefined };
-          } finally {
-            activeWaits.delete(stopping);
-            scheduleCompletions(origin);
-          }
+          const runs = await stopRuns(params.runIds, { signal });
+          return { ...encodeOutput({ action: 'stop', runs }), details: undefined };
         }
         if (params.action === 'wait') {
           if (params.agent !== undefined) throw new Error('agent is only supported for run');

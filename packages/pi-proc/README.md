@@ -29,7 +29,7 @@ Give Pi this prompt:
 
 </details>
 
-Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors.
+Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors. To stop a running worker in either view, select it and press `k`.
 
 <details>
 <summary>See the process ledger</summary>

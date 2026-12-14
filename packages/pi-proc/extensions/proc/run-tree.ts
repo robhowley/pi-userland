@@ -33,7 +33,7 @@ const maxProbes = 64;
 const probeBudgetMs = 100;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
 
-async function readExit(dir: string): Promise<number | undefined> {
+export async function readExit(dir: string): Promise<number | undefined> {
   let file;
   try {
     file = await open(
