@@ -29,10 +29,12 @@ async function state(name: string) {
     name: string;
     status: string;
     controlView: string | null;
+    slashNames: string[];
   }[];
   return list.find((c) => c.name === name);
 }
-const send = (channel: string, text: string) => harness.request('/api/send', { channel, text });
+const send = (channel: string, text: string, view?: string | null) =>
+  harness.request('/api/send', { channel, text, view });
 
 async function control(
   channel: string,
@@ -503,7 +505,11 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-    expect(commands.map(({ type }) => type)).toEqual(['get_state', 'prompt', 'prompt']);
+    expect(commands.map(({ type }) => type).filter((type) => type !== 'get_commands')).toEqual([
+      'get_state',
+      'prompt',
+      'prompt',
+    ]);
   } finally {
     await command('detach');
     await send('work', '/kill');
@@ -1246,8 +1252,11 @@ test.each(['missing executable', 'exit before handshake', 'RPC rejected'] as con
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-    expect(commands.map((r) => r.type)).toEqual(['get_state', 'prompt']);
-    expect(commands[1].message).toBe('resubmitted ☎');
+    expect(commands.map((r) => r.type).filter((type) => type !== 'get_commands')).toEqual([
+      'get_state',
+      'prompt',
+    ]);
+    expect(commands.find((r) => r.type === 'prompt').message).toBe('resubmitted ☎');
     await send('work', '/kill');
   },
 );
@@ -1330,7 +1339,12 @@ async function startControlWorker(version?: string) {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-  return { start, commands, releaseReply: () => fs.writeFile(`${gate}.reply`, '') };
+  return {
+    start,
+    commands,
+    configureCommands: (config: object) => fs.writeFile(`${gate}.commands`, JSON.stringify(config)),
+    releaseReply: (marker = 'reply') => fs.writeFile(`${gate}.${marker}`, ''),
+  };
 }
 
 async function chatEchoes(channel: string, text: string) {
@@ -1339,6 +1353,437 @@ async function chatEchoes(channel: string, text: string) {
     (entry) => entry.kind === 'chat' && entry.author === 'rob' && entry.text === text,
   );
 }
+
+const registered = (name: string) => ({ source: 'extension', name });
+const bundled = (name: string) => ({ ...registered(name), sourceInfo: { source: 'builtin' } });
+
+async function waitForNames(channel: string) {
+  return waitFor(async () => {
+    const names = (await state(channel))?.slashNames;
+    return names?.length ? names : undefined;
+  }, `${channel} slash names`);
+}
+
+test('worker slash discovery correlates both reply fields, projects a bounded list and caches it', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  const moreNames = Array.from({ length: 140 }, (_, i) => `cmd-${i}`);
+  const builtinNames = ['llama', 'mcp', 'WorkerInfo'];
+  const maxName = 'a'.repeat(64);
+  await worker.configureCommands({
+    hold: true,
+    commands: [
+      null,
+      { source: 'prompt', name: 'write' },
+      { source: 'skill', name: 'skill:tool' },
+      { source: 'plugin', name: 'plugin' },
+      ...builtinNames.map(bundled),
+      {
+        ...registered('Inspect'),
+        description: 'private description',
+        sourceInfo: { path: '/private' },
+        content: 'private content',
+      },
+      ...[
+        'Inspect',
+        maxName,
+        'a'.repeat(65),
+        'miRC',
+        'mirc:2',
+        'theMe',
+        'NEW',
+        'topic',
+        'sTOP',
+        'Abort',
+        'kill',
+        'settings',
+        'model',
+        'tree',
+        'thinking',
+        'scoped-models',
+        'export',
+        'import',
+        'share',
+        'bug',
+        'copy',
+        'name',
+        'session',
+        'changelog',
+        'hotkeys',
+        'fork',
+        'clone',
+        'trust',
+        'login',
+        'logout',
+        'compact',
+        'resume',
+        'RELOAD',
+        'quit',
+        '<tag>',
+        'name\n',
+        '!shell',
+        'écho',
+        'white space',
+        'with/slash',
+        ...moreNames,
+      ].map(registered),
+    ],
+  });
+  const browser = await harness.fetchBoard(`${harness.url}/api/events`, {
+    signal: AbortSignal.timeout(2500),
+  });
+  const reader = browser.body!.getReader();
+  try {
+    await worker.start('work');
+    await waitFor(
+      async () => (await worker.commands()).some((c) => c.type === 'get_commands'),
+      'get_commands request',
+    );
+    const view = (await state('work'))!.controlView;
+    expect((await state('work'))?.slashNames).toEqual([]);
+    expect(await send('work', '/wrongReply', view)).toEqual({
+      ok: false,
+      error: 'slash-unavailable',
+    });
+    await worker.releaseReply('commands-reply');
+    const expected = ['Inspect', maxName, ...moreNames.slice(0, 126)];
+    expect(await waitForNames('work')).toEqual(expected);
+    for (const name of builtinNames) {
+      expect(await send('work', '/' + name, view)).toEqual({
+        ok: false,
+        error: 'slash-unavailable',
+      });
+    }
+    let frames = '';
+    const decoder = new TextDecoder();
+    while (!frames.includes('"slashNames":["Inspect"')) {
+      const part = await reader.read();
+      expect(part.done).toBe(false);
+      frames += decoder.decode(part.value, { stream: true });
+    }
+    const hiddenMetadata = /wrongReply|private (?:description|content)|"sourceInfo"|cmd-126/;
+    expect(frames).not.toMatch(hiddenMetadata);
+    expect(JSON.stringify(await harness.request('/api/channels'))).not.toMatch(hiddenMetadata);
+    expect(await control('work', 'status')).toMatchObject({ ok: true });
+    expect((await worker.commands()).filter((c) => c.type === 'get_commands')).toEqual([
+      { id: expect.stringMatching(/^mirc-control-/), type: 'get_commands' },
+    ]);
+  } finally {
+    await reader.cancel();
+    await send('work', '/kill');
+  }
+});
+
+test.each([{ unsupported: true }, { commands: { name: 'broken reply' } }])(
+  'unavailable discovery (%j) leaves plain prompts working and does not retry',
+  async (config) => {
+    harness = await setup();
+    const worker = await startControlWorker();
+    await worker.configureCommands(config);
+    await worker.start('work');
+    try {
+      await waitFor(
+        async () => (await worker.commands()).some((c) => c.type === 'get_commands'),
+        'initial discovery',
+      );
+      await send('work', 'plain prompt');
+      await waitFor(
+        async () =>
+          JSON.stringify(await messages('work')).includes('fixture received: plain prompt'),
+        'plain prompt after discovery failed',
+      );
+      expect(await state('work')).toMatchObject({ slashNames: [], status: 'idle' });
+      expect(await send('work', '/broken', (await state('work'))!.controlView)).toEqual({
+        ok: false,
+        error: 'slash-unavailable',
+      });
+      expect((await worker.commands()).map(({ type }) => type)).toEqual([
+        'get_state',
+        'get_commands',
+        'prompt',
+      ]);
+      expect(JSON.stringify(await messages('work'))).not.toMatch(
+        /private discovery error|broken reply/,
+      );
+    } finally {
+      await send('work', '/kill');
+    }
+  },
+);
+
+test.each(['0.84.4', 'unknown'])(
+  'worker with version %s cannot advertise or run extension slash',
+  async (version) => {
+    harness = await setup();
+    const worker = await startControlWorker(version);
+    await worker.configureCommands({ commands: [registered('Inspect')], legacy: true });
+    await worker.start('work');
+    try {
+      // This shares the spawn-time probe. Wait for its verdict, not just get_state.
+      expect(await control('work', 'thinking', { level: 'off' })).toEqual({
+        ok: false,
+        error: 'unsupported',
+      });
+      const { slashNames, controlView } = (await state('work'))!;
+      expect(slashNames).toEqual([]);
+      expect(await send('work', '/Inspect', controlView)).toEqual({
+        ok: false,
+        error: 'slash-unavailable',
+      });
+      expect(await send('work', '/THEME mirc')).toEqual({ ok: true, setTheme: 'mirc' });
+      await send('work', 'plain prompt');
+      await waitFor(
+        async () =>
+          JSON.stringify(await messages('work')).includes('fixture received: plain prompt'),
+        'legacy worker still receives plain prompts',
+      );
+      expect((await worker.commands()).map(({ type }) => type)).toEqual(['get_state', 'prompt']);
+    } finally {
+      await send('work', '/kill');
+    }
+  },
+);
+
+test.each([
+  {
+    config: { commands: [{ source: 'prompt', name: 'Inspect' }, registered('Other')] },
+    expected: ['Other'],
+  },
+  { config: { commands: [bundled('Inspect'), registered('Other')] }, expected: ['Other'] },
+  { config: { commands: { name: 'broken reply' } }, expected: [] },
+  { config: { unsupported: true }, expected: [] },
+])(
+  'slash send replaces the cached names and rejects a name that fails recheck: %j',
+  async ({ config, expected }) => {
+    harness = await setup();
+    const worker = await startControlWorker();
+    await worker.configureCommands({ commands: [registered('Inspect')] });
+    await worker.start('work');
+    try {
+      expect(await waitForNames('work')).toEqual(['Inspect']);
+      const view = (await state('work'))!.controlView;
+      await worker.configureCommands(config);
+      expect(await send('work', '/Inspect', view)).toEqual({
+        ok: false,
+        error: 'slash-unavailable',
+      });
+      expect((await state('work'))?.slashNames).toEqual(expected);
+      expect(await send('work', '/Inspect', view)).toEqual({
+        ok: false,
+        error: 'slash-unavailable',
+      });
+      expect((await worker.commands()).map(({ type }) => type)).toEqual([
+        'get_state',
+        'get_commands',
+        'get_commands',
+      ]);
+    } finally {
+      await send('work', '/kill');
+    }
+  },
+);
+
+test('slash send checks the compact lock again after waiting for fresh names', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  const commands = [registered('Inspect')];
+  await worker.configureCommands({ commands });
+  await worker.start('work');
+  try {
+    await waitForNames('work');
+    await worker.configureCommands({ commands, hold: true, holdControls: true });
+    const slash = send('work', '/Inspect', (await state('work'))!.controlView);
+    await waitFor(
+      async () => (await worker.commands()).filter((c) => c.type === 'get_commands').length === 2,
+      'slash recheck awaiting a reply',
+    );
+    const compact = control('work', 'compact');
+    await waitFor(
+      async () => (await worker.commands()).some((c) => c.type === 'compact'),
+      'compact dispatched',
+    );
+    await worker.releaseReply('commands-reply');
+    expect(await slash).toEqual({ ok: false, error: 'pending' });
+    await worker.releaseReply('compact');
+    expect(await compact).toEqual({ ok: true });
+    expect((await worker.commands()).some((c) => c.type === 'prompt')).toBe(false);
+  } finally {
+    await send('work', '/kill');
+  }
+});
+
+test('slash send invokes only the exact worker name, preserves args and never queues a slash while busy', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.2.0');
+  await worker.configureCommands({
+    commands: [
+      'Inspect',
+      'Refused',
+      'Unexpected',
+      'stop',
+      'abort',
+      'theme',
+      'topic',
+      'kill',
+      'new',
+    ].map(registered),
+    holdControls: true,
+  });
+  await worker.start('work');
+  try {
+    expect(await waitForNames('work')).toEqual(['Inspect', 'Refused', 'Unexpected']);
+    const view = (await state('work'))!.controlView;
+    expect(await send('work', '/Inspect')).toEqual({ ok: false, error: 'disconnected' });
+    await send('work', 'hold run');
+    await waitFor(async () => (await state('work'))?.status === 'thinking...', 'worker busy');
+    const unknown = { ok: false, error: 'slash-unavailable' };
+    for (const text of [
+      '/inspect',
+      '/Inspect-extra',
+      '/mIRC stop',
+      '/mirc:2',
+      '/ReLoAd',
+      '/skill:test',
+    ]) {
+      expect(await send('work', text, view)).toEqual(unknown);
+    }
+    for (const text of ['!printf nope', '   !!printf nope']) {
+      expect(await send('work', text, view)).toEqual({ ok: false, error: 'shell-command' });
+    }
+    expect(await send('work', '/Inspect ' + 'x'.repeat(8192), view)).toEqual({
+      ok: false,
+      error: 'slash-length',
+    });
+    expect(await send('work', '\t/Inspect\u00a0 one\t  two  ', view)).toEqual({ ok: true });
+    expect(await send('work', '/Refused', view)).toEqual({ ok: false, error: 'failed' });
+    expect(await send('work', '/Unexpected', view)).toEqual({ ok: false, error: 'failed' });
+    expect(await control('work', 'status')).toMatchObject({ ok: true, busy: true, pending: 0 });
+    expect(await send('work', '/THEME\tmirc')).toEqual({ ok: true, setTheme: 'mirc' });
+    expect(await send('work', '/ToPiC   worker topic')).toEqual({ ok: true });
+    expect(await state('work')).toMatchObject({ topic: 'worker topic' });
+    expect(await send('work', '/NEW work')).toEqual({ ok: true, switchTo: 'work' });
+    await send('work', '/ABort');
+    await waitFor(async () => (await state('work'))?.status === 'idle', 'board abort');
+    for (const [action, type] of [
+      ['model', 'set_model'],
+      ['compact', 'compact'],
+    ] as const) {
+      const pending = control(
+        'work',
+        action,
+        action === 'model' ? { provider: 'p', modelId: 'm' } : {},
+      );
+      await waitFor(
+        async () => (await worker.commands()).some((c) => c.type === type),
+        `${action} sent`,
+      );
+      expect(await send('work', '/Inspect blocked', view)).toEqual({ ok: false, error: 'pending' });
+      await worker.releaseReply(action);
+      expect(await pending).toEqual({ ok: true });
+    }
+    const wire = await worker.commands();
+    expect(wire.filter(({ type }) => type === 'get_commands')).toHaveLength(4);
+    expect(wire.filter(({ type }) => type === 'abort')).toHaveLength(1);
+    expect(wire.filter(({ type }) => type === 'prompt')).toEqual([
+      {
+        id: expect.stringMatching(/^mirc-send-/),
+        type: 'prompt',
+        message: 'hold run',
+        streamingBehavior: 'steer',
+      },
+      ...['/Inspect  one\t  two  ', '/Refused', '/Unexpected'].map((message) => ({
+        id: expect.stringMatching(/^mirc-control-/),
+        type: 'prompt',
+        message,
+      })),
+    ]);
+    expect(JSON.stringify(await messages('work'))).not.toMatch(
+      /private slash error|\/Inspect|\/Refused|\/Unexpected/,
+    );
+  } finally {
+    expect(await send('work', '/KiLl')).toEqual({ ok: true, switchTo: 'lobby' });
+  }
+});
+
+test('worker exit clears its names, slash does not restart it, and a replacement needs its own view', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  const commands = ['Inspect', 'Old'].map(registered);
+  await worker.configureCommands({ commands });
+  await worker.start('work');
+  try {
+    expect(await waitForNames('work')).toEqual(['Inspect', 'Old']);
+    const oldView = (await state('work'))!.controlView;
+    await worker.configureCommands({ commands, hold: true, exitOnAbort: true });
+    const leaving = send('work', '/Inspect', oldView);
+    await waitFor(
+      async () => (await worker.commands()).filter((c) => c.type === 'get_commands').length === 2,
+      'recheck pending before exit',
+    );
+    await send('work', '/STOP');
+    await waitFor(async () => (await state('work'))?.status === 'offline', 'worker exit');
+    expect(await leaving).toEqual({ ok: false, error: 'disconnected' });
+    expect(await state('work')).toMatchObject({ slashNames: [], controlView: null });
+    expect(await send('work', '/Inspect', oldView)).toEqual({
+      ok: false,
+      error: 'slash-unavailable',
+    });
+    expect((await worker.commands()).map(({ type }) => type)).toEqual([
+      'get_state',
+      'get_commands',
+      'get_commands',
+      'abort',
+    ]);
+    await worker.configureCommands({ commands: ['Inspect', 'Fresh'].map(registered) });
+    await worker.start('work');
+    expect(await waitForNames('work')).toEqual(['Inspect', 'Fresh']);
+    const newView = (await state('work'))!.controlView;
+    expect(newView).not.toBe(oldView);
+    expect(await send('work', '/Inspect', oldView)).toEqual({ ok: false, error: 'disconnected' });
+    expect(await send('work', '/Old', newView)).toEqual({ ok: false, error: 'slash-unavailable' });
+    expect(await send('work', '/Fresh', newView)).toEqual({ ok: true });
+    expect(
+      (await worker.commands())
+        .filter(({ type }) => type === 'prompt')
+        .map(({ message }) => message),
+    ).toEqual(['/Fresh']);
+  } finally {
+    await send('work', '/kill');
+  }
+});
+
+test('attached terminals receive board stop and plain prompts, but not worker slash or shell input', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.configureCommands({ commands: [registered('Inspect')] });
+  await worker.start('work');
+  await waitForNames('work');
+  const terminal = extension();
+  await terminal.command('desk');
+  try {
+    const view = (await state('desk'))!.controlView;
+    expect((await state('desk'))?.slashNames).toEqual([]);
+    expect(await send('desk', '/Inspect', view)).toEqual({ ok: false, error: 'slash-unavailable' });
+    expect(await send('desk', '/mirc stop', (await state('work'))!.controlView)).toEqual({
+      ok: false,
+      error: 'slash-unavailable',
+    });
+    expect(await send('desk', '!!cmd', view)).toEqual({ ok: false, error: 'shell-command' });
+    await terminal.emit('agent_start');
+    await send('desk', '/AbOrT');
+    await waitFor(() => terminal.abort.mock.calls.length, 'board abort in terminal');
+    expect(terminal.sendUserMessage).not.toHaveBeenCalled();
+    await send('desk', 'ordinary prompt');
+    await waitFor(() => terminal.sendUserMessage.mock.calls.length, 'ordinary terminal prompt');
+    expect(terminal.sendUserMessage.mock.calls[0]![0]).toBe('ordinary prompt');
+    expect((await worker.commands()).some((c) => c.type === 'prompt' || c.type === 'abort')).toBe(
+      false,
+    );
+  } finally {
+    await terminal.command('detach');
+    await send('work', '/kill');
+  }
+});
 
 test('worker controls route prompt modes, project counts, and never echo raw model, history or provider data', async () => {
   harness = await setup();
@@ -1685,28 +2130,70 @@ test('attach controls require capability and accept replies only from the select
   }
 });
 
-test('browser controls discard a delayed result after switching or reopening the same channel name', async () => {
-  harness = await setup();
-  await harness.startBoard();
+async function loadBrowser(fetch: (route: string, init?: RequestInit) => Promise<Response>) {
   const html = await (await harness.fetchBoard(`${harness.url}/`)).text();
   const script = html.match(/<script>([\s\S]*?)<\/script>/)![1]!;
-  function element() {
-    return {
-      value: '',
-      textContent: '',
-      hidden: true,
-      setAttribute: vi.fn(),
-      replaceChildren: vi.fn(),
-      classList: { add: vi.fn(), remove: vi.fn() },
-      focus: vi.fn(),
+  const focus: { current?: Element } = {};
+  class Element extends EventTarget {
+    id = '';
+    value = '';
+    textContent = '';
+    hidden = true;
+    selectionEnd = 0;
+    children: Element[] = [];
+    attributes = new Map<string, string>();
+    classList = { add: vi.fn(), remove: vi.fn() };
+    onclick?: () => void;
+    setAttribute = this.attributes.set.bind(this.attributes);
+    removeAttribute = this.attributes.delete.bind(this.attributes);
+    replaceChildren = (...children: Element[]) => {
+      this.children = children;
     };
+    focus = () => {
+      focus.current = this;
+    };
+    setSelectionRange = (_start: number, end: number) => {
+      this.selectionEnd = end;
+    };
+    scrollIntoView = vi.fn();
   }
-  const elements = new Map<string, ReturnType<typeof element>>();
+  const elements = new Map<string, Element>();
   function node(id: string) {
-    if (!elements.has(id)) elements.set(id, element());
+    if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id)!;
   }
   const listeners = new Map<string, (event: { data: string }) => void>();
+  const browser = {
+    AbortController,
+    document: {
+      body: node('body'),
+      get activeElement() {
+        return focus.current;
+      },
+      getElementById: node,
+      createElement: () => new Element(),
+      querySelectorAll: () => [],
+    },
+    localStorage: { getItem: () => null, setItem: vi.fn() },
+    Option: class {},
+    EventSource: class {
+      addEventListener = listeners.set.bind(listeners);
+    },
+    setInterval: () => 1,
+    clearInterval: vi.fn(),
+    fetch,
+  };
+  await runInNewContext(script, browser);
+  return {
+    node,
+    run: (js: string, context = {}) => runInNewContext(js, Object.assign(browser, context)),
+    event: (name: string, data?: unknown) => listeners.get(name)!({ data: JSON.stringify(data) }),
+  };
+}
+
+test('browser controls discard a delayed result after switching or reopening the same channel name', async () => {
+  harness = await setup();
+  await harness.startBoard();
   const lobby = { name: 'lobby', type: 'lobby' };
   const work = {
     name: 'work',
@@ -1723,54 +2210,151 @@ test('browser controls discard a delayed result after switching or reopening the
   };
   let complete!: (response: Response) => void;
   let requestInit: RequestInit | undefined;
-  const browser = {
-    AbortController,
-    document: { body: node('body'), getElementById: node, querySelectorAll: () => [] },
-    localStorage: { getItem: () => null, setItem: vi.fn() },
-    Option: class {},
-    EventSource: class {
-      addEventListener = listeners.set.bind(listeners);
-    },
-    setInterval: () => 1,
-    clearInterval: vi.fn(),
-    fetch: async (route: string, init?: RequestInit) => {
-      if (route === '/api/channels') return Response.json([lobby, work, desk]);
-      if (route === '/api/control') {
-        requestInit = init;
-        return new Promise<Response>((resolve) => {
-          complete = resolve;
-        });
-      }
-      return Response.json([]);
-    },
-  };
-  await runInNewContext(script, browser);
-  const channels = (data: unknown) => listeners.get('channels')!({ data: JSON.stringify(data) });
-  channels([lobby, work, desk]);
-  await runInNewContext("switchChannel('work')", browser);
+  const { node, run, event } = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json([lobby, work, desk]);
+    if (route === '/api/control') {
+      requestInit = init;
+      return new Promise<Response>((resolve) => {
+        complete = resolve;
+      });
+    }
+    return Response.json([]);
+  });
+  event('channels', [lobby, work, desk]);
+  await run("switchChannel('work')");
   expect(node('delivery').hidden).toBe(false);
   node('input').value = 'draft to steer';
-  const steer = runInNewContext("runControl('steer')", browser);
+  const steer = run("runControl('steer')");
   expect(JSON.parse(requestInit!.body as string)).toEqual({
     channel: 'work',
     view: 'first generation',
     action: 'steer',
     text: 'draft to steer',
   });
-  await runInNewContext("switchChannel('desk')", browser);
+  await run("switchChannel('desk')");
   expect(requestInit!.signal!.aborted).toBe(true);
   expect(node('clearQueue').hidden).toBe(true);
   complete(Response.json({ ok: true, disposition: 'queued' }));
   await steer;
   expect(node('controlResult').textContent).toBe('');
   expect(node('input').value).toBe('draft to steer');
-  await runInNewContext("switchChannel('work')", browser);
-  const status = runInNewContext("runControl('status')", browser);
-  channels([lobby, desk]);
-  channels([lobby, { ...work, controlView: 'replacement generation' }, desk]);
+  await run("switchChannel('work')");
+  const status = run("runControl('status')");
+  event('channels', [lobby, desk]);
+  event('channels', [lobby, { ...work, controlView: 'replacement generation' }, desk]);
   expect(requestInit!.signal!.aborted).toBe(true);
   complete(Response.json({ ok: true, level: 'high', pending: 999 }));
   await status;
+  expect(node('controlResult').textContent).toBe('');
+});
+
+test('browser completes only the slash token, preserves args and draft, and never sends on selection', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const lobby = { name: 'lobby', type: 'lobby' };
+  const work = {
+    name: 'work',
+    type: 'rpc',
+    controls: true,
+    controlView: 'worker-view',
+    slashNames: ['TaskOne', 'TaskTwo'],
+  };
+  const requests: unknown[] = [];
+  let fetches = 0;
+  let reply!: (response: Response) => void;
+  const { node, run, event } = await loadBrowser(async (route, init) => {
+    fetches++;
+    if (route === '/api/channels') return Response.json([lobby, work]);
+    if (route === '/api/send') {
+      requests.push(JSON.parse(init!.body as string));
+      return new Promise<Response>((resolve) => {
+        reply = resolve;
+      });
+    }
+    return Response.json([]);
+  });
+  event('channels', [lobby, work]);
+  const input = node('input');
+  const list = node('slashList');
+  const suggestions = () => list.children.map((option) => option.textContent);
+  const type = (value: string, end = value.length) => {
+    input.focus();
+    input.value = value;
+    input.selectionEnd = end;
+    run('updateDraft()');
+  };
+  const press = (key: string, args = {}) => {
+    const event = { key, preventDefault: vi.fn(), ...args };
+    run('slashKey(keyEvent)', { keyEvent: event });
+    return event.preventDefault.mock.calls.length > 0;
+  };
+  const submit = () =>
+    run('handleSubmit(submitEvent)', { submitEvent: { preventDefault: vi.fn() } });
+  type('/');
+  expect(suggestions()).toEqual(['/new', '/theme', '/topic', '/stop', '/abort', '/kill']);
+  expect(input.attributes.get('aria-expanded')).toBe('true');
+  expect(press('Tab')).toBe(true);
+  expect(input.value).toBe('/new ');
+  await run("switchChannel('work')");
+  const fetchesBeforeTyping = fetches;
+  type('/task  keep\targs', 5);
+  expect(suggestions()).toEqual(['/TaskOne', '/TaskTwo']);
+  event('status', { channel: 'work', controlView: work.controlView, busy: true });
+  expect(suggestions()).toEqual(['/TaskOne', '/TaskTwo']);
+  expect(list.children[0]?.attributes.get('role')).toBe('option');
+  expect(press('ArrowDown')).toBe(true);
+  expect(input.attributes.get('aria-activedescendant')).toBe(list.children[1]?.id);
+  expect(press('ArrowUp')).toBe(true);
+  expect(press('ArrowDown')).toBe(true);
+  expect(press('Enter')).toBe(true);
+  expect(input.value).toBe('/TaskTwo  keep\targs');
+  expect(list.hidden).toBe(true);
+  type('/ta an  arg', 3);
+  list.children[0]!.onclick!();
+  expect(input.value).toBe('/TaskOne an  arg');
+  type('hello /ta');
+  expect(list.hidden).toBe(true);
+  type('/ta an arg');
+  expect(list.hidden).toBe(true);
+  type('/ta');
+  expect(press('Enter', { isComposing: true })).toBe(true);
+  expect(press('Enter', { keyCode: 229 })).toBe(true);
+  const preeditOption = list.children[0]!;
+  input.dispatchEvent(new Event('compositionstart'));
+  expect(list.hidden).toBe(true);
+  type('/task');
+  expect(list.hidden).toBe(true);
+  preeditOption.onclick!();
+  await submit();
+  expect(input.value).toBe('/task');
+  input.dispatchEvent(new Event('compositionend'));
+  expect(suggestions()).toEqual(['/TaskOne', '/TaskTwo']);
+  type('/');
+  event('channels', [lobby, { ...work, slashNames: [] }]);
+  expect(suggestions()).toEqual(['/new', '/theme', '/topic', '/stop', '/abort', '/kill']);
+  event('channels', [lobby, work]);
+  expect(fetches).toBe(fetchesBeforeTyping);
+  expect(requests).toEqual([]);
+  type('/TaskTwo', 8);
+  expect(press('Escape')).toBe(true);
+  expect(press('Enter')).toBe(false);
+  const sent = submit();
+  expect(requests).toEqual([
+    { channel: 'work', view: 'worker-view', text: '/TaskTwo', author: 'rob' },
+  ]);
+  event('error');
+  expect(input.value).toBe('/TaskTwo');
+  expect(list.hidden).toBe(true);
+  type('/');
+  expect(suggestions()).toEqual(['/new', '/theme', '/topic', '/stop', '/abort', '/kill']);
+  type('/ta draft', 3);
+  event('channels', [lobby, { ...work, controlView: 'replacement', slashNames: ['TaskFresh'] }]);
+  expect(suggestions()).toEqual(['/TaskFresh']);
+  await run("switchChannel('lobby')");
+  expect(list.hidden).toBe(true);
+  reply(Response.json({ ok: true }));
+  await sent;
+  expect(input.value).toBe('/ta draft');
   expect(node('controlResult').textContent).toBe('');
 });
 

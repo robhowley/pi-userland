@@ -18,12 +18,20 @@ let ready = false;
 let busy = false;
 let level = 'off';
 const queue = { steering: [], followUp: [] };
+const configFile = `${gate}.commands`;
+const holdReply = async (marker) => {
+  const deadline = Date.now() + 8000;
+  while (!fs.existsSync(`${gate}.${marker}`) && Date.now() < deadline) await delay(15);
+};
 
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   fs.appendFileSync(wire, `${line}\n`);
   const response = { type: 'response', command: request.type, id: request.id, success: true };
   const reply = (data) => send({ ...response, data });
+  const commandConfig = fs.existsSync(configFile)
+    ? JSON.parse(fs.readFileSync(configFile, 'utf8'))
+    : {};
   if (request.type === 'get_state') {
     const data = {
       sessionId: 'fixture',
@@ -50,11 +58,37 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       ready = true;
     }
     reply(data);
+  } else if (request.type === 'get_commands') {
+    const respond = () => {
+      if (commandConfig.unsupported) {
+        send({ ...response, success: false, error: 'private discovery error' });
+      } else reply({ commands: commandConfig.commands ?? [] });
+    };
+    if (commandConfig.hold) {
+      const data = { commands: [{ source: 'extension', name: 'wrongReply' }] };
+      send({ ...response, id: 'mirc-control-stale', data });
+      send({ ...response, command: 'get_state', data });
+      void holdReply('commands-reply').then(respond);
+    } else respond();
   } else if (request.type === 'prompt') {
     if (!ready) throw new Error('Received a prompt before get_state succeeded');
     if (request.message === 'held follow-up' && request.streamingBehavior === 'followUp') {
-      const deadline = Date.now() + 8_000;
-      while (!fs.existsSync(`${gate}.reply`) && Date.now() < deadline) await delay(15);
+      await holdReply('reply');
+    }
+    const name = request.message.split(' ', 1)[0].slice(1);
+    if (
+      request.message.startsWith('/') &&
+      Array.isArray(commandConfig.commands) &&
+      commandConfig.commands.some((c) => c?.source === 'extension' && c.name === name)
+    ) {
+      if (name === 'Refused') send({ ...response, success: false, error: 'private slash error' });
+      else if (commandConfig.legacy) reply();
+      else reply({ disposition: name === 'Unexpected' ? 'started' : 'handled' });
+      continue;
+    }
+    if (busy && !request.streamingBehavior) {
+      send({ ...response, success: false, error: 'agent already processing' });
+      continue;
     }
     if (busy) {
       queue[request.streamingBehavior === 'followUp' ? 'followUp' : 'steering'].push(
@@ -78,6 +112,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     });
     send({ type: 'agent_settled' });
   } else if (request.type === 'abort') {
+    if (commandConfig.exitOnAbort) process.exit(0);
     busy = false;
     reply();
     send({ type: 'agent_settled' });
@@ -99,8 +134,11 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (request.type === 'set_session_name') {
     reply();
   } else if (request.type === 'compact') {
-    reply({ summary: 'private compaction', tokensBefore: 123 });
+    const respond = () => reply({ summary: 'private compaction', tokensBefore: 123 });
+    if (commandConfig.holdControls) void holdReply('compact').then(respond);
+    else respond();
   } else if (request.type === 'set_model') {
+    if (commandConfig.holdControls) await holdReply('model');
     if (request.modelId === 'refused') {
       send({ ...response, success: false, error: 'private provider error https://hidden.invalid' });
     } else {
