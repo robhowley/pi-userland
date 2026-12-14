@@ -222,7 +222,7 @@ async function expectNoBonjour() {
 
 test('Bonjour starts after both listeners bind and outlives an attachment, not the board', async () => {
   harness = await setup();
-  const getSettings = vi.fn(() => ({ mirc: { advertiseLocal: true } }));
+  const getSettings = vi.fn(() => ({ mirc: { enableLocalHostname: true } }));
   const { command, ui, emit } = extension(getSettings);
   vi.stubEnv('TEST_LAN_IP', lan);
   vi.stubEnv('TEST_BONJOUR', 'running');
@@ -260,7 +260,7 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
   await command('detach');
   expect(await state('desk')).toMatchObject({ online: false });
   expect(alive(registrarPid)).toBe(true);
-  getSettings.mockReturnValue({ mirc: { advertiseLocal: false } });
+  getSettings.mockReturnValue({ mirc: { enableLocalHostname: false } });
   getSettings.mockClear();
   await command('another');
   expect(await state('another')).toMatchObject({ online: true });
@@ -279,8 +279,9 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
 test.each([
   ['no settings API', undefined],
   ['no setting', () => ({})],
-  ['false', () => ({ mirc: { advertiseLocal: false } })],
-  ['a non-boolean', () => ({ mirc: { advertiseLocal: 'true' } })],
+  ['false', () => ({ mirc: { enableLocalHostname: false } })],
+  ['a non-boolean', () => ({ mirc: { enableLocalHostname: 'true' } })],
+  ['the previous setting name', () => ({ mirc: { advertiseLocal: true } })],
 ] as const)('/mirc ignores an inherited Bonjour flag with %s', async (_label, getSettings) => {
   harness = await setup();
   await harness.releasePort();
@@ -315,7 +316,7 @@ test.each(['missing', 'exit'])(
   async (bonjour) => {
     harness = await setup();
     await harness.releasePort();
-    const { command, ui, emit } = extension(() => ({ mirc: { advertiseLocal: true } }));
+    const { command, ui, emit } = extension(() => ({ mirc: { enableLocalHostname: true } }));
     vi.stubEnv('TEST_LAN_IP', lan);
     vi.stubEnv('TEST_BONJOUR', bonjour);
     await command('desk');
