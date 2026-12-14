@@ -12,7 +12,7 @@ import {
 
 /** @typedef {import('./control-protocol.mjs').Control} Control */
 /** @typedef {import('./control-protocol.mjs').ControlResult} ControlResult */
-/** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'prompt'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
+/** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'prompt'|'get_commands'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
 
 // Kept on the exact worker or attachment object, never on a reusable channel name.
 export function waitForReply(target, expected, signal, write) {
@@ -49,6 +49,38 @@ function rpc(worker, command, signal) {
   });
 }
 
+export async function discoverWorkerCommands(worker, reserved) {
+  const names = new Set();
+  if (!(await worker.verifiedRpc)) return names;
+  const reply = await rpc(worker, { type: 'get_commands' }, worker.lifetime.signal);
+  if (!reply.ok || !Array.isArray(reply.data?.commands)) return names;
+  for (const command of reply.data.commands.slice(0, 1024)) {
+    if (
+      command?.source !== 'extension' ||
+      command.sourceInfo?.source === 'builtin' ||
+      typeof command.name !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(command.name) ||
+      reserved.has(command.name.toLowerCase())
+    )
+      continue;
+    names.add(command.name);
+    if (names.size === 128) break;
+  }
+  return names;
+}
+
+export async function runWorkerSlash(worker, message) {
+  worker.prompting++;
+  try {
+    // Never give Pi permission to queue unhandled slash text as a message.
+    const reply = await rpc(worker, { type: 'prompt', message }, worker.lifetime.signal);
+    if (!reply.ok) return reply;
+    return reply.data?.disposition === 'handled' ? { ok: true } : failed('failed');
+  } finally {
+    worker.prompting--;
+  }
+}
+
 function state(data) {
   if (
     typeof data?.isStreaming !== 'boolean' ||
@@ -65,9 +97,9 @@ function state(data) {
   };
 }
 
-export function probeSessionSettings(executable, args, cwd, signal) {
+export function probeWorkerRpcSupport(executable, args, cwd, signal) {
   // Check alongside spawn, not later against a possibly upgraded executable.
-  // This never delays startup or uses the attached Pi's version for a worker.
+  // The session settings floor also covers prompt replies with a disposition.
   return new Promise((resolve) => {
     execFile(
       executable,
@@ -108,7 +140,7 @@ export async function runWorkerControl(worker, control, signal) {
     return reply.ok ? { ok: true } : reply;
   }
   if (action === 'model' || action === 'thinking') {
-    if (!(await worker.sessionSettings)) return failed('unsupported');
+    if (!(await worker.verifiedRpc)) return failed('unsupported');
   }
   if (action === 'thinking') {
     const reply = await rpc(worker, { type: 'set_thinking_level', level: control.level }, signal);

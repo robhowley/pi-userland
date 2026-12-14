@@ -15,8 +15,10 @@ import {
 import {
   acceptWorkerReply,
   disconnectControls,
-  probeSessionSettings,
+  discoverWorkerCommands,
+  probeWorkerRpcSupport,
   runWorkerControl,
+  runWorkerSlash,
   waitForReply,
 } from './worker-controls.mjs';
 
@@ -33,6 +35,48 @@ const WORKER_START_TIMEOUT = 10_000;
 const HANDSHAKE_ID = 'mirc-ready';
 const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
+const BOARD_COMMANDS = {
+  '/new': '<channel> [prompt]',
+  '/theme': '<name>',
+  '/topic': '<text>',
+  '/stop': '',
+  '/abort': '',
+  '/kill': '',
+};
+const BOARD_NAMES = Object.keys(BOARD_COMMANDS);
+const LOBBY_TOPIC =
+  'Commands: ' +
+  Object.entries(BOARD_COMMANDS)
+    .map(([name, args]) => (args ? `${name} ${args}` : name))
+    .join(' | ');
+const RESERVED_WORKER_NAMES = new Set([
+  ...BOARD_NAMES.map((name) => name.slice(1)),
+  'mirc',
+  // Pi 1.8/1.9 dist/core/slash-commands.js (new is already reserved by the board).
+  'settings',
+  'model',
+  'tree',
+  'thinking',
+  'scoped-models',
+  'export',
+  'import',
+  'share',
+  'bug',
+  'copy',
+  'name',
+  'session',
+  'changelog',
+  'hotkeys',
+  'fork',
+  'clone',
+  'trust',
+  'login',
+  'logout',
+  'compact',
+  'resume',
+  'reload',
+  'quit',
+]);
 
 fs.mkdirSync(CHANNELS_DIR, { recursive: true });
 
@@ -62,8 +106,7 @@ function loadMeta() {
         lobby: {
           name: 'lobby',
           type: 'lobby',
-          topic:
-            'Commands: /new <channel> [prompt] | /theme <name> | /topic <text> | /stop | /kill',
+          topic: LOBBY_TOPIC,
           cwd: process.cwd(),
         },
       },
@@ -85,7 +128,7 @@ if (!meta.channels.lobby) {
   meta.channels.lobby = {
     name: 'lobby',
     type: 'lobby',
-    topic: 'Commands: /new <channel> [prompt] | /theme <name> | /topic <text> | /stop | /kill',
+    topic: LOBBY_TOPIC,
     cwd: process.cwd(),
   };
   saveMeta(meta);
@@ -198,7 +241,7 @@ function releaseWorker(ch, worker) {
   rpcWorkers.delete(ch);
   clearTimeout(worker.startupDeadline);
   disconnectControls(worker);
-  worker.versionCheck.abort();
+  worker.lifetime.abort();
   return true;
 }
 
@@ -212,11 +255,12 @@ function ensureRpcWorker(ch) {
   const args = !WORKER_CLI && HOST_CLI ? [HOST_CLI] : [];
   const rpcArgs = [...args, '--mode', 'rpc', '--session', channelSessionPath(ch)];
   const proc = ownChild(spawn(executable, rpcArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'] }));
-  const versionCheck = new AbortController();
+  const lifetime = new AbortController();
   const worker = {
     proc,
-    versionCheck,
-    sessionSettings: probeSessionSettings(executable, rpcArgs, cwd, versionCheck.signal),
+    lifetime,
+    verifiedRpc: probeWorkerRpcSupport(executable, rpcArgs, cwd, lifetime.signal),
+    slashNames: new Set(),
     ready: false,
     pending: [],
     prompting: 0,
@@ -301,6 +345,11 @@ function ensureRpcWorker(ch) {
         });
         if (stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
+        void discoverWorkerCommands(worker, RESERVED_WORKER_NAMES).then((names) => {
+          if (rpcWorkers.get(ch) !== worker || !names.size) return;
+          worker.slashNames = names;
+          broadcast('channels', getChannelList());
+        });
         for (const message of worker.pending.splice(0)) sendRpcPrompt(worker, message);
       }
     }
@@ -374,6 +423,10 @@ function handleRpcEvent(ch, worker, ev) {
   }
 }
 
+function blocksPrompt(target) {
+  return target?.controlAction === 'model' || target?.controlAction === 'compact';
+}
+
 function sendPromptToChannel(ch, text, author = 'rob') {
   const info = meta.channels[ch];
   if (!info) return;
@@ -389,8 +442,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
   }
 
   const owner = attachments.get(ch);
-  const controlAction = (owner || rpcWorkers.get(ch))?.controlAction;
-  if (controlAction === 'model' || controlAction === 'compact') {
+  if (blocksPrompt(owner || rpcWorkers.get(ch))) {
     appendMessage(ch, {
       kind: 'system',
       text: 'Prompt not sent: wait for the session control to finish, then resend.',
@@ -433,10 +485,7 @@ const VALID_THEMES = [
   'glowingbear',
 ];
 
-function handleCommand(ch, rawText, author = 'rob') {
-  const parts = rawText.trim().split(/\s+/);
-  const cmd = parts[0].toLowerCase();
-
+function handleBoardCommand(ch, cmd, parts, author) {
   if (cmd === '/theme') {
     const requested = (parts[1] || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     if (!requested || requested === 'list') {
@@ -553,12 +602,42 @@ function handleCommand(ch, rawText, author = 'rob') {
     return { switchTo: 'lobby' };
   }
 
-  appendMessage(ch, {
-    kind: 'system',
-    author: 'system',
-    text: `Unknown command: ${cmd}. Available: /new, /theme, /topic, /stop, /kill`,
-  });
   return {};
+}
+
+async function handleSlash(ch, text, author, view) {
+  const token = text.split(/\s/, 1)[0];
+  const cmd = token.toLowerCase();
+  if (Object.hasOwn(BOARD_COMMANDS, cmd)) {
+    return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/), author);
+  }
+  if (text.length > 8192) return { ok: false, error: 'slash-length' };
+  const worker = rpcWorkers.get(ch);
+  const name = token.slice(1);
+  if (!worker?.ready || !worker.slashNames.has(name)) {
+    return { ok: false, error: 'slash-unavailable' };
+  }
+  if (worker.view !== view) return { ok: false, error: 'disconnected' };
+  if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
+
+  // Pi can reload extensions without replacing the worker.
+  const current = await discoverWorkerCommands(worker, RESERVED_WORKER_NAMES);
+  if (rpcWorkers.get(ch) !== worker || worker.view !== view) {
+    return { ok: false, error: 'disconnected' };
+  }
+  if (
+    current.size !== worker.slashNames.size ||
+    [...current].some((name) => !worker.slashNames.has(name))
+  ) {
+    worker.slashNames = current;
+    broadcast('channels', getChannelList());
+  }
+  if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
+  if (!current.has(name)) return { ok: false, error: 'slash-unavailable' };
+
+  // Pi looks only for an ASCII space. Normalize the first separator, not the args.
+  const message = token.length < text.length ? token + ' ' + text.slice(token.length + 1) : token;
+  return await runWorkerSlash(worker, message);
 }
 
 function isOnline(channel) {
@@ -581,7 +660,11 @@ function channelConnection(channel) {
 }
 
 function getChannelList() {
-  return Object.values(meta.channels).map((c) => ({ ...c, ...channelConnection(c) }));
+  return Object.values(meta.channels).map((c) => ({
+    ...c,
+    ...channelConnection(c),
+    slashNames: [...(rpcWorkers.get(c.name)?.slashNames ?? [])],
+  }));
 }
 
 function readJsonBody(req, limit = Infinity) {
@@ -1261,6 +1344,33 @@ function renderHtml() {
     .erc-prompt { display: none; color: #87afff; font-family: var(--font-mono); font-weight: bold; }
     [data-theme="erc"] .erc-prompt { display: inline; }
 
+    .composer-entry { position: relative; display: flex; flex: 1; min-width: 0; }
+    #input:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    .slash-list {
+      position: absolute;
+      inset: auto auto calc(100% + 4px) 0;
+      z-index: 2;
+      min-width: min(100%, 12rem);
+      max-width: 100%;
+      max-height: min(14rem, 35dvh);
+      overflow: auto;
+      touch-action: pan-y;
+      list-style: none;
+      margin: 0;
+      padding: 2px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg);
+      color: var(--text);
+      font: 14px var(--font-mono);
+    }
+    .slash-list li { padding: 6px 8px; cursor: pointer; overflow-wrap: anywhere; }
+    .slash-list li:hover, .slash-list [aria-selected="true"] {
+      background: var(--btn-bg);
+      color: var(--btn-fg);
+    }
+    .slash-list [aria-selected="true"] { box-shadow: inset 3px 0 var(--status); }
+
     input[type="text"] {
       flex: 1;
       min-width: 0;
@@ -1440,7 +1550,13 @@ function renderHtml() {
   </div>
   <form class="composer" onsubmit="handleSubmit(event)">
     <span class="erc-prompt">ERC&gt;</span>
-    <input id="input" type="text" placeholder="Message channel, /new <name>, or /theme..." autocomplete="off" />
+    <div class="composer-entry">
+      <input id="input" type="text" role="combobox" aria-label="Message channel" aria-autocomplete="list" aria-expanded="false" aria-controls="slashList"
+        placeholder="Message channel, or type / for commands…" autocomplete="off" spellcheck="false"
+        oninput="updateDraft()" onfocus="renderSlash()" onblur="closeSlash()" onclick="renderSlash()" onkeyup="renderSlash()"
+        onkeydown="slashKey(event)" />
+      <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
+    </div>
     <button class="send" type="submit">Send</button>
     <div class="delivery" id="delivery" hidden>
       <button class="pill" type="button" data-control="steer" onclick="runControl('steer')" title="Send after the current assistant turn">Steer</button>
@@ -1458,8 +1574,24 @@ function renderHtml() {
   let controlView = null;
   let controlEpoch = 0;
   let controlRequest;
+  let composing = false;
+  let draftRevision = 0;
+  let slashMatches = [];
+  let slashIndex = 0;
+  let slashDismissed;
+  let slashRequest;
+  const boardNames = ${JSON.stringify(BOARD_NAMES)};
   const thinkingLevels = ${JSON.stringify(THINKING_LEVELS)};
   const el = (id) => document.getElementById(id);
+  const composer = el('input');
+  composer.addEventListener('compositionstart', () => {
+    composing = true;
+    closeSlash();
+  });
+  composer.addEventListener('compositionend', () => {
+    composing = false;
+    renderSlash();
+  });
 
   function applyTheme(theme) {
     currentTheme = theme;
@@ -1560,6 +1692,97 @@ function renderHtml() {
       const action = button.dataset.control;
       button.disabled = !available || !!controlRequest ||
         ((action === 'compact' || action === 'model') && channel?.busy);
+    }
+    renderSlash();
+  }
+
+  function slashToken() {
+    const token = composer.value.split(/\\s/, 1)[0];
+    return token.startsWith('/') && composer.selectionEnd <= token.length ? token : '';
+  }
+
+  function closeSlash() {
+    if (!slashMatches.length) return;
+    slashMatches = [];
+    el('slashList').hidden = true;
+    el('slashList').replaceChildren();
+    composer.setAttribute('aria-expanded', 'false');
+    composer.removeAttribute('aria-activedescendant');
+  }
+
+  function selectSlash(index) {
+    slashIndex = index;
+    const options = el('slashList').children;
+    for (let i = 0; i < options.length; i++) {
+      options[i].setAttribute('aria-selected', String(i === index));
+    }
+    composer.setAttribute('aria-activedescendant', options[index].id);
+    options[index].scrollIntoView({ block: 'nearest' });
+  }
+
+  function renderSlash() {
+    const token = slashToken();
+    if (!token || composing || document.activeElement !== composer || slashDismissed === composer.value) {
+      closeSlash();
+      return;
+    }
+    const channel = channels.find(c => c.name === currentChannel);
+    const workerNames = controlsConnected && channel?.type === 'rpc' && channel.controlView
+      ? channel.slashNames || [] : [];
+    const matches = [...boardNames, ...workerNames.map(name => '/' + name)]
+      .filter(name => name.toLowerCase().startsWith(token.toLowerCase()));
+    if (!matches.length) { closeSlash(); return; }
+    if (matches.length === slashMatches.length && matches.every((name, i) => name === slashMatches[i])) return;
+    const selected = matches.indexOf(slashMatches[slashIndex]);
+    slashMatches = matches;
+    const list = el('slashList');
+    list.replaceChildren(...matches.map((name, i) => {
+      const option = document.createElement('li');
+      option.id = 'slash-option-' + i;
+      option.setAttribute('role', 'option');
+      option.textContent = name;
+      option.onclick = () => insertSlash(name);
+      return option;
+    }));
+    list.hidden = false;
+    composer.setAttribute('aria-expanded', 'true');
+    selectSlash(selected < 0 ? Math.max(0, matches.indexOf(token)) : selected);
+  }
+
+  function updateDraft() {
+    draftRevision++;
+    slashDismissed = undefined;
+    closeSlash();
+    renderSlash();
+  }
+
+  function insertSlash(name) {
+    const token = slashToken();
+    if (composing || !token || !slashMatches.includes(name)) return;
+    composer.value = name + (composer.value.slice(token.length) || ' ');
+    composer.focus();
+    composer.setSelectionRange(name.length + 1, name.length + 1);
+    updateDraft();
+  }
+
+  function slashKey(event) {
+    if (composing || event.isComposing || event.keyCode === 229 || (event.repeat && event.key === 'Enter')) {
+      if (event.key === 'Enter') event.preventDefault();
+      return;
+    }
+    renderSlash();
+    if (!slashMatches.length) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      selectSlash((slashIndex + step + slashMatches.length) % slashMatches.length);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      slashDismissed = composer.value;
+      closeSlash();
+    } else if (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey)) {
+      event.preventDefault();
+      insertSlash(slashMatches[slashIndex]);
     }
   }
 
@@ -1788,7 +2011,7 @@ function renderHtml() {
     const res = await fetch("/api/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel: currentChannel, text, author: "rob" })
+      body: JSON.stringify({ channel: currentChannel, view: controlView, text, author: "rob" })
     });
     const data = await res.json();
     if (data.setTheme) {
@@ -1798,14 +2021,42 @@ function renderHtml() {
       await loadChannels();
       await switchChannel(data.switchTo);
     }
+    return data;
   }
 
   async function handleSubmit(e) {
     e.preventDefault();
-    const input = document.getElementById("input");
-    const text = input.value;
-    input.value = "";
-    await sendRaw(text);
+    if (composing) return;
+    const text = composer.value;
+    const token = text.trimStart().split(/\\s/, 1)[0];
+    if (!token) return;
+    const keepDraft = token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
+    const epoch = controlEpoch;
+    const revision = draftRevision;
+    if (keepDraft && slashRequest?.epoch === epoch) return;
+    const request = { epoch };
+    if (keepDraft) slashRequest = request;
+    else composer.value = '';
+    slashDismissed = text;
+    closeSlash();
+    try {
+      const data = await sendRaw(text);
+      if (!keepDraft || epoch !== controlEpoch) return;
+      if (!data.ok) {
+        showControlResult({
+          'slash-unavailable': 'Command unavailable. Type / for suggestions, or restart the worker to refresh them.',
+          'slash-length': 'Keep slash commands to 8,192 characters or fewer.',
+          'shell-command': 'Shell commands are not accepted by the board.',
+        }[data.error] || controlErrors[data.error] || 'Pi did not acknowledge the command. Check the worker before retrying.');
+      } else {
+        if (!composing && revision === draftRevision && composer.value === text) composer.value = '';
+        showControlResult('Pi handled the command.');
+      }
+    } catch {
+      if (epoch === controlEpoch) showControlResult('Lost contact with the board. Check the session before retrying.');
+    } finally {
+      if (slashRequest === request) slashRequest = undefined;
+    }
   }
 
   function promptNew() {
@@ -1839,7 +2090,11 @@ function renderHtml() {
     const s = JSON.parse(e.data);
     channelUpdates++;
     const ch = channels.find(c => c.name === s.channel);
-    if (ch) { Object.assign(ch, s); renderTabs(); }
+    if (ch) {
+      if (ch.controlView !== s.controlView) ch.slashNames = [];
+      Object.assign(ch, s);
+      renderTabs();
+    }
   });
 
   (async () => {
@@ -1961,18 +2216,15 @@ async function handleRequest(req, res) {
     const body = await readJsonBody(req);
     if (!listening) return controlResponse(res, { ok: false, error: 'Board is stopping.' }, 503);
     const ch = sanitizeChannel(body.channel || 'lobby');
-    const text = String(body.text || '').trim();
+    const text = typeof body.text === 'string' ? body.text.trimStart() : '';
     const author = String(body.author || 'rob').trim();
-    let result = {};
-
     if (text.startsWith('/')) {
-      result = handleCommand(ch, text, author);
-    } else if (text) {
-      sendPromptToChannel(ch, text, author);
+      const result = await handleSlash(ch, text, author, body.view);
+      return controlResponse(res, { ok: true, ...result });
     }
-
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, ...result }));
+    if (text.startsWith('!')) return controlResponse(res, { ok: false, error: 'shell-command' });
+    if (text) sendPromptToChannel(ch, text.trimEnd(), author);
+    controlResponse(res, { ok: true });
     return;
   }
 
