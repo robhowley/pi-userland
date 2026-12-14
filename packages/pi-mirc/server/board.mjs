@@ -14,6 +14,7 @@ import {
 } from './control-protocol.mjs';
 import {
   acceptWorkerReply,
+  checkWorkerSlashIdle,
   disconnectControls,
   discoverWorkerCommands,
   probeWorkerRpcSupport,
@@ -44,6 +45,7 @@ const BOARD_COMMANDS = {
   '/kill': '',
 };
 const BOARD_NAMES = Object.keys(BOARD_COMMANDS);
+const SESSION_ALIASES = { '/model': '<provider/model-id>', '/thinking': '<level>' };
 const LOBBY_TOPIC =
   'Commands: ' +
   Object.entries(BOARD_COMMANDS)
@@ -72,6 +74,8 @@ const RESERVED_WORKER_NAMES = new Set([
   'trust',
   'login',
   'logout',
+  'llama',
+  'mcp',
   'compact',
   'resume',
   'reload',
@@ -260,7 +264,9 @@ function ensureRpcWorker(ch) {
     proc,
     lifetime,
     verifiedRpc: probeWorkerRpcSupport(executable, rpcArgs, cwd, lifetime.signal),
-    slashNames: new Set(),
+    sessionSettings: false,
+    slashCommands: new Map(),
+    slashLookup: 0,
     ready: false,
     pending: [],
     prompting: 0,
@@ -345,9 +351,13 @@ function ensureRpcWorker(ch) {
         });
         if (stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
-        void discoverWorkerCommands(worker, RESERVED_WORKER_NAMES).then((names) => {
-          if (rpcWorkers.get(ch) !== worker || !names.size) return;
-          worker.slashNames = names;
+        void worker.verifiedRpc.then(async (supported) => {
+          if (rpcWorkers.get(ch) !== worker || !supported) return;
+          worker.sessionSettings = true;
+          broadcast('channels', getChannelList());
+          const commands = await discoverWorkerCommands(worker, RESERVED_WORKER_NAMES);
+          if (rpcWorkers.get(ch) !== worker || !commands.size) return;
+          worker.slashCommands = commands;
           broadcast('channels', getChannelList());
         });
         for (const message of worker.pending.splice(0)) sendRpcPrompt(worker, message);
@@ -612,32 +622,68 @@ async function handleSlash(ch, text, author, view) {
     return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/), author);
   }
   if (text.length > 8192) return { ok: false, error: 'slash-length' };
+  if (text.includes('!{')) return { ok: false, error: 'shell-command' };
+  if (Object.hasOwn(SESSION_ALIASES, token)) {
+    const channel = meta.channels[ch];
+    if (!channelConnection(channel).sessionSettings)
+      return { ok: false, error: 'slash-unavailable' };
+    const args = text.slice(token.length).trim();
+    const separator = args.indexOf('/');
+    if (token === '/model' && separator < 1) return { ok: false, error: 'slash-usage' };
+    const control = parseControl(
+      token === '/thinking'
+        ? { action: 'thinking', level: args }
+        : {
+            action: 'model',
+            provider: args.slice(0, separator),
+            modelId: args.slice(separator + 1),
+          },
+    );
+    if (!control) return { ok: false, error: 'slash-usage' };
+    return (await dispatchSessionControl(channel, view, control)).result;
+  }
+
   const worker = rpcWorkers.get(ch);
   const name = token.slice(1);
-  if (!worker?.ready || !worker.slashNames.has(name)) {
-    return { ok: false, error: 'slash-unavailable' };
-  }
+  const cached = worker?.slashCommands.get(name);
+  if (!worker?.ready || !cached) return { ok: false, error: 'slash-unavailable' };
   if (worker.view !== view) return { ok: false, error: 'disconnected' };
   if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
 
-  // Pi can reload extensions without replacing the worker.
+  // Pi can reload resources without replacing the worker. Don't let older
+  // in-flight lookups overwrite newer results or dispatch from an old snapshot.
+  const lookup = ++worker.slashLookup;
+  const promptLike = cached.kind !== 'extension';
+  if (promptLike) {
+    if (meta.channels[ch].busy || worker.prompting) return { ok: false, error: 'busy' };
+    const idle = await checkWorkerSlashIdle(worker);
+    if (rpcWorkers.get(ch) !== worker) return { ok: false, error: 'disconnected' };
+    if (lookup !== worker.slashLookup) return { ok: false, error: 'slash-unavailable' };
+    if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
+    if (!idle.ok) return idle;
+    if (meta.channels[ch].busy || worker.prompting) return { ok: false, error: 'busy' };
+  }
+
+  // Fetch the registry last so there's no idle-check wait after validating the name.
   const current = await discoverWorkerCommands(worker, RESERVED_WORKER_NAMES);
-  if (rpcWorkers.get(ch) !== worker || worker.view !== view) {
-    return { ok: false, error: 'disconnected' };
-  }
+  if (rpcWorkers.get(ch) !== worker) return { ok: false, error: 'disconnected' };
+  if (lookup !== worker.slashLookup) return { ok: false, error: 'slash-unavailable' };
+  const previous = [...worker.slashCommands.keys()];
+  worker.slashCommands = current;
   if (
-    current.size !== worker.slashNames.size ||
-    [...current].some((name) => !worker.slashNames.has(name))
-  ) {
-    worker.slashNames = current;
+    current.size !== previous.length ||
+    [...current.keys()].some((name, i) => name !== previous[i])
+  )
     broadcast('channels', getChannelList());
-  }
   if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
-  if (!current.has(name)) return { ok: false, error: 'slash-unavailable' };
+  const command = current.get(name);
+  if (command?.kind !== cached.kind) return { ok: false, error: 'slash-unavailable' };
+  if (promptLike && (meta.channels[ch].busy || worker.prompting))
+    return { ok: false, error: 'busy' };
 
   // Pi looks only for an ASCII space. Normalize the first separator, not the args.
   const message = token.length < text.length ? token + ' ' + text.slice(token.length + 1) : token;
-  return await runWorkerSlash(worker, message);
+  return await runWorkerSlash(worker, command, message);
 }
 
 function isOnline(channel) {
@@ -656,6 +702,7 @@ function channelConnection(channel) {
     online,
     controlView: online ? (target?.view ?? null) : null,
     controls: online && (channel?.type === 'rpc' || target?.controls === CONTROL_PROTOCOL),
+    sessionSettings: online && target?.sessionSettings === true,
   };
 }
 
@@ -663,7 +710,7 @@ function getChannelList() {
   return Object.values(meta.channels).map((c) => ({
     ...c,
     ...channelConnection(c),
-    slashNames: [...(rpcWorkers.get(c.name)?.slashNames ?? [])],
+    slashNames: [...(rpcWorkers.get(c.name)?.slashCommands.keys() ?? [])],
   }));
 }
 
@@ -699,21 +746,26 @@ async function handleBrowserControl(req, res) {
   const control = parseControl(body);
   if (!control) return controlResponse(res, { ok: false, error: 'invalid' }, 400);
   const channel = typeof body.channel === 'string' ? meta.channels[body.channel] : undefined;
-  if (!channel || (channel.type !== 'rpc' && channel.type !== 'attached')) {
-    return controlResponse(res, { ok: false, error: 'channel' }, 409);
-  }
+  const { result, status } = await dispatchSessionControl(channel, body.view, control);
+  controlResponse(res, result, status);
+}
+
+function controlConflict(error) {
+  return { status: 409, result: { ok: false, error } };
+}
+
+async function dispatchSessionControl(channel, view, control) {
+  if (!channel || (channel.type !== 'rpc' && channel.type !== 'attached'))
+    return controlConflict('channel');
   const ch = channel.name;
   const worker = rpcWorkers.get(ch);
   const owner = attachments.get(ch);
-  if (!isOnline(channel)) return controlResponse(res, { ok: false, error: 'offline' }, 409);
+  if (!isOnline(channel)) return controlConflict('offline');
   const target = worker || owner;
-  if (body.view !== target.view)
-    return controlResponse(res, { ok: false, error: 'disconnected' }, 409);
-  if (owner && (owner.controls !== CONTROL_PROTOCOL || control.action === 'clearQueue')) {
-    const error = control.action === 'clearQueue' ? 'mode' : 'legacy';
-    return controlResponse(res, { ok: false, error }, 409);
-  }
-  if (target.control) return controlResponse(res, { ok: false, error: 'pending' }, 409);
+  if (view !== target.view) return controlConflict('disconnected');
+  if (owner && (owner.controls !== CONTROL_PROTOCOL || control.action === 'clearQueue'))
+    return controlConflict(control.action === 'clearQueue' ? 'mode' : 'legacy');
+  if (target.control) return controlConflict('pending');
 
   // Once dispatched, the wait belongs to this Pi target, not the HTTP client.
   const controller = new AbortController();
@@ -725,8 +777,7 @@ async function handleBrowserControl(req, res) {
       : await waitForReply(owner, control.action, controller.signal, (id) => {
           owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
         });
-    if (controller.signal.aborted)
-      return controlResponse(res, { ok: false, error: 'disconnected' }, 409);
+    if (controller.signal.aborted) return controlConflict('disconnected');
     if (
       result.ok &&
       (control.action === 'steer' || control.action === 'followUp') &&
@@ -734,7 +785,7 @@ async function handleBrowserControl(req, res) {
     ) {
       appendMessage(ch, { kind: 'chat', author: 'rob', text: control.text });
     }
-    controlResponse(res, result);
+    return { result };
   } finally {
     target.control = undefined;
     target.controlAction = undefined;
@@ -1581,6 +1632,7 @@ function renderHtml() {
   let slashDismissed;
   let slashRequest;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
+  const sessionAliases = ${JSON.stringify(SESSION_ALIASES)};
   const thinkingLevels = ${JSON.stringify(THINKING_LEVELS)};
   const el = (id) => document.getElementById(id);
   const composer = el('input');
@@ -1665,6 +1717,7 @@ function renderHtml() {
   }
 
   function resetControls() {
+    closeSlash();
     controlEpoch++;
     controlRequest?.abort();
     controlRequest = undefined;
@@ -1720,6 +1773,18 @@ function renderHtml() {
     options[index].scrollIntoView({ block: 'nearest' });
   }
 
+  function slashRank(name, query) {
+    const lower = name.toLowerCase();
+    if (lower === query) return 0;
+    if (lower.startsWith(query)) return 1;
+    let from = 0;
+    for (const char of query) {
+      from = lower.indexOf(char, from) + 1;
+      if (!from) return -1;
+    }
+    return 2;
+  }
+
   function renderSlash() {
     const token = slashToken();
     if (!token || composing || document.activeElement !== composer || slashDismissed === composer.value) {
@@ -1729,8 +1794,14 @@ function renderHtml() {
     const channel = channels.find(c => c.name === currentChannel);
     const workerNames = controlsConnected && channel?.type === 'rpc' && channel.controlView
       ? channel.slashNames || [] : [];
-    const matches = [...boardNames, ...workerNames.map(name => '/' + name)]
-      .filter(name => name.toLowerCase().startsWith(token.toLowerCase()));
+    const aliases = controlView && channel?.controls && channel.sessionSettings && !controlRequest
+      ? Object.keys(sessionAliases).filter(name => name !== '/model' || !channel.busy) : [];
+    const query = token.toLowerCase();
+    const matches = [...boardNames, ...aliases, ...workerNames.map(name => '/' + name)]
+      .map(name => ({ name, rank: slashRank(name, query) }))
+      .filter(match => match.rank >= 0)
+      .sort((a, b) => a.rank - b.rank || Number(b.name === token) - Number(a.name === token))
+      .map(match => match.name);
     if (!matches.length) { closeSlash(); return; }
     if (matches.length === slashMatches.length && matches.every((name, i) => name === slashMatches[i])) return;
     const selected = matches.indexOf(slashMatches[slashIndex]);
@@ -1740,13 +1811,13 @@ function renderHtml() {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
-      option.textContent = name;
-      option.onclick = () => insertSlash(name);
+      option.textContent = Object.hasOwn(sessionAliases, name) ? name + ' ' + sessionAliases[name] : name;
+      option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
       return option;
     }));
     list.hidden = false;
     composer.setAttribute('aria-expanded', 'true');
-    selectSlash(selected < 0 ? Math.max(0, matches.indexOf(token)) : selected);
+    selectSlash(selected < 0 ? 0 : selected);
   }
 
   function updateDraft() {
@@ -1825,6 +1896,16 @@ function renderHtml() {
     model: 'Model not changed. Check the provider and model ID in Pi.',
   };
 
+  function showSettingResult(action, data) {
+    if (action === 'thinking') {
+      el('thinkingLevel').value = data.level;
+      showControlResult('Effective thinking: ' + data.level + '.');
+    } else {
+      setThinkingOptions(thinkingLevels, 'off');
+      showControlResult('Model changed for this session. Refresh status for thinking levels.');
+    }
+  }
+
   async function runControl(action) {
     const channel = channels.find(c => c.name === currentChannel);
     if (!controlView || !channel?.controls || controlRequest) return;
@@ -1880,13 +1961,7 @@ function renderHtml() {
         if (el('sessionName').value === args.name) el('sessionName').value = '';
         showControlResult('Session renamed.');
       } else if (action === 'compact') showControlResult('Compaction complete.');
-      else if (action === 'thinking') {
-        el('thinkingLevel').value = data.level;
-        showControlResult('Effective thinking: ' + data.level + '.');
-      } else if (action === 'model') {
-        setThinkingOptions(thinkingLevels, 'off');
-        showControlResult('Model changed for this session. Refresh status for thinking levels.');
-      }
+      else if (action === 'thinking' || action === 'model') showSettingResult(action, data);
     } catch {
       if (epoch === controlEpoch) showControlResult('Lost contact with the board. Check the session before retrying.');
     } finally {
@@ -2030,6 +2105,7 @@ function renderHtml() {
     const text = composer.value;
     const token = text.trimStart().split(/\\s/, 1)[0];
     if (!token) return;
+    const alias = Object.hasOwn(sessionAliases, token) ? token.slice(1) : null;
     const keepDraft = token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
     const epoch = controlEpoch;
     const revision = draftRevision;
@@ -2044,13 +2120,16 @@ function renderHtml() {
       if (!keepDraft || epoch !== controlEpoch) return;
       if (!data.ok) {
         showControlResult({
-          'slash-unavailable': 'Command unavailable. Type / for suggestions, or restart the worker to refresh them.',
+          'slash-unavailable': 'Command unavailable. Type / for suggestions.',
           'slash-length': 'Keep slash commands to 8,192 characters or fewer.',
+          'slash-skill': 'Pi could not read the skill file. Check the worker before retrying.',
+          'slash-usage': 'Use ' + token + ' ' + sessionAliases[token] + ' or the Session controls.',
           'shell-command': 'Shell commands are not accepted by the board.',
-        }[data.error] || controlErrors[data.error] || 'Pi did not acknowledge the command. Check the worker before retrying.');
+        }[data.error] || controlErrors[data.error] || controlFailures[alias] || 'Pi did not acknowledge the command. Check the worker before retrying.');
       } else {
         if (!composing && revision === draftRevision && composer.value === text) composer.value = '';
-        showControlResult('Pi handled the command.');
+        if (alias) showSettingResult(alias, data);
+        else showControlResult(data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the command.');
       }
     } catch {
       if (epoch === controlEpoch) showControlResult('Lost contact with the board. Check the session before retrying.');
@@ -2278,6 +2357,7 @@ async function handleRequest(req, res) {
       pendingTimeout: null,
       view: randomUUID(),
       controls: body.controls === CONTROL_PROTOCOL ? CONTROL_PROTOCOL : undefined,
+      sessionSettings: body.controls === CONTROL_PROTOCOL && body.sessionSettings === true,
       replies: new Map(),
     };
     attachments.set(ch, owner);

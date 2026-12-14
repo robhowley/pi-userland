@@ -43,10 +43,11 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         apiKey: 'secret',
         baseUrl: 'https://hidden.invalid',
       },
-      isStreaming: busy,
-      isCompacting: false,
+      isStreaming: busy || commandConfig.stateBusy === true,
+      isCompacting: commandConfig.compacting === true,
       thinkingLevel: level,
-      pendingMessageCount: queue.steering.length + queue.followUp.length,
+      pendingMessageCount:
+        queue.steering.length + queue.followUp.length + (commandConfig.pending ?? 0),
     };
     if (!ready) {
       send({ ...response, id: 'not-the-request', data });
@@ -57,7 +58,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       }
       ready = true;
     }
-    reply(data);
+    if (commandConfig.holdState && request.id !== 'mirc-ready')
+      void holdReply('state-reply').then(() => reply(data));
+    else reply(data);
   } else if (request.type === 'get_commands') {
     const respond = () => {
       if (commandConfig.unsupported) {
@@ -76,14 +79,23 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       await holdReply('reply');
     }
     const name = request.message.split(' ', 1)[0].slice(1);
-    if (
-      request.message.startsWith('/') &&
-      Array.isArray(commandConfig.commands) &&
-      commandConfig.commands.some((c) => c?.source === 'extension' && c.name === name)
-    ) {
-      if (name === 'Refused') send({ ...response, success: false, error: 'private slash error' });
-      else if (commandConfig.legacy) reply();
-      else reply({ disposition: name === 'Unexpected' ? 'started' : 'handled' });
+    const kinds = ['extension', ...(name.startsWith('skill:') ? ['skill'] : []), 'prompt'];
+    const kind =
+      request.message.startsWith('/') && Array.isArray(commandConfig.commands)
+        ? kinds.find((source) =>
+            commandConfig.commands.some((c) => c?.source === source && c.name === name),
+          )
+        : undefined;
+    if (kind) {
+      if (name === 'Refused' || (kind !== 'extension' && commandConfig.busyOnPrompt)) {
+        send({ ...response, success: false, error: 'private slash error' });
+      } else if (commandConfig.legacy) reply();
+      else
+        reply({
+          disposition:
+            commandConfig.dispositions?.[name] ??
+            (kind === 'extension' && name !== 'Unexpected' ? 'handled' : 'started'),
+        });
       continue;
     }
     if (busy && !request.streamingBehavior) {

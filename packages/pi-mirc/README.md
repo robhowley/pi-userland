@@ -36,12 +36,13 @@ This is off by default and ignored by Pi versions without `pi.getSettings()`. A 
 
 ## Browser slash commands
 
-Type `/` at the start of the composer. Use the arrow keys to select a command, then press Tab or Enter to insert it. Clicking or tapping a suggestion also inserts it without sending. Esc dismisses the list, so the next Enter submits the text as typed.
+Type `/` at the start of the composer. Search ignores case and ranks exact matches, prefixes, then matches with letters in order. Use the arrow keys and Tab or Enter to insert a suggestion without sending. Clicking or tapping also inserts it. Esc dismisses the list, so the next Enter submits the text as typed.
 
-- Board commands are available on every channel, even if no Pi is connected, and ignore case. Browser workers can offer registered extension commands if the board verifies Pi 1.2 or newer in the 1.x series. These commands require exact case and aren't forwarded to attached terminals.
-- The board loads suggestions at worker startup. Sending a listed extension command checks the exact name against Pi's current list and refreshes the suggestions if they changed. If that check fails, only board commands are suggested. Restart the worker to load suggestions again.
-- Pi's list doesn't say whether a command needs a terminal or dialog. The board doesn't show extension dialogs or answer them for you. Prompt templates, skills, Pi's built-in and bundled extension commands, `/mirc`, and leading `!`/`!!` shell commands aren't forwarded as browser commands.
-- A registered extension command can run while Pi is busy, but not during a board model change or compaction. The board never asks Pi to queue slash text. Checking the name and sending it are separate RPC calls. If the registry changes between them, an idle Pi can still treat a removed command as ordinary input. If a command times out, check Pi before retrying.
+- Board commands appear first for `/`, work on every channel, and ignore case. Ready browser workers on verified Pi 1.2 or newer in the 1.x series can also offer registered extension commands, prompt templates, and `/skill:<name>` commands. These use the exact registered spelling. They are not forwarded to an attached terminal.
+- The board loads worker suggestions at startup and rechecks the exact name and kind before sending a listed command. New names appear on recheck or worker restart. Built-in and reserved commands (including `/mirc`), leading `!` or `!!` shell commands, and inline `!{…}` in worker slash input are not forwarded.
+- An extension command can run while Pi is busy, but not during a board model change or compaction. A prompt template or skill requires an idle worker and may start a model turn. The board never asks Pi to queue slash text or shows or answers extension dialogs.
+- Pi's registry check and prompt submission are separate calls. A resource can change after the check, including a skill file after its readability check. Pi can then treat stale slash text as ordinary input. Pi input hooks can also handle or rewrite template and skill invocations before expansion. The board does not retry or fall back to chat. If acknowledgement times out, check Pi before retrying.
+- With supported **Session** controls, `/model <provider/model-id>` and `/thinking <level>` set a value on the selected worker or attached terminal. Both require explicit values; use **Session** if you don't know which value to enter. `/settings`, `/tree`, and `/scoped-models` stay in the terminal.
 
 ## Browser session controls
 

@@ -429,6 +429,8 @@ export default function (pi: ExtensionAPI) {
             cwd: ctx.cwd,
             topic: `Terminal session in ${ctx.cwd}`,
             controls: CONTROL_PROTOCOL,
+            sessionSettings:
+              (ctx.mode === 'tui' || ctx.mode === 'rpc') && supportsSessionSettings(VERSION),
           });
           const info = (await res.json()) as {
             channel?: string;
