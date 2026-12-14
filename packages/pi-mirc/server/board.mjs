@@ -20,28 +20,27 @@ import {
   waitForReply,
 } from './worker-controls.mjs';
 
-const PORT = Number(process.env.PI_BOARD_PORT || 8787);
+const PORT = Number(process.env.PI_MIRC_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
-  throw new Error('PI_BOARD_PORT must be an integer from 1 to 65535');
+  throw new Error('PI_MIRC_PORT must be an integer from 1 to 65535');
 }
-const DATA_DIR = path.resolve(process.env.PI_BOARD_DIR || './.pi-irc-board');
+const DATA_DIR = path.resolve(process.env.PI_MIRC_DIR || './.pi-irc-board');
 const CHANNELS_DIR = path.join(DATA_DIR, 'channels');
 const META_FILE = path.join(DATA_DIR, 'meta.json');
-const WORKER_CLI = process.env.PI_BOARD_PI;
-const HOST_CLI = process.env.PI_BOARD_HOST_CLI;
+const WORKER_CLI = process.env.PI_MIRC_PI;
+const HOST_CLI = process.env.PI_MIRC_HOST_CLI;
 const WORKER_START_TIMEOUT = 10_000;
 const HANDSHAKE_ID = 'mirc-ready';
 const ATTACH_STREAM_TIMEOUT = 3000;
 
 fs.mkdirSync(CHANNELS_DIR, { recursive: true });
 
-function getLanIp() {
-  for (const ifaces of Object.values(os.networkInterfaces())) {
+function getLanAddress() {
+  for (const [name, ifaces] of Object.entries(os.networkInterfaces())) {
     for (const iface of ifaces || []) {
-      if (iface.family === 'IPv4' && !iface.internal) return iface.address;
+      if (iface.family === 'IPv4' && !iface.internal) return { name, address: iface.address };
     }
   }
-  return '127.0.0.1';
 }
 
 function sanitizeChannel(name) {
@@ -234,7 +233,7 @@ function ensureRpcWorker(ch) {
       const command = args[0] || executable;
       appendMessage(ch, {
         kind: 'system',
-        text: `pi-${ch} failed to start (${command}; ${reason})${diagnostic}.${unsent} Check PI_BOARD_PI or PATH, then send a message to retry.`,
+        text: `pi-${ch} failed to start (${command}; ${reason})${diagnostic}.${unsent} Check PI_MIRC_PI or PATH, then send a message to retry.`,
       });
     }
   }
@@ -1841,7 +1840,8 @@ function renderHtml() {
 </html>`;
 }
 
-const LAN_IP = getLanIp();
+const lan = getLanAddress();
+const LAN_IP = lan?.address ?? '127.0.0.1';
 let listening = false;
 
 const server = http.createServer(async (req, res) => {
@@ -2050,6 +2050,41 @@ function listen(listener, host) {
   });
 }
 
+function advertiseLocal({ name, address }) {
+  let registrar;
+  try {
+    registrar = spawn(
+      '/usr/bin/dns-sd',
+      ['-i', name, '-P', 'mirc', '_http._tcp', 'local', String(PORT), 'mirc.local.', address],
+      { stdio: 'ignore' },
+    );
+  } catch {
+    return;
+  }
+  // Bonjour is optional. Neither starting nor keeping this process proves the name resolves.
+  registrar.on('error', () => {});
+
+  let exitSignal;
+  let killTimeout;
+  const forceStop = () => registrar.kill('SIGKILL');
+  function stop(signal) {
+    if (exitSignal) return;
+    exitSignal = signal;
+    registrar.kill();
+    killTimeout = setTimeout(forceStop, 1000);
+  }
+  const signals = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+  for (const signal of signals) process.on(signal, stop);
+  process.once('exit', forceStop);
+  registrar.once('close', () => {
+    clearTimeout(killTimeout);
+    for (const signal of signals) process.off(signal, stop);
+    process.off('exit', forceStop);
+    // The child has been reaped. Restore the board's normal signal exit.
+    if (exitSignal) process.kill(process.pid, exitSignal);
+  });
+}
+
 try {
   await listen(server, LAN_IP);
   if (LAN_IP !== '127.0.0.1') {
@@ -2059,8 +2094,16 @@ try {
   listening = true;
   console.log(`mPiRC LAN URL:   http://${LAN_IP}:${PORT}`);
   console.log(`mPiRC host URL:  http://127.0.0.1:${PORT}`);
-  console.log(`mPiRC mDNS URL:  http://${os.hostname()}:${PORT}`);
 } catch (err) {
   console.error(`mPiRC could not listen: ${err.message}`);
   process.exit(1);
+}
+
+if (
+  process.platform === 'darwin' &&
+  process.env.PI_MIRC_ADVERTISE_LOCAL === '1' &&
+  lan &&
+  !lan.address.startsWith('127.')
+) {
+  advertiseLocal(lan);
 }

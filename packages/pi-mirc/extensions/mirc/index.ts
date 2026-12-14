@@ -32,10 +32,10 @@ function hostCli() {
 }
 
 export default function (pi: ExtensionAPI) {
-  const port = process.env['PI_BOARD_PORT'] || '8787';
+  const port = process.env['PI_MIRC_PORT'] || '8787';
   const baseUrl = `http://127.0.0.1:${port}`;
   const boardScript =
-    process.env['PI_BOARD_SCRIPT'] ||
+    process.env['PI_MIRC_SCRIPT'] ||
     fileURLToPath(new URL('../../server/board.mjs', import.meta.url));
   let attachment: Attachment | undefined;
   let pendingChange = Promise.resolve();
@@ -65,10 +65,15 @@ export default function (pi: ExtensionAPI) {
     const existing = await health();
     if (existing) return existing;
 
+    const settings = pi.getSettings?.() as { mirc?: { advertiseLocal?: unknown } } | undefined;
     const child = spawn(process.execPath, [boardScript], {
       cwd,
       detached: true,
-      env: { ...process.env, PI_BOARD_HOST_CLI: hostCli() },
+      env: {
+        ...process.env,
+        PI_MIRC_HOST_CLI: hostCli(),
+        PI_MIRC_ADVERTISE_LOCAL: settings?.mirc?.advertiseLocal === true ? '1' : '0',
+      },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
     let stderr = '';

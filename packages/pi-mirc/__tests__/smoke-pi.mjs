@@ -13,10 +13,11 @@ const [pi, shimDir] = process.argv.slice(2);
 assert(pi && path.isAbsolute(pi), 'Pass the exact absolute Pi executable path');
 if (shimDir) assert(path.isAbsolute(shimDir), 'Pass an absolute cmux shim directory');
 
-function launchRpc(harness, args) {
+function launchRpc(harness, args, env = {}) {
   const proc = harness.launch(pi, ['--mode', 'rpc', ...args], {
     PATH: [shimDir, '/usr/bin:/bin'].filter(Boolean).join(':'),
     CMUX_PI_HOOKS_DISABLED: '1',
+    ...env,
   });
   const records = [];
   let buf = '';
@@ -152,7 +153,7 @@ try {
     assert.equal(state.data.messageCount, 0);
     await direct.shutdown();
     console.log(`Direct CLI: ${pi} returned get_state for a new isolated --session path`);
-    await standalone.startBoard({ PI_BOARD_PI: pi });
+    await standalone.startBoard({ PI_MIRC_PI: pi });
     await checkWorker(standalone, 'standalone');
   } finally {
     await standalone.cleanup();
@@ -160,8 +161,23 @@ try {
 
   const viaExtension = await setup(board);
   try {
+    const lanIp = '192.0.2.25';
+    const obsolete = path.join(viaExtension.root, 'obsolete');
+    await fs.writeFile(
+      path.join(viaExtension.env.PI_CODING_AGENT_DIR, 'settings.json'),
+      '{"mirc":{"advertiseLocal":true}}',
+    );
     await viaExtension.releasePort();
-    const parent = launchRpc(viaExtension, ['--no-session', '--no-extensions', '-e', packed]);
+    const parent = launchRpc(viaExtension, ['--no-session', '--no-extensions', '-e', packed], {
+      TEST_LAN_IP: lanIp,
+      TEST_BONJOUR: 'missing',
+      // Legacy overrides must not affect the server, state directory or worker.
+      PI_BOARD_PORT: 'obsolete',
+      PI_BOARD_DIR: obsolete,
+      PI_BOARD_SCRIPT: obsolete,
+      PI_BOARD_PI: obsolete,
+      PI_BOARD_HOST_CLI: obsolete,
+    });
     const commands = await parent.send({ id: 'commands', type: 'get_commands' });
     assert.equal(commands.success, true);
     assert.deepEqual(
@@ -196,7 +212,18 @@ try {
     } finally {
       await new Promise((resolve) => foreign.close(resolve));
     }
-    await command('attach', '/mirc Desk', 'Attached to #desk');
+    await command(
+      'attach',
+      '/mirc Desk',
+      `Attached to #desk → http://${lanIp}:${viaExtension.port}`,
+    );
+    await assert.rejects(fs.stat(obsolete), { code: 'ENOENT' });
+    const registration = JSON.parse(await fs.readFile(viaExtension.env.TEST_BONJOUR_LOG, 'utf8'));
+    assert.deepEqual(registration.args.slice(-3), [
+      String(viaExtension.port),
+      'mirc.local.',
+      lanIp,
+    ]);
     assert.deepEqual(await control(viaExtension, 'desk', 'status'), {
       ok: true,
       busy: false,
@@ -224,6 +251,7 @@ try {
       'Track the detached server for cleanup',
     );
     await checkWorker(viaExtension, 'extension-started');
+    console.log('Packed extension: legacy env keys ignored; Bonjour stub used the custom port');
     await command('detach', '/mirc detach', 'Detached from #desk');
     await command('default-channel', '/mirc', 'Attached to #project');
     await command('off', '/mirc off', 'Detached from #project');
