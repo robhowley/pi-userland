@@ -1137,12 +1137,11 @@ function renderHtml() {
 
     .msg { line-height: 1.45; font-size: 14px; word-break: break-word; }
     .msg .ts { color: var(--muted); font-size: 12px; margin-right: 6px; font-family: var(--font-mono); }
-    .msg .nick { font-weight: bold; margin-right: 6px; font-family: var(--font-mono); }
+    .msg .nick { font-weight: bold; font-family: var(--font-mono); }
     .nick.human { color: var(--human); }
     .nick.agent { color: var(--agent); }
     .msg.system { color: var(--muted); font-size: 12px; font-family: var(--font-mono); }
-    .msg pre {
-      margin: 4px 0 0 0;
+    .msg .chat-body {
       white-space: pre-wrap;
       font-family: var(--font-body);
     }
@@ -1158,12 +1157,10 @@ function renderHtml() {
       text-align: right;
       border-right: 1px solid var(--border);
       padding-right: 8px;
-      margin-right: 0;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    [data-theme="irssi"] .msg pre, [data-theme="glowingbear"] .msg pre { margin: 0; }
     [data-theme="irssi"] .msg.system, [data-theme="glowingbear"] .msg.system { display: block; }
 
     /* Textual Zebra Striping */
@@ -1742,13 +1739,13 @@ function renderHtml() {
       } else if (currentTheme === "textual" || currentTheme === "colloquy") {
         nickDisplay = \`\${escapeHtml(m.author)}:\`;
       }
-      div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span><pre>\${escapeHtml(m.text)}</pre>\`;
+      div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span> <span class="chat-body">\${escapeHtml(m.text)}</span>\`;
     }
     if (m.requestId) {
       const reference = document.createElement("span");
       reference.className = "ts";
       reference.textContent = " [request " + m.requestId + "]";
-      (div.querySelector("pre") || div).appendChild(reference);
+      (div.querySelector(".chat-body") || div).appendChild(reference);
     }
     log.appendChild(div);
     log.scrollTop = log.scrollHeight;
