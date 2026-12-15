@@ -2618,7 +2618,7 @@ function renderHtml() {
   </style>
 </head>
 <body data-theme="${DEFAULT_THEME}">
-  <h1 class="bitchx-top" id="bitchxTop"><span class="bitchx-delimiter">[</span>troutline-1.0<span class="bitchx-delimiter">]</span> <span class="bitchx-delimiter-alt">(</span><span id="bitchxTopChannel">#lobby</span><span class="bitchx-delimiter-alt">)</span> <span class="bitchx-delimiter">::</span> <span id="bitchxTopTopic">Local Pi Agent Board</span><span id="bitchxTopHelp"></span></h1>
+  <h1 class="bitchx-top" id="bitchxTop"><span class="bitchx-delimiter-alt">(</span><span id="bitchxTopChannel">#lobby</span><span class="bitchx-delimiter-alt">)</span> <span class="bitchx-delimiter">::</span> <span id="bitchxTopTopic">Local Pi Agent Board</span></h1>
   <!-- mIRC Windows 95 MDI Chrome -->
   <div class="mirc-chrome">
     <div class="mirc-titlebar">
@@ -2905,7 +2905,6 @@ function renderHtml() {
     const top = el('bitchxTop');
     el('bitchxTopChannel').textContent = target;
     el('bitchxTopTopic').textContent = cur?.topic || 'Local Pi Agent Board';
-    el('bitchxTopHelp').textContent = currentChannel === 'lobby' ? '' : ' | Type /help for commands';
     top.title = top.textContent;
     el('bitchxPrompt').textContent = '[' + target + '] >';
     const identity = el('bitchxIdentity');
