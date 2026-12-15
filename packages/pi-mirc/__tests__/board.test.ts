@@ -812,6 +812,39 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
   }
 });
 
+test('named slap uses the selected terminal abort, not input or a same-name replacement', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const original = extension();
+  const replacement = extension();
+  await original.command('desk');
+  const view = (await state('desk'))!.controlView;
+  expect(await send('lobby', '/slap PI-DESK', view)).toEqual({
+    ok: false,
+    error: '#desk is idle.',
+  });
+  original.isIdle.mockReturnValue(false);
+  await original.emit('agent_start');
+  const log = await messages('desk');
+  expect(await send('lobby', '/slap PI-DESK', view)).toEqual({ ok: true });
+  await waitFor(() => original.abort.mock.calls.length, 'slap reaches ctx.abort');
+  expect(await messages('desk')).toEqual(log);
+
+  await original.command('detach');
+  await replacement.command('desk');
+  replacement.isIdle.mockReturnValue(false);
+  await replacement.emit('agent_start');
+  expect(await send('lobby', '/slap DESK', view)).toEqual({ ok: false, error: 'disconnected' });
+  const currentView = (await state('desk'))!.controlView;
+  expect(await send('lobby', '/slap DESK', currentView)).toEqual({ ok: true });
+  await waitFor(() => replacement.abort.mock.calls.length, 'bare channel name reaches new owner');
+  expect(original.abort).toHaveBeenCalledTimes(1);
+  expect(replacement.abort).toHaveBeenCalledTimes(1);
+  expect(original.sendUserMessage).not.toHaveBeenCalled();
+  expect(replacement.sendUserMessage).not.toHaveBeenCalled();
+  await replacement.command('detach');
+});
+
 test('a second terminal cannot take a live channel and can reuse it after owner detach', async () => {
   harness = await setup();
   await harness.startBoard();
@@ -2005,6 +2038,101 @@ async function submitFresh(view: string | null, generation?: string | null) {
   ).json() as Promise<{ ok: boolean; generation?: string; error?: string }>;
 }
 
+test('named slap aborts only the resolved busy worker without logging or forwarding the command', async () => {
+  harness = await setup();
+  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.writeFile(
+    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    JSON.stringify({ channels: { 'pi-work': { name: 'pi-work', type: 'rpc', cwd: harness.cwd } } }),
+  );
+  const worker = await startControlWorker();
+  await worker.configureCommands({ commands: ['SlAp', 'slap:1'].map(registered) });
+  await worker.start('work');
+  await worker.start('other');
+  await waitForNames('work');
+  const work = (await state('work'))!;
+  const other = (await state('other'))!;
+  expect(await send('lobby', '/slap #work', work.controlView)).toEqual({
+    ok: false,
+    error: '#work is idle.',
+  });
+  for (const name of ['work', 'other']) {
+    await send(name, 'hold run');
+    await waitFor(async () => (await state(name))?.status === 'thinking...', `${name} busy`);
+  }
+  for (const [text, error] of [
+    ['/SlAp', /Usage/],
+    ['/slap pi-work', /Ambiguous.*#channel or @pi-channel/],
+    ['/slap #pi-work', /offline/],
+    ['/slap #work!', /Unknown/],
+    ['/slap @pi-work extra', /Usage/],
+    ['/slap #lobby', /Unknown/],
+    ['/slap @dispatcher', /Unknown/],
+  ] as const) {
+    expect(await send('work', text, work.controlView)).toEqual({
+      ok: false,
+      error: expect.stringMatching(error),
+    });
+  }
+  for (const view of [undefined, null, other.controlView]) {
+    expect(await send('other', '/slap @pi-work', view)).toEqual({
+      ok: false,
+      error: 'disconnected',
+    });
+  }
+  expect(await send('work', '/slap:1 keep this command', work.controlView)).toEqual({ ok: true });
+  const gate = worker.options.TEST_RPC_GATE;
+  await fs.unlink(gate);
+  await send('lobby', '/open pi-work queued at startup');
+  expect(await send('lobby', '/slap #pi-work')).toEqual({
+    ok: false,
+    error: '#pi-work is still starting.',
+  });
+  await fs.writeFile(gate, 'ready');
+  await waitFor(
+    async () =>
+      JSON.stringify(await messages('pi-work')).includes('fixture received: queued at startup'),
+    'slap did not clear the startup queue',
+  );
+
+  const before = await Promise.all(['work', 'other', 'lobby'].map(messages));
+  const observer = await harness.fetchBoard(`${harness.url}/api/events`, {
+    signal: AbortSignal.timeout(3000),
+  });
+  const reader = observer.body!.getReader();
+  try {
+    expect(await send('other', '\t/SLAP  @Pi-WORK  ', work.controlView)).toEqual({ ok: true });
+    const decoder = new TextDecoder();
+    let feed = '';
+    while (!feed.includes('"channel":"work","status":"idle"')) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error('Missing worker idle event');
+      feed += decoder.decode(value, { stream: true });
+    }
+    expect(feed).not.toMatch(/event: (message|control)|large trout/);
+  } finally {
+    await reader.cancel();
+  }
+  expect(await Promise.all(['work', 'other', 'lobby'].map(messages))).toEqual(before);
+  expect(await state('other')).toMatchObject({
+    status: 'thinking...',
+    controlView: other.controlView,
+  });
+  expect(await state('work')).toMatchObject({ status: 'idle', controlView: work.controlView });
+  const commands = await worker.commands();
+  expect(commands.filter(({ type }) => type === 'abort')).toEqual([
+    { type: 'abort', id: expect.stringMatching(/^mirc-control-/) },
+  ]);
+  expect(commands.filter(({ type }) => type === 'prompt').map(({ message }) => message)).toEqual([
+    'hold run',
+    'hold run',
+    '/slap:1 keep this command',
+    'queued at startup',
+  ]);
+  await send('other', '/stop');
+  await waitFor(async () => (await state('other'))?.status === 'idle', 'ordinary stop still works');
+});
+
 test('native /new vetoes or commits on the exact idle worker; stale targets never receive work', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0');
@@ -2044,6 +2172,7 @@ test('native /new vetoes or commits on the exact idle worker; stale targets neve
   for (const [ch, text] of [
     ['work', 'old draft'],
     ['work', '/stop'],
+    ['lobby', '/slap #work'],
     ['lobby', '/kill work'],
     ['lobby', '/open work old draft'],
     ['work', '/new'],
@@ -2074,6 +2203,10 @@ test('native /new vetoes or commits on the exact idle worker; stale targets neve
   ] as const) {
     expect(await send(ch, text, view)).toEqual({ ok: false, error: 'disconnected' });
   }
+  expect(await send('lobby', '/slap #work', (await state('work'))!.controlView)).toEqual({
+    ok: false,
+    error: 'disconnected', // Even the fresh view cannot authorize the old (null) generation.
+  });
   const commitDir = path.join(path.dirname(start.session), 'work.sessions');
   const selection = JSON.parse(await fs.readFile(path.join(commitDir, 'active.json'), 'utf8'));
   expect(selection).toEqual({
@@ -5327,7 +5460,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(input.value).toBe('/compact');
 });
 
-test('browser slap completes partial input but submits exact commands only to the local transcript', async () => {
+test('browser completes slap without sending and keeps bare slap in the local transcript', async () => {
   harness = await setup();
   await harness.startBoard();
   const channels = [
@@ -5397,12 +5530,12 @@ test('browser slap completes partial input but submits exact commands only to th
   event('error');
   log.scrollTop = 0;
   type('  /SLAP  <guest> & friends  ');
+  const localRows = log.children.length;
   await submit();
-  expect(log.children.at(-1)?.innerHTML).toContain(
-    'rob slaps &lt;guest&gt; &amp; friends around a bit with a large trout',
-  );
+  expect(log.children).toHaveLength(localRows);
+  expect(node('controlResult').textContent).toContain('Usage: /slap <agent>');
   expect(log.scrollTop).toBe(0);
-  expect(input.value).toBe('');
+  expect(input.value).toBe('  /SLAP  <guest> & friends  ');
   expect(fetch).not.toHaveBeenCalled();
   expect(confirm).not.toHaveBeenCalled();
 
@@ -5417,6 +5550,81 @@ test('browser slap completes partial input but submits exact commands only to th
   expect(fetch).not.toHaveBeenCalled();
   await run("switchChannel('work')");
   expect(log.children.some((row) => row.className === 'msg system')).toBe(false);
+});
+
+test('browser sends the drafted slap destination fences and displays only accepted local jokes', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const lobby = { name: 'lobby', type: 'lobby' };
+  const desk = { name: 'desk', type: 'attached', controlView: 'desk-view' };
+  const work = {
+    name: 'work',
+    type: 'rpc',
+    controlView: 'work-view',
+    generation: 'work-generation',
+  };
+  const channels = [lobby, desk, work];
+  const requests: unknown[] = [];
+  let reply!: (response: Response) => void;
+  const { node, run, event } = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json(channels);
+    if (route === '/api/send') {
+      requests.push(JSON.parse(init!.body as string));
+      return new Promise<Response>((resolve) => {
+        reply = resolve;
+      });
+    }
+    return Response.json([]);
+  }, 'desk');
+  event('channels', channels);
+  const input = node('input');
+  const jokeCount = () =>
+    node('log').children.filter((row) => row.innerHTML?.includes('large trout')).length;
+  const type = (text: string) => {
+    input.value = text;
+    run('updateDraft()');
+  };
+  const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
+
+  const text = '  /SLAP  @Pi-WORK  ';
+  type(text);
+  const accepted = submit();
+  expect(requests).toEqual([
+    { channel: 'desk', text, view: work.controlView, generation: work.generation, author: 'rob' },
+  ]);
+  expect(jokeCount()).toBe(0);
+  type('keep this newer draft');
+  reply(Response.json({ ok: true }));
+  await accepted;
+  expect(node('log').children.at(-1)).toMatchObject({
+    className: 'msg system',
+    innerHTML: expect.stringContaining('rob slaps pi-work around a bit with a large trout'),
+  });
+  expect(input.value).toBe('keep this newer draft');
+
+  type('/slap #work');
+  const refused = submit();
+  reply(Response.json({ ok: false, error: '#work is idle.' }));
+  await refused;
+  expect(node('controlResult').textContent).toBe('#work is idle.');
+  expect(jokeCount()).toBe(1);
+
+  for (const update of [{ controlView: 'replacement' }, { generation: 'fresh' }]) {
+    event('channels', channels);
+    type('/slap #work');
+    event('status', { channel: 'work', ...update });
+    await submit();
+    expect(node('controlResult').textContent).toContain('Slap target changed');
+    expect(requests).toHaveLength(2);
+  }
+  type('/slap #work');
+  const afterNavigation = submit();
+  await run("switchChannel('lobby')");
+  reply(Response.json({ ok: true }));
+  await afterNavigation;
+  expect(jokeCount()).toBe(0);
+  await run("switchChannel('desk')");
+  expect(jokeCount()).toBe(0);
 });
 
 test('browser theme suggestions stage a skin and only apply it on submit, including without a worker', async () => {

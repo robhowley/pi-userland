@@ -143,6 +143,21 @@ function getLanAddress() {
   }
 }
 
+function resolveSlap(text, channels) {
+  const name = text.trim().slice('/slap'.length).trim().toLowerCase();
+  if (!name || /\s/.test(name)) return { error: 'Usage: /slap <agent> (one target).' };
+  const matches = channels.filter((channel) => {
+    if (channel.type !== 'rpc' && channel.type !== 'attached') return false;
+    const ch = channel.name.toLowerCase();
+    if (name.startsWith('#')) return name === `#${ch}`;
+    if (name.startsWith('@')) return name === `@pi-${ch}`;
+    return name === ch || name === `pi-${ch}`;
+  });
+  if (matches.length > 1) return { error: 'Ambiguous slap target. Use #channel or @pi-channel.' };
+  if (!matches.length) return { error: 'Unknown slap target. Use #channel or @pi-channel.' };
+  return { target: matches[0] };
+}
+
 function sanitizeChannel(name) {
   return (
     name
@@ -1097,9 +1112,42 @@ function handleBoardCommand(ch, cmd, parts) {
   return {};
 }
 
+async function handleSlap(text, body) {
+  const { target, error } = resolveSlap(text, Object.values(meta.channels));
+  if (error) return { ok: false, error };
+  const { name } = target;
+  const worker = rpcWorkers.get(name);
+  if (worker && !worker.ready) return { ok: false, error: `#${name} is still starting.` };
+  if (
+    !isOnline(target) ||
+    (worker &&
+      (!worker.proc.stdin.writable ||
+        worker.proc.exitCode !== null ||
+        worker.proc.signalCode !== null))
+  )
+    return { ok: false, error: `#${name} is offline.` };
+  if (body.view == null) return { ok: false, error: 'disconnected' };
+  const conflict = mutationConflict(name, body);
+  if (conflict) return conflict;
+  if (!target.busy) return { ok: false, error: `#${name} is idle.` };
+
+  if (worker) {
+    const reply = await rpc(worker, { type: 'abort' });
+    if (!reply.ok)
+      return {
+        ok: false,
+        error: 'Pi did not confirm the abort. Check the session before retrying.',
+      };
+  } else {
+    attachments.get(name).stream.write(eventFrame('control', { channel: name, action: 'abort' }));
+  }
+  return { ok: true };
+}
+
 async function handleSlash(ch, token, text, body) {
   const { view } = body;
   const cmd = token.toLowerCase();
+  if (cmd === '/slap') return handleSlap(text, body);
   if (cmd === '/new') {
     if (text.trimEnd() !== token)
       return {
@@ -2301,6 +2349,7 @@ function renderHtml() {
   const slapCommand = '/slap';
   const openUsage = ${JSON.stringify(BOARD_COMMANDS['/open'].args)};
   const sanitizeTarget = ${sanitizeChannel.toString()};
+  const resolveSlap = ${resolveSlap.toString()};
   const sessionAliases = ${JSON.stringify(
     Object.fromEntries(
       Object.entries(SESSION_ALIASES).map(
@@ -2593,8 +2642,9 @@ function renderHtml() {
 
   function updateDraft() {
     draftRevision++;
-    const { name, generation } = sendTarget(composer.value);
-    draftFor = { name, generation };
+    const text = composer.value;
+    const { target } = sendTarget(text);
+    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView };
     slashDismissed = undefined;
     updateCursor();
     closeSlash();
@@ -2904,8 +2954,10 @@ function renderHtml() {
 
   function sendTarget(text) {
     const [token, named] = text.trimStart().split(/\\s+/, 2);
-    const name = named && ['/open', '/kill'].includes(token.toLowerCase()) ? sanitizeTarget(named) : currentChannel;
-    return channels.find(c => c.name === name) || { name };
+    const cmd = token.toLowerCase();
+    if (cmd === slapCommand) return resolveSlap(text, channels);
+    const name = named && ['/open', '/kill'].includes(cmd) ? sanitizeTarget(named) : currentChannel;
+    return { target: channels.find(c => c.name === name) || { name } };
   }
 
   async function sendRaw(text, request) {
@@ -2913,21 +2965,27 @@ function renderHtml() {
     const nav = navigation;
     const epoch = controlEpoch;
     const [token] = text.trimStart().split(/\\s+/, 1);
-    const target = sendTarget(text);
+    const slap = token.toLowerCase() === slapCommand;
+    const { target, error } = sendTarget(text);
+    if (error) return { ok: false, error };
     const staleDraft = draftFor && (draftFor.name === target.name
       ? (draftFor.generation ?? null) !== (target.generation ?? null)
       : target.generation != null);
-    if (request && staleDraft) {
+    if (slap) {
+      if (draftFor?.text !== text || draftFor.name !== target.name || staleDraft || draftFor.view !== target.controlView)
+        return { ok: false, error: 'Slap target changed. Check the session and edit the command before retrying.' };
+    } else if (request && staleDraft) {
       if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
       draftFor = { name: target.name, generation: target.generation };
     }
     const needsLiveView = token.toLowerCase() === '/new' || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
-    const view = needsLiveView ? controlView : target?.controlView ?? null;
+    const view = slap ? draftFor.view ?? null : needsLiveView ? controlView : target.controlView ?? null;
+    const generation = slap ? draftFor.generation ?? null : target.generation;
     if (text.trim() === '/compact') showControlResult(compactProgress);
     const res = await fetch("/api/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel: currentChannel, view, generation: target?.generation, text, author: localNick })
+      body: JSON.stringify({ channel: currentChannel, view, generation, text, author: localNick })
     });
     const data = await res.json();
     // The command can cause its own channels event before this reply (e.g. /kill).
@@ -2949,7 +3007,13 @@ function renderHtml() {
       await switching;
       if (navigation !== destination || controlEpoch !== destinationEpoch) return;
     }
-    return data;
+    return slap && data.ok ? { ok: true, slapTarget: target.name } : data;
+  }
+
+  function showSlap(target) {
+    const pinned = logPinned();
+    appendMsgDom({ channel: currentChannel, kind: 'system', text: localNick + ' slaps ' + target + ' around a bit with a large trout' });
+    if (pinned) log.scrollTop = log.scrollHeight;
   }
 
   async function handleSubmit(e) {
@@ -2959,11 +3023,9 @@ function renderHtml() {
     const trimmed = text.trimStart();
     const token = trimmed.split(/\\s/, 1)[0];
     if (!token) return;
-    if (token.toLowerCase() === slapCommand) {
-      const target = trimmed.slice(token.length).trim() || (currentChannel === 'lobby' ? 'dispatcher' : 'pi-' + currentChannel);
-      const pinned = logPinned();
-      appendMsgDom({ channel: currentChannel, kind: 'system', text: localNick + ' slaps ' + target + ' around a bit with a large trout' });
-      if (pinned) log.scrollTop = log.scrollHeight;
+    const slap = token.toLowerCase() === slapCommand;
+    if (slap && trimmed.trimEnd() === token) {
+      showSlap(currentChannel === 'lobby' ? 'dispatcher' : 'pi-' + currentChannel);
       composer.value = '';
       draftFor = undefined;
       slashDismissed = undefined;
@@ -2972,7 +3034,7 @@ function renderHtml() {
       return;
     }
     const alias = Object.hasOwn(sessionAliases, token) ? sessionAliases[token] : null;
-    const slash = token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
+    const slash = !slap && (token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase())));
     const epoch = controlEpoch;
     const revision = draftRevision;
     if ((slash && slashRequest?.epoch === epoch) || (pendingDraft?.revision === revision && pendingDraft.text === text && pendingDraft.navigation === navigation)) return;
@@ -2982,9 +3044,10 @@ function renderHtml() {
     updateCursor();
     slashDismissed = text;
     closeSlash();
+    if (slap) showControlResult('');
     try {
       const data = await sendRaw(text, request);
-      if (!data || (slash && epoch !== controlEpoch)) return;
+      if (!data || ((slash || slap) && epoch !== controlEpoch) || (slap && request.navigation !== navigation)) return;
       if (!data.ok) {
         if (!slash) { showControlResult(controlErrors[data.error] || data.error); return; }
         showControlResult({
@@ -2995,7 +3058,8 @@ function renderHtml() {
           'shell-command': 'Shell commands are not accepted by the board.',
         }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.');
       } else {
-        if (data.toggleSession) toggleSession();
+        if (slap) showSlap('pi-' + data.slapTarget);
+        else if (data.toggleSession) toggleSession();
         else if (data.generation) showControlResult('Started a fresh conversation.');
         else if (alias) showSessionActionResult(alias.action, data);
         else if (slash) showControlResult(data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the command.');
