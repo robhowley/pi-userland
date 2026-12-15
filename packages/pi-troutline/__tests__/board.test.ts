@@ -386,7 +386,8 @@ test('legacy history is ignored by default and available unchanged through PI_TR
   await fs.writeFile(log, jsonl);
   const fresh = extension(undefined, { PI_TROUTLINE_DIR: undefined, PI_MIRC_DIR: legacy });
   await fresh.command('desk');
-  expect(await messages('lobby')).toEqual([]);
+  const deskOpened = expect.objectContaining({ text: '#desk opened by rob' });
+  expect(await messages('lobby')).toEqual([deskOpened]);
   expect(await harness.request('/api/health')).toMatchObject({
     troutlineStoreId: boardStoreId(path.join(harness.env.XDG_STATE_HOME, 'troutline')),
   });
@@ -395,12 +396,12 @@ test('legacy history is ignored by default and available unchanged through PI_TR
 
   const retained = extension(undefined, { PI_TROUTLINE_DIR: legacy });
   await retained.command('desk');
-  expect(await messages('lobby')).toEqual([row]);
+  expect(await messages('lobby')).toEqual([row, deskOpened]);
   expect(await harness.request('/api/health')).toMatchObject({
     troutlineStoreId: boardStoreId(legacy),
   });
   await retained.command('stop');
-  expect(await fs.readFile(log, 'utf8')).toBe(jsonl);
+  expect((await fs.readFile(log, 'utf8')).startsWith(jsonl)).toBe(true);
 });
 
 test('wrong-store attach and stop are refused, and stop does not create a store', async () => {
@@ -1245,7 +1246,7 @@ test.each([
     await send('desk', '/topic browser feed caught up');
     const decoder = new TextDecoder();
     let feed = '';
-    while (!feed.includes('Topic set to: browser feed caught up')) {
+    while (!feed.includes('has changed the topic on channel #desk to: browser feed caught up')) {
       const part = await reader.read();
       expect(part.done).toBe(false);
       feed += decoder.decode(part.value, { stream: true });
@@ -1280,7 +1281,8 @@ test.each([
       }),
     ]);
     expect(entries.indexOf(failures[0])).toBeGreaterThan(entries.indexOf(requests[3]));
-    expect(await messages('desk')).toEqual(entries);
+    expect(await messages('desk')).toEqual(entries.filter(({ channel }) => channel === 'desk'));
+    expect(await messages('lobby')).toEqual(entries.filter(({ channel }) => channel === 'lobby'));
     expect(notices).toHaveLength(2);
     expect(terminal.sendUserMessage.mock.calls).toEqual([[prompt, undefined]]);
     expect(terminal.abort).toHaveBeenCalledTimes(1);
@@ -1409,6 +1411,9 @@ test('an abandoned reservation expires without disturbing a live replacement', a
       'abandoned reservation to be released',
       5000,
     );
+    expect(await messages('desk')).toEqual([
+      expect.objectContaining({ text: 'Terminal attachment to #desk expired before connecting.' }),
+    ]);
     await next.command('Desk');
     expect(await state('desk')).toMatchObject({ type: 'attached', status: 'idle', online: true });
     const stale = await harness.fetchBoard(
@@ -1488,9 +1493,11 @@ test('idle terminal and browser event streams receive a heartbeat without loggin
       }),
     );
     expect(await messages('desk')).toEqual([
-      expect.objectContaining({ kind: 'system', text: 'Terminal session attached to #desk' }),
+      expect.objectContaining({ kind: 'system', text: 'Terminal attached to #desk' }),
     ]);
-    expect(await messages('lobby')).toEqual([]);
+    expect(await messages('lobby')).toEqual([
+      expect.objectContaining({ kind: 'system', text: '#desk opened by rob' }),
+    ]);
   } finally {
     controller.abort();
   }
@@ -1814,7 +1821,6 @@ test('startup retries do not resend old prompts and flush only the ready attempt
     expect(await send('lobby', '/open fresh')).toMatchObject({ switchTo: 'fresh' });
     await waitFor(async () => (await commands()).length === 3, 'fresh channel startup check');
     expect(await state('fresh')).toMatchObject({ online: false });
-    const priorNotices = (await startupNotices('work')).length;
     const first = 'fixture-fresh-first-8eee';
     const second = 'fixture-fresh-second-96b9';
     await send('work', first);
@@ -1843,7 +1849,7 @@ test('startup retries do not resend old prompts and flush only the ready attempt
     expect(await messages('work')).toContainEqual(
       expect.objectContaining({ author: 'stderr', text: startupStderr }),
     );
-    expect(await startupNotices('work')).toHaveLength(priorNotices + 1);
+    expect(await startupNotices('work')).toEqual([]);
     expect(await startupFailures('work')).toHaveLength(2);
   } finally {
     await send('lobby', '/kill fresh');
@@ -1887,7 +1893,7 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
     );
     for (const [name, output] of scenarios) {
       expect(await state(name)).toMatchObject({ online: false });
-      expect(await startupNotices(name)).toHaveLength(1);
+      expect(await startupNotices(name)).toEqual([]);
       const failures = await startupFailures(name);
       expect(failures).toHaveLength(1);
       const { text } = failures[0]!;
@@ -1975,7 +1981,8 @@ test('a broken normal-prompt pipe retires its live worker without replaying prom
     );
     expect(await warnings()).toEqual([
       expect.objectContaining({
-        text: 'pi-work disconnected (prompt write failed: EPIPE). Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.',
+        text: 'pi-work disconnected: prompt write failed: EPIPE. Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.',
+        presentation: expect.objectContaining({ type: 'notice' }),
       }),
     ]);
 
@@ -2347,7 +2354,7 @@ test('watch reloads atomic source saves once, ignores assets, and keeps serving 
       false,
     );
     expect(await requestWatch(watchDir(), harness.port, 'different store', true)).toBe(false);
-    await send('lobby', 'preserve this history');
+    await send('lobby', '/topic preserve this history');
     await source.replace('favicon.png', 'new icon');
     await source.replace('unrelated.mjs', 'this is not JavaScript');
     await delay(650);
@@ -2367,7 +2374,9 @@ test('watch reloads atomic source saves once, ignores assets, and keeps serving 
     await source.title('latest');
     await expectNewWatchBoard(old, 'latest');
     expect(await messages('lobby')).toContainEqual(
-      expect.objectContaining({ text: 'preserve this history' }),
+      expect.objectContaining({
+        text: 'rob has changed the topic on channel #lobby to: preserve this history',
+      }),
     );
     expect(
       (await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).trim().split('\n'),
@@ -4597,7 +4606,7 @@ test('worker exit clears its names, slash does not restart it, and a replacement
     expect(await messages('work')).toContainEqual(
       expect.objectContaining({
         kind: 'system',
-        text: 'pi-work disconnected (exit 0). Send a message to restart it.',
+        text: 'pi-work disconnected: exit 0. Send a message to restart it.',
       }),
     );
     expect(await startupFailures('work')).toEqual([]);
@@ -5672,6 +5681,199 @@ test('BitchX colors only marked worker joins and shows their literal workspace',
   expect(log.children.at(-1)?.innerHTML).toContain('research &lt;notes&gt;');
 });
 
+test('/open and /kill from a different channel record only real board entries in the lobby', async () => {
+  harness = await setup();
+  const gate = path.join(harness.root, 'gate');
+  await harness.startBoard({
+    PI_TROUTLINE_HOST_CLI: fixture,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_WIRE: path.join(harness.root, 'wire'),
+  });
+  await harness.request('/api/attach', { channel: 'desk' });
+  const command = (text: string, author: string) =>
+    harness.request('/api/send', { channel: 'desk', text, author });
+  const opened = { ok: true, switchTo: 'review' };
+  expect(await command('/open review /help', 'alice')).toMatchObject({ ok: false });
+  const rejected = await messages('desk');
+  expect(rejected).toEqual([
+    expect.objectContaining({
+      kind: 'system',
+      text: 'Use plain prompt text after /open <channel>, not a slash or shell command.',
+    }),
+  ]);
+  expect(await state('review')).toBeUndefined();
+  expect(await command('/open review', 'alice')).toEqual(opened);
+  expect(await state('review')).toMatchObject({ online: false, status: 'starting...' });
+  expect(await command('/open review', 'bob')).toEqual(opened);
+  expect(await messages('desk')).toEqual(rejected);
+  expect(await messages('review')).toEqual([]);
+  const lobby = await messages('lobby');
+  expect(lobby).toEqual([
+    expect.objectContaining({ kind: 'system', text: '#desk opened by rob' }),
+    expect.objectContaining({ kind: 'system', text: '#review opened by alice' }),
+  ]);
+
+  await fs.writeFile(gate, 'ready');
+  await waitFor(async () => (await state('review'))?.online, 'review ready');
+  const ready = await messages('review');
+  expect(ready).toEqual([
+    expect.objectContaining({ text: 'pi-review [pi@project] has joined #review' }),
+  ]);
+  expect(await command('/open review', 'bob')).toEqual(opened);
+  expect(await command('/kill review', 'bob')).toEqual({ ok: true, switchTo: 'lobby' });
+  expect(await command('/kill review', 'alice')).toEqual({
+    ok: false,
+    error: 'No such channel: #review.',
+  });
+  expect(await state('review')).toBeUndefined();
+  expect(await messages('review')).toEqual(ready);
+  expect(await messages('desk')).toEqual(rejected);
+  expect(await messages('lobby')).toEqual([
+    ...(lobby as object[]),
+    expect.objectContaining({ kind: 'system', text: '#review closed by bob' }),
+  ]);
+});
+
+test('an accepted /open from a different channel reports startup failure to the target', async () => {
+  harness = await setup();
+  const gate = path.join(harness.root, 'gate');
+  await fs.writeFile(gate, 'reject');
+  await harness.startBoard({
+    PI_TROUTLINE_HOST_CLI: fixture,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_WIRE: path.join(harness.root, 'wire'),
+  });
+  await harness.request('/api/attach', { channel: 'desk' });
+  expect(await send('desk', '/open review queued prompt')).toEqual({
+    ok: true,
+    switchTo: 'review',
+  });
+  await waitFor(
+    async () => (await state('review'))?.status === 'startup failed',
+    'review startup failed',
+  );
+  expect(await messages('desk')).toEqual([]);
+  expect(await messages('lobby')).toEqual([
+    expect.objectContaining({ text: '#desk opened by rob' }),
+    expect.objectContaining({ text: '#review opened by rob' }),
+  ]);
+  const log = (await messages('review')) as { kind: string; text: string }[];
+  expect(log.filter(({ kind }) => kind === 'system')).toEqual([
+    expect.objectContaining({
+      text: expect.stringMatching(/^pi-review failed to start: get_state was rejected\./),
+    }),
+  ]);
+  const { node } = await loadBrowser(
+    async (route) => Response.json(await harness.request(route)),
+    'review',
+  );
+  expect(node('log').children.map(({ innerHTML }) => innerHTML)).toContainEqual(
+    expect.stringContaining(
+      '<span class="bitchx-system-marker">***</span> <span class="bitchx-notice-highlight">pi-review</span> failed to start: get_state was rejected. Use /open review without a prompt to check startup. 1 queued prompt was not sent. Resend it explicitly if still needed.<details><summary>Startup details</summary>',
+    ),
+  );
+});
+
+test('terminal attach, topic and detach notices stay in the terminal channel', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = extension();
+  await terminal.command('Desk');
+  expect(
+    await harness.request('/api/send', {
+      channel: 'desk',
+      text: '/topic Release <checks>',
+      author: 'rob<&>',
+    }),
+  ).toEqual({ ok: true });
+  await terminal.command('detach');
+  expect(await state('desk')).toMatchObject({
+    status: 'detached',
+    online: false,
+    topic: 'Release <checks>',
+  });
+  expect(await messages('lobby')).toEqual([
+    expect.objectContaining({ text: '#desk opened by rob' }),
+  ]);
+  expect(await messages('desk')).toEqual([
+    expect.objectContaining({ text: 'Terminal attached to #desk' }),
+    expect.objectContaining({
+      text: 'rob<&> has changed the topic on channel #desk to: Release <checks>',
+    }),
+    expect.objectContaining({ text: 'Terminal detached from #desk' }),
+  ]);
+  const browser = await loadBrowser(
+    async (route) => Response.json(await harness.request(route)),
+    'desk',
+  );
+  const rows = () =>
+    browser.node('log').children.flatMap(({ innerHTML }) => (innerHTML ? [innerHTML] : []));
+  expect(rows()).toEqual([
+    expect.stringContaining(
+      '***</span> Terminal attached to <span class="bitchx-notice-highlight">#desk</span>',
+    ),
+    expect.stringContaining(
+      '***</span> <span class="bitchx-notice-highlight">rob&lt;&amp;&gt;</span> has changed the topic on channel #desk to: Release &lt;checks&gt;',
+    ),
+    expect.stringContaining(
+      '***</span> Terminal detached from <span class="bitchx-notice-highlight">#desk</span>',
+    ),
+  ]);
+  browser.run("applyTheme('irssi')");
+  await browser.run("switchChannel('lobby')");
+  await browser.run("switchChannel('desk')");
+  expect(rows()[1]).toContain(
+    '--> rob&lt;&amp;&gt; has changed the topic on channel #desk to: Release &lt;checks&gt;',
+  );
+  expect(rows().join('')).not.toContain('bitchx-');
+});
+
+test('lobby shows one standing hint and rejects ordinary drafts without logging them', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const browser = await loadBrowser(async (route, init) =>
+    Response.json(await harness.request(route, init?.body && JSON.parse(String(init.body)))),
+  );
+  const { html, node, run, event } = browser;
+  expect(html.match(/id="lobbyHint"/g)).toHaveLength(1);
+  expect(html).toContain('Use <code>/open</code> to start a worker.');
+  expect(node('lobbyHint').hidden).toBe(false);
+  const input = node('input');
+  const submit = (text: string) => {
+    input.value = text;
+    run('updateDraft()');
+    return run('handleSubmit(e)', { e: { preventDefault() {} } });
+  };
+  for (const draft of ['not a prompt', 'another lobby draft']) {
+    await submit(draft);
+    expect(input.value).toBe(draft);
+    expect(node('controlResult').textContent).toBe('Plain text is not sent from #lobby.');
+  }
+  expect(await messages('lobby')).toEqual([]);
+  const submitHelp = async () => {
+    await submit('/help');
+    expect(input.value).toBe('');
+    expect(node('controlNotice').hidden).toBe(true);
+    expect(node('controlResult').textContent).toBe('');
+    const latest = ((await messages('lobby')) as object[]).at(-1);
+    event('message', latest);
+  };
+  await submitHelp();
+  await submit('/invalid');
+  expect(node('controlResult').className).toBe('control-result command-rejection');
+  expect(node('controlResult').textContent).toBe('Command unavailable. Type / for suggestions.');
+  await submitHelp();
+  expect(await messages('lobby')).toEqual(
+    Array(2).fill(expect.objectContaining({ presentation: 'command-reference' })),
+  );
+  expect(
+    node('log').children.filter((row) => row.innerHTML?.includes('class="command-reference"')),
+  ).toHaveLength(2);
+  expect(node('lobbyHint').hidden).toBe(false);
+  run("applyTheme('irssi')");
+  expect(node('lobbyHint').hidden).toBe(false);
+});
+
 test('typed /help posts a stored reference to the selected channel on the first Enter without starting Pi', async () => {
   harness = await setup();
   const starts = path.join(harness.root, 'starts');
@@ -5778,7 +5980,7 @@ test('typed /help posts a stored reference to the selected channel on the first 
 
   browser.event('message', help);
   const rendered = browser.node('log').children.at(-1)?.innerHTML;
-  expect(rendered).toContain('<span class="bitchx-system-marker">-!-</span>');
+  expect(rendered).toContain('<span class="bitchx-system-marker">***</span>');
   expect(rendered).toContain('<h2>Troutline Command Reference</h2>');
   expect(rendered).toContain('<h3>Worker &amp; Session</h3>');
   expect(rendered).toContain('<dt><code>/model &lt;provider/model-id&gt;</code></dt>');
@@ -6147,10 +6349,8 @@ test('/open --cwd rejects invalid paths, conflicts, and transport before saving 
       'Content-Type': 'text/plain',
     },
   );
-  expect(await normal.json()).toEqual({ ok: true });
-  expect(await messages('lobby')).toContainEqual(
-    expect.objectContaining({ kind: 'chat', text: 'hello' }),
-  );
+  expect(await normal.json()).toEqual({ ok: false, error: 'Plain text is not sent from #lobby.' });
+  expect(await messages('lobby')).not.toContainEqual(expect.objectContaining({ kind: 'chat' }));
 
   const cwd = path.join(harness.root, 'unquoted');
   await fs.mkdir(cwd);
@@ -6255,12 +6455,14 @@ test('the selected ready worker pushes effective settings and clears the readout
     await browser.wait('[M:same-thinking(+off)] [P:extension] [Ctx:0.0%/128k]');
     await send('work', 'hold run');
     await browser.wait('[M:same-thinking(+medium)] [P:extension] [Ctx:0.0%/128k]');
-    await waitFor(() => browser.node('bitchxActivity').textContent === '[Act: 2]', 'busy window');
-    expect(browser.node('bitchxWindows').children[1]?.textContent).toBe('[2*:#work]');
+    await waitFor(
+      () => browser.node('bitchxWindows').children[1]?.textContent === '[2*:#work]',
+      'busy window',
+    );
     expect(browser.node('bitchxState').textContent).not.toBe('[State: idle]');
     await browser.run("switchChannel('lobby')");
     expect(browser.readout.hidden).toBe(true);
-    expect(browser.node('bitchxActivity').textContent).toBe('[Act: 2]');
+    expect(browser.node('bitchxWindows').children[1]?.textContent).toBe('[2*:#work]');
     expect(browser.node('bitchxModel').textContent).toBe('[M:—]');
     await browser.run("switchChannel('work')");
     await browser.wait('[M:same-thinking(+medium)] [P:extension] [Ctx:0.0%/128k]');
@@ -6668,7 +6870,7 @@ test('untrusted composer Enter neither sends nor completes a draft', async () =>
   expect(posts).not.toHaveBeenCalled();
 });
 
-test('one multiline composer submission stays one prompt in the lobby and on the worker wire', async () => {
+test('one multiline composer submission stays one prompt in history and on the worker wire', async () => {
   harness = await setup();
   const worker = await startControlWorker();
   const gate = path.join(harness.root, 'gate');
@@ -6689,26 +6891,25 @@ test('one multiline composer submission stays one prompt in the lobby and on the
     expect(posts.at(-1)).toEqual({ channel, text });
     expect(await messages(channel)).toContainEqual(expect.objectContaining({ text: text.trim() }));
   };
-  const prompts = ['lobby', 'starting', 'idle', 'busy'].map(
+  const prompts = ['starting', 'idle', 'busy'].map(
     (mode) => ` \n ${mode} prompt α\n\n  indented\n\t/tabbed\n!text\n `,
   );
   const sentPrompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
   try {
-    await submit('lobby', prompts[0]!);
     await fs.unlink(gate);
     await reopenWorker('work');
-    await submit('work', prompts[1]!);
+    await submit('work', prompts[0]!);
     expect(await sentPrompts()).toEqual([]);
     await fs.writeFile(gate, 'ready');
     await waitFor(async () => (await state('work'))?.controlView, 'queued fixture worker ready');
-    await submit('work', prompts[2]!);
+    await submit('work', prompts[1]!);
     await send('work', 'hold run');
     await waitFor(async () => (await state('work'))?.status === 'thinking...', 'fixture busy');
-    await submit('work', prompts[3]!);
+    await submit('work', prompts[2]!);
     await waitFor(async () => (await sentPrompts()).length === 4, 'all fixture prompts');
     expect(posts.map(({ text }) => text)).toEqual(prompts);
     expect(await sentPrompts()).toEqual(
-      [prompts[1]!.trim(), prompts[2]!.trim(), 'hold run', prompts[3]!.trim()].map((message) =>
+      [prompts[0]!.trim(), prompts[1]!.trim(), 'hold run', prompts[2]!.trim()].map((message) =>
         expect.objectContaining({ type: 'prompt', message, streamingBehavior: 'steer' }),
       ),
     );
@@ -8005,8 +8206,18 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
   const log = node('log');
   expect(log.children.map((child) => child.className)).toEqual(['msg system', 'startup-splash']);
   const splash = log.children[1];
+  const top = node('bitchxTop');
+  top.append(
+    '[troutline-1.0] (',
+    node('bitchxTopChannel'),
+    ') :: ',
+    node('bitchxTopTopic'),
+    node('bitchxTopHelp'),
+  );
   const channels = await harness.request('/api/channels');
   event('channels', channels);
+  expect(top.textContent).toBe('[troutline-1.0] (#lobby) :: Local Pi Agent Board');
+  expect(run("el('bitchxTop').title")).toBe(top.textContent);
   expect(node('bitchxClock').textContent).toMatch(/^\[\d{2}:\d{2}\]$/);
   expect(node('bitchxIdentity').textContent).toBe('[rob] [#lobby]');
 
@@ -8034,7 +8245,6 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
   offline.focus();
   event('status', { channel: 'work', status: 'thinking...', busy: true });
   expect(offline.textContent).toBe(`[${number}*:#work]`);
-  expect(node('bitchxActivity').textContent).toBe(`[Act: ${number}]`);
   event('status', { channel: 'work', status: 'idle', busy: false });
   expect(offline.textContent).toBe(`[${number}:#work]`);
   expect(windows.children).toContain(offline);
@@ -8056,15 +8266,19 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
   expect(offline.attributes.get('aria-current')).toBe('true');
   expect(node('bitchxPrompt').textContent).toBe('[#work] >');
   expect(node('input').attributes.get('aria-label')).toBe('Message #work');
-  expect(node('bitchxTopChannel').textContent).toBe('#work');
-  expect(node('bitchxTopTopic').textContent).toBe('Old worker');
+  expect(top.textContent).toBe('[troutline-1.0] (#work) :: Old worker | Type /help for commands');
+  expect(run("el('bitchxTop').title")).toBe(top.textContent);
+  expect(node('lobbyHint').hidden).toBe(true);
   expect(log.children.map((child) => child.innerHTML)).toEqual([
-    expect.stringContaining('Topic set to: Old worker'),
+    expect.stringContaining('has changed the topic on channel #work to: Old worker'),
     expect.stringContaining('<h2>Troutline Command Reference</h2>'),
   ]);
   await windows.children.find((button) => button.value === 'lobby')!.onclick!();
   expect(storage.get('pi_troutline_channel')).toBe('lobby');
   expect(node('bitchxPrompt').textContent).toBe('[#lobby] >');
+  expect(top.textContent).toBe('[troutline-1.0] (#lobby) :: New lobby topic');
+  expect(run("el('bitchxTop').title")).toBe(top.textContent);
+  expect(node('lobbyHint').hidden).toBe(false);
   expect(log.children).not.toContain(splash);
   expect(log.children.map((child) => child.className)).not.toContain('startup-splash');
   expect(await messages('lobby')).toHaveLength(3);
@@ -8107,7 +8321,7 @@ test('only skips an identical status already applied to the current channel snap
   event('status', status);
   event('status', status);
   expect(renders).toHaveBeenCalledTimes(1);
-  expect(node('bitchxActivity').textContent).toBe('[Act: 2]');
+  expect(node('bitchxWindows').children[1]?.textContent).toBe('[2*:#work]');
   expect([input.value, input.selectionEnd, node('log').scrollTop]).toEqual([
     'unsent draft',
     2,
@@ -8131,16 +8345,17 @@ test('only skips an identical status already applied to the current channel snap
   expect(run("channels.find(c => c.name === 'work').slashNames")).toEqual([]);
 
   await run("switchChannel('lobby')");
+  const button = node('bitchxWindows').children[1]!;
   event('status', { ...replacement, busy: false });
-  expect(node('bitchxActivity').textContent).toBe('[Act: none]');
+  expect(button.textContent).toBe('[2:#work]');
   event('status', replacement);
-  expect(node('bitchxActivity').textContent).toBe('[Act: 2]');
+  expect(button.textContent).toBe('[2*:#work]');
   event('error');
-  expect(node('bitchxActivity').textContent).toBe('[Act: —]');
+  expect(button.textContent).toBe('[2:#work]');
   event('channels', snapshot);
-  expect(node('bitchxActivity').textContent).toBe('[Act: none]');
+  expect(button.textContent).toBe('[2:#work]');
   event('status', replacement);
-  expect(node('bitchxActivity').textContent).toBe('[Act: 2]');
+  expect(button.textContent).toBe('[2*:#work]');
 
   // A repeated status still outranks a channels request that started before it.
   let resolve!: (response: Response) => void;
@@ -8219,9 +8434,8 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
   );
   expect(html).not.toMatch(/<header class="startup"|Commands: \/new|data-theme="default"/);
   const top = html.match(/<h1 class="bitchx-top" id="bitchxTop">(.*?)<\/h1>/)?.[1];
-  expect(top?.replace(/<[^>]+>/g, '')).toBe(
-    '[troutline-1.0] (#lobby) :: Local Pi Agent Board | Type /help for commands',
-  );
+  expect(top?.replace(/<[^>]+>/g, '')).toBe('[troutline-1.0] (#lobby) :: Local Pi Agent Board');
+  expect(top).toContain('<span id="bitchxTopHelp"></span>');
   const startup = html.match(/<template id="bitchxSplash">([\s\S]*?)<\/template>/)?.[1];
   expect(startup).toContain('class="startup-splash" aria-label="troutline startup"');
   const [ink, shadow] = startup!
@@ -8235,7 +8449,7 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
   expect(startup).toContain(`╔${'═'.repeat(37)}╗`);
   expect(startup).toContain(`╚${'═'.repeat(37)}╝`);
   expect(html).toContain('aria-label="Channel windows"');
-  expect(html).not.toContain('id="bitchxWorkers"');
+  expect(html).not.toMatch(/bitchxWorkers|bitchxActivity|\[Act[:\]]/);
   expect(html).not.toMatch(/<button\b[^>]*\/help[^>]*>|\/help<\/button>/);
   expect(html).not.toMatch(
     />\s*(?:\/(?:stop|topic|theme|kill)|Topic|Abort|Theme)\s*<\/(?:button|span)>/,

@@ -364,6 +364,18 @@ function appendMessage(ch, msg) {
   return entry;
 }
 
+function appendNotice(ch, before, highlight, after, details) {
+  const text = before + highlight + after;
+  /** @type {{type: 'notice', start: number, end: number, detailsStart?: number}} */
+  const presentation = {
+    type: 'notice',
+    start: before.length,
+    end: before.length + highlight.length,
+  };
+  if (details) presentation.detailsStart = text.length;
+  appendMessage(ch, { kind: 'system', text: details ? `${text}\n${details}` : text, presentation });
+}
+
 function historyLines(text) {
   return text.trim().split('\n').filter(Boolean);
 }
@@ -460,9 +472,11 @@ function releaseAttachment(ch, owner, finalFrame) {
   return true;
 }
 
-function detachChannel(ch, owner, text = `Terminal session detached from #${ch}`) {
+function detachChannel(ch, owner, expired = false) {
   if (!releaseAttachment(ch, owner)) return;
-  appendMessage(ch, { kind: 'system', text });
+  if (owner.stream) appendNotice(ch, 'Terminal detached from ', `#${ch}`, '');
+  else if (expired)
+    appendNotice(ch, 'Terminal attachment to ', `#${ch}`, ' expired before connecting.');
   setChannelStatus(ch, 'detached', false);
 }
 
@@ -554,19 +568,23 @@ function ensureRpcWorker(ch) {
     if (selection.cwd) checkSessionHeader(selection.file, selection.cwd);
   } catch {
     setChannelStatus(ch, 'startup failed', false);
-    appendMessage(ch, {
-      kind: 'system',
-      text: 'Cannot verify the saved conversation. No worker was started.',
-    });
+    appendNotice(
+      ch,
+      '',
+      `pi-${ch}`,
+      ` failed to start: cannot verify the saved conversation. No worker was started. Restore the saved conversation and retry with /open ${ch} without a prompt.`,
+    );
     return null;
   }
   const boundCwd = selection.cwd ?? boundRpcCwd(ch);
   if (boundCwd && !canUseDirectory(boundCwd)) {
     setChannelStatus(ch, 'startup failed', false);
-    appendMessage(ch, {
-      kind: 'system',
-      text: `pi-${ch} failed to start: cannot use host directory ${boundCwd}. Restore access to that directory and retry with /open ${ch} without a prompt, or create a channel with a different name and directory.`,
-    });
+    appendNotice(
+      ch,
+      '',
+      `pi-${ch}`,
+      ` failed to start: cannot use host directory ${boundCwd}. Restore access to that directory and retry with /open ${ch} without a prompt, or create a channel with a different name and directory.`,
+    );
     return null;
   }
   const cwd = boundCwd ?? (info.cwd && fs.existsSync(info.cwd) ? info.cwd : process.cwd());
@@ -636,10 +654,6 @@ function ensureRpcWorker(ch) {
   worker.startupNotice = setTimeout(() => {
     if (!awaitingReady()) return;
     setChannelStatus(ch, 'still starting', false);
-    appendMessage(ch, {
-      kind: 'system',
-      text: `pi-${ch} is still starting. Waiting for RPC readiness.`,
-    });
   }, WORKER_START_NOTICE);
   worker.startupDeadline = setTimeout(() => {
     if (!awaitingReady()) return;
@@ -665,10 +679,7 @@ function ensureRpcWorker(ch) {
           (worker.switchEvents
             ? `Use /open ${ch} without a prompt once the worker closes. Nothing will be replayed.`
             : 'Send a message to restart it.');
-      appendMessage(ch, {
-        kind: 'system',
-        text: `pi-${ch} disconnected (${reason}). ${recovery}`,
-      });
+      appendNotice(ch, '', `pi-${ch}`, ` disconnected: ${reason}. ${recovery}`);
     } else {
       setChannelStatus(ch, 'startup failed', false);
       const route = WORKER_CLI ? 'override' : hostEntry ? 'host Node + entry' : 'PATH fallback';
@@ -686,10 +697,13 @@ function ensureRpcWorker(ch) {
       const resend = unsent
         ? ` ${unsent} queued ${unsent === 1 ? 'prompt was' : 'prompts were'} not sent. Resend ${unsent === 1 ? 'it' : 'them'} explicitly if still needed.`
         : '';
-      appendMessage(ch, {
-        kind: 'system',
-        text: `pi-${ch} failed to start: ${reason}. (${diagnostic.join('; ')}) ${help}${retry}${resend}`,
-      });
+      appendNotice(
+        ch,
+        '',
+        `pi-${ch}`,
+        ` failed to start: ${reason}. ${help}${retry}${resend}`,
+        diagnostic.join('; '),
+      );
     }
   }
 
@@ -1034,15 +1048,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
   const info = meta.channels[ch];
   if (!info) return { ok: false, error: 'disconnected' };
 
-  if (info.type === 'lobby') {
-    appendMessage(ch, { kind: 'chat', author, text });
-    appendMessage(ch, {
-      kind: 'system',
-      author: 'system',
-      text: 'Tip: /open <channel> [prompt] starts a worker, /theme <name> switches skins. In terminal Pi, use /troutline [channel] to attach or /troutline detach to disconnect.',
-    });
-    return;
-  }
+  if (info.type === 'lobby') return { ok: false, error: 'Plain text is not sent from #lobby.' };
 
   const owner = attachments.get(ch);
   const currentWorker = rpcWorkers.get(ch);
@@ -1080,6 +1086,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
 }
 
 const DEFAULT_THEME = 'bitchx';
+const BITCHX_NOTICE_BANNER = '*** ';
 const VALID_THEMES = [
   DEFAULT_THEME,
   'mirc',
@@ -1191,7 +1198,7 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
   if (!meta.channels[target]) {
     generations.set(target, selection.generation);
     createRpcChannel(target, cwd ? undefined : initialPrompt, cwd);
-    appendMessage(ch, { kind: 'system', author: 'system', text: `Created channel #${target}` });
+    appendNotice('lobby', '', `#${target}`, ` opened by ${author}`);
   }
   if (initialPrompt) {
     const result = sendPromptToChannel(target, initialPrompt, author);
@@ -1211,7 +1218,7 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
   };
 }
 
-function handleBoardCommand(ch, cmd, parts) {
+function handleBoardCommand(ch, cmd, parts, author) {
   if (cmd === '/help') {
     appendMessage(ch, { kind: 'system', text: BOARD_HELP, presentation: 'command-reference' });
     return {};
@@ -1259,7 +1266,7 @@ function handleBoardCommand(ch, cmd, parts) {
       meta.channels[ch].topic = newTopic;
       saveMeta(meta);
       broadcast('channels', getChannelList());
-      appendMessage(ch, { kind: 'system', author: 'system', text: `Topic set to: ${newTopic}` });
+      appendNotice(ch, '', author, ` has changed the topic on channel #${ch} to: ${newTopic}`);
     }
     return {};
   }
@@ -1300,7 +1307,9 @@ function handleBoardCommand(ch, cmd, parts) {
 
   if (cmd === '/kill') {
     const target = sanitizeChannel(parts[1] || ch);
-    if (target === 'lobby') return {};
+    if (target === 'lobby') return { ok: false, error: 'Cannot close #lobby.' };
+    if (!Object.hasOwn(meta.channels, target))
+      return { ok: false, error: `No such channel: #${target}.` };
     const worker = rpcWorkers.get(target);
     if (worker) {
       releaseWorker(target, worker);
@@ -1313,7 +1322,7 @@ function handleBoardCommand(ch, cmd, parts) {
     delete meta.channels[target];
     saveMeta(meta);
     broadcast('channels', getChannelList());
-    appendMessage('lobby', { kind: 'system', author: 'system', text: `Closed channel #${target}` });
+    appendNotice('lobby', '', `#${target}`, ` closed by ${author}`);
     return { switchTo: 'lobby' };
   }
 
@@ -1359,7 +1368,7 @@ async function handleSlap(text, body) {
   return { ok: true };
 }
 
-async function handleSlash(ch, token, text, body) {
+async function handleSlash(ch, token, text, body, author) {
   const { view } = body;
   const cmd = token.toLowerCase();
   if (cmd === '/slap') return handleSlap(text, body);
@@ -1386,7 +1395,7 @@ async function handleSlash(ch, token, text, body) {
     if (conflict) return conflict;
   }
   if (Object.hasOwn(BOARD_COMMANDS, cmd)) {
-    return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/));
+    return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/), author);
   }
   if (text.length > 8192) return { ok: false, error: 'slash-length' };
   const alias = Object.hasOwn(SESSION_ALIASES, token) ? SESSION_ALIASES[token] : null;
@@ -2063,9 +2072,11 @@ function renderHtml() {
     }
     .bitchx-delimiter { color: var(--ansi-cyan); }
     .bitchx-delimiter-alt { color: var(--ansi-blue); }
-    [data-theme="bitchx"] .bitchx-system-marker { color: var(--ansi-cyan); font-weight: bold; }
-    [data-theme="bitchx"] .msg.bitchx-join { color: var(--text); }
+    [data-theme="bitchx"] :is(.bitchx-system-marker, .bitchx-notice-highlight),
+    [data-theme="bitchx"] .command-rejection::before,
     .bitchx-join-nick { color: var(--ansi-cyan); font-weight: bold; }
+    [data-theme="bitchx"] .command-rejection::before { content: ${JSON.stringify(BITCHX_NOTICE_BANNER)}; white-space: pre; }
+    [data-theme="bitchx"] .msg.bitchx-join { color: var(--text); }
     .bitchx-join-host { color: color-mix(in srgb, var(--ansi-cyan) 70%, var(--bg)); }
     .bitchx-join-bracket { color: #808080; }
     [data-theme="bitchx"] .startup-splash {
@@ -2155,6 +2166,7 @@ function renderHtml() {
     .nick.human { color: var(--human); }
     .nick.agent { color: var(--agent); }
     .msg.system { color: var(--muted); font-size: 12px; font-family: var(--font-mono); white-space: pre-wrap; }
+    .lobby-hint { margin: 0; padding: 4px 12px; }
     .msg .chat-body {
       white-space: pre-wrap;
       font-family: var(--font-body);
@@ -2341,13 +2353,12 @@ function renderHtml() {
       border: 0;
       color: var(--ansi-white);
     }
-    .bitchx-identity, .bitchx-activity, .bitchx-prompt {
+    .bitchx-identity, .bitchx-prompt {
       overflow: hidden;
       white-space: nowrap;
       text-overflow: ellipsis;
     }
     .bitchx-identity { max-width: 42%; }
-    .bitchx-activity { max-width: 32%; color: var(--ansi-cyan); }
     .bitchx-windows {
       display: flex;
       flex: 1 1 12ch;
@@ -2597,7 +2608,7 @@ function renderHtml() {
   </style>
 </head>
 <body data-theme="${DEFAULT_THEME}">
-  <h1 class="bitchx-top" id="bitchxTop"><span class="bitchx-delimiter">[</span>troutline-1.0<span class="bitchx-delimiter">]</span> <span class="bitchx-delimiter-alt">(</span><span id="bitchxTopChannel">#lobby</span><span class="bitchx-delimiter-alt">)</span> <span class="bitchx-delimiter">::</span> <span id="bitchxTopTopic">Local Pi Agent Board</span> | Type /help for commands</h1>
+  <h1 class="bitchx-top" id="bitchxTop"><span class="bitchx-delimiter">[</span>troutline-1.0<span class="bitchx-delimiter">]</span> <span class="bitchx-delimiter-alt">(</span><span id="bitchxTopChannel">#lobby</span><span class="bitchx-delimiter-alt">)</span> <span class="bitchx-delimiter">::</span> <span id="bitchxTopTopic">Local Pi Agent Board</span><span id="bitchxTopHelp"></span></h1>
   <!-- mIRC Windows 95 MDI Chrome -->
   <div class="mirc-chrome">
     <div class="mirc-titlebar">
@@ -2686,10 +2697,10 @@ function renderHtml() {
       <div class="status-line" id="statusLine"></div>
       <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
       <div class="session-readout" id="sessionReadout" hidden></div>
+      <p class="msg system lobby-hint" id="lobbyHint" hidden>Use <code>/open</code> to start a worker.</p>
       <div class="bitchx-windows-line">
         <time id="bitchxClock"></time>
         <span class="bitchx-identity" id="bitchxIdentity"></span>
-        <span class="bitchx-activity" id="bitchxActivity"></span>
         <nav class="bitchx-windows" id="bitchxWindows" aria-label="Channel windows"></nav>
       </div>
       <div class="bitchx-telemetry" id="bitchxTelemetry">
@@ -2760,6 +2771,7 @@ function renderHtml() {
   const slapCommand = '/slap';
   const multilineCommandNotice = 'Commands starting with / or ! must be on one line. Remove the line breaks, or start a prompt with plain text.';
   const commandUsage = ${JSON.stringify(COMMAND_USAGE)};
+  const bitchxNoticeBanner = ${JSON.stringify(BITCHX_NOTICE_BANNER)};
   const commandReference = ${JSON.stringify({ text: BOARD_HELP, html: COMMAND_REFERENCE_HTML })};
   const sanitizeTarget = ${sanitizeChannel.toString()};
   const resolveSlap = ${resolveSlap.toString()};
@@ -2879,6 +2891,7 @@ function renderHtml() {
     const top = el('bitchxTop');
     el('bitchxTopChannel').textContent = target;
     el('bitchxTopTopic').textContent = cur?.topic || 'Local Pi Agent Board';
+    el('bitchxTopHelp').textContent = currentChannel === 'lobby' ? '' : ' | Type /help for commands';
     top.title = top.textContent;
     el('bitchxPrompt').textContent = '[' + target + '] >';
     const identity = el('bitchxIdentity');
@@ -2910,10 +2923,6 @@ function renderHtml() {
     });
     restoreFocus?.focus();
 
-    const activity = channels.flatMap((c, i) => c.busy ? [i + 1] : []);
-    const act = el('bitchxActivity');
-    act.textContent = \`[Act: \${controlsConnected ? activity.join(',') || 'none' : '—'}]\`;
-    act.title = act.textContent;
     el('bitchxWindow').textContent = \`[W:\${number || '—'}/\${target}]\`;
     const readout = controlsConnected && cur?.readout;
     const model = el('bitchxModel');
@@ -2925,6 +2934,7 @@ function renderHtml() {
   function renderTabs() {
     const cur = channels.find(c => c.name === currentChannel);
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
+    el('lobbyHint').hidden = currentChannel !== 'lobby';
     syncWorkerUi(cur);
     if (currentTheme === 'bitchx') {
       const pinned = logPinned();
@@ -3202,8 +3212,10 @@ function renderHtml() {
     if (levels.includes(previous)) select.value = previous;
   }
 
-  function showControlResult(text) {
-    el('controlResult').textContent = text;
+  function showControlResult(text, commandError = false) {
+    const result = el('controlResult');
+    result.textContent = text;
+    result.className = commandError ? 'control-result command-rejection' : 'control-result';
     el('controlNotice').hidden = !text;
   }
 
@@ -3573,18 +3585,26 @@ function renderHtml() {
       const open = workerUiText('span', ' [');
       const close = workerUiText('span', ']');
       open.className = close.className = 'bitchx-join-bracket';
-      for (const part of [stamp, workerUiText('span', '*** '), nick, open, host, close,
+      for (const part of [stamp, workerUiText('span', bitchxNoticeBanner), nick, open, host, close,
         workerUiText('span', ' has joined #' + m.channel)]) div.appendChild(part);
     } else if (m.kind === "system") {
       div.className = "msg system";
       let prefix = "* ";
-      if (currentTheme === "bitchx") prefix = '<span class="bitchx-system-marker">-!-</span> ';
+      if (currentTheme === "bitchx") prefix = '<span class="bitchx-system-marker">' + bitchxNoticeBanner.trimEnd() + '</span> ';
       else if (currentTheme === "mirc") prefix = "*** ";
       else if (currentTheme === "irssi" || currentTheme === "glowingbear") prefix = "--> ";
       // Render only the board's marked reference. If the copy changes in a
       // later build, the saved notice still shows its original text.
-      const body = m.presentation === 'command-reference' && m.text === commandReference.text
+      let body = presentation === 'command-reference' && m.text === commandReference.text
         ? commandReference.html : escapeHtml(m.text);
+      if (currentTheme === 'bitchx' && presentation?.type === 'notice') {
+        const { start, end, detailsStart } = presentation;
+        body = escapeHtml(m.text.slice(0, start)) + '<span class="bitchx-notice-highlight">' +
+          escapeHtml(m.text.slice(start, end)) + '</span>' + escapeHtml(m.text.slice(end, detailsStart));
+        if (detailsStart !== undefined) {
+          body += '<details><summary>Startup details</summary>' + escapeHtml(m.text.slice(detailsStart + 1)) + '</details>';
+        }
+      }
       div.innerHTML = \`<span class="ts">\${time}</span>\${prefix}\${body}\`;
     } else {
       const isHuman = m.author === localNick;
@@ -3785,7 +3805,7 @@ function renderHtml() {
     const token = trimmed.split(/\\s/, 1)[0];
     if (!token) return;
     if (text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
-      showControlResult(multilineCommandNotice);
+      showControlResult(multilineCommandNotice, true);
       return;
     }
     const slap = token.toLowerCase() === slapCommand;
@@ -3808,19 +3828,19 @@ function renderHtml() {
     if (slash) slashRequest = request;
     slashDismissed = text;
     closeSlash();
-    if (slap) showControlResult('');
+    if (slap || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
     try {
       const data = await sendRaw(text, request);
       if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
       if (!data.ok) {
-        if (!slash) { showControlResult(controlErrors[data.error] || data.error); return; }
+        if (!slash) { showControlResult(controlErrors[data.error] || data.error, token.startsWith('/')); return; }
         showControlResult({
           'slash-unavailable': 'Command unavailable. Type / for suggestions.',
           'slash-length': 'Keep slash commands to 8,192 characters or fewer.',
           'slash-skill': 'Pi could not read the skill file. Check the worker before retrying.',
           'slash-usage': 'Use ' + commandUsage[token] + ' or open the controls with /session.',
           'shell-command': 'Shell commands are not accepted by the board.',
-        }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.');
+        }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.', true);
       } else {
         if (slap) showSlap('pi-' + data.slapTarget);
         else if (data.toggleSession) toggleSession();
@@ -4069,7 +4089,7 @@ async function routeRequest(req, res, url, base, local) {
 
     if (isPiStream) {
       broadcast('channels', getChannelList());
-      appendMessage(ch, { kind: 'system', text: `Terminal session attached to #${ch}` });
+      appendNotice(ch, 'Terminal attached to ', `#${ch}`, '');
     } else {
       res.write(eventFrame('channels', getChannelList()));
     }
@@ -4081,7 +4101,7 @@ async function routeRequest(req, res, url, base, local) {
     if (!listening) return controlResponse(res, { ok: false, error: 'Board is stopping.' }, 503);
     const ch = sanitizeChannel(body.channel || 'lobby');
     const text = typeof body.text === 'string' ? body.text.trimStart() : '';
-    const author = String(body.author || 'rob').trim();
+    const author = String(body.author || 'rob').trim() || 'rob';
     const token = text.split(/\s/, 1)[0];
     if (token.toLowerCase() === '/open') {
       const args = text.slice(token.length).trimStart();
@@ -4114,7 +4134,7 @@ async function routeRequest(req, res, url, base, local) {
       return controlResponse(res, { ok: true, ...result });
     }
     if (token.startsWith('/')) {
-      const result = await handleSlash(ch, token, text, body);
+      const result = await handleSlash(ch, token, text, body, author);
       return controlResponse(res, { ok: true, ...result });
     }
     if (text.startsWith('!')) return controlResponse(res, { ok: false, error: 'shell-command' });
@@ -4169,6 +4189,7 @@ async function routeRequest(req, res, url, base, local) {
       );
       return;
     }
+    const created = !Object.hasOwn(meta.channels, ch);
     meta.channels[ch] = {
       name: ch,
       type: 'attached',
@@ -4191,11 +4212,11 @@ async function routeRequest(req, res, url, base, local) {
     };
     attachments.set(ch, owner);
     owner.pendingTimeout = setTimeout(() => {
-      if (!owner.stream)
-        detachChannel(ch, owner, `Terminal attachment to #${ch} expired before connecting.`);
+      if (!owner.stream) detachChannel(ch, owner, true);
     }, ATTACH_STREAM_TIMEOUT);
     saveMeta(meta);
     broadcast('channels', getChannelList());
+    if (created) appendNotice('lobby', '', `#${ch}`, ' opened by rob');
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(
       JSON.stringify({ ok: true, channel: ch, attachmentId, lanUrl: `http://${LAN_IP}:${PORT}` }),
