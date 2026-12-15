@@ -6,9 +6,9 @@ Connect to Pi terminal sessions and run Pi workers from an IRC-style board with 
 
 ## Install and connect
 
-To start the server without opening Pi, see [Run the board from a shell](#run-the-board-from-a-shell).
+To start the board without opening Pi, see [Run the board from a shell](#run-the-board-from-a-shell).
 
-To attach a Pi session, install the extension from a local clone of `pi-userland`:
+To attach a Pi session, register the extension from the root of a local `pi-userland` clone:
 
 ```sh
 pi install ./packages/pi-troutline
@@ -116,12 +116,18 @@ Type `/` at the start of the composer. Search ignores case and ranks exact match
 
 ## Run the board from a shell
 
-With Node.js 20+, install the command from a local clone of `pi-userland`, then run it from the project you want workers to use:
+With Node.js 20+, install the command from the root of a local `pi-userland` clone, then run it from the project you want workers to use:
 
 ```sh
-npm install --global --legacy-peer-deps ./packages/pi-troutline
+npm install -g ./packages/pi-troutline
 cd /path/to/project
 troutline
+```
+
+npm includes the extension files but does not register them with Pi. To use the same install inside Pi, run:
+
+```sh
+pi install "$(npm root -g)/@robhowley/pi-troutline"
 ```
 
 Open `http://127.0.0.1:8787` on the host (or use your configured port). The board runs in the foreground; press Ctrl+C to stop it. Run `troutline --help` to see usage without starting a server. The board can start without Pi installed, but starting browser workers requires a Pi executable.
