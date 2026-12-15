@@ -5583,6 +5583,31 @@ test('browser brackets chat and system timestamps only when present', async () =
   }
 });
 
+test('BitchX lays out chat timestamp, nick and multiline body as separate columns', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const { html, node, event } = await loadBrowser(async (route) =>
+    Response.json(await harness.request(route)),
+  );
+  // This harness checks the stylesheet and markup, not the browser's line positions.
+  expect(html).toMatch(
+    /\[data-theme="bitchx"\] \.msg:is\(\.chat-human, \.chat-agent\)\s*\{\s*display: grid;/,
+  );
+  event('message', {
+    channel: 'lobby',
+    kind: 'chat',
+    author: 'agent<&>',
+    ts: '2026-12-15T00:07:00.000Z',
+    text: 'first  words\n  <next & last>',
+  });
+  const rendered = node('log').children.at(-1);
+  expect(rendered?.className).toBe('msg chat-agent');
+  expect(rendered?.innerHTML).toBe(
+    '<span class="ts">[00:07]</span><span class="nick agent">&lt;@agent&lt;&amp;&gt;&gt;</span> ' +
+      '<span class="chat-body">first  words\n  &lt;next &amp; last&gt;</span>',
+  );
+});
+
 test('BitchX colors only marked worker joins and shows their literal workspace', async () => {
   harness = await setup();
   await harness.startBoard();

@@ -2160,6 +2160,15 @@ function renderHtml() {
       font-family: var(--font-body);
     }
 
+    [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) {
+      display: grid;
+      grid-template-columns: max-content fit-content(40%) minmax(0, 1fr);
+      align-items: baseline;
+      word-break: normal;
+      overflow-wrap: anywhere;
+    }
+    [data-theme="bitchx"] .msg > .chat-body { padding-inline-start: 1ch; }
+
     .command-reference {
       --reference-rule: var(--ansi-cyan, var(--human));
       container-type: inline-size;
