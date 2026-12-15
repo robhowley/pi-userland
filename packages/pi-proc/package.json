@@ -17,7 +17,11 @@
     "pi-userland",
     "pi-extension",
     "process",
-    "async"
+    "async",
+    "pi-coding-agent",
+    "subagent",
+    "orchestration",
+    "background-tasks"
   ],
   "pi": {
     "extensions": [
