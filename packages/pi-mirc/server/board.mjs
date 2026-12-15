@@ -1,4 +1,5 @@
 /* global process, console, setTimeout, clearTimeout, setInterval, clearInterval, URL, AbortController */
+import { Buffer } from 'node:buffer';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -305,11 +306,44 @@ function appendMessage(ch, msg) {
   return entry;
 }
 
-function readMessages(ch, limit = 120) {
+function historyLines(text) {
+  return text.trim().split('\n').filter(Boolean);
+}
+
+function readMessages(ch) {
+  const limit = 120;
   const file = channelLogPath(ch);
   if (!fs.existsSync(file)) return [];
-  const lines = fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean);
-  return lines.slice(-limit).map((l) => JSON.parse(l));
+  const fd = fs.openSync(file, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const chunks = [];
+    let lines;
+    for (let end = stat.isFile() ? stat.size : 0, span = 32 * 1024; end > 0; span *= 2) {
+      const start = Math.max(0, end - span);
+      const chunk = Buffer.allocUnsafe(end - start);
+      if (fs.readSync(fd, chunk, 0, chunk.length, start) !== chunk.length) break;
+      chunks.unshift(chunk);
+      const tail = chunks.length === 1 ? chunk : Buffer.concat(chunks);
+      // A nonzero start may bisect a line or a UTF-8 character. Trim only whole rows.
+      const firstLine = start ? tail.indexOf(10) + 1 : 0;
+      if (!start || firstLine) {
+        const suffix = historyLines(tail.toString('utf8', firstLine));
+        // Require a previous nonblank row so trimming this suffix cannot hide a
+        // whitespace-only interior line that the full-file parser would keep.
+        if (!start || suffix.length > limit) {
+          lines = suffix;
+          break;
+        }
+      }
+      end = start;
+    }
+    // Preserve whole-file behavior for non-regular files and short reads.
+    lines ??= historyLines(fs.readFileSync(fd, 'utf8'));
+    return lines.slice(-limit).map((l) => JSON.parse(l));
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function setChannelStatus(ch, statusText, busy = false, turnStart = null) {
@@ -2323,6 +2357,8 @@ function renderHtml() {
   let currentChannel = localStorage.getItem("pi_irc_channel") || "lobby";
   let currentTheme;
   let channels = [];
+  // A fresh channel snapshot has new objects, so its first status is always applied.
+  const appliedStatus = new WeakMap();
   let timerHandle;
   let clockHandle;
   let channelUpdates = 0;
@@ -3101,11 +3137,12 @@ function renderHtml() {
     const s = JSON.parse(e.data);
     channelUpdates++;
     const ch = channels.find(c => c.name === s.channel);
-    if (ch) {
-      if (ch.controlView !== s.controlView) ch.slashNames = [];
-      Object.assign(ch, s);
-      renderTabs();
-    }
+    // Other themes refresh their clock or elapsed status on every event.
+    if (!ch || (currentTheme === 'bitchx' && appliedStatus.get(ch) === e.data)) return;
+    if (ch.controlView !== s.controlView) ch.slashNames = [];
+    Object.assign(ch, s);
+    appliedStatus.set(ch, e.data);
+    renderTabs();
   });
 
   (async () => {
