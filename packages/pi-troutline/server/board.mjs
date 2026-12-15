@@ -2530,6 +2530,13 @@ function renderHtml() {
       caret-color: var(--ansi-white);
       caret-shape: block;
     }
+    [data-theme="bitchx"] .composer #input:focus-visible {
+      outline-color: transparent;
+      box-shadow: inset 0 -2px var(--muted);
+    }
+    @media (forced-colors: active) {
+      [data-theme="bitchx"] .composer #input:focus-visible { outline-color: Highlight; }
+    }
     /* Keep native editing. Draw the resting block only while the input is empty. */
     [data-theme="bitchx"] .bitchx-cursor {
       display: block;
