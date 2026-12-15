@@ -22,7 +22,7 @@ export async function waitFor(get, description, ms = 5000) {
 }
 
 export async function setup(script = boardScript) {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-mirc-test-'));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pi-mirc-test-')));
   const pidFile = path.join(root, 'board.pid');
   const cwd = path.join(root, 'project');
   const home = path.join(root, 'home');
@@ -38,6 +38,7 @@ export async function setup(script = boardScript) {
     USERPROFILE: home,
     XDG_CONFIG_HOME: home,
     XDG_CACHE_HOME: home,
+    XDG_STATE_HOME: path.join(root, 'state'),
     TMPDIR: root,
     PI_CODING_AGENT_DIR: agent,
     PI_OFFLINE: '1',
@@ -57,6 +58,10 @@ export async function setup(script = boardScript) {
 
   /** @param {string} route @param {unknown} [body] */
   async function request(route, body) {
+    if (route === '/api/attach') {
+      const { mircStoreId } = await request('/api/health');
+      body = { mircStoreId, ...body };
+    }
     const res = await fetchBoard(url + route, {
       ...(body === undefined
         ? {}

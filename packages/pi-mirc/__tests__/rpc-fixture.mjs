@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -5,16 +6,46 @@ import { setTimeout as delay } from 'node:timers/promises';
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 const { TEST_RPC_GATE: gate, TEST_RPC_WIRE: wire, TEST_STUBBORN_PID: pidFile } = process.env;
 if (process.argv.includes('--version')) {
+  if (process.argv.length !== 3) throw new Error('Version probe must not carry session arguments');
   process.stdout.write(`${process.env.TEST_RPC_VERSION || '1.8.0'}\n`);
   process.exit(0);
 }
+const session = process.argv[process.argv.indexOf('--session') + 1];
 const starts = process.env.TEST_RPC_STARTS;
 if (starts) {
-  const session = process.argv[process.argv.indexOf('--session') + 1];
   fs.appendFileSync(
     starts,
     JSON.stringify({ pid: process.pid, cwd: process.cwd(), session }) + '\n',
   );
+}
+const crashGate = process.env.TEST_RPC_CRASH_GATE;
+if (crashGate) {
+  process.stdin.once('end', async () => {
+    fs.appendFileSync(session, 'late session write\n');
+    const deadline = Date.now() + 8000;
+    while (!fs.existsSync(crashGate) && Date.now() < deadline) await delay(10);
+  });
+}
+const closeGate = process.env.TEST_RPC_HOLD_STDOUT;
+if (closeGate && !fs.existsSync(`${closeGate}.pid`)) {
+  // Keep the RPC child's stdout open after that child exits, but do not inherit its store lock.
+  const holder = spawn(
+    process.execPath,
+    [
+      '-e',
+      `
+    const fs = require('node:fs');
+    const timer = setInterval(() => {
+      if (fs.existsSync(process.argv[1])) process.exit(0);
+    }, 10);
+    setTimeout(() => clearInterval(timer), 8000).unref();
+  `,
+      closeGate,
+    ],
+    { stdio: ['ignore', 'inherit', 'ignore'] },
+  );
+  holder.unref();
+  fs.writeFileSync(`${closeGate}.pid`, String(holder.pid));
 }
 const brokenPipePid = process.env.TEST_RPC_BROKEN_PIPE_PID;
 if (brokenPipePid && !fs.existsSync(brokenPipePid)) {

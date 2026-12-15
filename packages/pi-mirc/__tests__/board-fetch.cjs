@@ -24,13 +24,14 @@ function guardBoardFetch(origin, token) {
     }
 
     try {
-      const health = await request(new URL('/api/health', origin));
+      const healthOnly = url.pathname === '/api/health' && (!init.method || init.method === 'GET');
+      const health = await request(new URL('/api/health', origin), healthOnly ? init : undefined);
       if (health.headers[identityHeader] !== token) {
         throw new Error('Refusing HTTP access to a foreign responder on the test board port');
       }
 
       let response = health;
-      if (url.pathname !== '/api/health' || (init.method && init.method !== 'GET')) {
+      if (!healthOnly) {
         // Never let the protected request reconnect to a different listener after the check.
         agent.createConnection = (_options, callback) => {
           callback(new Error('The verified test board connection closed before the request'));

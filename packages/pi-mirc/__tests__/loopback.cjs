@@ -50,6 +50,17 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     );
     return child;
   };
+  if (process.env.TEST_LOCK_HELPER === 'missing') {
+    const spawnSync = childProcess.spawnSync;
+    childProcess.spawnSync = function (command, args, options) {
+      if (command === '/usr/bin/lockf' || command === '/usr/bin/flock') {
+        command = `${process.env.TEST_BOARD_PID}.missing-helper`;
+      }
+      return spawnSync(command, args, options);
+    };
+  } else if (process.env.TEST_LOCK_HELPER === 'unsupported') {
+    os.type = () => 'UnverifiedOS';
+  }
   syncBuiltinESMExports();
 
   if (token) {
@@ -72,6 +83,18 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
         // Simulate a LAN peer on the substituted socket, without a real LAN connection.
         this.prependListener('request', (req) => {
           Object.defineProperty(req.socket, 'remoteAddress', { value: lanIp });
+        });
+      }
+      const gate = process.env.TEST_BIND_GATE;
+      if (gate) {
+        const ready = args.pop();
+        args.push(() => {
+          fs.writeFileSync(`${gate}.bound`, String(this.address().port));
+          const interval = setInterval(() => {
+            if (!fs.existsSync(gate)) return;
+            clearInterval(interval);
+            ready();
+          }, 10);
         });
       }
       return listen.call(this, 0, '127.0.0.1', ...args);

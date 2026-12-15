@@ -28,6 +28,14 @@ In the composer, type `/new work --cwd "/absolute/path with spaces" [prompt]`. P
 
 If Pi hasn't answered the startup check after 10 seconds, the board shows **still starting**. After 30 seconds without an answer, startup fails. Prompts dropped on failed startup are not replayed. Retry first, then resend any prompt you still want to run.
 
+### Board state and locking
+
+Projects share one default store for board logs and RPC sessions: `$XDG_STATE_HOME/mpirc` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/mpirc`. The port only selects the address. The launching project still supplies the working directory for new RPC channels unless you pass `--cwd`. Terminal attachments use their current project's directory.
+
+To keep using an existing history directory, stop the known old board and set `PI_MIRC_DIR` to that directory's absolute path for both the board and Pi. For example, `PI_MIRC_DIR=/path/to/project/.pi-irc-board`. No existing history is moved or imported. `/mirc` and `/mirc stop` refuse a board on the selected port if it cannot confirm the selected store.
+
+Only one board can write a store, even through a symlink or from another port. The board requires `/usr/bin/lockf` with descriptor support on macOS or util-linux `/usr/bin/flock` on Linux. Other platforms and missing helpers cannot start the board. Do not remove `board.lock` or move an active store. If the board is killed, surviving RPC workers keep the store locked until they exit.
+
 ### Optional Bonjour hostname on macOS
 
 Add this to Pi's `settings.json` (or a trusted project's `.pi/settings.json`):
@@ -67,8 +75,8 @@ With Node.js 20+, run `node /path/to/pi-mirc/server/board.mjs` from the project 
 
 | Setting          | Default or purpose                                                     |
 | ---------------- | ---------------------------------------------------------------------- |
-| `PI_MIRC_PORT`   | `8787`. Use the same port in the server and attaching Pi sessions.     |
-| `PI_MIRC_DIR`    | `.pi-irc-board` under the launch directory. Stores logs and sessions.  |
+| `PI_MIRC_PORT`   | `8787`. Selects the board address, not the state directory.            |
+| `PI_MIRC_DIR`    | Absolute override for the shared state directory. See above.           |
 | `PI_MIRC_PI`     | Override the worker executable if the default Pi is missing or a shim. |
 | `PI_MIRC_SCRIPT` | Override the extension's bundled server script.                        |
 
