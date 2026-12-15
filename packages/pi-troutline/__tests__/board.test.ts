@@ -268,9 +268,10 @@ test('/troutline reports a board bind failure, then starts, attaches and detache
   expect(await state('project')).toMatchObject({ status: 'thinking...', busy: true, online: true });
   await emit('agent_settled');
   expect(await state('project')).toMatchObject({ status: 'idle', busy: false, online: true });
-  await send('project', 'from browser');
+  const prompt = 'from browser\n\n\tindented line\n/ordinary text';
+  await send('project', ` \n${prompt}\n `);
   await waitFor(() => sendUserMessage.mock.calls.length, 'browser input forwarded');
-  expect(sendUserMessage.mock.calls).toEqual([['from browser', undefined]]);
+  expect(sendUserMessage.mock.calls).toEqual([[prompt, undefined]]);
   await command('detach');
   expect(await state('project')).toMatchObject({ status: 'detached', online: false });
   expect(ui.notify).toHaveBeenLastCalledWith('Detached from #project', 'info');
@@ -5229,6 +5230,8 @@ async function loadBrowser(
     scrollTop = 0;
     scrollHeight = 0;
     clientHeight = 0;
+    offsetHeight = 0;
+    style = { height: '' };
     content?: { cloneNode: () => Element };
     declare innerHTML: string;
     hidden = true;
@@ -5252,6 +5255,11 @@ async function loadBrowser(
     setSelectionRange = (start: number, end: number) => {
       this.selectionStart = start;
       this.selectionEnd = end;
+    };
+    setRangeText = (text: string, start: number, end: number, mode: string) => {
+      if (mode !== 'end') throw new Error('Unsupported selection mode in browser stub');
+      this.value = this.value.slice(0, start) + text + this.value.slice(end);
+      this.setSelectionRange(start + text.length, start + text.length);
     };
     scrollIntoView = vi.fn();
   }
@@ -5454,6 +5462,25 @@ test('browser worker UI is selected, literal, draft-safe and one-shot across fee
   expect([composer.selectionStart, composer.selectionEnd]).toEqual([2, 9]);
 });
 
+type DraftKeyOptions = {
+  isTrusted?: boolean;
+  code?: string;
+  shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+  repeat?: boolean;
+};
+
+function draftKey(key: string, { isTrusted = true, ...overrides }: DraftKeyOptions = {}) {
+  const event = new Event('keydown', { cancelable: true });
+  Object.defineProperty(event, 'isTrusted', { value: isTrusted });
+  return Object.assign(event, {
+    key,
+    code: key === 'Enter' ? 'Enter' : '',
+    ...overrides,
+  });
+}
+
 test('browser brackets chat and system timestamps only when present', async () => {
   harness = await setup();
   await harness.startBoard();
@@ -5500,22 +5527,17 @@ test('typed /help posts a stored reference to the selected channel on the first 
     input.setSelectionRange(value.length, value.length);
     browser.run('updateDraft()');
   };
-  const press = (key: string) => {
-    const event = { key, preventDefault: vi.fn() };
-    browser.run('slashKey(event)', { event });
-    return event.preventDefault.mock.calls.length > 0;
-  };
+  const press = (key: string) => browser.run('composerKey(event)', { event: draftKey(key) });
   type('/hel');
-  expect(press('Enter')).toBe(true);
+  press('Enter');
   expect(input.value).toBe('/help ');
   type('/help');
-  expect(press('Tab')).toBe(true);
+  press('Tab');
   expect(input.value).toBe('/help ');
   expect(requests).toEqual([]);
 
   type('/help');
-  expect(press('Enter')).toBe(false); // The browser's default Enter action submits the form.
-  await browser.run('handleSubmit(event)', { event: { preventDefault() {} } });
+  await press('Enter');
   expect(input.value).toBe('');
   expect(requests).toEqual([expect.objectContaining({ channel: 'work', text: '/help' })]);
 
@@ -5718,10 +5740,7 @@ test('typed /session toggles the selected session panel without starting Pi', as
     input.setSelectionRange(input.value.length, input.value.length);
     run('updateDraft()');
     expect(node('slashList').children.map((item) => item.textContent)).toEqual(['/session']);
-    const event = { key: 'Enter', preventDefault: vi.fn() };
-    run('slashKey(event)', { event });
-    expect(event.preventDefault).not.toHaveBeenCalled();
-    await run('handleSubmit(event)', { event });
+    await run('composerKey(event)', { event: draftKey('Enter') });
     expect(input.value).toBe('');
   };
   await submit();
@@ -6373,7 +6392,7 @@ test('browser renders readout text literally and only while its event stream is 
   expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
 });
 
-test('the browser composer uses only ordinary Send when idle or busy', async () => {
+test('the browser composer keeps Send, line insertion, and native editing separate', async () => {
   harness = await setup();
   await harness.startBoard();
   const work = { name: 'work', type: 'rpc', controlView: 'worker', controls: true, busy: false };
@@ -6387,30 +6406,150 @@ test('the browser composer uses only ordinary Send when idle or busy', async () 
     return Response.json([]);
   }, 'work');
   const composer = html.match(/<form class="composer"[^>]*>([\s\S]*?)<\/form>/)![1]!;
-  expect(composer.match(/<button\b/g)).toHaveLength(1);
+  expect(composer).toContain('<textarea id="input" rows="1"');
+  expect(composer).not.toContain('role="combobox"');
+  expect(composer).toContain('type="button" onclick="addLine()">Add line</button>');
+  expect(composer.match(/type="submit"/g)).toHaveLength(1);
   expect(composer).toContain('type="submit">Send</button>');
 
   const input = node('input');
   const cursor = node('bitchxCursor');
   const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
+  const press = (key: Event) => run('composerKey(key)', { key });
+  const type = (text: string) => {
+    input.focus();
+    input.value = text;
+    input.setSelectionRange(text.length, text.length);
+    run('updateDraft()');
+  };
   event('channels', [work]);
   input.dispatchEvent(new Event('compositionstart'));
   expect(cursor.hidden).toBe(true);
+  type('preedit');
+  await press(draftKey('Enter'));
+  await submit();
+  run('addLine()');
+  expect(input.value).toBe('preedit');
   input.dispatchEvent(new Event('compositionend'));
-  expect(cursor.hidden).toBe(false);
-  input.value = 'idle prompt';
-  run('updateDraft()');
-  expect(cursor.hidden).toBe(true);
-  await submit();
-  expect(cursor.hidden).toBe(false);
+  for (const overrides of [
+    { shiftKey: true },
+    { code: '' },
+    { isComposing: true },
+    { keyCode: 229 },
+  ]) {
+    const key = draftKey('Enter', overrides);
+    await press(key);
+    expect(key.defaultPrevented).toBe(false); // Keep the textarea/IME default action.
+  }
+  const repeated = draftKey('Enter', { repeat: true });
+  await press(repeated);
+  expect(repeated.defaultPrevented).toBe(true);
+  expect(posts).toEqual([]);
+
+  for (const command of ['/help\n', '\n\t /slap', ' !fixture\nargument', '/open work\n prompt']) {
+    type(command);
+    input.setSelectionRange(0, 0);
+    run('renderSlash()');
+    expect(node('slashList').hidden).toBe(true);
+    await press(draftKey('Enter'));
+    await submit();
+    expect(node('controlResult').textContent).toContain('must be on one line');
+    expect(input.value).toBe(command);
+    expect(posts).toEqual([]);
+  }
+
   event('status', { channel: work.name, controlView: work.controlView, busy: true });
-  input.value = 'busy prompt';
+  type('Review this. REPLACE\n\tα\n/ordinary text\n!also text');
+  const start = input.value.indexOf(' REPLACE');
+  input.setSelectionRange(start, start + ' REPLACE'.length);
+  run('addLine()');
+  const prompt = 'Review this.\n\n\tα\n/ordinary text\n!also text';
+  expect(input.value).toBe(prompt);
+  expect(input.selectionStart).toBe(start + 1);
+  expect(node('controlResult').textContent).toBe('');
+  expect(posts).toEqual([]);
+  const submitted = submit();
   await submit();
+  await submitted;
   expect(input.value).toBe('');
+  expect(cursor.hidden).toBe(false);
   expect(posts).toEqual([
-    ['/api/send', { channel: 'work', view: 'worker', text: 'idle prompt', author: 'rob' }],
-    ['/api/send', { channel: 'work', view: 'worker', text: 'busy prompt', author: 'rob' }],
+    ['/api/send', { channel: 'work', view: 'worker', text: prompt, author: 'rob' }],
   ]);
+});
+
+test('untrusted composer Enter neither sends nor completes a draft', async () => {
+  harness = await setup();
+  await harness.startBoard({ PI_TROUTLINE_PI: path.join(harness.root, 'no-real-pi') });
+  const posts = vi.fn();
+  const { node, run } = await loadBrowser(async (route, init) => {
+    if (init?.method === 'POST') posts(route);
+    return Response.json(route === '/api/send' ? { ok: true } : []);
+  });
+  const input = node('input');
+  input.focus();
+  for (const draft of ['One line\n\n  another', '/hel']) {
+    input.value = draft;
+    input.setSelectionRange(draft.length, draft.length);
+    run('updateDraft()');
+    expect(node('slashList').hidden).toBe(draft !== '/hel');
+    for (const code of ['Enter', 'NumpadEnter']) {
+      const key = draftKey('Enter', { code, isTrusted: false });
+      await run('composerKey(key)', { key });
+      expect(input.value).toBe(draft);
+    }
+  }
+  expect(posts).not.toHaveBeenCalled();
+});
+
+test('one multiline composer submission stays one prompt in the lobby and on the worker wire', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  const gate = path.join(harness.root, 'gate');
+  const posts: { channel: string; text: string }[] = [];
+  const { node, run, event } = await loadBrowser(async (route, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (route === '/api/send') posts.push({ channel: body.channel, text: body.text });
+    return Response.json(await harness.request(route, body));
+  });
+  const submit = async (channel: string, text: string) => {
+    event('channels', await harness.request('/api/channels'));
+    await run(`switchChannel('${channel}')`);
+    const input = node('input');
+    input.value = text;
+    run('updateDraft()');
+    await run('handleSubmit(event)', { event: { preventDefault() {} } });
+    expect(input.value).toBe('');
+    expect(posts.at(-1)).toEqual({ channel, text });
+    expect(await messages(channel)).toContainEqual(expect.objectContaining({ text: text.trim() }));
+  };
+  const prompts = ['lobby', 'starting', 'idle', 'busy'].map(
+    (mode) => ` \n ${mode} prompt α\n\n  indented\n\t/tabbed\n!text\n `,
+  );
+  const sentPrompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+  try {
+    await submit('lobby', prompts[0]!);
+    await fs.unlink(gate);
+    await reopenWorker('work');
+    await submit('work', prompts[1]!);
+    expect(await sentPrompts()).toEqual([]);
+    await fs.writeFile(gate, 'ready');
+    await waitFor(async () => (await state('work'))?.controlView, 'queued fixture worker ready');
+    await submit('work', prompts[2]!);
+    await send('work', 'hold run');
+    await waitFor(async () => (await state('work'))?.status === 'thinking...', 'fixture busy');
+    await submit('work', prompts[3]!);
+    await waitFor(async () => (await sentPrompts()).length === 4, 'all fixture prompts');
+    expect(posts.map(({ text }) => text)).toEqual(prompts);
+    expect(await sentPrompts()).toEqual(
+      [prompts[1]!.trim(), prompts[2]!.trim(), 'hold run', prompts[3]!.trim()].map((message) =>
+        expect.objectContaining({ type: 'prompt', message, streamingBehavior: 'steer' }),
+      ),
+    );
+  } finally {
+    await send('lobby', '/kill work');
+    await worker.reap();
+  }
 });
 
 function channelKey(overrides: object = {}) {
@@ -6540,7 +6679,7 @@ test('browser Ctrl+C clears the draft without sending or interrupting Pi', async
   const input = node('input');
   const press = (modifiers: { ctrlKey?: boolean; metaKey?: boolean } = {}) => {
     const event = { key: 'c', ctrlKey: true, preventDefault: vi.fn(), ...modifiers };
-    run('slashKey(event)', { event });
+    run('composerKey(event)', { event });
     return event.preventDefault;
   };
   input.focus();
@@ -6558,6 +6697,12 @@ test('browser Ctrl+C clears the draft without sending or interrupting Pi', async
   expect(input.value).toBe('/hel');
   input.dispatchEvent(new Event('compositionend'));
 
+  input.value = 'Multiline draft\n\n\tindented';
+  input.setSelectionRange(0, input.value.length);
+  run('updateDraft()');
+  expect(press()).not.toHaveBeenCalled();
+  expect(input.value).toBe('Multiline draft\n\n\tindented');
+  input.setSelectionRange(0, 0);
   expect(press()).toHaveBeenCalledOnce();
   expect(input.value).toBe('');
   expect(node('slashList').hidden).toBe(true);
@@ -6584,10 +6729,7 @@ test('same-channel generation change requires confirmation or an edit before sen
   };
   const confirm = vi.fn(() => false);
   const enter = async () => {
-    const key = { key: 'Enter', preventDefault: vi.fn() };
-    run('slashKey(key)', { key });
-    expect(key.preventDefault).not.toHaveBeenCalled();
-    await run('handleSubmit(key)', { key, confirm });
+    await run('composerKey(key)', { key: draftKey('Enter'), confirm });
   };
   event('channels', [work]);
   type('old draft');
@@ -6775,11 +6917,8 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   const opening = browser.run("switchChannel('work')");
   const input = browser.node('input');
   input.value = '/new';
-  const key = { key: 'Enter', preventDefault: vi.fn() };
-  browser.run('slashKey(key)', { key });
-  expect(key.preventDefault).not.toHaveBeenCalled();
   const submit = () => browser.run('handleSubmit(event)', { event: { preventDefault() {} } });
-  const switching = submit();
+  const switching = browser.run('composerKey(key)', { key: draftKey('Enter') });
   const log = browser.node('log');
   log.focus();
   browser.event('channels', [lobby, fresh]);
@@ -6921,7 +7060,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
     run('handleSubmit(submitEvent)', { submitEvent: { preventDefault: vi.fn() } });
   type('/');
   expect(suggestions()).toEqual(boardCommandHints);
-  expect(input.attributes.get('aria-expanded')).toBe('true');
+  expect(list.hidden).toBe(false);
   expect(press('Tab')).toBe(true);
   expect(input.value).toBe('/open ');
   await run("switchChannel('work')");
@@ -6946,8 +7085,6 @@ test('browser completes only the slash token, preserves args and draft, and neve
   type('/ta an arg');
   expect(list.hidden).toBe(true);
   type('/ta');
-  expect(press('Enter', { isComposing: true })).toBe(true);
-  expect(press('Enter', { keyCode: 229 })).toBe(true);
   const preeditOption = list.children[0]!;
   input.dispatchEvent(new Event('compositionstart'));
   expect(list.hidden).toBe(true);
@@ -7166,19 +7303,13 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(selected()).toBeUndefined();
   expect(enter()).toBe(false);
   event('channels', [work]);
-  expect(press('Tab', { shiftKey: true })).toBe(false);
-  expect(enter({ shiftKey: true })).toBe(false);
-  expect(enter({ repeat: true })).toBe(true);
-  expect(enter({ isComposing: true, shiftKey: true })).toBe(true);
-  expect(enter({ keyCode: 229 })).toBe(true);
-  input.dispatchEvent(new Event('compositionstart'));
-  expect(enter()).toBe(true);
-  await submit();
-  input.dispatchEvent(new Event('compositionend'));
+  for (const key of [draftKey('Tab', { shiftKey: true }), draftKey('Enter', { shiftKey: true })]) {
+    run('composerKey(key)', { key });
+    expect(key.defaultPrevented).toBe(false);
+  }
   expect(requests).toEqual([]);
 
-  expect(enter()).toBe(false); // The form submits on the first Enter for exact /compact.
-  const failed = submit();
+  const failed = run('composerKey(key)', { key: draftKey('Enter') });
   expect(requests).toEqual([
     {
       channel: 'work',
@@ -7573,9 +7704,7 @@ test('browser theme suggestions stage a skin and only apply it on submit, includ
     run('slashKey(event)', { event });
     return event.preventDefault.mock.calls.length > 0;
   };
-  const enter = async () => {
-    if (!press('Enter')) await run('handleSubmit(event)', { event: { preventDefault() {} } });
-  };
+  const enter = () => run('composerKey(event)', { event: draftKey('Enter') });
 
   type('/the');
   expect(suggestions()).toEqual(['/theme [name]']);
@@ -7597,7 +7726,7 @@ test('browser theme suggestions stage a skin and only apply it on submit, includ
   expect(input.attributes.get('aria-activedescendant')).toBe(list.children[1]?.id);
   expect(press('Tab')).toBe(true);
   expect(input.value).toBe('/theme mirc');
-  expect(input.attributes.get('aria-expanded')).toBe('false');
+  expect(list.hidden).toBe(true);
   expect(sends).toEqual([]);
   await enter();
   expect(sends).toEqual([{ channel: 'lobby', text: '/theme mirc' }]);
@@ -7615,7 +7744,9 @@ test('browser theme suggestions stage a skin and only apply it on submit, includ
   expect(suggestions()).toEqual(['textual', 'thelounge']);
   await enter();
   expect(input.value).toBe('/theme textual');
-  expect(press('Enter', { repeat: true })).toBe(true);
+  const heldEnter = draftKey('Enter', { repeat: true });
+  run('composerKey(event)', { event: heldEnter });
+  expect(heldEnter.defaultPrevented).toBe(true);
   expect(sends).toHaveLength(1);
   await enter();
   expect(storage.get('pi_troutline_theme')).toBe('textual');

@@ -2335,7 +2335,8 @@ function renderHtml() {
     }
     .composer {
       display: flex;
-      gap: 8px;
+      flex-wrap: wrap;
+      gap: 2px 8px;
       padding: 8px 10px;
       background: var(--panel);
       border-top: 1px solid var(--border);
@@ -2347,7 +2348,13 @@ function renderHtml() {
     [data-theme="erc"] .erc-prompt { display: inline; }
 
     .composer-entry { position: relative; display: flex; flex: 1; min-width: 0; }
-    #input:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    .composer :is(#input, button):focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    .composer-hint {
+      flex-basis: 100%;
+      margin: 0;
+      font: 12px/1.3 var(--font-mono);
+      color: var(--text);
+    }
     .slash-list {
       position: absolute;
       inset: auto auto calc(100% + 4px) 0;
@@ -2373,7 +2380,13 @@ function renderHtml() {
     }
     .slash-list [aria-selected="true"] { box-shadow: inset 3px 0 var(--status); }
 
-    input[type="text"] {
+    #input {
+      line-height: 1.25;
+      max-height: min(9em, 35dvh);
+      overflow-y: auto;
+      resize: none;
+    }
+    input[type="text"], #input {
       flex: 1;
       min-width: 0;
       font-family: var(--font-mono);
@@ -2384,15 +2397,16 @@ function renderHtml() {
       background: var(--bg);
       color: var(--text);
     }
-    [data-theme="mirc"] input[type="text"] {
+    [data-theme="mirc"] input[type="text"], [data-theme="mirc"] #input {
       border-top: 2px solid #808080;
       border-left: 2px solid #808080;
       border-right: 2px solid #ffffff;
       border-bottom: 2px solid #ffffff;
     }
-    [data-theme="erc"] input[type="text"] { border: none; padding: 6px 4px; outline: none; }
+    [data-theme="erc"] input[type="text"], [data-theme="erc"] #input { border: none; padding: 6px 4px; outline: none; }
 
-    button.send {
+    .composer button {
+      flex: none;
       font-family: var(--font-mono);
       font-size: 14px;
       font-weight: bold;
@@ -2403,7 +2417,16 @@ function renderHtml() {
       color: var(--btn-fg);
       cursor: pointer;
     }
-    [data-theme="erc"] button.send { display: none; }
+    .composer .add-line {
+      padding: 8px 6px;
+      background: transparent;
+      color: var(--text);
+      font-size: 12px;
+      font-weight: normal;
+    }
+    @media (pointer: coarse) {
+      .composer button { min-height: 44px; }
+    }
 
     [data-theme="bitchx"] .composer {
       padding: 0 10px;
@@ -2412,8 +2435,12 @@ function renderHtml() {
     }
     [data-theme="bitchx"] .bitchx-prompt {
       display: block;
-      max-width: 45%;
+      max-width: min(24ch, 30%);
       color: var(--ansi-cyan);
+    }
+    /* The selected channel is already in the BitchX header and window list. */
+    @media (max-width: 400px) {
+      [data-theme="bitchx"] .bitchx-prompt { display: none; }
     }
     [data-theme="bitchx"] #input {
       padding: 6px 0;
@@ -2438,7 +2465,6 @@ function renderHtml() {
       [data-theme="bitchx"] #input:focus + .bitchx-cursor { display: none; }
     }
     [data-theme="bitchx"] button.send { min-height: 44px; padding: 4px 6px; background: transparent; }
-    [data-theme="bitchx"] button.send:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
 
     .session-panel {
       padding: 6px 10px;
@@ -2631,14 +2657,16 @@ function renderHtml() {
     <span class="erc-prompt">ERC&gt;</span>
     <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
     <div class="composer-entry">
-      <input id="input" type="text" role="combobox" aria-label="Message channel" aria-autocomplete="list" aria-expanded="false" aria-controls="slashList"
-        placeholder="" autocomplete="off" spellcheck="false"
+      <textarea id="input" rows="1" aria-label="Message #lobby" aria-autocomplete="list" aria-controls="slashList" aria-describedby="composerHint"
+        autocomplete="off" spellcheck="false"
         oninput="updateDraft()" onfocus="renderSlash()" onblur="closeSlash()" onclick="renderSlash()" onkeyup="renderSlash()"
-        onkeydown="slashKey(event)" />
+        onkeydown="composerKey(event)"></textarea>
       <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
+    <button class="add-line" type="button" onclick="addLine()">Add line</button>
     <button class="send" type="submit">Send</button>
+    <p class="composer-hint" id="composerHint">Enter sends · Shift+Enter adds a line</p>
   </form>
 
 <script>
@@ -2679,6 +2707,7 @@ function renderHtml() {
   let tabMarkup;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
   const slapCommand = '/slap';
+  const multilineCommandNotice = 'Commands starting with / or ! must be on one line. Remove the line breaks, or start a prompt with plain text.';
   const commandUsage = ${JSON.stringify(COMMAND_USAGE)};
   const commandReference = ${JSON.stringify({ text: BOARD_HELP, html: COMMAND_REFERENCE_HTML })};
   const sanitizeTarget = ${sanitizeChannel.toString()};
@@ -2699,14 +2728,15 @@ function renderHtml() {
   const log = el('log');
   composer.addEventListener('compositionstart', () => {
     composing = true;
-    updateCursor();
+    updateComposer();
     closeSlash();
   });
   composer.addEventListener('compositionend', () => {
     composing = false;
-    updateCursor();
+    updateComposer();
     renderSlash();
   });
+  window.addEventListener('resize', updateComposer);
 
   // A delayed response must not take focus after a newer interaction.
   let focusActivity = 0;
@@ -2733,8 +2763,22 @@ function renderHtml() {
       !document.querySelector(':modal') && document.getSelection()?.isCollapsed !== false;
   }
 
-  function updateCursor() {
+  function updateComposer() {
+    const pinned = logPinned();
     el('bitchxCursor').hidden = composing || !!composer.value;
+    composer.style.height = 'auto';
+    if (composer.value) {
+      const borders = composer.offsetHeight - composer.clientHeight;
+      composer.style.height = (composer.scrollHeight + borders) + 'px';
+    }
+    if (pinned) log.scrollTop = log.scrollHeight;
+  }
+
+  function addLine() {
+    if (composing) return;
+    composer.focus({ preventScroll: true });
+    composer.setRangeText('\\n', composer.selectionStart, composer.selectionEnd, 'end');
+    updateDraft();
   }
 
   function updateClock() {
@@ -2757,6 +2801,7 @@ function renderHtml() {
       clockHandle = setInterval(updateClock, 1000);
     }
     renderTabs();
+    updateComposer();
     appendStartupSplash();
     if (pinned) log.scrollTop = log.scrollHeight;
   }
@@ -3107,6 +3152,7 @@ function renderHtml() {
   }
 
   function slashCompletion() {
+    if (composer.value.includes('\\n')) return;
     const theme = /^\\/theme\\s/i.exec(composer.value);
     if (theme) {
       const arg = composer.value.slice(theme[0].length).trim();
@@ -3124,7 +3170,6 @@ function renderHtml() {
     slashNavigated = false;
     el('slashList').hidden = true;
     el('slashList').replaceChildren();
-    composer.setAttribute('aria-expanded', 'false');
     composer.removeAttribute('aria-activedescendant');
   }
 
@@ -3192,7 +3237,6 @@ function renderHtml() {
       return option;
     }));
     list.hidden = false;
-    composer.setAttribute('aria-expanded', 'true');
     selectSlash(selected < 0 ? 0 : selected);
   }
 
@@ -3202,7 +3246,8 @@ function renderHtml() {
     const { target } = sendTarget(text);
     draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView };
     slashDismissed = undefined;
-    updateCursor();
+    if (el('controlResult').textContent === multilineCommandNotice) showControlResult('');
+    updateComposer();
     closeSlash();
     renderSlash();
   }
@@ -3221,11 +3266,9 @@ function renderHtml() {
     updateDraft();
   }
 
-  function slashKey(event) {
-    if (composing || event.isComposing || event.keyCode === 229 || (event.repeat && event.key === 'Enter')) {
-      if (event.key === 'Enter') event.preventDefault();
-      return;
-    }
+  function composerKey(event) {
+    if (composing || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+    const enter = event.key === 'Enter';
     if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === 'c') {
       if (!composer.value || composer.selectionStart !== composer.selectionEnd) return;
       event.preventDefault();
@@ -3233,6 +3276,16 @@ function renderHtml() {
       updateDraft();
       return;
     }
+    if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    // Bind the shortcut only to trusted events with an Enter key code.
+    // Leave code-less Enter and text insertion to the textarea.
+    if (enter && (!event.isTrusted || (event.code !== 'Enter' && event.code !== 'NumpadEnter'))) return;
+    if (enter && event.repeat) { event.preventDefault(); return; }
+    slashKey(event);
+    if (enter && !event.defaultPrevented) return handleSubmit(event);
+  }
+
+  function slashKey(event) {
     if (event.key === 'Enter' && ['/help', '/session', '/theme', '/new'].includes(composer.value.toLowerCase())) return;
     renderSlash();
     if (!slashMatches.length) return;
@@ -3245,7 +3298,7 @@ function renderHtml() {
       event.preventDefault();
       slashDismissed = composer.value;
       closeSlash();
-    } else if (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey)) {
+    } else if (event.key === 'Enter' || event.key === 'Tab') {
       const selected = slashMatches[slashIndex];
       if (event.key === 'Enter') {
         const text = composer.value.trim();
@@ -3467,6 +3520,7 @@ function renderHtml() {
     loadingHistory = pending;
     log.replaceChildren();
     renderTabs();
+    updateComposer();
     if (focusComposer) composer.focus({ preventScroll: true });
     let msgs = [];
     let failed = false;
@@ -3564,7 +3618,7 @@ function renderHtml() {
     const clearDraft = () => {
       composer.value = '';
       draftFor = undefined;
-      updateCursor();
+      updateComposer();
     };
     const clearedAlias = request?.alias && ownsDraft(text);
     const submittedDraft = draftFor;
@@ -3588,7 +3642,7 @@ function renderHtml() {
           composer.value = text;
           draftFor = submittedDraft;
           request.restoredAliasDraft = true;
-          updateCursor();
+          updateComposer();
         }
       }
     }
@@ -3625,13 +3679,17 @@ function renderHtml() {
     const trimmed = text.trimStart();
     const token = trimmed.split(/\\s/, 1)[0];
     if (!token) return;
+    if (text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
+      showControlResult(multilineCommandNotice);
+      return;
+    }
     const slap = token.toLowerCase() === slapCommand;
     if (slap && trimmed.trimEnd() === token) {
       showSlap(currentChannel === 'lobby' ? 'dispatcher' : 'pi-' + currentChannel);
       composer.value = '';
       draftFor = undefined;
       slashDismissed = undefined;
-      updateCursor();
+      updateComposer();
       closeSlash();
       return;
     }
@@ -3643,7 +3701,6 @@ function renderHtml() {
     const request = { epoch, text, alias, revision, navigation, submitter: e.submitter };
     pendingDraft = request;
     if (slash) slashRequest = request;
-    updateCursor();
     slashDismissed = text;
     closeSlash();
     if (slap) showControlResult('');

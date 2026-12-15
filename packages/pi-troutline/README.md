@@ -90,6 +90,12 @@ After a reload, refresh the page, run `/troutline` again in each terminal, and u
 
 Use `/troutline stop` with the same store and port to cancel hot reload, even between boards or after a failed launch. Ctrl+C also works for a foreground launcher. If the board was unresponsive and shutdown could not be confirmed, check for remaining RPC workers before restarting. A surviving worker still holds the store lock.
 
+## Browser composer
+
+Paste or type multiple lines, then select **Send** to send one prompt. On a physical keyboard, **Enter** sends and **Shift+Enter** adds a line. **Add line** inserts a newline at the cursor without sending. Sending trims only the outer whitespace of ordinary prompts, not interior line breaks, blank lines, or indentation.
+
+If the first non-whitespace character is `/` or `!`, the browser requires a single line, including no line breaks before or after the command. Open a worker with `/open <channel>` first, then send a multiline prompt. In ordinary prompts that start with plain text, later lines starting with `/` or `!` are part of the same prompt.
+
 ## Browser slash commands
 
 Type `/` at the start of the composer. Search ignores case and ranks exact matches, prefixes, then matches with letters in order. Use the arrow keys and Tab or Enter to insert a suggestion without sending. Clicking or tapping also inserts it. Esc dismisses the list, so the next Enter submits the text as typed. Exact `/help` posts the Troutline Command Reference to the current channel on the first Enter, without starting Pi. It covers board commands, supported session aliases, and channel shortcuts. The current worker’s own commands appear separately in slash suggestions. Exact `/compact` also submits on the first Enter unless you use the arrow keys to select a different suggestion.
