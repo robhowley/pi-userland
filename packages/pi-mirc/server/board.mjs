@@ -2298,6 +2298,7 @@ function renderHtml() {
   let slashRequest;
   let pendingDraft;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
+  const slapCommand = '/slap';
   const openUsage = ${JSON.stringify(BOARD_COMMANDS['/open'].args)};
   const sanitizeTarget = ${sanitizeChannel.toString()};
   const sessionAliases = ${JSON.stringify(
@@ -2552,7 +2553,8 @@ function renderHtml() {
           const { requiresSettings, requiresIdle } = sessionAliases[name];
           return (!requiresSettings || channel.sessionSettings) && (!requiresIdle || !channel.busy);
         }) : [];
-    return [...boardNames, ...aliases, ...workerNames.map(name => '/' + name)];
+    const workerCommands = workerNames.map(name => '/' + name).filter(name => name.toLowerCase() !== slapCommand);
+    return [...boardNames, slapCommand, ...aliases, ...workerCommands];
   }
 
   function renderSlash() {
@@ -2579,7 +2581,8 @@ function renderHtml() {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
-      option.textContent = name === '/open' ? name + ' ' + openUsage : sessionAliases[name]?.usage ?? name;
+      option.textContent = name === '/open' ? name + ' ' + openUsage
+        : name === slapCommand ? name + ' [target]' : sessionAliases[name]?.usage ?? name;
       option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
       return option;
     }));
@@ -2631,8 +2634,12 @@ function renderHtml() {
       closeSlash();
     } else if (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey)) {
       const selected = slashMatches[slashIndex];
-      if (event.key === 'Enter' && composer.value.trim() === '/compact' &&
-        (!slashNavigated || selected === '/compact')) return;
+      if (event.key === 'Enter') {
+        const text = composer.value.trim();
+        const exact = text === '/compact' ? '/compact'
+          : text.split(/\\s/, 1)[0].toLowerCase() === slapCommand ? slapCommand : null;
+        if (exact && (!slashNavigated || selected === exact)) return;
+      }
       event.preventDefault();
       insertSlash(selected);
     }
@@ -2949,8 +2956,21 @@ function renderHtml() {
     e.preventDefault();
     if (composing) return;
     const text = composer.value;
-    const token = text.trimStart().split(/\\s/, 1)[0];
+    const trimmed = text.trimStart();
+    const token = trimmed.split(/\\s/, 1)[0];
     if (!token) return;
+    if (token.toLowerCase() === slapCommand) {
+      const target = trimmed.slice(token.length).trim() || (currentChannel === 'lobby' ? 'dispatcher' : 'pi-' + currentChannel);
+      const pinned = logPinned();
+      appendMsgDom({ channel: currentChannel, kind: 'system', text: localNick + ' slaps ' + target + ' around a bit with a large trout' });
+      if (pinned) log.scrollTop = log.scrollHeight;
+      composer.value = '';
+      draftFor = undefined;
+      slashDismissed = undefined;
+      updateCursor();
+      closeSlash();
+      return;
+    }
     const alias = Object.hasOwn(sessionAliases, token) ? sessionAliases[token] : null;
     const slash = token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
     const epoch = controlEpoch;

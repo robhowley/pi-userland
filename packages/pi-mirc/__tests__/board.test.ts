@@ -39,6 +39,7 @@ const boardCommandHints = [
   '/abort',
   '/kill',
   '/help',
+  '/slap [target]',
 ];
 const messages = (channel: string) => harness.request(`/api/messages?channel=${channel}`);
 async function state(name: string) {
@@ -5324,6 +5325,98 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(requests).toHaveLength(sent);
   expect(notice.textContent).toBe('');
   expect(input.value).toBe('/compact');
+});
+
+test('browser slap completes partial input but submits exact commands only to the local transcript', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const channels = [
+    { name: 'lobby', type: 'lobby' },
+    {
+      name: 'work',
+      type: 'rpc',
+      controls: true,
+      busy: true,
+      controlView: 'worker-view',
+      generation: 'worker-generation',
+      slashNames: ['SlAp', 'slap:1'],
+    },
+  ];
+  const fetch = vi.fn(async (route: string) =>
+    Response.json(route === '/api/channels' ? channels : []),
+  );
+  const { node, run, event } = await loadBrowser(fetch);
+  const input = node('input');
+  const list = node('slashList');
+  const log = node('log');
+  const confirm = vi.fn(() => false);
+  const type = (value: string) => {
+    input.focus();
+    input.value = value;
+    input.selectionEnd = value.length;
+    run('updateDraft()');
+  };
+  const press = (key: string) => {
+    const event = { key, preventDefault: vi.fn() };
+    run('slashKey(event)', { event });
+    return event.preventDefault.mock.calls.length > 0;
+  };
+  const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} }, confirm });
+
+  fetch.mockClear();
+  type('/sla');
+  const rows = log.children.length;
+  expect(press('Enter')).toBe(true);
+  expect(input.value).toBe('/slap ');
+  expect(log.children).toHaveLength(rows);
+  expect(fetch).not.toHaveBeenCalled();
+
+  type('/sLaP');
+  event('channels', channels);
+  await run("switchChannel('work')"); // A normal send would confirm this draft from the lobby.
+  fetch.mockClear();
+  expect(list.children.map((option) => option.textContent)).toEqual(['/slap [target]', '/slap:1']);
+  log.scrollHeight = 100;
+  log.clientHeight = 80;
+  log.scrollTop = 20;
+  expect(press('Enter')).toBe(false);
+  await submit();
+  expect(log.children.at(-1)).toMatchObject({
+    className: 'msg system',
+    innerHTML: expect.stringContaining('rob slaps pi-work around a bit with a large trout'),
+  });
+  expect(log.scrollTop).toBe(log.scrollHeight);
+  expect(input.value).toBe('');
+  expect(list.hidden).toBe(true);
+
+  type('/slap');
+  expect(press('ArrowDown')).toBe(true);
+  expect(press('Enter')).toBe(true);
+  expect(input.value).toBe('/slap:1 ');
+
+  event('error');
+  log.scrollTop = 0;
+  type('  /SLAP  <guest> & friends  ');
+  await submit();
+  expect(log.children.at(-1)?.innerHTML).toContain(
+    'rob slaps &lt;guest&gt; &amp; friends around a bit with a large trout',
+  );
+  expect(log.scrollTop).toBe(0);
+  expect(input.value).toBe('');
+  expect(fetch).not.toHaveBeenCalled();
+  expect(confirm).not.toHaveBeenCalled();
+
+  await run("switchChannel('lobby')");
+  expect(log.children).toHaveLength(0);
+  fetch.mockClear();
+  type('/slap');
+  await submit();
+  expect(log.children.at(-1)?.innerHTML).toContain(
+    'rob slaps dispatcher around a bit with a large trout',
+  );
+  expect(fetch).not.toHaveBeenCalled();
+  await run("switchChannel('work')");
+  expect(log.children.some((row) => row.className === 'msg system')).toBe(false);
 });
 
 test('browser theme suggestions stage a skin and only apply it on submit, including without a worker', async () => {
