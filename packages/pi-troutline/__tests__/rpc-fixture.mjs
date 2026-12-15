@@ -292,7 +292,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (request.type === 'set_session_name') {
     reply();
   } else if (request.type === 'compact') {
-    const respond = () => reply({ summary: 'private compaction', tokensBefore: 123 });
+    const respond = () => {
+      if (commandConfig.rejectCompact) send({ ...response, success: false });
+      else reply({ summary: 'private compaction', tokensBefore: 123 });
+    };
     if (commandConfig.holdControls) void holdReply('compact').then(respond);
     else respond();
   } else if (request.type === 'set_model') {

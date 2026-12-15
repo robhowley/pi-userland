@@ -3055,21 +3055,44 @@ function renderHtml() {
     const fromComposer = active === composer || (request?.submitter && (active === request.submitter || active === document.body));
     const focusAfterNavigation = request && (cmd === '/open' || cmd === '/kill') && fromComposer && composerFocusIfUnchanged();
     const needsLiveView = cmd === '/new' || (token.startsWith('/') && !boardNames.includes(cmd));
-    const view = slap ? draftFor.view ?? null : needsLiveView ? controlView : target.controlView ?? null;
+    const targetView = target.controlView ?? null;
+    const view = slap ? draftFor.view ?? null : needsLiveView ? controlView : targetView;
     const generation = slap ? draftFor.generation ?? null : target.generation;
-    if (text.trim() === '/compact') showControlResult(compactProgress);
-    const res = await fetch("/api/send", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel: currentChannel, view, generation, text, author: localNick })
-    });
-    const data = await res.json();
-    // The command can cause its own channels event before this reply (e.g. /kill).
-    if (data.ok && request && request === pendingDraft && request.revision === draftRevision && !composing && composer.value === text) {
+    const ownsDraft = value => request && request === pendingDraft && request.revision === draftRevision && !composing && composer.value === value;
+    const clearDraft = () => {
       composer.value = '';
       draftFor = undefined;
       updateCursor();
+    };
+    const clearedAlias = request?.alias && ownsDraft(text);
+    const submittedDraft = draftFor;
+    if (clearedAlias) clearDraft();
+    if (text.trim() === '/compact') showControlResult(compactProgress);
+    let data;
+    try {
+      const res = await fetch("/api/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel: currentChannel, view, generation, text, author: localNick })
+      });
+      data = await res.json();
+      if (clearedAlias && typeof data?.ok !== 'boolean') throw new Error('Invalid command acknowledgement');
+    } finally {
+      // The event stream can disconnect without changing the POST target.
+      // A lost reply can still have run the command. Restore the text, but never resend it.
+      if (clearedAlias && data?.ok !== true && nav === navigation && ownsDraft('')) {
+        const current = channels.find(c => c.name === target.name);
+        if ((current?.generation ?? null) === (generation ?? null) && (current?.controlView ?? null) === targetView) {
+          composer.value = text;
+          draftFor = submittedDraft;
+          request.restoredAliasDraft = true;
+          updateCursor();
+        }
+      }
     }
+    if (request?.restoredAliasDraft) return data;
+    // Other sends still clear on acknowledgement even after their own channels event (e.g. /kill).
+    if (!clearedAlias && data.ok && ownsDraft(text)) clearDraft();
     if (nav !== navigation || epoch !== controlEpoch) return;
     if (data.setTheme) {
       applyTheme(data.setTheme);
@@ -3115,7 +3138,7 @@ function renderHtml() {
     const epoch = controlEpoch;
     const revision = draftRevision;
     if ((slash && slashRequest?.epoch === epoch) || (pendingDraft?.revision === revision && pendingDraft.text === text && pendingDraft.navigation === navigation)) return;
-    const request = { epoch, text, revision, navigation, submitter: e.submitter };
+    const request = { epoch, text, alias, revision, navigation, submitter: e.submitter };
     pendingDraft = request;
     if (slash) slashRequest = request;
     updateCursor();
@@ -3124,7 +3147,7 @@ function renderHtml() {
     if (slap) showControlResult('');
     try {
       const data = await sendRaw(text, request);
-      if (!data || ((slash || slap) && epoch !== controlEpoch) || (slap && request.navigation !== navigation)) return;
+      if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
       if (!data.ok) {
         if (!slash) { showControlResult(controlErrors[data.error] || data.error); return; }
         showControlResult({
@@ -3142,7 +3165,7 @@ function renderHtml() {
         else if (slash) showControlResult(data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the command.');
       }
     } catch {
-      if (epoch === controlEpoch) showControlResult('Lost contact with the board. Check the session before retrying.');
+      if (epoch === controlEpoch || request.restoredAliasDraft) showControlResult('Lost contact with the board. Check the session before retrying.');
     } finally {
       if (slashRequest === request) slashRequest = undefined;
       if (pendingDraft === request) pendingDraft = undefined;

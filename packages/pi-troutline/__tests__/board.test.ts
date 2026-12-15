@@ -6136,12 +6136,14 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   };
   const requests: unknown[] = [];
   let reply!: (response: Response) => void;
+  let loseReply!: (error: Error) => void;
   const { node, run, event } = await loadBrowser(async (route, init) => {
     if (route === '/api/channels') return Response.json([work]);
     if (route === '/api/send') {
       requests.push(JSON.parse(init!.body as string));
-      return new Promise<Response>((resolve) => {
+      return new Promise<Response>((resolve, reject) => {
         reply = resolve;
+        loseReply = reject;
       });
     }
     return Response.json([]);
@@ -6242,10 +6244,51 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
 
   type('/name Private terminal name');
   const renamed = submit();
+  expect(input.value).toBe('');
   reply(Response.json({ ok: true }));
   await renamed;
   expect(notice.textContent).toBe('Session renamed.');
   expect(input.value).toBe('');
+
+  const retry = ' /name  Retry me  ';
+  for (const transportLost of [true, false]) {
+    type(retry);
+    const sent = submit();
+    expect(input.value).toBe('');
+    event('error');
+    if (transportLost) loseReply(new Error('fixture connection lost'));
+    else reply(Response.json({ ok: false, error: 'pending' }));
+    await sent;
+    expect({ input: input.value, notice: notice.textContent }).toEqual({
+      input: retry,
+      notice: transportLost
+        ? 'Lost contact with the board. Check the session before retrying.'
+        : 'A session control is already in progress.',
+    });
+    event('channels', [work]);
+  }
+
+  const rejected = submit();
+  type(retry);
+  const count = requests.length;
+  await submit();
+  expect(requests).toHaveLength(count);
+  type(''); // A draft edited back to empty is not the request's empty composer.
+  event('error');
+  reply(Response.json({ ok: false, error: 'pending' }));
+  await rejected;
+  expect(input.value).toBe('');
+  expect(notice.textContent).toBe('');
+  event('channels', [work]);
+
+  type('/name Before leaving');
+  const leaving = submit();
+  await run("switchChannel('lobby')");
+  reply(Response.json({ ok: false, error: 'disconnected' }));
+  await leaving;
+  expect(input.value).toBe('');
+  expect(notice.textContent).toBe('');
+  await run("switchChannel('work')");
 
   type('/name Before the switch');
   const oldRename = submit();
@@ -6262,6 +6305,103 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(requests).toHaveLength(sent);
   expect(notice.textContent).toBe('');
   expect(input.value).toBe('/compact');
+
+  type('/name Before reconnect');
+  const replaced = submit();
+  event('error');
+  event('channels', [{ ...work, controlView: 'next-view', generation: 'later-generation' }]);
+  loseReply(new Error('fixture connection lost'));
+  await replaced;
+  expect(input.value).toBe('');
+  expect(notice.textContent).toBe('');
+});
+
+test('browser acknowledges typed compact and rename through the RPC worker without losing a newer draft', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.start('work');
+  try {
+    const { controlView: view, generation } = (await state('work'))!;
+    const posts: [string, unknown][] = [];
+    const replies: unknown[] = [];
+    const { node, run, event } = await loadBrowser(async (route, init) => {
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      if (init?.method === 'POST') posts.push([route, JSON.parse(body!)]);
+      const response = await harness.fetchBoard(harness.url + route, {
+        method: init?.method ?? 'GET',
+        ...(body === undefined ? {} : { body }),
+        headers: Object.fromEntries(new Headers(init?.headers)),
+        signal: AbortSignal.timeout(4000),
+      });
+      if (init?.method === 'POST') replies.push(await response.clone().json());
+      return response;
+    }, 'work');
+    event('channels', await harness.request('/api/channels'));
+    const input = node('input');
+    const notice = node('controlResult');
+    const type = (value: string) => {
+      input.value = value;
+      run('updateDraft()');
+    };
+    const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
+    const compact = ' /compact  ';
+    const name = ' /name  Fixture name  ';
+
+    await worker.configureCommands({ rejectCompact: true });
+    type(compact);
+    await submit();
+    expect(input.value).toBe(compact);
+    expect(notice.textContent).toBe(
+      'Compaction failed or was declined. It can require more conversation history.',
+    );
+
+    await worker.configureCommands({});
+    await submit();
+    expect(input.value).toBe('');
+    expect(notice.textContent).toBe('Compaction complete.');
+    type(name);
+    await submit();
+    expect(input.value).toBe('');
+    expect(notice.textContent).toBe('Session renamed.');
+
+    await worker.configureCommands({ holdControls: true });
+    type(compact);
+    const delayed = submit();
+    const mutations = async () =>
+      (await worker.commands()).filter(({ type }) => !['get_state', 'get_commands'].includes(type));
+    await waitFor(async () => (await mutations()).length === 4, 'held compaction dispatched');
+    try {
+      expect(input.value).toBe('');
+      await run("switchChannel('lobby')");
+      type(compact); // The same text typed in another channel is a different draft.
+    } finally {
+      await worker.releaseReply('compact');
+      await delayed;
+    }
+    expect(input.value).toBe(compact);
+    expect(notice.textContent).toBe('');
+    expect(posts).toEqual(
+      [compact, compact, name, compact].map((text) => [
+        '/api/send',
+        { channel: 'work', view, generation, text, author: 'rob' },
+      ]),
+    );
+    expect(replies).toEqual([
+      { ok: false, error: 'failed' },
+      { ok: true },
+      { ok: true },
+      { ok: true },
+    ]);
+    const id = expect.stringMatching(/^troutline-control-/);
+    expect(await mutations()).toEqual([
+      { type: 'compact', id },
+      { type: 'compact', id },
+      { type: 'set_session_name', name: 'Fixture name', id },
+      { type: 'compact', id },
+    ]);
+  } finally {
+    await send('work', '/kill');
+  }
 });
 
 test('browser completes slap without sending and keeps bare slap in the local transcript', async () => {
