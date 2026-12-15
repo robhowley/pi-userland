@@ -4,7 +4,7 @@
 
 LLMs don't need orchestration frameworks. Give them async control over Pi sessions, let them organize their own work, and get out of the way.
 
-Run Pi. Resume Pi. Wait for Pi. Stop Pi. Fan-out? Review loops? Write a skill. Pi is built on primitives, not bloat. **The workflow belongs to the model, not the runtime.**
+Run Pi. Resume Pi. Wait for Pi. Stop Pi. Subagents? Background tasks? Same primitive: a Pi process. Fan-out? Review loops? Write a skill. **The workflow belongs to the model, not the runtime.**
 
 **One tool. Three actions. No framework.**
 
