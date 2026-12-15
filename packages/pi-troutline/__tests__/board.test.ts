@@ -5256,11 +5256,6 @@ async function loadBrowser(
       this.selectionStart = start;
       this.selectionEnd = end;
     };
-    setRangeText = (text: string, start: number, end: number, mode: string) => {
-      if (mode !== 'end') throw new Error('Unsupported selection mode in browser stub');
-      this.value = this.value.slice(0, start) + text + this.value.slice(end);
-      this.setSelectionRange(start + text.length, start + text.length);
-    };
     scrollIntoView = vi.fn();
   }
   const elements = new Map<string, Element>();
@@ -6392,7 +6387,7 @@ test('browser renders readout text literally and only while its event stream is 
   expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
 });
 
-test('the browser composer keeps Send, line insertion, and native editing separate', async () => {
+test('the browser composer leaves line breaks to the textarea and only submits on Send or Enter', async () => {
   harness = await setup();
   await harness.startBoard();
   const work = { name: 'work', type: 'rpc', controlView: 'worker', controls: true, busy: false };
@@ -6408,8 +6403,7 @@ test('the browser composer keeps Send, line insertion, and native editing separa
   const composer = html.match(/<form class="composer"[^>]*>([\s\S]*?)<\/form>/)![1]!;
   expect(composer).toContain('<textarea id="input" rows="1"');
   expect(composer).not.toContain('role="combobox"');
-  expect(composer).toContain('type="button" onclick="addLine()">Add line</button>');
-  expect(composer.match(/type="submit"/g)).toHaveLength(1);
+  expect(composer.match(/<button\b/g)).toHaveLength(1);
   expect(composer).toContain('type="submit">Send</button>');
 
   const input = node('input');
@@ -6428,7 +6422,6 @@ test('the browser composer keeps Send, line insertion, and native editing separa
   type('preedit');
   await press(draftKey('Enter'));
   await submit();
-  run('addLine()');
   expect(input.value).toBe('preedit');
   input.dispatchEvent(new Event('compositionend'));
   for (const overrides of [
@@ -6459,13 +6452,8 @@ test('the browser composer keeps Send, line insertion, and native editing separa
   }
 
   event('status', { channel: work.name, controlView: work.controlView, busy: true });
-  type('Review this. REPLACE\n\tα\n/ordinary text\n!also text');
-  const start = input.value.indexOf(' REPLACE');
-  input.setSelectionRange(start, start + ' REPLACE'.length);
-  run('addLine()');
   const prompt = 'Review this.\n\n\tα\n/ordinary text\n!also text';
-  expect(input.value).toBe(prompt);
-  expect(input.selectionStart).toBe(start + 1);
+  type(prompt);
   expect(node('controlResult').textContent).toBe('');
   expect(posts).toEqual([]);
   const submitted = submit();

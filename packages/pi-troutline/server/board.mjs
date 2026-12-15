@@ -2417,13 +2417,6 @@ function renderHtml() {
       color: var(--btn-fg);
       cursor: pointer;
     }
-    .composer .add-line {
-      padding: 8px 6px;
-      background: transparent;
-      color: var(--text);
-      font-size: 12px;
-      font-weight: normal;
-    }
     @media (pointer: coarse) {
       .composer button { min-height: 44px; }
     }
@@ -2664,7 +2657,6 @@ function renderHtml() {
       <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
-    <button class="add-line" type="button" onclick="addLine()">Add line</button>
     <button class="send" type="submit">Send</button>
     <p class="composer-hint" id="composerHint">Enter sends · Shift+Enter adds a line</p>
   </form>
@@ -2772,13 +2764,6 @@ function renderHtml() {
       composer.style.height = (composer.scrollHeight + borders) + 'px';
     }
     if (pinned) log.scrollTop = log.scrollHeight;
-  }
-
-  function addLine() {
-    if (composing) return;
-    composer.focus({ preventScroll: true });
-    composer.setRangeText('\\n', composer.selectionStart, composer.selectionEnd, 'end');
-    updateDraft();
   }
 
   function updateClock() {
