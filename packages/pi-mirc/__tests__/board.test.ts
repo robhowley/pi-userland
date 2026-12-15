@@ -94,6 +94,7 @@ function extension(
   const sendUserMessage = vi.fn();
   const abort = vi.fn();
   const isIdle = vi.fn(() => true);
+  const hasPendingMessages = vi.fn(() => false);
   const getThinkingLevel = vi.fn(() => 'off');
   const getModel = vi.fn<() => { provider: string; id: string; baseUrl?: string } | undefined>();
   const setThinkingLevel = vi.fn();
@@ -125,7 +126,7 @@ function extension(
     get model() {
       return getModel();
     },
-    hasPendingMessages: () => false,
+    hasPendingMessages,
   } as unknown as ExtensionCommandContext;
   const emit = (event: string, payload?: unknown) =>
     on.mock.calls.find(([name]) => name === event)![1](payload, ctx);
@@ -136,6 +137,7 @@ function extension(
     sendUserMessage,
     abort,
     isIdle,
+    hasPendingMessages,
     compact,
     find,
     setModel,
@@ -2044,6 +2046,8 @@ test('native /new vetoes or commits on the exact idle worker; stale targets neve
     ['lobby', '/kill work'],
     ['lobby', '/open work old draft'],
     ['work', '/new'],
+    ['work', '/compact'],
+    ['work', '/name Pending switch'],
   ] as const) {
     expect(await send(ch, text, view)).toEqual({ ok: false, error: 'pending' });
   }
@@ -2064,6 +2068,8 @@ test('native /new vetoes or commits on the exact idle worker; stale targets neve
     ['work', '/abort'],
     ['lobby', '/kill work'],
     ['lobby', '/open work stale draft'],
+    ['work', '/compact'],
+    ['work', '/name Stale switch'],
   ] as const) {
     expect(await send(ch, text, view)).toEqual({ ok: false, error: 'disconnected' });
   }
@@ -2077,7 +2083,9 @@ test('native /new vetoes or commits on the exact idle worker; stale targets neve
   expect(await fs.readdir(commitDir)).toEqual(['active.json']);
   expect(await worker.workerStarts()).toHaveLength(1);
   expect(
-    (await worker.commands()).filter((c) => ['prompt', 'abort', 'clear_queue'].includes(c.type)),
+    (await worker.commands()).filter((c) =>
+      ['prompt', 'abort', 'clear_queue', 'compact', 'set_session_name'].includes(c.type),
+    ),
   ).toEqual([]);
   expect(
     await harness.request('/api/send', { channel: 'work', text: '/kill', generation }),
@@ -3344,6 +3352,12 @@ test('worker exit clears its names, slash does not restart it, and a replacement
       ok: false,
       error: 'slash-unavailable',
     });
+    expect(await send('work', '/compact', oldView)).toEqual({ ok: false, error: 'offline' });
+    expect(await send('work', '/name Lost session', oldView)).toEqual({
+      ok: false,
+      error: 'offline',
+    });
+    expect(await state('work')).toMatchObject({ status: 'offline' });
     expect((await worker.commands()).map(({ type }) => type)).toEqual([
       'get_state',
       'get_commands',
@@ -3422,11 +3436,19 @@ test('worker setting aliases require explicit valid args and share the control l
   const worker = await startControlWorker('1.2.0');
   await worker.configureCommands({
     holdControls: true,
-    commands: [registered('model:1'), template('thinking')],
+    commands: [
+      registered('model:1'),
+      template('thinking'),
+      registered('CoMpAcT'),
+      template('nAmE'),
+      registered('compact:1'),
+      registered('name:2'),
+      registered('Inspect'),
+    ],
   });
   await worker.start('work');
   try {
-    await waitFor(async () => (await state('work'))?.sessionSettings, 'verified worker settings');
+    expect(await waitForNames('work')).toEqual(['Inspect']);
     const view = (await state('work'))!.controlView;
     for (const text of [
       '/model',
@@ -3439,7 +3461,17 @@ test('worker setting aliases require explicit valid args and share the control l
     ]) {
       expect(await send('work', text, view)).toEqual({ ok: false, error: 'slash-usage' });
     }
-    for (const text of ['/model:1', '/MODEL known/model', '/settings', '/tree', '/scoped-models']) {
+    for (const text of [
+      '/model:1',
+      '/MODEL known/model',
+      '/CoMpAcT',
+      '/nAmE Old session',
+      '/compact:1',
+      '/name:2 Old session',
+      '/settings',
+      '/tree',
+      '/scoped-models',
+    ]) {
       expect(await send('work', text, view)).toEqual({ ok: false, error: 'slash-unavailable' });
     }
     expect(await send('work', '/thinking high', 'stale')).toEqual({
@@ -3471,6 +3503,60 @@ test('worker setting aliases require explicit valid args and share the control l
     expect(wire.some(({ type }) => type === 'prompt')).toBe(false);
     expect(JSON.stringify(await messages('work'))).not.toMatch(
       /\/model|\/thinking|hidden\.invalid/,
+    );
+  } finally {
+    await send('work', '/kill');
+  }
+});
+
+test('worker compact and name aliases use typed RPC even without settings support', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.1.0');
+  await worker.start('work');
+  try {
+    const { controlView: view, sessionSettings } = (await state('work'))!;
+    expect(sessionSettings).toBe(false);
+    for (const text of [
+      '/compact instructions',
+      '/compact !{ignored}',
+      '/name',
+      '/name \t ',
+      '/name two\nlines',
+      `/name ${'x'.repeat(121)}`,
+    ]) {
+      expect(await send('work', text, view)).toEqual({ ok: false, error: 'slash-usage' });
+    }
+    expect(await send('work', '/compact', 'stale')).toEqual({ ok: false, error: 'disconnected' });
+    expect(await send('work', '/name No view')).toEqual({ ok: false, error: 'disconnected' });
+    for (const config of [{ stateBusy: true }, { pending: 1 }, { compacting: true }]) {
+      await worker.configureCommands(config);
+      expect(await send('work', '/compact', view)).toEqual({ ok: false, error: 'busy' });
+    }
+    await worker.configureCommands({ stateBusy: true });
+    expect(await send('work', '  /name\tPrivate new name  ', view)).toEqual({ ok: true });
+    await worker.configureCommands({ holdControls: true });
+    const compact = send('work', ' \t/compact \t ', view);
+    await waitFor(
+      async () => (await worker.commands()).some(({ type }) => type === 'compact'),
+      'compact alias dispatched',
+    );
+    expect(await send('work', '/name Not applied', view)).toEqual({ ok: false, error: 'pending' });
+    expect(await send('work', '/compact', view)).toEqual({ ok: false, error: 'pending' });
+    await worker.releaseReply('compact');
+    expect(await compact).toEqual({ ok: true });
+
+    expect(
+      (await worker.commands()).filter(({ type }) => !['get_state', 'get_commands'].includes(type)),
+    ).toEqual([
+      {
+        type: 'set_session_name',
+        name: 'Private new name',
+        id: expect.stringMatching(/^mirc-control-/),
+      },
+      { type: 'compact', id: expect.stringMatching(/^mirc-control-/) },
+    ]);
+    expect(JSON.stringify(await messages('work'))).not.toMatch(
+      /\/name|\/compact|Private new name|private prior name|private compaction/,
     );
   } finally {
     await send('work', '/kill');
@@ -3717,14 +3803,50 @@ test('attached controls recheck the selected stream and use the extension API, w
   expect(await control('desk', 'status')).toEqual({ ok: false, error: 'offline' });
 });
 
+test('attached compact and name aliases use the selected terminal controls, not messages', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = extension();
+  await terminal.command('desk');
+  const view = (await state('desk'))!.controlView;
+  try {
+    expect(await send('desk', '/name', view)).toEqual({ ok: false, error: 'slash-usage' });
+    expect(await send('desk', '/compact instructions', view)).toEqual({
+      ok: false,
+      error: 'slash-usage',
+    });
+    terminal.isIdle.mockReturnValue(false);
+    expect(await send('desk', '/compact', view)).toEqual({ ok: false, error: 'busy' });
+    expect(await send('desk', '/name   Private terminal name  ', view)).toEqual({ ok: true });
+    expect(terminal.setSessionName).toHaveBeenCalledExactlyOnceWith('Private terminal name');
+    terminal.isIdle.mockReturnValue(true);
+    terminal.hasPendingMessages.mockReturnValue(true);
+    expect(await send('desk', '/compact', view)).toEqual({ ok: false, error: 'busy' });
+    expect(terminal.compact).not.toHaveBeenCalled();
+    terminal.hasPendingMessages.mockReturnValue(false);
+    const compact = send('desk', '/compact', view);
+    const options = await waitFor(() => terminal.compact.mock.calls[0]?.[0], 'terminal compacts');
+    expect(options.customInstructions).toBeUndefined();
+    expect(await send('desk', '/name Not applied', view)).toEqual({ ok: false, error: 'pending' });
+    options.onComplete({ summary: 'private summary', firstKeptEntryId: 'entry', tokensBefore: 5 });
+    expect(await compact).toEqual({ ok: true });
+    expect(terminal.sendUserMessage).not.toHaveBeenCalled();
+    expect(JSON.stringify(await messages('desk'))).not.toMatch(/\/name|\/compact|private/i);
+  } finally {
+    await terminal.command('detach');
+  }
+  expect(await send('desk', '/compact', view)).toEqual({ ok: false, error: 'offline' });
+  expect(await send('desk', '/name No owner', view)).toEqual({ ok: false, error: 'offline' });
+});
+
 test('attach controls require capability and accept replies only from the selected owner and expected action', async () => {
   harness = await setup();
   await harness.startBoard();
-  async function attach(channel: string, controls?: number) {
+  async function attach(channel: string, controls?: number, sessionSettings = true) {
     const owner = (await harness.request('/api/attach', {
       channel,
       controls,
-      sessionSettings: true,
+      sessionSettings,
     })) as {
       channel: string;
       attachmentId: string;
@@ -3736,7 +3858,7 @@ test('attach controls require capability and accept replies only from the select
     return { owner, reader };
   }
   const legacy = await attach('legacy');
-  const terminal = await attach('desk', 1);
+  const terminal = await attach('desk', 1, false);
   try {
     expect(await control('legacy', 'rename', { name: 'not allowed' })).toEqual({
       ok: false,
@@ -3744,6 +3866,12 @@ test('attach controls require capability and accept replies only from the select
     });
     const legacyState = (await state('legacy'))!;
     expect(legacyState.sessionSettings).toBe(false);
+    for (const text of ['/compact', '/name Not allowed']) {
+      expect(await send('legacy', text, legacyState.controlView)).toEqual({
+        ok: false,
+        error: 'legacy',
+      });
+    }
     expect(await send('legacy', '/thinking high', legacyState.controlView)).toEqual({
       ok: false,
       error: 'slash-unavailable',
@@ -3815,17 +3943,17 @@ test('attach controls require capability and accept replies only from the select
     expect(await chatEchoes('desk', text)).toHaveLength(1);
     expect(await chatEchoes('legacy', text)).toHaveLength(0);
 
-    const leaving = send('desk', '/thinking high', view);
+    const leaving = send('desk', '/name Pending name', view);
     const oldId = await nextId();
     await harness.request('/api/detach', terminal.owner);
     expect(await leaving).toEqual({ ok: false, error: 'disconnected' });
-    const replacement = await attach('desk', 1);
+    const replacement = await attach('desk', 1, false);
     try {
-      expect(await send('desk', '/thinking high', view)).toEqual({
+      expect(await send('desk', '/name Stale name', view)).toEqual({
         ok: false,
         error: 'disconnected',
       });
-      const late = await answer(replacement.owner, 'thinking', { ok: true, level: 'high' }, oldId);
+      const late = await answer(replacement.owner, 'rename', { ok: true }, oldId);
       expect(late.status).toBe(409);
       await late.body?.cancel();
     } finally {
@@ -4000,6 +4128,8 @@ test('typed /help submits on the first Enter and posts multiline help without st
     ['Commands for supported sessions:'],
     ['/model <provider/model-id>', expect.stringContaining('session model')],
     ['/thinking <level>', expect.stringContaining('thinking level')],
+    ['/compact', expect.stringContaining('idle session')],
+    ['/name <name>', expect.stringContaining('without changing its channel')],
   ]);
   browser.event('message', help);
   const rendered = browser.node('log').children.at(-1)?.innerHTML;
@@ -4010,6 +4140,7 @@ test('typed /help submits on the first Enter and posts multiline help without st
     '\nCommands for supported sessions:\n  /model &lt;provider/model-id&gt;',
   );
   expect(await state('lobby')).not.toHaveProperty('topic');
+  expect(await send('lobby', '/compact')).toEqual({ ok: false, error: 'channel' });
   expect(await messages('lobby')).toEqual([]);
   expect(await state('work')).toMatchObject({ status: 'offline' });
   expect(await workerStarts(starts)).toEqual([]);
@@ -4920,7 +5051,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
   expect(suggestions()).toEqual(['/TaskOne', '/TaskTwo']);
   type('/');
   event('channels', [lobby, { ...work, slashNames: [] }]);
-  expect(suggestions()).toEqual(boardCommandHints);
+  expect(suggestions()).toEqual([...boardCommandHints, '/compact', '/name <name>']);
   event('channels', [lobby, work]);
   expect(fetches).toBe(fetchesBeforeTyping);
   expect(requests).toEqual([]);
@@ -4947,7 +5078,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
   expect(node('controlResult').textContent).toBe('');
 });
 
-test('browser ranks slash matches, scopes setting aliases and distinguishes a started turn', async () => {
+test('browser ranks slash matches, scopes session aliases and distinguishes a started turn', async () => {
   harness = await setup();
   await harness.startBoard();
   const lobby = { name: 'lobby', type: 'lobby' };
@@ -4966,8 +5097,15 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
     controls: true,
     sessionSettings: true,
   };
-  const legacy = { ...desk, name: 'legacy', controlView: 'legacy-view', sessionSettings: false };
-  const channels = [lobby, work, desk, legacy];
+  const unverified = {
+    ...desk,
+    name: 'unverified',
+    controlView: 'unverified-view',
+    sessionSettings: false,
+  };
+  const legacy = { ...unverified, name: 'legacy', controlView: 'legacy-view', controls: false };
+  const offline = { ...unverified, name: 'offline', controlView: null };
+  const channels = [lobby, work, desk, unverified, legacy, offline];
   const requests: unknown[] = [];
   let slashResult: object = { ok: true, disposition: 'started' };
   const { node, run, event } = await loadBrowser(async (route, init) => {
@@ -5001,10 +5139,12 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
   type('/sksp');
   expect(suggestions()).toEqual(['/skill:sample']);
   type('/');
-  expect(suggestions().slice(0, boardCommandHints.length + 2)).toEqual([
+  expect(suggestions().slice(0, boardCommandHints.length + 4)).toEqual([
     ...boardCommandHints,
     '/model <provider/model-id>',
     '/thinking <level>',
+    '/compact',
+    '/name <name>',
   ]);
   type('/mo');
   const oldModel = list.children[0]!;
@@ -5023,12 +5163,15 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
   expect(input.value).toBe('/model ');
   type('/thnk');
   expect(suggestions()).toEqual(['/thinking <level>']);
-  type('/mo');
   event('status', { channel: 'desk', controlView: desk.controlView, busy: true });
-  expect(suggestions()).toEqual([]);
-  await run("switchChannel('legacy')");
   type('/');
-  expect(suggestions()).toEqual(boardCommandHints);
+  expect(suggestions()).toEqual([...boardCommandHints, '/thinking <level>', '/name <name>']);
+  await run("switchChannel('unverified')");
+  expect(suggestions()).toEqual([...boardCommandHints, '/compact', '/name <name>']);
+  for (const channel of ['legacy', 'offline']) {
+    await run(`switchChannel('${channel}')`);
+    expect(suggestions()).toEqual(boardCommandHints);
+  }
 
   await run("switchChannel('work')");
   slashResult = { ok: true, disposition: 'started' };
@@ -5040,6 +5183,147 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
   type('/TeST arg');
   await submit();
   expect(node('controlResult').textContent).toBe('Pi handled the command.');
+});
+
+test('browser submits exact compact unless an alternative suggestion is chosen', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const work = {
+    name: 'work',
+    type: 'rpc',
+    controls: true,
+    controlView: 'worker-view',
+    generation: 'worker-generation',
+    slashNames: ['compact-foo'],
+  };
+  const requests: unknown[] = [];
+  let reply!: (response: Response) => void;
+  const { node, run, event } = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json([work]);
+    if (route === '/api/send') {
+      requests.push(JSON.parse(init!.body as string));
+      return new Promise<Response>((resolve) => {
+        reply = resolve;
+      });
+    }
+    return Response.json([]);
+  }, 'work');
+  event('channels', [work]);
+  const input = node('input');
+  const notice = node('controlResult');
+  const type = (value: string) => {
+    input.focus();
+    input.value = value;
+    input.selectionEnd = value.length;
+    run('updateDraft()');
+  };
+  const press = (key: string, args = {}) => {
+    const event = { key, preventDefault: vi.fn(), ...args };
+    run('slashKey(event)', { event });
+    return event.preventDefault.mock.calls.length > 0;
+  };
+  const enter = (args = {}) => press('Enter', args);
+  const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
+  const selected = () =>
+    node('slashList').children.find((option) => option.attributes.get('aria-selected') === 'true')
+      ?.textContent;
+
+  const confirm = vi.fn(() => false);
+  run('compactSession()', { confirm });
+  expect(confirm).toHaveBeenCalledOnce();
+  expect(requests).toEqual([]);
+
+  type('/comp');
+  expect(enter()).toBe(true);
+  expect(input.value).toBe('/compact');
+  expect(requests).toEqual([]);
+  for (const arrow of ['ArrowDown', 'ArrowUp']) {
+    type('/compact');
+    expect(selected()).toBe('/compact');
+    expect(press(arrow)).toBe(true);
+    expect(selected()).toBe('/compact-foo');
+    expect(enter()).toBe(true);
+    expect(input.value).toBe('/compact-foo ');
+    expect(requests).toEqual([]);
+  }
+
+  type('/compact');
+  event('status', { channel: 'work', controlView: work.controlView, busy: true });
+  expect(selected()).toBe('/compact-foo'); // Highlighted automatically, not chosen.
+  expect(enter()).toBe(false);
+  event('channels', [{ ...work, controlView: null }]);
+  expect(selected()).toBeUndefined();
+  expect(enter()).toBe(false);
+  event('channels', [work]);
+  expect(press('Tab', { shiftKey: true })).toBe(false);
+  expect(enter({ shiftKey: true })).toBe(false);
+  expect(enter({ repeat: true })).toBe(true);
+  expect(enter({ isComposing: true, shiftKey: true })).toBe(true);
+  expect(enter({ keyCode: 229 })).toBe(true);
+  input.dispatchEvent(new Event('compositionstart'));
+  expect(enter()).toBe(true);
+  await submit();
+  input.dispatchEvent(new Event('compositionend'));
+  expect(requests).toEqual([]);
+
+  expect(enter()).toBe(false); // The form submits on the first Enter for exact /compact.
+  const failed = submit();
+  expect(requests).toEqual([
+    {
+      channel: 'work',
+      text: '/compact',
+      view: work.controlView,
+      generation: work.generation,
+      author: 'rob',
+    },
+  ]);
+  expect(node('controlNotice').hidden).toBe(false);
+  expect(notice.textContent).toBe('Compacting with the current model…');
+  reply(Response.json({ ok: false, error: 'failed' }));
+  await failed;
+  expect(notice.textContent).toBe(
+    'Compaction failed or was declined. It can require more conversation history.',
+  );
+  expect(input.value).toBe('/compact');
+
+  type('/compact instructions');
+  const usage = submit();
+  reply(Response.json({ ok: false, error: 'slash-usage' }));
+  await usage;
+  expect(notice.textContent).toBe('Use /compact or open the controls with /session.');
+  expect(input.value).toBe('/compact instructions');
+
+  type(' /compact  ');
+  expect(enter()).toBe(false);
+  const deferred = submit();
+  type('a newer draft');
+  reply(Response.json({ ok: true }));
+  await deferred;
+  expect(notice.textContent).toBe('Compaction complete.');
+  expect(input.value).toBe('a newer draft');
+
+  type('/name Private terminal name');
+  const renamed = submit();
+  reply(Response.json({ ok: true }));
+  await renamed;
+  expect(notice.textContent).toBe('Session renamed.');
+  expect(input.value).toBe('');
+
+  type('/name Before the switch');
+  const oldRename = submit();
+  type('/compact');
+  event('channels', [{ ...work, controlView: 'next-view', generation: 'next-generation' }]);
+  reply(Response.json({ ok: true }));
+  await oldRename;
+  expect(notice.textContent).toBe('');
+  expect(input.value).toBe('/compact');
+
+  const sent = requests.length;
+  await submit(); // The existing confirm stub cancels the stale draft.
+  expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('new conversation'));
+  expect(requests).toHaveLength(sent);
+  expect(notice.textContent).toBe('');
+  expect(input.value).toBe('/compact');
 });
 
 test('browser theme suggestions stage a skin and only apply it on submit, including without a worker', async () => {

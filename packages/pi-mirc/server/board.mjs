@@ -67,8 +67,29 @@ const BOARD_COMMANDS = {
 };
 const BOARD_NAMES = Object.keys(BOARD_COMMANDS);
 const SESSION_ALIASES = {
-  '/model': { args: '<provider/model-id>', description: 'Set the current session model.' },
-  '/thinking': { args: '<level>', description: 'Set the current session thinking level.' },
+  '/model': {
+    action: 'model',
+    args: '<provider/model-id>',
+    description: 'Set the current session model.',
+    requiresSettings: true,
+    requiresIdle: true,
+  },
+  '/thinking': {
+    action: 'thinking',
+    args: '<level>',
+    description: 'Set the current session thinking level.',
+    requiresSettings: true,
+  },
+  '/compact': {
+    action: 'compact',
+    description: 'Compact the idle session using its current model.',
+    requiresIdle: true,
+  },
+  '/name': {
+    action: 'rename',
+    args: '<name>',
+    description: 'Rename the current session without changing its channel.',
+  },
 };
 function commandUsage(name, args) {
   return args ? `${name} ${args}` : name;
@@ -89,19 +110,17 @@ const BOARD_HELP = [
 ].join('\n');
 const RESERVED_WORKER_NAMES = new Set([
   ...BOARD_NAMES.map((name) => name.slice(1)),
+  ...Object.keys(SESSION_ALIASES).map((name) => name.slice(1)),
   'mirc',
-  // Pi 1.8/1.9 dist/core/slash-commands.js (new is already reserved by the board).
+  // Remaining Pi 1.8/1.9 built-ins from dist/core/slash-commands.js.
   'settings',
-  'model',
   'tree',
-  'thinking',
   'scoped-models',
   'export',
   'import',
   'share',
   'bug',
   'copy',
-  'name',
   'changelog',
   'hotkeys',
   'fork',
@@ -111,7 +130,6 @@ const RESERVED_WORKER_NAMES = new Set([
   'logout',
   'llama',
   'mcp',
-  'compact',
   'resume',
   'reload',
   'quit',
@@ -1108,23 +1126,31 @@ async function handleSlash(ch, token, text, body) {
     return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/));
   }
   if (text.length > 8192) return { ok: false, error: 'slash-length' };
+  const alias = Object.hasOwn(SESSION_ALIASES, token) ? SESSION_ALIASES[token] : null;
+  const args = alias ? text.slice(token.length).trim() : '';
+  if (alias && !alias.args && args) return { ok: false, error: 'slash-usage' };
   if (text.includes('!{')) return { ok: false, error: 'shell-command' };
-  if (Object.hasOwn(SESSION_ALIASES, token)) {
+  if (alias) {
     const channel = meta.channels[ch];
-    if (!channelConnection(channel).sessionSettings)
+    const { action, requiresSettings } = alias;
+    if (requiresSettings && !channelConnection(channel).sessionSettings)
       return { ok: false, error: 'slash-unavailable' };
-    const args = text.slice(token.length).trim();
-    const separator = args.indexOf('/');
-    if (token === '/model' && separator < 1) return { ok: false, error: 'slash-usage' };
-    const control = parseControl(
-      token === '/thinking'
-        ? { action: 'thinking', level: args }
-        : {
-            action: 'model',
-            provider: args.slice(0, separator),
-            modelId: args.slice(separator + 1),
-          },
-    );
+    let input = { action };
+    switch (action) {
+      case 'model': {
+        const separator = args.indexOf('/');
+        if (separator < 1) return { ok: false, error: 'slash-usage' };
+        input = { action, provider: args.slice(0, separator), modelId: args.slice(separator + 1) };
+        break;
+      }
+      case 'thinking':
+        input = { action, level: args };
+        break;
+      case 'rename':
+        input = { action, name: args };
+        break;
+    }
+    const control = parseControl(input);
     if (!control) return { ok: false, error: 'slash-usage' };
     return (await dispatchSessionControl(channel, view, control)).result;
   }
@@ -2267,6 +2293,7 @@ function renderHtml() {
   let draftFor;
   let slashMatches = [];
   let slashIndex = 0;
+  let slashNavigated = false;
   let slashDismissed;
   let slashRequest;
   let pendingDraft;
@@ -2274,7 +2301,14 @@ function renderHtml() {
   const openUsage = ${JSON.stringify(BOARD_COMMANDS['/open'].args)};
   const sanitizeTarget = ${sanitizeChannel.toString()};
   const sessionAliases = ${JSON.stringify(
-    Object.fromEntries(Object.entries(SESSION_ALIASES).map(([name, { args }]) => [name, args])),
+    Object.fromEntries(
+      Object.entries(SESSION_ALIASES).map(
+        ([name, { action, args, requiresSettings, requiresIdle }]) => [
+          name,
+          { action, args, requiresSettings, requiresIdle, usage: commandUsage(name, args) },
+        ],
+      ),
+    ),
   )};
   const thinkingLevels = ${JSON.stringify(THINKING_LEVELS)};
   const el = (id) => document.getElementById(id);
@@ -2480,6 +2514,7 @@ function renderHtml() {
   function closeSlash() {
     if (!slashMatches.length) return;
     slashMatches = [];
+    slashNavigated = false;
     el('slashList').hidden = true;
     el('slashList').replaceChildren();
     composer.setAttribute('aria-expanded', 'false');
@@ -2512,8 +2547,11 @@ function renderHtml() {
     const channel = channels.find(c => c.name === currentChannel);
     const workerNames = controlsConnected && channel?.type === 'rpc' && channel.controlView
       ? channel.slashNames || [] : [];
-    const aliases = controlView && channel?.controls && channel.sessionSettings && !controlRequest
-      ? Object.keys(sessionAliases).filter(name => name !== '/model' || !channel.busy) : [];
+    const aliases = controlView && channel?.controls && !controlRequest
+      ? Object.keys(sessionAliases).filter(name => {
+          const { requiresSettings, requiresIdle } = sessionAliases[name];
+          return (!requiresSettings || channel.sessionSettings) && (!requiresIdle || !channel.busy);
+        }) : [];
     return [...boardNames, ...aliases, ...workerNames.map(name => '/' + name)];
   }
 
@@ -2533,6 +2571,7 @@ function renderHtml() {
     if (!matches.length) { closeSlash(); return; }
     if (matches.length === slashMatches.length && matches.every((name, i) => name === slashMatches[i])) return;
     const selected = matches.indexOf(slashMatches[slashIndex]);
+    if (selected < 0) slashNavigated = false;
     slashMatches = matches;
     const list = el('slashList');
     list.setAttribute('aria-label', themeArgument ? 'Themes' : 'Slash commands');
@@ -2540,8 +2579,7 @@ function renderHtml() {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
-      const hint = name === '/open' ? openUsage : Object.hasOwn(sessionAliases, name) ? sessionAliases[name] : '';
-      option.textContent = hint ? name + ' ' + hint : name;
+      option.textContent = name === '/open' ? name + ' ' + openUsage : sessionAliases[name]?.usage ?? name;
       option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
       return option;
     }));
@@ -2565,9 +2603,11 @@ function renderHtml() {
     if (composing || !target || !slashMatches.includes(name)) return;
     const { token, themeArgument } = target;
     const prefix = themeArgument ? '/theme ' + name : name;
-    composer.value = themeArgument ? prefix : prefix + (composer.value.slice(token.length) || ' ');
+    const suffix = themeArgument ? '' : composer.value.slice(token.length) ||
+      (Object.hasOwn(sessionAliases, name) && !sessionAliases[name].args ? '' : ' ');
+    composer.value = prefix + suffix;
     composer.focus();
-    const end = prefix.length + (themeArgument ? 0 : 1);
+    const end = prefix.length + (suffix ? 1 : 0);
     composer.setSelectionRange(end, end);
     updateDraft();
   }
@@ -2582,6 +2622,7 @@ function renderHtml() {
     if (!slashMatches.length) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
+      slashNavigated = true;
       const step = event.key === 'ArrowDown' ? 1 : -1;
       selectSlash((slashIndex + step + slashMatches.length) % slashMatches.length);
     } else if (event.key === 'Escape') {
@@ -2589,8 +2630,11 @@ function renderHtml() {
       slashDismissed = composer.value;
       closeSlash();
     } else if (event.key === 'Enter' || (event.key === 'Tab' && !event.shiftKey)) {
+      const selected = slashMatches[slashIndex];
+      if (event.key === 'Enter' && composer.value.trim() === '/compact' &&
+        (!slashNavigated || selected === '/compact')) return;
       event.preventDefault();
-      insertSlash(slashMatches[slashIndex]);
+      insertSlash(selected);
     }
   }
 
@@ -2632,11 +2676,15 @@ function renderHtml() {
     model: 'Model not changed. Check the provider and model ID in Pi.',
   };
 
-  function showSettingResult(action, data) {
-    if (action === 'thinking') {
+  const compactProgress = 'Compacting with the current model…';
+
+  function showSessionActionResult(action, data) {
+    if (action === 'rename') showControlResult('Session renamed.');
+    else if (action === 'compact') showControlResult('Compaction complete.');
+    else if (action === 'thinking') {
       el('thinkingLevel').value = data.level;
       showControlResult('Effective thinking: ' + data.level + '.');
-    } else {
+    } else if (action === 'model') {
       setThinkingOptions(thinkingLevels, 'off');
       showControlResult('Model changed for this session. Refresh status for thinking levels.');
     }
@@ -2659,7 +2707,7 @@ function renderHtml() {
     const request = new AbortController();
     controlRequest = request;
     renderControls();
-    showControlResult(action === 'compact' ? 'Compacting with the current model…' : 'Waiting for Pi…');
+    showControlResult(action === 'compact' ? compactProgress : 'Waiting for Pi…');
     try {
       const res = await fetch('/api/control', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -2681,11 +2729,10 @@ function renderHtml() {
         showControlResult(\`[\${state}] Thinking: \${data.level}\${counts}\`);
       } else if (action === 'clearQueue') {
         showControlResult(\`Cleared \${data.steering} steering and \${data.followUp} follow-up messages.\`);
-      } else if (action === 'rename') {
-        if (el('sessionName').value === args.name) el('sessionName').value = '';
-        showControlResult('Session renamed.');
-      } else if (action === 'compact') showControlResult('Compaction complete.');
-      else if (action === 'thinking' || action === 'model') showSettingResult(action, data);
+      } else {
+        if (action === 'rename' && el('sessionName').value === args.name) el('sessionName').value = '';
+        showSessionActionResult(action, data);
+      }
     } catch {
       if (epoch === controlEpoch) showControlResult('Lost contact with the board. Check the session before retrying.');
     } finally {
@@ -2869,6 +2916,7 @@ function renderHtml() {
     }
     const needsLiveView = token.toLowerCase() === '/new' || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
     const view = needsLiveView ? controlView : target?.controlView ?? null;
+    if (text.trim() === '/compact') showControlResult(compactProgress);
     const res = await fetch("/api/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2903,7 +2951,7 @@ function renderHtml() {
     const text = composer.value;
     const token = text.trimStart().split(/\\s/, 1)[0];
     if (!token) return;
-    const alias = Object.hasOwn(sessionAliases, token) ? token.slice(1) : null;
+    const alias = Object.hasOwn(sessionAliases, token) ? sessionAliases[token] : null;
     const slash = token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
     const epoch = controlEpoch;
     const revision = draftRevision;
@@ -2923,13 +2971,13 @@ function renderHtml() {
           'slash-unavailable': 'Command unavailable. Type / for suggestions.',
           'slash-length': 'Keep slash commands to 8,192 characters or fewer.',
           'slash-skill': 'Pi could not read the skill file. Check the worker before retrying.',
-          'slash-usage': 'Use ' + token + ' ' + sessionAliases[token] + ' or open the controls with /session.',
+          'slash-usage': 'Use ' + alias?.usage + ' or open the controls with /session.',
           'shell-command': 'Shell commands are not accepted by the board.',
-        }[data.error] || controlErrors[data.error] || controlFailures[alias] || 'Pi did not acknowledge the command. Check the worker before retrying.');
+        }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.');
       } else {
         if (data.toggleSession) toggleSession();
         else if (data.generation) showControlResult('Started a fresh conversation.');
-        else if (alias) showSettingResult(alias, data);
+        else if (alias) showSessionActionResult(alias.action, data);
         else if (slash) showControlResult(data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the command.');
       }
     } catch {
