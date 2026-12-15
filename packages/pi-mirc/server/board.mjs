@@ -1504,6 +1504,7 @@ function renderHtml() {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>mPiRC</title>
+  <link rel="icon" type="image/png" href="/favicon.png">
   <style>
     /* ==========================================================================
        DESIGN TOKENS & IRC CLIENT SKINS
@@ -3213,6 +3214,13 @@ async function handleRequest(req, res) {
   if (req.method === 'GET' && url.pathname === '/') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(renderHtml());
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/favicon.png') {
+    const icon = await fs.promises.readFile(new URL('./favicon.png', import.meta.url));
+    res.writeHead(200, { 'Content-Type': 'image/png' });
+    res.end(icon);
     return;
   }
 

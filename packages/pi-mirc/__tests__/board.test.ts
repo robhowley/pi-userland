@@ -6084,6 +6084,15 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
     await harness.fetchBoard(`${harness.url}/`, { signal: AbortSignal.timeout(1000) })
   ).text();
   expect(html).toContain('<body data-theme="bitchx">');
+  expect(html).toContain('<link rel="icon" type="image/png" href="/favicon.png">');
+  const icon = await harness.fetchBoard(`${harness.url}/favicon.png`, {
+    signal: AbortSignal.timeout(1000),
+  });
+  expect(icon.status).toBe(200);
+  expect(icon.headers.get('content-type')).toBe('image/png');
+  expect(Buffer.from(await icon.arrayBuffer())).toEqual(
+    await fs.readFile(new URL('../server/favicon.png', import.meta.url)),
+  );
   expect(html).not.toMatch(/<header class="startup"|Commands: \/new|data-theme="default"/);
   const top = html.match(/<h1 class="bitchx-top" id="bitchxTop">(.*?)<\/h1>/)?.[1];
   expect(top?.replace(/<[^>]+>/g, '')).toBe(
