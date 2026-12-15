@@ -2414,6 +2414,16 @@ function renderHtml() {
   }
   window.addEventListener('blur', recordFocusActivity);
 
+  document.addEventListener('keydown', (event) => {
+    if (event.defaultPrevented || !event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey ||
+      event.key === 'Dead' || composing || event.isComposing || event.keyCode === 229 || event.getModifierState('AltGraph')) return;
+    const digit = /^Digit([1-9])$/.exec(event.code);
+    const channel = digit && channels[Number(digit[1]) - 1];
+    if (!channel) return;
+    event.preventDefault();
+    if (!event.repeat) void switchChannel(channel.name, true);
+  });
+
   function composerFocusIfUnchanged() {
     const activity = focusActivity;
     const active = document.activeElement;

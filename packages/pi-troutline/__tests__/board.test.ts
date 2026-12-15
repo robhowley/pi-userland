@@ -4326,6 +4326,7 @@ async function loadBrowser(
   await runInNewContext(script, browser);
   return {
     html,
+    document,
     node,
     storage,
     run: (js: string, context = {}) => runInNewContext(js, Object.assign(browser, context)),
@@ -4987,6 +4988,122 @@ test('the browser composer uses only ordinary Send when idle or busy', async () 
     ['/api/send', { channel: 'work', view: 'worker', text: 'idle prompt', author: 'rob' }],
     ['/api/send', { channel: 'work', view: 'worker', text: 'busy prompt', author: 'rob' }],
   ]);
+});
+
+function channelKey(overrides: object = {}) {
+  return Object.assign(new Event('keydown', { cancelable: true }), {
+    code: 'Digit2',
+    key: '€',
+    altKey: true,
+    shiftKey: true,
+    getModifierState: () => false,
+    ...overrides,
+  });
+}
+
+test('browser number shortcuts follow the channel buttons and preserve history and the draft', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const lobby = { name: 'lobby', type: 'lobby' };
+  const work = { name: 'work', type: 'rpc', status: 'offline', online: false, generation: 'fresh' };
+  const rooms = Array.from({ length: 8 }, (_, i) => ({ name: `room-${i + 3}`, type: 'attached' }));
+  const requests: string[] = [];
+  const { document, node, run, event, storage } = await loadBrowser(async (route, init) => {
+    requests.push(`${init?.method ?? 'GET'} ${route}`);
+    if (route === '/api/channels') return Response.json([lobby, work, ...rooms]);
+    const channel = new URL(route, harness.url).searchParams.get('channel');
+    return Response.json([
+      { channel, kind: 'system', text: `History for #${channel}`, generation: 'fresh' },
+    ]);
+  });
+  const input = node('input');
+  const log = node('log');
+  const confirm = vi.fn(() => false);
+  input.value = 'draft for the lobby';
+  run('updateDraft()', { confirm });
+  const press = (overrides: object) => document.dispatchEvent(channelKey(overrides));
+  const selected = () => storage.get('pi_troutline_channel');
+
+  expect(node('bitchxWindows').children[8]?.textContent).toBe('[9:#room-9]');
+  log.focus();
+  expect(press({ code: 'Digit9', key: '·' })).toBe(false);
+  expect(selected()).toBe('room-9');
+  expect(run('document.activeElement')).toBe(input);
+  log.focus();
+  expect(press({ code: 'Digit9', key: '·', repeat: true })).toBe(false);
+  expect(run('document.activeElement')).toBe(log);
+
+  expect(press({ code: 'Digit1', key: '⁄' })).toBe(false);
+  expect(selected()).toBe('lobby');
+  log.focus();
+  expect(press({ code: 'Digit1', key: '⁄' })).toBe(false);
+  expect(run('document.activeElement')).toBe(input);
+
+  run("applyTheme('irssi')");
+  event('channels', [lobby, ...rooms.slice(0, 7), work, rooms[7]]);
+  expect(node('tabs').innerHTML).toContain('[9:#work]');
+  log.focus();
+  expect(press({ code: 'Digit9', key: '·' })).toBe(false);
+  expect(selected()).toBe('work');
+  expect(run('document.activeElement')).toBe(input);
+  expect(input.value).toBe('draft for the lobby');
+  await waitFor(
+    () => log.children.at(-1)?.innerHTML?.includes('History for #work'),
+    'offline history',
+  );
+  expect(confirm).not.toHaveBeenCalled();
+  await run('handleSubmit(e)', { e: new Event('submit', { cancelable: true }) });
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('new conversation in #work'));
+  expect(input.value).toBe('draft for the lobby');
+  expect(requests).toEqual([
+    'GET /api/channels',
+    'GET /api/messages?channel=lobby',
+    'GET /api/messages?channel=room-9',
+    'GET /api/messages?channel=lobby',
+    'GET /api/messages?channel=work',
+  ]);
+});
+
+test('browser number shortcuts leave unrecognized or already handled keys alone', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const channels = [
+    { name: 'lobby', type: 'lobby' },
+    { name: 'work', type: 'rpc' },
+  ];
+  const fetch = vi.fn(async (route: string) =>
+    Response.json(route === '/api/channels' ? channels : []),
+  );
+  const { document, node, run, storage } = await loadBrowser(fetch);
+  fetch.mockClear();
+  const input = node('input');
+  const log = node('log');
+  log.focus();
+  for (const overrides of [
+    { code: 'Digit3' },
+    { code: 'Digit0' },
+    { code: 'Numpad2' },
+    { code: 'KeyA', key: '2' },
+    { altKey: false },
+    { shiftKey: false },
+    { ctrlKey: true },
+    { metaKey: true },
+    { key: 'Dead' },
+    { isComposing: true },
+    { keyCode: 229 },
+    { getModifierState: (modifier: string) => modifier === 'AltGraph' },
+  ]) {
+    expect(document.dispatchEvent(channelKey(overrides)), JSON.stringify(overrides)).toBe(true);
+  }
+  input.dispatchEvent(new Event('compositionstart'));
+  expect(document.dispatchEvent(channelKey())).toBe(true);
+  input.dispatchEvent(new Event('compositionend'));
+  const handled = channelKey();
+  handled.preventDefault();
+  document.dispatchEvent(handled);
+  expect(storage.get('pi_troutline_channel')).toBe('lobby');
+  expect(run('document.activeElement')).toBe(log);
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 test('browser Ctrl+C clears the draft without sending or interrupting Pi', async () => {

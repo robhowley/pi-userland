@@ -81,6 +81,7 @@ Type `/` at the start of the composer. Search ignores case and ranks exact match
 
 ## Browser session controls
 
+- **Alt+Shift+1–9** (**Option+Shift+1–9** on macOS) uses the top row to select the first nine channel buttons in display order, counting the lobby and offline channels. Use the channel buttons for later channels or if the browser or OS intercepts the shortcut.
 - Above the composer, `(provider) [model] • [thinking]` shows the selected session's active model and effective thinking level. It stays blank when that state is unavailable.
 - **Send** starts a turn when the session is idle. When the session is busy, **Send** queues the message to steer the active run.
 - **Ctrl+C** clears the composer without sending or stopping a turn. If text is selected, it still copies the selection.
