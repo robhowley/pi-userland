@@ -3405,6 +3405,22 @@ async function loadBrowser(
   };
 }
 
+test('browser brackets chat and system timestamps only when present', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const { node, event } = await loadBrowser(async (route) =>
+    Response.json(await harness.request(route)),
+  );
+  const log = node('log');
+  for (const kind of ['chat', 'system']) {
+    const message = { channel: 'lobby', kind, author: 'rob', text: 'hello' };
+    event('message', { ...message, ts: '2026-12-14T03:07:00+05:30' });
+    expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts">\[03:07\]<\/span>/);
+    event('message', message);
+    expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts"><\/span>/);
+  }
+});
+
 test('typed /help submits on the first Enter and posts multiline help without starting Pi', async () => {
   harness = await setup();
   const starts = path.join(harness.root, 'starts');
@@ -4299,6 +4315,110 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
   type('/TeST arg');
   await submit();
   expect(node('controlResult').textContent).toBe('Pi handled the command.');
+});
+
+test('browser theme suggestions stage a skin and only apply it on submit, including without a worker', async () => {
+  harness = await setup();
+  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.writeFile(
+    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    JSON.stringify({ channels: { work: { name: 'work', type: 'rpc', cwd: harness.cwd } } }),
+  );
+  await harness.startBoard();
+
+  const sends: { channel: string; text: string }[] = [];
+  const { node, run, storage } = await loadBrowser(async (route, init) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    if (route === '/api/send') sends.push({ channel: body.channel, text: body.text });
+    return Response.json(await harness.request(route, body));
+  });
+  const input = node('input');
+  const list = node('slashList');
+  const suggestions = () => list.children.map((option) => option.textContent);
+  const type = (value: string, caret = value.length) => {
+    input.focus();
+    input.value = value;
+    input.setSelectionRange(caret, caret);
+    run('updateDraft()');
+  };
+  const press = (key: string, args = {}) => {
+    const event = { key, preventDefault: vi.fn(), ...args };
+    run('slashKey(event)', { event });
+    return event.preventDefault.mock.calls.length > 0;
+  };
+  const enter = async () => {
+    if (!press('Enter')) await run('handleSubmit(event)', { event: { preventDefault() {} } });
+  };
+
+  type('/the');
+  expect(suggestions()).toEqual(['/theme']);
+  expect(press('Tab')).toBe(true);
+  expect(input.value).toBe('/theme ');
+  expect(suggestions()).toEqual([
+    'bitchx',
+    'mirc',
+    'irssi',
+    'textual',
+    'thelounge',
+    'quassel',
+    'erc',
+    'colloquy',
+    'glowingbear',
+  ]);
+  expect(list.attributes.get('aria-label')).toBe('Themes');
+  expect(press('ArrowDown')).toBe(true);
+  expect(input.attributes.get('aria-activedescendant')).toBe(list.children[1]?.id);
+  expect(press('Tab')).toBe(true);
+  expect(input.value).toBe('/theme mirc');
+  expect(input.attributes.get('aria-expanded')).toBe('false');
+  expect(sends).toEqual([]);
+  await enter();
+  expect(sends).toEqual([{ channel: 'lobby', text: '/theme mirc' }]);
+  expect(node('body').attributes.get('data-theme')).toBe('mirc');
+
+  await run("switchChannel('work')");
+  expect(await state('work')).toMatchObject({ status: 'offline' });
+  type('/THEME TE');
+  expect(suggestions()).toEqual(['textual', 'thelounge']);
+  input.dispatchEvent(new Event('compositionstart'));
+  expect(list.hidden).toBe(true);
+  await enter();
+  expect(input.value).toBe('/THEME TE');
+  input.dispatchEvent(new Event('compositionend'));
+  expect(suggestions()).toEqual(['textual', 'thelounge']);
+  await enter();
+  expect(input.value).toBe('/theme textual');
+  expect(press('Enter', { repeat: true })).toBe(true);
+  expect(sends).toHaveLength(1);
+  await enter();
+  expect(storage.get('pi_irc_theme')).toBe('textual');
+
+  type('/theme  GlO');
+  expect(suggestions()).toEqual(['glowingbear']);
+  list.children[0]!.onclick!();
+  expect(input.value).toBe('/theme glowingbear');
+  expect(sends).toHaveLength(2);
+  await enter();
+  expect(storage.get('pi_irc_theme')).toBe('glowingbear');
+
+  type('/theme qu');
+  expect(press('Escape')).toBe(true);
+  expect(press('Enter')).toBe(false);
+  for (const text of ['/theme mi extra', '/theme --mi', '/topic mi', 'hello /theme mi']) {
+    type(text);
+    expect(list.hidden).toBe(true);
+    expect(press('Enter')).toBe(false);
+    expect(input.value).toBe(text);
+  }
+  for (const text of ['/THEME\tMiRc', '/theme list', '/theme']) {
+    type(text, 6);
+    await enter();
+    expect(sends.at(-1)).toEqual({ channel: 'work', text });
+    expect(input.value).toBe('');
+  }
+  expect(sends).toHaveLength(6);
+  expect(storage.get('pi_irc_theme')).toBe('mirc');
+  expect(await state('work')).toMatchObject({ status: 'offline' });
 });
 
 test('BitchX is the default for fresh and legacy storage and named themes stay available', async () => {

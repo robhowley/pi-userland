@@ -2196,9 +2196,16 @@ function renderHtml() {
     renderSlash();
   }
 
-  function slashToken() {
+  function slashCompletion() {
+    const theme = /^\\/theme\\s/i.exec(composer.value);
+    if (theme) {
+      const arg = composer.value.slice(theme[0].length).trim();
+      const query = arg.toLowerCase();
+      if (query === 'list' || themes.includes(query)) return;
+      if (composer.selectionEnd >= theme[0].length && !/\\s/.test(arg)) return { token: arg, themeArgument: true };
+    }
     const token = composer.value.split(/\\s/, 1)[0];
-    return token.startsWith('/') && composer.selectionEnd <= token.length ? token : '';
+    if (token.startsWith('/') && composer.selectionEnd <= token.length) return { token, themeArgument: false };
   }
 
   function closeSlash() {
@@ -2232,19 +2239,24 @@ function renderHtml() {
     return 2;
   }
 
-  function renderSlash() {
-    const token = slashToken();
-    if (!token || composing || document.activeElement !== composer || slashDismissed === composer.value) {
-      closeSlash();
-      return;
-    }
+  function slashCommandNames() {
     const channel = channels.find(c => c.name === currentChannel);
     const workerNames = controlsConnected && channel?.type === 'rpc' && channel.controlView
       ? channel.slashNames || [] : [];
     const aliases = controlView && channel?.controls && channel.sessionSettings && !controlRequest
       ? Object.keys(sessionAliases).filter(name => name !== '/model' || !channel.busy) : [];
+    return [...boardNames, ...aliases, ...workerNames.map(name => '/' + name)];
+  }
+
+  function renderSlash() {
+    const target = slashCompletion();
+    if (!target || composing || document.activeElement !== composer || slashDismissed === composer.value) {
+      closeSlash();
+      return;
+    }
+    const { token, themeArgument } = target;
     const query = token.toLowerCase();
-    const matches = [...boardNames, ...aliases, ...workerNames.map(name => '/' + name)]
+    const matches = (themeArgument ? themes : slashCommandNames())
       .map(name => ({ name, rank: slashRank(name, query) }))
       .filter(match => match.rank >= 0)
       .sort((a, b) => a.rank - b.rank || Number(b.name === token) - Number(a.name === token))
@@ -2254,6 +2266,7 @@ function renderHtml() {
     const selected = matches.indexOf(slashMatches[slashIndex]);
     slashMatches = matches;
     const list = el('slashList');
+    list.setAttribute('aria-label', themeArgument ? 'Themes' : 'Slash commands');
     list.replaceChildren(...matches.map((name, i) => {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
@@ -2277,11 +2290,14 @@ function renderHtml() {
   }
 
   function insertSlash(name) {
-    const token = slashToken();
-    if (composing || !token || !slashMatches.includes(name)) return;
-    composer.value = name + (composer.value.slice(token.length) || ' ');
+    const target = slashCompletion();
+    if (composing || !target || !slashMatches.includes(name)) return;
+    const { token, themeArgument } = target;
+    const prefix = themeArgument ? '/theme ' + name : name;
+    composer.value = themeArgument ? prefix : prefix + (composer.value.slice(token.length) || ' ');
     composer.focus();
-    composer.setSelectionRange(name.length + 1, name.length + 1);
+    const end = prefix.length + (themeArgument ? 0 : 1);
+    composer.setSelectionRange(end, end);
     updateDraft();
   }
 
@@ -2290,7 +2306,7 @@ function renderHtml() {
       if (event.key === 'Enter') event.preventDefault();
       return;
     }
-    if (event.key === 'Enter' && ['/help', '/session'].includes(composer.value.toLowerCase())) return;
+    if (event.key === 'Enter' && ['/help', '/session', '/theme'].includes(composer.value.toLowerCase())) return;
     renderSlash();
     if (!slashMatches.length) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -2458,7 +2474,8 @@ function renderHtml() {
   function appendMsgDom(m) {
     if (m.channel !== currentChannel) return;
     const div = document.createElement("div");
-    const time = (m.ts || "").slice(11, 16);
+    const hhmm = (m.ts || "").slice(11, 16);
+    const time = hhmm ? "[" + hhmm + "]" : "";
     if (m.kind === "system") {
       div.className = "msg system";
       let prefix = "* ";
