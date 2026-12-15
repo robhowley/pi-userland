@@ -1686,7 +1686,7 @@ function renderHtml() {
       overflow: auto;
       flex-shrink: 0;
     }
-    .session-group, .delivery {
+    .session-group {
       display: flex;
       flex-wrap: wrap;
       gap: 4px 6px;
@@ -1708,11 +1708,10 @@ function renderHtml() {
       background: var(--bg);
       color: var(--text);
     }
-    .session-group .pill, .delivery .pill { color: var(--text); min-height: 28px; }
-    [data-theme="mirc"] .session-group .pill,
-    [data-theme="mirc"] .delivery .pill { color: #000; }
+    .session-group .pill { color: var(--text); min-height: 28px; }
+    [data-theme="mirc"] .session-group .pill { color: #000; }
     .pill:disabled, .session-group select:disabled { opacity: .55; cursor: default; }
-    .session-panel :focus-visible, .delivery :focus-visible {
+    .session-panel :focus-visible {
       outline: 2px solid var(--status);
       outline-offset: 1px;
     }
@@ -1720,8 +1719,6 @@ function renderHtml() {
     .control-result:empty { display: none; }
     [hidden] { display: none !important; }
     @media (max-width: 580px) {
-      .composer { flex-wrap: wrap; }
-      .delivery { flex-basis: 100%; }
       .session-group input[type="text"] { flex: 1 1 8em; }
     }
   </style>
@@ -1819,10 +1816,6 @@ function renderHtml() {
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
     <button class="send" type="submit">Send</button>
-    <div class="delivery" id="delivery" hidden>
-      <button class="pill" type="button" data-control="steer" onclick="runControl('steer')" title="Send after the current assistant turn">Steer</button>
-      <button class="pill" type="button" data-control="followUp" onclick="runControl('followUp')" title="Send after the run finishes">Follow up</button>
-    </div>
   </form>
 
 <script>
@@ -1953,7 +1946,6 @@ function renderHtml() {
       ? \`(\${readout.provider}) [\${readout.modelId}] • [\${readout.level}]\` : '';
     indicator.hidden = !readout;
     const available = !!view && channel?.controls === true;
-    el('delivery').hidden = !available || !channel?.busy;
     el('clearQueue').hidden = channel?.type !== 'rpc';
     for (const button of document.querySelectorAll('[data-control]')) {
       const action = button.dataset.control;
@@ -2094,7 +2086,7 @@ function renderHtml() {
   }
 
   const controlErrors = {
-    invalid: 'Enter plain prompt text, a valid name, or a known provider/model ID.',
+    invalid: 'Enter a valid name, thinking level, or provider/model ID.',
     channel: 'Select a worker or attached terminal.',
     offline: 'Session offline. Reconnect and try again.',
     disconnected: 'Session connection changed. Check it before retrying.',
@@ -2102,7 +2094,6 @@ function renderHtml() {
     mode: 'Queue clearing is only available for browser workers.',
     pending: 'A session control is already in progress.',
     busy: 'Wait for the session and any queued work to finish.',
-    idle: 'The terminal is idle. Use Send to start a new turn.',
     unsupported: 'This Pi version or mode does not support this session control safely.',
     unverified: 'The terminal could not verify its board connection. Check /mirc before retrying.',
     timeout: 'No confirmation from Pi. Check the session before retrying.',
@@ -2126,11 +2117,7 @@ function renderHtml() {
     const channel = channels.find(c => c.name === currentChannel);
     if (!controlView || !channel?.controls || controlRequest) return;
     const args = {};
-    const input = el('input');
-    if (action === 'steer' || action === 'followUp') {
-      if (!input.value.trim()) { input.focus(); return; }
-      args.text = input.value;
-    } else if (action === 'rename') args.name = el('sessionName').value;
+    if (action === 'rename') args.name = el('sessionName').value;
     else if (action === 'thinking') args.level = el('thinkingLevel').value;
     else if (action === 'model') {
       const model = el('sessionModel').value.trim();
@@ -2163,14 +2150,6 @@ function renderHtml() {
           ? \` · \${data.pending} queued · \${data.messages} messages · \${data.toolCalls} tool calls · \${data.tokens} tokens\`
           : '';
         showControlResult(\`[\${state}] Thinking: \${data.level}\${counts}\`);
-      } else if (action === 'steer' || action === 'followUp') {
-        if (input.value === args.text) input.value = '';
-        showControlResult({
-          queued: action === 'steer' ? 'Steer queued.' : 'Follow-up queued.',
-          started: 'The worker was idle and started a new turn.',
-          handled: 'Pi handled the message without queuing it.',
-          submitted: 'Message submitted to the terminal.',
-        }[data.disposition]);
       } else if (action === 'clearQueue') {
         showControlResult(\`Cleared \${data.steering} steering and \${data.followUp} follow-up messages.\`);
       } else if (action === 'rename') {

@@ -3135,6 +3135,7 @@ async function loadBrowser(
   };
   await runInNewContext(script, browser);
   return {
+    html,
     node,
     run: (js: string, context = {}) => runInNewContext(js, Object.assign(browser, context)),
     event: (name: string, data?: unknown) => listeners.get(name)!({ data: JSON.stringify(data) }),
@@ -3690,6 +3691,38 @@ test('browser renders readout text literally and only while its event stream is 
   expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
 });
 
+test('the browser composer uses only ordinary Send when idle or busy', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const work = { name: 'work', type: 'rpc', controlView: 'worker', controls: true, busy: false };
+  const posts: unknown[] = [];
+  const { html, node, run, event } = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json([work]);
+    if (init?.method === 'POST') {
+      posts.push([route, JSON.parse(init.body as string)]);
+      return Response.json({ ok: true });
+    }
+    return Response.json([]);
+  }, 'work');
+  const composer = html.match(/<form class="composer"[^>]*>([\s\S]*?)<\/form>/)![1]!;
+  expect(composer.match(/<button\b/g)).toHaveLength(1);
+  expect(composer).toContain('type="submit">Send</button>');
+
+  const input = node('input');
+  const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
+  event('channels', [work]);
+  input.value = 'idle prompt';
+  await submit();
+  event('status', { channel: work.name, controlView: work.controlView, busy: true });
+  input.value = 'busy prompt';
+  await submit();
+  expect(input.value).toBe('');
+  expect(posts).toEqual([
+    ['/api/send', { channel: 'work', view: 'worker', text: 'idle prompt', author: 'rob' }],
+    ['/api/send', { channel: 'work', view: 'worker', text: 'busy prompt', author: 'rob' }],
+  ]);
+});
+
 test('browser controls discard a delayed result after switching or reopening the same channel name', async () => {
   harness = await setup();
   await harness.startBoard();
@@ -3721,22 +3754,22 @@ test('browser controls discard a delayed result after switching or reopening the
   });
   event('channels', [lobby, work, desk]);
   await run("switchChannel('work')");
-  expect(node('delivery').hidden).toBe(false);
-  node('input').value = 'draft to steer';
-  const steer = run("runControl('steer')");
+  node('sessionName').value = 'New name';
+  const rename = run("runControl('rename')");
   expect(JSON.parse(requestInit!.body as string)).toEqual({
     channel: 'work',
     view: 'first generation',
-    action: 'steer',
-    text: 'draft to steer',
+    action: 'rename',
+    name: 'New name',
   });
   await run("switchChannel('desk')");
   expect(requestInit!.signal!.aborted).toBe(true);
   expect(node('clearQueue').hidden).toBe(true);
-  complete(Response.json({ ok: true, disposition: 'queued' }));
-  await steer;
+  node('sessionName').value = 'New name';
+  complete(Response.json({ ok: true }));
+  await rename;
   expect(node('controlResult').textContent).toBe('');
-  expect(node('input').value).toBe('draft to steer');
+  expect(node('sessionName').value).toBe('New name');
   await run("switchChannel('work')");
   const status = run("runControl('status')");
   event('channels', [lobby, desk]);
