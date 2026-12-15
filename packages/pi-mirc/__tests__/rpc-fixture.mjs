@@ -8,6 +8,14 @@ if (process.argv.includes('--version')) {
   process.stdout.write(`${process.env.TEST_RPC_VERSION || '1.8.0'}\n`);
   process.exit(0);
 }
+const starts = process.env.TEST_RPC_STARTS;
+if (starts) {
+  const session = process.argv[process.argv.indexOf('--session') + 1];
+  fs.appendFileSync(
+    starts,
+    JSON.stringify({ pid: process.pid, cwd: process.cwd(), session }) + '\n',
+  );
+}
 const brokenPipePid = process.env.TEST_RPC_BROKEN_PIPE_PID;
 if (brokenPipePid && !fs.existsSync(brokenPipePid)) {
   // Read the handshake without giving Node ownership of fd 0 through process.stdin.

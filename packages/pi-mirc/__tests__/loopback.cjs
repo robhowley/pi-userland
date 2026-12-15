@@ -15,6 +15,11 @@ const entry = script && fs.existsSync(script) && fs.realpathSync(script);
 const token = process.env.TEST_BOARD_TOKEN;
 if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
   fs.writeFileSync(process.env.TEST_BOARD_PID, String(process.pid));
+  if (process.env.TEST_RPC_STARTUP_TIMERS) {
+    const setTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (callback, ms, ...args) =>
+      setTimeout(callback, ms === 10_000 ? 500 : ms === 30_000 ? 2_000 : ms, ...args);
+  }
   const heartbeatMs = Number(process.env.TEST_SSE_HEARTBEAT_MS);
   if (heartbeatMs) {
     const setInterval = globalThis.setInterval;
