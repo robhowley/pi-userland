@@ -3342,10 +3342,16 @@ test('native veto releases held activity only after verifying the old conversati
   const first = await submitFresh((await state('work'))!.controlView);
   expect(first.ok).toBe(true);
   const old = (await state('work'))!;
+  // This line spans pipe reads and exceeds 256 KiB in UTF-8, but not in decoded characters.
+  const text = '多😀'.repeat(40_000);
+  const event = {
+    type: 'message_end',
+    message: { role: 'assistant', content: [{ type: 'text', text }] },
+  };
   await worker.configureCommands({
     holdNew: true,
     newReply: veto,
-    switchEvents: [{ type: 'agent_start' }, switchMessage, { type: 'agent_settled' }],
+    switchEvents: [{ type: 'agent_start' }, event, { type: 'agent_settled' }],
   });
   const switching = submitFresh(old.controlView, old.generation);
   await waitFor(async () => (await worker.commands()).at(-1)?.type === 'new_session', 'dispatch');
@@ -3355,7 +3361,7 @@ test('native veto releases held activity only after verifying the old conversati
     async () => (await worker.commands()).at(-1)?.type === 'get_state',
     'post-veto verification',
   );
-  const activity = () => chatEchoes('work', 'activity during switch', 'pi-work');
+  const activity = () => chatEchoes('work', text, 'pi-work');
   expect(await activity()).toEqual([]);
   expect(await state('work')).toEqual(old);
   await worker.releaseReply('state-reply');
@@ -3368,7 +3374,7 @@ test('native veto releases held activity only after verifying the old conversati
     generation: first.generation,
     status: 'idle',
   });
-  await worker.configureCommands({ switchEvents: [switchMessage], freshHeader: {} });
+  await worker.configureCommands({ switchEvents: [event], freshHeader: {} });
   const fresh = await submitFresh(old.controlView, old.generation);
   expect(fresh.ok).toBe(true);
   expect(await activity()).toEqual([expect.objectContaining({ generation: first.generation })]);

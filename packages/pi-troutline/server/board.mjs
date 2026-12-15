@@ -763,12 +763,13 @@ function ensureRpcWorker(ch) {
   proc.stdout.setEncoding('utf8').on('data', (chunk) => {
     if (rpcWorkers.get(ch) !== worker) return;
     if (!worker.ready) stages['first stdout'] ??= elapsed();
-    buffer += chunk;
+    let start = 0;
     let newline;
     const held = worker.switchEvents;
-    while (rpcWorkers.get(ch) === worker && (newline = buffer.indexOf('\n')) !== -1) {
-      const line = buffer.slice(0, newline);
-      buffer = buffer.slice(newline + 1);
+    while (rpcWorkers.get(ch) === worker && (newline = chunk.indexOf('\n', start)) !== -1) {
+      const line = buffer + chunk.slice(start, newline);
+      buffer = '';
+      start = newline + 1;
       let event;
       try {
         event = JSON.parse(line);
@@ -848,6 +849,7 @@ function ensureRpcWorker(ch) {
         void refreshWorkerReadout(worker, 'context');
       }
     }
+    buffer += chunk.slice(start);
     if (held) {
       held.partial = buffer.length > 0;
       if (held.chars + buffer.length > MAX_SWITCH_ACTIVITY_CHARS)
