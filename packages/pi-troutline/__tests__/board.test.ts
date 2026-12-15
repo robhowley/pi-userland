@@ -28,6 +28,7 @@ afterEach(async () => {
   await harness?.cleanup();
 });
 
+const cliScript = fileURLToPath(new URL('../server/cli.mjs', import.meta.url));
 const fixture = fileURLToPath(new URL('./rpc-fixture.mjs', import.meta.url));
 const newChannelHint = '/open <channel> [--cwd "/absolute/path"] [prompt]';
 const boardCommandHints = [
@@ -2221,6 +2222,48 @@ async function watchDisconnect() {
   });
   return { ended: browser.text() };
 }
+
+test.each([
+  { args: ['--help'], code: 0 },
+  { args: ['-h'], code: 0 },
+  { args: ['--unknown'], code: 2 },
+  { args: ['--help', 'project'], code: 2 },
+])('troutline $args prints usage without starting the board', async ({ args, code }) => {
+  harness = await setup(cliScript);
+  const { child, closed, stderr } = harness.launch(process.execPath, [cliScript, ...args], {
+    PI_TROUTLINE_PORT: 'invalid',
+    PI_TROUTLINE_HOT_RELOAD: '1',
+  });
+  let stdout = '';
+  child.stdout!.setEncoding('utf8').on('data', (chunk) => {
+    stdout += chunk;
+  });
+  await closed;
+  expect(child.exitCode).toBe(code);
+  expect(code === 0 ? stdout : stderr()).toContain('Usage: troutline');
+  await expect(fs.stat(watchDir())).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test.each([false, true])(
+  'troutline starts in the caller directory (watching: %s)',
+  async (watching) => {
+    harness = await setup(cliScript);
+    const board = await harness.startBoard({
+      PI_TROUTLINE_HOT_RELOAD: watching ? '1' : undefined,
+      PI_TROUTLINE_PI: path.join(harness.root, 'missing-pi'),
+      TEST_BOARD_SCRIPT: watching ? boardScript : cliScript,
+    });
+    try {
+      expect(await state('lobby')).toMatchObject({ cwd: await fs.realpath(harness.cwd) });
+      expect(await watchOwner()).toBe(watching);
+    } finally {
+      board.child.kill('SIGINT');
+      await board.closed;
+    }
+    await expect(watchHealth()).rejects.toThrow();
+    expect(await watchOwner()).toBe(false);
+  },
+);
 
 test.each([
   ['missing', undefined, false, undefined],

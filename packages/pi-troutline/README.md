@@ -6,7 +6,9 @@ Connect to Pi terminal sessions and run Pi workers from an IRC-style board with 
 
 ## Install and connect
 
-From a local clone of `pi-userland`:
+To start the server without opening Pi, see [Run the board from a shell](#run-the-board-from-a-shell).
+
+To attach a Pi session, install the extension from a local clone of `pi-userland`:
 
 ```sh
 pi install ./packages/pi-troutline
@@ -74,10 +76,10 @@ Set the exact boolean in Pi's `settings.json` or a trusted project's `.pi/settin
 { "troutline": { "hotReload": true } }
 ```
 
-Run `/reload`, `/troutline stop`, then `/troutline`. The setting only applies when starting a new board, and only to the bundled server, not `PI_TROUTLINE_SCRIPT`. Missing, `false`, and non-boolean values leave hot reload off. For a standalone development board, run this from the project you want workers to use:
+Run `/reload`, `/troutline stop`, then `/troutline`. The setting only applies when starting a new board, and only to the bundled server, not `PI_TROUTLINE_SCRIPT`. Missing, `false`, and non-boolean values leave hot reload off. For a standalone development board, pass the flag to the [shell command](#run-the-board-from-a-shell):
 
 ```sh
-PI_TROUTLINE_HOT_RELOAD=1 node /path/to/pi-troutline/server/board-watch.mjs
+PI_TROUTLINE_HOT_RELOAD=1 troutline
 ```
 
 The launcher watches the bundled board and its local server modules, including the inline browser UI. It groups nearby saves, checks that the new code loads, then waits for Pi sessions to be idle before replacing the board. Changes to the extension or the launcher itself need a manual restart. The favicon is read from disk and does not trigger a restart.
@@ -112,9 +114,19 @@ Type `/` at the start of the composer. Search ignores case and ranks exact match
 - Enter a known `provider/model-id` to change models. Model and thinking changes apply only to the current session, not Pi defaults. The board withholds those changes if it cannot verify Pi 1.2 or newer in the 1.x series. No model catalogue or attached session name is shown.
 - Attached controls need the current `/troutline` extension and board. Reconnect after updating. If an action times out or disconnects, check Pi before retrying: Pi may already have received it.
 
-## Run the board directly
+## Run the board from a shell
 
-With Node.js 20+, run `node /path/to/pi-troutline/server/board.mjs` from the project you want workers to use. `/troutline stop` works for both a directly launched board and a background board, using the same `PI_TROUTLINE_PORT`.
+With Node.js 20+, install the command from a local clone of `pi-userland`, then run it from the project you want workers to use:
+
+```sh
+npm install --global --legacy-peer-deps ./packages/pi-troutline
+cd /path/to/project
+troutline
+```
+
+Open `http://127.0.0.1:8787` on the host (or use your configured port). The board runs in the foreground; press Ctrl+C to stop it. Run `troutline --help` to see usage without starting a server. The board can start without Pi installed, but starting browser workers requires a Pi executable.
+
+Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` from your project. Shell launches use environment variables, not Pi settings. If the Pi extension is also installed, `/troutline stop` works for both shell and background launches using the same store and port.
 
 | Setting               | Default or purpose                                                     |
 | --------------------- | ---------------------------------------------------------------------- |

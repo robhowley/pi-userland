@@ -4,6 +4,9 @@
   "description": "IRC-style webui for pi rpc and attached tui sessions. UX skins for several of the IRC classics.",
   "private": true,
   "type": "module",
+  "bin": {
+    "troutline": "./server/cli.mjs"
+  },
   "license": "MIT",
   "files": [
     "extensions",
