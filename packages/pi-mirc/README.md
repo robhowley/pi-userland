@@ -16,7 +16,7 @@ pi install ./packages/pi-mirc
 - Open the URL Pi shows, or `http://127.0.0.1:8787` on the host. `/mirc detach` disconnects your session but leaves the board running.
 - In Pi on the board's host, run `/mirc stop` to stop the whole board, even if you aren't attached. This stops its RPC workers and disconnects browsers and terminal attachments without quitting those terminals or deleting history. Run `/mirc` to start it again.
 - On the board, type `/new work [prompt]` in the composer to start a separate Pi RPC worker in the board's working directory. The worker needs a configured model and credentials to answer.
-- `/stop` (or `/abort`) aborts a turn, `/kill` closes a channel without deleting logs, `/topic <text>` sets its topic, and `/theme list` lists the skins.
+- `/stop` (or `/abort`) aborts a turn, `/kill` closes a channel without deleting logs, `/topic <text>` sets its topic, and `/theme <name>` switches skins. Use `/theme list` for the choices.
 
 Seeing a prompt in chat is not proof it reached Pi. If Pi can't verify the attachment, it skips the action and warns in the terminal. The browser gets a notice if reachable. Nothing retries automatically.
 
@@ -58,13 +58,13 @@ Type `/` at the start of the composer. Search ignores case and ranks exact match
 - The board loads worker suggestions at startup and rechecks the exact name and kind before sending a listed command. New names appear on recheck or worker restart. Built-in and reserved commands (including `/mirc`), leading `!` or `!!` shell commands, and inline `!{…}` in worker slash input are not forwarded.
 - An extension command can run while Pi is busy, but not during a board model change or compaction. A prompt template or skill requires an idle worker and may start a model turn. The board never asks Pi to queue slash text or shows or answers extension dialogs.
 - Pi's registry check and prompt submission are separate calls. A resource can change after the check, including a skill file after its readability check. Pi can then treat stale slash text as ordinary input. Pi input hooks can also handle or rewrite template and skill invocations before expansion. The board does not retry or fall back to chat. If acknowledgement times out, check Pi before retrying.
-- With supported **Session** controls, `/model <provider/model-id>` and `/thinking <level>` set a value on the selected worker or attached terminal. Both require explicit values; use **Session** if you don't know which value to enter. `/settings`, `/tree`, and `/scoped-models` stay in the terminal.
+- With supported session controls, `/model <provider/model-id>` and `/thinking <level>` set a value on the selected worker or attached terminal. Both require explicit values; use `/session` if you don't know which value to enter. `/settings`, `/tree`, and `/scoped-models` stay in the terminal.
 
 ## Browser session controls
 
 - Above the composer, `(provider) [model] • [thinking]` shows the selected session's active model and effective thinking level. It stays blank when that state is unavailable.
 - **Send** keeps its normal behavior: it starts a turn when idle and steers an active run. While busy, **Steer** sends the composer text after the current turn and **Follow up** waits for the run to finish. If the worker becomes idle first, it starts a turn; an idle attached terminal asks you to use Send. An attached terminal confirms submission, not queue placement.
-- **Session** shows current status and thinking level. Workers also show message, tool call, token, and queue counts. **Clear queues** removes queued messages from the worker without stopping its current turn; it never returns the removed text. `/stop` works as before.
+- `/session` opens or closes the current worker or attached terminal's controls. The panel shows current status and thinking level. Workers also show message, tool call, token, and queue counts. **Clear queues** removes queued messages from the worker without stopping its current turn; it never returns the removed text. `/stop` works as before.
 - Rename the current session without changing its channel. **Compact** uses the current model to summarize the session and requires an idle session. The browser shows completion or failure, not the summary.
 - Enter a known `provider/model-id` to change models. Model and thinking changes apply only to the current session, not Pi defaults. The board withholds those changes if it cannot verify Pi 1.2 or newer in the 1.x series. No model catalogue or attached session name is shown.
 - Attached controls need the current `/mirc` extension and board. Reconnect after updating. If an action times out or disconnects, check Pi before retrying: Pi may already have received it.

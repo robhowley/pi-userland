@@ -50,6 +50,7 @@ const BOARD_COMMANDS = {
   },
   '/theme': { args: '<name>', description: 'Switch skins. Use /theme list to see the choices.' },
   '/topic': { args: '<text>', description: 'Set the current channel topic.' },
+  '/session': { description: 'Show or hide controls for the current worker or attached terminal.' },
   '/stop': { description: 'Stop the current turn, or clear prompts queued during worker startup.' },
   '/abort': { description: 'Same as /stop.' },
   '/kill': {
@@ -98,7 +99,6 @@ const RESERVED_WORKER_NAMES = new Set([
   'bug',
   'copy',
   'name',
-  'session',
   'changelog',
   'hotkeys',
   'fork',
@@ -774,6 +774,16 @@ function handleBoardCommand(ch, cmd, parts) {
     return {};
   }
 
+  if (cmd === '/session') {
+    const type = meta.channels[ch]?.type;
+    if (type === 'rpc' || type === 'attached') return { toggleSession: true };
+    appendMessage(ch, {
+      kind: 'system',
+      text: 'Select a worker or attached terminal to use /session.',
+    });
+    return {};
+  }
+
   if (cmd === '/theme') {
     const requested = (parts[1] || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     if (!requested || requested === 'list') {
@@ -1404,11 +1414,25 @@ function renderHtml() {
       font-family: var(--font-mono);
       font-size: 11px;
       line-height: 1.15;
-      white-space: pre;
+      font-variant-ligatures: none;
       overflow-x: auto;
       flex-shrink: 0;
     }
     [data-theme="bitchx"] .bitchx-banner { display: block; }
+    .bitchx-frame {
+      display: grid;
+      grid-template-columns: auto auto auto;
+      width: max-content;
+      white-space: pre;
+    }
+    .bitchx-frame-topic {
+      /* Size the frame from its rules, not the topic's glyphs. */
+      contain: inline-size;
+      padding: 0 1ch 0 2ch;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
 
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
     .dot.online { background: var(--agent); }
@@ -1421,30 +1445,9 @@ function renderHtml() {
       background: var(--subpanel);
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
     }
     [data-theme="erc"] .topic-bar { background: #1c1c1c; border-bottom: none; padding-bottom: 2px; }
-    .topic-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .controls-right { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
-    .theme-select {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      padding: 2px 4px;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-    }
-    .badge {
-      font-size: 11px;
-      padding: 1px 6px;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
-      color: var(--human);
-    }
+    .topic-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     /* Main Workspace (Supports Desktop-style Nicklist Drawer on Wide Screens for mIRC/Textual/Quassel/TheLounge) */
     .workspace {
@@ -1578,6 +1581,7 @@ function renderHtml() {
     [data-theme="erc"] .status-line {
       display: block;
     }
+    [data-theme="bitchx"] .status-line { overflow-wrap: anywhere; }
     [data-theme="irssi"] .status-line { background: #0000aa; color: #ffffff; border-top: none; }
     [data-theme="erc"] .status-line { background: #303030; color: #e4e4e4; }
 
@@ -1695,12 +1699,20 @@ function renderHtml() {
     }
     .group-label { color: var(--human); font-weight: bold; }
     .session-group input[type="text"] { flex: 0 1 15em; padding: 3px 6px; }
-    .session-group .pill, .delivery .pill, #sessionToggle { color: var(--text); min-height: 28px; }
+    .session-group select {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 2px 4px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+    }
+    .session-group .pill, .delivery .pill { color: var(--text); min-height: 28px; }
     [data-theme="mirc"] .session-group .pill,
-    [data-theme="mirc"] .delivery .pill,
-    [data-theme="mirc"] #sessionToggle { color: #000; }
+    [data-theme="mirc"] .delivery .pill { color: #000; }
     .pill:disabled, .session-group select:disabled { opacity: .55; cursor: default; }
-    .session-panel :focus-visible, #sessionToggle:focus-visible, .delivery :focus-visible {
+    .session-panel :focus-visible, .delivery :focus-visible {
       outline: 2px solid var(--status);
       outline-offset: 1px;
     }
@@ -1754,22 +1766,6 @@ function renderHtml() {
   <div class="tabs" id="tabs"></div>
   <div class="topic-bar">
     <span class="topic-text" id="topicText">Loading...</span>
-    <div class="controls-right">
-      <select class="theme-select" id="themeSelect" onchange="applyTheme(this.value)" title="Switch IRC Theme">
-        <option value="default">default</option>
-        <option value="bitchx">bitchx</option>
-        <option value="mirc">mirc</option>
-        <option value="irssi">irssi</option>
-        <option value="textual">textual</option>
-        <option value="thelounge">thelounge</option>
-        <option value="quassel">quassel</option>
-        <option value="erc">erc</option>
-        <option value="colloquy">colloquy</option>
-        <option value="glowingbear">glowingbear</option>
-      </select>
-      <span class="badge" id="typeBadge">lobby</span>
-      <button class="pill" type="button" id="sessionToggle" aria-expanded="false" aria-controls="sessionPanel" onclick="toggleSession()" hidden>Session</button>
-    </div>
   </div>
 
   <section class="session-panel" id="sessionPanel" aria-label="Session controls" hidden>
@@ -1787,7 +1783,7 @@ function renderHtml() {
     </form>
     <form class="session-group" onsubmit="submitControl(event, 'thinking')">
       <label class="group-label" for="thinkingLevel">[thinking]</label>
-      <select class="theme-select" id="thinkingLevel"></select>
+      <select id="thinkingLevel"></select>
       <button class="pill" type="submit" data-control="thinking">Set thinking</button>
     </form>
     <form class="session-group" onsubmit="submitControl(event, 'model')">
@@ -1797,7 +1793,13 @@ function renderHtml() {
     </form>
   </section>
 
-  <div class="bitchx-banner" id="bitchxBanner"></div>
+  <div class="bitchx-banner">
+    <div class="bitchx-frame">
+      <span>╔</span><span id="bitchxHeading"></span><span>╗</span>
+      <span>║</span><span class="bitchx-frame-topic" id="bitchxTopic"></span><span>║</span>
+      <span>╚</span><span id="bitchxRule"></span><span>╝</span>
+    </div>
+  </div>
 
   <div class="workspace">
     <div class="log" id="log"></div>
@@ -1860,8 +1862,6 @@ function renderHtml() {
     currentTheme = theme;
     localStorage.setItem("pi_irc_theme", theme);
     document.body.setAttribute("data-theme", theme);
-    const sel = document.getElementById("themeSelect");
-    if (sel && sel.value !== theme) sel.value = theme;
     renderTabs();
     const cur = channels.find(c => c.name === currentChannel);
     if (cur) updateStatus(cur.name, cur.status, cur.busy, cur.turnStart);
@@ -1890,16 +1890,16 @@ function renderHtml() {
     const cur = channels.find(c => c.name === currentChannel) || channels[0];
     if (cur) {
       document.getElementById("topicText").textContent = cur.topic || "#" + cur.name;
-      document.getElementById("typeBadge").textContent = cur.type;
       document.getElementById("mircTitle").textContent = \`mIRC32 - [#\${cur.name}]\`;
       document.getElementById("macTitle").textContent = \`pi-local / #\${cur.name}\`;
 
-      // BitchX ASCII Header
-      const bannerTitle = \`#\${cur.name.toUpperCase()}\`;
-      document.getElementById("bitchxBanner").textContent =
-\`╔══[ pi-irc-1.0 ]══[ \${bannerTitle} ]══[ mode:\${cur.type} ]══╗
-║  \${(cur.topic || "Ready").slice(0, 46).padEnd(46, " ")} ║
-╚════════════════════════════════════════════════════╝\`;
+      if (currentTheme === "bitchx") {
+        const heading = \`══[ pi-irc-1.0 ]══[ #\${cur.name.toUpperCase()} ]══[ mode:\${cur.type} ]══\`;
+        const width = Math.max(52, heading.length);
+        document.getElementById("bitchxHeading").textContent = heading.padEnd(width, "═");
+        document.getElementById("bitchxTopic").textContent = cur.topic || "Ready";
+        document.getElementById("bitchxRule").textContent = "═".repeat(width);
+      }
 
       // Nicklist Sidebar (Desktop mIRC / Textual / The Lounge / Quassel)
       const nl = document.getElementById("nicklist");
@@ -1933,7 +1933,6 @@ function renderHtml() {
     controlRequest?.abort();
     controlRequest = undefined;
     el('sessionPanel').hidden = true;
-    el('sessionToggle').setAttribute('aria-expanded', 'false');
     el('sessionName').value = '';
     el('sessionModel').value = '';
     setThinkingOptions(thinkingLevels, 'off');
@@ -1943,18 +1942,17 @@ function renderHtml() {
   function renderControls() {
     const channel = channels.find(c => c.name === currentChannel);
     const view = controlsConnected ? channel?.controlView || null : null;
-    if (view !== controlView) {
+    const hasSession = channel?.type === 'rpc' || channel?.type === 'attached';
+    if (view !== controlView || (!hasSession && !el('sessionPanel').hidden)) {
       controlView = view;
       resetControls();
     }
-    const hasSession = channel?.type === 'rpc' || channel?.type === 'attached';
     const readout = hasSession && view && channel.readout;
     const indicator = el('sessionReadout');
     indicator.textContent = readout
       ? \`(\${readout.provider}) [\${readout.modelId}] • [\${readout.level}]\` : '';
     indicator.hidden = !readout;
     const available = !!view && channel?.controls === true;
-    el('sessionToggle').hidden = !hasSession;
     el('delivery').hidden = !available || !channel?.busy;
     el('clearQueue').hidden = channel?.type !== 'rpc';
     for (const button of document.querySelectorAll('[data-control]')) {
@@ -2058,7 +2056,7 @@ function renderHtml() {
       if (event.key === 'Enter') event.preventDefault();
       return;
     }
-    if (event.key === 'Enter' && composer.value.toLowerCase() === '/help') return;
+    if (event.key === 'Enter' && ['/help', '/session'].includes(composer.value.toLowerCase())) return;
     renderSlash();
     if (!slashMatches.length) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -2076,11 +2074,11 @@ function renderHtml() {
   }
 
   function toggleSession() {
+    const channel = channels.find(c => c.name === currentChannel);
+    if (channel?.type !== 'rpc' && channel?.type !== 'attached') return;
     const panel = el('sessionPanel');
     panel.hidden = !panel.hidden;
-    el('sessionToggle').setAttribute('aria-expanded', String(!panel.hidden));
     if (panel.hidden) return;
-    const channel = channels.find(c => c.name === currentChannel);
     if (!controlView) showControlResult('Session offline. Reconnect before using controls.');
     else if (!channel?.controls) showControlResult('This terminal needs an updated /mirc extension.');
     else if (!controlRequest) void runControl('status');
@@ -2337,7 +2335,8 @@ function renderHtml() {
       const data = await sendRaw(text);
       if (epoch !== controlEpoch) return;
       if (!keepDraft) {
-        if (token.toLowerCase() === '/new' && !data.ok) showControlResult(data.error);
+        if (data.toggleSession) toggleSession();
+        else if (token.toLowerCase() === '/new' && !data.ok) showControlResult(data.error);
         return;
       }
       if (!data.ok) {
@@ -2345,7 +2344,7 @@ function renderHtml() {
           'slash-unavailable': 'Command unavailable. Type / for suggestions.',
           'slash-length': 'Keep slash commands to 8,192 characters or fewer.',
           'slash-skill': 'Pi could not read the skill file. Check the worker before retrying.',
-          'slash-usage': 'Use ' + token + ' ' + sessionAliases[token] + ' or the Session controls.',
+          'slash-usage': 'Use ' + token + ' ' + sessionAliases[token] + ' or open the controls with /session.',
           'shell-command': 'Shell commands are not accepted by the board.',
         }[data.error] || controlErrors[data.error] || controlFailures[alias] || 'Pi did not acknowledge the command. Check the worker before retrying.');
       } else {
