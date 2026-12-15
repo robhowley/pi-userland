@@ -4202,17 +4202,21 @@ async function loadBrowser(
     ['pi_irc_theme', initialTheme],
   ]);
   const listeners = new Map<string, (event: { data: string }) => void>();
+  const document = Object.assign(new EventTarget(), {
+    body: node('body'),
+    getElementById: node,
+    createElement: () => new Element(),
+    getSelection: () => null,
+    hasFocus: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  });
+  Object.defineProperty(document, 'activeElement', { get: () => focus.current ?? document.body });
   const browser = {
     AbortController,
-    document: {
-      body: node('body'),
-      get activeElement() {
-        return focus.current;
-      },
-      getElementById: node,
-      createElement: () => new Element(),
-      querySelectorAll: () => [],
-    },
+    document,
+    window: new EventTarget(),
+    matchMedia: () => ({ matches: true }),
     localStorage: {
       getItem: (name: string) => storage.get(name) ?? null,
       setItem: storage.set.bind(storage),
@@ -4246,6 +4250,8 @@ test('browser brackets chat and system timestamps only when present', async () =
     const message = { channel: 'lobby', kind, author: 'rob', text: 'hello' };
     event('message', { ...message, ts: '2026-12-14T03:07:00+05:30' });
     expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts">\[03:07\]<\/span>/);
+    event('message', { ...message, ts: '2026-12-15T00:07:00.000Z' });
+    expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts">\[00:07\]<\/span>/);
     event('message', message);
     expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts"><\/span>/);
   }
@@ -4675,7 +4681,6 @@ test('the selected ready worker pushes effective settings and clears the readout
   try {
     await browser.wait('[M:hidden-model(+off)] [P:hidden-provider]');
     expect(browser.node('bitchxWindow').textContent).toBe('[W:2/#work]');
-    expect(browser.node('bitchxWorkers').textContent).toBe('[Workers: 1 active]');
     expect(browser.node('bitchxModel').textContent).toBe(
       '[M:hidden-model(+off)] [P:hidden-provider]',
     );
@@ -4727,7 +4732,6 @@ test('the selected ready worker pushes effective settings and clears the readout
     await send('work', '/stop');
     await waitFor(() => browser.readout.hidden, 'offline worker readout to clear');
     expect(browser.readout.textContent).toBe('');
-    expect(browser.node('bitchxWorkers').textContent).toBe('[Workers: 0 active]');
     expect(browser.node('bitchxModel').textContent).toBe('[M:—]');
     expect(browser.node('bitchxState').textContent).toBe('[State: offline]');
     expect(await state('work')).toMatchObject({ status: 'offline', readout: null });
@@ -4993,6 +4997,54 @@ test('browser confirms a retained draft on navigation to another fresh native co
   ]);
 });
 
+test.each([
+  { ok: true, interrupted: false },
+  { ok: true, interrupted: true },
+  { ok: false, interrupted: false },
+  { ok: false, interrupted: true },
+])(
+  'browser focuses on /open navigation only without newer pointer intent (ok: $ok, interrupted: $interrupted)',
+  async ({ ok, interrupted }) => {
+    harness = await setup();
+    await harness.startBoard();
+    const channels = [
+      { name: 'lobby', type: 'lobby' },
+      { name: 'work', type: 'rpc' },
+    ];
+    let finishChannels: (() => void) | undefined;
+    let sent = false;
+    const error = 'Check the reopened conversation and submit the prompt explicitly.';
+    const { node, run } = await loadBrowser(async (route) => {
+      if (route === '/api/send') {
+        sent = true;
+        return Response.json({ ok, switchTo: 'work', ...(ok ? {} : { error }) });
+      }
+      if (route === '/api/channels') {
+        if (!sent) return Response.json(channels);
+        return new Promise((resolve) => {
+          finishChannels = () => resolve(Response.json(channels));
+        });
+      }
+      return Response.json([]);
+    });
+    const input = node('input');
+    const submitter = node('send');
+    submitter.focus();
+    const draft = '/open work review this';
+    input.value = draft;
+    run('updateDraft()');
+    const opening = run('handleSubmit(e)', { e: { preventDefault() {}, submitter } });
+    await waitFor(() => finishChannels, 'delayed /open channels');
+    if (interrupted) run('document.dispatchEvent(e)', { e: new Event('pointerdown') });
+    finishChannels!();
+    await opening;
+    expect(run('currentChannel')).toBe('work');
+    expect(run('document.activeElement')).toBe(interrupted ? submitter : input);
+    expect(input.value).toBe(ok ? '' : draft);
+    expect(node('controlResult').textContent).toBe(ok ? '' : error);
+  },
+);
+
 test.each([false, true])(
   'browser acknowledges /kill after its channels event without losing an edited draft (edited: %s)',
   async (edit) => {
@@ -5057,7 +5109,10 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   expect(key.preventDefault).not.toHaveBeenCalled();
   const submit = () => browser.run('handleSubmit(event)', { event: { preventDefault() {} } });
   const switching = submit();
+  const log = browser.node('log');
+  log.focus();
   browser.event('channels', [lobby, fresh]);
+  expect(browser.run('document.activeElement')).toBe(log);
   const oldRow = { id: 'before', channel: 'work', kind: 'chat', author: 'rob', text: 'old marker' };
   const newRow = { ...oldRow, id: 'after', text: 'new marker', generation: 'fresh' };
   history[1]!([oldRow]);
@@ -5072,7 +5127,6 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   await opening;
   browser.event('message', newRow);
   browser.event('message', newRow);
-  const log = browser.node('log');
   expect(log.children.filter((el) => el.innerHTML?.includes('old marker'))).toEqual([]);
   expect(log.children[0]?.children[1]?.innerHTML).toContain('old marker');
   expect(log.children.filter((el) => el.innerHTML?.includes('new marker'))).toHaveLength(1);
@@ -5871,12 +5925,18 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
   expect(run('document.activeElement')).toBe(offline);
   event('status', { channel: 'work', status: 'offline', busy: false });
   const switching = offline.onclick!();
+  expect(run('document.activeElement')).toBe(node('input'));
   await waitFor(() => finishHistory, 'delayed worker history');
+  offline.focus();
+  await offline.onclick!(); // Explicitly select an already-current window.
+  expect(run('document.activeElement')).toBe(node('input'));
+  log.focus();
   event('message', await latest('work')); // Already in the history snapshot.
   await send('work', '/help');
   event('message', await latest('work')); // Arrived after the snapshot.
   finishHistory!();
   await switching;
+  expect(run('document.activeElement')).toBe(log);
   expect(offline.attributes.get('aria-current')).toBe('true');
   expect(node('bitchxPrompt').textContent).toBe('[#work] >');
   expect(node('input').attributes.get('aria-label')).toBe('Message #work');
@@ -6033,6 +6093,7 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
   expect(startup).toContain('class="startup-splash" aria-label="mPiRC startup"');
   expect(startup).toMatch(/╔═+╗[\s\S]*████[\s\S]*╚═+╝/);
   expect(html).toContain('aria-label="Channel windows"');
+  expect(html).not.toContain('id="bitchxWorkers"');
   expect(html).not.toMatch(/<button\b[^>]*\/help[^>]*>|\/help<\/button>/);
   expect(html).not.toMatch(
     />\s*(?:\/(?:stop|topic|theme|kill)|Topic|Abort|Theme)\s*<\/(?:button|span)>/,
