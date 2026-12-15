@@ -152,15 +152,23 @@ function state(data) {
   };
 }
 
-export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal) {
-  // Check alongside spawn, not later against a possibly upgraded executable.
-  // The session settings floor also covers prompt replies with a disposition.
+export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChild) {
   return new Promise((resolve) => {
-    execFile(
-      executable,
-      [...entryArgs, '--version'],
-      { cwd, signal, timeout: 2_500, killSignal: 'SIGKILL', maxBuffer: 4096 },
-      (err, stdout) => resolve(!err && supportsSessionSettings(stdout.trim())),
+    ownChild(
+      execFile(
+        executable,
+        [...entryArgs, '--version'],
+        { cwd, signal, timeout: 2_500, killSignal: 'SIGKILL', maxBuffer: 4096 },
+        (err, stdout) => {
+          // This version floor also covers prompt replies with a disposition.
+          if (!err)
+            return resolve(supportsSessionSettings(stdout.trim()) ? 'supported' : 'unsupported');
+          if (err.killed && err.signal === 'SIGKILL') return resolve('timeout');
+          // EAGAIN is a temporary spawn failure; 75 is EX_TEMPFAIL.
+          if (err.code === 'EAGAIN' || err.code === 75) return resolve('temporary failure');
+          resolve('failed');
+        },
+      ),
     );
   });
 }
@@ -194,9 +202,8 @@ export async function runWorkerControl(worker, control, signal) {
     const reply = await rpc(worker, { type: 'set_session_name', name: control.name }, signal);
     return reply.ok ? { ok: true } : reply;
   }
-  if (action === 'model' || action === 'thinking') {
-    if (!(await worker.verifiedRpc)) return failed('unsupported');
-  }
+  if ((action === 'model' || action === 'thinking') && !worker.sessionSettings)
+    return failed('unsupported');
   if (action === 'thinking') {
     const reply = await rpc(worker, { type: 'set_thinking_level', level: control.level }, signal);
     if (!reply.ok) return reply;

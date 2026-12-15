@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { resolveBoardDir, boardStoreId } from './board-location.mjs';
 import { acquireBoardLock } from './board-lock.mjs';
 import {
@@ -344,6 +345,46 @@ function boundRpcCwd(ch) {
   return typeof cwd === 'string' ? cwd : undefined;
 }
 
+function launchFileIdentity(file) {
+  const target = fs.realpathSync.native(file);
+  const stat = fs.statSync(target, { bigint: true });
+  if (stat.isFile()) return [target, `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`];
+}
+
+function workerLaunchIdentity(executable, cwd, hostEntry) {
+  // Windows executable search has different extension and directory rules.
+  if (process.platform === 'win32') return;
+  const fromWorkerCwd = (file) => (path.isAbsolute(file) ? file : `${cwd}/${file}`);
+  const candidates = executable.includes('/')
+    ? [fromWorkerCwd(executable)]
+    : (process.env.PATH ?? '/usr/bin:/bin')
+        .split(path.delimiter)
+        .map((dir) => `${fromWorkerCwd(dir || '.')}/${executable}`);
+  const files = [];
+  // Include every executable PATH candidate. Spawn can fall through an earlier
+  // candidate, for example if its interpreter is missing.
+  for (const file of candidates) {
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      const identity = launchFileIdentity(file);
+      if (identity) files.push(identity);
+    } catch (err) {
+      if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(err.code)) return;
+    }
+  }
+  if (!files.length) return;
+  if (hostEntry) {
+    try {
+      const entry = launchFileIdentity(path.resolve(fs.realpathSync.native(cwd), hostEntry));
+      if (!entry) return;
+      files.push(entry);
+    } catch {
+      return;
+    }
+  }
+  return JSON.stringify(files);
+}
+
 function ensureRpcWorker(ch) {
   const info = meta.channels[ch];
   if (!info || info.type !== 'rpc') return null;
@@ -372,6 +413,7 @@ function ensureRpcWorker(ch) {
   const started = performance.now();
   const elapsed = () => Math.round(performance.now() - started);
   const stages = {};
+  const launchIdentity = workerLaunchIdentity(executable, cwd, hostEntry);
   const proc = ownChild(
     spawn(executable, rpcArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe', storeFd] }),
     ch,
@@ -380,7 +422,6 @@ function ensureRpcWorker(ch) {
   const worker = {
     proc,
     lifetime,
-    verifiedRpc: probeWorkerRpcSupport(executable, entryArgs, cwd, lifetime.signal),
     sessionSettings: false,
     readout: null,
     readoutRequest: 0,
@@ -400,6 +441,7 @@ function ensureRpcWorker(ch) {
   };
   rpcWorkers.set(ch, worker);
   setChannelStatus(ch, 'starting...', false);
+  void verifyWorkerRpc();
 
   let stderr = '';
   let writeError;
@@ -535,16 +577,12 @@ function ensureRpcWorker(ch) {
         });
         if (stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
-        void worker.verifiedRpc.then(async (supported) => {
-          if (rpcWorkers.get(ch) !== worker || !supported) return;
-          worker.sessionSettings = true;
-          broadcast('channels', getChannelList());
-          const commands = await discoverWorkerCommands(worker, RESERVED_WORKER_NAMES);
+        for (const message of worker.pending.splice(0)) worker.sendPrompt(message);
+        void discoverWorkerCommands(worker, RESERVED_WORKER_NAMES).then((commands) => {
           if (rpcWorkers.get(ch) !== worker || !commands.size) return;
           worker.slashCommands = commands;
-          broadcast('channels', getChannelList());
+          if (worker.sessionSettings) broadcast('channels', getChannelList());
         });
-        for (const message of worker.pending.splice(0)) worker.sendPrompt(message);
       }
     }
   });
@@ -558,6 +596,42 @@ function ensureRpcWorker(ch) {
     });
   });
   return worker;
+
+  async function verifyWorkerRpc() {
+    const { signal } = lifetime;
+    const stillRunning = () =>
+      rpcWorkers.get(ch) === worker && proc.exitCode === null && proc.signalCode === null;
+    function retryLaunchMatches() {
+      if (launchIdentity && workerLaunchIdentity(executable, cwd, hostEntry) === launchIdentity)
+        return true;
+      appendMessage(ch, {
+        kind: 'system',
+        text: 'Worker RPC version retry not used: launch files changed or could not be verified.',
+      });
+      return false;
+    }
+    // The first probe runs alongside spawn. A retry must still match that launch.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (!stillRunning() || (attempt === 2 && !retryLaunchMatches())) return;
+      const result = await probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChild);
+      if (!stillRunning()) return;
+      if (result === 'supported') {
+        if (attempt === 2 && !retryLaunchMatches()) return;
+        worker.sessionSettings = true;
+        if (worker.ready) broadcast('channels', getChannelList());
+        return;
+      }
+      if (result === 'unsupported') return;
+      const retry = attempt === 1 && (result === 'timeout' || result === 'temporary failure');
+      appendMessage(ch, {
+        kind: 'system',
+        text: `Worker RPC version check: ${result}. ${retry ? 'Retrying once.' : 'Worker slash commands and model/thinking changes are unavailable.'}`,
+      });
+      if (!retry) return;
+      await delay(250, undefined, { signal }).catch(() => {});
+      if (signal.aborted) return;
+    }
+  }
 
   function sendPrompt(message) {
     worker.prompting++;
@@ -901,9 +975,10 @@ async function handleSlash(ch, token, text, author, view) {
   }
 
   const worker = rpcWorkers.get(ch);
+  if (!worker?.ready || !worker.sessionSettings) return { ok: false, error: 'slash-unavailable' };
   const name = token.slice(1);
-  const cached = worker?.slashCommands.get(name);
-  if (!worker?.ready || !cached) return { ok: false, error: 'slash-unavailable' };
+  const cached = worker.slashCommands.get(name);
+  if (!cached) return { ok: false, error: 'slash-unavailable' };
   if (worker.view !== view) return { ok: false, error: 'disconnected' };
   if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
 
@@ -965,11 +1040,14 @@ function channelConnection(channel) {
 }
 
 function getChannelList() {
-  return Object.values(meta.channels).map((c) => ({
-    ...c,
-    ...channelConnection(c),
-    slashNames: [...(rpcWorkers.get(c.name)?.slashCommands.keys() ?? [])],
-  }));
+  return Object.values(meta.channels).map((c) => {
+    const worker = rpcWorkers.get(c.name);
+    return {
+      ...c,
+      ...channelConnection(c),
+      slashNames: worker?.ready && worker.sessionSettings ? [...worker.slashCommands.keys()] : [],
+    };
+  });
 }
 
 function readJsonBody(req, limit = Infinity) {
