@@ -1767,6 +1767,7 @@ function renderHtml() {
       --ansi-blue: #6e9cff;
       --ansi-cyan: #79e7e9;
       --ansi-white: #eef7ff;
+      --telemetry-bg: #0a2244;
     }
 
     /* 2. mIRC (1990s Windows 95 Classic MDI) */
@@ -2103,7 +2104,6 @@ function renderHtml() {
 
     /* Main Workspace (Supports Desktop-style Nicklist Drawer on Wide Screens for mIRC/Textual/Quassel/TheLounge) */
     .board-main {
-      position: relative;
       display: grid;
       grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
       flex: 1;
@@ -2281,13 +2281,12 @@ function renderHtml() {
 
     /* Status / Telemetry Bar */
     .status-line, .extension-status {
-      padding: 6px 12px;
       font-size: 12px;
       font-family: var(--font-mono);
       background: var(--telemetry-bg, var(--panel));
       border-top: 1px solid var(--border);
     }
-    .status-line { display: none; color: var(--status); }
+    .status-line { display: none; padding: 6px 12px; color: var(--status); }
     .status-line.visible { display: block; }
     [data-theme="bitchx"] .status-line { display: none; }
 
@@ -2295,47 +2294,24 @@ function renderHtml() {
     [data-theme="erc"] .status-line {
       display: block;
     }
-    [data-theme="irssi"] .status-band { --telemetry-bg: #0000aa; }
-    [data-theme="erc"] .status-band { --telemetry-bg: #303030; }
     [data-theme="irssi"] :is(.status-line, .extension-status) { color: #ffffff; border-top: none; }
-    [data-theme="erc"] :is(.status-line, .extension-status) { color: #e4e4e4; }
-    .extension-status summary {
-      display: flex;
-      align-items: center;
-      gap: 1ch;
-      width: fit-content;
-      max-width: 100%;
+    [data-theme="erc"] .status-line { color: var(--text); }
+    .extension-status {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: max-content;
+      justify-content: start;
+      column-gap: 1ch;
+      padding: 3px 12px;
+      line-height: 1.35;
+      overflow: clip;
       white-space: nowrap;
-      cursor: pointer;
     }
-    .extension-status summary::-webkit-details-marker { display: none; }
-    .extension-status :is(summary, ul):focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
-    .extension-status[open] summary > :first-child { text-decoration: underline; }
-    .extension-status-preview {
-      min-width: 0;
+    .extension-status > span { display: flex; }
+    .extension-status > span > span {
       overflow: hidden;
       text-overflow: ellipsis;
-      white-space-collapse: preserve-spaces;
     }
-    .extension-status-list {
-      /* Open over the log. If it shrinks away, use one line of the status band. */
-      position: absolute;
-      grid-area: 1 / 1 / 2 / 2;
-      inset: auto 0 min(0px, calc(100% - 2em));
-      z-index: 1;
-      max-height: min(12rem, 25dvh, max(100%, 2em));
-      overflow: auto;
-      margin: 0;
-      padding: 3px 12px;
-      background: var(--telemetry-bg, var(--panel));
-      border-bottom: 1px solid var(--border);
-      list-style: none;
-      white-space: pre-wrap;
-      overflow-wrap: anywhere;
-    }
-    .extension-status-list li + li { margin-top: .25em; }
-    @media (max-width: 480px) { .extension-status-preview { display: none; } }
-    @media (pointer: coarse) { .extension-status summary { min-height: 24px; } }
 
     .session-readout {
       padding: 6px 10px 0;
@@ -2359,20 +2335,12 @@ function renderHtml() {
       font: 12px/1.35 var(--font-mono);
     }
     .bitchx-windows-line { background: #061529; }
-    .bitchx-telemetry {
-      --telemetry-bg: #0a2244;
-      background: var(--telemetry-bg);
-      overflow-wrap: anywhere;
-    }
+    .bitchx-telemetry { background: var(--telemetry-bg); overflow-wrap: anywhere; }
     [data-theme="bitchx"] .extension-status {
-      flex: 1 1 8ch;
-      min-width: 0;
-      padding: 0;
+      padding: 3px 10px;
       border: 0;
-      font: inherit;
+      color: var(--ansi-white);
     }
-    [data-theme="bitchx"] .extension-status-list { padding: 3px 10px; }
-    [data-theme="bitchx"] .extension-status summary > :first-child { color: var(--ansi-cyan); }
     .bitchx-identity, .bitchx-activity, .bitchx-prompt {
       overflow: hidden;
       white-space: nowrap;
@@ -2715,13 +2683,7 @@ function renderHtml() {
       <aside class="nicklist" id="nicklist"></aside>
     </div>
     <div>
-      <div class="status-band" id="statusBand">
-        <div class="status-line" id="statusLine"></div>
-        <details class="extension-status" id="extensionStatus" hidden>
-          <summary title="Extension statuses"><span id="extensionStatusCount"></span><span class="extension-status-preview" id="extensionStatusPreview" aria-hidden="true"></span></summary>
-          <ul class="extension-status-list" id="extensionStatusList" role="list" aria-label="Extension statuses" tabindex="0"></ul>
-        </details>
-      </div>
+      <div class="status-line" id="statusLine"></div>
       <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
       <div class="session-readout" id="sessionReadout" hidden></div>
       <div class="bitchx-windows-line">
@@ -2735,6 +2697,7 @@ function renderHtml() {
         <span id="bitchxModel"></span>
         <span id="bitchxState"></span>
       </div>
+      <div class="extension-status" id="extensionStatus" hidden></div>
     </div>
   </div>
   <section class="worker-ui" id="workerUi" aria-label="Pi extension UI" hidden>
@@ -2824,7 +2787,10 @@ function renderHtml() {
     updateComposer();
     renderSlash();
   });
-  window.addEventListener('resize', updateComposer);
+  window.addEventListener('resize', () => {
+    updateComposer();
+    sizeExtensionStatuses();
+  });
 
   // A delayed response must not take focus after a newer interaction.
   let focusActivity = 0;
@@ -2870,13 +2836,10 @@ function renderHtml() {
 
   function applyTheme(theme) {
     const pinned = logPinned();
-    const wasBitchx = currentTheme === 'bitchx';
     currentTheme = themes.includes(theme) ? theme : ${JSON.stringify(DEFAULT_THEME)};
     localStorage.setItem('pi_troutline_theme', currentTheme);
     document.body.setAttribute('data-theme', currentTheme);
     const bitchx = currentTheme === 'bitchx';
-    // Only theme changes move this control. Status refreshes leave it in place.
-    if (bitchx !== wasBitchx) el(bitchx ? 'bitchxTelemetry' : 'statusBand').appendChild(el('extensionStatus'));
     composer.placeholder = bitchx ? '' : 'Message channel, or type / for commands…';
     clearInterval(clockHandle);
     if (bitchx) {
@@ -2886,6 +2849,7 @@ function renderHtml() {
     }
     renderTabs();
     updateComposer();
+    sizeExtensionStatuses();
     appendStartupSplash();
     if (pinned) log.scrollTop = log.scrollHeight;
   }
@@ -3098,22 +3062,44 @@ function renderHtml() {
     slot.appendChild(form);
   }
 
-  function renderExtensionStatuses(statuses) {
-    const details = el('extensionStatus');
-    const count = el('extensionStatusCount');
-    const preview = el('extensionStatusPreview');
-    const list = el('extensionStatusList');
-    const hidden = statuses.length === 0;
-    const pinned = details.hidden !== hidden && logPinned();
-    if (hidden) details.open = false;
-    const label = hidden ? '' : '[Ext:' + statuses.length + ']';
-    if (count.textContent !== label) count.textContent = label;
-    const first = statuses[0] ?? '';
-    if (preview.textContent !== first) preview.textContent = first;
-    if (list.children.length !== statuses.length || statuses.some((text, i) => list.children[i].textContent !== text)) {
-      list.replaceChildren(...statuses.map(text => workerUiText('li', text)));
+  function sizeExtensionStatuses() {
+    const strip = el('extensionStatus');
+    if (strip.hidden) return;
+    // Measure max-content tracks in the live theme before applying the final widths.
+    strip.style.gridTemplateColumns = '';
+    const widths = Array.from(strip.children, entry => entry.getBoundingClientRect().width);
+    const style = getComputedStyle(strip);
+    const gap = parseFloat(style.columnGap);
+    const space = strip.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - (widths.length - 1) * gap;
+    if (widths.reduce((sum, width) => sum + width, 0) <= space) return;
+
+    // Reserve both brackets and an ellipsis (3ch; the gap is 1ch), then fit the shortest text first.
+    const tracks = widths.map(width => Math.min(width, 3 * gap));
+    let remaining = space - tracks.reduce((sum, width) => sum + width, 0);
+    const byWidth = widths.map((_, i) => i).sort((a, b) => widths[a] - widths[b]);
+    for (const i of byWidth) {
+      const extra = widths[i] - tracks[i];
+      if (extra > remaining) break;
+      tracks[i] = widths[i];
+      remaining -= extra;
     }
-    details.hidden = hidden;
+    const clipped = byWidth.filter(i => tracks[i] < widths[i]);
+    for (const i of clipped) tracks[i] += Math.max(0, remaining) / clipped.length;
+    strip.style.gridTemplateColumns = tracks.map(width => width + 'px').join(' ');
+  }
+
+  function renderExtensionStatuses(statuses) {
+    const strip = el('extensionStatus');
+    if (strip.children.length === statuses.length && statuses.every((text, i) => strip.children[i].firstElementChild.textContent === text)) return;
+    const hidden = statuses.length === 0;
+    const pinned = strip.hidden !== hidden && logPinned();
+    strip.replaceChildren(...statuses.flatMap((text, i) => {
+      const entry = document.createElement('span');
+      entry.append('[', workerUiText('span', text), ']');
+      return i ? [' ', entry] : [entry];
+    }));
+    strip.hidden = hidden;
+    sizeExtensionStatuses();
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 

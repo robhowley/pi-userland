@@ -5240,7 +5240,6 @@ async function loadBrowser(
     className = '';
     value = '';
     placeholder = '';
-    textContent = '';
     scrollTop = 0;
     scrollHeight = 0;
     clientHeight = 0;
@@ -5249,20 +5248,35 @@ async function loadBrowser(
     content?: { cloneNode: () => Element };
     declare innerHTML: string;
     hidden = true;
-    open = false;
     disabled = false;
     selectionStart = 0;
     selectionEnd = 0;
-    children: Element[] = [];
+    childNodes: (Element | string)[] = [];
+    get children() {
+      return this.childNodes.filter((node): node is Element => typeof node !== 'string');
+    }
+    get firstElementChild(): Element | null {
+      return this.children[0] ?? null;
+    }
+    get textContent(): string {
+      return this.childNodes
+        .map((node) => (typeof node === 'string' ? node : node.textContent))
+        .join('');
+    }
+    set textContent(text: string) {
+      this.childNodes = text ? [text] : [];
+    }
     attributes = new Map<string, string>();
     classList = { add: vi.fn(), remove: vi.fn() };
     onclick?: () => void | Promise<void>;
     setAttribute = this.attributes.set.bind(this.attributes);
     removeAttribute = this.attributes.delete.bind(this.attributes);
-    appendChild = (child: Element) => this.children.push(child);
+    append = (...nodes: (Element | string)[]) => this.childNodes.push(...nodes);
+    appendChild = (child: Element) => this.append(child);
+    getBoundingClientRect = () => ({ width: 0 });
     querySelector = () => null;
-    replaceChildren = (...children: Element[]) => {
-      this.children = children;
+    replaceChildren = (...nodes: (Element | string)[]) => {
+      this.childNodes = nodes;
     };
     focus = () => {
       focus.current = this;
@@ -5301,6 +5315,7 @@ async function loadBrowser(
     AbortController,
     document,
     window: new EventTarget(),
+    getComputedStyle: () => ({ columnGap: '0px', paddingLeft: '0px', paddingRight: '0px' }),
     matchMedia: () => ({ matches: true }),
     localStorage: {
       getItem: (name: string) => storage.get(name) ?? null,
@@ -5325,66 +5340,80 @@ async function loadBrowser(
   };
 }
 
-test('browser shows literal extension statuses without a dialog and closes the readout on clear or session change', async () => {
+test('browser shows one literal extension status strip and clears it on clear or session change', async () => {
   harness = await setup();
   await harness.startBoard();
   let work = { name: 'work', type: 'rpc', controlView: 'view', uiRevision: 1, generation: 'one' };
-  let statuses = ['⏳ #334 Checks running', '🟡 ctx watch', 'cache 99%\n  <b>plain & exact</b>  '];
-  const { node, event, run } = await loadBrowser(async (route) => {
-    if (route === '/api/channels') return Response.json([work]);
-    if (route.startsWith('/api/worker-ui?')) {
-      return Response.json({
-        ok: true,
-        dialog: null,
-        pending: 0,
-        statuses,
-        widgets: [],
-        notice: null,
-      });
-    }
-    return Response.json([]);
-  }, 'work');
-  const details = node('extensionStatus');
-  const count = node('extensionStatusCount');
-  const preview = node('extensionStatusPreview');
-  const list = node('extensionStatusList');
+  let statuses = ['❌ #334 Checks failing', '🟡 ctx watch', 'cache 92%\n  <b>plain & exact</b>  '];
+  const { html, node, event, run } = await loadBrowser(
+    async (route) => {
+      if (route === '/api/channels') return Response.json([work]);
+      if (route.startsWith('/api/worker-ui?')) {
+        return Response.json({
+          ok: true,
+          dialog: null,
+          pending: 0,
+          statuses,
+          widgets: [],
+          notice: null,
+        });
+      }
+      return Response.json([]);
+    },
+    'work',
+    'irssi',
+  );
+  expect(html.match(/id="extensionStatus"/g)).toHaveLength(1);
+  expect(html).toMatch(
+    /id="bitchxState"><\/span>\s*<\/div>\s*<div class="extension-status" id="extensionStatus" hidden><\/div>/,
+  );
+  expect(html).not.toMatch(/\[Ext:|extensionStatus(?:Count|Preview|List)/);
+  const strip = node('extensionStatus');
+  const log = node('log');
+  expect(strip.hidden).toBe(true);
+  Object.assign(log, { scrollHeight: 500, clientHeight: 100, scrollTop: 400 });
   event('channels', [work]);
-  await waitFor(() => !details.hidden, 'status-only readout');
+  await waitFor(() => !strip.hidden, 'status-only strip');
+  expect(strip.textContent).toBe(
+    '[❌ #334 Checks failing] [🟡 ctx watch] [cache 92%\n  <b>plain & exact</b>  ]',
+  );
+  expect(strip.children[2]?.firstElementChild?.children).toEqual([]);
+  expect(strip.children[2]?.firstElementChild?.innerHTML).toBeUndefined();
+  expect(node('statusLine').textContent).toContain('[1:#work] [idle]');
   expect(node('workerUi').hidden).toBe(true);
-  expect(node('workerUiFeedback').children).toEqual([]);
-  expect(details.open).toBe(false);
-  expect(count.textContent).toBe('[Ext:3]');
-  expect(preview.textContent).toBe(statuses[0]);
-  expect(list.children.map((item) => item.textContent)).toEqual(statuses);
-  expect(list.children.every((item) => item.innerHTML === undefined)).toBe(true);
+  expect(log.scrollTop).toBe(500);
 
-  details.open = true;
-  list.focus();
+  log.scrollTop = 200;
+  log.focus();
+  const first = strip.children[0];
+  run("applyTheme('bitchx')");
+  expect(node('bitchxState').textContent).toBe('[State: idle]');
+  expect(strip.children[0]).toBe(first);
+  run("applyTheme('irssi')");
+  expect(strip.hidden).toBe(false);
   statuses = ['cache 99%', '⏳ #334 Checks running'];
   event('channels', [{ ...work, uiRevision: 2 }]);
-  await waitFor(() => count.textContent === '[Ext:2]', 'updated extension statuses');
-  expect(preview.textContent).toBe(statuses[0]);
-  expect(list.children.map((item) => item.textContent)).toEqual(statuses);
-  expect(details.open).toBe(true);
-  expect(run('document.activeElement')).toBe(list);
+  await waitFor(
+    () => strip.textContent === '[cache 99%] [⏳ #334 Checks running]',
+    'updated strip',
+  );
+  expect(run('document.activeElement')).toBe(log);
+  expect(log.scrollTop).toBe(200);
 
   work = { ...work, generation: 'two', uiRevision: 1 };
   statuses = ['new conversation'];
   event('channels', [work]);
-  expect(details.hidden).toBe(true);
-  expect(list.children).toEqual([]);
-  await waitFor(() => !details.hidden, 'new conversation readout');
-  expect(details.open).toBe(false);
-  expect(list.children.map((item) => item.textContent)).toEqual(statuses);
+  expect(strip.hidden).toBe(true);
+  expect(strip.textContent).toBe('');
+  await waitFor(() => !strip.hidden, 'new conversation strip');
+  expect(strip.textContent).toBe('[new conversation]');
 
-  details.open = true;
+  log.scrollTop = 200;
   statuses = [];
   event('channels', [{ ...work, uiRevision: 2 }]);
-  await waitFor(() => details.hidden, 'cleared extension statuses');
-  expect(details.open).toBe(false);
-  expect(list.children).toEqual([]);
-  expect(count.textContent).toBe('');
-  expect(preview.textContent).toBe('');
+  await waitFor(() => strip.hidden, 'cleared strip');
+  expect(strip.textContent).toBe('');
+  expect(log.scrollTop).toBe(200);
   expect(node('workerUi').hidden).toBe(true);
 });
 
@@ -5460,13 +5489,12 @@ test('browser worker UI is selected, literal, draft-safe and one-shot across fee
   expect(form.children[0]?.textContent).toBe(hostile);
   expect(form.children[0]?.innerHTML).toBeUndefined();
   expect(node('workerUiHeading').textContent).toBe('[#work] Pi needs a reply (2 pending)');
-  expect(node('extensionStatusList').children[0]?.textContent).toBe(hostile);
+  expect(node('extensionStatus').textContent).toBe(`[${hostile}]`);
   expect(node('workerUiFeedback').children.map((item) => item.textContent)).toEqual([
     `${hostile}\nwidget continuation`,
     `[warning] ${hostile}`,
   ]);
   expect(run('document.activeElement')).toBe(composer);
-  node('extensionStatus').open = true;
   field.focus();
   field.value = 'edited\n雪';
   field.dispatchEvent(new Event('input'));
@@ -5486,10 +5514,9 @@ test('browser worker UI is selected, literal, draft-safe and one-shot across fee
   snapshot = { ...snapshot, statuses: ['updated feedback'] };
   event('channels', [lobby, work]);
   await waitFor(
-    () => node('extensionStatusList').children[0]?.textContent === 'updated feedback',
+    () => node('extensionStatus').textContent === '[updated feedback]',
     'extension status refresh while editing a reply',
   );
-  expect(node('extensionStatus').open).toBe(true);
   expect(slot.children[0]).toBe(form);
   expect(field.value).toBe('edited\n雪');
   expect(run('document.activeElement')).toBe(field);
@@ -5525,8 +5552,7 @@ test('browser worker UI is selected, literal, draft-safe and one-shot across fee
   event('error');
   expect(slot.children).toEqual([]);
   expect(node('extensionStatus').hidden).toBe(true);
-  expect(node('extensionStatus').open).toBe(false);
-  expect(node('extensionStatusList').children).toEqual([]);
+  expect(node('extensionStatus').textContent).toBe('');
   expect(node('workerUiResult').textContent).toContain('Could not confirm delivery');
   work = { ...work, uiRevision: 4 };
   snapshot = { ...snapshot, dialog: editor, pending: 1 };
@@ -5541,7 +5567,7 @@ test('browser worker UI is selected, literal, draft-safe and one-shot across fee
   expect(slot.children).toEqual([]);
   expect(node('workerUi').hidden).toBe(true);
   expect(node('extensionStatus').hidden).toBe(true);
-  expect(node('extensionStatusList').children).toEqual([]);
+  expect(node('extensionStatus').textContent).toBe('');
   expect(composer.value).toBe('leave this chat draft alone');
   expect([composer.selectionStart, composer.selectionEnd]).toEqual([2, 9]);
 });
