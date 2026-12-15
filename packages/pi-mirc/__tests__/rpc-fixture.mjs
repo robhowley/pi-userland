@@ -5,8 +5,33 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 const { TEST_RPC_GATE: gate, TEST_RPC_WIRE: wire, TEST_STUBBORN_PID: pidFile } = process.env;
+const holdReply = async (marker) => {
+  const deadline = Date.now() + 8000;
+  while (!fs.existsSync(`${gate}.${marker}`) && Date.now() < deadline) await delay(15);
+};
+
 if (process.argv.includes('--version')) {
   if (process.argv.length !== 3) throw new Error('Version probe must not carry session arguments');
+  const plan = process.env.TEST_RPC_PROBES?.split(',');
+  if (plan) {
+    const attempt = fs.readFileSync(wire, 'utf8').match(/"type":"probe-start"/g)?.length ?? 0;
+    const outcome = plan[attempt] ?? 'ok';
+    const probe = {
+      type: 'probe-start',
+      pid: process.pid,
+      cwd: process.cwd(),
+      args: process.argv.slice(2),
+    };
+    fs.appendFileSync(wire, `${JSON.stringify(probe)}\n`);
+    if (outcome === 'timeout') await delay(8000);
+    else await holdReply(`probe-${attempt + 1}`);
+    fs.appendFileSync(wire, `${JSON.stringify({ type: 'probe-finish', outcome })}\n`);
+    if (outcome === 'temporary-failure' || outcome === 'failed') {
+      process.stdout.write('fixture private stdout /private/probe --session\n');
+      process.stderr.write('fixture private stderr token=probe-secret\n');
+      process.exit(outcome === 'temporary-failure' ? 75 : 1);
+    }
+  }
   process.stdout.write(`${process.env.TEST_RPC_VERSION || '1.8.0'}\n`);
   process.exit(0);
 }
@@ -86,10 +111,6 @@ let model = {
 };
 const queue = { steering: [], followUp: [] };
 const configFile = `${gate}.commands`;
-const holdReply = async (marker) => {
-  const deadline = Date.now() + 8000;
-  while (!fs.existsSync(`${gate}.${marker}`) && Date.now() < deadline) await delay(15);
-};
 
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
