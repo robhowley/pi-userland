@@ -766,9 +766,9 @@ function sendPromptToChannel(ch, text, author = 'rob') {
   }
 }
 
+const DEFAULT_THEME = 'bitchx';
 const VALID_THEMES = [
-  'default',
-  'bitchx',
+  DEFAULT_THEME,
   'mirc',
   'irssi',
   'textual',
@@ -1131,13 +1131,13 @@ function renderHtml() {
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>mPiRC</title>
   <style>
     /* ==========================================================================
-       DESIGN TOKENS & 10 AUTHENTIC IRC CLIENT SKINS
+       DESIGN TOKENS & IRC CLIENT SKINS
        ========================================================================== */
-    :root, [data-theme="default"] {
+    :root {
       --bg: #0d1117;
       --panel: #161b22;
       --subpanel: #11161d;
@@ -1170,6 +1170,9 @@ function renderHtml() {
       --btn-fg: #00ffff;
       --tab-active-bg: #001a33;
       --radius: 0px;
+      --ansi-blue: #6e9cff;
+      --ansi-cyan: #79e7e9;
+      --ansi-white: #eef7ff;
     }
 
     /* 2. mIRC (1990s Windows 95 Classic MDI) */
@@ -1327,37 +1330,6 @@ function renderHtml() {
       height: 100dvh;
     }
 
-    .startup {
-      --startup-rule: #557386;
-      flex: none;
-      margin: 8px 10px 6px;
-      border: 3px double var(--startup-rule);
-      background: #10202a;
-      color: #d6e5e7;
-      font: 12px/1.4 Menlo, 'DejaVu Sans Mono', Consolas, monospace;
-    }
-    /* The face and its drawn shadow share the same monospace grid. */
-    .startup-logo {
-      display: grid;
-      margin: 6px 10px 3px;
-      color: #d1f6ed;
-      font-size: min(14px, 3.5vw);
-      font-weight: normal;
-      line-height: 1;
-      font-variant-ligatures: none;
-      white-space: pre;
-    }
-    .startup-logo > span { grid-area: 1 / 1; }
-    .startup-shadow { color: #629eaa; }
-    .startup-copy {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 2px 16px;
-      padding: 3px 10px;
-      border-top: 3px double var(--startup-rule);
-    }
-    .startup-copy code { color: #efd58e; font: inherit; }
-
     /* mIRC Win95 Title Bar & Toolbar */
     .mirc-chrome { display: none; flex-shrink: 0; }
     [data-theme="mirc"] .mirc-chrome { display: block; }
@@ -1478,37 +1450,43 @@ function renderHtml() {
     [data-theme="irssi"] .tab { border: none; background: transparent; color: #cccccc; padding: 2px 6px; }
     [data-theme="irssi"] .tab.active { background: #00aaaa; color: #000000; }
 
-    /* BitchX Bracketed Tabs & ASCII Banner */
-    [data-theme="bitchx"] .tab { border: 1px dashed #2a4a6b; color: #5588bb; }
-    [data-theme="bitchx"] .tab.active { border: 1px solid #00ffff; color: #00ffff; background: #001428; }
-    .bitchx-banner {
-      display: none;
-      margin: 8px 12px 0 12px;
-      padding: 6px 10px;
-      border: 1px double #2a4a6b;
-      color: #00aaaa;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      line-height: 1.15;
-      font-variant-ligatures: none;
-      overflow-x: auto;
-      flex-shrink: 0;
+    /* BitchX terminal chrome */
+    .bitchx-top, .bitchx-windows-line, .bitchx-telemetry, .bitchx-prompt,
+    .bitchx-cursor, .startup-splash { display: none; }
+    [data-theme="bitchx"] :is(.tabs, .topic-bar, .session-readout) { display: none; }
+    [data-theme="bitchx"] .bitchx-top {
+      display: block;
+      margin: 0;
+      flex: none;
+      padding: 5px 10px;
+      background: #0a2850;
+      color: var(--ansi-white);
+      font: bold 12px/1.35 var(--font-mono);
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
     }
-    [data-theme="bitchx"] .bitchx-banner { display: block; }
-    .bitchx-frame {
+    .bitchx-delimiter { color: var(--ansi-cyan); }
+    .bitchx-delimiter-alt { color: var(--ansi-blue); }
+    [data-theme="bitchx"] .bitchx-system-marker { color: var(--ansi-cyan); font-weight: bold; }
+    [data-theme="bitchx"] .startup-splash {
+      display: block;
+      flex: none;
+      overflow-x: auto;
+      font: min(14px, 3.5vw)/1.15 var(--font-mono);
+      font-variant-ligatures: none;
+      color: var(--ansi-blue);
+    }
+    .startup-frame {
       display: grid;
-      grid-template-columns: auto auto auto;
+      grid-template-columns: 2ch 35ch 2ch;
       width: max-content;
       white-space: pre;
     }
-    .bitchx-frame-topic {
-      /* Size the frame from its rules, not the topic's glyphs. */
-      contain: inline-size;
-      padding: 0 1ch 0 2ch;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
+    .startup-rule { grid-column: 1 / -1; }
+    .startup-logo { display: grid; color: var(--ansi-white); }
+    .startup-logo > span { grid-area: 1 / 1; }
+    .startup-shadow { color: var(--ansi-cyan); }
 
     .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
     .dot.online { background: var(--agent); }
@@ -1651,13 +1629,12 @@ function renderHtml() {
       flex-shrink: 0;
     }
     .status-line.visible { display: block; }
+    [data-theme="bitchx"] .status-line { display: none; }
 
-    [data-theme="bitchx"] .status-line,
     [data-theme="irssi"] .status-line,
     [data-theme="erc"] .status-line {
       display: block;
     }
-    [data-theme="bitchx"] .status-line { overflow-wrap: anywhere; }
     [data-theme="irssi"] .status-line { background: #0000aa; color: #ffffff; border-top: none; }
     [data-theme="erc"] .status-line { background: #303030; color: #e4e4e4; }
 
@@ -1671,6 +1648,55 @@ function renderHtml() {
       color: var(--text);
     }
     [data-theme="erc"] .session-readout { background: var(--bg); }
+
+    [data-theme="bitchx"] :is(.bitchx-windows-line, .bitchx-telemetry) {
+      display: flex;
+      flex: none;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0 1ch;
+      padding: 3px 10px;
+      color: var(--ansi-white);
+      font: 12px/1.35 var(--font-mono);
+    }
+    .bitchx-windows-line { background: #061529; }
+    .bitchx-telemetry { background: #0a2244; overflow-wrap: anywhere; }
+    .bitchx-identity, .bitchx-activity, .bitchx-prompt {
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .bitchx-identity { max-width: 42%; }
+    .bitchx-activity { max-width: 32%; color: var(--ansi-cyan); }
+    .bitchx-windows {
+      display: flex;
+      flex: 1 1 12ch;
+      min-width: 0;
+      overflow-x: auto;
+      gap: 2px;
+    }
+    .bitchx-windows button {
+      flex: none;
+      max-width: min(100%, 24ch);
+      min-height: 28px;
+      padding: 0 4px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      border: 0;
+      font: inherit;
+      color: var(--ansi-blue);
+      background: transparent;
+      cursor: pointer;
+    }
+    .bitchx-windows button[aria-current="true"] { color: #061529; background: var(--ansi-cyan); }
+    .bitchx-windows button:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    @media (max-width: 480px) {
+      .bitchx-windows { flex-basis: 100%; }
+    }
+    @media (pointer: coarse) {
+      .bitchx-windows button { min-height: 44px; }
+    }
 
     .pill {
       font-family: var(--font-mono);
@@ -1754,6 +1780,46 @@ function renderHtml() {
     }
     [data-theme="erc"] button.send { display: none; }
 
+    [data-theme="bitchx"] .composer {
+      padding: 0 10px;
+      border: 0;
+      background: transparent;
+    }
+    [data-theme="bitchx"] .bitchx-prompt {
+      display: block;
+      max-width: 45%;
+      color: var(--ansi-cyan);
+    }
+    [data-theme="bitchx"] .composer:has(#input:focus-visible) .bitchx-prompt {
+      color: var(--ansi-white);
+      text-decoration: underline;
+    }
+    [data-theme="bitchx"] #input {
+      padding: 6px 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      outline: none;
+      caret-color: var(--ansi-white);
+      caret-shape: block;
+    }
+    /* Keep native editing. Draw the resting block only while the input is empty. */
+    [data-theme="bitchx"] .bitchx-cursor {
+      display: block;
+      position: absolute;
+      inset-inline-start: 0;
+      align-self: center;
+      width: 0.7ch;
+      height: 1em;
+      pointer-events: none;
+      background: var(--ansi-white);
+    }
+    @supports (caret-shape: block) {
+      [data-theme="bitchx"] #input:focus + .bitchx-cursor { display: none; }
+    }
+    [data-theme="bitchx"] button.send { min-height: 44px; padding: 4px 6px; background: transparent; }
+    [data-theme="bitchx"] button.send:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+
     .session-panel {
       padding: 6px 10px;
       background: var(--panel);
@@ -1799,7 +1865,8 @@ function renderHtml() {
     }
   </style>
 </head>
-<body data-theme="default">
+<body data-theme="${DEFAULT_THEME}">
+  <h1 class="bitchx-top" id="bitchxTop"><span class="bitchx-delimiter">[</span>mPiRC-1.0<span class="bitchx-delimiter">]</span> <span class="bitchx-delimiter-alt">(</span><span id="bitchxTopChannel">#lobby</span><span class="bitchx-delimiter-alt">)</span> <span class="bitchx-delimiter">::</span> <span id="bitchxTopTopic">Local Pi Agent Board</span> | Type /help for commands</h1>
   <!-- mIRC Windows 95 MDI Chrome -->
   <div class="mirc-chrome">
     <div class="mirc-titlebar">
@@ -1818,23 +1885,36 @@ function renderHtml() {
   <!-- Glowing Bear Hotlist -->
   <div class="gb-hotlist" id="gbHotlist"></div>
 
-  <header class="startup">
-    <h1 class="startup-logo" aria-label="mPiRC"><span aria-hidden="true">         ████▄   ▄   ████▄   ▄████
+  <template id="bitchxSplash">
+    <section class="startup-splash" aria-label="mPiRC startup">
+      <div class="startup-frame" aria-hidden="true">
+        <span class="startup-rule">╔═════════════════════════════════════╗</span>
+        <span>║
+║
+║
+║
+║
+║</span>
+        <div class="startup-logo"><span>         ████▄   ▄   ████▄   ▄████
 ▄██▄██▄  ██  █       ██  █   ██
 ██ █ ██  ████▀   █   ████▀   ██
 ██ █ ██  ██      █   ██ ▀█▄  ██
-██ █ ██  ██     ▄█▄  ██   ▀█ ▀████</span><span class="startup-shadow" aria-hidden="true">
+██ █ ██  ██     ▄█▄  ██   ▀█ ▀████</span><span class="startup-shadow">
            ╔═ ╗   ╕    ╔═ ╗    ╔══╝
   ║ ║  ║      ║           ╝    ║
   ║ ║  ║   ╔══╝   ║    ║       ║
   ║ ║  ║   ║           ║ ╚        ╗
- ╚╝╚╝╚═╝  ╚╝     ╚═╝  ╚╝  ╚╝  ╚═══╝</span></h1>
-    <div class="startup-copy">
-      <span><code>/new &lt;channel&gt;</code> here</span>
-      <span>Type <code>/help</code> for commands</span>
-      <span><code>/mirc [channel]</code> in Pi</span>
-    </div>
-  </header>
+ ╚╝╚╝╚═╝  ╚╝     ╚═╝  ╚╝  ╚╝  ╚═══╝</span></div>
+        <span> ║
+ ║
+ ║
+ ║
+ ║
+ ║</span>
+        <span class="startup-rule">╚═════════════════════════════════════╝</span>
+      </div>
+    </section>
+  </template>
 
   <div class="tabs" id="tabs"></div>
   <div class="topic-bar" id="topicBar" hidden>
@@ -1866,40 +1946,52 @@ function renderHtml() {
     </form>
   </section>
 
-  <div class="bitchx-banner">
-    <div class="bitchx-frame">
-      <span>╔</span><span id="bitchxHeading"></span><span>╗</span>
-      <span>║</span><span class="bitchx-frame-topic" id="bitchxTopic"></span><span>║</span>
-      <span>╚</span><span id="bitchxRule"></span><span>╝</span>
-    </div>
-  </div>
-
   <div class="workspace">
-    <div class="log" id="log"></div>
+    <div class="log" id="log" tabindex="0" role="region" aria-label="Channel log"></div>
     <aside class="nicklist" id="nicklist"></aside>
   </div>
 
   <div class="status-line" id="statusLine"></div>
   <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
   <div class="session-readout" id="sessionReadout" hidden></div>
+  <div class="bitchx-windows-line">
+    <time id="bitchxClock"></time>
+    <span class="bitchx-identity" id="bitchxIdentity"></span>
+    <span class="bitchx-activity" id="bitchxActivity"></span>
+    <nav class="bitchx-windows" id="bitchxWindows" aria-label="Channel windows"></nav>
+  </div>
+  <div class="bitchx-telemetry" id="bitchxTelemetry">
+    <span id="bitchxWindow"></span>
+    <span id="bitchxWorkers"></span>
+    <span id="bitchxModel"></span>
+    <span id="bitchxState"></span>
+  </div>
   <form class="composer" onsubmit="handleSubmit(event)">
     <span class="erc-prompt">ERC&gt;</span>
+    <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
     <div class="composer-entry">
       <input id="input" type="text" role="combobox" aria-label="Message channel" aria-autocomplete="list" aria-expanded="false" aria-controls="slashList"
-        placeholder="Message channel, or type / for commands…" autocomplete="off" spellcheck="false"
+        placeholder="" autocomplete="off" spellcheck="false"
         oninput="updateDraft()" onfocus="renderSlash()" onblur="closeSlash()" onclick="renderSlash()" onkeyup="renderSlash()"
         onkeydown="slashKey(event)" />
+      <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
     <button class="send" type="submit">Send</button>
   </form>
 
 <script>
+  const localNick = "rob";
+  const themes = ${JSON.stringify(VALID_THEMES)};
   let currentChannel = localStorage.getItem("pi_irc_channel") || "lobby";
-  let currentTheme = localStorage.getItem("pi_irc_theme") || "default";
+  let currentTheme;
   let channels = [];
-  let timerHandle = null;
+  let timerHandle;
+  let clockHandle;
   let channelUpdates = 0;
+  let logChannel;
+  let loadingHistory;
+  let showedStartup = false;
   let controlsConnected = false;
   let controlView = null;
   let controlEpoch = 0;
@@ -1918,37 +2010,120 @@ function renderHtml() {
   const thinkingLevels = ${JSON.stringify(THINKING_LEVELS)};
   const el = (id) => document.getElementById(id);
   const composer = el('input');
+  const log = el('log');
   composer.addEventListener('compositionstart', () => {
     composing = true;
+    updateCursor();
     closeSlash();
   });
   composer.addEventListener('compositionend', () => {
     composing = false;
+    updateCursor();
     renderSlash();
   });
 
+  function updateCursor() {
+    el('bitchxCursor').hidden = composing || !!composer.value;
+  }
+
+  function updateClock() {
+    const time = new Date().toTimeString().slice(0, 5);
+    el('bitchxClock').dateTime = time;
+    el('bitchxClock').textContent = '[' + time + ']';
+  }
+
   function applyTheme(theme) {
-    currentTheme = theme;
-    localStorage.setItem("pi_irc_theme", theme);
-    document.body.setAttribute("data-theme", theme);
+    const pinned = logPinned();
+    currentTheme = themes.includes(theme) ? theme : ${JSON.stringify(DEFAULT_THEME)};
+    localStorage.setItem('pi_irc_theme', currentTheme);
+    document.body.setAttribute('data-theme', currentTheme);
+    const bitchx = currentTheme === 'bitchx';
+    composer.placeholder = bitchx ? '' : 'Message channel, or type / for commands…';
+    clearInterval(clockHandle);
+    if (bitchx) {
+      clearInterval(timerHandle);
+      updateClock();
+      clockHandle = setInterval(updateClock, 1000);
+    }
     renderTabs();
-    const cur = channels.find(c => c.name === currentChannel);
-    if (cur) updateStatus(cur.name, cur.status, cur.busy, cur.turnStart);
+    appendStartupSplash();
+    if (pinned) log.scrollTop = log.scrollHeight;
   }
 
   function escapeHtml(s) {
     return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   }
 
+  function formatReadout(readout) {
+    return \`[M:\${readout.modelId}(+\${readout.level})] [P:\${readout.provider}]\`;
+  }
+
+  function renderBitchx(cur) {
+    const number = channels.indexOf(cur) + 1;
+    const target = '#' + currentChannel;
+    const top = el('bitchxTop');
+    el('bitchxTopChannel').textContent = target;
+    el('bitchxTopTopic').textContent = cur?.topic || 'Local Pi Agent Board';
+    top.title = top.textContent;
+    el('bitchxPrompt').textContent = '[' + target + '] >';
+    const identity = el('bitchxIdentity');
+    identity.textContent = \`[\${localNick}] [\${target}]\`;
+    identity.title = identity.textContent;
+
+    const windows = el('bitchxWindows');
+    let restoreFocus;
+    if (windows.children.length !== channels.length || channels.some((c, i) => windows.children[i].value !== c.name)) {
+      const focused = Array.from(windows.children).find(button => button === document.activeElement);
+      const buttons = channels.map(c => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.value = c.name;
+        button.title = '#' + c.name;
+        button.onclick = () => switchChannel(c.name);
+        return button;
+      });
+      windows.replaceChildren(...buttons);
+      if (focused) restoreFocus = buttons.find(button => button.value === focused.value) || buttons[number - 1];
+    }
+    channels.forEach((c, i) => {
+      const button = windows.children[i];
+      const label = \`[\${i + 1}\${controlsConnected && c.busy ? '*' : ''}:#\${c.name}]\`;
+      if (button.textContent !== label) button.textContent = label;
+      button.setAttribute('aria-current', String(c.name === currentChannel));
+    });
+    restoreFocus?.focus();
+
+    const activity = channels.flatMap((c, i) => c.busy ? [i + 1] : []);
+    const activeWorkers = channels.filter(c => c.type === 'rpc' && c.online).length;
+    const act = el('bitchxActivity');
+    act.textContent = \`[Act: \${controlsConnected ? activity.join(',') || 'none' : '—'}]\`;
+    act.title = act.textContent;
+    el('bitchxWindow').textContent = \`[W:\${number || '—'}/\${target}]\`;
+    el('bitchxWorkers').textContent = \`[Workers: \${controlsConnected ? activeWorkers + ' active' : '—'}]\`;
+    const readout = controlsConnected && cur?.readout;
+    const model = el('bitchxModel');
+    model.textContent = readout ? formatReadout(readout) : '[M:—]';
+    model.title = readout ? \`\${readout.provider}/\${readout.modelId} • Thinking: \${readout.level}\` : '';
+    el('bitchxState').textContent = \`[State: \${controlsConnected ? cur?.status || 'idle' : 'disconnected'}]\`;
+  }
+
   function renderTabs() {
-    const el = document.getElementById("tabs");
-    el.innerHTML = channels.map((c, idx) => {
+    const cur = channels.find(c => c.name === currentChannel);
+    composer.setAttribute('aria-label', 'Message #' + currentChannel);
+    if (currentTheme === 'bitchx') {
+      const pinned = logPinned();
+      renderBitchx(cur);
+      renderControls();
+      if (pinned) log.scrollTop = log.scrollHeight;
+      return;
+    }
+    el('tabs').innerHTML = channels.map((c, idx) => {
       const active = c.name === currentChannel ? "active" : "";
       const dotClass = c.busy ? "busy" : (c.online ? "online" : "");
-      const label = (currentTheme === "bitchx" || currentTheme === "irssi")
+      const label = currentTheme === "irssi"
         ? \`[\${idx + 1}:#\${c.name}\${c.busy ? "*" : ""}]\`
         : \`#\${c.name}\`;
-      const showDot = !["bitchx", "irssi", "erc", "mirc"].includes(currentTheme);
+      const showDot = !["irssi", "erc", "mirc"].includes(currentTheme);
       return \`<button class="tab \${active}" onclick="switchChannel('\${c.name}')">\${showDot ? \`<span class="dot \${dotClass}"></span>\` : ""}\${label}</button>\`;
     }).join("");
 
@@ -1956,25 +2131,15 @@ function renderHtml() {
     const gb = document.getElementById("gbHotlist");
     gb.innerHTML = channels.map((c, idx) => \`<span>[\${idx + 1}: #\${c.name}\${c.busy ? " (act)" : ""}]</span>\`).join(" ");
 
-    const cur = channels.find(c => c.name === currentChannel) || channels[0];
     if (cur) {
-      document.getElementById("topicBar").hidden = !cur.topic;
-      document.getElementById("topicText").textContent = cur.topic || "";
-      document.getElementById("mircTitle").textContent = \`mIRC32 - [#\${cur.name}]\`;
-      document.getElementById("macTitle").textContent = \`pi-local / #\${cur.name}\`;
-
-      if (currentTheme === "bitchx") {
-        const heading = \`══[ pi-irc-1.0 ]══[ #\${cur.name.toUpperCase()} ]══[ mode:\${cur.type} ]══\`;
-        const width = Math.max(52, heading.length);
-        document.getElementById("bitchxHeading").textContent = heading.padEnd(width, "═");
-        document.getElementById("bitchxTopic").textContent = cur.topic || "Ready";
-        document.getElementById("bitchxRule").textContent = "═".repeat(width);
-      }
+      el('topicBar').hidden = !cur.topic;
+      el('topicText').textContent = cur.topic || '';
+      el('mircTitle').textContent = \`mIRC32 - [#\${cur.name}]\`;
+      el('macTitle').textContent = \`pi-local / #\${cur.name}\`;
 
       // Nicklist Sidebar (Desktop mIRC / Textual / The Lounge / Quassel)
-      const nl = document.getElementById("nicklist");
       const agentNick = cur.type === "lobby" ? "@dispatcher" : \`@pi-\${cur.name}\`;
-      nl.innerHTML = \`
+      el('nicklist').innerHTML = \`
         <div class="nicklist-title">Users (2)</div>
         <div style="color:var(--agent);font-weight:bold;">\${agentNick}</div>
         <div style="color:var(--human);">+rob</div>
@@ -2019,8 +2184,7 @@ function renderHtml() {
     }
     const readout = hasSession && view && channel.readout;
     const indicator = el('sessionReadout');
-    indicator.textContent = readout
-      ? \`(\${readout.provider}) [\${readout.modelId}] • [\${readout.level}]\` : '';
+    indicator.textContent = readout ? formatReadout(readout) : '';
     indicator.hidden = !readout;
     const available = !!view && channel?.controls === true;
     el('clearQueue').hidden = channel?.type !== 'rpc';
@@ -2107,6 +2271,7 @@ function renderHtml() {
   function updateDraft() {
     draftRevision++;
     slashDismissed = undefined;
+    updateCursor();
     closeSlash();
     renderSlash();
   }
@@ -2255,11 +2420,6 @@ function renderHtml() {
       const timeStr = new Date().toTimeString().slice(0, 5);
       const state = status || "idle";
 
-      if (currentTheme === "bitchx") {
-        line.textContent = \`[\${timeStr}] [rob(+i)] [\${chIdx}:#\${ch}(+nt)] [state:\${state}]\${elapsed ? \` [turn:\${elapsed.trim()}]\` : ""}\`;
-        line.classList.add("visible");
-        return;
-      }
       if (currentTheme === "irssi") {
         line.textContent = \`[\${timeStr}] [rob(+i)] [\${chIdx}:#\${ch}] [\${state}\${elapsed}]\`;
         line.classList.add("visible");
@@ -2285,20 +2445,29 @@ function renderHtml() {
     }
   }
 
+  function logPinned() {
+    return log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
+  }
+
+  function appendStartupSplash() {
+    if (showedStartup || currentTheme !== 'bitchx' || !logChannel || loadingHistory) return;
+    showedStartup = true;
+    log.appendChild(el('bitchxSplash').content.cloneNode(true));
+  }
+
   function appendMsgDom(m) {
     if (m.channel !== currentChannel) return;
-    const log = document.getElementById("log");
     const div = document.createElement("div");
     const time = (m.ts || "").slice(11, 16);
     if (m.kind === "system") {
       div.className = "msg system";
       let prefix = "* ";
-      if (currentTheme === "bitchx") prefix = "-!- ";
+      if (currentTheme === "bitchx") prefix = '<span class="bitchx-system-marker">-!-</span> ';
       else if (currentTheme === "mirc") prefix = "*** ";
       else if (currentTheme === "irssi" || currentTheme === "glowingbear") prefix = "--> ";
       div.innerHTML = \`<span class="ts">\${time}</span>\${prefix}\${escapeHtml(m.text)}\`;
     } else {
-      const isHuman = m.author === "rob";
+      const isHuman = m.author === localNick;
       const cls = isHuman ? "human" : "agent";
       div.className = \`msg \${isHuman ? "chat-human" : "chat-agent"}\`;
       let nickDisplay = \`&lt;\${escapeHtml(m.author)}&gt;\`;
@@ -2318,19 +2487,28 @@ function renderHtml() {
       (div.querySelector(".chat-body") || div).appendChild(reference);
     }
     log.appendChild(div);
-    log.scrollTop = log.scrollHeight;
   }
 
   async function switchChannel(name) {
+    if (name === logChannel) return;
     if (currentChannel !== name) resetControls();
-    currentChannel = name;
-    localStorage.setItem("pi_irc_channel", name);
+    currentChannel = logChannel = name;
+    localStorage.setItem('pi_irc_channel', name);
+    const pending = [];
+    loadingHistory = pending;
+    log.replaceChildren();
     renderTabs();
-    const res = await fetch(\`/api/messages?channel=\${encodeURIComponent(name)}\`);
-    const msgs = await res.json();
-    if (name !== currentChannel) return;
-    const log = document.getElementById("log");
-    log.innerHTML = "";
+    let msgs = [];
+    let failed = false;
+    try {
+      const res = await fetch(\`/api/messages?channel=\${encodeURIComponent(name)}\`);
+      if (!res.ok) throw new Error('Unable to load history');
+      msgs = await res.json();
+    } catch {
+      failed = true;
+    }
+    if (loadingHistory !== pending) return;
+    loadingHistory = null;
     msgs.forEach((m, idx) => {
       if (idx === Math.max(0, msgs.length - 2) && msgs.length > 2) {
         const marker = document.createElement("div");
@@ -2340,6 +2518,20 @@ function renderHtml() {
       }
       appendMsgDom(m);
     });
+    appendStartupSplash();
+    // A message received during the fetch can already be part of its history snapshot.
+    const restored = new Set(msgs.map(m => m.id));
+    for (const msg of pending) {
+      if (!restored.has(msg.id)) appendMsgDom(msg);
+    }
+    if (failed) {
+      logChannel = undefined;
+      const notice = document.createElement('div');
+      notice.className = 'msg system';
+      notice.textContent = 'Could not load channel history. Select the channel to retry.';
+      log.appendChild(notice);
+    }
+    log.scrollTop = log.scrollHeight;
   }
 
   async function loadChannels() {
@@ -2347,10 +2539,6 @@ function renderHtml() {
     const res = await fetch("/api/channels");
     const list = await res.json();
     if (updates === channelUpdates) channels = list;
-    if (!channels.some(c => c.name === currentChannel)) {
-      currentChannel = "lobby";
-    }
-    renderTabs();
   }
 
   async function sendRaw(text) {
@@ -2358,7 +2546,7 @@ function renderHtml() {
     const res = await fetch("/api/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel: currentChannel, view: controlView, text, author: "rob" })
+      body: JSON.stringify({ channel: currentChannel, view: controlView, text, author: localNick })
     });
     const data = await res.json();
     if (data.setTheme) {
@@ -2385,6 +2573,7 @@ function renderHtml() {
     const request = { epoch };
     if (keepDraft) slashRequest = request;
     else composer.value = '';
+    updateCursor();
     slashDismissed = text;
     closeSlash();
     try {
@@ -2405,6 +2594,7 @@ function renderHtml() {
         }[data.error] || controlErrors[data.error] || controlFailures[alias] || 'Pi did not acknowledge the command. Check the worker before retrying.');
       } else {
         if (!composing && revision === draftRevision && composer.value === text) composer.value = '';
+        updateCursor();
         if (alias) showSettingResult(alias, data);
         else showControlResult(data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the command.');
       }
@@ -2416,16 +2606,27 @@ function renderHtml() {
   }
 
   const es = new EventSource("/api/events");
-  es.addEventListener("message", (e) => appendMsgDom(JSON.parse(e.data)));
+  es.addEventListener("message", (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.channel !== currentChannel) return;
+    if (loadingHistory) {
+      loadingHistory.push(msg);
+      return;
+    }
+    const pinned = logPinned();
+    appendMsgDom(msg);
+    if (pinned) log.scrollTop = log.scrollHeight;
+  });
   es.addEventListener("error", () => {
     controlsConnected = false;
-    renderControls();
+    renderTabs();
   });
   es.addEventListener("channels", (e) => {
     controlsConnected = true;
     channelUpdates++;
     channels = JSON.parse(e.data);
-    renderTabs();
+    if (logChannel && !channels.some(c => c.name === currentChannel)) void switchChannel('lobby');
+    else renderTabs();
   });
   es.addEventListener("status", (e) => {
     const s = JSON.parse(e.data);
@@ -2439,9 +2640,9 @@ function renderHtml() {
   });
 
   (async () => {
-    applyTheme(currentTheme);
+    applyTheme(localStorage.getItem('pi_irc_theme'));
     await loadChannels();
-    await switchChannel(currentChannel);
+    await switchChannel(channels.some(c => c.name === currentChannel) ? currentChannel : 'lobby');
   })();
 </script>
 </body>
