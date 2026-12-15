@@ -15,18 +15,25 @@ pi install ./packages/pi-mirc
 - In Pi, run `/mirc` to start or reuse the board and attach to a channel named after your current folder. Use `/mirc my-session` to pick a name. Each channel accepts one attached terminal.
 - Open the URL Pi shows, or `http://127.0.0.1:8787` on the host. `/mirc detach` disconnects your session but leaves the board running.
 - In Pi on the board's host, run `/mirc stop` to stop the whole board, even if you aren't attached. This stops its RPC workers and disconnects browsers and terminal attachments without quitting those terminals or deleting history. Run `/mirc` to start it again.
-- On the board, type `/new work [prompt]` in the composer to start a separate Pi RPC worker in the board's working directory. The worker needs a configured model and credentials to answer.
+- On the board, type `/open work [prompt]` in the composer to start a separate Pi RPC worker in the board's working directory. The worker needs a configured model and credentials to answer.
+- In a ready browser worker on Pi 1.9.x, type `/new` to start a fresh Pi conversation without changing the worker, channel, topic, or directory. Earlier chat stays under **Previous conversation**; Pi does not receive it as context. `/new` takes no channel name and does not switch an attached terminal.
 - `/stop` (or `/abort`) aborts a turn, `/kill` closes a channel without deleting logs, `/topic <text>` sets its topic, and `/theme <name>` switches skins. Use `/theme list` for the choices.
 
 Seeing a prompt in chat is not proof it reached Pi. If Pi can't verify the attachment, it skips the action and warns in the terminal. The browser gets a notice if reachable. Nothing retries automatically.
 
 ### Start a worker in another directory
 
-In the composer, type `/new work --cwd "/absolute/path with spaces" [prompt]`. Put `--cwd` immediately after the new channel name, and use an absolute path to an existing directory on the board's host, not on the device viewing the board. Use double quotes around paths with spaces; a path without spaces can be unquoted. The path is literal, with no shell expansion or escapes. The optional prompt is sent once the worker is ready.
+In the composer, type `/open work --cwd "/absolute/path with spaces" [prompt]`. Put `--cwd` immediately after the new channel name, and use an absolute path to an existing directory on the board's host, not on the device viewing the board. Use double quotes around paths with spaces; a path without spaces can be unquoted. The path is literal, with no shell expansion or escapes. The optional prompt is sent once the worker is ready.
 
-`--cwd` only works for new names. To retry an existing worker or reopen one after `/kill`, type `/new <channel>` without `--cwd` or a prompt. An explicitly chosen directory stays with that RPC session, including after a board restart or `/kill`. If the directory is moved, removed, or no longer accessible, restore access to the original path and retry, or create a new channel with a different name and directory.
+`--cwd` only works for new names. To retry an existing worker or reopen one after `/kill`, type `/open <channel>` without `--cwd` or a prompt. An explicitly chosen directory stays with that RPC session, including after a board restart or `/kill`. If the directory is moved, removed, or no longer accessible, restore access to the original path and retry, or create a new channel with a different name and directory.
 
 If Pi hasn't answered the startup check after 10 seconds, the board shows **still starting**. After 30 seconds without an answer, startup fails. Prompts dropped on failed startup are not replayed. Retry first, then resend any prompt you still want to run.
+
+### Start fresh or resume
+
+`/new` only works when the selected worker is ready, idle, and has no queued prompts or pending actions. It never aborts a turn or clears a queue. If the worker is offline or starting, run `/open <channel>` without a prompt and wait for readiness. If Pi declines the switch, the existing conversation stays selected. Your draft stays in the composer if another tab switches conversations or you select a different channel. Before sending a retained draft into a fresh conversation it wasn’t written for, edit it or confirm its destination.
+
+After a successful `/new`, `/open` resumes the new conversation even after `/kill` or a board restart, including before its first message. `/kill` closes the channel without deleting chat, Pi files, or the saved selection. If the board loses confirmation during a switch, it stops that worker rather than guessing or replaying anything. Wait for it to close, then use `/open <channel>` without a prompt to recover the last saved selection. This cannot undo side effects from Pi extensions.
 
 ### Board state and locking
 
@@ -54,7 +61,7 @@ This is off by default and ignored by Pi versions without `pi.getSettings()`. A 
 
 Type `/` at the start of the composer. Search ignores case and ranks exact matches, prefixes, then matches with letters in order. Use the arrow keys and Tab or Enter to insert a suggestion without sending. Clicking or tapping also inserts it. Esc dismisses the list, so the next Enter submits the text as typed. Exact `/help` posts the board command list to the current channel on the first Enter, without starting Pi.
 
-- Board commands appear first for `/`, work on every channel, and ignore case. Ready browser workers on verified Pi 1.2 or newer in the 1.x series can also offer registered extension commands, prompt templates, and `/skill:<name>` commands. These use the exact registered spelling. They are not forwarded to an attached terminal.
+- Board commands appear first for `/` and ignore case. Ready browser workers on verified Pi 1.2 or newer in the 1.x series can also offer registered extension commands, prompt templates, and `/skill:<name>` commands. These use the exact registered spelling. They are not forwarded to an attached terminal.
 - The board asks for the registry as soon as the worker is ready, but only offers or runs its commands after verifying the Pi version. A version check that times out or fails temporarily gets one retry without restarting the worker, provided the board can still verify that the launch files match. The board rechecks the exact name and kind before sending a listed command. New names appear on recheck or worker restart. Built-in and reserved commands (including `/mirc`), leading `!` or `!!` shell commands, and inline `!{…}` in worker slash input are not forwarded.
 - An extension command can run while Pi is busy, but not during a board model change or compaction. A prompt template or skill requires an idle worker and may start a model turn. The board never asks Pi to queue slash text or shows or answers extension dialogs.
 - Pi's registry check and prompt submission are separate calls. A resource can change after the check, including a skill file after its readability check. Pi can then treat stale slash text as ordinary input. Pi input hooks can also handle or rewrite template and skill invocations before expansion. The board does not retry or fall back to chat. If acknowledgement times out, check Pi before retrying.

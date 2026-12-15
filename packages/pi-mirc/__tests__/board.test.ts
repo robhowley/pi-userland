@@ -28,9 +28,10 @@ afterEach(async () => {
 });
 
 const fixture = fileURLToPath(new URL('./rpc-fixture.mjs', import.meta.url));
-const newChannelHint = '/new <channel> [--cwd "/absolute/path"] [prompt]';
+const newChannelHint = '/open <channel> [--cwd "/absolute/path"] [prompt]';
 const boardCommandHints = [
   newChannelHint,
+  '/new',
   '/theme',
   '/topic',
   '/session',
@@ -47,6 +48,7 @@ async function state(name: string) {
     online: boolean;
     controlView: string | null;
     sessionSettings: boolean;
+    generation?: string | null;
     slashNames: string[];
     readout: SessionReadout | null;
   }[];
@@ -57,7 +59,7 @@ const send = (channel: string, text: string, view?: string | null) =>
 
 function reopenWorker(channel: string, prompt = '') {
   return waitFor(async () => {
-    const result = (await send('lobby', `/new ${channel} ${prompt}`)) as { switchTo?: string };
+    const result = (await send('lobby', `/open ${channel} ${prompt}`)) as { switchTo?: string };
     return result.switchTo === channel;
   }, `${channel} can reopen`);
 }
@@ -280,9 +282,9 @@ test.each(['absolute XDG state home', 'relative XDG state home', 'unset XDG stat
     await expect(fs.stat(path.join(harness.cwd, '.pi-irc-board'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
-    await send('other-project', '/new plain');
+    await send('other-project', '/open plain');
     await waitFor(async () => (await state('plain'))?.online, 'plain worker');
-    await send('other-project', `/new explicit --cwd "${otherCwd}"`);
+    await send('other-project', `/open explicit --cwd "${otherCwd}"`);
     await waitFor(async () => (await state('explicit'))?.online, 'explicit worker');
     expect(await workerStarts(starts)).toEqual([
       {
@@ -422,7 +424,7 @@ test('SIGKILL does not release the store while an RPC child can still write its 
     TEST_RPC_CRASH_GATE: crashGate,
   });
   try {
-    await send('lobby', '/new work');
+    await send('lobby', '/open work');
     await waitFor(async () => (await state('work'))?.online, 'worker ready before board crash');
     board.child.kill('SIGKILL');
     await board.closed;
@@ -721,7 +723,7 @@ test('/mirc stop reaps a busy worker and Bonjour, ends streams and allows restar
   });
   expect(browser.status).toBe(200);
   const frames = browser.text();
-  await send('lobby', '/new work hold run');
+  await send('lobby', '/open work hold run');
   await waitFor(async () => (await state('work'))?.status === 'thinking...', 'worker busy');
   const workerPid = Number(await fs.readFile(pidFile, 'utf8'));
   const registrarPid = (await registrations())[0]!.pid!;
@@ -771,12 +773,12 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
   await fs.writeFile(gate, 'ready');
   await harness.startBoard({ PI_MIRC_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
   const { command, ui } = extension();
-  await send('lobby', '/new work initial worker prompt');
+  await send('lobby', '/open work initial worker prompt');
   try {
     await waitFor(
       async () =>
         JSON.stringify(await messages('work')).includes('fixture received: initial worker prompt'),
-      'worker replies to the /new prompt',
+      'worker replies to the /open prompt',
     );
     await command('#LoBBy');
     expect(ui.notify).toHaveBeenLastCalledWith(
@@ -1283,16 +1285,14 @@ test('prompts without a selected Pi stream get visible feedback, not chat or que
     attachmentId: string;
   };
   await send('desk', 'before stream selection');
-  expect(await send('lobby', '/new desk before stream via command')).toMatchObject({
-    switchTo: 'desk',
-  });
+  expect(await send('lobby', '/open desk before stream via command')).toMatchObject({ ok: false });
   await send('desk', '/stop');
   await harness.request('/api/detach', { channel, attachmentId });
   await send('desk', 'while detached');
   const log = (await messages('desk')) as { kind: string; text: string }[];
   expect(log.filter(({ kind }) => kind === 'chat')).toEqual([]);
   const system = log.filter(({ kind }) => kind === 'system').map(({ text }) => text);
-  expect(system.filter((text) => text.includes('Prompt not sent'))).toHaveLength(3);
+  expect(system.filter((text) => text.includes('Prompt not sent'))).toHaveLength(2);
   expect(system).toContainEqual(expect.stringContaining('Nothing to stop'));
 
   const next = extension();
@@ -1474,7 +1474,7 @@ test('a healthy foreign listener cannot receive test or /mirc mutations', async 
   foreign.listen(harness.port, '127.0.0.1');
   await once(foreign, 'listening');
   try {
-    await expect(send('lobby', '/new unsafe')).rejects.toThrow('foreign responder');
+    await expect(send('lobby', '/open unsafe')).rejects.toThrow('foreign responder');
     const { command, ui } = extension();
     await command('Desk');
     expect(ui.notify).toHaveBeenLastCalledWith(
@@ -1490,7 +1490,7 @@ test('a healthy foreign listener cannot receive test or /mirc mutations', async 
         'error',
       );
     }
-    await expect(send('lobby', '/new unsafe')).rejects.toThrow(
+    await expect(send('lobby', '/open unsafe')).rejects.toThrow(
       'verified test board connection closed',
     );
     expect(mutations).toEqual([]);
@@ -1549,14 +1549,14 @@ test.each([
         ? { PATH: harness.root }
         : { PI_MIRC_PI: exe, PI_MIRC_HOST_CLI: entry };
   await harness.startBoard({ ...launch, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
-  expect(await send('lobby', '/new work fixture-unsent-5ca6')).toMatchObject({ switchTo: 'work' });
+  expect(await send('lobby', '/open work fixture-unsent-5ca6')).toMatchObject({ switchTo: 'work' });
   await waitFor(async () => (await state('work'))?.status === 'startup failed', 'startup failure');
   expect(await state('work')).toMatchObject({ online: false });
   const failures = await startupFailures('work');
   expect(failures).toHaveLength(1);
   const { text } = failures[0]!;
   expect(text).toContain(reason);
-  expect(text).toContain('Use /new work without a prompt to check startup.');
+  expect(text).toContain('Use /open work without a prompt to check startup.');
   expect(text).toContain('1 queued prompt was not sent. Resend it explicitly');
   expect(text).toMatch(/session file absent at launch; stderr (?:present|absent)/);
   expect(text).toMatch(/failure \+\d+ms/);
@@ -1618,7 +1618,7 @@ test('startup retries do not resend old prompts and flush only the ready attempt
   };
 
   try {
-    await send('lobby', '/new work fixture-old-first-7ad2');
+    await send('lobby', '/open work fixture-old-first-7ad2');
     await send('work', 'fixture-old-second-33c5');
     expect((await reject(1)).text).toContain(
       '2 queued prompts were not sent. Resend them explicitly',
@@ -1632,14 +1632,14 @@ test('startup retries do not resend old prompts and flush only the ready attempt
       if (route === '/api/send') requests.push(body);
       return Response.json(await harness.request(route, body));
     });
-    await browser.run("sendRaw('/new work')");
+    await browser.run("sendRaw('/open work')");
     expect(browser.run('currentChannel')).toBe('work');
-    expect(requests).toEqual([expect.objectContaining({ channel: 'lobby', text: '/new work' })]);
+    expect(requests).toEqual([expect.objectContaining({ channel: 'lobby', text: '/open work' })]);
     expect((await reject(2)).text).not.toMatch(/queued|Resend/);
     expect((await commands()).map(({ type }) => type)).toEqual(['get_state', 'get_state']);
     await fs.rm(gate);
 
-    expect(await send('lobby', '/new fresh')).toMatchObject({ switchTo: 'fresh' });
+    expect(await send('lobby', '/open fresh')).toMatchObject({ switchTo: 'fresh' });
     await waitFor(async () => (await commands()).length === 3, 'fresh channel startup check');
     expect(await state('fresh')).toMatchObject({ online: false });
     const priorNotices = (await startupNotices('work')).length;
@@ -1699,8 +1699,8 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
     ['mismatch', 'stdout observed, but no matching get_state reply'],
   ] as const;
   try {
-    await send('lobby', '/new silent');
-    await send('lobby', '/new mismatch dropped on timeout');
+    await send('lobby', '/open silent');
+    await send('lobby', '/open mismatch dropped on timeout');
     const starting = await waitFor(async () => {
       const records = await workerStarts(starts);
       return records.length === 2 ? records : undefined;
@@ -1720,7 +1720,7 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
       expect(failures).toHaveLength(1);
       const { text } = failures[0]!;
       expect(text).toContain(`timed out after 30 seconds: ${output}`);
-      expect(text).toContain(`Use /new ${name} without a prompt to check startup.`);
+      expect(text).toContain(`Use /open ${name} without a prompt to check startup.`);
       expect(text).not.toMatch(
         /PI_MIRC_PI|PATH|fixture-session-contents|not-the-request|wrong-command/,
       );
@@ -1843,7 +1843,7 @@ test('/kill reaps a starting worker and its timers do not affect a ready replace
     TEST_RPC_GATE: path.join(harness.root, 'gate'),
   });
   try {
-    await send('lobby', '/new stubborn');
+    await send('lobby', '/open stubborn');
     const pid = Number(
       await waitFor(() => fs.readFile(pidFile, 'utf8').catch(() => undefined), 'worker PID'),
     );
@@ -1890,7 +1890,7 @@ test('a retired worker keeps its channel until close, even after exit and /kill'
     TEST_STUBBORN_PID: path.join(harness.root, 'worker.pid'),
   });
   try {
-    await send('lobby', '/new work');
+    await send('lobby', '/open work');
     await waitFor(async () => (await state('work'))?.status === 'startup failed', 'retired worker');
     const { pid } = (await workerStarts(starts))[0]!;
     await waitFor(() => !alive(pid), 'worker exited while inherited stdout is still open');
@@ -1901,7 +1901,7 @@ test('a retired worker keeps its channel until close, even after exit and /kill'
     expect(await chatEchoes('work', 'do not queue this prompt')).toEqual([]);
 
     await send('lobby', '/kill work');
-    expect(await send('lobby', '/new work and do not queue this either')).not.toHaveProperty(
+    expect(await send('lobby', '/open work and do not queue this either')).not.toHaveProperty(
       'switchTo',
     );
     const terminal = extension();
@@ -1945,16 +1945,18 @@ async function startControlWorker(version?: string, probes?: string[], usePath =
     mode: 0o755,
   });
   await fs.writeFile(gate, 'ready');
-  if (probes) await Promise.all([fs.writeFile(wire, ''), fs.writeFile(starts, '')]);
-  await harness.startBoard({
+  await Promise.all([fs.writeFile(wire, ''), fs.writeFile(starts, '')]);
+  const options = {
     PI_MIRC_PI: usePath ? undefined : exe,
     PATH: usePath ? '..:/usr/bin:/bin' : harness.env.PATH,
     TEST_RPC_GATE: gate,
     TEST_RPC_WIRE: wire,
     TEST_RPC_VERSION: version,
     TEST_RPC_PROBES: probes?.join(','),
-    TEST_RPC_STARTS: probes ? starts : undefined,
-  });
+    TEST_RPC_STARTS: starts,
+    TEST_FAIL_SELECTION_RENAME: path.join(harness.root, 'fail-rename'),
+  };
+  const board = await harness.startBoard(options);
   const start = async (name: string) => {
     await reopenWorker(name);
     await waitFor(async () => (await state(name))?.controlView, `${name} ready`);
@@ -1969,6 +1971,8 @@ async function startControlWorker(version?: string, probes?: string[], usePath =
   const workerStarts = () => records(starts);
   return {
     exe,
+    board,
+    options,
     start,
     trace,
     probeStarts,
@@ -1978,10 +1982,483 @@ async function startControlWorker(version?: string, probes?: string[], usePath =
       const starts = [...(await probeStarts()), ...(await workerStarts())];
       for (const { pid } of starts) await waitFor(() => !alive(pid), 'fixture exit');
     },
-    configureCommands: (config: object) => fs.writeFile(`${gate}.commands`, JSON.stringify(config)),
+    async configureCommands(config: object) {
+      const file = `${gate}.commands`;
+      await fs.writeFile(`${file}.tmp`, JSON.stringify(config));
+      await fs.rename(`${file}.tmp`, file);
+    },
     releaseReply: (marker = 'reply') => fs.writeFile(`${gate}.${marker}`, ''),
   };
 }
+
+async function submitFresh(view: string | null, generation?: string | null) {
+  return (
+    await harness.fetchBoard(`${harness.url}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({ channel: 'work', text: '/new', view, generation }),
+    })
+  ).json() as Promise<{ ok: boolean; generation?: string; error?: string }>;
+}
+
+test('native /new vetoes or commits on the exact idle worker; stale targets never receive work', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.configureCommands({ commands: [registered('Inspect')] });
+  await worker.start('work');
+  await waitForNames('work');
+  const old = (await state('work'))!;
+  const view = old.controlView;
+  const start = (await worker.workerStarts())[0];
+  expect(await send('lobby', '/new')).toMatchObject({ ok: false });
+  expect(await send('work', '/new other', view)).toMatchObject({ ok: false });
+  for (const config of [{ stateBusy: true }, { compacting: true }, { pending: 2 }]) {
+    await worker.configureCommands(config);
+    expect(await submitFresh(view)).toEqual({ ok: false, error: 'busy' });
+  }
+  await worker.configureCommands({ preState: { sessionId: null } });
+  expect(await submitFresh(view)).toMatchObject({ ok: false });
+  expect((await worker.commands()).some((c) => c.type === 'new_session')).toBe(false);
+  await worker.configureCommands({ newReply: { data: { cancelled: true } } });
+  expect(await submitFresh(view)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining('declined'),
+  });
+  expect(await state('work')).toEqual(old);
+  await worker.configureCommands({ commands: [registered('Inspect')], hold: true });
+  const slash = send('work', '/Inspect stale', view);
+  await waitFor(
+    async () => (await worker.commands()).filter((c) => c.type === 'get_commands').length === 2,
+    'registry lookup',
+  );
+  await worker.configureCommands({ holdNew: true });
+  const fresh = submitFresh(view);
+  await waitFor(
+    async () => (await worker.commands()).filter((c) => c.type === 'new_session').length === 2,
+    'switch dispatched',
+  );
+  for (const [ch, text] of [
+    ['work', 'old draft'],
+    ['work', '/stop'],
+    ['lobby', '/kill work'],
+    ['lobby', '/open work old draft'],
+    ['work', '/new'],
+  ] as const) {
+    expect(await send(ch, text, view)).toEqual({ ok: false, error: 'pending' });
+  }
+  expect(await control('work', 'clearQueue')).toEqual({ ok: false, error: 'pending' });
+  await worker.releaseReply('new');
+  const { ok, generation } = await fresh;
+  expect(ok).toBe(true);
+  await worker.releaseReply('commands-reply');
+  expect(await slash).toMatchObject({ ok: false });
+  expect(await state('work')).toMatchObject({
+    ...old,
+    controlView: expect.not.stringMatching(view!),
+    generation,
+    slashNames: [],
+  });
+  for (const [ch, text] of [
+    ['work', 'stale draft'],
+    ['work', '/abort'],
+    ['lobby', '/kill work'],
+    ['lobby', '/open work stale draft'],
+  ] as const) {
+    expect(await send(ch, text, view)).toEqual({ ok: false, error: 'disconnected' });
+  }
+  const commitDir = path.join(path.dirname(start.session), 'work.sessions');
+  const selection = JSON.parse(await fs.readFile(path.join(commitDir, 'active.json'), 'utf8'));
+  expect(selection).toEqual({
+    basename: expect.stringMatching(/\.jsonl$/),
+    generation,
+    cwd: start.cwd,
+  });
+  expect(await fs.readdir(commitDir)).toEqual(['active.json']);
+  expect(await worker.workerStarts()).toHaveLength(1);
+  expect(
+    (await worker.commands()).filter((c) => ['prompt', 'abort', 'clear_queue'].includes(c.type)),
+  ).toEqual([]);
+  expect(
+    await harness.request('/api/send', { channel: 'work', text: '/kill', generation }),
+  ).toMatchObject({ switchTo: 'lobby' });
+  await waitFor(() => !alive(start.pid), 'old worker closed');
+  const reopen = await harness.request('/api/send', {
+    channel: 'lobby',
+    text: '/open work hidden draft',
+  });
+  expect(reopen).toMatchObject({ ok: false, switchTo: 'work' });
+  await waitFor(async () => (await state('work'))?.online, 'blank restored');
+  expect((await worker.workerStarts()).at(-1)).toMatchObject({
+    cwd: start.cwd,
+    session: path.join(commitDir, selection.basename),
+  });
+  expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+  const session = (await state('work'))!;
+  await harness.request('/api/send', {
+    channel: 'work',
+    text: 'only the new prompt',
+    generation,
+    view: session.controlView,
+  });
+  expect(await messages('work')).toContainEqual(
+    expect.objectContaining({ generation, text: 'only the new prompt' }),
+  );
+});
+
+const switchMessage = {
+  type: 'message_end',
+  message: { role: 'assistant', content: [{ type: 'text', text: 'activity during switch' }] },
+};
+const veto = { data: { cancelled: true } };
+
+test('native veto releases held activity only after verifying the old conversation; success never relabels it', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
+  const first = await submitFresh((await state('work'))!.controlView);
+  expect(first.ok).toBe(true);
+  const old = (await state('work'))!;
+  await worker.configureCommands({
+    holdNew: true,
+    newReply: veto,
+    switchEvents: [{ type: 'agent_start' }, switchMessage, { type: 'agent_settled' }],
+  });
+  const switching = submitFresh(old.controlView, old.generation);
+  await waitFor(async () => (await worker.commands()).at(-1)?.type === 'new_session', 'dispatch');
+  await worker.configureCommands({ holdState: true });
+  await worker.releaseReply('new');
+  await waitFor(
+    async () => (await worker.commands()).at(-1)?.type === 'get_state',
+    'post-veto verification',
+  );
+  const activity = () => chatEchoes('work', 'activity during switch', 'pi-work');
+  expect(await activity()).toEqual([]);
+  expect(await state('work')).toEqual(old);
+  await worker.releaseReply('state-reply');
+  expect(await switching).toMatchObject({ ok: false, error: expect.stringContaining('declined') });
+  expect(await activity()).toEqual([
+    expect.objectContaining({ generation: first.generation, author: 'pi-work' }),
+  ]);
+  expect(await state('work')).toMatchObject({
+    controlView: old.controlView,
+    generation: first.generation,
+    status: 'idle',
+  });
+  await worker.configureCommands({ switchEvents: [switchMessage], freshHeader: {} });
+  const fresh = await submitFresh(old.controlView, old.generation);
+  expect(fresh.ok).toBe(true);
+  expect(await activity()).toEqual([expect.objectContaining({ generation: first.generation })]);
+  expect((await state('work'))?.generation).toBe(fresh.generation);
+});
+
+test('native switch applies activity following the verification reply in the same write to the committed conversation', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
+  const old = (await state('work'))!;
+  const record = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.sessions', 'active.json');
+  await worker.configureCommands({
+    holdNew: true,
+    switchEvents: [switchMessage],
+    afterState: {},
+    eventsAfterState: [
+      { type: 'agent_start' },
+      {
+        type: 'message_end',
+        message: { role: 'assistant', content: [{ type: 'text', text: 'already active' }] },
+      },
+    ],
+  });
+  const switching = submitFresh(old.controlView);
+  await waitFor(async () => (await worker.commands()).at(-1)?.type === 'new_session', 'dispatch');
+  expect(await send('work', 'premature prompt', old.controlView)).toEqual({
+    ok: false,
+    error: 'pending',
+  });
+  await expect(fs.stat(record)).rejects.toMatchObject({ code: 'ENOENT' });
+  await worker.releaseReply('new');
+  const fresh = await switching;
+  expect(fresh.ok).toBe(true);
+  expect(JSON.parse(await fs.readFile(record, 'utf8')).generation).toBe(fresh.generation);
+  const current = (await state('work'))!;
+  expect(current).toMatchObject({
+    generation: fresh.generation,
+    busy: true,
+    status: 'thinking...',
+  });
+  expect(await chatEchoes('work', 'already active', 'pi-work')).toEqual([
+    expect.objectContaining({ generation: fresh.generation }),
+  ]);
+  expect(await chatEchoes('work', 'activity during switch', 'pi-work')).toEqual([]);
+  expect(await submitFresh(current.controlView, fresh.generation)).toEqual({
+    ok: false,
+    error: 'busy',
+  });
+  expect((await worker.commands()).filter((c) => c.type === 'new_session')).toHaveLength(1);
+  expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+});
+
+test.each([{ sessionId: 'another-id' }, { sessionFile: '/different.jsonl' }])(
+  'native preflight identity mismatch (%j) retires the worker without dispatch',
+  async (preState) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    await worker.start('work');
+    await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
+    const first = await submitFresh((await state('work'))!.controlView);
+    expect(first.ok).toBe(true);
+    const old = (await state('work'))!;
+    const original = (await worker.workerStarts())[0];
+    const dir = path.join(path.dirname(original.session), 'work.sessions');
+    const record = path.join(dir, 'active.json');
+    const committed = await fs.readFile(record, 'utf8');
+    await worker.configureCommands({ preState });
+    expect(await submitFresh(old.controlView, old.generation)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('/open work'),
+    });
+    expect(await state('work')).toMatchObject({ online: false, generation: first.generation });
+    await waitFor(() => !alive(original.pid), 'divergent worker reaped');
+    expect(await fs.readFile(record, 'utf8')).toBe(committed);
+    expect((await worker.commands()).filter((c) => c.type === 'new_session')).toHaveLength(1);
+    await worker.start('work');
+    expect((await worker.workerStarts()).at(-1).session).toBe(
+      path.join(dir, JSON.parse(committed).basename),
+    );
+    expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+  },
+);
+
+test.each([
+  ['failed RPC', { rejectNew: true }],
+  ['malformed veto', { newReply: { data: { cancelled: true, other: 1 } } }],
+  ['contradictory veto', { newReply: { error: 'bad', data: { cancelled: true } } }],
+  [
+    'veto with different path',
+    {
+      newReply: veto,
+      afterState: { sessionFile: '/elsewhere.jsonl' },
+      switchEvents: [switchMessage],
+    },
+  ],
+  [
+    'veto with different id',
+    { newReply: veto, afterState: { sessionId: 'other' }, switchEvents: [switchMessage] },
+  ],
+  ['partial event at post-state reply', { partialAfterReply: true, afterState: {} }],
+  ['too many switch events', { switchEvents: Array(129).fill(switchMessage) }],
+  [
+    'oversized switch event',
+    { switchEvents: [{ type: 'message_update', delta: 'a'.repeat(256 * 1024) }] },
+  ],
+  ['wrong existing header id', { freshHeader: { id: 'unrelated-session' } }],
+  ['wrong existing header cwd', { freshHeader: { cwd: '/' } }],
+  ['outside path', { afterState: { sessionFile: '/outside.jsonl' } }],
+  ['empty id', { afterState: { sessionId: ' ' } }],
+  ['post-state not idle', { afterState: { isCompacting: true } }],
+  ['rename failure', { afterState: {}, eventsAfterState: [switchMessage] }],
+  ['timeout', { holdNew: true }],
+] as const)(
+  'after dispatch, %s retires the worker and preserves the committed selection',
+  async (fault, config) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    await worker.start('work');
+    await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
+    const first = await submitFresh((await state('work'))!.controlView);
+    expect(first.ok).toBe(true);
+    const record = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.sessions', 'active.json');
+    const committed = await fs.readFile(record, 'utf8');
+    const beforeFault = (await worker.commands()).length;
+    if (fault === 'rename failure') await fs.writeFile(path.join(harness.root, 'fail-rename'), '');
+    await worker.configureCommands(config);
+    const result = await submitFresh((await state('work'))!.controlView, first.generation);
+    const exchange = (await worker.commands()).slice(beforeFault);
+    expect(exchange.filter((c) => c.type === 'new_session')).toHaveLength(1);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('/open work') });
+    expect(await state('work')).toMatchObject({ online: false, generation: first.generation });
+    expect(await fs.readFile(record, 'utf8')).toBe(committed);
+    expect(await chatEchoes('work', 'activity during switch', 'pi-work')).toEqual([]);
+    await worker.configureCommands({});
+    await worker.start('work');
+    expect((await worker.workerStarts()).at(-1).session).toBe(
+      path.join(path.dirname(record), JSON.parse(committed).basename),
+    );
+    expect((await worker.commands()).filter((c) => c.type === 'new_session')).toHaveLength(2);
+    expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+  },
+  12000,
+);
+
+test('preflight timeout leaves the exact worker usable, but an unconfirmed abort forbids native switching', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
+  const old = (await state('work'))!;
+  await worker.configureCommands({ holdState: true });
+  expect(await submitFresh(old.controlView)).toEqual({ ok: false, error: 'timeout' });
+  expect(await state('work')).toEqual(old);
+  await worker.releaseReply('state-reply');
+  await worker.configureCommands({ holdAbort: true });
+  await send('work', '/stop');
+  expect(await submitFresh(old.controlView)).toEqual({ ok: false, error: 'busy' });
+  await waitFor(
+    async () => JSON.stringify(await messages('work')).includes('did not confirm the abort'),
+    'abort timeout',
+    5500,
+  );
+  await worker.releaseReply('abort');
+  expect(await submitFresh(old.controlView)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining('unconfirmed'),
+  });
+  expect((await worker.commands()).filter((c) => c.type === 'new_session')).toEqual([]);
+}, 12000);
+
+test.each([
+  'record',
+  'directory symlink',
+  'leaf symlink',
+  'non-file',
+  'startup mismatch',
+  'legacy version',
+])('native selection fails closed: %s', async (fault) => {
+  harness = await setup();
+  const worker = await startControlWorker(fault === 'legacy version' ? '1.8.0' : '1.9.0');
+  const dir = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.sessions');
+  if (fault === 'directory symlink') await fs.symlink(harness.cwd, dir);
+  else await fs.mkdir(dir);
+  if (fault === 'record') await fs.writeFile(path.join(dir, 'active.json'), '{');
+  if (['leaf symlink', 'non-file'].includes(fault)) {
+    await fs.writeFile(
+      path.join(dir, 'active.json'),
+      JSON.stringify({
+        cwd: harness.cwd,
+        basename: 'chosen.jsonl',
+        generation: '00000000-0000-0000-0000-000000000001',
+      }),
+    );
+    if (fault === 'leaf symlink')
+      await fs.symlink(path.join(harness.root, 'absent'), path.join(dir, 'chosen.jsonl'));
+    else await fs.mkdir(path.join(dir, 'chosen.jsonl'));
+  }
+  if (fault === 'startup mismatch') {
+    await worker.configureCommands({ startupState: { sessionFile: '/wrong.jsonl' } });
+    await send('lobby', '/open work queued');
+    await waitFor(
+      async () => (await state('work'))?.status === 'startup failed',
+      'invalid readiness',
+    );
+    expect((await worker.commands()).some((c) => c.type === 'prompt')).toBe(false);
+  } else if (fault === 'legacy version') {
+    await worker.start('work');
+    await waitFor(async () => (await state('work'))?.sessionSettings, 'old settings supported');
+    expect(await submitFresh((await state('work'))!.controlView)).toEqual({
+      ok: false,
+      error: 'unsupported',
+    });
+  } else {
+    expect(await send('lobby', '/open work')).toMatchObject({ ok: false });
+    expect(await workerStarts(path.join(harness.root, 'starts'))).toEqual([]);
+  }
+});
+
+test('startup, a prompt awaiting acknowledgement, a busy turn and a pending control cannot be switched', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await fs.unlink(worker.options.TEST_RPC_GATE);
+  await worker.configureCommands({ holdPrompt: true, holdControls: true });
+  await send('lobby', '/open work hold run');
+  expect(await submitFresh(null)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining('/open work'),
+  });
+  expect((await state('work'))?.online).toBe(false);
+  await fs.writeFile(worker.options.TEST_RPC_GATE, 'ready');
+  await waitFor(
+    async () => (await worker.commands()).some((c) => c.message === 'hold run'),
+    'startup queue sent',
+  );
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
+  const view = (await state('work'))!.controlView;
+  expect(await submitFresh(view)).toEqual({ ok: false, error: 'busy' });
+  await worker.releaseReply('prompt');
+  await waitFor(async () => (await state('work'))?.status === 'thinking...', 'busy');
+  await send('work', 'queued steer', view);
+  await waitFor(async () => (await control('work', 'status')).ok, 'queue status');
+  expect(await submitFresh(view)).toEqual({ ok: false, error: 'busy' });
+  expect(await control('work', 'status')).toMatchObject({ busy: true, pending: 1 });
+  await send('work', '/stop');
+  await control('work', 'clearQueue');
+  const compact = control('work', 'compact');
+  await waitFor(
+    async () => (await worker.commands()).some((c) => c.type === 'compact'),
+    'compact dispatched',
+  );
+  expect(await submitFresh(view)).toEqual({ ok: false, error: 'pending' });
+  await worker.releaseReply('compact');
+  expect(await compact).toMatchObject({ ok: true });
+  expect((await worker.commands()).filter((c) => c.type === 'new_session')).toEqual([]);
+});
+
+test.each(['stop before reply', 'crash after rename'])(
+  '%s restarts at exactly the last commit without replay',
+  async (phase) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    await worker.start('work');
+    await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
+    const original = (await worker.workerStarts())[0];
+    if (phase === 'stop before reply') await worker.configureCommands({ holdNew: true });
+    else await fs.writeFile(worker.options.TEST_FAIL_SELECTION_RENAME, 'crash-after');
+    const pending = submitFresh((await state('work'))!.controlView).catch(() => undefined);
+    await waitFor(
+      async () => (await worker.commands()).some((c) => c.type === 'new_session'),
+      'native dispatch',
+    );
+    if (phase === 'stop before reply') worker.board.child.kill('SIGTERM');
+    await worker.board.closed;
+    expect((await pending)?.ok).not.toBe(true);
+    await waitFor(() => !alive(original.pid), 'old worker reaped');
+    await harness.startBoard(worker.options);
+    const offline = await state('work');
+    expect(offline?.online).toBe(false);
+    expect(await submitFresh(null)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('/open work'),
+    });
+    if (phase === 'crash after rename') {
+      expect(await send('work', 'stale offline prompt')).toEqual({
+        ok: false,
+        error: 'disconnected',
+      });
+      expect(await worker.workerStarts()).toHaveLength(1);
+    }
+    // An old view must not block an explicit reopen without a prompt.
+    expect(await send('lobby', '/open work', 'stale-view')).toMatchObject({
+      switchTo: 'work',
+      ok: true,
+    });
+    await waitFor(async () => (await state('work'))?.online, 'selection reopened');
+    const record = path.join(path.dirname(original.session), 'work.sessions', 'active.json');
+    if (phase === 'stop before reply') {
+      await expect(fs.stat(record)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await worker.workerStarts()).at(-1).session).toBe(original.session);
+    } else {
+      const active = JSON.parse(await fs.readFile(record, 'utf8'));
+      expect(offline?.generation).toBe(active.generation);
+      expect((await worker.workerStarts()).at(-1).session).toBe(
+        path.join(path.dirname(record), active.basename),
+      );
+    }
+    expect((await worker.commands()).filter((c) => c.type === 'new_session')).toHaveLength(1);
+    expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+  },
+);
 
 const toolStarts = [
   { toolName: 'read', args: { path: '/private/fake-notes.txt' }, status: 'running read' },
@@ -2024,10 +2501,10 @@ test.each(toolStarts)(
   },
 );
 
-async function chatEchoes(channel: string, text: string) {
+async function chatEchoes(channel: string, text: string, author = 'rob') {
   const log = (await messages(channel)) as { kind: string; author: string; text: string }[];
   return log.filter(
-    (entry) => entry.kind === 'chat' && entry.author === 'rob' && entry.text === text,
+    (entry) => entry.kind === 'chat' && entry.author === author && entry.text === text,
   );
 }
 
@@ -2607,7 +3084,7 @@ test('slash send invokes only the exact worker name, preserves args and never qu
     expect(await send('work', '/THEME\tmirc')).toEqual({ ok: true, setTheme: 'mirc' });
     expect(await send('work', '/ToPiC   worker topic')).toEqual({ ok: true });
     expect(await state('work')).toMatchObject({ topic: 'worker topic' });
-    expect(await send('work', '/NEW work')).toEqual({ ok: true, switchTo: 'work' });
+    expect(await send('work', '/OPEN work')).toEqual({ ok: true, switchTo: 'work' });
     await send('work', '/ABort');
     await waitFor(async () => (await state('work'))?.status === 'idle', 'board abort');
     for (const [action, type] of [
@@ -3060,7 +3537,7 @@ test('worker controls route prompt modes, project counts, and never echo raw mod
     }
     for (const text of ['/private-command', '!shell', 'inline !{command}']) {
       expect(await control('work', 'followUp', { text })).toEqual({ ok: false, error: 'invalid' });
-      await send('lobby', `/new unsafe ${text}`);
+      await send('lobby', `/open unsafe ${text}`);
     }
     expect(await state('unsafe')).toBeUndefined();
     expect(JSON.stringify(await messages('work'))).not.toMatch(
@@ -3511,6 +3988,7 @@ test('typed /help submits on the first Enter and posts multiline help without st
   expect(help.text.split('\n').map((line) => line.trimStart().split('  ', 2))).toEqual([
     ['Board commands:'],
     [newChannelHint, expect.stringContaining('host directory')],
+    ['/new', expect.stringContaining('fresh Pi conversation')],
     ['/theme <name>', expect.stringContaining('skins')],
     ['/topic <text>', expect.stringContaining('channel topic')],
     ['/session', expect.stringContaining('Show or hide controls')],
@@ -3526,7 +4004,7 @@ test('typed /help submits on the first Enter and posts multiline help without st
   browser.event('message', help);
   const rendered = browser.node('log').children.at(-1)?.innerHTML;
   expect(rendered).toContain(
-    '<span class="bitchx-system-marker">-!-</span> Board commands:\n  /new &lt;channel&gt;',
+    '<span class="bitchx-system-marker">-!-</span> Board commands:\n  /open &lt;channel&gt;',
   );
   expect(rendered).toContain(
     '\nCommands for supported sessions:\n  /model &lt;provider/model-id&gt;',
@@ -3539,7 +4017,7 @@ test('typed /help submits on the first Enter and posts multiline help without st
 
 test.each([
   {
-    topic: `Commands: ${newChannelHint} | /theme <name> | /topic <text> | /session | /stop | /abort | /kill [channel] | /help`,
+    topic: `Commands: /new <channel> [--cwd "/absolute/path"] [prompt] | /theme <name> | /topic <text> | /session | /stop | /abort | /kill [channel] | /help`,
     shown: false,
   },
   { topic: 'Welcome to <lobby> & friends', shown: true },
@@ -3620,7 +4098,7 @@ test('typed /session toggles the selected session panel without starting Pi', as
   expect(await workerStarts(starts)).toEqual([]);
 });
 
-test('the browser /new command queues its prompt and keeps a literal cwd across retry, restart, and /kill', async () => {
+test('the browser /open command queues its prompt and keeps a literal cwd across retry, restart, and /kill', async () => {
   harness = await setup();
   const cwd = path.join(harness.root, ' work  <tag> & notes ');
   const gate = path.join(harness.root, 'gate');
@@ -3656,7 +4134,7 @@ test('the browser /new command queues its prompt and keeps a literal cwd across 
       });
     });
     const prompt = 'review  the work tree';
-    const text = `/NEW #Work--Trees --cwd "${cwd}" ${prompt}`;
+    const text = `/OPEN #Work--Trees --cwd "${cwd}" ${prompt}`;
     browser.node('input').value = text;
     await browser.run('handleSubmit(event)', { event: { preventDefault() {} } });
     expect(requests).toEqual([['/api/send', expect.objectContaining({ channel: 'lobby', text })]]);
@@ -3672,7 +4150,7 @@ test('the browser /new command queues its prompt and keeps a literal cwd across 
     await fs.writeFile(gate, 'ready');
     await repliesTo('work-trees', prompt);
 
-    const replacement = `/new work--trees --cwd "${harness.cwd}"`;
+    const replacement = `/open work--trees --cwd "${harness.cwd}"`;
     expect(await send('work-trees', replacement)).not.toHaveProperty('switchTo');
     expect(await messages('work-trees')).toContainEqual(
       expect.objectContaining({ kind: 'system', text: expect.stringContaining('already in use') }),
@@ -3693,14 +4171,14 @@ test('the browser /new command queues its prompt and keeps a literal cwd across 
     await ready('work-trees');
 
     const legacyPrompt = '--CWD discuss --cwd later';
-    await send('lobby', `/new default-cwd ${legacyPrompt}`);
+    await send('lobby', `/open default-cwd ${legacyPrompt}`);
     await repliesTo('default-cwd', legacyPrompt);
     expect((await workerStarts(starts)).at(-1)?.cwd).toBe(await fs.realpath(harness.cwd));
 
     board.child.kill('SIGTERM');
     await board.closed;
     board = await harness.startBoard(launch);
-    await send('lobby', '/new work-trees');
+    await send('lobby', '/open work-trees');
     await ready('work-trees');
     await send('work-trees', '/kill');
     await reopenWorker('work-trees');
@@ -3724,7 +4202,7 @@ test('the browser /new command queues its prompt and keeps a literal cwd across 
     const failures = await startupFailures('work-trees');
     expect(failures).toHaveLength(2); // Startup rejection plus one missing-directory failure.
     expect(failures.at(-1)!.text).toContain(
-      'Restore access to that directory and retry with /new work-trees',
+      'Restore access to that directory and retry with /open work-trees',
     );
     expect(JSON.stringify(await messages('work-trees'))).not.toContain('unsent prompt');
     expect(JSON.stringify(await state('work-trees'))).not.toContain('unsent prompt');
@@ -3735,7 +4213,7 @@ test('the browser /new command queues its prompt and keeps a literal cwd across 
   }
 });
 
-test('/new --cwd rejects invalid paths, conflicts, and transport before saving or launching', async () => {
+test('/open --cwd rejects invalid paths, conflicts, and transport before saving or launching', async () => {
   harness = await setup();
   const file = path.join(harness.root, 'file');
   const missing = path.join(harness.root, '<missing>');
@@ -3765,7 +4243,7 @@ test('/new --cwd rejects invalid paths, conflicts, and transport before saving o
   ] as const) {
     const response = await post(
       '/api/send',
-      { text: `/new guarded --cwd "${harness.cwd}"` },
+      { text: `/open guarded --cwd "${harness.cwd}"` },
       headers,
     );
     expect(response.status).toBe(status);
@@ -3803,14 +4281,14 @@ test('/new --cwd rejects invalid paths, conflicts, and transport before saving o
     ),
   ] as const;
   for (const [args, error] of cases) {
-    expect(await send('lobby', `/new ${args}`)).not.toHaveProperty('switchTo');
+    expect(await send('lobby', `/open ${args}`)).not.toHaveProperty('switchTo');
     expect(((await messages('lobby')) as unknown[]).at(-1)).toMatchObject({
       kind: 'system',
       text: expect.stringContaining(error),
     });
   }
-  await send('lobby', '/new constructor');
-  await send('lobby', '/new __proto__');
+  await send('lobby', '/open constructor');
+  await send('lobby', '/open __proto__');
   expect(await harness.request('/api/channels')).toMatchObject([{ name: 'lobby' }]);
   await expect(fs.stat(metaFile)).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await fs.readFile(saved, 'utf8')).toBe('session');
@@ -3831,7 +4309,9 @@ test('/new --cwd rejects invalid paths, conflicts, and transport before saving o
 
   const cwd = path.join(harness.root, 'unquoted');
   await fs.mkdir(cwd);
-  expect(await send('lobby', `/new unquoted --cwd ${cwd}`)).toMatchObject({ switchTo: 'unquoted' });
+  expect(await send('lobby', `/open unquoted --cwd ${cwd}`)).toMatchObject({
+    switchTo: 'unquoted',
+  });
   await waitFor(async () => (await state('unquoted'))?.online, 'unquoted cwd worker ready');
   expect(await workerStarts(starts)).toMatchObject([{ cwd: await fs.realpath(cwd) }]);
 });
@@ -4096,6 +4576,210 @@ test('the browser composer uses only ordinary Send when idle or busy', async () 
   ]);
 });
 
+test('same-channel generation change requires confirmation or an edit before sending an old draft', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const work = { name: 'work', type: 'rpc', generation: 'old', controlView: 'old-view' };
+  const posts: unknown[] = [];
+  const { run, event, node } = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json([work]);
+    if (route !== '/api/send') return Response.json([]);
+    posts.push(JSON.parse(String(init?.body)));
+    return Response.json({ ok: true });
+  }, 'work');
+  const input = node('input');
+  const type = (text: string) => {
+    input.value = text;
+    run('updateDraft()');
+  };
+  const confirm = vi.fn(() => false);
+  const enter = async () => {
+    const key = { key: 'Enter', preventDefault: vi.fn() };
+    run('slashKey(key)', { key });
+    expect(key.preventDefault).not.toHaveBeenCalled();
+    await run('handleSubmit(key)', { key, confirm });
+  };
+  event('channels', [work]);
+  type('old draft');
+  event('channels', [{ ...work, generation: 'next', controlView: 'next-view' }]);
+  await enter();
+  expect(posts).toEqual([]);
+  expect(input.value).toBe('old draft');
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('new conversation'));
+  confirm.mockReturnValueOnce(true);
+  await enter();
+  expect(posts).toEqual([
+    expect.objectContaining({ text: 'old draft', view: 'next-view', generation: 'next' }),
+  ]);
+  expect(input.value).toBe('');
+  type('another draft');
+  event('channels', [{ ...work, generation: 'newer', controlView: 'newer-view' }]);
+  type('edited for this conversation');
+  await enter();
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(posts.at(-1)).toMatchObject({
+    text: 'edited for this conversation',
+    view: 'newer-view',
+    generation: 'newer',
+  });
+});
+
+test('browser confirms a retained draft on navigation to another fresh native conversation, not an attachment or an explicit destination', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const channels = [
+    { name: 'first', type: 'rpc', controlView: 'a' },
+    { name: 'second', type: 'rpc', controlView: 'b', generation: 'fresh' },
+    { name: 'desk', type: 'attached', controlView: 'c' },
+  ];
+  const posts: unknown[] = [];
+  const { run, node, event } = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json(channels);
+    if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+    return Response.json(route === '/api/send' ? { ok: true } : []);
+  }, 'first');
+  event('channels', channels);
+  const input = node('input');
+  const type = (text: string) => {
+    input.value = text;
+    run('updateDraft()');
+  };
+  const confirm = vi.fn(() => false);
+  const submit = () => run('handleSubmit(e)', { e: { preventDefault() {} }, confirm });
+  type('draft for first');
+  await run("switchChannel('second')");
+  await submit();
+  expect(posts).toEqual([]);
+  expect(input.value).toBe('draft for first');
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('#second'));
+  confirm.mockReturnValueOnce(true);
+  await submit();
+  expect(input.value).toBe('');
+  type('ordinary draft');
+  await run("switchChannel('desk')");
+  await submit();
+  type('/open second intentional prompt');
+  await submit();
+  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(posts).toEqual([
+    expect.objectContaining({
+      text: 'draft for first',
+      channel: 'second',
+      generation: 'fresh',
+      view: 'b',
+    }),
+    expect.objectContaining({ text: 'ordinary draft', channel: 'desk', view: 'c' }),
+    expect.objectContaining({
+      text: '/open second intentional prompt',
+      channel: 'desk',
+      generation: 'fresh',
+      view: 'b',
+    }),
+  ]);
+});
+
+test.each([false, true])(
+  'browser acknowledges /kill after its channels event without losing an edited draft (edited: %s)',
+  async (edit) => {
+    harness = await setup();
+    await harness.startBoard();
+    const lobby = { name: 'lobby', type: 'lobby' };
+    const work = { name: 'work', type: 'rpc', controlView: 'old' };
+    let reply!: (res: Response) => void;
+    const { node, run, event } = await loadBrowser(async (route) => {
+      if (route === '/api/channels') return Response.json([lobby, work]);
+      if (route === '/api/send')
+        return new Promise((resolve) => {
+          reply = resolve;
+        });
+      return Response.json([]);
+    }, 'work');
+    const input = node('input');
+    event('channels', [lobby, work]);
+    input.value = '/kill';
+    run('updateDraft()');
+    const killing = run('handleSubmit(e)', { e: { preventDefault() {} } });
+    event('channels', [lobby]);
+    expect(run('currentChannel')).toBe('lobby');
+    if (edit) {
+      // Even identical text typed again in the lobby is a new draft.
+      input.value = '/kill';
+      run('updateDraft()');
+    }
+    reply(Response.json({ ok: true, switchTo: 'lobby' }));
+    await killing;
+    expect(input.value).toBe(edit ? '/kill' : '');
+    expect(node('controlResult').textContent).toBe('');
+  },
+);
+
+test('same-channel generation replaces an in-flight history fetch and separates old rows even before the first new message', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const lobby = { name: 'lobby', type: 'lobby' };
+  const old = { name: 'work', type: 'rpc', generation: null, controlView: 'old' };
+  const fresh = { ...old, generation: 'fresh', controlView: 'next' };
+  const history: ((rows: object[]) => void)[] = [];
+  const posts: Record<string, unknown>[] = [];
+  let finish!: (data: object) => void;
+  const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json([lobby, old]);
+    if (init?.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)));
+      return new Promise((resolve) => {
+        finish = (data) => resolve(Response.json(data));
+      });
+    }
+    if (route.endsWith('=work'))
+      return new Promise((resolve) => history.push((rows) => resolve(Response.json(rows))));
+    return Response.json([]);
+  });
+  const opening = browser.run("switchChannel('work')");
+  const input = browser.node('input');
+  input.value = '/new';
+  const key = { key: 'Enter', preventDefault: vi.fn() };
+  browser.run('slashKey(key)', { key });
+  expect(key.preventDefault).not.toHaveBeenCalled();
+  const submit = () => browser.run('handleSubmit(event)', { event: { preventDefault() {} } });
+  const switching = submit();
+  browser.event('channels', [lobby, fresh]);
+  const oldRow = { id: 'before', channel: 'work', kind: 'chat', author: 'rob', text: 'old marker' };
+  const newRow = { ...oldRow, id: 'after', text: 'new marker', generation: 'fresh' };
+  history[1]!([oldRow]);
+  await waitFor(
+    () =>
+      browser
+        .node('log')
+        .children.some((el) => el.children[0]?.textContent === 'Previous conversation'),
+    'blank boundary',
+  );
+  history[0]!([{ ...oldRow, text: 'stale snapshot' }]);
+  await opening;
+  browser.event('message', newRow);
+  browser.event('message', newRow);
+  const log = browser.node('log');
+  expect(log.children.filter((el) => el.innerHTML?.includes('old marker'))).toEqual([]);
+  expect(log.children[0]?.children[1]?.innerHTML).toContain('old marker');
+  expect(log.children.filter((el) => el.innerHTML?.includes('new marker'))).toHaveLength(1);
+  await browser.run("switchChannel('lobby')");
+  input.value = 'other draft';
+  finish({ ok: true, generation: 'fresh' });
+  await switching;
+  expect(input.value).toBe('other draft');
+  expect(browser.run('currentChannel')).toBe('lobby');
+  const returning = browser.run("switchChannel('work')");
+  browser.event('message', newRow);
+  history[2]!([oldRow, newRow]);
+  await returning;
+  expect(log.children.filter((el) => el.innerHTML?.includes('new marker'))).toHaveLength(1);
+  input.value = 'rejected draft';
+  const rejected = submit();
+  expect(posts.at(-1)).toMatchObject({ channel: 'work', view: 'next', generation: 'fresh' });
+  finish({ ok: false, error: 'disconnected' });
+  await rejected;
+  expect(input.value).toBe('rejected draft');
+});
+
 test('browser controls discard a delayed result after switching or reopening the same channel name', async () => {
   harness = await setup();
   await harness.startBoard();
@@ -4199,7 +4883,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
   expect(suggestions()).toEqual(boardCommandHints);
   expect(input.attributes.get('aria-expanded')).toBe('true');
   expect(press('Tab')).toBe(true);
-  expect(input.value).toBe('/new ');
+  expect(input.value).toBe('/open ');
   await run("switchChannel('work')");
   const fetchesBeforeTyping = fetches;
   type('/task  keep\targs', 5);

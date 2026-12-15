@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -36,6 +38,9 @@ if (process.argv.includes('--version')) {
   process.exit(0);
 }
 const session = process.argv[process.argv.indexOf('--session') + 1];
+const dir = process.argv[process.argv.indexOf('--session-dir') + 1];
+let sessionFile = session;
+let sessionId = randomUUID();
 const starts = process.env.TEST_RPC_STARTS;
 if (starts) {
   fs.appendFileSync(
@@ -90,7 +95,7 @@ if (brokenPipePid && !fs.existsSync(brokenPipePid)) {
     command: 'get_state',
     id: request.id,
     success: true,
-    data: { sessionId: 'fixture-broken-pipe-9db7' },
+    data: { sessionId, sessionFile },
   });
   await new Promise(() => {}); // Stay alive until the board kills us or the timer fires.
 }
@@ -101,6 +106,7 @@ if (pidFile) {
   fs.writeFileSync(pidFile, String(process.pid));
 }
 let ready = false;
+let nextState;
 let busy = false;
 let level = 'off';
 let model = {
@@ -121,17 +127,22 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     ? JSON.parse(fs.readFileSync(configFile, 'utf8'))
     : {};
   if (request.type === 'get_state') {
+    const partialAfterReply = nextState && commandConfig.partialAfterReply;
+    const eventsAfterState = nextState && commandConfig.eventsAfterState;
     const data = {
-      sessionId: 'fixture',
+      sessionId,
       sessionName: 'private prior name',
-      sessionFile: '/private/session.jsonl',
+      sessionFile,
+      messageCount: 0,
       model: commandConfig.noModel ? undefined : model,
       isStreaming: busy || commandConfig.stateBusy === true,
       isCompacting: commandConfig.compacting === true,
       thinkingLevel: level,
       pendingMessageCount:
         queue.steering.length + queue.followUp.length + (commandConfig.pending ?? 0),
+      ...(nextState ?? (ready ? commandConfig.preState : commandConfig.startupState)),
     };
+    nextState = undefined;
     if (!ready) {
       if (!process.argv.includes(process.env.TEST_RPC_SILENT_SESSION)) {
         send({ ...response, id: 'not-the-request', data });
@@ -152,9 +163,37 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       }
       ready = true;
     }
-    if (commandConfig.holdState && request.id !== 'mirc-ready')
+    if (partialAfterReply)
+      process.stdout.write(JSON.stringify({ ...response, data }) + '\n{"type":');
+    else if (eventsAfterState)
+      process.stdout.write(
+        [{ ...response, data }, ...eventsAfterState]
+          .map((event) => JSON.stringify(event))
+          .join('\n') + '\n',
+      );
+    else if (commandConfig.holdState && request.id !== 'mirc-ready')
       void holdReply('state-reply').then(() => reply(data));
     else reply(data);
+  } else if (request.type === 'new_session') {
+    for (const event of commandConfig.switchEvents ?? []) send(event);
+    if (commandConfig.holdNew) await holdReply('new');
+    nextState = commandConfig.afterState;
+    if (commandConfig.rejectNew) send({ ...response, success: false });
+    else if (commandConfig.newReply) send({ ...response, ...commandConfig.newReply });
+    else {
+      sessionFile = path.join(dir, `${randomUUID()}.jsonl`);
+      sessionId = randomUUID();
+      if (commandConfig.freshHeader) {
+        const header = {
+          type: 'session',
+          id: sessionId,
+          cwd: process.cwd(),
+          ...commandConfig.freshHeader,
+        };
+        fs.writeFileSync(sessionFile, JSON.stringify(header) + '\n');
+      }
+      reply({ cancelled: false });
+    }
   } else if (request.type === 'get_commands') {
     const respond = () => {
       if (commandConfig.unsupported) {
@@ -169,6 +208,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     } else respond();
   } else if (request.type === 'prompt') {
     if (!ready) throw new Error('Received a prompt before get_state succeeded');
+    if (commandConfig.holdPrompt) await holdReply('prompt');
     if (request.message === 'held follow-up' && request.streamingBehavior === 'followUp') {
       await holdReply('reply');
     }
@@ -227,6 +267,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     });
     send({ type: 'agent_settled' });
   } else if (request.type === 'abort') {
+    if (commandConfig.holdAbort) await holdReply('abort');
     if (commandConfig.exitOnAbort) process.exit(0);
     busy = false;
     reply();

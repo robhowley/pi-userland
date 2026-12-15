@@ -15,7 +15,7 @@ import {
 
 /** @typedef {import('./control-protocol.mjs').Control} Control */
 /** @typedef {import('./control-protocol.mjs').ControlResult} ControlResult */
-/** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'prompt'|'get_commands'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
+/** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'new_session'|'abort'|'prompt'|'get_commands'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
 
 // Kept on the exact worker or attachment object, never on a reusable channel name.
 export function waitForReply(target, expected, signal, write) {
@@ -46,10 +46,20 @@ export function disconnectControls(target) {
 }
 
 /** @param {WorkerCommand} command */
-function rpc(worker, command, signal) {
-  return waitForReply(worker, command.type, signal, (id) => {
+export async function rpc(worker, command, signal = worker.lifetime.signal) {
+  const reply = await waitForReply(worker, command.type, signal, (id) => {
     worker.proc.stdin.write(JSON.stringify({ ...command, id }) + '\n');
   });
+  if (!command.type.startsWith('get_') && ['timeout', 'disconnected'].includes(reply.error)) {
+    // A late mutation can still run after a later get_state reported idle.
+    worker.unconfirmedMutation = true;
+  }
+  return reply;
+}
+
+function unconfirmedReply(worker) {
+  worker.unconfirmedMutation = true;
+  return failed('failed');
 }
 
 export function workerReadout(data) {
@@ -105,7 +115,7 @@ export async function discoverWorkerCommands(worker, reserved) {
 export async function checkWorkerSlashIdle(worker) {
   const reply = await readWorkerState(worker);
   if (!reply.ok) return reply;
-  const snapshot = state(reply.data);
+  const snapshot = workerState(reply.data);
   if (!snapshot) return failed('failed');
   return snapshot.busy || snapshot.compacting || snapshot.pending ? failed('busy') : { ok: true };
 }
@@ -121,22 +131,17 @@ export async function runWorkerSlash(worker, command, message) {
       return { ok: false, error: 'slash-skill' };
     }
   }
-  worker.prompting++;
-  try {
-    // Never give Pi permission to queue unhandled slash text as a message.
-    const reply = await rpc(worker, { type: 'prompt', message }, worker.lifetime.signal);
-    if (!reply.ok) return reply;
-    if (reply.data?.disposition === 'handled') return { ok: true };
-    if (command.kind !== 'extension' && reply.data?.disposition === 'started') {
-      return { ok: true, disposition: 'started' };
-    }
-    return failed('failed');
-  } finally {
-    worker.prompting--;
+  // Never give Pi permission to queue unhandled slash text as a message.
+  const reply = await rpc(worker, { type: 'prompt', message });
+  if (!reply.ok) return reply;
+  if (reply.data?.disposition === 'handled') return { ok: true };
+  if (command.kind !== 'extension' && reply.data?.disposition === 'started') {
+    return { ok: true, disposition: 'started' };
   }
+  return unconfirmedReply(worker);
 }
 
-function state(data) {
+export function workerState(data) {
   if (
     typeof data?.isStreaming !== 'boolean' ||
     typeof data.isCompacting !== 'boolean' ||
@@ -161,8 +166,11 @@ export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChi
         { cwd, signal, timeout: 2_500, killSignal: 'SIGKILL', maxBuffer: 4096 },
         (err, stdout) => {
           // This version floor also covers prompt replies with a disposition.
-          if (!err)
-            return resolve(supportsSessionSettings(stdout.trim()) ? 'supported' : 'unsupported');
+          if (!err) {
+            const version = stdout.trim();
+            if (/^1\.9\.\d+$/.test(version)) return resolve('native-new');
+            return resolve(supportsSessionSettings(version) ? 'supported' : 'unsupported');
+          }
           if (err.killed && err.signal === 'SIGKILL') return resolve('timeout');
           // EAGAIN is a temporary spawn failure; 75 is EX_TEMPFAIL.
           if (err.code === 'EAGAIN' || err.code === 75) return resolve('temporary failure');
@@ -188,7 +196,7 @@ export async function runWorkerControl(worker, control, signal) {
     const disposition = reply.data?.disposition;
     return disposition === 'queued' || disposition === 'started' || disposition === 'handled'
       ? { ok: true, disposition }
-      : failed('failed');
+      : unconfirmedReply(worker);
   }
   if (action === 'clearQueue') {
     const reply = await rpc(worker, { type: 'clear_queue' }, signal);
@@ -196,7 +204,7 @@ export async function runWorkerControl(worker, control, signal) {
     const { steering, followUp } = reply.data ?? {};
     return Array.isArray(steering) && Array.isArray(followUp)
       ? { ok: true, steering: steering.length, followUp: followUp.length }
-      : failed('failed');
+      : unconfirmedReply(worker);
   }
   if (action === 'rename') {
     const reply = await rpc(worker, { type: 'set_session_name', name: control.name }, signal);
@@ -210,7 +218,7 @@ export async function runWorkerControl(worker, control, signal) {
   }
   const current = await readWorkerState(worker, signal);
   if (!current.ok) return current;
-  const snapshot = state(current.data);
+  const snapshot = workerState(current.data);
   if (!snapshot) return failed('failed');
   if (action === 'thinking') return { ok: true, level: snapshot.level };
   if (action === 'model' || action === 'compact') {
@@ -221,7 +229,7 @@ export async function runWorkerControl(worker, control, signal) {
     if (action === 'compact') {
       const reply = await rpc(worker, { type: 'compact' }, signal);
       if (!reply.ok) return reply;
-      return isCount(reply.data?.tokensBefore) ? { ok: true } : failed('failed');
+      return isCount(reply.data?.tokensBefore) ? { ok: true } : unconfirmedReply(worker);
     }
     const reply = await rpc(
       worker,
@@ -230,7 +238,7 @@ export async function runWorkerControl(worker, control, signal) {
     );
     if (!reply.ok) return reply;
     if (reply.data?.provider !== control.provider || reply.data.id !== control.modelId)
-      return failed('failed');
+      return unconfirmedReply(worker);
     // set_model returns a model, not the effective thinking level after switching.
     void readWorkerState(worker);
     return { ok: true };
@@ -260,14 +268,24 @@ export async function runWorkerControl(worker, control, signal) {
   };
 }
 
-export function acceptWorkerReply(worker, record) {
+export function acceptWorkerReply(worker, record, heldEventCount) {
   const pending = worker.replies.get(record.id);
-  if (!pending || pending.expected !== record.command || typeof record.success !== 'boolean')
+  if (!pending || pending.expected !== record.command) return;
+  if (
+    record.command === 'new_session' &&
+    (record.success !== true ||
+      !isRecord(record.data) ||
+      Object.keys(record.data).length !== 1 ||
+      typeof record.data.cancelled !== 'boolean' ||
+      Object.keys(record).length !== 5)
+  ) {
+    pending.finish(failed('failed'));
     return;
+  }
+  if (typeof record.success !== 'boolean') return;
   // Raw data is for local projection only. Provider errors never leave this adapter.
-  pending.finish(
-    record.success
-      ? { ok: true, data: isRecord(record.data) ? record.data : undefined }
-      : failed('failed'),
-  );
+  if (!record.success) return pending.finish(failed('failed'));
+  const reply = { ok: true, data: isRecord(record.data) ? record.data : undefined };
+  if (heldEventCount !== undefined) reply.heldEventCount = heldEventCount;
+  pending.finish(reply);
 }
