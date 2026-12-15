@@ -16,6 +16,7 @@ import {
   type Control,
   type ControlResult,
 } from '../../server/control-protocol.mjs';
+import { requestWatch } from '../../server/watch-control.mjs';
 
 const USAGE =
   '/troutline [channel] to start and attach; /troutline detach (or off) to disconnect; /troutline stop to stop the board.';
@@ -49,9 +50,9 @@ function hostCli() {
 export default function (pi: ExtensionAPI) {
   const port = process.env['PI_TROUTLINE_PORT'] || '8787';
   const baseUrl = `http://127.0.0.1:${port}`;
+  const scriptOverride = process.env['PI_TROUTLINE_SCRIPT'];
   const boardScript =
-    process.env['PI_TROUTLINE_SCRIPT'] ||
-    fileURLToPath(new URL('../../server/board.mjs', import.meta.url));
+    scriptOverride || fileURLToPath(new URL('../../server/board.mjs', import.meta.url));
   let attachment: Attachment | undefined;
   let pendingChange = Promise.resolve();
 
@@ -91,9 +92,25 @@ export default function (pi: ExtensionAPI) {
     return typeof body.lanUrl === 'string' ? body.lanUrl : baseUrl;
   }
 
+  function reportStopped(ctx: ExtensionContext) {
+    clearAttachment();
+    ctx.ui.setStatus('troutline', undefined);
+    ctx.ui.notify('Stopped the troutline board. Run /troutline to start it again.', 'info');
+  }
+
   async function stopBoard(ctx: ExtensionContext) {
     try {
       const dir = resolveBoardDir();
+      let storeId: string | undefined;
+      try {
+        storeId = boardStoreId(dir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      if (storeId && (await requestWatch(dir, Number(port), storeId, true))) {
+        reportStopped(ctx);
+        return;
+      }
       const probe = await fetch(`${baseUrl}/api/health`, {
         redirect: 'error',
         signal: AbortSignal.timeout(1000),
@@ -120,7 +137,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      checkStore(health.troutlineStoreId, boardStoreId(dir));
+      checkStore(health.troutlineStoreId, storeId ?? boardStoreId(dir));
       const response = await fetch(`${baseUrl}/api/host/stop`, {
         method: 'POST',
         headers: { 'X-Troutline-Host-Stop': capability },
@@ -133,9 +150,7 @@ export default function (pi: ExtensionAPI) {
       }
       const receipt = (await response.json()) as { stopped?: unknown } | null;
       if (receipt?.stopped !== capability) throw new Error('invalid stop confirmation');
-      clearAttachment();
-      ctx.ui.setStatus('troutline', undefined);
-      ctx.ui.notify('Stopped the troutline board. Run /troutline to start it again.', 'info');
+      reportStopped(ctx);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       ctx.ui.notify(
@@ -145,20 +160,27 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function ensureServerRunning(cwd: string, expected: string): Promise<string> {
+  async function ensureServerRunning(cwd: string, dir: string, expected: string): Promise<string> {
     const existing = await health(expected);
     if (existing) return existing;
+    const waiting = 'troutline hot reload is waiting for a source edit or for the board to start.';
+    if (await requestWatch(dir, Number(port), expected)) throw new Error(waiting);
 
     const settings = pi.getSettings?.() as
-      | { troutline?: { enableLocalHostname?: unknown } }
+      | { troutline?: { enableLocalHostname?: unknown; hotReload?: unknown } }
       | undefined;
-    const child = spawn(process.execPath, [boardScript], {
+    const watch = !scriptOverride && settings?.troutline?.hotReload === true;
+    const script = watch
+      ? fileURLToPath(new URL('../../server/board-watch.mjs', import.meta.url))
+      : boardScript;
+    const child = spawn(process.execPath, [script], {
       cwd,
       detached: true,
       env: {
         ...process.env,
         PI_TROUTLINE_HOST_CLI: hostCli(),
         PI_TROUTLINE_ADVERTISE_LOCAL: settings?.troutline?.enableLocalHostname === true ? '1' : '0',
+        PI_TROUTLINE_HOT_RELOAD: watch ? '1' : '0',
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
@@ -186,9 +208,12 @@ export default function (pi: ExtensionAPI) {
         }
       }
       const reason = failure || `no healthy board at ${baseUrl} after 5 seconds`;
-      throw new Error(
-        `troutline board did not start (${reason})${stderr.trim() ? `: ${stderr.trim()}` : ''}. Fix the cause and retry /troutline.`,
-      );
+      const diagnostic = `troutline board did not start (${reason})${stderr.trim() ? `: ${stderr.trim()}` : ''}.`;
+      if (watch && !failure && (await requestWatch(dir, Number(port), expected))) {
+        ready = true; // Keep the owner running so the next source edit can recover.
+        throw new Error(`${diagnostic} ${waiting}`);
+      }
+      throw new Error(`${diagnostic} Fix the cause and retry /troutline.`);
     } finally {
       if (!ready) child.kill();
       // The board is shared and stays running after this Pi session exits.
@@ -275,7 +300,11 @@ export default function (pi: ExtensionAPI) {
     return 'unverified';
   }
 
-  async function runControl(ctx: ExtensionContext, control: Control): Promise<ControlResult> {
+  async function runControl(
+    ctx: ExtensionContext,
+    control: Control,
+    reload = false,
+  ): Promise<ControlResult> {
     if (ctx.mode !== 'tui' && ctx.mode !== 'rpc') return failed('unsupported');
     switch (control.action) {
       case 'steer':
@@ -289,7 +318,15 @@ export default function (pi: ExtensionAPI) {
         return { ok: true, disposition: 'submitted' };
       case 'status': {
         const level = pi.getThinkingLevel();
-        return isThinkingLevel(level) ? { ok: true, level, busy: !ctx.isIdle() } : failed('failed');
+        const busy = !ctx.isIdle();
+        return isThinkingLevel(level)
+          ? {
+              ok: true,
+              level,
+              busy,
+              ...(reload ? { reloadIdle: !busy && !ctx.hasPendingMessages() } : {}),
+            }
+          : failed('failed');
       }
       case 'rename':
         pi.setSessionName(control.name);
@@ -374,7 +411,9 @@ export default function (pi: ExtensionAPI) {
               void (async () => {
                 const result =
                   selection === 'selected'
-                    ? await runControl(ctx, control).catch(() => failed('failed'))
+                    ? await runControl(ctx, control, payload.reload === true).catch(() =>
+                        failed('failed'),
+                      )
                     : failed('unverified');
                 if (attachment === current) {
                   await postUpdate('/api/control-result', {
@@ -475,7 +514,7 @@ export default function (pi: ExtensionAPI) {
           const dir = resolveBoardDir();
           mkdirSync(dir, { recursive: true, mode: 0o700 });
           const troutlineStoreId = boardStoreId(dir);
-          const lanUrl = await ensureServerRunning(ctx.cwd, troutlineStoreId);
+          const lanUrl = await ensureServerRunning(ctx.cwd, dir, troutlineStoreId);
           const channel = sub || path.basename(ctx.cwd);
           await detach();
           const res = await postJson('/api/attach', {

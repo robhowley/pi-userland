@@ -15,7 +15,7 @@ export const THINKING_LEVELS = /** @type {const} */ ([
 /** @typedef {{action: 'steer' | 'followUp', text: string} | {action: 'clearQueue' | 'status' | 'compact'} | {action: 'rename', name: string} | {action: 'thinking', level: ThinkingLevel} | {action: 'model', provider: string, modelId: string}} Control */
 /** @typedef {'busy' | 'idle' | 'unsupported' | 'unverified' | 'failed' | 'timeout' | 'disconnected'} ControlError */
 /** @typedef {{ok: false, error: ControlError}} Failure */
-/** @typedef {{ok: true} | {ok: true, level: ThinkingLevel} | {ok: true, disposition: 'started' | 'queued' | 'handled' | 'submitted'} | {ok: true, steering: number, followUp: number} | {ok: true, busy: boolean, level: ThinkingLevel} | {ok: true, busy: boolean, compacting: boolean, level: ThinkingLevel, levels: ThinkingLevel[] | null, pending: number, messages: number, toolCalls: number, tokens: number} | Failure} ControlResult */
+/** @typedef {{ok: true} | {ok: true, level: ThinkingLevel} | {ok: true, disposition: 'started' | 'queued' | 'handled' | 'submitted'} | {ok: true, steering: number, followUp: number} | {ok: true, busy: boolean, level: ThinkingLevel, reloadIdle?: boolean} | {ok: true, busy: boolean, compacting: boolean, level: ThinkingLevel, levels: ThinkingLevel[] | null, pending: number, messages: number, toolCalls: number, tokens: number} | Failure} ControlResult */
 
 /** @param {unknown} value @returns {value is Record<string, unknown>} */
 export function isRecord(value) {
@@ -131,7 +131,12 @@ export function parseAttachedResult(action, result) {
       return { ok: true };
     case 'status':
       if (typeof result['busy'] === 'boolean' && isThinkingLevel(result['level'])) {
-        return { ok: true, busy: result['busy'], level: result['level'] };
+        return {
+          ok: true,
+          busy: result['busy'],
+          level: result['level'],
+          ...(result['reloadIdle'] === true && !result['busy'] ? { reloadIdle: true } : {}),
+        };
       }
       return;
     case 'thinking':

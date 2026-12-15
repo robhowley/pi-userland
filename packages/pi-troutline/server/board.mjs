@@ -39,6 +39,7 @@ const PORT = Number(process.env.PI_TROUTLINE_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
 }
+const managed = !!process.send && process.argv[2] === '--hot-reload-child';
 let channelsDir, metaFile, storeId, storeFd, meta;
 const WORKER_CLI = process.env.PI_TROUTLINE_PI;
 const HOST_CLI = process.env.PI_TROUTLINE_HOST_CLI;
@@ -193,12 +194,16 @@ function saveMeta(meta) {
   fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2), 'utf8');
 }
 
-function openStore() {
+function openStore(expectedStoreId) {
   const dir = resolveBoardDir();
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!expectedStoreId) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const physicalDir = fs.realpathSync(dir);
   storeId = boardStoreId(physicalDir);
+  if (expectedStoreId && storeId !== expectedStoreId)
+    throw new Error('troutline hot reload store changed');
   storeFd = acquireBoardLock(physicalDir);
+  if (expectedStoreId && boardStoreId(physicalDir) !== expectedStoreId)
+    throw new Error('troutline hot reload store changed while locking');
   channelsDir = path.join(physicalDir, 'channels');
   metaFile = path.join(physicalDir, 'meta.json');
   fs.mkdirSync(channelsDir, { recursive: true });
@@ -1380,6 +1385,8 @@ async function dispatchSessionControl(channel, view, control) {
           owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
         });
     if (controller.signal.aborted) return controlConflict('disconnected');
+    if (managed && owner && control.action !== 'status' && !result.ok && result.error === 'timeout')
+      owner.unconfirmedMutation = true;
     if (
       result.ok &&
       (control.action === 'steer' || control.action === 'followUp') &&
@@ -3197,6 +3204,8 @@ const lan = getLanAddress();
 const LAN_IP = lan?.address ?? '127.0.0.1';
 const hostStop = `troutline-stop-v1:${randomUUID()}`;
 let listening = false;
+let activityRevision = 0;
+let activeRequests = 0;
 
 async function handleRequest(req, res) {
   const base = `http://${req.headers.host || 'localhost'}`;
@@ -3208,6 +3217,23 @@ async function handleRequest(req, res) {
     req.socket.remoteAddress === '127.0.0.1' &&
     req.headers.origin === undefined;
 
+  const tracked =
+    managed &&
+    req.method === 'POST' &&
+    ['/api/send', '/api/control', '/api/attach', '/api/detach', '/api/bridge'].includes(
+      url.pathname,
+    );
+  if (!tracked) return routeRequest(req, res, url, base, local);
+  activityRevision++;
+  activeRequests++;
+  try {
+    await routeRequest(req, res, url, base, local);
+  } finally {
+    activeRequests--;
+  }
+}
+
+async function routeRequest(req, res, url, base, local) {
   if (req.method === 'GET' && url.pathname === '/api/health') {
     return controlResponse(
       res,
@@ -3224,6 +3250,7 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && url.pathname === '/api/host/stop') {
     if (!local || req.headers['x-troutline-host-stop'] !== hostStop)
       return controlResponse(res, { ok: false, error: 'Host stop forbidden.' }, 403);
+    if (managed) tellOwner('stop-owner');
     await stopBoard(res);
     return;
   }
@@ -3489,22 +3516,44 @@ const localServer = LAN_IP !== '127.0.0.1' ? http.createServer(handleRequest) : 
 const listeners = localServer ? [server, localServer] : [server];
 const stopSignals = ['SIGHUP', 'SIGINT', 'SIGTERM'];
 
+let startup;
 let stopping;
 let stopSignal;
+let ownerStopReceipt;
+
+function tellOwner(reply) {
+  if (process.connected) process.send(reply, () => {});
+}
+
+function confirmOwnerStop() {
+  if (!process.connected) return false;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => ownerStopReceipt(false), 6500);
+    ownerStopReceipt = (ok) => {
+      ownerStopReceipt = undefined;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    // The owner can release its lock now without waiting for this HTTP connection to close.
+    tellOwner('host-stop-drained');
+  });
+}
 
 function stopOnSignal(signal) {
   stopSignal ??= signal;
+  if (managed) tellOwner('stop-owner');
   void stopBoard();
 }
 
 function stopBoard(response) {
   listening = false;
+  if (managed) reloadProbe.abort();
   return (stopping ??= drainBoard(response));
 }
 
 async function drainBoard(response) {
   // A pending bind can open a socket after close() on a not-yet-listening server.
-  await startup.catch(() => {});
+  await startup?.catch(() => {});
   for (const listener of listeners) listener.close();
   for (const [ch, owner] of attachments) releaseAttachment(ch, owner);
   for (const res of sseClients) res.end();
@@ -3522,17 +3571,30 @@ async function drainBoard(response) {
   clearTimeout(closePipes);
   if (storeFd !== undefined) fs.closeSync(storeFd);
 
-  // Acknowledge only after the children closed and the store lock was released.
+  // Acknowledge only after the board drained and, when watched, its owner released the watch.
   if (response && !response.destroyed) {
-    await new Promise((resolve) => {
-      response.once('close', resolve);
-      response.setHeader('Connection', 'close');
-      controlResponse(response, { stopped: hostStop });
-    });
+    const confirmed = !managed || (await confirmOwnerStop());
+    if (!response.destroyed) {
+      await new Promise((resolve) => {
+        response.once('close', resolve);
+        response.setHeader('Connection', 'close');
+        if (confirmed) controlResponse(response, { stopped: hostStop });
+        else
+          controlResponse(
+            response,
+            { ok: false, error: 'Could not confirm hot reload stopped.' },
+            503,
+          );
+      });
+    }
   }
   // Drop any remaining requests (e.g. clients still uploading a body).
   for (const listener of listeners) listener.closeAllConnections();
   for (const signal of stopSignals) process.off(signal, stopOnSignal);
+  if (managed && process.connected) {
+    await new Promise((resolve) => process.send('drained', () => resolve()));
+    if (process.connected) process.disconnect();
+  }
   if (stopSignal) process.kill(process.pid, stopSignal);
 }
 
@@ -3572,12 +3634,14 @@ function advertiseLocal({ name, address }) {
   ownChild(registrar);
 }
 
-async function startBoard() {
-  openStore();
+async function startBoard(expectedStoreId) {
+  if (!managed) openStore();
   await listen(server, LAN_IP);
   if (stopping) return;
   if (localServer) await listen(localServer, '127.0.0.1');
   if (stopping) return;
+  // A replacement must own both addresses before opening or changing board state.
+  if (managed) openStore(expectedStoreId);
   listening = true;
   console.log(`troutline LAN URL:   http://${LAN_IP}:${PORT}`);
   console.log(`troutline host URL:  http://127.0.0.1:${PORT}`);
@@ -3597,11 +3661,103 @@ process.once('exit', () => {
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
   }
 });
-const startup = startBoard();
-try {
-  await startup;
-} catch (err) {
-  console.error(`troutline could not start: ${err.message}`);
-  process.exitCode = 1;
-  await stopBoard();
+async function launch(expectedStoreId) {
+  startup = startBoard(expectedStoreId);
+  try {
+    await startup;
+  } catch (err) {
+    console.error(`troutline could not start: ${err.message}`);
+    process.exitCode = 1;
+    await stopBoard();
+  }
+}
+
+function canCheckReloadIdle() {
+  return (
+    listening &&
+    !activeRequests &&
+    rpcChildren.size === rpcWorkers.size &&
+    [...rpcWorkers].every(
+      ([ch, worker]) =>
+        worker.ready &&
+        !meta.channels[ch].busy &&
+        !worker.pending.length &&
+        !worker.prompting &&
+        !worker.control &&
+        !worker.unconfirmedMutation &&
+        ![...worker.replies.values()].some(({ expected }) => !expected.startsWith('get_')),
+    ) &&
+    [...attachments].every(
+      ([ch, owner]) =>
+        owner.stream?.writable &&
+        owner.controls === CONTROL_PROTOCOL &&
+        !meta.channels[ch].busy &&
+        !owner.control &&
+        !owner.unconfirmedMutation,
+    )
+  );
+}
+
+async function tryReload() {
+  if (!canCheckReloadIdle()) return false;
+  const revision = activityRevision;
+  const stillIdle = () => revision === activityRevision && canCheckReloadIdle();
+  const workersIdle = await Promise.all(
+    [...rpcWorkers.values()].map(async (worker) => {
+      const reply = await rpc(worker, { type: 'get_state' });
+      const state = workerState(reply.data);
+      return (
+        reply.ok &&
+        reply.data.sessionId === worker.sessionId &&
+        reply.data.sessionFile === worker.sessionFile &&
+        state &&
+        !state.busy &&
+        !state.compacting &&
+        !state.pending
+      );
+    }),
+  );
+  if (!workersIdle.every(Boolean) || !stillIdle()) return false;
+  const terminalsIdle = await Promise.all(
+    [...attachments].map(async ([ch, owner]) => {
+      const result = await waitForReply(owner, 'status', reloadProbe.signal, (id) => {
+        // The terminal reads this after any earlier prompts or aborts on the selected stream.
+        owner.stream.write(
+          eventFrame('session-control', {
+            channel: ch,
+            id,
+            control: { action: 'status' },
+            reload: true,
+          }),
+        );
+      });
+      return result.reloadIdle === true && attachments.get(ch) === owner;
+    }),
+  );
+  if (!terminalsIdle.every(Boolean) || !stillIdle()) return false;
+  void stopBoard();
+  return true;
+}
+
+const reloadProbe = new AbortController();
+if (managed) {
+  process.once('disconnect', () => {
+    ownerStopReceipt?.(false);
+    void stopBoard();
+  });
+  process.on('message', async ({ action, id, ok, storeId: expectedStoreId }) => {
+    if (action === 'stop') {
+      await stopBoard();
+    } else if (action === 'owner-stopped') {
+      ownerStopReceipt?.(ok === true);
+    } else if (action === 'start' && !startup && !stopping) {
+      await launch(expectedStoreId);
+      if (listening) tellOwner({ id, result: 'ready' });
+    } else if (action === 'reload') {
+      tellOwner({ id, result: (await tryReload()) ? 'draining' : 'busy' });
+    }
+  });
+  tellOwner({ id: 0, result: 'loaded' });
+} else {
+  await launch();
 }

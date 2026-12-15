@@ -12,6 +12,7 @@ import troutline from '../extensions/troutline/index.ts';
 import { acquireBoardLock } from '../server/board-lock.mjs';
 import { boardStoreId } from '../server/board-location.mjs';
 import type { SessionReadout } from '../server/control-protocol.mjs';
+import { requestWatch } from '../server/watch-control.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { boardScript, setup, waitFor } from './harness.mjs';
 
@@ -88,7 +89,7 @@ function extension(
 ) {
   for (const [key, value] of Object.entries({ ...harness.env, ...overrides }))
     vi.stubEnv(key, value);
-  vi.stubEnv('PI_TROUTLINE_SCRIPT', undefined);
+  vi.stubEnv('PI_TROUTLINE_SCRIPT', overrides['PI_TROUTLINE_SCRIPT']);
   vi.stubGlobal('fetch', harness.fetchBoard);
   const registerCommand = vi.fn<ExtensionAPI['registerCommand']>();
   const on = vi.fn();
@@ -2095,7 +2096,12 @@ function startupAndActions(records: { type: string; id?: string }[], ...omit: st
     .map(({ type }) => type);
 }
 
-async function startControlWorker(version?: string, probes?: string[], usePath = false) {
+async function startControlWorker(
+  version?: string,
+  probes?: string[],
+  usePath = false,
+  startBoard = harness.startBoard,
+) {
   const exe = path.join(harness.root, usePath ? 'pi' : 'worker');
   const gate = path.join(harness.root, 'gate');
   const wire = path.join(harness.root, 'wire');
@@ -2115,7 +2121,7 @@ async function startControlWorker(version?: string, probes?: string[], usePath =
     TEST_RPC_STARTS: starts,
     TEST_FAIL_SELECTION_RENAME: path.join(harness.root, 'fail-rename'),
   };
-  const board = await harness.startBoard(options);
+  const board = await startBoard(options);
   const start = async (name: string) => {
     await reopenWorker(name);
     await waitFor(async () => (await state(name))?.controlView, `${name} ready`);
@@ -2149,6 +2155,452 @@ async function startControlWorker(version?: string, probes?: string[], usePath =
     releaseReply: (marker = 'reply') => fs.writeFile(`${gate}.${marker}`, ''),
   };
 }
+
+const watchDir = () => harness.env.PI_TROUTLINE_DIR;
+const watchHealth = () =>
+  harness.request('/api/health') as Promise<{
+    troutlineHostStop: string;
+    troutlineStoreId: string;
+  }>;
+const watchOwner = (stop = false) =>
+  requestWatch(watchDir(), harness.port, boardStoreId(watchDir()), stop);
+
+async function watchSourceCopy() {
+  const dir = path.join(harness.root, 'server');
+  await fs.cp(path.dirname(boardScript), dir, { recursive: true });
+  const copiedBoard = path.join(dir, 'board.mjs');
+  const original = await fs.readFile(copiedBoard, 'utf8');
+  async function replace(name: string, contents: string) {
+    const file = path.join(dir, name);
+    await fs.writeFile(`${file}.save`, contents);
+    await fs.rename(`${file}.save`, file);
+  }
+  return {
+    dir,
+    replace,
+    title: (title: string) =>
+      replace('board.mjs', original.replace('<title>troutline', `<title>${title}`)),
+    async start(options: NodeJS.ProcessEnv = {}) {
+      await harness.releasePort();
+      const proc = harness.launch(process.execPath, [path.join(dir, 'board-watch.mjs')], {
+        ...options,
+        PI_TROUTLINE_HOT_RELOAD: '1',
+        TEST_BOARD_SCRIPT: copiedBoard,
+      });
+      proc.child.stdout.resume();
+      await waitFor(async () => {
+        if (proc.child.exitCode !== null) throw new Error(`Watch exited: ${proc.stderr()}`);
+        return watchHealth().catch(() => undefined);
+      }, 'watched board HTTP health');
+      return proc;
+    },
+  };
+}
+
+async function expectNewWatchBoard(old: Awaited<ReturnType<typeof watchHealth>>, title: string) {
+  const next = await waitFor(async () => {
+    const health = await watchHealth().catch(() => undefined);
+    return health && health.troutlineHostStop !== old.troutlineHostStop && health;
+  }, 'replacement board');
+  expect(next.troutlineStoreId).toBe(old.troutlineStoreId);
+  const html = await harness.fetchBoard(`${harness.url}/`);
+  expect(await html.text()).toContain(`<title>${title}</title>`);
+}
+
+async function watchDisconnect() {
+  const browser = await harness.fetchBoard(`${harness.url}/api/events`, {
+    signal: AbortSignal.timeout(8000),
+  });
+  return { ended: browser.text() };
+}
+
+test.each([
+  ['missing', undefined, false, undefined],
+  ['false', false, false, undefined],
+  ['string true', 'true', false, undefined],
+  ['true with script override', true, false, boardScript],
+  ['true', true, true, undefined],
+] as const)('hot reload setting: %s', async (_label, value, watching, override) => {
+  harness = await setup();
+  await harness.releasePort();
+  const getSettings = vi.fn(() => ({ troutline: { hotReload: value } }));
+  const terminal = extension(getSettings, {
+    PI_TROUTLINE_HOT_RELOAD: '1',
+    PI_TROUTLINE_SCRIPT: override,
+  });
+  try {
+    await terminal.command('desk');
+    expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('Attached'),
+      'info',
+    );
+    expect(await watchOwner()).toBe(watching);
+    const health = await watchHealth();
+    getSettings.mockClear();
+    await terminal.command('desk');
+    expect(getSettings).not.toHaveBeenCalled();
+    expect(await watchHealth()).toEqual(health);
+    await terminal.command('stop');
+    expect(terminal.ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('Stopped'), 'info');
+    expect(await watchOwner()).toBe(false);
+    await expect(watchHealth()).rejects.toThrow();
+  } finally {
+    if (watching) await watchOwner(true).catch(() => false);
+  }
+});
+
+test('watch reloads atomic source saves once, ignores assets, and keeps serving on a bad import', async () => {
+  harness = await setup();
+  const source = await watchSourceCopy();
+  const watch = await source.start({ TEST_LAN_IP: lan });
+  const old = await watchHealth();
+  try {
+    const recordPath = path.join(watchDir(), 'hot-reload.json');
+    const record = await fs.stat(recordPath);
+    expect(record.mode & 0o777).toBe(0o600);
+    const { socketPath } = JSON.parse(await fs.readFile(recordPath, 'utf8'));
+    expect((await fs.stat(path.dirname(socketPath))).mode & 0o777).toBe(0o700);
+    const denied = await new Promise<number | undefined>((resolve, reject) => {
+      const req = http.request(
+        {
+          socketPath,
+          path: '/stop',
+          method: 'POST',
+          headers: {
+            'X-Troutline-Watch': 'wrong nonce',
+            'X-Troutline-Port': harness.port,
+            'X-Troutline-Store': old.troutlineStoreId,
+          },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on('error', reject).end();
+    });
+    expect(denied).toBe(403);
+    expect(await requestWatch(watchDir(), harness.port + 1, old.troutlineStoreId, true)).toBe(
+      false,
+    );
+    expect(await requestWatch(watchDir(), harness.port, 'different store', true)).toBe(false);
+    await send('lobby', 'preserve this history');
+    await source.replace('favicon.png', 'new icon');
+    await source.replace('unrelated.mjs', 'this is not JavaScript');
+    await delay(650);
+    expect(await watchHealth()).toEqual(old);
+    const icon = await harness.fetchBoard(`${harness.url}/favicon.png`);
+    expect(await icon.text()).toBe('new icon');
+
+    const good = await fs.readFile(path.join(source.dir, 'board-location.mjs'), 'utf8');
+    await source.replace('board-location.mjs', `${good}\nexport const = ;`);
+    await waitFor(() => watch.stderr().includes('source did not load'), 'failed import');
+    await delay(650);
+    expect(watch.stderr().match(/source did not load/g)).toHaveLength(1);
+    expect(await watchHealth()).toEqual(old);
+    await source.replace('board-location.mjs', good);
+    await source.title('intermediate');
+    await delay(40);
+    await source.title('latest');
+    await expectNewWatchBoard(old, 'latest');
+    expect(await messages('lobby')).toContainEqual(
+      expect.objectContaining({ text: 'preserve this history' }),
+    );
+    expect(
+      (await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).trim().split('\n'),
+    ).toHaveLength(4);
+
+    expect(await watchOwner(true)).toBe(true);
+    expect(await watch.closed).toBe(0);
+  } finally {
+    await watchOwner(true).catch(() => false);
+  }
+}, 10000);
+
+test('watch waits for accepted work and verified terminal idle, then keeps an edit made during drain', async () => {
+  harness = await setup();
+  const source = await watchSourceCopy();
+  const pidFile = path.join(harness.root, 'rpc.pid');
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    source.start({ ...options, TEST_STUBBORN_PID: pidFile }),
+  );
+  const old = await watchHealth();
+  const terminal = extension();
+  try {
+    await fs.unlink(worker.options.TEST_RPC_GATE);
+    await worker.configureCommands({ holdPrompt: true, holdControls: true, pending: 1 });
+    await send('lobby', '/open work hold run');
+    await source.title('queued');
+    const stays = async () => {
+      await delay(475);
+      expect(await watchHealth()).toEqual(old);
+    };
+    await stays(); // Worker hasn't answered startup get_state.
+    await fs.writeFile(worker.options.TEST_RPC_GATE, 'ready');
+    await waitFor(
+      async () => (await worker.commands()).some((c) => c.type === 'prompt'),
+      'queued prompt',
+    );
+    await stays(); // The prompt still has no reply.
+    await worker.releaseReply('prompt');
+    await waitFor(async () => (await state('work'))?.status === 'thinking...', 'busy RPC worker');
+    await stays();
+    await send('work', '/stop');
+    await waitFor(async () => (await state('work'))?.status === 'idle', 'settled RPC worker');
+    await stays(); // Local idle is not enough while live get_state reports a queue.
+    terminal.hasPendingMessages.mockReturnValue(true);
+    await terminal.command('desk');
+    await worker.configureCommands({ holdControls: true });
+    const compact = control('work', 'compact');
+    await waitFor(
+      async () => (await worker.commands()).some((c) => c.type === 'compact'),
+      'pending compact',
+    );
+    terminal.hasPendingMessages.mockReturnValue(false);
+    await stays();
+    terminal.hasPendingMessages.mockReturnValue(true);
+    await worker.releaseReply('compact');
+    expect(await compact).toEqual({ ok: true });
+    await stays(); // The attachment's terminal queue is invisible to its cached board status.
+
+    const { ended } = await watchDisconnect();
+    terminal.hasPendingMessages.mockReturnValue(false);
+    expect(await ended).toContain(': connected');
+    await expect(watchHealth()).rejects.toThrow();
+    await source.title('edited during drain');
+    await expectNewWatchBoard(old, 'edited during drain');
+    expect(await state('work')).toMatchObject({ status: 'offline', online: false });
+    expect(await state('desk')).toMatchObject({ status: 'detached', online: false });
+    expect(await worker.workerStarts()).toHaveLength(1);
+    await worker.start('work');
+    expect((await worker.commands()).filter((c) => c.type === 'prompt')).toHaveLength(1);
+    await terminal.command('desk');
+    expect(await state('desk')).toMatchObject({ online: true });
+  } finally {
+    await watchOwner(true).catch(() => false);
+  }
+}, 14000);
+
+test('the existing host stop cancels a reload queued behind a busy worker', async () => {
+  harness = await setup();
+  const source = await watchSourceCopy();
+  const worker = await startControlWorker(undefined, undefined, false, source.start);
+  try {
+    await worker.start('work');
+    await send('work', 'hold run');
+    await waitFor(async () => (await state('work'))?.status === 'thinking...', 'busy RPC worker');
+    const old = await watchHealth();
+    await source.title('queued before stop');
+    await delay(650);
+    expect(await watchHealth()).toEqual(old);
+    const stopped = await harness.fetchBoard(`${harness.url}/api/host/stop`, {
+      method: 'POST',
+      headers: { 'X-Troutline-Host-Stop': old.troutlineHostStop },
+    });
+    expect(await stopped.json()).toEqual({ stopped: old.troutlineHostStop });
+    expect(await worker.board.closed).toBe(0);
+    expect(await watchOwner()).toBe(false);
+    await expect(watchHealth()).rejects.toThrow();
+  } finally {
+    await watchOwner(true).catch(() => false);
+  }
+}, 8000);
+
+test('host stop acknowledges only after a loading standby and watch lock are gone', async () => {
+  harness = await setup();
+  const source = await watchSourceCopy();
+  const owner = await source.start();
+  const health = await watchHealth();
+  const { socketPath } = JSON.parse(
+    await fs.readFile(path.join(watchDir(), 'hot-reload.json'), 'utf8'),
+  );
+  const importing = path.join(harness.root, 'importing');
+  const release = path.join(harness.root, 'release-import');
+  try {
+    const good = await fs.readFile(path.join(source.dir, 'board-location.mjs'), 'utf8');
+    await source.replace(
+      'board-location.mjs',
+      `${good}
+import { existsSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
+writeFileSync(${JSON.stringify(importing)}, '1');
+while (!existsSync(${JSON.stringify(release)})) await sleep(15);
+`,
+    );
+    await waitFor(() => fs.stat(importing).catch(() => undefined), 'standby in module import');
+    let acknowledged = false;
+    const httpStop = harness
+      .fetchBoard(`${harness.url}/api/host/stop`, {
+        method: 'POST',
+        headers: { 'X-Troutline-Host-Stop': health.troutlineHostStop },
+        signal: AbortSignal.timeout(8000),
+      })
+      .then(async (res) => {
+        const receipt = await res.json();
+        acknowledged = true;
+        return receipt;
+      });
+    void httpStop.catch(() => {});
+    await waitFor(
+      async () => !(await watchHealth().catch(() => undefined)),
+      'old listeners closed',
+    );
+    const socketStop = watchOwner(true);
+    void socketStop.catch(() => {});
+    await delay(200);
+    expect(acknowledged).toBe(false);
+
+    await fs.writeFile(release, '1');
+    expect(await httpStop).toEqual({ stopped: health.troutlineHostStop });
+    closeSync(acquireBoardLock(watchDir()));
+    closeSync(acquireBoardLock(watchDir(), 'hot-reload.lock'));
+    await expect(fs.stat(path.dirname(socketPath))).rejects.toMatchObject({ code: 'ENOENT' });
+    const restarted = await source.start();
+    expect(await socketStop).toBe(true);
+    expect((await watchHealth()).troutlineHostStop).not.toBe(health.troutlineHostStop);
+    expect(await owner.closed).toBe(0);
+    expect(await watchOwner(true)).toBe(true);
+    expect(await restarted.closed).toBe(0);
+  } finally {
+    await fs.writeFile(release, '1');
+    await watchOwner(true).catch(() => false);
+  }
+}, 12000);
+
+test.each(['SIGTERM', 'stalled board'] as const)(
+  'watch stop confirms only a drained board: %s',
+  async (mode) => {
+    harness = await setup();
+    const source = await watchSourceCopy();
+    const release = path.join(harness.root, 'release-worker');
+    const worker = await startControlWorker(undefined, undefined, false, (options) =>
+      source.start({ ...options, TEST_RPC_CRASH_GATE: release }),
+    );
+    let boardPid: number | undefined;
+    let workerPid: number | undefined;
+    try {
+      await worker.start('work');
+      boardPid = Number(await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8'));
+      workerPid = (await worker.workerStarts())[0].pid;
+      if (mode === 'SIGTERM') {
+        worker.board.child.kill('SIGTERM');
+        expect(await worker.board.closed).toBe(0);
+        expect(alive(workerPid!)).toBe(false);
+        closeSync(acquireBoardLock(watchDir()));
+      } else {
+        process.kill(boardPid, 'SIGSTOP');
+        const terminal = extension();
+        await terminal.command('stop');
+        expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+          expect.stringContaining('Hot reload shutdown was not confirmed'),
+          'error',
+        );
+        expect(await worker.board.closed).toBe(1);
+        expect(alive(workerPid!)).toBe(true);
+        expect(() => closeSync(acquireBoardLock(watchDir()))).toThrow(/store is already in use/);
+      }
+      expect(alive(boardPid)).toBe(false);
+      expect(await watchOwner()).toBe(false);
+      closeSync(acquireBoardLock(watchDir(), 'hot-reload.lock'));
+      await expect(watchHealth()).rejects.toThrow();
+    } finally {
+      await fs.writeFile(release, '1');
+      if (boardPid && alive(boardPid)) process.kill(boardPid, 'SIGCONT');
+      await watchOwner(true).catch(() => false);
+      if (workerPid) await waitFor(() => !alive(workerPid!), 'fixture worker exit');
+      closeSync(acquireBoardLock(watchDir()));
+    }
+  },
+  12000,
+);
+
+test.each(['stop', 'foreign listener', 'replaced store'] as const)(
+  'watch handoff with no listener: %s',
+  async (action) => {
+    harness = await setup();
+    const source = await watchSourceCopy();
+    const worker = await startControlWorker(undefined, undefined, false, (options) =>
+      source.start({ ...options, TEST_STUBBORN_PID: path.join(harness.root, 'rpc.pid') }),
+    );
+    try {
+      const old = await watchHealth();
+      await worker.start('work');
+      const { ended } = await watchDisconnect();
+      await source.title('queued');
+      expect(await ended).toContain(': connected');
+      await expect(watchHealth()).rejects.toThrow();
+      expect(await watchOwner()).toBe(true);
+      if (action === 'foreign listener') {
+        const mutations: string[] = [];
+        const foreign = http.createServer((req, res) => {
+          if (req.method !== 'GET') mutations.push(req.url!);
+          res.end('foreign');
+        });
+        foreign.listen(harness.port, '127.0.0.1');
+        await once(foreign, 'listening');
+        try {
+          await waitFor(
+            () => worker.board.stderr().includes('EADDRINUSE'),
+            'failed replacement bind',
+          );
+          expect(mutations).toEqual([]);
+        } finally {
+          await new Promise<void>((resolve) => foreign.close(() => resolve()));
+        }
+      } else if (action === 'replaced store') {
+        const displaced = path.join(harness.root, 'displaced-store');
+        await fs.rename(watchDir(), displaced);
+        await fs.mkdir(watchDir());
+        try {
+          await waitFor(
+            () => worker.board.stderr().includes('hot reload store changed'),
+            'unexpected store',
+          );
+          expect(await fs.readdir(watchDir())).toEqual([]);
+        } finally {
+          await fs.rmdir(watchDir());
+          await fs.rename(displaced, watchDir());
+        }
+      }
+      if (action !== 'stop') {
+        await delay(600);
+        await expect(watchHealth()).rejects.toThrow();
+        expect(await watchOwner()).toBe(true);
+        await source.title('recovered');
+        await expectNewWatchBoard(old, 'recovered');
+        // Fail a later candidate during startup rather than import and stop with no HTTP board.
+        const original = await fs.readFile(path.join(source.dir, 'board.mjs'), 'utf8');
+        await source.replace(
+          'board.mjs',
+          original.replace(
+            'if (managed) openStore(expectedStoreId);',
+            "if (managed) throw new Error('fixture startup failure');",
+          ),
+        );
+        await waitFor(
+          () => worker.board.stderr().includes('fixture startup failure'),
+          'failed replacement startup',
+        );
+        await expect(watchHealth()).rejects.toThrow();
+      }
+      // This edit must not resurrect either an in-flight or a failed replacement.
+      await source.title('must not start');
+      const terminal = extension();
+      await terminal.command('stop');
+      expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining('Stopped'),
+        'info',
+      );
+      expect(await worker.board.closed).toBe(0);
+      expect(await watchOwner()).toBe(false);
+      await expect(watchHealth()).rejects.toThrow();
+      closeSync(acquireBoardLock(watchDir()));
+    } finally {
+      await watchOwner(true).catch(() => false);
+    }
+  },
+  12000,
+);
 
 async function submitFresh(view: string | null, generation?: string | null) {
   return (

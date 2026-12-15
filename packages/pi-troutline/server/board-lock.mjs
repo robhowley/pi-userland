@@ -4,7 +4,7 @@ import { closeSync, openSync } from 'node:fs';
 import { type } from 'node:os';
 import path from 'node:path';
 
-export function acquireBoardLock(dir) {
+export function acquireBoardLock(dir, file = 'board.lock') {
   const platform = type();
   const options = { encoding: 'utf8', timeout: 1000, killSignal: 'SIGKILL' };
   let command, args, requirement;
@@ -26,7 +26,7 @@ export function acquireBoardLock(dir) {
     throw new Error(`troutline store locking is not supported on ${platform}. Use macOS or Linux.`);
   }
 
-  const fd = openSync(path.join(dir, 'board.lock'), 'a+', 0o600);
+  const fd = openSync(path.join(dir, file), 'a+', 0o600);
   try {
     // The helper locks the same open file description the board and its Pi children share.
     const result = spawnSync(command, args, {

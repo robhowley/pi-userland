@@ -66,6 +66,28 @@ Try `http://troutline.local:8787` from a device on the same trusted LAN. With `P
 
 This is off by default and ignored by Pi versions without `pi.getSettings()`. A directly launched board does not read Pi settings or advertise by default.
 
+### Optional server hot reload for development
+
+Set the exact boolean in Pi's `settings.json` or a trusted project's `.pi/settings.json`:
+
+```json
+{ "troutline": { "hotReload": true } }
+```
+
+Run `/reload`, `/troutline stop`, then `/troutline`. The setting only applies when starting a new board, and only to the bundled server, not `PI_TROUTLINE_SCRIPT`. Missing, `false`, and non-boolean values leave hot reload off. For a standalone development board, run this from the project you want workers to use:
+
+```sh
+PI_TROUTLINE_HOT_RELOAD=1 node /path/to/pi-troutline/server/board-watch.mjs
+```
+
+The launcher watches the bundled board and its local server modules, including the inline browser UI. It groups nearby saves, checks that the new code loads, then waits for Pi sessions to be idle before replacing the board. Changes to the extension or the launcher itself need a manual restart. The favicon is read from disk and does not trigger a restart.
+
+An idle check that cannot be confirmed delays reload. Finish work first. If an older or unresponsive terminal can't confirm idle, detach it. For an unconfirmed worker action, check the session before closing the worker or stopping the board. Terminal idle is a snapshot: a turn started in the terminal just afterward keeps running, but may stop mirroring to the board until you reattach.
+
+After a reload, refresh the page, run `/troutline` again in each terminal, and use `/open <channel>` to reopen browser workers. Logs and saved conversations stay in the same store. Nothing is replayed. If the new code doesn't load, the old board keeps serving. A startup failure after the old board closes leaves the port offline until a later edit starts a board successfully. Run the standalone launcher in the foreground to see reload errors.
+
+Use `/troutline stop` with the same store and port to cancel hot reload, even between boards or after a failed launch. Ctrl+C also works for a foreground launcher. If the board was unresponsive and shutdown could not be confirmed, check for remaining RPC workers before restarting. A surviving worker still holds the store lock.
+
 ## Browser slash commands
 
 Type `/` at the start of the composer. Search ignores case and ranks exact matches, prefixes, then matches with letters in order. Use the arrow keys and Tab or Enter to insert a suggestion without sending. Clicking or tapping also inserts it. Esc dismisses the list, so the next Enter submits the text as typed. Exact `/help` posts the board command list to the current channel on the first Enter, without starting Pi. Exact `/compact` also submits on the first Enter unless you use the arrow keys to select a different suggestion.
