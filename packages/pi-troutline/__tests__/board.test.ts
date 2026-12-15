@@ -1956,6 +1956,7 @@ test('a broken normal-prompt pipe retires its live worker without replaying prom
     );
     expect(alive(pid)).toBe(true);
     expect(await status()).toMatchObject({ status: 'starting...', online: false });
+    expect(JSON.stringify(await messages('work'))).not.toContain('has joined');
     await send('work', 'fixture-broken-second-e05d');
     await fs.writeFile(gate, 'ready');
     await waitFor(
@@ -1965,7 +1966,13 @@ test('a broken normal-prompt pipe retires its live worker without replaying prom
     );
     expect(await status()).toMatchObject({ online: false, controlView: null });
     await waitFor(() => !alive(pid), 'broken worker reaped', 1000);
-    expect(JSON.stringify(await messages('work'))).toContain('RPC ready');
+    expect(await messages('work')).toContainEqual(
+      expect.objectContaining({
+        kind: 'system',
+        text: 'pi-work [pi@project] has joined #work',
+        presentation: { type: 'worker-join', directory: 'project', cwd: harness.cwd },
+      }),
+    );
     expect(await warnings()).toEqual([
       expect.objectContaining({
         text: 'pi-work disconnected (prompt write failed: EPIPE). Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.',
@@ -5574,6 +5581,44 @@ test('browser brackets chat and system timestamps only when present', async () =
     event('message', message);
     expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts"><\/span>/);
   }
+});
+
+test('BitchX colors only marked worker joins and shows their literal workspace', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const directory = 'research <notes> "one"';
+  const cwd = `/worktrees/${directory}`;
+  const join = {
+    channel: 'work',
+    kind: 'system',
+    ts: '2026-12-15T00:07:00.000Z',
+    text: `pi-work [pi@${directory}] has joined #work`,
+    presentation: { type: 'worker-join', directory, cwd },
+  };
+  const { node, event } = await loadBrowser(
+    async (route) => {
+      if (route === '/api/channels') return Response.json([{ name: 'work', type: 'rpc' }]);
+      if (route === '/api/messages?channel=work') return Response.json([join]);
+      return Response.json([]);
+    },
+    'work',
+    'bitchx',
+  );
+  const log = node('log');
+  const joined = () => log.children.find(({ className }) => className === 'msg system bitchx-join');
+  await waitFor(joined, 'saved BitchX join');
+  const rendered = joined()!;
+  expect(rendered.children.map(({ textContent }) => textContent).join('')).toBe(
+    `[00:07]*** ${join.text}`,
+  );
+  expect(rendered.children[2]?.className).toBe('bitchx-join-nick');
+  expect(rendered.children[4]?.className).toBe('bitchx-join-host');
+  expect(rendered.children[4]?.attributes.get('title')).toBe(cwd);
+  expect(rendered.children[4]?.innerHTML).toBeUndefined();
+
+  event('message', { ...join, presentation: undefined });
+  expect(log.children.at(-1)?.className).toBe('msg system');
+  expect(log.children.at(-1)?.innerHTML).toContain('research &lt;notes&gt;');
 });
 
 test('typed /help posts a stored reference to the selected channel on the first Enter without starting Pi', async () => {

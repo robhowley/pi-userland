@@ -838,9 +838,11 @@ function ensureRpcWorker(ch) {
         if (rpcWorkers.get(ch) !== worker) continue;
         worker.readout = workerReadout(event.data);
         setChannelStatus(ch, 'idle', false);
+        const directory = path.basename(cwd) || cwd;
         appendMessage(ch, {
           kind: 'system',
-          text: `pi-${ch} [pi@local] has joined #${ch} (RPC ready, cwd: ${cwd})`,
+          text: `pi-${ch} [pi@${directory}] has joined #${ch}`,
+          presentation: { type: 'worker-join', directory, cwd },
         });
         if (stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
@@ -2061,6 +2063,10 @@ function renderHtml() {
     .bitchx-delimiter { color: var(--ansi-cyan); }
     .bitchx-delimiter-alt { color: var(--ansi-blue); }
     [data-theme="bitchx"] .bitchx-system-marker { color: var(--ansi-cyan); font-weight: bold; }
+    [data-theme="bitchx"] .msg.bitchx-join { color: var(--text); }
+    .bitchx-join-nick { color: var(--ansi-cyan); font-weight: bold; }
+    .bitchx-join-host { color: color-mix(in srgb, var(--ansi-cyan) 70%, var(--bg)); }
+    .bitchx-join-bracket { color: #808080; }
     [data-theme="bitchx"] .startup-splash {
       display: block;
       flex: none;
@@ -3559,7 +3565,22 @@ function renderHtml() {
     const div = document.createElement("div");
     const hhmm = (m.ts || "").slice(11, 16);
     const time = hhmm ? "[" + hhmm + "]" : "";
-    if (m.kind === "system") {
+    const presentation = m.presentation;
+    if (m.kind === 'system' && currentTheme === 'bitchx' && presentation?.type === 'worker-join') {
+      div.className = 'msg system bitchx-join';
+      const stamp = workerUiText('span', time);
+      stamp.className = 'ts';
+      const nick = workerUiText('span', 'pi-' + m.channel);
+      nick.className = 'bitchx-join-nick';
+      const host = workerUiText('span', 'pi@' + presentation.directory);
+      host.className = 'bitchx-join-host';
+      host.setAttribute('title', presentation.cwd);
+      const open = workerUiText('span', ' [');
+      const close = workerUiText('span', ']');
+      open.className = close.className = 'bitchx-join-bracket';
+      for (const part of [stamp, workerUiText('span', '*** '), nick, open, host, close,
+        workerUiText('span', ' has joined #' + m.channel)]) div.appendChild(part);
+    } else if (m.kind === "system") {
       div.className = "msg system";
       let prefix = "* ";
       if (currentTheme === "bitchx") prefix = '<span class="bitchx-system-marker">-!-</span> ';

@@ -83,7 +83,11 @@ async function checkWorker(harness, name) {
   );
   const messages = await harness.request(`/api/messages?channel=${name}`);
   assert.equal(channel.status, 'idle');
-  assert(messages.some((m) => m.text.includes('RPC ready')));
+  const join = messages.find((m) => m.presentation?.type === 'worker-join');
+  const directory = path.basename(harness.cwd);
+  assert.equal(join?.kind, 'system');
+  assert.equal(join?.text, `pi-${name} [pi@${directory}] has joined #${name}`);
+  assert.deepEqual(join?.presentation, { type: 'worker-join', directory, cwd: harness.cwd });
   const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
     .trim()
     .split('\n')
