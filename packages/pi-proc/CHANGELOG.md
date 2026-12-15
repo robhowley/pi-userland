@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.5.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.4.0...pi-proc-v1.5.0) (2026-12-15)
+
+
+### Features
+
+* **pi-proc:** add managed run deadlines ([#328](https://github.com/robhowley/pi-userland/issues/328)) ([c343a46](https://github.com/robhowley/pi-userland/commit/c343a46047d2bd2bc3be7ba429b281c65c184487))
+* **pi-proc:** add opt-in session forks ([#332](https://github.com/robhowley/pi-userland/issues/332)) ([a1a821e](https://github.com/robhowley/pi-userland/commit/a1a821e1a4cd5644d70df1e3a692162d1b6ea9ec))
+* **pi-proc:** show more runs in tall terminals ([#324](https://github.com/robhowley/pi-userland/issues/324)) ([387a8a2](https://github.com/robhowley/pi-userland/commit/387a8a26a560f51a552e29e07e9c88355b5b6f01))
+* **pi-proc:** show resume requests in /proc ls ([#325](https://github.com/robhowley/pi-userland/issues/325)) ([ed266d6](https://github.com/robhowley/pi-userland/commit/ed266d6ba9a451ae8760671303ccb35be3158796))
+* **pi-proc:** stop selected runs from the ledger ([#331](https://github.com/robhowley/pi-userland/issues/331)) ([35c787a](https://github.com/robhowley/pi-userland/commit/35c787a8917a31ab559b718d8075044741dac31f))
+
+
+### Bug Fixes
+
+* **pi-proc:** clarify how Pi processes power subagents and background tasks ([#333](https://github.com/robhowley/pi-userland/issues/333)) ([d07bf03](https://github.com/robhowley/pi-userland/commit/d07bf036f9b017496a8af2a627b2dada7e0b900d))
+
 ## [1.4.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.3.1...pi-proc-v1.4.0) (2026-12-11)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v2.1.0...pi-merge-ready-v2.2.0) (2026-12-15)
+
+
+### Features
+
+* **pi-merge-ready:** show GitHub stack merge routes ([#330](https://github.com/robhowley/pi-userland/issues/330)) ([c5b37ea](https://github.com/robhowley/pi-userland/commit/c5b37ea3dfc285d2d26e7490f1c6e11aa5aff618))
+
 ## [2.1.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v2.0.0...pi-merge-ready-v2.1.0) (2026-12-08)
 
 
