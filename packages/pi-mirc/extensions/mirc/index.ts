@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { VERSION, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { boardStoreId, resolveBoardDir } from '../../server/board-location.mjs';
 import {
   CONTROL_PROTOCOL,
   failed,
@@ -18,6 +19,13 @@ import {
 
 const USAGE =
   '/mirc [channel] to start and attach; /mirc detach (or off) to disconnect; /mirc stop to stop the board.';
+
+type BoardHealth = {
+  ok?: unknown;
+  lanUrl?: unknown;
+  mircStoreId?: unknown;
+  mircHostStop?: unknown;
+};
 
 type Attachment = {
   channel: string;
@@ -53,23 +61,39 @@ export default function (pi: ExtensionAPI) {
     return result;
   }
 
-  async function health(): Promise<string | undefined> {
+  function checkStore(actual: unknown, expected: string) {
+    if (typeof actual !== 'string' || !actual) {
+      throw new Error(
+        `The listener at ${baseUrl} did not identify its mPiRC store. Check the listener before retrying.`,
+      );
+    }
+    if (actual !== expected) {
+      throw new Error(
+        `The listener at ${baseUrl} uses a different mPiRC store. Check PI_MIRC_DIR.`,
+      );
+    }
+  }
+
+  async function health(expected: string): Promise<string | undefined> {
+    let body: BoardHealth | null = null;
     try {
-      const res = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(250) });
-      if (res.ok) {
-        const body = (await res.json()) as { ok?: boolean; lanUrl?: string };
-        if (body.ok === true) return body.lanUrl || baseUrl;
-      } else {
-        await res.body?.cancel();
-      }
+      const res = await fetch(`${baseUrl}/api/health`, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(250),
+      });
+      if (res.ok) body = (await res.json()) as BoardHealth | null;
+      else await res.body?.cancel();
     } catch {
       // No healthy board listening yet.
     }
-    return undefined;
+    if (body?.ok !== true) return undefined;
+    checkStore(body.mircStoreId, expected);
+    return typeof body.lanUrl === 'string' ? body.lanUrl : baseUrl;
   }
 
   async function stopBoard(ctx: ExtensionContext) {
     try {
+      const dir = resolveBoardDir();
       const probe = await fetch(`${baseUrl}/api/health`, {
         redirect: 'error',
         signal: AbortSignal.timeout(1000),
@@ -85,7 +109,7 @@ export default function (pi: ExtensionAPI) {
         await probe.body?.cancel();
         throw new Error(`health check returned HTTP ${probe.status}`);
       }
-      const health = (await probe.json()) as { ok?: unknown; mircHostStop?: unknown } | null;
+      const health = (await probe.json()) as BoardHealth | null;
       if (health?.ok !== true) throw new Error('the listener did not report a healthy board');
       const capability = health.mircHostStop;
       if (typeof capability !== 'string' || !/^mirc-stop-v1:[a-f0-9-]{36}$/.test(capability)) {
@@ -96,6 +120,7 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
+      checkStore(health.mircStoreId, boardStoreId(dir));
       const response = await fetch(`${baseUrl}/api/host/stop`, {
         method: 'POST',
         headers: { 'X-Mirc-Host-Stop': capability },
@@ -120,8 +145,8 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  async function ensureServerRunning(cwd: string): Promise<string> {
-    const existing = await health();
+  async function ensureServerRunning(cwd: string, expected: string): Promise<string> {
+    const existing = await health(expected);
     if (existing) return existing;
 
     const settings = pi.getSettings?.() as { mirc?: { enableLocalHostname?: unknown } } | undefined;
@@ -152,7 +177,7 @@ export default function (pi: ExtensionAPI) {
       const deadline = Date.now() + 5000;
       while (!failure && Date.now() < deadline) {
         await delay(100);
-        const url = await health();
+        const url = await health(expected);
         if (url) {
           ready = true;
           return url;
@@ -174,6 +199,7 @@ export default function (pi: ExtensionAPI) {
     const res = await fetch(`${baseUrl}${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      redirect: 'error',
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(1500),
     });
@@ -438,11 +464,16 @@ export default function (pi: ExtensionAPI) {
           return;
         }
 
+        const previous = attachment;
         try {
-          const lanUrl = await ensureServerRunning(ctx.cwd);
+          const dir = resolveBoardDir();
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          const mircStoreId = boardStoreId(dir);
+          const lanUrl = await ensureServerRunning(ctx.cwd, mircStoreId);
           const channel = sub || path.basename(ctx.cwd);
           await detach();
           const res = await postJson('/api/attach', {
+            mircStoreId,
             channel,
             cwd: ctx.cwd,
             topic: `Terminal session in ${ctx.cwd}`,
@@ -474,8 +505,8 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.setStatus('mirc', `IRC #${info.channel}`);
           ctx.ui.notify(`Attached to #${info.channel} → ${info.lanUrl || lanUrl}`, 'info');
         } catch (err) {
-          await detach();
-          ctx.ui.setStatus('mirc', undefined);
+          if (attachment !== previous) await detach();
+          if (!attachment) ctx.ui.setStatus('mirc', undefined);
           ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
         }
       }),

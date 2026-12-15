@@ -152,13 +152,13 @@ function state(data) {
   };
 }
 
-export function probeWorkerRpcSupport(executable, args, cwd, signal) {
+export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal) {
   // Check alongside spawn, not later against a possibly upgraded executable.
   // The session settings floor also covers prompt replies with a disposition.
   return new Promise((resolve) => {
     execFile(
       executable,
-      [...args, '--version'],
+      [...entryArgs, '--version'],
       { cwd, signal, timeout: 2_500, killSignal: 'SIGKILL', maxBuffer: 4096 },
       (err, stdout) => resolve(!err && supportsSessionSettings(stdout.trim())),
     );

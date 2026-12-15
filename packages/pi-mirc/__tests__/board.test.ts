@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import { closeSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -8,9 +9,11 @@ import { runInNewContext } from 'node:vm';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, test, vi } from 'vitest';
 import mirc from '../extensions/mirc/index.ts';
+import { acquireBoardLock } from '../server/board-lock.mjs';
+import { boardStoreId } from '../server/board-location.mjs';
 import type { SessionReadout } from '../server/control-protocol.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
-import { setup, waitFor } from './harness.mjs';
+import { boardScript, setup, waitFor } from './harness.mjs';
 
 let harness: Awaited<ReturnType<typeof setup>>;
 
@@ -43,6 +46,13 @@ async function state(name: string) {
 const send = (channel: string, text: string, view?: string | null) =>
   harness.request('/api/send', { channel, text, view });
 
+function reopenWorker(channel: string, prompt = '') {
+  return waitFor(async () => {
+    const result = (await send('lobby', `/new ${channel} ${prompt}`)) as { switchTo?: string };
+    return result.switchTo === channel;
+  }, `${channel} can reopen`);
+}
+
 async function control(
   channel: string,
   action: string,
@@ -59,7 +69,11 @@ async function control(
   return res.json() as Promise<{ ok: boolean; error?: string }>;
 }
 
-function extension(getSettings?: () => unknown, overrides: NodeJS.ProcessEnv = {}) {
+function extension(
+  getSettings?: () => unknown,
+  overrides: NodeJS.ProcessEnv = {},
+  cwd = harness.cwd,
+) {
   for (const [key, value] of Object.entries({ ...harness.env, ...overrides }))
     vi.stubEnv(key, value);
   vi.stubEnv('PI_MIRC_SCRIPT', undefined);
@@ -90,7 +104,7 @@ function extension(getSettings?: () => unknown, overrides: NodeJS.ProcessEnv = {
   const handler = registerCommand.mock.calls[0]![1].handler;
   const ui = { notify: vi.fn(), setStatus: vi.fn() };
   const ctx = {
-    cwd: harness.cwd,
+    cwd,
     mode: 'tui',
     ui,
     isIdle,
@@ -197,9 +211,12 @@ test('/mirc reports a board bind failure, then starts, attaches and detaches on 
 test('/mirc uses port 8787 when only the obsolete port variable is set', async () => {
   harness = await setup();
   const { command } = extension(undefined, { PI_MIRC_PORT: undefined, PI_BOARD_PORT: '9000' });
+  await fs.mkdir(harness.env.PI_MIRC_DIR);
   const fetch = vi
     .fn()
-    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(
+      Response.json({ ok: true, mircStoreId: boardStoreId(harness.env.PI_MIRC_DIR) }),
+    )
     .mockResolvedValueOnce(Response.json({ error: 'no test attachment' }, { status: 409 }));
   vi.stubGlobal('fetch', fetch);
 
@@ -208,6 +225,217 @@ test('/mirc uses port 8787 when only the obsolete port variable is set', async (
     'http://127.0.0.1:8787/api/health',
     'http://127.0.0.1:8787/api/attach',
   ]);
+});
+
+test.each(['absolute XDG state home', 'relative XDG state home', 'unset XDG state home'])(
+  'the board is reused across projects with %s, without changing worker or attachment cwd',
+  async (stateHomeKind) => {
+    harness = await setup();
+    await harness.releasePort();
+    const otherCwd = path.join(harness.root, 'other-project');
+    const starts = path.join(harness.root, 'starts');
+    const gate = path.join(harness.root, 'rpc-gate');
+    const exe = path.join(harness.root, 'worker');
+    await fs.mkdir(otherCwd);
+    await fs.writeFile(gate, 'ready');
+    await fs.writeFile(exe, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, {
+      mode: 0o755,
+    });
+    const xdg =
+      stateHomeKind === 'absolute XDG state home'
+        ? harness.env.XDG_STATE_HOME
+        : stateHomeKind === 'relative XDG state home'
+          ? 'relative-state'
+          : undefined;
+    const dir = path.join(
+      xdg === harness.env.XDG_STATE_HOME ? xdg : path.join(harness.env.HOME, '.local', 'state'),
+      'mpirc',
+    );
+    const env = {
+      PI_MIRC_DIR: undefined,
+      XDG_STATE_HOME: xdg,
+      PI_MIRC_PI: exe,
+      TEST_RPC_GATE: gate,
+      TEST_RPC_WIRE: path.join(harness.root, 'wire'),
+      TEST_RPC_STARTS: starts,
+    };
+    const first = extension(undefined, env);
+    await first.command('');
+    expect(await state('project')).toMatchObject({ cwd: harness.cwd });
+    const pid = await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8');
+    const second = extension(undefined, env, otherCwd);
+    await second.command('');
+    expect(await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8')).toBe(pid);
+    expect(await state('other-project')).toMatchObject({ cwd: otherCwd });
+    expect(await harness.request('/api/health')).toMatchObject({ mircStoreId: boardStoreId(dir) });
+    await expect(fs.stat(path.join(harness.cwd, '.pi-irc-board'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await send('other-project', '/new plain');
+    await waitFor(async () => (await state('plain'))?.online, 'plain worker');
+    await send('other-project', `/new explicit --cwd "${otherCwd}"`);
+    await waitFor(async () => (await state('explicit'))?.online, 'explicit worker');
+    expect(await workerStarts(starts)).toEqual([
+      {
+        pid: expect.any(Number),
+        cwd: harness.cwd,
+        session: path.join(dir, 'channels', 'plain.pi.jsonl'),
+      },
+      {
+        pid: expect.any(Number),
+        cwd: otherCwd,
+        session: path.join(dir, 'channels', 'explicit.pi.jsonl'),
+      },
+    ]);
+    await second.command('stop');
+    expect(second.ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('Stopped the mPiRC board'),
+      'info',
+    );
+  },
+);
+
+test('wrong-store attach and stop are refused, and stop does not create a store', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const wrong = path.join(harness.root, 'wrong-store');
+  const terminal = extension(undefined, { PI_MIRC_DIR: wrong });
+  await terminal.command('stop');
+  await expect(fs.stat(wrong)).rejects.toMatchObject({ code: 'ENOENT' });
+  await fs.mkdir(wrong);
+  const fetch = vi.fn(harness.fetchBoard);
+  vi.stubGlobal('fetch', fetch);
+  for (const cmd of ['desk', 'stop']) {
+    await terminal.command(cmd);
+    expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('different mPiRC store'),
+      'error',
+    );
+  }
+  expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+    '/api/health',
+    '/api/health',
+  ]);
+
+  // The actual listener must check the identity even after a successful local health probe.
+  for (const body of [{ channel: 'desk' }, { channel: 'desk', mircStoreId: boardStoreId(wrong) }]) {
+    const res = await harness.fetchBoard(`${harness.url}/api/attach`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({
+      ok: false,
+      error: 'Cannot attach to a different mPiRC store.',
+    });
+  }
+  expect(await state('desk')).toBeUndefined();
+  expect(await harness.request('/api/health')).toMatchObject({ ok: true });
+});
+
+test('an absolute override is required before starting or attaching', async () => {
+  harness = await setup();
+  const terminal = extension(undefined, { PI_MIRC_DIR: 'relative' });
+  await terminal.command('desk');
+  expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+    'PI_MIRC_DIR must be an absolute path.',
+    'error',
+  );
+  const board = harness.launch(process.execPath, [boardScript], { PI_MIRC_DIR: 'relative' });
+  expect(await board.closed).toBe(1);
+  expect(board.stderr()).toContain('PI_MIRC_DIR must be an absolute path.');
+  await expect(fs.stat(path.join(harness.cwd, 'relative'))).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+});
+
+test.each(['missing', 'unsupported'])(
+  'the board fails closed when the lock helper is %s',
+  async (mode) => {
+    harness = await setup();
+    await harness.releasePort();
+    const board = harness.launch(process.execPath, [boardScript], { TEST_LOCK_HELPER: mode });
+    expect(await board.closed).toBe(1);
+    expect(board.stderr()).toMatch(
+      mode === 'missing'
+        ? /lock.*(?:\/usr\/bin\/lockf|util-linux)/is
+        : /locking is not supported on UnverifiedOS/,
+    );
+    await expect(fs.stat(path.join(harness.env.PI_MIRC_DIR, 'channels'))).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await harness.startBoard();
+  },
+);
+
+test('a physical store is locked across ports and symlink aliases, without blocking other stores', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const alias = path.join(harness.root, 'alias');
+  const first = (await harness.request('/api/health')) as { mircStoreId: string };
+  await fs.symlink(harness.env.PI_MIRC_DIR, alias);
+  const other = await setup();
+  try {
+    await other.releasePort();
+    const refused = other.launch(process.execPath, [boardScript], { PI_MIRC_DIR: alias });
+    expect(await refused.closed).toBe(1);
+    expect(refused.stderr()).toContain('mPiRC store is already in use');
+    await other.startBoard();
+    const another = await other.request('/api/health');
+    expect(another).toMatchObject({ mircStoreId: expect.any(String) });
+    expect(another).not.toMatchObject({ mircStoreId: first.mircStoreId });
+    const terminal = extension(undefined, { PI_MIRC_DIR: alias });
+    await terminal.command('desk');
+    expect(await state('desk')).toMatchObject({ online: true });
+    await terminal.command('stop');
+    expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('Stopped the mPiRC board'),
+      'info',
+    );
+    const lockPath = path.join(alias, 'board.lock');
+    expect((await fs.stat(lockPath)).isFile()).toBe(true);
+    closeSync(acquireBoardLock(alias));
+  } finally {
+    await other.cleanup();
+  }
+});
+
+test('SIGKILL does not release the store while an RPC child can still write its session', async () => {
+  harness = await setup();
+  const gate = path.join(harness.root, 'ready');
+  const crashGate = path.join(harness.root, 'end-writer');
+  const session = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.pi.jsonl');
+  await fs.writeFile(gate, 'ready');
+  const board = await harness.startBoard({
+    PI_MIRC_HOST_CLI: fixture,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_WIRE: path.join(harness.root, 'wire'),
+    TEST_RPC_CRASH_GATE: crashGate,
+  });
+  try {
+    await send('lobby', '/new work');
+    await waitFor(async () => (await state('work'))?.online, 'worker ready before board crash');
+    board.child.kill('SIGKILL');
+    await board.closed;
+    await waitFor(() => fs.readFile(session, 'utf8').catch(() => undefined), 'late session write');
+    const refused = harness.launch(process.execPath, [boardScript]);
+    expect(await refused.closed).toBe(1);
+    expect(refused.stderr()).toContain('mPiRC store is already in use');
+  } finally {
+    await fs.writeFile(crashGate, '');
+  }
+  await waitFor(() => {
+    try {
+      closeSync(acquireBoardLock(harness.env.PI_MIRC_DIR));
+      return true;
+    } catch (err) {
+      if (!(err instanceof Error) || !err.message.includes('already in use')) throw err;
+      return false;
+    }
+  }, 'the last writer releases its descriptor');
+  await harness.startBoard();
+  expect(await state('work')).toMatchObject({ status: 'offline' });
+  expect(await fs.readFile(session, 'utf8')).toBe('late session write\n');
 });
 
 const lan = '192.0.2.25';
@@ -350,6 +578,41 @@ test.each(['missing', 'exit'])(
   },
 );
 
+test('SIGTERM during the first bind releases the store without opening the second listener', async () => {
+  harness = await setup();
+  const gate = path.join(harness.root, 'bind-gate');
+  const board = harness.launch(process.execPath, [boardScript], {
+    TEST_LAN_IP: lan,
+    TEST_BIND_GATE: gate,
+  });
+  try {
+    const port = await waitFor(
+      () => fs.readFile(`${gate}.bound`, 'utf8').catch(() => undefined),
+      'first bind',
+    );
+    const origin = `http://127.0.0.1:${port}`;
+    const health = await guardBoardFetch(
+      origin,
+      harness.env.TEST_BOARD_TOKEN,
+    )(`${origin}/api/health`);
+    expect(health.status).toBe(503);
+    await health.body?.cancel();
+    board.child.kill('SIGTERM');
+    const contender = harness.launch(process.execPath, [boardScript]);
+    expect(await contender.closed).toBe(1);
+    expect(contender.stderr()).toContain('mPiRC store is already in use');
+    await fs.writeFile(gate, '');
+    await board.closed;
+    expect(board.child.signalCode).toBe('SIGTERM');
+    expect(await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).toBe(
+      `${lan}:${harness.port}\n`,
+    );
+    await harness.startBoard();
+  } finally {
+    await fs.writeFile(gate, '');
+  }
+});
+
 test.each(['SIGINT', 'SIGHUP'] as const)('the board reaps Bonjour on %s', async (signal) => {
   harness = await setup();
   const board = await harness.startBoard({
@@ -370,8 +633,18 @@ test('host stop refuses browser and LAN requests without disconnecting Pi', asyn
   await harness.startBoard({ TEST_LAN_IP: lan, TEST_BOARD_LAN_PORT: lanPortFile });
   const lanOrigin = `http://127.0.0.1:${await fs.readFile(lanPortFile, 'utf8')}`;
   const lanFetch = guardBoardFetch(lanOrigin, harness.env.TEST_BOARD_TOKEN);
-  const lanHealth = await (await lanFetch(`${lanOrigin}/api/health`)).json();
-  expect(lanHealth).not.toHaveProperty('mircHostStop');
+  const lanHealth = await (
+    await lanFetch(`${lanOrigin}/api/health`, {
+      headers: { Host: `127.0.0.1:${harness.port}`, 'X-Forwarded-For': '127.0.0.1' },
+    })
+  ).json();
+  const originHealth = await (
+    await harness.fetchBoard(`${harness.url}/api/health`, { headers: { Origin: harness.url } })
+  ).json();
+  for (const health of [lanHealth, originHealth]) {
+    expect(health).not.toHaveProperty('mircHostStop');
+    expect(health).not.toHaveProperty('mircStoreId');
+  }
   const { mircHostStop } = (await harness.request('/api/health')) as { mircHostStop: string };
   expect(mircHostStop).toMatch(/^mirc-stop-v1:/);
   const header = { 'X-Mirc-Host-Stop': mircHostStop };
@@ -454,6 +727,7 @@ test('/mirc stop reaps a busy worker and Bonjour, ends streams and allows restar
   );
   expect(alive(workerPid)).toBe(false);
   expect(alive(registrarPid)).toBe(false);
+  closeSync(acquireBoardLock(harness.env.PI_MIRC_DIR));
   expect(await frames).toContain(': connected');
   await waitFor(
     () => attached.ui.notify.mock.calls.some(([message]) => message.includes('disconnected')),
@@ -1181,7 +1455,12 @@ test('a healthy foreign listener cannot receive test or /mirc mutations', async 
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Connection', 'close');
     if (advertiseIdentity) res.setHeader(identityHeader, harness.env.TEST_BOARD_TOKEN);
-    res.end(JSON.stringify({ ok: true, channel: 'desk' }));
+    res.end(
+      JSON.stringify({
+        ok: true,
+        mircHostStop: 'mirc-stop-v1:00000000-0000-0000-0000-000000000000',
+      }),
+    );
   });
   foreign.listen(harness.port, '127.0.0.1');
   await once(foreign, 'listening');
@@ -1193,8 +1472,15 @@ test('a healthy foreign listener cannot receive test or /mirc mutations', async 
       expect.stringMatching(/EADDRINUSE.*retry \/mirc/s),
       'error',
     );
-    // Even a matching probe must not permit a mutation over a replacement connection.
+    // Even a matching test header does not identify the store or permit a new connection.
     advertiseIdentity = true;
+    for (const cmd of ['Desk', 'stop']) {
+      await command(cmd);
+      expect(ui.notify).toHaveBeenLastCalledWith(
+        expect.stringContaining('did not identify its mPiRC store'),
+        'error',
+      );
+    }
     await expect(send('lobby', '/new unsafe')).rejects.toThrow(
       'verified test board connection closed',
     );
@@ -1440,7 +1726,7 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
     }
     expect(await fs.readFile(silentSession, 'utf8')).toBe('fixture-session-contents-659c\n');
     await fs.writeFile(gate, 'ready');
-    await send('lobby', '/new mismatch fresh after timeout');
+    await reopenWorker('mismatch', 'fresh after timeout');
     await waitFor(
       async () =>
         JSON.stringify(await messages('mismatch')).includes(
@@ -1559,7 +1845,7 @@ test('/kill reaps a starting worker and its timers do not affect a ready replace
     expect(await state('stubborn')).toBeUndefined();
 
     await fs.writeFile(path.join(harness.root, 'gate'), 'ready');
-    await send('lobby', '/new stubborn');
+    await reopenWorker('stubborn');
     await waitFor(async () => (await state('stubborn'))?.online, 'ready replacement');
     await delay(2_000); // Both original deadlines would have elapsed by now.
     expect(await state('stubborn')).toMatchObject({ status: 'idle', online: true });
@@ -1572,6 +1858,66 @@ test('/kill reaps a starting worker and its timers do not affect a ready replace
       process.kill(pid, 'SIGKILL');
       await waitFor(() => !alive(pid), 'stubborn worker cleanup', 2000);
     }
+  }
+});
+
+test('a retired worker keeps its channel until close, even after exit and /kill', async () => {
+  harness = await setup();
+  const exe = path.join(harness.root, 'worker');
+  const gate = path.join(harness.root, 'gate');
+  const closeGate = path.join(harness.root, 'close-gate');
+  const starts = path.join(harness.root, 'starts');
+  const wire = path.join(harness.root, 'wire');
+  await fs.writeFile(exe, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, {
+    mode: 0o755,
+  });
+  await fs.writeFile(gate, 'reject');
+  await harness.startBoard({
+    PI_MIRC_PI: exe,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_HOLD_STDOUT: closeGate,
+    TEST_RPC_STARTS: starts,
+    TEST_RPC_WIRE: wire,
+    TEST_STUBBORN_PID: path.join(harness.root, 'worker.pid'),
+  });
+  try {
+    await send('lobby', '/new work');
+    await waitFor(async () => (await state('work'))?.status === 'startup failed', 'retired worker');
+    const { pid } = (await workerStarts(starts))[0]!;
+    await waitFor(() => !alive(pid), 'worker exited while inherited stdout is still open');
+    await send('work', 'do not queue this prompt');
+    expect(await messages('work')).toContainEqual(
+      expect.objectContaining({ text: expect.stringContaining('still closing') }),
+    );
+    expect(await chatEchoes('work', 'do not queue this prompt')).toEqual([]);
+
+    await send('lobby', '/kill work');
+    expect(await send('lobby', '/new work and do not queue this either')).not.toHaveProperty(
+      'switchTo',
+    );
+    const terminal = extension();
+    await terminal.command('work');
+    expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('still closing'),
+      'error',
+    );
+    expect(await state('work')).toBeUndefined();
+    expect(await workerStarts(starts)).toHaveLength(1);
+
+    await fs.writeFile(gate, 'ready');
+    await fs.writeFile(closeGate, '');
+    await reopenWorker('work');
+    await waitFor(async () => (await state('work'))?.online, 'replacement ready');
+    expect(await fs.readFile(wire, 'utf8')).not.toContain('do not queue');
+    const replacement = (await workerStarts(starts))[1]!;
+    await send('lobby', '/kill work');
+    await waitFor(
+      () => !alive(replacement.pid),
+      'SIGKILL reaps the ready child that ignores SIGTERM',
+      2500,
+    );
+  } finally {
+    await fs.writeFile(closeGate, '');
   }
 });
 
@@ -1596,7 +1942,7 @@ async function startControlWorker(version?: string) {
     TEST_RPC_VERSION: version,
   });
   const start = async (name: string) => {
-    await send('lobby', `/new ${name}`);
+    await reopenWorker(name);
     await waitFor(async () => (await state(name))?.controlView, `${name} ready`);
   };
   const commands = async () =>
@@ -2923,13 +3269,13 @@ test('the browser /new command queues its prompt and keeps a literal cwd across 
     expect(await state('work-trees')).toBeUndefined(); // The cwd reservation survives /kill.
 
     await fs.writeFile(gate, 'reject');
-    await send('lobby', '/new work-trees');
+    await reopenWorker('work-trees');
     await waitFor(
       async () => (await state('work-trees'))?.status === 'startup failed',
       'bound worker startup fails',
     );
     await fs.writeFile(gate, 'ready');
-    await send('lobby', '/new work-trees');
+    await reopenWorker('work-trees');
     await ready('work-trees');
 
     const legacyPrompt = '--CWD discuss --cwd later';
@@ -2943,7 +3289,7 @@ test('the browser /new command queues its prompt and keeps a literal cwd across 
     await send('lobby', '/new work-trees');
     await ready('work-trees');
     await send('work-trees', '/kill');
-    await send('lobby', '/new work-trees');
+    await reopenWorker('work-trees');
     await ready('work-trees');
     const restored = (await workerStarts(starts)).filter(
       ({ session }) => session === first.session,
@@ -2959,7 +3305,7 @@ test('the browser /new command queues its prompt and keeps a literal cwd across 
 
     await send('work-trees', '/kill');
     await fs.rmdir(cwd);
-    await send('lobby', '/new work-trees unsent prompt');
+    await reopenWorker('work-trees', 'unsent prompt');
     expect(await state('work-trees')).toMatchObject({ status: 'startup failed', online: false });
     const failures = await startupFailures('work-trees');
     expect(failures).toHaveLength(2); // Startup rejection plus one missing-directory failure.
