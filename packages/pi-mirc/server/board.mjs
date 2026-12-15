@@ -73,11 +73,8 @@ function helpLines(commands) {
     ([name, { args, description }]) => `  ${commandUsage(name, args)}  ${description}`,
   );
 }
-const LOBBY_TOPIC =
-  'Commands: ' +
-  Object.entries(BOARD_COMMANDS)
-    .map(([name, { args }]) => commandUsage(name, args))
-    .join(' | ');
+const OLD_LOBBY_TOPIC =
+  'Commands: /new <channel> [--cwd "/absolute/path"] [prompt] | /theme <name> | /topic <text> | /session | /stop | /abort | /kill [channel] | /help';
 const BOARD_HELP = [
   'Board commands:',
   ...helpLines(BOARD_COMMANDS),
@@ -141,7 +138,6 @@ function loadMeta() {
         lobby: {
           name: 'lobby',
           type: 'lobby',
-          topic: LOBBY_TOPIC,
           cwd: process.cwd(),
         },
       },
@@ -169,8 +165,10 @@ function openStore() {
   fs.mkdirSync(channelsDir, { recursive: true });
   meta = loadMeta();
   if (!meta.channels.lobby) {
-    meta.channels.lobby = { name: 'lobby', type: 'lobby', topic: LOBBY_TOPIC, cwd: process.cwd() };
+    meta.channels.lobby = { name: 'lobby', type: 'lobby', cwd: process.cwd() };
     saveMeta(meta);
+  } else if (meta.channels.lobby.topic === OLD_LOBBY_TOPIC) {
+    delete meta.channels.lobby.topic;
   }
   for (const channel of Object.values(meta.channels)) {
     if (channel.type === 'rpc' || channel.type === 'attached') {
@@ -1839,8 +1837,8 @@ function renderHtml() {
   </header>
 
   <div class="tabs" id="tabs"></div>
-  <div class="topic-bar">
-    <span class="topic-text" id="topicText">Loading...</span>
+  <div class="topic-bar" id="topicBar" hidden>
+    <span class="topic-text" id="topicText"></span>
   </div>
 
   <section class="session-panel" id="sessionPanel" aria-label="Session controls" hidden>
@@ -1960,7 +1958,8 @@ function renderHtml() {
 
     const cur = channels.find(c => c.name === currentChannel) || channels[0];
     if (cur) {
-      document.getElementById("topicText").textContent = cur.topic || "#" + cur.name;
+      document.getElementById("topicBar").hidden = !cur.topic;
+      document.getElementById("topicText").textContent = cur.topic || "";
       document.getElementById("mircTitle").textContent = \`mIRC32 - [#\${cur.name}]\`;
       document.getElementById("macTitle").textContent = \`pi-local / #\${cur.name}\`;
 
