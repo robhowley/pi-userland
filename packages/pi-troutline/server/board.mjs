@@ -2096,10 +2096,16 @@ function renderHtml() {
     .topic-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     /* Main Workspace (Supports Desktop-style Nicklist Drawer on Wide Screens for mIRC/Textual/Quassel/TheLounge) */
-    .workspace {
+    .board-main {
+      position: relative;
+      display: grid;
+      grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
       flex: 1;
+    }
+    .workspace {
       display: flex;
       overflow: hidden;
+      contain: size;
     }
     .log {
       flex: 1;
@@ -2259,16 +2265,14 @@ function renderHtml() {
     [data-theme="quassel"] .new-marker { display: flex; }
 
     /* Status / Telemetry Bar */
-    .status-line {
+    .status-line, .extension-status {
       padding: 6px 12px;
       font-size: 12px;
       font-family: var(--font-mono);
-      color: var(--status);
-      background: var(--panel);
+      background: var(--telemetry-bg, var(--panel));
       border-top: 1px solid var(--border);
-      display: none;
-      flex-shrink: 0;
     }
+    .status-line { display: none; color: var(--status); }
     .status-line.visible { display: block; }
     [data-theme="bitchx"] .status-line { display: none; }
 
@@ -2276,8 +2280,47 @@ function renderHtml() {
     [data-theme="erc"] .status-line {
       display: block;
     }
-    [data-theme="irssi"] .status-line { background: #0000aa; color: #ffffff; border-top: none; }
-    [data-theme="erc"] .status-line { background: #303030; color: #e4e4e4; }
+    [data-theme="irssi"] .status-band { --telemetry-bg: #0000aa; }
+    [data-theme="erc"] .status-band { --telemetry-bg: #303030; }
+    [data-theme="irssi"] :is(.status-line, .extension-status) { color: #ffffff; border-top: none; }
+    [data-theme="erc"] :is(.status-line, .extension-status) { color: #e4e4e4; }
+    .extension-status summary {
+      display: flex;
+      align-items: center;
+      gap: 1ch;
+      width: fit-content;
+      max-width: 100%;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .extension-status summary::-webkit-details-marker { display: none; }
+    .extension-status :is(summary, ul):focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+    .extension-status[open] summary > :first-child { text-decoration: underline; }
+    .extension-status-preview {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space-collapse: preserve-spaces;
+    }
+    .extension-status-list {
+      /* Open over the log. If it shrinks away, use one line of the status band. */
+      position: absolute;
+      grid-area: 1 / 1 / 2 / 2;
+      inset: auto 0 min(0px, calc(100% - 2em));
+      z-index: 1;
+      max-height: min(12rem, 25dvh, max(100%, 2em));
+      overflow: auto;
+      margin: 0;
+      padding: 3px 12px;
+      background: var(--telemetry-bg, var(--panel));
+      border-bottom: 1px solid var(--border);
+      list-style: none;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .extension-status-list li + li { margin-top: .25em; }
+    @media (max-width: 480px) { .extension-status-preview { display: none; } }
+    @media (pointer: coarse) { .extension-status summary { min-height: 24px; } }
 
     .session-readout {
       padding: 6px 10px 0;
@@ -2301,7 +2344,20 @@ function renderHtml() {
       font: 12px/1.35 var(--font-mono);
     }
     .bitchx-windows-line { background: #061529; }
-    .bitchx-telemetry { background: #0a2244; overflow-wrap: anywhere; }
+    .bitchx-telemetry {
+      --telemetry-bg: #0a2244;
+      background: var(--telemetry-bg);
+      overflow-wrap: anywhere;
+    }
+    [data-theme="bitchx"] .extension-status {
+      flex: 1 1 8ch;
+      min-width: 0;
+      padding: 0;
+      border: 0;
+      font: inherit;
+    }
+    [data-theme="bitchx"] .extension-status-list { padding: 3px 10px; }
+    [data-theme="bitchx"] .extension-status summary > :first-child { color: var(--ansi-cyan); }
     .bitchx-identity, .bitchx-activity, .bitchx-prompt {
       overflow: hidden;
       white-space: nowrap;
@@ -2637,24 +2693,33 @@ function renderHtml() {
     </form>
   </section>
 
-  <div class="workspace">
-    <div class="log" id="log" tabindex="0" role="region" aria-label="Channel log"></div>
-    <aside class="nicklist" id="nicklist"></aside>
-  </div>
-
-  <div class="status-line" id="statusLine"></div>
-  <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
-  <div class="session-readout" id="sessionReadout" hidden></div>
-  <div class="bitchx-windows-line">
-    <time id="bitchxClock"></time>
-    <span class="bitchx-identity" id="bitchxIdentity"></span>
-    <span class="bitchx-activity" id="bitchxActivity"></span>
-    <nav class="bitchx-windows" id="bitchxWindows" aria-label="Channel windows"></nav>
-  </div>
-  <div class="bitchx-telemetry" id="bitchxTelemetry">
-    <span id="bitchxWindow"></span>
-    <span id="bitchxModel"></span>
-    <span id="bitchxState"></span>
+  <div class="board-main">
+    <div class="workspace">
+      <div class="log" id="log" tabindex="0" role="region" aria-label="Channel log"></div>
+      <aside class="nicklist" id="nicklist"></aside>
+    </div>
+    <div>
+      <div class="status-band" id="statusBand">
+        <div class="status-line" id="statusLine"></div>
+        <details class="extension-status" id="extensionStatus" hidden>
+          <summary title="Extension statuses"><span id="extensionStatusCount"></span><span class="extension-status-preview" id="extensionStatusPreview" aria-hidden="true"></span></summary>
+          <ul class="extension-status-list" id="extensionStatusList" role="list" aria-label="Extension statuses" tabindex="0"></ul>
+        </details>
+      </div>
+      <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
+      <div class="session-readout" id="sessionReadout" hidden></div>
+      <div class="bitchx-windows-line">
+        <time id="bitchxClock"></time>
+        <span class="bitchx-identity" id="bitchxIdentity"></span>
+        <span class="bitchx-activity" id="bitchxActivity"></span>
+        <nav class="bitchx-windows" id="bitchxWindows" aria-label="Channel windows"></nav>
+      </div>
+      <div class="bitchx-telemetry" id="bitchxTelemetry">
+        <span id="bitchxWindow"></span>
+        <span id="bitchxModel"></span>
+        <span id="bitchxState"></span>
+      </div>
+    </div>
   </div>
   <section class="worker-ui" id="workerUi" aria-label="Pi extension UI" hidden>
     <h2 id="workerUiHeading" aria-live="polite" hidden></h2>
@@ -2790,10 +2855,13 @@ function renderHtml() {
 
   function applyTheme(theme) {
     const pinned = logPinned();
+    const wasBitchx = currentTheme === 'bitchx';
     currentTheme = themes.includes(theme) ? theme : ${JSON.stringify(DEFAULT_THEME)};
     localStorage.setItem('pi_troutline_theme', currentTheme);
     document.body.setAttribute('data-theme', currentTheme);
     const bitchx = currentTheme === 'bitchx';
+    // Only theme changes move this control. Status refreshes leave it in place.
+    if (bitchx !== wasBitchx) el(bitchx ? 'bitchxTelemetry' : 'statusBand').appendChild(el('extensionStatus'));
     composer.placeholder = bitchx ? '' : 'Message channel, or type / for commands…';
     clearInterval(clockHandle);
     if (bitchx) {
@@ -3015,6 +3083,25 @@ function renderHtml() {
     slot.appendChild(form);
   }
 
+  function renderExtensionStatuses(statuses) {
+    const details = el('extensionStatus');
+    const count = el('extensionStatusCount');
+    const preview = el('extensionStatusPreview');
+    const list = el('extensionStatusList');
+    const hidden = statuses.length === 0;
+    const pinned = details.hidden !== hidden && logPinned();
+    if (hidden) details.open = false;
+    const label = hidden ? '' : '[Ext:' + statuses.length + ']';
+    if (count.textContent !== label) count.textContent = label;
+    const first = statuses[0] ?? '';
+    if (preview.textContent !== first) preview.textContent = first;
+    if (list.children.length !== statuses.length || statuses.some((text, i) => list.children[i].textContent !== text)) {
+      list.replaceChildren(...statuses.map(text => workerUiText('li', text)));
+    }
+    details.hidden = hidden;
+    if (pinned) log.scrollTop = log.scrollHeight;
+  }
+
   function syncWorkerUi(channel) {
     const view = controlsConnected && channel?.controlView;
     const generation = channel?.generation ?? null;
@@ -3027,6 +3114,7 @@ function renderHtml() {
       renderWorkerDialog(null);
       el('workerUiHeading').hidden = true;
       el('workerUiFeedback').replaceChildren();
+      renderExtensionStatuses([]);
       showWorkerUiResult(lostReply ? uiDeliveryUnknown : '');
     }
     if (!uiSelection) return;
@@ -3056,8 +3144,8 @@ function renderHtml() {
       const heading = el('workerUiHeading');
       const title = '[#' + channel + '] Pi needs a reply' + (data.pending > 1 ? ' (' + data.pending + ' pending)' : '');
       if (data.dialog && heading.textContent !== title) heading.textContent = title;
-      const feedback = data.statuses.map(text => workerUiText('p', text));
-      for (const lines of data.widgets) feedback.push(workerUiText('pre', lines.join('\\n')));
+      renderExtensionStatuses(data.statuses);
+      const feedback = data.widgets.map(lines => workerUiText('pre', lines.join('\\n')));
       if (data.notice) {
         const notice = workerUiText('p', '[' + data.notice.severity + '] ' + data.notice.text);
         notice.className = 'worker-ui-notice';
