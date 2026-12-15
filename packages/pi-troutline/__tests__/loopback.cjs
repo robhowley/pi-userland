@@ -59,7 +59,7 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
           );
           const result = write(chunk, ...rest);
           // Read the actual model context on this pipe. Do not substitute any board replies.
-          if (record.type === 'get_state')
+          if (process.env.TEST_SESSION_TRACE === '1' && record.type === 'get_state')
             write(JSON.stringify({ type: 'get_messages', id: `proof-${record.id}` }) + '\n');
           return result;
         };

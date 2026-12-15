@@ -15,6 +15,7 @@ import {
   CONTROL_PROTOCOL,
   isCount,
   isPlainPrompt,
+  isRecord,
   parseAttachedResult,
   parseControl,
   sessionReadout,
@@ -34,6 +35,7 @@ import {
   waitForReply,
   workerReadout,
 } from './worker-controls.mjs';
+import { createWorkerUi, isDialogMethod, UI_TEXT_LIMIT } from './worker-ui.mjs';
 
 const PORT = Number(process.env.PI_TROUTLINE_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
@@ -45,6 +47,7 @@ const WORKER_CLI = process.env.PI_TROUTLINE_PI;
 const HOST_CLI = process.env.PI_TROUTLINE_HOST_CLI;
 const WORKER_START_NOTICE = 10_000;
 const WORKER_START_TIMEOUT = 30_000;
+const MAX_STARTUP_CANCELS = 16;
 const HANDSHAKE_ID = 'troutline-ready';
 const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
 const ATTACH_STREAM_TIMEOUT = 3000;
@@ -57,7 +60,7 @@ const BOARD_COMMANDS = {
   },
   '/new': {
     description:
-      'Start a fresh conversation in this ready, idle browser worker (Pi 1.9.x). No queued work; not for attached terminals.',
+      'Start a fresh conversation in this ready, idle browser worker (Pi 1.9.x). No queued work or unanswered dialogs; not for attached terminals.',
   },
   '/theme': {
     args: '[name]',
@@ -67,7 +70,7 @@ const BOARD_COMMANDS = {
   '/session': { description: 'Show or hide controls for this worker or attached terminal.' },
   '/stop': {
     description:
-      'Stop the current turn in this worker or connected terminal, or clear prompts queued during worker startup.',
+      'Stop the current turn in this worker or connected terminal, or clear prompts queued during worker startup. Cancel pending browser dialogs.',
   },
   '/abort': { description: 'Same as /stop.' },
   '/kill': {
@@ -108,7 +111,7 @@ const COMMANDS = {
   '/slap': {
     args: '[target]',
     description:
-      'Abort a busy, online Pi by #channel or @pi-channel from any channel. Bare /slap is a local joke only.',
+      'Abort a busy, online Pi or a browser worker waiting for a reply by #channel or @pi-channel from any channel. Bare /slap is a local joke only.',
   },
   ...SESSION_ALIASES,
 };
@@ -127,6 +130,7 @@ const HELP_SECTIONS = [
     notes: [
       `Use the session aliases (${Object.keys(SESSION_ALIASES).join(', ')}) in lowercase in online sessions with controls. Attached terminals need the current Troutline extension. Model and thinking changes require verified Pi 1.2+ (1.x).`,
       'Type / in a ready browser worker on verified Pi 1.2+ (1.x) to see eligible commands from its extensions, prompt templates and skills. Use their exact spelling. Templates and skills need an idle worker. These are not board commands and are not sent to attached terminals.',
+      'A ! by a channel means Pi needs a reply. Answer or cancel its dialog before sending more work to that worker.',
     ],
   },
   {
@@ -457,6 +461,8 @@ function clearStartupTimers(worker) {
 function releaseWorker(ch, worker) {
   if (rpcWorkers.get(ch) !== worker) return false;
   rpcWorkers.delete(ch);
+  worker.ui.clear();
+  worker.startupCancels.clear();
   clearStartupTimers(worker);
   disconnectControls(worker);
   worker.lifetime.abort();
@@ -581,6 +587,8 @@ function ensureRpcWorker(ch) {
     sessionFile,
     cwd,
     stopWorker,
+    ui: createWorkerUi(uiChanged, writeUiReply),
+    updateDialogScope: () => worker.ui.retainScope(dialogScope(worker)),
     readout: null,
     readoutRequest: 0,
     updateReadout: (next) => {
@@ -589,6 +597,7 @@ function ensureRpcWorker(ch) {
     slashCommands: new Map(),
     slashLookup: 0,
     ready: false,
+    startupCancels: new Set(),
     pending: [],
     sendPrompt,
     sends: new Set(),
@@ -609,6 +618,7 @@ function ensureRpcWorker(ch) {
   let stderr = '';
   let writeError;
   let buffer = '';
+  let startupDialogSeen = false;
   const awaitingReady = () => rpcWorkers.get(ch) === worker && !worker.ready;
   worker.startupNotice = setTimeout(() => {
     if (!awaitingReady()) return;
@@ -624,7 +634,10 @@ function ensureRpcWorker(ch) {
       stages['first stdout'] === undefined
         ? 'no stdout observed'
         : 'stdout observed, but no matching get_state reply';
-    stopWorker(`timed out after ${WORKER_START_TIMEOUT / 1000} seconds: ${output}`);
+    const dialog = startupDialogSeen
+      ? '; a Pi extension requested a dialog before RPC was ready'
+      : '';
+    stopWorker(`timed out after ${WORKER_START_TIMEOUT / 1000} seconds: ${output}${dialog}`);
   }, WORKER_START_TIMEOUT);
 
   function stopWorker(reason, { help = '', promptWriteFailed = false } = {}) {
@@ -665,6 +678,36 @@ function ensureRpcWorker(ch) {
         text: `pi-${ch} failed to start: ${reason}. (${diagnostic.join('; ')}) ${help}${retry}${resend}`,
       });
     }
+  }
+
+  function uiChanged() {
+    if (rpcWorkers.get(ch) !== worker || !worker.ready || !listening) return;
+    for (const reply of worker.replies.values()) if (reply.interactive) reply.updateDeadline();
+    activityRevision++;
+    broadcast('channels', getChannelList());
+  }
+
+  function writeUiReply(record) {
+    // Pi can emit a dialog before it reads stdin. Keep only rejected IDs until ready.
+    if (!worker.ready) {
+      if (record.cancelled === true && !worker.startupCancels.has(record.id)) {
+        if (worker.startupCancels.size === MAX_STARTUP_CANCELS)
+          stopWorker('too many Pi dialogs rejected before RPC was ready');
+        else worker.startupCancels.add(record.id);
+      }
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      const finish = (err) => {
+        if (err) stopWorker('could not deliver a Pi dialog reply');
+        resolve(!err);
+      };
+      try {
+        proc.stdin.write(JSON.stringify(record) + '\n', finish);
+      } catch (err) {
+        finish(err);
+      }
+    });
   }
 
   proc.on('error', (err) => {
@@ -723,10 +766,28 @@ function ensureRpcWorker(ch) {
         if (held) return stopWorker('invalid RPC output while switching');
         continue;
       }
-      if (held) {
+      if (event.type === 'extension_ui_request' && !held?.verified) {
+        const dialog = isDialogMethod(event.method);
+        if (dialog && !worker.ready) startupDialogSeen = true;
+        // Let both switch hooks ask questions, but drop untagged feedback before verification.
+        if (!held || dialog) worker.ui.receive(event, dialog ? dialogScope(worker) : undefined);
+      } else if (held) {
         // Capture the position on the correlated reply, before parsing the next line.
-        if (event.type === 'response') acceptWorkerReply(worker, event, held.events.length);
-        else {
+        if (event.type === 'response') {
+          const pending = worker.replies.get(event.id);
+          if (
+            event.command === 'get_state' &&
+            event.success === true &&
+            pending?.expected === 'get_state' &&
+            pending.signal === worker.control?.signal
+          )
+            held.verified = true;
+          acceptWorkerReply(worker, event, held.events.length);
+        } else {
+          if (!held.verified && event.type === 'agent_start') {
+            held.concurrentRun = true;
+            worker.updateDialogScope();
+          }
           // Before the verification reply, untagged activity is only safe to replay on veto.
           held.chars += line.length;
           if (held.events.length >= 128 || held.chars > MAX_SWITCH_ACTIVITY_CHARS)
@@ -753,8 +814,14 @@ function ensureRpcWorker(ch) {
           continue;
         }
         clearStartupTimers(worker);
+        worker.ui.expireDue();
+        if (rpcWorkers.get(ch) !== worker) continue;
         worker.ready = true;
         worker.sessionId = event.data.sessionId;
+        for (const id of worker.startupCancels)
+          void writeUiReply({ type: 'extension_ui_response', id, cancelled: true });
+        worker.startupCancels.clear();
+        if (rpcWorkers.get(ch) !== worker) continue;
         worker.readout = workerReadout(event.data);
         setChannelStatus(ch, 'idle', false);
         appendMessage(ch, {
@@ -825,6 +892,7 @@ function ensureRpcWorker(ch) {
   function sendPrompt(message) {
     const id = `troutline-send-${randomUUID()}`;
     worker.sends.add(id);
+    worker.updateDialogScope();
     proc.stdin.write(
       JSON.stringify({
         type: 'prompt',
@@ -852,17 +920,36 @@ function refreshCommands(ch, worker) {
   });
 }
 
+// Pi does not identify the producer of a dialog. Only use a single visible producer
+// as a cleanup hint; concurrent or unobserved extension work is not attributable.
+function dialogScope(worker) {
+  if (worker.unconfirmedMutation) return;
+  if (worker.switchEvents)
+    return worker.switchEvents.concurrentRun ? undefined : worker.switchEvents;
+  const producers = [...worker.sends];
+  if (worker.run) producers.push(worker.run);
+  for (const [id, reply] of worker.replies) {
+    if (reply.interactive || reply.expected === 'abort')
+      producers.push(reply.expected === 'prompt' ? id : undefined);
+  }
+  if (producers.length === 1) return producers[0];
+}
+
 function handleRpcEvent(ch, worker, ev) {
+  if (ev.type === 'extension_ui_request') {
+    worker.ui.receive(ev, dialogScope(worker));
+    return;
+  }
   const normalPromptReply = ev.command === 'prompt' && worker.sends.has(ev.id);
   if (ev.type === 'response' && typeof ev.id === 'string') {
     if (
-      ev.success === true &&
       ev.command === 'prompt' &&
-      ev.data?.disposition === 'handled' &&
       (normalPromptReply || worker.replies.get(ev.id)?.expected === 'prompt')
     ) {
+      const handled = ev.success === true && ev.data?.disposition === 'handled';
+      if (handled || ev.success === false) worker.ui.settle(ev.id);
       // An extension command or input hook can change models without starting a turn.
-      void refreshWorkerReadout(worker);
+      if (handled) void refreshWorkerReadout(worker);
     }
     // Consume even late/mismatched replies; never use the legacy error broadcast.
     if (ev.id.startsWith('troutline-control-')) {
@@ -873,6 +960,7 @@ function handleRpcEvent(ch, worker, ev) {
       if (ev.success === true || ev.success === false) worker.sends.delete(ev.id);
       if (ev.success === true && !['handled', 'started', 'queued'].includes(ev.data?.disposition))
         worker.unconfirmedMutation = true;
+      worker.updateDialogScope();
     }
   }
   if (
@@ -885,6 +973,8 @@ function handleRpcEvent(ch, worker, ev) {
       text: `Pi ${ev.command} failed: ${ev.error || 'unknown error'}`,
     });
   } else if (ev.type === 'agent_start') {
+    worker.run ??= {};
+    worker.updateDialogScope();
     worker.textAccum = '';
     setChannelStatus(ch, 'thinking...', true, Date.now());
   } else if (ev.type === 'tool_execution_start') {
@@ -909,6 +999,8 @@ function handleRpcEvent(ch, worker, ev) {
     // A model switch may also change thinking; read the pair, not a lone level.
     void refreshWorkerReadout(worker);
   } else if (ev.type === 'agent_settled') {
+    worker.ui.settle(worker.run);
+    worker.run = undefined;
     setChannelStatus(ch, 'idle', false);
     // There is no RPC model-change event for switches that leave thinking alone.
     void refreshWorkerReadout(worker);
@@ -936,7 +1028,9 @@ function sendPromptToChannel(ch, text, author = 'rob') {
   }
 
   const owner = attachments.get(ch);
-  if (blocksPrompt(owner || rpcWorkers.get(ch))) {
+  const currentWorker = rpcWorkers.get(ch);
+  if (currentWorker?.ready && currentWorker.ui.waiting) return { ok: false, error: 'needs-reply' };
+  if (blocksPrompt(owner || currentWorker)) {
     appendMessage(ch, {
       kind: 'system',
       text: 'Prompt not sent: wait for the session control to finish, then resend.',
@@ -995,9 +1089,13 @@ function createRpcChannel(ch, topic, cwd) {
   broadcast('channels', getChannelList());
 }
 
-function mutationConflict(ch, body, generation = generations.get(ch)) {
+function mutationConflict(ch, body, generation = generations.get(ch), interrupt = false) {
   const worker = rpcWorkers.get(ch);
-  if (worker?.controlAction === 'new') return { ok: false, error: 'pending' };
+  const waiting = worker?.ready && worker.ui.waiting;
+  if (!(interrupt && waiting)) {
+    if (worker?.controlAction === 'new') return { ok: false, error: 'pending' };
+    if (waiting) return { ok: false, error: 'needs-reply' };
+  }
   const liveView = worker?.ready ? worker.view : attachments.get(ch)?.view;
   if (
     (body.generation ?? null) !== (generation ?? null) ||
@@ -1155,7 +1253,7 @@ function handleBoardCommand(ch, cmd, parts) {
       worker.pending.length = 0;
       appendMessage(ch, { kind: 'system', text: `Cleared queued prompts for pi-${ch}` });
     } else if (worker) {
-      void rpc(worker, { type: 'abort' }).then((reply) => {
+      void abortWorker(worker).then((reply) => {
         if (!reply.ok && rpcWorkers.get(ch) === worker)
           appendMessage(ch, { kind: 'system', text: 'Pi did not confirm the abort.' });
       });
@@ -1205,6 +1303,13 @@ function handleBoardCommand(ch, cmd, parts) {
   return {};
 }
 
+function abortWorker(worker) {
+  const reply = rpc(worker, { type: 'abort' });
+  // Abort can itself wait for an extension which did not pass an AbortSignal.
+  worker.ui.cancel();
+  return reply;
+}
+
 async function handleSlap(text, body) {
   const { target, error } = resolveSlap(text, Object.values(meta.channels));
   if (error) return { ok: false, error };
@@ -1220,12 +1325,12 @@ async function handleSlap(text, body) {
   )
     return { ok: false, error: `#${name} is offline.` };
   if (body.view == null) return { ok: false, error: 'disconnected' };
-  const conflict = mutationConflict(name, body);
+  const conflict = mutationConflict(name, body, undefined, true);
   if (conflict) return conflict;
-  if (!target.busy) return { ok: false, error: `#${name} is idle.` };
+  if (!target.busy && !worker?.ui.waiting) return { ok: false, error: `#${name} is idle.` };
 
   if (worker) {
-    const reply = await rpc(worker, { type: 'abort' });
+    const reply = await abortWorker(worker);
     if (!reply.ok)
       return {
         ok: false,
@@ -1260,7 +1365,7 @@ async function handleSlash(ch, token, text, body) {
   }
   if (['/kill', '/stop', '/abort', '/topic'].includes(cmd)) {
     const target = cmd === '/kill' ? sanitizeChannel(text.split(/\s+/)[1] || ch) : ch;
-    const conflict = mutationConflict(target, body);
+    const conflict = mutationConflict(target, body, undefined, cmd !== '/topic');
     if (conflict) return conflict;
   }
   if (Object.hasOwn(BOARD_COMMANDS, cmd)) {
@@ -1302,6 +1407,7 @@ async function handleSlash(ch, token, text, body) {
   const cached = worker.slashCommands.get(name);
   if (!cached) return { ok: false, error: 'slash-unavailable' };
   if (worker.view !== view) return { ok: false, error: 'disconnected' };
+  if (worker.ui.waiting) return { ok: false, error: 'needs-reply' };
   if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
 
   // Pi can reload resources without replacing the worker. Don't let older
@@ -1313,6 +1419,7 @@ async function handleSlash(ch, token, text, body) {
     const idle = await checkWorkerSlashIdle(worker);
     if (rpcWorkers.get(ch) !== worker) return { ok: false, error: 'disconnected' };
     if (lookup !== worker.slashLookup) return { ok: false, error: 'slash-unavailable' };
+    if (worker.ui.waiting) return { ok: false, error: 'needs-reply' };
     if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
     if (!idle.ok) return idle;
     if (meta.channels[ch].busy || worker.prompting) return { ok: false, error: 'busy' };
@@ -1329,6 +1436,7 @@ async function handleSlash(ch, token, text, body) {
     [...current.keys()].some((name, i) => name !== previous[i])
   )
     broadcast('channels', getChannelList());
+  if (worker.ui.waiting) return { ok: false, error: 'needs-reply' };
   if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
   const command = current.get(name);
   if (command?.kind !== cached.kind) return { ok: false, error: 'slash-unavailable' };
@@ -1354,7 +1462,13 @@ function channelConnection(channel) {
     channel?.type === 'attached' ? attachments.get(channel.name) : rpcWorkers.get(channel?.name);
   return {
     online,
-    ...(channel?.type === 'rpc' ? { generation: generations.get(channel.name) ?? null } : {}),
+    ...(channel?.type === 'rpc'
+      ? {
+          generation: generations.get(channel.name) ?? null,
+          waiting: online && target.ui.waiting,
+          uiRevision: online ? target.ui.revision : null,
+        }
+      : {}),
     controlView: online ? (target?.view ?? null) : null,
     controls: online && (channel?.type === 'rpc' || target?.controls === CONTROL_PROTOCOL),
     sessionSettings: online && target?.sessionSettings === true,
@@ -1424,6 +1538,7 @@ async function dispatchSessionControl(channel, view, control) {
   if (view !== target.view) return controlConflict('disconnected');
   if (owner && (owner.controls !== CONTROL_PROTOCOL || control.action === 'clearQueue'))
     return controlConflict(control.action === 'clearQueue' ? 'mode' : 'legacy');
+  if (worker?.ui.waiting && control.action !== 'status') return controlConflict('needs-reply');
   if (target.control) return controlConflict('pending');
 
   // Once dispatched, the wait belongs to this Pi target, not the HTTP client.
@@ -1469,6 +1584,7 @@ async function newConversation(ch, worker, signal) {
     worker.proc.exitCode === null &&
     worker.proc.signalCode === null;
   const busy = () =>
+    worker.ui.waiting ||
     meta.channels[ch]?.busy ||
     worker.pending.length ||
     worker.prompting ||
@@ -1516,7 +1632,7 @@ async function newConversation(ch, worker, signal) {
 
   const generation = randomUUID();
   const nextView = randomUUID();
-  let after, heldEventCount;
+  let after, heldEventCount, veto;
   const held = (worker.switchEvents = { events: [], chars: 0, partial: false });
   worker.readoutRequest++;
   try {
@@ -1525,35 +1641,42 @@ async function newConversation(ch, worker, signal) {
     ({ data: after, heldEventCount } = await rpc(worker, { type: 'get_state' }, signal));
     const snapshot = workerState(after);
     if (!current() || !snapshot || held.partial || heldEventCount === undefined) throw new Error();
-    if (reply.data.cancelled) {
+    veto = reply.data.cancelled;
+    if (veto) {
       if (after.sessionFile !== worker.sessionFile || after.sessionId !== worker.sessionId)
         throw new Error();
-      for (const event of held.events) handleRpcEvent(ch, worker, event);
-      return { ok: false, error: 'Pi declined the switch. The conversation is unchanged.' };
+    } else {
+      if (
+        snapshot.busy ||
+        snapshot.compacting ||
+        snapshot.pending ||
+        after.messageCount !== 0 ||
+        after.sessionId === worker.sessionId ||
+        after.sessionFile === worker.sessionFile
+      )
+        throw new Error();
+      const active = readSelection(channelsDir, ch);
+      if (active.file !== selection.file || active.generation !== selection.generation)
+        throw new Error();
+      commitSelection(selection.dir, after.sessionFile, after.sessionId, worker.cwd, generation);
     }
-    if (
-      snapshot.busy ||
-      snapshot.compacting ||
-      snapshot.pending ||
-      after.messageCount !== 0 ||
-      after.sessionId === worker.sessionId ||
-      after.sessionFile === worker.sessionFile
-    )
-      throw new Error();
-    const active = readSelection(channelsDir, ch);
-    if (active.file !== selection.file || active.generation !== selection.generation)
-      throw new Error();
-    commitSelection(selection.dir, after.sessionFile, after.sessionId, worker.cwd, generation);
   } catch {
     return retire('could not confirm the fresh conversation');
   } finally {
     worker.switchEvents = undefined;
+  }
+  if (veto) {
+    worker.ui.settle(held);
+    worker.updateDialogScope();
+    for (const event of held.events) handleRpcEvent(ch, worker, event);
+    return { ok: false, error: 'Pi declined the switch. The conversation is unchanged.' };
   }
   // Rename committed. Never classify a publication failure as a rollback.
   generations.set(ch, generation);
   worker.sessionFile = after.sessionFile;
   worker.sessionId = after.sessionId;
   worker.view = nextView;
+  worker.ui.clear();
   worker.slashCommands.clear();
   worker.textAccum = '';
   worker.readout = workerReadout(after);
@@ -2356,6 +2479,42 @@ function renderHtml() {
     }
     .control-result { margin: 4px 0 0; overflow-wrap: anywhere; }
     .control-result:empty { display: none; }
+    .worker-ui {
+      padding: 6px 10px;
+      max-height: min(18rem, 40dvh);
+      overflow: auto;
+      flex-shrink: 0;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      overflow-wrap: anywhere;
+    }
+    .worker-ui p, .worker-ui pre { margin: 3px 0; white-space: pre-wrap; }
+    .worker-ui h2 { margin: 2px 0; color: var(--status); font: bold 13px var(--font-mono); }
+    .worker-ui form { display: grid; gap: 4px; }
+    .worker-ui label { white-space: pre-wrap; font-weight: bold; }
+    .worker-ui textarea, .worker-ui input[type="text"] {
+      box-sizing: border-box;
+      width: 100%;
+      padding: 6px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      color: var(--text);
+      background: var(--bg);
+      font: 16px var(--font-mono);
+    }
+    .worker-ui textarea { resize: vertical; max-height: 25dvh; }
+    .worker-ui .pill { min-height: 32px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .worker-ui :focus-visible, .worker-ui input[type="text"]:focus-visible {
+      outline: 2px solid var(--status);
+      outline-offset: -2px;
+    }
+    .worker-ui-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+    .worker-ui-actions button { max-width: 100%; }
+    .worker-ui-feedback { font-size: 12px; }
+    .worker-ui-notice, .needs-reply { color: var(--status); font-weight: bold; }
+    @media (pointer: coarse) { .worker-ui .pill { min-height: 44px; } }
     [hidden] { display: none !important; }
     @media (max-width: 580px) {
       .session-group input[type="text"] { flex: 1 1 8em; }
@@ -2462,6 +2621,12 @@ function renderHtml() {
     <span id="bitchxModel"></span>
     <span id="bitchxState"></span>
   </div>
+  <section class="worker-ui" id="workerUi" aria-label="Pi extension UI" hidden>
+    <h2 id="workerUiHeading" aria-live="polite" hidden></h2>
+    <div id="workerUiDialog"></div>
+    <p class="control-result" id="workerUiResult" role="status"></p>
+    <div class="worker-ui-feedback" id="workerUiFeedback"></div>
+  </section>
   <form class="composer" onsubmit="handleSubmit(event)">
     <span class="erc-prompt">ERC&gt;</span>
     <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
@@ -2506,6 +2671,12 @@ function renderHtml() {
   let slashDismissed;
   let slashRequest;
   let pendingDraft;
+  let uiSelection;
+  let uiForm;
+  let uiFetch;
+  let uiSubmission;
+  const uiDeliveryUnknown = 'Could not confirm delivery. Check the current request before answering again.';
+  let tabMarkup;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
   const slapCommand = '/slap';
   const commandUsage = ${JSON.stringify(COMMAND_USAGE)};
@@ -2638,9 +2809,11 @@ function renderHtml() {
     }
     channels.forEach((c, i) => {
       const button = windows.children[i];
-      const label = \`[\${i + 1}\${controlsConnected && c.busy ? '*' : ''}:#\${c.name}]\`;
+      const waiting = controlsConnected && c.waiting;
+      const label = \`[\${i + 1}\${controlsConnected && c.busy ? '*' : ''}:\${waiting ? '!' : ''}#\${c.name}]\`;
       if (button.textContent !== label) button.textContent = label;
       button.setAttribute('aria-current', String(c.name === currentChannel));
+      button.setAttribute('aria-label', waiting ? '#' + c.name + ', Pi needs a reply' : label);
     });
     restoreFocus?.focus();
 
@@ -2659,6 +2832,7 @@ function renderHtml() {
   function renderTabs() {
     const cur = channels.find(c => c.name === currentChannel);
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
+    syncWorkerUi(cur);
     if (currentTheme === 'bitchx') {
       const pinned = logPinned();
       renderBitchx(cur);
@@ -2666,19 +2840,23 @@ function renderHtml() {
       if (pinned) log.scrollTop = log.scrollHeight;
       return;
     }
-    el('tabs').innerHTML = channels.map((c, idx) => {
+    const markup = channels.map((c, idx) => {
       const active = c.name === currentChannel ? "active" : "";
       const dotClass = c.busy ? "busy" : (c.online ? "online" : "");
       const label = currentTheme === "irssi"
         ? \`[\${idx + 1}:#\${c.name}\${c.busy ? "*" : ""}]\`
         : \`#\${c.name}\`;
       const showDot = !["irssi", "erc", "mirc"].includes(currentTheme);
-      return \`<button class="tab \${active}" onclick="switchChannel('\${c.name}', true)">\${showDot ? \`<span class="dot \${dotClass}"></span>\` : ""}\${label}</button>\`;
+      const waiting = controlsConnected && c.waiting;
+      const mark = waiting ? '<span class="needs-reply" aria-hidden="true">!</span>' : '';
+      const aria = waiting ? \` aria-label="#\${c.name}, Pi needs a reply"\` : '';
+      return \`<button class="tab \${active}"\${aria} onclick="switchChannel('\${c.name}', true)">\${showDot ? \`<span class="dot \${dotClass}"></span>\` : ""}\${mark}\${label}</button>\`;
     }).join("");
+    if (markup !== tabMarkup) el('tabs').innerHTML = tabMarkup = markup;
 
     // Glowing Bear hotlist
     const gb = document.getElementById("gbHotlist");
-    gb.innerHTML = channels.map((c, idx) => \`<span>[\${idx + 1}: #\${c.name}\${c.busy ? " (act)" : ""}]</span>\`).join(" ");
+    gb.innerHTML = channels.map((c, idx) => \`<span>[\${idx + 1}: \${controlsConnected && c.waiting ? '!' : ''}#\${c.name}\${c.busy ? " (act)" : ""}]</span>\`).join(" ");
 
     if (cur) {
       el('topicBar').hidden = !cur.topic;
@@ -2697,6 +2875,189 @@ function renderHtml() {
       updateStatus(cur.name, cur.status, cur.busy, cur.turnStart);
     }
     renderControls();
+  }
+
+  function workerUiText(tag, text) {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
+  }
+
+  function showWorkerUiResult(text) {
+    el('workerUiResult').textContent = text;
+    updateWorkerUiVisibility();
+  }
+
+  function updateWorkerUiVisibility() {
+    el('workerUi').hidden = el('workerUiHeading').hidden &&
+      !el('workerUiFeedback').children.length && !el('workerUiResult').textContent;
+  }
+
+  function renderWorkerDialog(dialog) {
+    if (uiForm?.token === dialog?.token) return;
+    uiForm = undefined;
+    const slot = el('workerUiDialog');
+    slot.replaceChildren();
+    if (!dialog) return;
+    const form = document.createElement('form');
+    const state = uiForm = { token: dialog.token, buttons: [], sending: false };
+    const actions = document.createElement('div');
+    actions.className = 'worker-ui-actions';
+    const submit = (answer) => void submitWorkerUi(state, answer);
+    const button = (label, reply) => {
+      const control = workerUiText('button', label);
+      control.className = 'pill';
+      control.type = 'button';
+      control.onclick = reply;
+      state.buttons.push(control);
+      actions.appendChild(control);
+    };
+    const cancel = () => submit({ cancelled: true });
+    const editable = dialog.method === 'input' || dialog.method === 'editor';
+    const label = workerUiText(editable ? 'label' : 'p', dialog.title || 'Pi extension reply');
+    label.id = 'workerUiLabel';
+    form.setAttribute('aria-labelledby', label.id);
+    form.appendChild(label);
+    let field, sendText, composingReply = false;
+    if (dialog.method === 'select') {
+      dialog.options.forEach((option, i) =>
+        button(option.label.trim() ? option.label : '(blank choice ' + (i + 1) + ')', () => submit({ value: option.value })));
+    } else if (dialog.method === 'confirm') {
+      form.appendChild(workerUiText('p', dialog.message));
+      button('Yes', () => submit({ confirmed: true }));
+      button('No', () => submit({ confirmed: false }));
+    } else {
+      const multiline = dialog.method === 'editor';
+      field = document.createElement(multiline ? 'textarea' : 'input');
+      field.id = 'workerUiAnswer';
+      label.htmlFor = field.id;
+      field.autocomplete = 'off';
+      field.maxLength = ${UI_TEXT_LIMIT};
+      if (multiline) {
+        field.rows = 4;
+        field.value = dialog.prefillDisplay;
+      } else {
+        field.type = 'text';
+        field.placeholder = dialog.placeholder;
+      }
+      let edited = false;
+      field.addEventListener('input', () => { edited = true; });
+      field.addEventListener('compositionstart', () => { composingReply = true; });
+      field.addEventListener('compositionend', () => { composingReply = false; });
+      sendText = () => {
+        if (!composingReply) submit({ value: multiline && !edited ? dialog.prefill : field.value });
+      };
+      form.appendChild(field);
+      button('Send reply', sendText);
+    }
+    button('Cancel', cancel);
+    form.appendChild(actions);
+    form.appendChild(workerUiText('p', 'Another board tab can answer first.'));
+    form.addEventListener('submit', (event) => event.preventDefault());
+    form.addEventListener('keydown', (event) => {
+      if (composingReply || event.isComposing || event.keyCode === 229) return;
+      const singleLine = event.target === field && dialog.method === 'input';
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.repeat) cancel();
+      } else if (event.key === 'Enter' && (singleLine || (event.repeat && event.target !== field))) {
+        event.preventDefault();
+        if (!event.repeat && document.activeElement === field) sendText();
+      }
+    });
+    slot.appendChild(form);
+  }
+
+  function syncWorkerUi(channel) {
+    const view = controlsConnected && channel?.controlView;
+    const generation = channel?.generation ?? null;
+    const selected = view && Number.isInteger(channel.uiRevision);
+    if (!selected || uiSelection?.view !== view || uiSelection?.channel !== channel.name || uiSelection?.generation !== generation) {
+      if (!selected && !uiSelection) return;
+      const lostReply = !view && uiSubmission && uiSelection?.channel === channel?.name && uiSelection?.generation === generation;
+      uiSelection = selected ? { channel: channel.name, view, generation } : undefined;
+      uiFetch = uiSubmission = undefined;
+      renderWorkerDialog(null);
+      el('workerUiHeading').hidden = true;
+      el('workerUiFeedback').replaceChildren();
+      showWorkerUiResult(lostReply ? uiDeliveryUnknown : '');
+    }
+    if (!uiSelection) return;
+    if (!channel.waiting) renderWorkerDialog(null);
+    const heading = el('workerUiHeading');
+    heading.hidden = !channel.waiting;
+    const title = '[#' + channel.name + '] Pi needs a reply';
+    if (channel.waiting && !uiForm && heading.textContent !== title) heading.textContent = title;
+    updateWorkerUiVisibility();
+    if (uiFetch?.revision !== channel.uiRevision) void loadWorkerUi(uiSelection, channel.uiRevision);
+  }
+
+  async function loadWorkerUi(selection, revision) {
+    const request = uiFetch = { revision };
+    const { channel, view, generation } = selection;
+    const query = 'channel=' + encodeURIComponent(channel) + '&view=' + encodeURIComponent(view) +
+      '&generation=' + encodeURIComponent(generation ?? '') + '&revision=' + revision;
+    try {
+      const res = await fetch('/api/worker-ui?' + query, { cache: 'no-store' });
+      const data = await res.json();
+      if (uiFetch !== request || uiSelection !== selection) return;
+      if (!data.ok) {
+        if (data.error !== 'stale') showWorkerUiResult('Could not load extension UI. Switch away and back to check.');
+        return;
+      }
+      renderWorkerDialog(data.dialog);
+      const heading = el('workerUiHeading');
+      const title = '[#' + channel + '] Pi needs a reply' + (data.pending > 1 ? ' (' + data.pending + ' pending)' : '');
+      if (data.dialog && heading.textContent !== title) heading.textContent = title;
+      const feedback = data.statuses.map(text => workerUiText('p', text));
+      for (const lines of data.widgets) feedback.push(workerUiText('pre', lines.join('\\n')));
+      if (data.notice) {
+        const notice = workerUiText('p', '[' + data.notice.severity + '] ' + data.notice.text);
+        notice.className = 'worker-ui-notice';
+        feedback.push(notice);
+      }
+      el('workerUiFeedback').replaceChildren(...feedback);
+      updateWorkerUiVisibility();
+    } catch {
+      if (uiFetch === request && uiSelection === selection)
+        showWorkerUiResult('Could not load extension UI. Switch away and back to check.');
+    }
+  }
+
+  async function submitWorkerUi(form, answer) {
+    const selection = uiSelection;
+    if (!selection || uiForm !== form || form.sending) return;
+    uiSubmission = form;
+    form.sending = true;
+    for (const button of form.buttons) button.disabled = true;
+    showWorkerUiResult('');
+    let result = uiDeliveryUnknown;
+    try {
+      const res = await fetch('/api/worker-ui', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...selection, token: form.token, answer }),
+      });
+      const data = await res.json();
+      if (data.ok) result = '';
+      else if (data.error === 'stale') result = 'This request is no longer waiting for this reply.';
+      else if (data.error === 'invalid') result = 'Pi needs a valid reply. Check your entry.';
+    } catch {
+      // A dropped connection is not proof that Pi did not receive the reply.
+    }
+    if (uiSelection !== selection || uiSubmission !== form) return;
+    uiSubmission = undefined;
+    showWorkerUiResult(result);
+    if (!result) return;
+    try {
+      await loadChannels();
+      if (uiSelection === selection) uiFetch = undefined;
+      renderTabs();
+    } catch { /* The event stream can refresh later. */ }
+    if (uiForm === form) {
+      form.sending = false;
+      for (const button of form.buttons) button.disabled = false;
+    }
   }
 
   function setThinkingOptions(levels, selected) {
@@ -2739,7 +3100,7 @@ function renderHtml() {
     el('clearQueue').hidden = channel?.type !== 'rpc';
     for (const button of document.querySelectorAll('[data-control]')) {
       const action = button.dataset.control;
-      button.disabled = !available || !!controlRequest ||
+      button.disabled = !available || !!controlRequest || (channel?.waiting && action !== 'status') ||
         ((action === 'compact' || action === 'model') && channel?.busy);
     }
     renderSlash();
@@ -2925,6 +3286,7 @@ function renderHtml() {
     legacy: 'Update the terminal extension and run /troutline again.',
     mode: 'Queue clearing is only available for browser workers.',
     pending: 'A session control is already in progress.',
+    'needs-reply': 'Answer or cancel the Pi dialog before sending more work.',
     busy: 'Wait for the session and any queued work to finish.',
     unsupported: 'This Pi version or mode does not support this session control safely.',
     unverified: 'The terminal could not verify its board connection. Check /troutline before retrying.',
@@ -2952,6 +3314,7 @@ function renderHtml() {
   async function runControl(action) {
     const channel = channels.find(c => c.name === currentChannel);
     if (!controlView || !channel?.controls || controlRequest) return;
+    if (channel.waiting && action !== 'status') { showControlResult(controlErrors['needs-reply']); return; }
     const args = {};
     if (action === 'rename') args.name = el('sessionName').value;
     else if (action === 'thinking') args.level = el('thinkingLevel').value;
@@ -3388,9 +3751,14 @@ async function handleRequest(req, res) {
   const tracked =
     managed &&
     req.method === 'POST' &&
-    ['/api/send', '/api/control', '/api/attach', '/api/detach', '/api/bridge'].includes(
-      url.pathname,
-    );
+    [
+      '/api/send',
+      '/api/control',
+      '/api/worker-ui',
+      '/api/attach',
+      '/api/detach',
+      '/api/bridge',
+    ].includes(url.pathname);
   if (!tracked) return routeRequest(req, res, url, base, local);
   activityRevision++;
   activeRequests++;
@@ -3440,6 +3808,45 @@ async function routeRequest(req, res, url, base, local) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(getChannelList()));
     return;
+  }
+
+  if (url.pathname === '/api/worker-ui') {
+    const stale = () => controlResponse(res, { ok: false, error: 'stale' }, 409);
+    if (req.method === 'GET') {
+      const { channel, view, generation, revision } = Object.fromEntries(url.searchParams);
+      const worker = rpcWorkers.get(channel);
+      if (
+        !worker?.ready ||
+        worker.view !== view ||
+        generation !== (generations.get(channel) ?? '') ||
+        revision !== String(worker.ui.revision)
+      )
+        return stale();
+      return controlResponse(res, { ok: true, ...worker.ui.snapshot() });
+    }
+    if (req.method === 'POST') {
+      if (req.headers.origin !== undefined && req.headers.origin !== new URL(base).origin)
+        return controlResponse(res, { ok: false, error: 'origin' }, 403);
+      if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json')
+        return controlResponse(res, { ok: false, error: 'invalid' }, 415);
+      // A JSON string can use six characters per UTF-16 code unit.
+      const body = await readJsonBody(req, 6 * UI_TEXT_LIMIT + 1024);
+      if (!listening || res.destroyed) return;
+      if (!isRecord(body) || typeof body.token !== 'string' || !isRecord(body.answer))
+        return controlResponse(res, { ok: false, error: 'invalid' }, 400);
+      const worker = rpcWorkers.get(body.channel);
+      if (
+        !worker?.ready ||
+        worker.view !== body.view ||
+        body.generation !== (generations.get(body.channel) ?? null)
+      )
+        return stale();
+      const error = await worker.ui.answer(body.token, body.answer);
+      if (error === 'stale') return stale();
+      return error
+        ? controlResponse(res, { ok: false, error }, error === 'invalid' ? 400 : 503)
+        : controlResponse(res, { ok: true });
+    }
   }
 
   if (req.method === 'GET' && url.pathname === '/api/messages') {
@@ -3850,6 +4257,7 @@ function canCheckReloadIdle() {
         worker.ready &&
         !meta.channels[ch].busy &&
         !worker.pending.length &&
+        !worker.ui.waiting &&
         !worker.prompting &&
         !worker.control &&
         !worker.unconfirmedMutation &&

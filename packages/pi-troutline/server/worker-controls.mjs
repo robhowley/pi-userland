@@ -3,6 +3,8 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import { UI_WAIT_LIMIT } from './worker-ui.mjs';
 import {
   failed,
   isCount,
@@ -17,22 +19,44 @@ import {
 /** @typedef {import('./control-protocol.mjs').ControlResult} ControlResult */
 /** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'new_session'|'abort'|'prompt'|'get_commands'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
 
+const interactiveCommands = new Set([
+  'prompt',
+  'new_session',
+  'compact',
+  'set_model',
+  'set_thinking_level',
+]);
+
 // Kept on the exact worker or attachment object, never on a reusable channel name.
 export function waitForReply(target, expected, signal, write) {
   const timeout = expected === 'compact' ? 120_000 : 4_000;
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(failed('disconnected'));
     const id = `troutline-control-${randomUUID()}`;
+    const interactive = !!target.ui && interactiveCommands.has(expected);
+    const hardDeadline = performance.now() + UI_WAIT_LIMIT + timeout;
+    let timer, held;
     function finish(result) {
       target.replies.delete(id);
       clearTimeout(timer);
       signal.removeEventListener('abort', abort);
+      if (interactive) target.updateDialogScope();
       resolve(result);
     }
+    function updateDeadline() {
+      const waiting = interactive && target.ui.waiting;
+      if (held === waiting) return;
+      held = waiting;
+      clearTimeout(timer);
+      // Pausing for a worker dialog does not establish which RPC caused it.
+      const left = hardDeadline - performance.now();
+      timer = setTimeout(() => finish(failed('timeout')), Math.min(left, held ? left : timeout));
+    }
     const abort = () => finish(failed('disconnected'));
-    const timer = setTimeout(() => finish(failed('timeout')), timeout);
-    target.replies.set(id, { expected, finish });
+    target.replies.set(id, { expected, signal, finish, interactive, updateDeadline });
     signal.addEventListener('abort', abort, { once: true });
+    if (interactive) target.updateDialogScope();
+    updateDeadline();
     try {
       write(id);
     } catch {
@@ -53,6 +77,7 @@ export async function rpc(worker, command, signal = worker.lifetime.signal) {
   if (!command.type.startsWith('get_') && ['timeout', 'disconnected'].includes(reply.error)) {
     // A late mutation can still run after a later get_state reported idle.
     worker.unconfirmedMutation = true;
+    worker.updateDialogScope();
   }
   return reply;
 }
@@ -272,6 +297,7 @@ export async function runWorkerControl(worker, control, signal) {
   if (action === 'model' || action === 'compact') {
     // Pi's manual compact starts by aborting. Don't dispatch it during a run,
     // maintenance, queued work, or while a normal prompt is awaiting preflight.
+    if (worker.ui.waiting) return failed('needs-reply');
     if (snapshot.busy || snapshot.compacting || snapshot.pending || worker.prompting)
       return failed('busy');
     if (action === 'compact') {

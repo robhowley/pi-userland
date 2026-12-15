@@ -20,7 +20,7 @@ pi install ./packages/pi-troutline
 - On the board, type `/open work [prompt]` in the composer to start a separate Pi RPC worker in the board's working directory. The worker needs a configured model and credentials to answer.
 - In a ready browser worker on Pi 1.9.x, type `/new` to start a fresh Pi conversation without changing the worker, channel, topic, or directory. Earlier chat stays under **Previous conversation**; Pi does not receive it as context. `/new` takes no channel name and does not switch an attached terminal.
 - `/stop` (or `/abort`) aborts a turn, `/kill` closes a channel without deleting logs, `/topic <text>` sets its topic, and `/theme <name>` switches skins. Use `/theme list` for the choices.
-- `/slap @pi-work` (or `/slap #work`) requests an abort for that busy Pi from any channel. The trout joke stays in your browser. Bare `/slap` is only a joke.
+- `/slap @pi-work` (or `/slap #work`) requests an abort for a busy or waiting Pi from any channel. The trout joke stays in your browser. Bare `/slap` is only a joke.
 
 Seeing a prompt in chat is not proof it reached Pi. If Pi can't verify the attachment, it skips the action and warns in the terminal. The browser gets a notice if reachable. Nothing retries automatically.
 
@@ -38,11 +38,11 @@ In the composer, type `/open work --cwd "/absolute/path with spaces" [prompt]`. 
 
 `--cwd` only works for new names. To retry an existing worker or reopen one after `/kill`, type `/open <channel>` without `--cwd` or a prompt. An explicitly chosen directory stays with that RPC session, including after a board restart or `/kill`. If the directory is moved, removed, or no longer accessible, restore access to the original path and retry, or create a new channel with a different name and directory.
 
-If Pi hasn't answered the startup check after 10 seconds, the board shows **still starting**. After 30 seconds without an answer, startup fails. Prompts dropped on failed startup are not replayed. Retry first, then resend any prompt you still want to run.
+If Pi hasn't answered the startup check after 10 seconds, the board shows **still starting**. After 30 seconds without an answer, startup fails. The board shows and answers extension dialogs only after Pi is ready. If an extension waits for a reply and prevents startup, the timeout notice mentions the dialog without showing its contents. Prompts dropped on failed startup are not replayed. Retry first, then resend any prompt you still want to run.
 
 ### Start fresh or resume
 
-`/new` only works when the selected worker is ready, idle, and has no queued prompts or pending actions. It never aborts a turn or clears a queue. If the worker is offline or starting, run `/open <channel>` without a prompt and wait for readiness. If Pi declines the switch, the existing conversation stays selected. Your draft stays in the composer if another tab switches conversations or you select a different channel. Before sending a retained draft into a fresh conversation it wasn’t written for, edit it or confirm its destination.
+`/new` only works when the selected worker is ready, idle, and has no queued prompts, pending actions, or unanswered dialogs. An extension can ask you to confirm the switch. It never aborts a turn or clears a queue. If the worker is offline or starting, run `/open <channel>` without a prompt and wait for readiness. If Pi declines the switch, the existing conversation stays selected. Your draft stays in the composer if another tab switches conversations or you select a different channel. Before sending a retained draft into a fresh conversation it wasn’t written for, edit it or confirm its destination.
 
 After a successful `/new`, `/open` resumes the new conversation even after `/kill` or a board restart, including before its first message. `/kill` closes the channel without deleting chat, Pi files, or the saved selection. If the board loses confirmation during a switch, it stops that worker rather than guessing or replaying anything. Wait for it to close, then use `/open <channel>` without a prompt to recover the last saved selection. This cannot undo side effects from Pi extensions.
 
@@ -96,12 +96,21 @@ Type `/` at the start of the composer. Search ignores case and ranks exact match
 
 - Board commands appear first for `/` and ignore case. Ready browser workers on verified Pi 1.2 or newer in the 1.x series can also offer registered extension commands, prompt templates, and `/skill:<name>` commands. These use the exact registered spelling. They are not forwarded to an attached terminal.
 - The board asks for the registry as soon as the worker is ready, but only offers or runs its commands after verifying the Pi version. A version check that times out or fails temporarily gets one retry without restarting the worker, provided the board can still verify that the launch files match. The board rechecks the exact name and kind before sending a listed command. New names appear on recheck or worker restart. The board does not forward Pi's terminal built-ins or reserved commands (including `/troutline`), leading `!` or `!!` shell commands, or inline `!{…}` in worker slash input.
-- An extension command can run while Pi is busy, but not during a board model change or compaction. A prompt template or skill requires an idle worker and may start a model turn. The board never asks Pi to queue slash text or shows or answers extension dialogs.
+- An extension command can run while Pi is busy, but not during a board model change or compaction. A prompt template or skill requires an idle worker and may start a model turn. The board never asks Pi to queue slash text.
 - Pi's registry check and prompt submission are separate calls. A resource can change after the check, including a skill file after its readability check. Pi can then treat stale slash text as ordinary input. Pi input hooks can also handle or rewrite template and skill invocations before expansion. The board does not retry or fall back to chat. If acknowledgement times out, check Pi before retrying.
 - Exact lowercase session aliases act on the selected online worker or attached terminal with session controls. They never start a worker or send a prompt.
   - `/compact` takes no arguments and uses the current model. The session must be idle with no queued work. Submitting it runs without confirmation; the **Compact** button in `/session` still asks first.
   - `/name <name>` renames the session, not its channel. A name is required. The board does not display the old name or repeat the new one outside your typed draft.
   - `/model <provider/model-id>` and `/thinking <level>` require explicit values and verified version support. Use `/session` to see the controls. `/settings`, `/tree`, and `/scoped-models` stay in the terminal.
+
+## Answer a worker extension
+
+A `!` by a channel means Pi needs a reply, even if the worker is idle. Select the channel to see its oldest request above the composer. Pick a choice, choose Yes or No, or enter text in the separate reply field. Enter sends from the single-line reply field and inserts a line break in the editor. Cancel or Escape within the reply form dismisses that request. Your chat draft stays separate.
+
+- Another board tab can answer first. The board sends one reply to Pi and does not retry. Pi does not confirm receipt, and may already have cancelled or timed out.
+- The board closes a request at Pi's advertised timeout or, at most, after five minutes. At its own five-minute limit the board sends Cancel. Some extensions cancel silently; a dialog can stay visible until the board sees its operation end or the dialog expires.
+- Answer or cancel before sending other work to the worker. `/stop` and `/abort` also cancel pending dialogs; `/kill` closes the worker without answering. Hot reload waits for pending dialogs, even when no browser is connected. Restarting the board discards them.
+- Text notices, statuses and widgets are temporary and appear only in the selected channel. The board does not write them, reply contents, or dialog edits to chat or history. Extensions can use the replies they receive. Terminal attachments handle their own dialogs; custom components and terminal rendering are not available in the browser.
 
 ## Browser session controls
 

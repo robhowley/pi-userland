@@ -26,6 +26,7 @@ const sources = [
   'control-protocol.mjs',
   'session-selection.mjs',
   'worker-controls.mjs',
+  'worker-ui.mjs',
 ];
 
 // Poll identities rather than holding watches on inodes that an atomic save replaces.

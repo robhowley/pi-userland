@@ -118,6 +118,19 @@ let model = {
 };
 const queue = { steering: [], followUp: [] };
 const configFile = `${gate}.commands`;
+if (process.env.TEST_RPC_UI) {
+  // These records are independent of incoming RPCs (timers, background extensions, run events).
+  const output = `${gate}.ui`;
+  setInterval(() => {
+    if (!fs.existsSync(output)) return;
+    const events = JSON.parse(fs.readFileSync(output, 'utf8'));
+    fs.unlinkSync(output);
+    for (const event of events) {
+      if (event.type === 'agent_settled') busy = false;
+      send(event);
+    }
+  }, 15).unref();
+}
 
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
@@ -152,6 +165,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       if (process.env.TEST_RPC_STARTUP_STDERR) {
         process.stderr.write(`${process.env.TEST_RPC_STARTUP_STDERR}\n`);
       }
+      for (const event of commandConfig.startupUi ?? []) send(event);
       while (!fs.existsSync(gate)) await delay(15);
       const verdict = fs.readFileSync(gate, 'utf8');
       if (verdict === 'reject') {
@@ -222,17 +236,22 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
           )
         : undefined;
     if (kind) {
-      if (name === 'Refused' || (kind !== 'extension' && commandConfig.busyOnPrompt)) {
-        send({ ...response, success: false, error: 'private slash error' });
-      } else if (commandConfig.legacy) reply();
-      else {
-        if (commandConfig.modelOnCommand) model = commandConfig.modelOnCommand;
-        reply({
-          disposition:
-            commandConfig.dispositions?.[name] ??
-            (kind === 'extension' && name !== 'Unexpected' ? 'handled' : 'started'),
-        });
-      }
+      const respond = () => {
+        if (name === 'Refused' || (kind !== 'extension' && commandConfig.busyOnPrompt)) {
+          send({ ...response, success: false, error: 'private slash error' });
+        } else if (commandConfig.legacy) reply();
+        else {
+          if (commandConfig.modelOnCommand) model = commandConfig.modelOnCommand;
+          reply({
+            disposition:
+              commandConfig.dispositions?.[name] ??
+              (kind === 'extension' && name !== 'Unexpected' ? 'handled' : 'started'),
+          });
+        }
+      };
+      for (const event of commandConfig.promptUi ?? []) send(event);
+      if (commandConfig.holdSlash) void holdReply(commandConfig.holdSlash).then(respond);
+      else respond();
       continue;
     }
     if (busy && !request.streamingBehavior) {
@@ -336,7 +355,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       }
       reply(model);
     }
-  } else {
+  } else if (request.type !== 'extension_ui_response') {
     throw new Error(`Unexpected fixture command: ${request.type}`);
   }
 }

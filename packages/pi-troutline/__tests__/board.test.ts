@@ -13,6 +13,7 @@ import { acquireBoardLock } from '../server/board-lock.mjs';
 import { boardStoreId } from '../server/board-location.mjs';
 import { sessionReadout, type SessionReadout } from '../server/control-protocol.mjs';
 import { requestWatch } from '../server/watch-control.mjs';
+import { createWorkerUi } from '../server/worker-ui.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { boardScript, setup, waitFor } from './harness.mjs';
 
@@ -54,6 +55,8 @@ async function state(name: string) {
     generation?: string | null;
     slashNames: string[];
     readout: SessionReadout | null;
+    waiting?: boolean;
+    uiRevision?: number;
   }[];
   return list.find((c) => c.name === name);
 }
@@ -2664,6 +2667,454 @@ async function submitFresh(view: string | null, generation?: string | null) {
   ).json() as Promise<{ ok: boolean; generation?: string; error?: string }>;
 }
 
+const uiRecord = (id: string, method: string, fields: object = {}) => ({
+  type: 'extension_ui_request',
+  id,
+  method,
+  ...fields,
+});
+
+async function emitWorkerUi(gate: string, ...events: object[]) {
+  await fs.writeFile(`${gate}.ui.tmp`, JSON.stringify(events));
+  await fs.rename(`${gate}.ui.tmp`, `${gate}.ui`);
+  await waitFor(async () => !(await fs.stat(`${gate}.ui`).catch(() => null)), 'fixture sent UI');
+}
+
+function uiRoute(channel: NonNullable<Awaited<ReturnType<typeof state>>>) {
+  return (
+    '/api/worker-ui?' +
+    new URLSearchParams({
+      channel: channel.name,
+      view: channel.controlView!,
+      generation: channel.generation ?? '',
+      revision: String(channel.uiRevision),
+    })
+  );
+}
+
+async function postWorkerUi(
+  view: string | null,
+  token: string,
+  answer: object,
+  changes = {},
+  headers = {},
+) {
+  const res = await harness.fetchBoard(`${harness.url}/api/worker-ui`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify({ channel: 'work', view, generation: null, token, answer, ...changes }),
+    signal: AbortSignal.timeout(2000),
+  });
+  const data = (await res.json()) as { ok: boolean; error?: string };
+  return { status: res.status, ...data };
+}
+
+type UiSnapshot = { dialog: { token: string; method: string; prefill?: string } };
+
+test('worker UI expires Pi timeouts silently and sends cancellation at the five-minute browser limit', () => {
+  vi.useFakeTimers();
+  try {
+    const write = vi.fn(async () => true);
+    const ui = createWorkerUi(() => {}, write);
+    ui.receive(
+      uiRecord('timed', 'confirm', { title: 'Time limit', message: '?', timeout: 500 }),
+      undefined,
+    );
+    ui.receive(uiRecord('untimed', 'editor', { title: 'Draft' }), undefined);
+    vi.advanceTimersByTime(500);
+    expect(ui.snapshot()).toMatchObject({ pending: 1, dialog: { method: 'editor' } });
+    vi.advanceTimersByTime(299_499);
+    expect(write).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(ui.waiting).toBe(false);
+    expect(write.mock.calls).toEqual([
+      [{ type: 'extension_ui_response', id: 'untimed', cancelled: true }],
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+async function startUiWorker() {
+  return startControlWorker('1.9.0', undefined, false, (env) =>
+    harness.startBoard({ ...env, TEST_RPC_UI: '1' }),
+  );
+}
+
+test('worker UI FIFO projects only selected text and sends exact, one-shot JSONL replies', async () => {
+  harness = await setup();
+  const worker = await startUiWorker();
+  try {
+    await worker.configureCommands({
+      startupUi: [
+        uiRecord('startup', 'setStatus', {
+          statusKey: 'start',
+          statusText: 'private startup feedback',
+        }),
+      ],
+    });
+    await worker.start('work');
+    const old = (await state('work'))!;
+    const hostile = '<img src=x onerror=alert(1)>';
+    const choice = `  café 🐟\n\x1b[35m${hostile}\x1b[0m  `;
+    const editor = '\n 雪\r\n second line  \n';
+    await emitWorkerUi(
+      worker.options.TEST_RPC_GATE,
+      uiRecord('oversize', 'input', { title: 'x'.repeat(2049) }),
+      uiRecord('a', 'select', { title: hostile, options: ['', choice] }),
+      uiRecord('b', 'confirm', { title: 'Continue?', message: hostile }),
+      uiRecord('c', 'input', { title: 'Text' }),
+      uiRecord('d', 'editor', { title: 'Notes', prefill: '\nprivate prefill\n' }),
+      uiRecord('n', 'notify', { message: 'private notice', notifyType: 'warning' }),
+      uiRecord('s', 'setStatus', {
+        statusKey: 'a',
+        statusText: '\x1b]8;;https://example.invalid\x07private status\x1b]8;;\x07',
+      }),
+      uiRecord('w', 'setWidget', { widgetKey: 'w', widgetLines: ['private widget', hostile] }),
+      uiRecord('ignored', 'set_editor_text', { text: 'never seed composer' }),
+    );
+    const current = (await state('work'))!;
+    expect(current).toMatchObject({
+      waiting: true,
+      status: 'idle',
+      busy: false,
+      controlView: old.controlView,
+    });
+    const stream = await harness.fetchBoard(`${harness.url}/api/events`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    const reader = stream.body!.getReader();
+    let snapshot = '';
+    while (!snapshot.includes('"waiting":true')) {
+      const part = await reader.read();
+      if (part.done) break;
+      snapshot += Buffer.from(part.value).toString();
+    }
+    await reader.cancel();
+    expect(snapshot).toContain('event: channels');
+    expect(snapshot).not.toMatch(/private (startup|notice|status|widget|prefill)|img src|café/);
+    const get = await harness.fetchBoard(harness.url + uiRoute(current));
+    expect(get.headers.get('cache-control')).toBe('no-store');
+    const first = (await get.json()) as UiSnapshot;
+    expect(first).toMatchObject({
+      pending: 4,
+      dialog: {
+        method: 'select',
+        title: hostile,
+        options: [
+          { value: '', label: '' },
+          { value: choice, label: `  café 🐟\n${hostile}  ` },
+        ],
+      },
+      statuses: ['private startup feedback', 'private status'],
+      widgets: [['private widget', hostile]],
+      notice: { severity: 'warning', text: 'private notice' },
+    });
+    expect(await send('work', 'private draft')).toEqual({ ok: false, error: 'needs-reply' });
+    expect(await submitFresh(current.controlView)).toEqual({ ok: false, error: 'needs-reply' });
+    expect(await control('work', 'clearQueue')).toEqual({ ok: false, error: 'needs-reply' });
+    const reply = (answer: object, changes = {}, headers = {}) =>
+      postWorkerUi(current.controlView, first.dialog.token, answer, changes, headers);
+    expect(await reply({ value: 'not a choice' })).toMatchObject({ status: 400 });
+    expect(await reply({ cancelled: true, value: choice })).toMatchObject({ status: 400 });
+    expect(await reply({ value: choice }, { generation: 'wrong' })).toMatchObject({ status: 409 });
+    expect(await reply({ value: choice }, { view: 'wrong' })).toMatchObject({ status: 409 });
+    expect(await reply({ value: choice }, { generation: undefined })).toMatchObject({
+      status: 409,
+    });
+    expect(await reply({ value: choice }, {}, { Origin: 'http://example.invalid' })).toMatchObject({
+      status: 403,
+    });
+    expect(await reply({ value: choice }, {}, { 'Content-Type': 'text/plain' })).toMatchObject({
+      status: 415,
+    });
+    const race = await Promise.all([
+      reply({ value: choice }),
+      reply({ value: choice }, {}, { Origin: harness.url }),
+    ]);
+    expect(race.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect((await harness.fetchBoard(harness.url + uiRoute(current))).status).toBe(409);
+    for (const [method, answer] of [
+      ['confirm', { confirmed: false }],
+      ['input', { value: '' }],
+      ['editor', { value: editor }],
+    ] as const) {
+      const ui = (await harness.request(uiRoute((await state('work'))!))) as UiSnapshot;
+      expect(ui.dialog.method).toBe(method);
+      if (method === 'editor') expect(ui.dialog.prefill).toBe('\nprivate prefill\n');
+      expect(await postWorkerUi(current.controlView, ui.dialog.token, answer)).toEqual({
+        ok: true,
+        status: 200,
+      });
+    }
+    await emitWorkerUi(
+      worker.options.TEST_RPC_GATE,
+      uiRecord('clear-s', 'setStatus', { statusKey: 'a' }),
+      uiRecord('clear-w', 'setWidget', { widgetKey: 'w' }),
+    );
+    const finished = (await state('work'))!;
+    expect(finished.waiting).toBe(false);
+    expect(await harness.request(uiRoute(finished))).toMatchObject({
+      dialog: null,
+      pending: 0,
+      statuses: ['private startup feedback'],
+      widgets: [],
+    });
+    const replies = (await worker.commands()).filter((c) => c.type === 'extension_ui_response');
+    expect(replies).toEqual([
+      { type: 'extension_ui_response', id: 'oversize', cancelled: true },
+      { type: 'extension_ui_response', id: 'a', value: choice },
+      { type: 'extension_ui_response', id: 'b', confirmed: false },
+      { type: 'extension_ui_response', id: 'c', value: '' },
+      { type: 'extension_ui_response', id: 'd', value: editor },
+    ]);
+    expect(JSON.stringify(await messages('work'))).not.toMatch(
+      /private (startup|notice|status|widget|prefill|draft)|img src|café|second line/,
+    );
+  } finally {
+    worker.board.child.kill('SIGTERM');
+    await worker.board.closed;
+    await worker.reap();
+  }
+});
+
+test('worker UI expires only attributable dialogs; idle and overlapping requests survive unrelated settlement', async () => {
+  harness = await setup();
+  const worker = await startUiWorker();
+  const gate = worker.options.TEST_RPC_GATE;
+  const emit = (...events: object[]) => emitWorkerUi(gate, ...events);
+  const input = (id: string, fields = {}) => uiRecord(id, 'input', { title: id, ...fields });
+  try {
+    await worker.configureCommands({ commands: [registered('Inspect')] });
+    await worker.start('work');
+    await waitForNames('work');
+    const view = (await state('work'))!.controlView;
+    const waiting = (value: boolean) =>
+      waitFor(async () => (await state('work'))?.waiting === value, `waiting=${value}`);
+    await send('work', 'hold run');
+    await waitFor(async () => (await state('work'))?.status === 'thinking...', 'visible run');
+    await emit(input('sole run'));
+    await waiting(true);
+    await emit({ type: 'agent_end' });
+    expect((await state('work'))?.waiting).toBe(true);
+    await emit({ type: 'agent_settled' });
+    await waiting(false);
+
+    await worker.configureCommands({
+      commands: [registered('Inspect')],
+      promptUi: [input('sole command')],
+      holdSlash: 'idle-slash',
+    });
+    const slash = () =>
+      harness
+        .fetchBoard(`${harness.url}/api/send`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel: 'work', view, text: '/Inspect' }),
+          signal: AbortSignal.timeout(10000),
+        })
+        .then((res) => res.json());
+    const idleSlash = slash();
+    await waiting(true);
+    expect(await control('work', 'status')).toMatchObject({ ok: true, busy: false });
+    const waitingState = (await state('work'))!;
+    expect(waitingState).toMatchObject({ waiting: true, slashNames: ['Inspect'] });
+    expect(await send('work', '/help', view)).toEqual({ ok: true });
+    expect(await messages('work')).toContainEqual(
+      expect.objectContaining({ kind: 'system', presentation: 'command-reference' }),
+    );
+    expect(await send('work', '/Inspect blocked', view)).toEqual({
+      ok: false,
+      error: 'needs-reply',
+    });
+    expect(await state('work')).toEqual(waitingState);
+    await worker.releaseReply('idle-slash');
+    expect(await idleSlash).toEqual({ ok: true });
+    await waiting(false);
+
+    await send('work', 'hold run');
+    await waitFor(async () => (await state('work'))?.status === 'thinking...', 'older run');
+    await worker.configureCommands({
+      commands: [registered('Inspect')],
+      promptUi: [input('overlap')],
+      holdSlash: 'overlap-slash',
+    });
+    const overlapping = slash();
+    await waiting(true);
+    await emit({ type: 'agent_settled' });
+    expect((await state('work'))?.waiting).toBe(true);
+    await worker.releaseReply('overlap-slash');
+    expect(await overlapping).toEqual({ ok: true });
+    expect((await state('work'))?.waiting).toBe(true);
+    expect((await worker.commands()).filter((c) => c.type === 'extension_ui_response')).toEqual([]);
+    expect(await send('lobby', '/slap #work', view)).toEqual({ ok: true });
+    await waitFor(
+      async () => (await worker.commands()).find((c) => c.type === 'extension_ui_response'),
+      'abort cancellation on pipe',
+    );
+    expect(
+      (await worker.commands()).filter((c) => ['abort', 'extension_ui_response'].includes(c.type)),
+    ).toEqual([
+      { type: 'abort', id: expect.any(String) },
+      { type: 'extension_ui_response', id: 'overlap', cancelled: true },
+    ]);
+    await waiting(false);
+
+    await emit(input('pi timeout', { timeout: 400 }));
+    await waiting(true);
+    const expired = ((await harness.request(uiRoute((await state('work'))!))) as UiSnapshot).dialog;
+    await waiting(false);
+    expect(await postWorkerUi(view, expired.token, { value: 'too late' })).toMatchObject({
+      status: 409,
+    });
+    await emit(input('independent'));
+    await waiting(true);
+    const stale = ((await harness.request(uiRoute((await state('work'))!))) as UiSnapshot).dialog;
+    const { pid } = (await worker.workerStarts())[0];
+    process.kill(pid, 'SIGTERM');
+    await waitFor(async () => !(await state('work'))?.online, 'worker exit');
+    expect((await state('work'))?.waiting).toBe(false);
+    await worker.start('work');
+    expect(await postWorkerUi(view, stale.token, { cancelled: true })).toMatchObject({
+      status: 409,
+    });
+    await emit(input('kill'));
+    await waiting(true);
+    expect(await send('work', '/kill', (await state('work'))!.controlView)).toMatchObject({
+      ok: true,
+    });
+    expect(
+      (await worker.commands()).filter((c) => c.type === 'extension_ui_response'),
+    ).toHaveLength(1);
+  } finally {
+    worker.board.child.kill('SIGTERM');
+    await worker.board.closed;
+    await worker.reap();
+  }
+}, 10000);
+
+test('worker UI stays private until verified startup and a surviving request holds managed reload', async () => {
+  harness = await setup();
+  const source = await watchSourceCopy();
+  const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
+    source.start({
+      ...env,
+      TEST_RPC_UI: '1',
+      TEST_RPC_STARTUP_TIMERS: '1',
+      TEST_SESSION_TRACE: 'writes',
+    }),
+  );
+  const gate = worker.options.TEST_RPC_GATE;
+  const uiWrites = async () =>
+    (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line).record)
+      .filter((record) => record.type === 'extension_ui_response');
+  const stillStarting = () =>
+    waitFor(async () => {
+      const current = await state('work');
+      return current?.status === 'still starting' && current;
+    }, 'startup notice before the deadline');
+  try {
+    const dialog = uiRecord('startup-dialog', 'confirm', {
+      title: 'unanswerable private title',
+      message: 'private startup prompt body',
+    });
+    await fs.unlink(gate);
+    const invalid = { ...dialog, id: 'invalid', title: 'x'.repeat(2049) };
+    await worker.configureCommands({ startupUi: [dialog, { ...invalid, id: 'abandoned' }] });
+    await reopenWorker('work');
+    expect(await stillStarting()).toMatchObject({
+      online: false,
+      waiting: false,
+      uiRevision: null,
+    });
+    const failure = await waitFor(
+      async () => (await startupFailures('work'))[0],
+      'startup deadline',
+    );
+    expect(failure.text).toMatch(
+      /timed out after 30 seconds:.*a Pi extension requested a dialog before RPC was ready/,
+    );
+    expect(failure.text).not.toMatch(/unanswerable private title|private startup prompt body/);
+    await worker.reap();
+
+    await worker.configureCommands({
+      startupUi: Array.from({ length: 17 }, (_, i) => ({
+        ...dialog,
+        id: `rejected-${i}`,
+        message: { secret: 'private overflow payload' },
+      })),
+    });
+    await reopenWorker('work');
+    const excess = await waitFor(
+      async () => (await startupFailures('work'))[1],
+      'startup cancel cap',
+    );
+    expect(excess.text).toContain('too many Pi dialogs rejected before RPC was ready');
+    expect(excess.text).not.toMatch(/rejected-16|private overflow payload/);
+    await worker.reap();
+    expect(await uiWrites()).toEqual([]);
+
+    await worker.configureCommands({});
+    await reopenWorker('work');
+    await emitWorkerUi(
+      gate,
+      invalid,
+      invalid,
+      ...Array.from({ length: 7 }, (_, i) => ({ ...dialog, id: `timed-${i}`, timeout: 400 })),
+      { ...dialog, id: 'unawaited', title: 'Startup background confirm' },
+      { ...dialog, id: 'overflow' },
+    );
+    const starting = await stillStarting();
+    expect(starting).toMatchObject({ waiting: false, controlView: null, uiRevision: null });
+    expect((await harness.fetchBoard(harness.url + uiRoute(starting))).status).toBe(409);
+    expect((await postWorkerUi(null, 'unknown', { confirmed: true })).status).toBe(409);
+    const queued = 'queued while startup UI is private';
+    expect(await send('work', queued)).toEqual({ ok: true });
+    await delay(450);
+    expect(await uiWrites()).toEqual([]);
+    await fs.writeFile(gate, 'ready');
+    const old = await waitFor(async () => {
+      const current = await state('work');
+      return current?.online && current;
+    }, 'verified handshake after timed startup dialogs expired');
+    expect(old.waiting).toBe(true);
+    const ui = (await harness.request(uiRoute(old))) as UiSnapshot;
+    expect(ui).toMatchObject({ pending: 1, dialog: { title: 'Startup background confirm' } });
+    await waitFor(
+      async () =>
+        (await worker.commands()).some((c) => c.type === 'prompt' && c.message === queued),
+      'queued prompt sent after readiness',
+    );
+    expect(
+      (await worker.commands()).filter(
+        (c) => c.type === 'extension_ui_response' || c.type === 'prompt',
+      ),
+    ).toEqual([
+      { type: 'extension_ui_response', id: 'invalid', cancelled: true },
+      { type: 'extension_ui_response', id: 'overflow', cancelled: true },
+      expect.objectContaining({ type: 'prompt', message: queued }),
+    ]);
+    const request = ui.dialog;
+    const health = await watchHealth();
+    await source.title('after extension reply');
+    await delay(650);
+    expect(await watchHealth()).toEqual(health);
+    expect(await postWorkerUi(old.controlView, request.token, { cancelled: true })).toEqual({
+      ok: true,
+      status: 200,
+    });
+    await expectNewWatchBoard(health, 'after extension reply');
+    expect((await state('work'))?.waiting).toBe(false);
+  } finally {
+    await watchOwner(true);
+    await worker.board.closed;
+    await worker.reap();
+  }
+}, 10000);
+
 test('named slap aborts only the resolved busy worker without logging or forwarding the command', async () => {
   harness = await setup();
   await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
@@ -2817,6 +3268,7 @@ test('native /new vetoes or commits on the exact idle worker; stale targets neve
     ...old,
     controlView: expect.not.stringMatching(view!),
     generation,
+    uiRevision: expect.any(Number),
     slashNames: [],
   });
   for (const [ch, text] of [
@@ -2935,7 +3387,7 @@ test('native switch applies activity following the verification reply in the sam
   );
   await worker.configureCommands({
     holdNew: true,
-    switchEvents: [switchMessage],
+    switchEvents: [switchMessage, uiRecord('early', 'notify', { message: 'ambiguous feedback' })],
     afterState: {},
     eventsAfterState: [
       { type: 'agent_start' },
@@ -2943,6 +3395,7 @@ test('native switch applies activity following the verification reply in the sam
         type: 'message_end',
         message: { role: 'assistant', content: [{ type: 'text', text: 'already active' }] },
       },
+      uiRecord('verified', 'confirm', { title: 'Current conversation', message: 'Continue?' }),
     ],
   });
   const switching = submitFresh(old.controlView);
@@ -2966,6 +3419,19 @@ test('native switch applies activity following the verification reply in the sam
     expect.objectContaining({ generation: fresh.generation }),
   ]);
   expect(await chatEchoes('work', 'activity during switch', 'pi-work')).toEqual([]);
+  const ui = (await harness.request(uiRoute(current))) as UiSnapshot;
+  expect(ui).toMatchObject({ pending: 1, notice: null, dialog: { title: 'Current conversation' } });
+  expect(await postWorkerUi(old.controlView, ui.dialog.token, { confirmed: true })).toMatchObject({
+    status: 409,
+  });
+  expect(
+    await postWorkerUi(
+      current.controlView,
+      ui.dialog.token,
+      { confirmed: true },
+      { generation: fresh.generation },
+    ),
+  ).toEqual({ ok: true, status: 200 });
   expect(await submitFresh(current.controlView, fresh.generation)).toEqual({
     ok: false,
     error: 'busy',
@@ -4841,6 +5307,153 @@ async function loadBrowser(
   };
 }
 
+test('browser worker UI is selected, literal, draft-safe and one-shot across feedback and reconnect', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const hostile = '<img src=x onerror=alert(1)>';
+  const lobby = { name: 'lobby', type: 'lobby' };
+  let work = {
+    name: 'work',
+    type: 'rpc',
+    waiting: true,
+    online: true,
+    uiRevision: 1,
+    controlView: 'work-view',
+    generation: null,
+    busy: false,
+  };
+  const editor = {
+    token: 'edit',
+    title: hostile,
+    method: 'editor',
+    prefill: '\nold 🐟\r\n',
+    prefillDisplay: '\nold 🐟\r\n',
+  };
+  let snapshot = {
+    dialog: editor as object | null,
+    pending: 2,
+    notice: null,
+    statuses: [hostile],
+    widgets: [],
+  };
+  const contentRequests: string[] = [];
+  const replies: unknown[] = [];
+  let finishReply!: (res: Response) => void;
+  let finishContent: ((res: Response) => void) | undefined;
+  let holdContent = false;
+  const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json([lobby, work]);
+    if (route.startsWith('/api/worker-ui?')) {
+      contentRequests.push(route);
+      if (holdContent)
+        return new Promise((resolve) => {
+          finishContent = resolve;
+        });
+      return Response.json({ ok: true, ...snapshot });
+    }
+    if (route === '/api/worker-ui' && init?.method === 'POST') {
+      replies.push(JSON.parse(String(init.body)));
+      return new Promise((resolve) => {
+        finishReply = resolve;
+      });
+    }
+    return Response.json([]);
+  });
+  expect(await send('lobby', '/help')).toEqual({ ok: true });
+  const [help] = (await messages('lobby')) as { channel: string }[];
+  const { node, event, run } = browser;
+  const composer = node('input');
+  composer.value = 'leave this chat draft alone';
+  composer.setSelectionRange(2, 9);
+  composer.focus();
+  event('channels', [lobby, work]);
+  expect(node('bitchxWindows').children[1]?.textContent).toBe('[2:!#work]');
+  expect(node('bitchxWindows').children[1]?.attributes.get('aria-label')).toContain(
+    'Pi needs a reply',
+  );
+  expect(contentRequests).toEqual([]);
+  await run("switchChannel('work')");
+  const slot = node('workerUiDialog');
+  const form = slot.children[0]!;
+  const field = form.children[1]!;
+  expect(form.children[0]?.textContent).toBe(hostile);
+  expect(form.children[0]?.innerHTML).toBeUndefined();
+  expect(node('workerUiHeading').textContent).toBe('[#work] Pi needs a reply (2 pending)');
+  expect(node('workerUiFeedback').children[0]?.textContent).toBe(hostile);
+  expect(run('document.activeElement')).toBe(composer);
+  field.focus();
+  field.value = 'edited\n雪';
+  field.dispatchEvent(new Event('input'));
+  event('message', { ...help!, channel: 'work' });
+  expect(node('log').children.at(-1)?.innerHTML).toContain('<h2>Troutline Command Reference</h2>');
+  expect(slot.children[0]).toBe(form);
+  expect(run('document.activeElement')).toBe(field);
+  const key = (key: string, target: typeof field, extra = {}) => {
+    const e = Object.assign(new Event('keydown', { cancelable: true }), { key, ...extra });
+    Object.defineProperty(e, 'target', { value: target });
+    slot.children[0]!.dispatchEvent(e);
+    return e;
+  };
+  expect(key('Enter', field).defaultPrevented).toBe(false);
+  expect(replies).toEqual([]);
+  work = { ...work, uiRevision: 2 };
+  snapshot = { ...snapshot, statuses: ['updated feedback'] };
+  event('channels', [lobby, work]);
+  await waitFor(
+    () => node('workerUiFeedback').children[0]?.textContent === 'updated feedback',
+    'feedback refresh',
+  );
+  expect(slot.children[0]).toBe(form);
+  expect(field.value).toBe('edited\n雪');
+  expect(run('document.activeElement')).toBe(field);
+  expect(key('Escape', field, { isComposing: true }).defaultPrevented).toBe(false);
+  expect(key('Escape', field, { repeat: true }).defaultPrevented).toBe(true);
+  expect(replies).toEqual([]);
+  const sendButton = form.children[2]!.children[0]!;
+  sendButton.onclick?.();
+  sendButton.onclick?.();
+  expect(sendButton.disabled).toBe(true);
+  expect(replies).toEqual([
+    {
+      channel: 'work',
+      view: 'work-view',
+      generation: null,
+      token: 'edit',
+      answer: { value: 'edited\n雪' },
+    },
+  ]);
+  work = { ...work, uiRevision: 3 };
+  snapshot = {
+    ...snapshot,
+    dialog: { token: 'input', title: 'Reply', method: 'input', placeholder: 'Enter text' },
+    pending: 1,
+  };
+  finishReply(Response.json({ ok: false, error: 'stale' }, { status: 409 }));
+  await waitFor(() => slot.children[0] && slot.children[0] !== form, 'stale reply refresh');
+  expect(node('workerUiResult').textContent).toContain('no longer waiting');
+  slot.children[0]!.children[1]!.focus();
+  expect(key('Enter', slot.children[0]!.children[1]!).defaultPrevented).toBe(true);
+  expect(replies.at(-1)).toMatchObject({ token: 'input', answer: { value: '' } });
+  finishReply(Response.json({ ok: true }));
+  event('error');
+  expect(slot.children).toEqual([]);
+  expect(node('workerUiResult').textContent).toContain('Could not confirm delivery');
+  work = { ...work, uiRevision: 4 };
+  snapshot = { ...snapshot, dialog: editor, pending: 1 };
+  event('channels', [lobby, work]);
+  await waitFor(() => slot.children[0], 'fresh reconnect form');
+  expect(slot.children[0]?.children[1]?.value).toBe(editor.prefillDisplay);
+  holdContent = true;
+  event('channels', [lobby, { ...work, uiRevision: 5 }]);
+  await run("switchChannel('lobby')");
+  finishContent!(Response.json({ ok: true, ...snapshot }));
+  await delay(0);
+  expect(slot.children).toEqual([]);
+  expect(node('workerUi').hidden).toBe(true);
+  expect(composer.value).toBe('leave this chat draft alone');
+  expect([composer.selectionStart, composer.selectionEnd]).toEqual([2, 9]);
+});
+
 test('browser brackets chat and system timestamps only when present', async () => {
   harness = await setup();
   await harness.startBoard();
@@ -4936,12 +5549,20 @@ test('typed /help posts a stored reference to the selected channel on the first 
     [
       '/new',
       expect.stringMatching(
-        /ready, idle browser worker \(Pi 1\.9\.x\).*not for attached terminals/,
+        /ready, idle browser worker \(Pi 1\.9\.x\).*unanswered dialogs.*not for attached terminals/,
       ),
     ],
-    ['/stop', expect.stringContaining('queued during worker startup')],
+    [
+      '/stop',
+      expect.stringMatching(/queued during worker startup.*Cancel pending browser dialogs/),
+    ],
     ['/abort', expect.stringContaining('/stop')],
-    ['/slap [target]', expect.stringMatching(/busy, online.*#channel or @pi-channel.*local joke/)],
+    [
+      '/slap [target]',
+      expect.stringMatching(
+        /busy, online.*waiting for a reply.*#channel or @pi-channel.*local joke/,
+      ),
+    ],
     ['/model <provider/model-id>', expect.stringContaining('idle with no queued work')],
     ['/thinking <level>', expect.stringContaining('thinking level')],
     ['/compact', expect.stringContaining('idle with no queued work')],
@@ -4955,6 +5576,7 @@ test('typed /help posts a stored reference to the selected channel on the first 
   expect(help.text).toMatch(
     /extensions, prompt templates and skills.*not sent to attached terminals/,
   );
+  expect(help.text).toContain('A ! by a channel means Pi needs a reply.');
   expect(help.text).not.toMatch(/\/wn\b|Ctrl\+X|\/mirc\b/);
   const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl');
   expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual(help);
