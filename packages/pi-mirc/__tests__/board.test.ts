@@ -3556,6 +3556,7 @@ test('default header and all skins ship with the original LAN plus loopback list
   expect(startup).toMatch(/<h1[^>]*aria-label="mPiRC">/);
   expect(startup).toMatch(/<span[^>]*aria-hidden="true">[^<]*█/);
   expect(startup).toMatch(/<span[^>]*aria-hidden="true">[^<]*╚/);
+  expect(startup).not.toContain('Pi workers &amp; attached sessions');
   expect(startup).toContain('<code>/new &lt;channel&gt;</code> here');
   expect(startup).toContain('<span>Type <code>/help</code> for commands</span>');
   expect(startup).toContain('<code>/mirc [channel]</code> in Pi');

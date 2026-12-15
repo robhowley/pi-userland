@@ -1200,13 +1200,8 @@ function renderHtml() {
       height: 100dvh;
     }
 
-    /* The face and its drawn shadow share the same monospace grid. */
     .startup {
       --startup-rule: #557386;
-      display: grid;
-      grid-template-columns: max-content 1fr;
-      align-items: center;
-      column-gap: 18px;
       flex: none;
       margin: 8px 10px 6px;
       border: 3px double var(--startup-rule);
@@ -1214,6 +1209,7 @@ function renderHtml() {
       color: #d6e5e7;
       font: 12px/1.4 Menlo, 'DejaVu Sans Mono', Consolas, monospace;
     }
+    /* The face and its drawn shadow share the same monospace grid. */
     .startup-logo {
       display: grid;
       margin: 6px 10px 3px;
@@ -1226,9 +1222,7 @@ function renderHtml() {
     }
     .startup-logo > span { grid-area: 1 / 1; }
     .startup-shadow { color: #629eaa; }
-    .startup-label { margin: 0 10px 0 0; color: #acc4ce; }
     .startup-copy {
-      grid-column: 1 / -1;
       display: flex;
       flex-wrap: wrap;
       gap: 2px 16px;
@@ -1236,10 +1230,6 @@ function renderHtml() {
       border-top: 3px double var(--startup-rule);
     }
     .startup-copy code { color: #efd58e; font: inherit; }
-    @media (max-width: 580px) {
-      .startup { grid-template-columns: minmax(0, 1fr); }
-      .startup-label { margin: 0 10px 5px; }
-    }
 
     /* mIRC Win95 Title Bar & Toolbar */
     .mirc-chrome { display: none; flex-shrink: 0; }
@@ -1713,7 +1703,6 @@ function renderHtml() {
   ║ ║  ║   ╔══╝   ║    ║       ║
   ║ ║  ║   ║           ║ ╚        ╗
  ╚╝╚╝╚═╝  ╚╝     ╚═╝  ╚╝  ╚╝  ╚═══╝</span></h1>
-    <p class="startup-label"><span aria-hidden="true">[ </span>Pi workers &amp; attached sessions<span aria-hidden="true"> ]</span></p>
     <div class="startup-copy">
       <span><code>/new &lt;channel&gt;</code> here</span>
       <span>Type <code>/help</code> for commands</span>
