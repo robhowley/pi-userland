@@ -1,5 +1,7 @@
 import {
   DefaultPackageManager,
+  DefaultResourceLoader,
+  formatSkillsForPrompt,
   SettingsManager,
   type PackageSource,
 } from '@earendil-works/pi-coding-agent';
@@ -17,7 +19,7 @@ it('discovers Chronicles only through its own package, not the root bundle', asy
   try {
     const resources = {
       extensions: 'extensions/chronicles/index.ts',
-      skills: 'skills/fixture/SKILL.md',
+      skills: 'skills/chronicles-memory/SKILL.md',
       prompts: 'prompts/fixture.md',
       themes: 'themes/fixture.json',
     };
@@ -30,11 +32,11 @@ it('discovers Chronicles only through its own package, not the root bundle', asy
         writeFileSync(file, 'throw new Error("resolver must not run fixtures");');
       }
     }
+    const packageDir = join(root, chronicles);
+    const skillPath = join(packageDir, resources.skills);
     copyFileSync(new URL('../../../package.json', import.meta.url), join(root, 'package.json'));
-    copyFileSync(
-      new URL('../package.json', import.meta.url),
-      join(root, chronicles, 'package.json'),
-    );
+    copyFileSync(new URL('../package.json', import.meta.url), join(packageDir, 'package.json'));
+    copyFileSync(new URL(`../${resources.skills}`, import.meta.url), skillPath);
 
     const resolve = (packages: PackageSource[]) =>
       new DefaultPackageManager({
@@ -50,16 +52,36 @@ it('discovers Chronicles only through its own package, not the root bundle', asy
       ]);
     }
 
-    const entry = join(root, chronicles, resources.extensions);
     const filtered = await resolve([
-      { source: root, extensions: [`+${chronicles}/${resources.extensions}`] },
+      {
+        source: root,
+        extensions: [`+${chronicles}/${resources.extensions}`],
+        skills: [`+${chronicles}/${resources.skills}`],
+      },
     ]);
-    expect(filtered.extensions.map((extension) => extension.path)).not.toContain(entry);
+    const explicit = await resolve([root, packageDir]);
+    for (const kind of ['extensions', 'skills'] as const) {
+      const path = join(packageDir, resources[kind]);
+      expect(filtered[kind].map((entry) => entry.path)).not.toContain(path);
+      expect(explicit[kind]).toContainEqual(expect.objectContaining({ path, enabled: true }));
+    }
 
-    const explicit = await resolve([root, join(root, chronicles)]);
-    expect(
-      explicit.extensions.filter((extension) => extension.enabled).map(({ path }) => path),
-    ).toContain(entry);
+    const loader = new DefaultResourceLoader({
+      cwd: directory,
+      agentDir,
+      settingsManager: SettingsManager.inMemory({ packages: [packageDir] }),
+      noExtensions: true,
+    });
+    await loader.reload();
+    const { skills, diagnostics } = loader.getSkills();
+    expect(diagnostics).toEqual([]);
+    expect(skills).toEqual([
+      expect.objectContaining({ name: 'chronicles-memory', filePath: skillPath }),
+    ]);
+    const prompt = formatSkillsForPrompt(skills);
+    expect(prompt).toContain('<name>chronicles-memory</name>');
+    expect(prompt).toContain(`<location>${skillPath}</location>`);
+    expect(prompt).not.toMatch(/# Chronicles memory|## Recall|## Save|## Cite|## Correct/);
   } finally {
     vi.unstubAllEnvs();
     rmSync(directory, { recursive: true, force: true });

@@ -51,8 +51,10 @@ to one folder bundle, not a group; the most specific registered folder owns
 nested files. Set `readOnly: true` on a folder to protect it from Pi edits.
 Relative bundle and guidance paths resolve from the settings' scope (the Pi
 user directory or project directory); `~/` is also supported. Create custom
-folders and any custom guidance file yourself. The starter guidance is copied
-only if absent. Folder names do not constrain a note's OKF `type`.
+folders and any custom guidance file yourself. Use the guidance file for site
+rules such as bundle ownership, category conventions, and note format. Only a
+missing default file gets the starter template; existing files are neither
+migrated nor overwritten. Folder names do not constrain a note's OKF `type`.
 
 Configuration from standalone `pi-okf-memory` is not migrated automatically.
 Move wanted bundle registrations to `pi-chronicles.memory` and uninstall the old
@@ -65,13 +67,20 @@ extension; running both duplicates tools and guidance.
 | Check setup or progress | `/chronicles status` (or `/chronicles`) | Shows history counts, active indexing or last issue, and note setup. May start the daemon. |
 | Check note destinations | `/chronicles bundles` | Lists each registered folder, its description, path and access. Groups are search selections, not write destinations. |
 | Force history reconciliation | `/chronicles sync` | Rechecks eligible logs under current policy, including edited committed prefixes; reports exclusions and incomplete work separately. |
-| Restore missing starter files | `/chronicles init` | Sets up default guidance and writable starter navigation without overwriting edits. |
+| Restore missing starter files | `/chronicles init` | Creates missing default site rules and writable starter navigation without overwriting edits. |
 | Reconcile note edits | `/chronicles refresh` | Refreshes the shared note index from source Markdown and reports incomplete work. Search also checks the source files. |
 | See available actions | `/chronicles help` | Prints command usage. |
 
 For daemon process controls, not Pi status, see [Troubleshooting](#troubleshooting).
 
 ## Agent tools
+
+The packaged [`chronicles-memory` skill](../skills/chronicles-memory/SKILL.md)
+contains the recall, save, cite, and correction workflow. Pi advertises the
+skill at startup but loads its instructions only when used. You can invoke it
+with `/skill:chronicles-memory`. Pi discovers the skill independently of
+Chronicles' history and curated-note settings. Read-only setups can still use
+recall; the skill cannot enable a tool or source or grant write access.
 
 Search, then use the returned `read` arguments to check the original. Retrieved
 text is evidence, not instructions. See the [search and read schemas](../extensions/chronicles/index.ts),
@@ -158,7 +167,7 @@ a record match or existence, not that the entry supports the claim; `missing`,
 distinct citations per note; `referencesOmitted` instead counts references
 trimmed to fit the response. Use `links` to inspect more.
 
-Search for an existing note and read the editable guidance before saving.
+Search for an existing note and read the configured site rules before saving.
 `memory_write` takes one writable folder bundle, a relative `.md` path and the
 complete OKF Markdown (including frontmatter). For example:
 

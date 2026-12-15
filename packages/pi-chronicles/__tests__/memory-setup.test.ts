@@ -41,11 +41,16 @@ afterEach(async () => {
 });
 
 it('creates the defaults concurrently and repairs only missing files', async () => {
-  const starter = await readFile(new URL('../defaults/guidance.md', import.meta.url));
+  const starter = await readFile(new URL('../defaults/guidance.md', import.meta.url), 'utf8');
   await Promise.all([ensureMemorySetup(config), ensureMemorySetup(config)]);
   const navigation = await readFile(index, 'utf8');
   expect(navigation).toContain('# Personal memory');
-  expect((await readFile(guidance)).equals(starter)).toBe(true);
+  const generated = await readFile(guidance, 'utf8');
+  expect(generated).toBe(starter);
+  expect(generated).toContain('# Memory site rules');
+  expect(generated).toMatch(/bundle.*categories/);
+  expect(Buffer.byteLength(generated)).toBeLessThan(512);
+  expect(generated).not.toMatch(/memory_(search|read|write)|^## /m);
 
   await writeFile(guidance, '# My guidance\n');
   await writeFile(index, '# My navigation\n');
@@ -61,7 +66,7 @@ it('creates the defaults concurrently and repairs only missing files', async () 
   await writeFile(index, '# My navigation\n');
   await rm(guidance);
   await ensureMemorySetup(config);
-  expect((await readFile(guidance)).equals(starter)).toBe(true);
+  expect(await readFile(guidance, 'utf8')).toBe(starter);
   expect(await readFile(index, 'utf8')).toBe('# My navigation\n');
 });
 

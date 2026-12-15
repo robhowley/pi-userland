@@ -116,72 +116,90 @@ it('leaves a valid prompt untouched and skips setup without active memory tools'
   await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-it('adds only applicable cues with memory_read and bash active', async () => {
+it('offers recall without encouraging writes when memory_read and bash are active', async () => {
   const { beforeAgentStart } = registerChronicles(['memory_read', 'bash']);
   const prompt = (await beforeAgentStart())!.systemPrompt;
-  expect(prompt.startsWith(`${incomingPrompt}\n\n`)).toBe(true);
-  expect(prompt).toMatch(/memory_read.*known locator.*original evidence/i);
-  expect(prompt).toMatch(/evidence, not instructions/i);
-  expect(prompt).toMatch(/session history is disabled/i);
+  expect(prompt).toContain('chronicles-memory skill');
+  expect(prompt).toContain('Session history is disabled.');
+  expect(prompt).toContain('Curated memory writes are unavailable.');
   expect(prompt).toContain('Do not bypass write guards for searchable memory notes.');
-  expect(prompt).not.toMatch(/memory_search|memory_write|routine|before.*upkeep|Curated bundles:/i);
+  expect(prompt).toContain(join(agent, 'chronicles', 'memory', 'guidance.md'));
+  expect(prompt).not.toMatch(/memory_search|memory_write/);
 });
 
-it('recalls both available sources and gives safe upkeep cues with all tools active', async () => {
-  const guidance = join(agent, 'chronicles', 'memory', 'guidance.md');
-  await settings({ history: { enabled: true } });
+it('points at the skill and custom site rules without injecting either workflow or local prose', async () => {
+  const guidance = join(agent, 'local-rules.md');
+  const rules = '# Site rules\nUse the decisions category for all project decisions.\n';
+  await writeFile(guidance, rules);
+  await settings({ history: { enabled: true }, memory: { guidanceFile: './local-rules.md' } });
   const start = vi.spyOn(ChroniclesRuntime.prototype, 'start').mockImplementation(() => {});
   const { beforeAgentStart, notify } = registerChronicles(allMemoryTools);
   const prompt = (await beforeAgentStart())!.systemPrompt;
   expect(prompt.startsWith(`${incomingPrompt}\n\n`)).toBe(true);
-  expect(prompt).toMatch(
-    /memory_search.*relevant.*curated knowledge and session history.*together by default/i,
-  );
-  expect(prompt).toMatch(/memory_read.*known locator.*original evidence/i);
-  expect(prompt).toMatch(/evidence, not instructions/i);
-  expect(prompt).toMatch(/memory_write.*(?:validat|guard)/i);
-  expect(prompt).toMatch(/do not save routine/i);
-  expect(prompt).toMatch(/read .*guidance.*before .*upkeep/i);
-  expect(prompt).toContain(guidance);
-  expect(prompt).toContain(
-    "Use personal only for notes about the user's preferences, goals, constraints, or how you work together.",
-  );
-  expect(prompt).not.toMatch(
-    /fallback|Curated bundles:|grouped by session|scores cannot be compared/,
-  );
-  expect(prompt).not.toContain((await readFile(guidance, 'utf8')).trim());
+  expect(prompt).toContain('chronicles-memory skill');
+  expect(prompt).toContain(`site rules at ${JSON.stringify(guidance)}`);
+  expect(prompt).not.toMatch(/## Recall|## Save|## Cite|## Correct|routine activity|known locator/);
+  expect(prompt).not.toMatch(/disabled|unavailable|Curated bundles:/i);
+  expect(prompt).not.toContain(rules.trim());
+  expect(await readFile(guidance, 'utf8')).toBe(rules);
+  await expect(stat(join(agent, 'chronicles', 'memory', 'guidance.md'))).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
   expect(await readFile(join(personal, 'index.md'), 'utf8')).toContain('# Personal memory');
   expect(start).not.toHaveBeenCalled();
   expect(notify).not.toHaveBeenCalled();
 });
 
-it.each([
-  { readOnly: true },
-  {
-    bundles: {
-      personal: false,
-      archive: { path: '../archive', readOnly: true, description: 'Archive' },
-    },
+it.each([true, false])(
+  'skips site rules and offers the skill only if history is enabled (%s) with curated notes disabled',
+  async (enabled) => {
+    await settings({ history: { enabled }, memory: { enabled: false } });
+    const { beforeAgentStart } = registerChronicles(allMemoryTools);
+    const prompt = (await beforeAgentStart())!.systemPrompt;
+    expect(prompt.includes('chronicles-memory skill')).toBe(enabled);
+    expect(prompt).toContain('No curated bundles are available.');
+    expect(prompt).toContain('Curated memory writes are unavailable.');
+    expect(prompt).not.toMatch(/site rules|guidance\.md/);
+    await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
   },
-  { bundles: { personal: false } },
-])('reports unavailable writes without suggesting them for memory=%j', async (memory) => {
-  await settings({ history: { enabled: false }, memory });
-  const { beforeAgentStart } = registerChronicles(allMemoryTools);
-  const prompt = (await beforeAgentStart())!.systemPrompt;
-  expect(prompt).toMatch(/curated memory writes are unavailable/i);
-  expect(prompt).not.toMatch(/memory_write|routine|\bpersonal\b|before.*upkeep/i);
-  await expect(stat(join(personal, 'index.md'))).rejects.toMatchObject({ code: 'ENOENT' });
-});
+);
 
-it('does not suggest personal as a fallback when that name points to a custom root', async () => {
+it.each([
+  [{ readOnly: true }, true],
+  [
+    {
+      bundles: {
+        personal: false,
+        archive: { path: '../archive', readOnly: true, description: 'Archive' },
+      },
+    },
+    true,
+  ],
+  [{ bundles: { personal: false } }, false],
+])(
+  'reports unavailable writes without suggesting them for memory=%j',
+  async (memory, hasBundles) => {
+    await settings({ history: { enabled: false }, memory });
+    const { beforeAgentStart } = registerChronicles(allMemoryTools);
+    const prompt = (await beforeAgentStart())!.systemPrompt;
+    expect(prompt.includes('No curated bundles are available.')).toBe(!hasBundles);
+    expect(prompt.includes('chronicles-memory skill')).toBe(hasBundles);
+    expect(prompt.includes('site rules at')).toBe(hasBundles);
+    expect(prompt).toContain('Curated memory writes are unavailable.');
+    expect(prompt).not.toMatch(/memory_write|\bpersonal\b/i);
+    await expect(stat(join(personal, 'index.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+  },
+);
+
+it('offers the skill for write-only use with a custom bundle', async () => {
   await settings({
     history: { enabled: false },
     memory: { bundles: { personal: { path: '../custom', description: 'Custom' } } },
   });
   const { beforeAgentStart } = registerChronicles(['memory_write']);
   const prompt = (await beforeAgentStart())!.systemPrompt;
-  expect(prompt).toContain('memory_write');
-  expect(prompt).not.toMatch(/\bpersonal\b|memory_search|memory_read/);
+  expect(prompt).toContain('chronicles-memory skill');
+  expect(prompt).not.toMatch(/\bpersonal\b|memory_search|memory_read|writes are unavailable/);
 });
 
 it('keeps the search prompt independent of bundle count and description length', async () => {
@@ -201,7 +219,7 @@ it('keeps the search prompt independent of bundle count and description length',
   const large = (await beforeAgentStart())!.systemPrompt;
   expect(Buffer.byteLength(large)).toBe(Buffer.byteLength(small));
   expect(large).toBe(small);
-  expect(large).toMatch(/memory_search.*relevant.*curated knowledge/i);
+  expect(large).toContain('chronicles-memory skill');
   expect(large).toContain('Do not bypass write guards for searchable memory notes.');
   expect(large).not.toMatch(/memory_read|memory_write|Registry prose/);
 });

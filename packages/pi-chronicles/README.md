@@ -36,8 +36,9 @@ for your platform.
 | macOS arm64 or x64, glibc Linux x64 | History and curated notes |
 | glibc Linux arm64 | History only. Set `pi-chronicles.memory.enabled` to `false` before first load; the locked knowledge addon has no binding for this target. Build as below. |
 
-Windows is not supported. This private package is not published to npm, and
-installing the monorepo root in Pi does not load Chronicles. If upgrading,
+Windows is not supported. This private package is not published to npm. Install
+it explicitly to load both the Chronicles extension and the `chronicles-memory`
+skill. The monorepo root loads neither. If upgrading,
 [stop the daemon first](docs/reference.md#stop-before-upgrading).
 
 From the `pi-userland` checkout root, build the service and native history
@@ -82,10 +83,17 @@ are skipped under the current capture policy.
   cite where we decided it.” Pi can update the owning note and link the exact
   entry without changing history.
 
-With curated notes enabled, the first load prepares editable guidance and, by
-default, a writable `personal` bundle. Use `personal` for preferences and
-working agreements; register a project bundle for project decisions. Run
-`/chronicles bundles` to see the registered folders and their access.
+Pi loads the [`chronicles-memory` skill](skills/chronicles-memory/SKILL.md) on
+demand for recall, citations, saving, and corrections. Use
+`/skill:chronicles-memory` to invoke it explicitly.
+
+With curated notes enabled, the first load creates a small editable site-rules
+file (`guidance.md`) if missing and, by default, prepares a writable `personal`
+bundle. Keep bundle and category rules in this file or set
+`pi-chronicles.memory.guidanceFile` to an existing file. Chronicles never
+migrates or overwrites your guidance. Use the default `personal` bundle for
+preferences and working agreements; register a project bundle for project
+decisions. Run `/chronicles bundles` to see registered folders and their access.
 
 ## Where to look next
 
