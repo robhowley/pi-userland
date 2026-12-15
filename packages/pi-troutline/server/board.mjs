@@ -53,26 +53,36 @@ const BOARD_COMMANDS = {
   '/open': {
     args: '<channel> [--cwd "/absolute/path"] [prompt]',
     description:
-      'Start a Pi worker with an optional prompt. Use --cwd to choose a new channel’s host directory.',
+      'Start or reopen a browser worker. For a new channel only, --cwd sets the host directory. Use plain prompt text.',
   },
-  '/new': { description: 'Start a fresh Pi conversation in this idle browser worker.' },
-  '/theme': { args: '<name>', description: 'Switch skins. Use /theme list to see the choices.' },
+  '/new': {
+    description:
+      'Start a fresh conversation in this ready, idle browser worker (Pi 1.9.x). No queued work; not for attached terminals.',
+  },
+  '/theme': {
+    args: '[name]',
+    description: 'Switch skins. Use /theme list or bare /theme to see the choices.',
+  },
   '/topic': { args: '<text>', description: 'Set the current channel topic.' },
-  '/session': { description: 'Show or hide controls for the current worker or attached terminal.' },
-  '/stop': { description: 'Stop the current turn, or clear prompts queued during worker startup.' },
+  '/session': { description: 'Show or hide controls for this worker or attached terminal.' },
+  '/stop': {
+    description:
+      'Stop the current turn in this worker or connected terminal, or clear prompts queued during worker startup.',
+  },
   '/abort': { description: 'Same as /stop.' },
   '/kill': {
     args: '[channel]',
-    description: 'Close the named channel or this one. Keep its logs.',
+    description:
+      'Close this or a named channel (not #lobby). Stop its worker or detach its terminal without quitting Pi. Keep logs and saved sessions.',
   },
-  '/help': { description: 'Show this command list.' },
+  '/help': { description: 'Post this reference in the current channel.' },
 };
 const BOARD_NAMES = Object.keys(BOARD_COMMANDS);
 const SESSION_ALIASES = {
   '/model': {
     action: 'model',
     args: '<provider/model-id>',
-    description: 'Set the current session model.',
+    description: 'Set the current session model. Requires idle with no queued work.',
     requiresSettings: true,
     requiresIdle: true,
   },
@@ -84,7 +94,7 @@ const SESSION_ALIASES = {
   },
   '/compact': {
     action: 'compact',
-    description: 'Compact the idle session using its current model.',
+    description: 'Compact with the current model. Requires idle with no queued work.',
     requiresIdle: true,
   },
   '/name': {
@@ -93,23 +103,61 @@ const SESSION_ALIASES = {
     description: 'Rename the current session without changing its channel.',
   },
 };
-function commandUsage(name, args) {
-  return args ? `${name} ${args}` : name;
-}
-function helpLines(commands) {
-  return Object.entries(commands).map(
-    ([name, { args, description }]) => `  ${commandUsage(name, args)}  ${description}`,
-  );
-}
+const COMMANDS = {
+  ...BOARD_COMMANDS,
+  '/slap': {
+    args: '[target]',
+    description:
+      'Abort a busy, online Pi by #channel or @pi-channel from any channel. Bare /slap is a local joke only.',
+  },
+  ...SESSION_ALIASES,
+};
+const COMMAND_USAGE = Object.fromEntries(
+  Object.entries(COMMANDS).map(([name, { args }]) => [name, args ? `${name} ${args}` : name]),
+);
+const HELP_TITLE = 'Troutline Command Reference';
+const HELP_SECTIONS = [
+  {
+    title: 'Board & Channel',
+    commands: ['/help', '/open', '/topic', '/theme', '/kill'],
+  },
+  {
+    title: 'Worker & Session',
+    commands: ['/session', '/new', '/stop', '/abort', '/slap', ...Object.keys(SESSION_ALIASES)],
+    notes: [
+      `Use the session aliases (${Object.keys(SESSION_ALIASES).join(', ')}) in lowercase in online sessions with controls. Attached terminals need the current Troutline extension. Model and thinking changes require verified Pi 1.2+ (1.x).`,
+      'Type / in a ready browser worker on verified Pi 1.2+ (1.x) to see eligible commands from its extensions, prompt templates and skills. Use their exact spelling. Templates and skills need an idle worker. These are not board commands and are not sent to attached terminals.',
+    ],
+  },
+  {
+    title: 'Navigation',
+    rows: [
+      [
+        'Alt/Option+Shift+1–9',
+        'Use the top row (Option on macOS) to select the first nine channel buttons in display order, counting the lobby and offline channels.',
+      ],
+      ['Channel buttons', 'Select any channel, including those beyond the first nine.'],
+    ],
+  },
+].map(({ title, commands, rows, notes = [] }) => ({
+  title,
+  rows: rows ?? commands.map((name) => [COMMAND_USAGE[name], COMMANDS[name].description]),
+  notes,
+}));
+const HELP_WIDTH = Math.max(
+  ...HELP_SECTIONS.flatMap(({ rows }) => rows.map(([usage]) => usage.length)),
+);
+const BOARD_HELP = [
+  HELP_TITLE,
+  ...HELP_SECTIONS.flatMap(({ title, rows, notes }) => [
+    '',
+    title,
+    ...rows.map(([usage, description]) => `  ${usage.padEnd(HELP_WIDTH)}  ${description}`),
+    ...notes.map((note) => `\n  ${note}`),
+  ]),
+].join('\n');
 const OLD_LOBBY_TOPIC =
   'Commands: /new <channel> [--cwd "/absolute/path"] [prompt] | /theme <name> | /topic <text> | /session | /stop | /abort | /kill [channel] | /help';
-const BOARD_HELP = [
-  'Board commands:',
-  ...helpLines(BOARD_COMMANDS),
-  '',
-  'Commands for supported sessions:',
-  ...helpLines(SESSION_ALIASES),
-].join('\n');
 const RESERVED_WORKER_NAMES = new Set([
   ...BOARD_NAMES.map((name) => name.slice(1)),
   ...Object.keys(SESSION_ALIASES).map((name) => name.slice(1)),
@@ -303,6 +351,7 @@ function appendMessage(ch, msg) {
     kind: msg.kind || 'chat',
     author: msg.author || 'system',
     text: msg.text || '',
+    ...(msg.presentation ? { presentation: msg.presentation } : {}),
     ...(msg.fromTerminal ? { fromTerminal: true } : {}),
     ...(requestId ? { requestId } : {}),
   };
@@ -967,7 +1016,7 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
     /^--cwd(?:=|$)/.test(rawName ?? '') ||
     (!explicitCwd && args.startsWith('--cwd='))
   )
-    return reject(`Usage: ${commandUsage('/open', BOARD_COMMANDS['/open'].args)}`);
+    return reject(`Usage: ${COMMAND_USAGE['/open']}`);
   const target = sanitizeChannel(rawName);
   if (workerClosing(target)) return reject(closingNotice(target));
   let selection;
@@ -1049,7 +1098,7 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
 
 function handleBoardCommand(ch, cmd, parts) {
   if (cmd === '/help') {
-    appendMessage(ch, { kind: 'system', text: BOARD_HELP });
+    appendMessage(ch, { kind: 'system', text: BOARD_HELP, presentation: 'command-reference' });
     return {};
   }
 
@@ -1515,6 +1564,20 @@ async function newConversation(ch, worker, signal) {
   return { ok: true, generation };
 }
 
+function escapeHtml(s) {
+  return s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+}
+
+const COMMAND_REFERENCE_HTML = `<section class="command-reference"><h2>${escapeHtml(HELP_TITLE)}</h2>${HELP_SECTIONS.map(
+  ({ title, rows, notes }) =>
+    `<section class="reference-section"><h3>${escapeHtml(title)}</h3><dl>${rows
+      .map(
+        ([usage, description]) =>
+          `<dt><code>${escapeHtml(usage)}</code></dt><dd>${escapeHtml(description)}</dd>`,
+      )
+      .join('')}</dl>${notes.map((note) => `<p>${escapeHtml(note)}</p>`).join('')}</section>`,
+).join('')}</section>`;
+
 function renderHtml() {
   return `<!doctype html>
 <html lang="en">
@@ -1944,6 +2007,55 @@ function renderHtml() {
     .msg .chat-body {
       white-space: pre-wrap;
       font-family: var(--font-body);
+    }
+
+    .command-reference {
+      --reference-rule: var(--ansi-cyan, var(--human));
+      container-type: inline-size;
+      inline-size: min(100%, 128ch);
+      margin-top: 4px;
+      border: 3px double var(--reference-rule);
+      font: 13px/1.4 var(--font-mono);
+      color: var(--text);
+      text-align: left;
+      white-space: normal;
+      word-break: normal;
+      overflow-wrap: anywhere;
+    }
+    .command-reference h2 {
+      margin: 0;
+      padding: 6px 1ch;
+      border-bottom: 3px double var(--reference-rule);
+      font-size: 1.15em;
+    }
+    .reference-section { padding: 9px 1.5ch 10px; }
+    .reference-section h3 {
+      display: flex;
+      align-items: center;
+      gap: 1ch;
+      margin: 0 0 7px;
+      font-size: 1em;
+      color: var(--status);
+    }
+    .reference-section h3::before, .reference-section h3::after {
+      content: "";
+      border-top: 1px solid var(--reference-rule);
+    }
+    .reference-section h3::before { width: 2ch; }
+    .reference-section h3::after { flex: 1; }
+    .reference-section dl, .reference-section dd { margin: 0; }
+    .reference-section dt { font-weight: bold; color: var(--human); }
+    .reference-section code { font: inherit; }
+    .reference-section dd { padding-inline-start: 1ch; margin-bottom: 6px; }
+    .reference-section dd:last-child { margin-bottom: 0; }
+    .reference-section p { margin: 8px 0 0; }
+    @container (min-width: 72ch) {
+      .reference-section dl {
+        display: grid;
+        grid-template-columns: clamp(33ch, 40%, 50ch) minmax(0, 1fr);
+        gap: 4px 3ch;
+      }
+      .reference-section dd { padding: 0; margin: 0; }
     }
 
     /* irssi & Glowing Bear Pipe-Gutter Alignment */
@@ -2396,7 +2508,8 @@ function renderHtml() {
   let pendingDraft;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
   const slapCommand = '/slap';
-  const openUsage = ${JSON.stringify(BOARD_COMMANDS['/open'].args)};
+  const commandUsage = ${JSON.stringify(COMMAND_USAGE)};
+  const commandReference = ${JSON.stringify({ text: BOARD_HELP, html: COMMAND_REFERENCE_HTML })};
   const sanitizeTarget = ${sanitizeChannel.toString()};
   const resolveSlap = ${resolveSlap.toString()};
   const sessionAliases = ${JSON.stringify(
@@ -2404,7 +2517,7 @@ function renderHtml() {
       Object.entries(SESSION_ALIASES).map(
         ([name, { action, args, requiresSettings, requiresIdle }]) => [
           name,
-          { action, args, requiresSettings, requiresIdle, usage: commandUsage(name, args) },
+          { action, args, requiresSettings, requiresIdle },
         ],
       ),
     ),
@@ -2477,9 +2590,7 @@ function renderHtml() {
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
-  function escapeHtml(s) {
-    return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-  }
+  const escapeHtml = ${escapeHtml.toString()};
 
   // Match Pi's footer token count abbreviations.
   function formatTokens(count) {
@@ -2715,8 +2826,7 @@ function renderHtml() {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
-      option.textContent = name === '/open' ? name + ' ' + openUsage
-        : name === slapCommand ? name + ' [target]' : sessionAliases[name]?.usage ?? name;
+      option.textContent = commandUsage[name] ?? name;
       option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
       return option;
     }));
@@ -2950,7 +3060,11 @@ function renderHtml() {
       if (currentTheme === "bitchx") prefix = '<span class="bitchx-system-marker">-!-</span> ';
       else if (currentTheme === "mirc") prefix = "*** ";
       else if (currentTheme === "irssi" || currentTheme === "glowingbear") prefix = "--> ";
-      div.innerHTML = \`<span class="ts">\${time}</span>\${prefix}\${escapeHtml(m.text)}\`;
+      // Render only the board's marked reference. If the copy changes in a
+      // later build, the saved notice still shows its original text.
+      const body = m.presentation === 'command-reference' && m.text === commandReference.text
+        ? commandReference.html : escapeHtml(m.text);
+      div.innerHTML = \`<span class="ts">\${time}</span>\${prefix}\${body}\`;
     } else {
       const isHuman = m.author === localNick;
       const cls = isHuman ? "human" : "agent";
@@ -2972,6 +3086,7 @@ function renderHtml() {
       (div.querySelector(".chat-body") || div).appendChild(reference);
     }
     parent.appendChild(div);
+    return div;
   }
 
   async function switchChannel(name, focusComposer = false) {
@@ -3178,7 +3293,7 @@ function renderHtml() {
           'slash-unavailable': 'Command unavailable. Type / for suggestions.',
           'slash-length': 'Keep slash commands to 8,192 characters or fewer.',
           'slash-skill': 'Pi could not read the skill file. Check the worker before retrying.',
-          'slash-usage': 'Use ' + alias?.usage + ' or open the controls with /session.',
+          'slash-usage': 'Use ' + commandUsage[token] + ' or open the controls with /session.',
           'shell-command': 'Shell commands are not accepted by the board.',
         }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.');
       } else {
@@ -3206,8 +3321,14 @@ function renderHtml() {
     }
     if ((msg.generation ?? null) !== (logGeneration ?? null)) return;
     const pinned = logPinned();
-    appendMsgDom(msg);
-    if (pinned) log.scrollTop = log.scrollHeight;
+    const appended = appendMsgDom(msg);
+    if (!pinned) return;
+    const reference = appended?.querySelector('.command-reference')?.getBoundingClientRect();
+    if (reference && reference.height > log.clientHeight) {
+      log.scrollTop += reference.top - log.getBoundingClientRect().top - log.clientTop;
+    } else {
+      log.scrollTop = log.scrollHeight;
+    }
   });
   es.addEventListener("error", () => {
     controlsConnected = false;

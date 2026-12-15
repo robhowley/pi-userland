@@ -34,12 +34,12 @@ const newChannelHint = '/open <channel> [--cwd "/absolute/path"] [prompt]';
 const boardCommandHints = [
   newChannelHint,
   '/new',
-  '/theme',
-  '/topic',
+  '/theme [name]',
+  '/topic <text>',
   '/session',
   '/stop',
   '/abort',
-  '/kill',
+  '/kill [channel]',
   '/help',
   '/slap [target]',
 ];
@@ -4776,6 +4776,7 @@ async function loadBrowser(
     setAttribute = this.attributes.set.bind(this.attributes);
     removeAttribute = this.attributes.delete.bind(this.attributes);
     appendChild = (child: Element) => this.children.push(child);
+    querySelector = () => null;
     replaceChildren = (...children: Element[]) => {
       this.children = children;
     };
@@ -4858,7 +4859,7 @@ test('browser brackets chat and system timestamps only when present', async () =
   }
 });
 
-test('typed /help submits on the first Enter and posts multiline help without starting Pi', async () => {
+test('typed /help posts a stored reference to the selected channel on the first Enter without starting Pi', async () => {
   harness = await setup();
   const starts = path.join(harness.root, 'starts');
   await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
@@ -4866,7 +4867,12 @@ test('typed /help submits on the first Enter and posts multiline help without st
     path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({ channels: { work: { name: 'work', type: 'rpc', cwd: harness.cwd } } }),
   );
-  await harness.startBoard({ PI_TROUTLINE_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
+  const board = await harness.startBoard({
+    PI_TROUTLINE_HOST_CLI: fixture,
+    TEST_RPC_STARTS: starts,
+  });
+  board.child.stdin.end('/help\n'); // Standalone board input is HTTP, not stdin.
+  expect(await messages('work')).toEqual([]);
 
   const requests: unknown[] = [];
   const browser = await loadBrowser(async (route, init) => {
@@ -4900,41 +4906,144 @@ test('typed /help submits on the first Enter and posts multiline help without st
   expect(input.value).toBe('');
   expect(requests).toEqual([expect.objectContaining({ channel: 'work', text: '/help' })]);
 
-  const transcript = (await messages('work')) as { kind: string; author: string; text: string }[];
+  const transcript = (await messages('work')) as { text: string }[];
   expect(transcript).toHaveLength(1);
   const help = transcript[0]!;
-  expect(help).toMatchObject({ kind: 'system', author: 'system' });
-  expect(help.text.split('\n').map((line) => line.trimStart().split('  ', 2))).toEqual([
-    ['Board commands:'],
-    [newChannelHint, expect.stringContaining('host directory')],
-    ['/new', expect.stringContaining('fresh Pi conversation')],
-    ['/theme <name>', expect.stringContaining('skins')],
-    ['/topic <text>', expect.stringContaining('channel topic')],
-    ['/session', expect.stringContaining('Show or hide controls')],
-    ['/stop', expect.stringContaining('current turn')],
-    ['/abort', expect.stringContaining('/stop')],
-    ['/kill [channel]', expect.stringContaining('Close')],
-    ['/help', expect.stringContaining('command list')],
-    [''],
-    ['Commands for supported sessions:'],
-    ['/model <provider/model-id>', expect.stringContaining('session model')],
-    ['/thinking <level>', expect.stringContaining('thinking level')],
-    ['/compact', expect.stringContaining('idle session')],
-    ['/name <name>', expect.stringContaining('without changing its channel')],
+  expect(help).toMatchObject({
+    kind: 'system',
+    author: 'system',
+    presentation: 'command-reference',
+  });
+  const lines = help.text.split('\n');
+  expect(lines.filter((line) => line && !line.startsWith(' '))).toEqual([
+    'Troutline Command Reference',
+    'Board & Channel',
+    'Worker & Session',
+    'Navigation',
   ]);
+  const rows = lines.filter((line) => /^ {2}(\/|Alt\/Option|Channel buttons)/.test(line));
+  expect(new Set(rows.map((line) => /^ {2}.+? {2,}(?=\S)/.exec(line)![0].length)).size).toBe(1);
+  expect(rows.map((line) => line.trimStart().split(/ {2,}/, 2))).toEqual([
+    ['/help', expect.stringContaining('current channel')],
+    [
+      newChannelHint,
+      expect.stringMatching(/new channel only, --cwd.*host directory.*plain prompt/),
+    ],
+    ['/topic <text>', expect.stringContaining('channel topic')],
+    ['/theme [name]', expect.stringContaining('/theme list')],
+    ['/kill [channel]', expect.stringMatching(/not #lobby.*detach.*Keep logs and saved sessions/)],
+    ['/session', expect.stringContaining('worker or attached terminal')],
+    [
+      '/new',
+      expect.stringMatching(
+        /ready, idle browser worker \(Pi 1\.9\.x\).*not for attached terminals/,
+      ),
+    ],
+    ['/stop', expect.stringContaining('queued during worker startup')],
+    ['/abort', expect.stringContaining('/stop')],
+    ['/slap [target]', expect.stringMatching(/busy, online.*#channel or @pi-channel.*local joke/)],
+    ['/model <provider/model-id>', expect.stringContaining('idle with no queued work')],
+    ['/thinking <level>', expect.stringContaining('thinking level')],
+    ['/compact', expect.stringContaining('idle with no queued work')],
+    ['/name <name>', expect.stringContaining('without changing its channel')],
+    ['Alt/Option+Shift+1–9', expect.stringMatching(/top row.*display order.*lobby and offline/)],
+    ['Channel buttons', expect.stringContaining('beyond the first nine')],
+  ]);
+  expect(help.text).toMatch(
+    /lowercase.*online sessions.*attached terminals need.*verified Pi 1\.2\+/i,
+  );
+  expect(help.text).toMatch(
+    /extensions, prompt templates and skills.*not sent to attached terminals/,
+  );
+  expect(help.text).not.toMatch(/\/wn\b|Ctrl\+X|\/mirc\b/);
+  const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl');
+  expect(JSON.parse(await fs.readFile(file, 'utf8'))).toEqual(help);
+
   browser.event('message', help);
   const rendered = browser.node('log').children.at(-1)?.innerHTML;
-  expect(rendered).toContain(
-    '<span class="bitchx-system-marker">-!-</span> Board commands:\n  /open &lt;channel&gt;',
-  );
-  expect(rendered).toContain(
-    '\nCommands for supported sessions:\n  /model &lt;provider/model-id&gt;',
-  );
+  expect(rendered).toContain('<span class="bitchx-system-marker">-!-</span>');
+  expect(rendered).toContain('<h2>Troutline Command Reference</h2>');
+  expect(rendered).toContain('<h3>Worker &amp; Session</h3>');
+  expect(rendered).toContain('<dt><code>/model &lt;provider/model-id&gt;</code></dt>');
+  await browser.run("switchChannel('lobby')");
+  expect(browser.node('log').children).toEqual([]);
+  await browser.run("switchChannel('work')");
+  expect(browser.node('log').children.map((child) => child.innerHTML)).toEqual([rendered]);
   expect(await state('lobby')).not.toHaveProperty('topic');
   expect(await send('lobby', '/compact')).toEqual({ ok: false, error: 'channel' });
   expect(await messages('lobby')).toEqual([]);
   expect(await state('work')).toMatchObject({ status: 'offline' });
   expect(await workerStarts(starts)).toEqual([]);
+});
+
+test('only the board can mark help, not terminal bridge status or messages, chat or old history', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = (await harness.request('/api/attach', { channel: 'desk' })) as {
+    attachmentId: string;
+  };
+  const owner = { channel: 'desk', attachmentId: terminal.attachmentId };
+  const stream = await harness.fetchBoard(
+    `${harness.url}/api/events?${new URLSearchParams(owner)}`,
+    { signal: AbortSignal.timeout(4000) },
+  );
+  const reader = stream.body!.getReader();
+  try {
+    expect(await send('desk', '/HeLp')).toEqual({ ok: true });
+    const help = ((await messages('desk')) as { text: string; presentation?: string }[]).at(-1)!;
+    const plain = 'Board commands:\n  /open <channel>  <em>Legacy text</em>';
+    const legacy = { channel: 'desk', id: 'legacy', kind: 'system', text: plain };
+    const oldReference = { ...legacy, id: 'older-reference', presentation: help.presentation };
+    await fs.appendFile(
+      path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'desk.jsonl'),
+      `${JSON.stringify(legacy)}\n${JSON.stringify(oldReference)}\n`,
+    );
+    await harness.request('/api/bridge', {
+      ...owner,
+      kind: 'system',
+      author: 'system',
+      message: help.text,
+      status: help.text,
+      presentation: help.presentation,
+    });
+    const history = (await messages('desk')) as object[];
+    expect(history.at(-1)).toMatchObject({ kind: 'system', fromTerminal: true, text: help.text });
+    expect(history.at(-1)).not.toHaveProperty('presentation');
+    expect(await state('desk')).toMatchObject({ status: help.text });
+    const { node } = await loadBrowser(
+      async (route) => Response.json(await harness.request(route)),
+      'desk',
+    );
+    const html = node('log').children.map((child) => child.innerHTML ?? '');
+    expect(html.filter((body) => body.includes('class="command-reference"'))).toHaveLength(1);
+    expect(
+      html.filter((body) =>
+        body.includes('Board commands:\n  /open &lt;channel&gt;  &lt;em&gt;Legacy text&lt;/em&gt;'),
+      ),
+    ).toHaveLength(2);
+    expect(html.filter((body) => body.includes('Troutline Command Reference\n'))).toHaveLength(1);
+
+    // The next real prompt is a fence on the attachment stream. It must be the only message there.
+    await harness.request('/api/send', {
+      channel: 'desk',
+      text: plain,
+      presentation: help.presentation,
+    });
+    const decoder = new TextDecoder();
+    let feed = '';
+    while (!feed.includes('Legacy text')) {
+      const { done, value } = await reader.read();
+      expect(done).toBe(false);
+      feed += decoder.decode(value, { stream: true });
+    }
+    const frames = [...feed.matchAll(/^event: message\ndata: (.+)$/gm)].map((frame) =>
+      JSON.parse(frame[1]!),
+    );
+    expect(frames).toEqual([expect.objectContaining({ kind: 'chat', text: plain })]);
+    expect(frames[0]).not.toHaveProperty('presentation');
+  } finally {
+    await reader.cancel();
+  }
 });
 
 test.each([
@@ -6847,7 +6956,7 @@ test('browser theme suggestions stage a skin and only apply it on submit, includ
   };
 
   type('/the');
-  expect(suggestions()).toEqual(['/theme']);
+  expect(suggestions()).toEqual(['/theme [name]']);
   expect(press('Tab')).toBe(true);
   expect(input.value).toBe('/theme ');
   expect(suggestions()).toEqual([
@@ -7032,7 +7141,7 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
   expect(node('bitchxTopTopic').textContent).toBe('Old worker');
   expect(log.children.map((child) => child.innerHTML)).toEqual([
     expect.stringContaining('Topic set to: Old worker'),
-    expect.stringContaining('Board commands:'),
+    expect.stringContaining('<h2>Troutline Command Reference</h2>'),
   ]);
   await windows.children.find((button) => button.value === 'lobby')!.onclick!();
   expect(storage.get('pi_troutline_channel')).toBe('lobby');
