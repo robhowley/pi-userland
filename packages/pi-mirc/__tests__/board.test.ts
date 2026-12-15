@@ -4170,6 +4170,7 @@ async function loadBrowser(
     declare innerHTML: string;
     hidden = true;
     disabled = false;
+    selectionStart = 0;
     selectionEnd = 0;
     children: Element[] = [];
     attributes = new Map<string, string>();
@@ -4184,7 +4185,8 @@ async function loadBrowser(
     focus = () => {
       focus.current = this;
     };
-    setSelectionRange = (_start: number, end: number) => {
+    setSelectionRange = (start: number, end: number) => {
+      this.selectionStart = start;
       this.selectionEnd = end;
     };
     scrollIntoView = vi.fn();
@@ -4893,6 +4895,43 @@ test('the browser composer uses only ordinary Send when idle or busy', async () 
     ['/api/send', { channel: 'work', view: 'worker', text: 'idle prompt', author: 'rob' }],
     ['/api/send', { channel: 'work', view: 'worker', text: 'busy prompt', author: 'rob' }],
   ]);
+});
+
+test('browser Ctrl+C clears the draft without sending or interrupting Pi', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const posts = vi.fn();
+  const { node, run } = await loadBrowser(async (_route, init) => {
+    if (init?.method === 'POST') posts();
+    return Response.json([]);
+  });
+  const input = node('input');
+  const press = (modifiers: { ctrlKey?: boolean; metaKey?: boolean } = {}) => {
+    const event = { key: 'c', ctrlKey: true, preventDefault: vi.fn(), ...modifiers };
+    run('slashKey(event)', { event });
+    return event.preventDefault;
+  };
+  input.focus();
+  input.value = '/hel';
+  input.setSelectionRange(0, 4);
+  run('updateDraft()');
+  expect(node('slashList').hidden).toBe(false);
+  expect(press()).not.toHaveBeenCalled();
+  expect(input.value).toBe('/hel');
+
+  input.setSelectionRange(4, 4);
+  expect(press({ ctrlKey: false, metaKey: true })).not.toHaveBeenCalled();
+  input.dispatchEvent(new Event('compositionstart'));
+  expect(press()).not.toHaveBeenCalled();
+  expect(input.value).toBe('/hel');
+  input.dispatchEvent(new Event('compositionend'));
+
+  expect(press()).toHaveBeenCalledOnce();
+  expect(input.value).toBe('');
+  expect(node('slashList').hidden).toBe(true);
+  expect(node('bitchxCursor').hidden).toBe(false);
+  expect(press()).not.toHaveBeenCalled();
+  expect(posts).not.toHaveBeenCalled();
 });
 
 test('same-channel generation change requires confirmation or an edit before sending an old draft', async () => {

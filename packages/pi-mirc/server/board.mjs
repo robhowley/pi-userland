@@ -2714,6 +2714,13 @@ function renderHtml() {
       if (event.key === 'Enter') event.preventDefault();
       return;
     }
+    if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === 'c') {
+      if (!composer.value || composer.selectionStart !== composer.selectionEnd) return;
+      event.preventDefault();
+      composer.value = '';
+      updateDraft();
+      return;
+    }
     if (event.key === 'Enter' && ['/help', '/session', '/theme', '/new'].includes(composer.value.toLowerCase())) return;
     renderSlash();
     if (!slashMatches.length) return;

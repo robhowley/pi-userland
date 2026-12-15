@@ -75,6 +75,7 @@ Type `/` at the start of the composer. Search ignores case and ranks exact match
 
 - Above the composer, `(provider) [model] • [thinking]` shows the selected session's active model and effective thinking level. It stays blank when that state is unavailable.
 - **Send** starts a turn when the session is idle. When the session is busy, **Send** queues the message to steer the active run.
+- **Ctrl+C** clears the composer without sending or stopping a turn. If text is selected, it still copies the selection.
 - `/session` opens or closes the current worker or attached terminal's controls. The panel shows current status and thinking level. Workers also show message, tool call, token, and queue counts. **Clear queues** removes queued messages from the worker without stopping its current turn; it never returns the removed text. `/stop` works as before.
 - Rename the current session without changing its channel. **Compact** uses the current model to summarize the session and requires an idle session. The browser shows completion or failure, not the summary.
 - Enter a known `provider/model-id` to change models. Model and thinking changes apply only to the current session, not Pi defaults. The board withholds those changes if it cannot verify Pi 1.2 or newer in the 1.x series. No model catalogue or attached session name is shown.
