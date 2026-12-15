@@ -2141,6 +2141,7 @@ function renderHtml() {
       flex-direction: column;
       gap: 10px;
     }
+    [data-theme="bitchx"] .log { gap: 8px; }
     .nicklist {
       display: none;
       width: 145px;
@@ -2849,8 +2850,12 @@ function renderHtml() {
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
+  function formatLocalTime(date) {
+    return Number.isNaN(date.getTime()) ? '' : date.toTimeString().slice(0, 5);
+  }
+
   function updateClock() {
-    const time = new Date().toTimeString().slice(0, 5);
+    const time = formatLocalTime(new Date());
     el('bitchxClock').dateTime = time;
     el('bitchxClock').textContent = '[' + time + ']';
   }
@@ -2871,7 +2876,7 @@ function renderHtml() {
     renderTabs();
     updateComposer();
     sizeExtensionStatuses();
-    appendStartupSplash();
+    prependStartupSplash();
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
@@ -3569,17 +3574,17 @@ function renderHtml() {
     return log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
   }
 
-  function appendStartupSplash() {
+  function prependStartupSplash() {
     if (showedStartup || currentTheme !== 'bitchx' || !logChannel || loadingHistory) return;
     showedStartup = true;
-    log.appendChild(el('bitchxSplash').content.cloneNode(true));
+    log.prepend(el('bitchxSplash').content.cloneNode(true));
   }
 
   function appendMsgDom(m, parent = log) {
     if (m.channel !== currentChannel || (m.id && displayed.has(m.id))) return;
     if (m.id) displayed.add(m.id);
     const div = document.createElement("div");
-    const hhmm = (m.ts || "").slice(11, 16);
+    const hhmm = typeof m.ts === 'string' ? formatLocalTime(new Date(m.ts)) : '';
     const time = hhmm ? "[" + hhmm + "]" : "";
     const presentation = m.presentation;
     if (m.kind === 'system' && currentTheme === 'bitchx' && presentation?.type === 'worker-join') {
@@ -3693,7 +3698,7 @@ function renderHtml() {
       }
       appendMsgDom(m);
     });
-    appendStartupSplash();
+    prependStartupSplash();
     for (const msg of pending) {
       if ((msg.generation ?? null) === (generation ?? null)) appendMsgDom(msg);
     }

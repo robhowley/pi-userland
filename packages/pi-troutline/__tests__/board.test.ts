@@ -5369,6 +5369,7 @@ async function loadBrowser(
     removeAttribute = this.attributes.delete.bind(this.attributes);
     append = (...nodes: (Element | string)[]) => this.childNodes.push(...nodes);
     appendChild = (child: Element) => this.append(child);
+    prepend = (...nodes: (Element | string)[]) => this.childNodes.unshift(...nodes);
     getBoundingClientRect = () => ({ width: 0 });
     querySelector = () => null;
     replaceChildren = (...nodes: (Element | string)[]) => {
@@ -5687,21 +5688,42 @@ function draftKey(key: string, { isTrusted = true, ...overrides }: DraftKeyOptio
   });
 }
 
-test('browser brackets chat and system timestamps only when present', async () => {
+test('all skins bracket valid transcript timestamps in browser-local 24-hour time', async () => {
   harness = await setup();
   await harness.startBoard();
-  const { node, event } = await loadBrowser(async (route) =>
+  const { node, event, run } = await loadBrowser(async (route) =>
     Response.json(await harness.request(route)),
   );
   const log = node('log');
-  for (const kind of ['chat', 'system']) {
-    const message = { channel: 'lobby', kind, author: 'rob', text: 'hello' };
-    event('message', { ...message, ts: '2026-12-14T03:07:00+05:30' });
-    expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts">\[03:07\]<\/span>/);
-    event('message', { ...message, ts: '2026-12-15T00:07:00.000Z' });
-    expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts">\[00:07\]<\/span>/);
-    event('message', message);
-    expect(log.children.at(-1)?.innerHTML).toMatch(/^<span class="ts"><\/span>/);
+  const afternoon = new Date(2026, 11, 14, 16, 37);
+  const withOffset = new Date(afternoon.getTime() + 330 * 60_000)
+    .toISOString()
+    .replace('Z', '+05:30');
+  const timestamps = [
+    [new Date(2026, 11, 15).toISOString(), '[00:00]'],
+    [withOffset, '[16:37]'],
+    [undefined, ''],
+    ['2026-12-15T<b>bad time', ''],
+    [123, ''],
+  ] as const;
+  const message = { channel: 'lobby', author: 'rob', text: 'hello' };
+  for (const skin of run('themes') as string[]) {
+    run('applyTheme(skin)', { skin });
+    for (const [ts, stamp] of timestamps) {
+      for (const kind of ['chat', 'system']) {
+        event('message', { ...message, kind, ts });
+        expect(log.children.at(-1)?.innerHTML).toContain(`<span class="ts">${stamp}</span>`);
+      }
+      if (skin === 'bitchx') {
+        event('message', {
+          ...message,
+          kind: 'system',
+          ts,
+          presentation: { type: 'worker-join', directory: 'workspace', cwd: '/workspace' },
+        });
+        expect(log.children.at(-1)?.children[0]?.textContent).toBe(stamp);
+      }
+    }
   }
 });
 
@@ -5712,6 +5734,7 @@ test('BitchX lays out chat timestamp, nick and multiline body as separate column
     Response.json(await harness.request(route)),
   );
   // This harness checks the stylesheet and markup, not the browser's line positions.
+  expect(html).toMatch(/\[data-theme="bitchx"\] \.log\s*\{\s*gap: 8px;/);
   expect(html).toMatch(
     /\[data-theme="bitchx"\] \.msg:is\(\.chat-human, \.chat-agent\)\s*\{\s*display: grid;/,
   );
@@ -5719,7 +5742,7 @@ test('BitchX lays out chat timestamp, nick and multiline body as separate column
     channel: 'lobby',
     kind: 'chat',
     author: 'agent<&>',
-    ts: '2026-12-15T00:07:00.000Z',
+    ts: new Date(2026, 11, 15, 0, 7).toISOString(),
     text: 'first  words\n  <next & last>',
   });
   const rendered = node('log').children.at(-1);
@@ -8400,7 +8423,7 @@ test('browser ignores old preferences, uses BitchX by default and still supports
   );
 });
 
-test('BitchX appends startup once, preserves a scrolled-up reader, and switches to offline history', async () => {
+test('BitchX prepends startup once, preserves a scrolled-up reader, and switches to offline history', async () => {
   harness = await setup();
   await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
@@ -8422,8 +8445,8 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
     return Response.json(snapshot);
   });
   const log = node('log');
-  expect(log.children.map((child) => child.className)).toEqual(['msg system', 'startup-splash']);
-  const splash = log.children[1];
+  expect(log.children.map((child) => child.className)).toEqual(['startup-splash', 'msg system']);
+  const splash = log.children[0];
   const top = node('bitchxTop');
   top.append(
     '[troutline-1.0] (',
@@ -8447,7 +8470,7 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
   event('message', await latest('lobby'));
   expect(node('bitchxTopTopic').textContent).toBe('New lobby topic');
   expect(log.scrollTop).toBe(200);
-  expect(log.children[1]).toBe(splash);
+  expect(log.children[0]).toBe(splash);
   expect(log.children).toHaveLength(3);
 
   log.scrollTop = 400;
@@ -8500,6 +8523,38 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
   expect(log.children).not.toContain(splash);
   expect(log.children.map((child) => child.className)).not.toContain('startup-splash');
   expect(await messages('lobby')).toHaveLength(3);
+});
+
+test('BitchX prepends startup when selected after history and live rows', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const work = { name: 'work', type: 'rpc', generation: 'current' };
+  const row = { channel: 'work', kind: 'chat', author: 'rob' };
+  const { node, event, run } = await loadBrowser(
+    async (route) =>
+      route === '/api/channels'
+        ? Response.json([work])
+        : Response.json([
+            { ...row, text: 'previous' },
+            { ...row, generation: work.generation, text: 'stored' },
+          ]),
+    'work',
+    'mirc',
+  );
+  event('message', { ...row, generation: work.generation, text: 'live' });
+  const log = node('log');
+  const before = log.children;
+  expect(before.map((child) => child.className)).toEqual(['', 'msg chat-human', 'msg chat-human']);
+  expect(before[0]?.children[0]?.textContent).toBe('Previous conversation');
+  expect(before[1]?.innerHTML).toContain('stored');
+  expect(before[2]?.innerHTML).toContain('live');
+
+  run("applyTheme('bitchx')");
+  const splash = log.children[0];
+  expect(splash?.className).toBe('startup-splash');
+  expect(log.children.slice(1)).toEqual(before);
+  run("applyTheme('mirc'); applyTheme('bitchx')");
+  expect(log.children).toEqual([splash, ...before]);
 });
 
 test('only skips an identical status already applied to the current channel snapshot', async () => {
