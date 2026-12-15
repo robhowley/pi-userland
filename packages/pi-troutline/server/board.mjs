@@ -2436,12 +2436,6 @@ function renderHtml() {
 
     .composer-entry { position: relative; display: flex; flex: 1; min-width: 0; }
     .composer :is(#input, button):focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
-    .composer-hint {
-      flex-basis: 100%;
-      margin: 0;
-      font: 12px/1.3 var(--font-mono);
-      color: var(--text);
-    }
     .slash-list {
       position: absolute;
       inset: auto auto calc(100% + 4px) 0;
@@ -2753,7 +2747,7 @@ function renderHtml() {
     <span class="erc-prompt">ERC&gt;</span>
     <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
     <div class="composer-entry">
-      <textarea id="input" rows="1" aria-label="Message #lobby" aria-autocomplete="list" aria-controls="slashList" aria-describedby="composerHint"
+      <textarea id="input" rows="1" aria-label="Message #lobby" aria-autocomplete="list" aria-controls="slashList"
         autocomplete="off" spellcheck="false"
         oninput="updateDraft()" onfocus="renderSlash()" onblur="closeSlash()" onclick="renderSlash()" onkeyup="renderSlash()"
         onkeydown="composerKey(event)"></textarea>
@@ -2761,7 +2755,6 @@ function renderHtml() {
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
     <button class="send" type="submit">Send</button>
-    <p class="composer-hint" id="composerHint">Enter sends · Shift+Enter adds a line</p>
   </form>
 
 <script>
