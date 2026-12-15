@@ -25,6 +25,8 @@ afterEach(async () => {
 });
 
 const fixture = fileURLToPath(new URL('./rpc-fixture.mjs', import.meta.url));
+const newChannelHint = '/new <channel> [--cwd "/absolute/path"] [prompt]';
+const boardCommandHints = [newChannelHint, '/theme', '/topic', '/stop', '/abort', '/kill', '/help'];
 const messages = (channel: string) => harness.request(`/api/messages?channel=${channel}`);
 async function state(name: string) {
   const list = (await harness.request('/api/channels')) as {
@@ -2725,6 +2727,7 @@ async function loadBrowser(
     id = '';
     value = '';
     textContent = '';
+    declare innerHTML: string;
     hidden = true;
     disabled = false;
     selectionEnd = 0;
@@ -2783,26 +2786,106 @@ async function loadBrowser(
   };
 }
 
-test('the served form creates a worker with a literal cwd that survives retries and reopening', async () => {
+test('typed /help submits on the first Enter and posts multiline help without starting Pi', async () => {
   harness = await setup();
-  const cwd = path.join(harness.root, ' work <tag> & notes ');
+  const starts = path.join(harness.root, 'starts');
+  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.writeFile(
+    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    JSON.stringify({ channels: { work: { name: 'work', type: 'rpc', cwd: harness.cwd } } }),
+  );
+  await harness.startBoard({ PI_MIRC_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
+
+  const requests: unknown[] = [];
+  const browser = await loadBrowser(async (route, init) => {
+    const body = init?.body ? JSON.parse(init.body as string) : undefined;
+    if (route === '/api/send') requests.push(body);
+    return Response.json(await harness.request(route, body));
+  }, 'work');
+  const input = browser.node('input');
+  const type = (value: string) => {
+    input.focus();
+    input.value = value;
+    input.setSelectionRange(value.length, value.length);
+    browser.run('updateDraft()');
+  };
+  const press = (key: string) => {
+    const event = { key, preventDefault: vi.fn() };
+    browser.run('slashKey(event)', { event });
+    return event.preventDefault.mock.calls.length > 0;
+  };
+  type('/hel');
+  expect(press('Enter')).toBe(true);
+  expect(input.value).toBe('/help ');
+  type('/help');
+  expect(press('Tab')).toBe(true);
+  expect(input.value).toBe('/help ');
+  expect(requests).toEqual([]);
+
+  type('/help');
+  expect(press('Enter')).toBe(false); // The browser's default Enter action submits the form.
+  await browser.run('handleSubmit(event)', { event: { preventDefault() {} } });
+  expect(input.value).toBe('');
+  expect(requests).toEqual([expect.objectContaining({ channel: 'work', text: '/help' })]);
+
+  const transcript = (await messages('work')) as { kind: string; author: string; text: string }[];
+  expect(transcript).toHaveLength(1);
+  const help = transcript[0]!;
+  expect(help).toMatchObject({ kind: 'system', author: 'system' });
+  expect(help.text.split('\n').map((line) => line.trimStart().split('  ', 2))).toEqual([
+    ['Board commands:'],
+    [newChannelHint, expect.stringContaining('host directory')],
+    ['/theme <name>', expect.stringContaining('skins')],
+    ['/topic <text>', expect.stringContaining('channel topic')],
+    ['/stop', expect.stringContaining('current turn')],
+    ['/abort', expect.stringContaining('/stop')],
+    ['/kill [channel]', expect.stringContaining('Close')],
+    ['/help', expect.stringContaining('command list')],
+    [''],
+    ['Commands for supported sessions:'],
+    ['/model <provider/model-id>', expect.stringContaining('session model')],
+    ['/thinking <level>', expect.stringContaining('thinking level')],
+  ]);
+  browser.event('message', help);
+  const rendered = browser.node('log').children[0]?.innerHTML;
+  expect(rendered).toContain('Board commands:\n  /new &lt;channel&gt;');
+  expect(rendered).toContain(
+    '\nCommands for supported sessions:\n  /model &lt;provider/model-id&gt;',
+  );
+  expect(await state('lobby')).toMatchObject({
+    topic: `Commands: ${newChannelHint} | /theme <name> | /topic <text> | /stop | /abort | /kill [channel] | /help`,
+  });
+  expect(await messages('lobby')).toEqual([]);
+  expect(await state('work')).toMatchObject({ status: 'offline' });
+  expect(await workerStarts(starts)).toEqual([]);
+});
+
+test('the browser /new command queues its prompt and keeps a literal cwd across retry, restart, and /kill', async () => {
+  harness = await setup();
+  const cwd = path.join(harness.root, ' work  <tag> & notes ');
   const gate = path.join(harness.root, 'gate');
   const starts = path.join(harness.root, 'starts');
+  const wire = path.join(harness.root, 'wire');
   await fs.mkdir(cwd);
-  await fs.writeFile(gate, 'reject');
   const launch = {
     PI_MIRC_HOST_CLI: fixture,
     TEST_RPC_GATE: gate,
-    TEST_RPC_WIRE: path.join(harness.root, 'wire'),
+    TEST_RPC_WIRE: wire,
     TEST_RPC_STARTS: starts,
   };
   let board = await harness.startBoard(launch);
   const ready = (channel: string) =>
     waitFor(async () => (await state(channel))?.online, `${channel} ready`);
-  const statuses: number[] = [];
+  const repliesTo = (channel: string, prompt: string) =>
+    waitFor(
+      async () => JSON.stringify(await messages(channel)).includes(`fixture received: ${prompt}`),
+      `${channel} replies to ${prompt}`,
+    );
   try {
-    const browser = await loadBrowser(async (route, init) => {
-      const res = await harness.fetchBoard(harness.url + route, {
+    const requests: [string, unknown][] = [];
+    const browser = await loadBrowser((route, init) => {
+      if (init?.method === 'POST') requests.push([route, JSON.parse(init.body as string)]);
+      return harness.fetchBoard(harness.url + route, {
         method: init?.method ?? 'GET',
         ...(typeof init?.body === 'string' ? { body: init.body } : {}),
         headers: {
@@ -2811,52 +2894,47 @@ test('the served form creates a worker with a literal cwd that survives retries 
         },
         signal: AbortSignal.timeout(1000),
       });
-      if (init?.method === 'POST') statuses.push(res.status);
-      return res;
     });
-    browser.run("applyTheme('erc'); toggleNewChannel()");
-    const name = browser.node('newChannelName');
-    const directory = browser.node('newChannelCwd');
-    const result = browser.node('newChannelResult');
-    const submit = () => browser.run('submitNewChannel(event)', { event: { preventDefault() {} } });
-    const missing = path.join(cwd, '<missing>');
-    name.value = '#Work--Trees';
-    directory.value = missing;
-    await submit();
-    expect(statuses).toEqual([400]);
-    expect(result.textContent).toBe(`Cannot use host directory ${missing}.`);
-    expect(result).not.toHaveProperty('innerHTML');
-    expect(name.value).toBe('#Work--Trees');
-    expect(directory.value).toBe(missing);
-    expect(await state('work-trees')).toBeUndefined();
-    expect(await workerStarts(starts)).toEqual([]);
-
-    directory.value = cwd;
-    await Promise.all([submit(), submit()]);
-    expect(statuses).toEqual([400, 201]);
+    const prompt = 'review  the work tree';
+    const text = `/NEW #Work--Trees --cwd "${cwd}" ${prompt}`;
+    browser.node('input').value = text;
+    await browser.run('handleSubmit(event)', { event: { preventDefault() {} } });
+    expect(requests).toEqual([['/api/send', expect.objectContaining({ channel: 'lobby', text })]]);
     expect(browser.run('currentChannel')).toBe('work-trees');
-    expect(browser.node('newChannelPanel').hidden).toBe(true);
-    await waitFor(
-      async () => (await state('work-trees'))?.status === 'startup failed',
-      'first attempt fails',
+    const preReady = await waitFor(
+      async () => (await fs.readFile(wire, 'utf8').catch(() => '')).trim(),
+      'child receives get_state',
     );
+    expect(JSON.parse(preReady)).toMatchObject({ type: 'get_state', id: 'mirc-ready' });
     const first = (await workerStarts(starts))[0]!;
     expect(first.cwd).toBe(await fs.realpath(cwd));
+    expect(await state('work-trees')).toMatchObject({ status: 'starting...', online: false });
+    await fs.writeFile(gate, 'ready');
+    await repliesTo('work-trees', prompt);
 
-    browser.run('toggleNewChannel()');
-    name.value = 'work-trees';
-    expect(directory.value).toBe('');
-    await submit();
-    expect(statuses.at(-1)).toBe(409);
+    const replacement = `/new work--trees --cwd "${harness.cwd}"`;
+    expect(await send('work-trees', replacement)).not.toHaveProperty('switchTo');
+    expect(await messages('work-trees')).toContainEqual(
+      expect.objectContaining({ kind: 'system', text: expect.stringContaining('already in use') }),
+    );
     expect(await workerStarts(starts)).toHaveLength(1);
+    await send('work-trees', '/kill');
+    expect(await send('lobby', replacement)).not.toHaveProperty('switchTo');
+    expect(await state('work-trees')).toBeUndefined(); // The cwd reservation survives /kill.
+
+    await fs.writeFile(gate, 'reject');
+    await send('lobby', '/new work-trees');
+    await waitFor(
+      async () => (await state('work-trees'))?.status === 'startup failed',
+      'bound worker startup fails',
+    );
     await fs.writeFile(gate, 'ready');
     await send('lobby', '/new work-trees');
     await ready('work-trees');
 
-    name.value = 'default-cwd';
-    await submit();
-    expect(statuses.at(-1)).toBe(201);
-    await ready('default-cwd');
+    const legacyPrompt = '--CWD discuss --cwd later';
+    await send('lobby', `/new default-cwd ${legacyPrompt}`);
+    await repliesTo('default-cwd', legacyPrompt);
     expect((await workerStarts(starts)).at(-1)?.cwd).toBe(await fs.realpath(harness.cwd));
 
     board.child.kill('SIGTERM');
@@ -2865,71 +2943,137 @@ test('the served form creates a worker with a literal cwd that survives retries 
     await send('lobby', '/new work-trees');
     await ready('work-trees');
     await send('work-trees', '/kill');
-    name.value = 'work--trees';
-    await submit(); // Still reserved even without a channel or a fixture session file.
-    expect(statuses.at(-1)).toBe(409);
     await send('lobby', '/new work-trees');
     await ready('work-trees');
     const restored = (await workerStarts(starts)).filter(
       ({ session }) => session === first.session,
     );
-    expect(restored.map((record) => record.cwd)).toEqual(Array(4).fill(first.cwd));
+    expect(restored.map((record) => record.cwd)).toEqual(Array(5).fill(first.cwd));
+    const prompts = (await fs.readFile(wire, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .filter(({ type }) => type === 'prompt')
+      .map(({ message }) => message);
+    expect(prompts).toEqual([prompt, legacyPrompt]);
 
     await send('work-trees', '/kill');
     await fs.rmdir(cwd);
     await send('lobby', '/new work-trees unsent prompt');
     expect(await state('work-trees')).toMatchObject({ status: 'startup failed', online: false });
     const failures = await startupFailures('work-trees');
-    expect(failures).toHaveLength(2); // Initial rejection plus one missing-directory failure.
+    expect(failures).toHaveLength(2); // Startup rejection plus one missing-directory failure.
     expect(failures.at(-1)!.text).toContain(
       'Restore access to that directory and retry with /new work-trees',
     );
     expect(JSON.stringify(await messages('work-trees'))).not.toContain('unsent prompt');
     expect(JSON.stringify(await state('work-trees'))).not.toContain('unsent prompt');
-    expect(await workerStarts(starts)).toHaveLength(5);
+    expect(await workerStarts(starts)).toHaveLength(6);
   } finally {
     board.child.kill('SIGTERM');
     await board.closed;
   }
 });
 
-test('channel creation rejects invalid requests before saving or starting a worker', async () => {
+test('/new --cwd rejects invalid paths, conflicts, and transport before saving or launching', async () => {
   harness = await setup();
   const file = path.join(harness.root, 'file');
+  const missing = path.join(harness.root, '<missing>');
   const metaFile = path.join(harness.env.PI_MIRC_DIR, 'meta.json');
   const starts = path.join(harness.root, 'starts');
-  await harness.startBoard({ PI_MIRC_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
+  const saved = path.join(harness.env.PI_MIRC_DIR, 'channels', 'saved.pi.jsonl');
+  const gate = path.join(harness.root, 'gate');
+  await harness.startBoard({
+    PI_MIRC_HOST_CLI: fixture,
+    TEST_RPC_STARTS: starts,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_WIRE: path.join(harness.root, 'wire'),
+  });
+  await fs.writeFile(gate, 'ready');
   await fs.writeFile(file, 'not a directory');
-  await fs.writeFile(path.join(harness.env.PI_MIRC_DIR, 'channels', 'saved.pi.jsonl'), 'session');
-  const cases: [number, unknown, Record<string, string>?][] = [
-    [403, { channel: 'cross-origin' }, { Origin: 'http://other.invalid' }],
-    [415, { channel: 'not-json' }, { 'Content-Type': 'text/plain' }],
-    [413, { channel: 'too-large', extra: 'é'.repeat(16_384) }],
-    [400, '{'],
-    [400, { channel: '_bad' }],
-    [400, { channel: 'a'.repeat(65) }],
-    [400, { channel: 'relative', cwd: './project' }],
-    [400, { channel: 'spaces-only', cwd: ' ' }],
-    [400, { channel: 'file', cwd: file }],
-    [400, { channel: 'long-path', cwd: '/' + 'a'.repeat(4096) }],
-    [409, { channel: '#LOBBY' }],
-    [409, { channel: '#Constructor' }],
-    [409, { channel: 'saved' }],
-  ];
-  for (const [status, body, headers] of cases) {
-    const response = await harness.fetchBoard(`${harness.url}/api/channels`, {
+  await fs.writeFile(saved, 'session');
+  const post = (route: string, body: unknown, headers?: Record<string, string>) =>
+    harness.fetchBoard(harness.url + route, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
-      body: typeof body === 'string' ? body : JSON.stringify(body),
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(1000),
     });
-    expect(response.status, JSON.stringify(body).slice(0, 80)).toBe(status);
+  for (const [status, headers] of [
+    [403, { Origin: 'http://other.invalid' }],
+    [415, { 'Content-Type': 'text/plain' }],
+  ] as const) {
+    const response = await post(
+      '/api/send',
+      { text: `/new guarded --cwd "${harness.cwd}"` },
+      headers,
+    );
+    expect(response.status).toBe(status);
     expect(await response.json()).toMatchObject({ ok: false, error: expect.any(String) });
+  }
+  const removed = await post('/api/channels', { channel: 'old-form', cwd: harness.cwd });
+  expect(removed.status).toBe(404);
+  await removed.body?.cancel();
+  expect(await messages('lobby')).toEqual([]);
+
+  const cases = [
+    ['--cwd', `Usage: ${newChannelHint}`],
+    ['--cwd=/tmp', `Usage: ${newChannelHint}`],
+    ['equals --cwd=', `Usage: ${newChannelHint}`],
+    ['assignment --cwd=/tmp', `Usage: ${newChannelHint}`],
+    ['missing --cwd', 'Quote paths with spaces'],
+    ['unclosed --cwd "/tmp', 'Quote paths with spaces'],
+    ['joined --cwd "/tmp"suffix', 'Quote paths with spaces'],
+    ['empty --cwd ""', 'absolute host directory'],
+    ['spaces-only --cwd " "', 'absolute host directory'],
+    ['relative --cwd ./project', 'absolute host directory'],
+    [`too-long --cwd /${'a'.repeat(4096)}`, '4,096 characters'],
+    [`file --cwd "${file}"`, `Cannot use host directory ${file}.`],
+    [`absent --cwd "${missing}"`, `Cannot use host directory ${missing}.`],
+    [`shell --cwd "${harness.cwd}" !echo`, 'Use plain prompt text'],
+    ...['_bad', 'a'.repeat(65)].map(
+      (name) => [`${name} --cwd "${harness.cwd}"`, 'channel name'] as const,
+    ),
+    ...['#LOBBY', '#Constructor', 'saved'].map(
+      (name) =>
+        [
+          `${name} --cwd "${harness.cwd}"`,
+          'already in use or reserved by a saved session',
+        ] as const,
+    ),
+  ] as const;
+  for (const [args, error] of cases) {
+    expect(await send('lobby', `/new ${args}`)).not.toHaveProperty('switchTo');
+    expect(((await messages('lobby')) as unknown[]).at(-1)).toMatchObject({
+      kind: 'system',
+      text: expect.stringContaining(error),
+    });
   }
   await send('lobby', '/new constructor');
   await send('lobby', '/new __proto__');
   expect(await harness.request('/api/channels')).toMatchObject([{ name: 'lobby' }]);
   await expect(fs.stat(metaFile)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await fs.readFile(saved, 'utf8')).toBe('session');
   expect(await workerStarts(starts)).toEqual([]);
+
+  const normal = await post(
+    '/api/send',
+    { text: 'hello' },
+    {
+      Origin: 'http://other.invalid',
+      'Content-Type': 'text/plain',
+    },
+  );
+  expect(await normal.json()).toEqual({ ok: true });
+  expect(await messages('lobby')).toContainEqual(
+    expect.objectContaining({ kind: 'chat', text: 'hello' }),
+  );
+
+  const cwd = path.join(harness.root, 'unquoted');
+  await fs.mkdir(cwd);
+  expect(await send('lobby', `/new unquoted --cwd ${cwd}`)).toMatchObject({ switchTo: 'unquoted' });
+  await waitFor(async () => (await state('unquoted'))?.online, 'unquoted cwd worker ready');
+  expect(await workerStarts(starts)).toMatchObject([{ cwd: await fs.realpath(cwd) }]);
 });
 
 async function watchReadout(initialChannel: string) {
@@ -3232,7 +3376,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
   const submit = () =>
     run('handleSubmit(submitEvent)', { submitEvent: { preventDefault: vi.fn() } });
   type('/');
-  expect(suggestions()).toEqual(['/new', '/theme', '/topic', '/stop', '/abort', '/kill']);
+  expect(suggestions()).toEqual(boardCommandHints);
   expect(input.attributes.get('aria-expanded')).toBe('true');
   expect(press('Tab')).toBe(true);
   expect(input.value).toBe('/new ');
@@ -3272,7 +3416,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
   expect(suggestions()).toEqual(['/TaskOne', '/TaskTwo']);
   type('/');
   event('channels', [lobby, { ...work, slashNames: [] }]);
-  expect(suggestions()).toEqual(['/new', '/theme', '/topic', '/stop', '/abort', '/kill']);
+  expect(suggestions()).toEqual(boardCommandHints);
   event('channels', [lobby, work]);
   expect(fetches).toBe(fetchesBeforeTyping);
   expect(requests).toEqual([]);
@@ -3287,7 +3431,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
   expect(input.value).toBe('/TaskTwo');
   expect(list.hidden).toBe(true);
   type('/');
-  expect(suggestions()).toEqual(['/new', '/theme', '/topic', '/stop', '/abort', '/kill']);
+  expect(suggestions()).toEqual(boardCommandHints);
   type('/ta draft', 3);
   event('channels', [lobby, { ...work, controlView: 'replacement', slashNames: ['TaskFresh'] }]);
   expect(suggestions()).toEqual(['/TaskFresh']);
@@ -3353,13 +3497,8 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
   type('/sksp');
   expect(suggestions()).toEqual(['/skill:sample']);
   type('/');
-  expect(suggestions().slice(0, 8)).toEqual([
-    '/new',
-    '/theme',
-    '/topic',
-    '/stop',
-    '/abort',
-    '/kill',
+  expect(suggestions().slice(0, 9)).toEqual([
+    ...boardCommandHints,
     '/model <provider/model-id>',
     '/thinking <level>',
   ]);
@@ -3385,7 +3524,7 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
   expect(suggestions()).toEqual([]);
   await run("switchChannel('legacy')");
   type('/');
-  expect(suggestions()).toEqual(['/new', '/theme', '/topic', '/stop', '/abort', '/kill']);
+  expect(suggestions()).toEqual(boardCommandHints);
 
   await run("switchChannel('work')");
   slashResult = { ok: true, disposition: 'started' };
@@ -3418,11 +3557,18 @@ test('default header and all skins ship with the original LAN plus loopback list
   expect(startup).toMatch(/<span[^>]*aria-hidden="true">[^<]*█/);
   expect(startup).toMatch(/<span[^>]*aria-hidden="true">[^<]*╚/);
   expect(startup).toContain('<code>/new &lt;channel&gt;</code> here');
+  expect(startup).toContain('<span>Type <code>/help</code> for commands</span>');
   expect(startup).toContain('<code>/mirc [channel]</code> in Pi');
-  expect(html).toMatch(
-    /id="sessionToggle"[^\n]+\n\s*<button[^\n]+onclick="toggleNewChannel\(\)">New channel<\/button>/,
+  expect(html).not.toMatch(/<button\b[^>]*\/help[^>]*>|\/help<\/button>/);
+  expect(html).not.toMatch(
+    />\s*(?:\/(?:stop|topic|theme|kill)|Topic|Abort|Theme)\s*<\/(?:button|span)>/,
   );
-  expect(html).toMatch(/id="mircNew"[^\n]+onclick="toggleNewChannel\(\)">New<\/button>/);
+  expect(html).toContain('<div class="session-readout" id="sessionReadout" hidden></div>');
+  expect(html).toContain('<button class="send" type="submit">Send</button>');
+  expect(html).toContain('id="sessionToggle"');
+  expect(html).not.toMatch(
+    /newChannel(?:Panel|Toggle|Submit)|mircNew|promptNew|>\s*(?:New channel|Create channel|New|\+ \/new)\s*</i,
+  );
   expect([...html.matchAll(/<option value="([a-z]+)">/g)].map((match) => match[1])).toEqual([
     'default',
     'bitchx',
