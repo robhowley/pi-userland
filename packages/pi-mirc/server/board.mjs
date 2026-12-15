@@ -3,7 +3,6 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -44,20 +43,46 @@ const HANDSHAKE_ID = 'mirc-ready';
 const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
 const BOARD_COMMANDS = {
-  '/new': '<channel> [prompt]',
-  '/theme': '<name>',
-  '/topic': '<text>',
-  '/stop': '',
-  '/abort': '',
-  '/kill': '',
+  '/new': {
+    args: '<channel> [--cwd "/absolute/path"] [prompt]',
+    description:
+      'Start a Pi worker with an optional prompt. Use --cwd to choose a new channel’s host directory.',
+  },
+  '/theme': { args: '<name>', description: 'Switch skins. Use /theme list to see the choices.' },
+  '/topic': { args: '<text>', description: 'Set the current channel topic.' },
+  '/stop': { description: 'Stop the current turn, or clear prompts queued during worker startup.' },
+  '/abort': { description: 'Same as /stop.' },
+  '/kill': {
+    args: '[channel]',
+    description: 'Close the named channel or this one. Keep its logs.',
+  },
+  '/help': { description: 'Show this command list.' },
 };
 const BOARD_NAMES = Object.keys(BOARD_COMMANDS);
-const SESSION_ALIASES = { '/model': '<provider/model-id>', '/thinking': '<level>' };
+const SESSION_ALIASES = {
+  '/model': { args: '<provider/model-id>', description: 'Set the current session model.' },
+  '/thinking': { args: '<level>', description: 'Set the current session thinking level.' },
+};
+function commandUsage(name, args) {
+  return args ? `${name} ${args}` : name;
+}
+function helpLines(commands) {
+  return Object.entries(commands).map(
+    ([name, { args, description }]) => `  ${commandUsage(name, args)}  ${description}`,
+  );
+}
 const LOBBY_TOPIC =
   'Commands: ' +
   Object.entries(BOARD_COMMANDS)
-    .map(([name, args]) => (args ? `${name} ${args}` : name))
+    .map(([name, { args }]) => commandUsage(name, args))
     .join(' | ');
+const BOARD_HELP = [
+  'Board commands:',
+  ...helpLines(BOARD_COMMANDS),
+  '',
+  'Commands for supported sessions:',
+  ...helpLines(SESSION_ALIASES),
+].join('\n');
 const RESERVED_WORKER_NAMES = new Set([
   ...BOARD_NAMES.map((name) => name.slice(1)),
   'mirc',
@@ -656,7 +681,58 @@ function createRpcChannel(ch, topic, cwd) {
   broadcast('channels', getChannelList());
 }
 
-function handleBoardCommand(ch, cmd, parts, author) {
+function openRpcChannel(ch, rawName, args, author, explicitCwd) {
+  const reject = (text) => {
+    appendMessage(ch, { kind: 'system', text });
+    return {};
+  };
+  if (/^--cwd(?:=|$)/.test(rawName ?? '') || (!explicitCwd && args.startsWith('--cwd=')))
+    return reject(`Usage: ${commandUsage('/new', BOARD_COMMANDS['/new'].args)}`);
+  const target = sanitizeChannel(rawName || `task-${Date.now().toString().slice(-4)}`);
+  let cwd = boundRpcCwd(target);
+  let initialPrompt = args;
+  if (explicitCwd) {
+    const name = rawName.replace(/^#/, '');
+    if (name.length > 64 || !/^[a-z0-9]/i.test(name))
+      return reject('Enter a channel name of 1 to 64 characters starting with a letter or digit.');
+    if (
+      meta.channels[target] ||
+      Object.hasOwn(meta.rpcCwds ?? {}, target) ||
+      fs.existsSync(channelSessionPath(target))
+    )
+      return reject(
+        `#${target} is already in use or reserved by a saved session. Choose another name.`,
+      );
+
+    const match = /^(?:"([^"]*)"|([^\s"]+))(?=\s|$)/.exec(args);
+    if (!match)
+      return reject('Use --cwd with an absolute host directory path. Quote paths with spaces.');
+    cwd = match[1] ?? match[2];
+    if (!path.isAbsolute(cwd) || cwd.length > 4096 || cwd.includes('\0'))
+      return reject('Enter an absolute host directory path of at most 4,096 characters.');
+    if (!canUseDirectory(cwd)) return reject(`Cannot use host directory ${cwd}.`);
+    initialPrompt = args.slice(match[0].length).trim();
+  } else {
+    initialPrompt = args.trimEnd().replace(/\s+/g, ' ');
+  }
+
+  if (initialPrompt && !isPlainPrompt(initialPrompt))
+    return reject('Use plain prompt text after /new <channel>, not a slash or shell command.');
+  if (!meta.channels[target]) {
+    createRpcChannel(target, cwd ? undefined : initialPrompt, cwd);
+    appendMessage(ch, { kind: 'system', author: 'system', text: `Created channel #${target}` });
+  }
+  if (initialPrompt) sendPromptToChannel(target, initialPrompt, author);
+  else ensureRpcWorker(target);
+  return { switchTo: target };
+}
+
+function handleBoardCommand(ch, cmd, parts) {
+  if (cmd === '/help') {
+    appendMessage(ch, { kind: 'system', text: BOARD_HELP });
+    return {};
+  }
+
   if (cmd === '/theme') {
     const requested = (parts[1] || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     if (!requested || requested === 'list') {
@@ -681,26 +757,6 @@ function handleBoardCommand(ch, cmd, parts, author) {
       text: `Switched theme to: ${requested}`,
     });
     return { setTheme: requested };
-  }
-
-  if (cmd === '/new') {
-    const target = sanitizeChannel(parts[1] || `task-${Date.now().toString().slice(-4)}`);
-    const initialPrompt = parts.slice(2).join(' ').trim();
-    if (initialPrompt && !isPlainPrompt(initialPrompt)) {
-      appendMessage(ch, {
-        kind: 'system',
-        text: 'Use plain prompt text after /new <channel>, not a slash or shell command.',
-      });
-      return {};
-    }
-    if (!meta.channels[target]) {
-      const cwd = boundRpcCwd(target);
-      createRpcChannel(target, cwd ? undefined : initialPrompt, cwd);
-      appendMessage(ch, { kind: 'system', author: 'system', text: `Created channel #${target}` });
-    }
-    if (initialPrompt) sendPromptToChannel(target, initialPrompt, author);
-    else ensureRpcWorker(target);
-    return { switchTo: target };
   }
 
   if (cmd === '/topic') {
@@ -766,11 +822,10 @@ function handleBoardCommand(ch, cmd, parts, author) {
   return {};
 }
 
-async function handleSlash(ch, text, author, view) {
-  const token = text.split(/\s/, 1)[0];
+async function handleSlash(ch, token, text, author, view) {
   const cmd = token.toLowerCase();
   if (Object.hasOwn(BOARD_COMMANDS, cmd)) {
-    return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/), author);
+    return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/));
   }
   if (text.length > 8192) return { ok: false, error: 'slash-length' };
   if (text.includes('!{')) return { ok: false, error: 'shell-command' };
@@ -866,24 +921,19 @@ function getChannelList() {
   }));
 }
 
-function readJsonBody(req, limit = Infinity, tooLarge = {}) {
+function readJsonBody(req, limit = Infinity) {
   return new Promise((resolve) => {
-    const chunks = [];
+    let body = '';
     let length = 0;
+    req.setEncoding('utf8');
     req.on('data', (chunk) => {
-      if (length > limit) return;
       length += chunk.length;
-      if (length <= limit) chunks.push(chunk);
-      else {
-        chunks.length = 0;
-        resolve(tooLarge);
-      }
+      if (length <= limit) body += chunk;
     });
     req.on('error', () => resolve({}));
     req.on('end', () => {
-      if (length > limit) return;
       try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') ?? {});
+        resolve(length <= limit ? (JSON.parse(body || '{}') ?? {}) : {});
       } catch {
         resolve({});
       }
@@ -895,42 +945,6 @@ function controlResponse(res, result, status = 200) {
   if (res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(result));
-}
-
-async function handleCreateChannel(req, res, base) {
-  const fail = (status, error) => controlResponse(res, { ok: false, error }, status);
-  if (req.headers.origin !== undefined && req.headers.origin !== new URL(base).origin)
-    return fail(403, 'Create channels from this board.');
-  if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json')
-    return fail(415, 'Send the channel request as JSON.');
-
-  const body = await readJsonBody(req, 32 * 1024, null);
-  if (!listening) return fail(503, 'Board is stopping.');
-  if (res.destroyed) return;
-  if (body === null) return fail(413, 'Keep the channel request within 32 KiB.');
-  const name = typeof body.channel === 'string' ? body.channel.replace(/^#/, '') : '';
-  if (name.length > 64 || !/^[a-z0-9]/i.test(name))
-    return fail(400, 'Enter a channel name of 1 to 64 characters starting with a letter or digit.');
-  const ch = sanitizeChannel(name);
-  if (
-    meta.channels[ch] ||
-    Object.hasOwn(meta.rpcCwds ?? {}, ch) ||
-    fs.existsSync(channelSessionPath(ch))
-  )
-    return fail(
-      409,
-      `#${ch} is already in use or reserved by a saved session. Choose another name.`,
-    );
-
-  const cwd = body.cwd;
-  if (cwd !== undefined && cwd !== '') {
-    if (typeof cwd !== 'string' || cwd.length > 4096 || !path.isAbsolute(cwd))
-      return fail(400, 'Enter an absolute host directory path of at most 4,096 characters.');
-    if (!canUseDirectory(cwd)) return fail(400, `Cannot use host directory ${cwd}.`);
-  }
-  createRpcChannel(ch, undefined, cwd);
-  ensureRpcWorker(ch);
-  controlResponse(res, { ok: true, switchTo: ch }, 201);
 }
 
 async function handleBrowserControl(req, res) {
@@ -1256,27 +1270,6 @@ function renderHtml() {
       border-right: 1px solid #404040;
       border-bottom: 1px solid #404040;
     }
-    .mirc-toolbar {
-      background: #c0c0c0;
-      border-bottom: 1px solid #808080;
-      padding: 3px 6px;
-      display: flex;
-      gap: 4px;
-      font-size: 11px;
-      font-family: Tahoma, sans-serif;
-    }
-    .mirc-toolbtn {
-      font: inherit;
-      color: inherit;
-      padding: 2px 6px;
-      background: #c0c0c0;
-      border-top: 1px solid #fff;
-      border-left: 1px solid #fff;
-      border-right: 1px solid #808080;
-      border-bottom: 1px solid #808080;
-      cursor: pointer;
-    }
-
     /* macOS Window Traffic Lights (Textual & Colloquy) */
     .mac-titlebar { display: none; flex-shrink: 0; }
     [data-theme="textual"] .mac-titlebar,
@@ -1404,15 +1397,7 @@ function renderHtml() {
     }
     [data-theme="erc"] .topic-bar { background: #1c1c1c; border-bottom: none; padding-bottom: 2px; }
     .topic-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .controls-right {
-      display: flex;
-      gap: 6px;
-      align-items: center;
-      justify-content: flex-end;
-      flex-wrap: wrap;
-      flex-shrink: 0;
-      max-width: 100%;
-    }
+    .controls-right { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
     .theme-select {
       font-family: var(--font-mono);
       font-size: 11px;
@@ -1477,7 +1462,7 @@ function renderHtml() {
     .msg .nick { font-weight: bold; font-family: var(--font-mono); }
     .nick.human { color: var(--human); }
     .nick.agent { color: var(--agent); }
-    .msg.system { color: var(--muted); font-size: 12px; font-family: var(--font-mono); }
+    .msg.system { color: var(--muted); font-size: 12px; font-family: var(--font-mono); white-space: pre-wrap; }
     .msg .chat-body {
       white-space: pre-wrap;
       font-family: var(--font-body);
@@ -1565,30 +1550,16 @@ function renderHtml() {
     [data-theme="irssi"] .status-line { background: #0000aa; color: #ffffff; border-top: none; }
     [data-theme="erc"] .status-line { background: #303030; color: #e4e4e4; }
 
-    .quick-pills {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 6px;
-      padding: 6px 10px 0 10px;
+    .session-readout {
+      padding: 6px 10px 0;
       background: var(--panel);
       flex-shrink: 0;
-    }
-    .quick-pills .pill { white-space: nowrap; }
-    .session-readout {
-      margin-inline-start: auto;
-      max-width: 100%;
       overflow-wrap: anywhere;
       text-align: right;
       font: 12px var(--font-mono);
       color: var(--text);
     }
-    @media (min-width: 581px) {
-      .session-readout { flex: 1; min-width: 0; }
-    }
-    [data-theme="erc"] .quick-pills { background: var(--bg); }
-    [data-theme="erc"] .quick-pills .pill,
-    [data-theme="erc"] .quick-pills:has(.session-readout[hidden]) { display: none; }
+    [data-theme="erc"] .session-readout { background: var(--bg); }
 
     .pill {
       font-family: var(--font-mono);
@@ -1693,12 +1664,12 @@ function renderHtml() {
     }
     .group-label { color: var(--human); font-weight: bold; }
     .session-group input[type="text"] { flex: 0 1 15em; padding: 3px 6px; }
-    .session-group .pill, .delivery .pill, .controls-right .pill { color: var(--text); min-height: 28px; }
+    .session-group .pill, .delivery .pill, #sessionToggle { color: var(--text); min-height: 28px; }
     [data-theme="mirc"] .session-group .pill,
     [data-theme="mirc"] .delivery .pill,
-    [data-theme="mirc"] .controls-right .pill { color: #000; }
+    [data-theme="mirc"] #sessionToggle { color: #000; }
     .pill:disabled, .session-group select:disabled { opacity: .55; cursor: default; }
-    .session-panel :focus-visible, .controls-right .pill:focus-visible, .delivery :focus-visible {
+    .session-panel :focus-visible, #sessionToggle:focus-visible, .delivery :focus-visible {
       outline: 2px solid var(--status);
       outline-offset: 1px;
     }
@@ -1718,12 +1689,6 @@ function renderHtml() {
     <div class="mirc-titlebar">
       <span id="mircTitle">mIRC32 - [#lobby]</span>
       <div class="mirc-winbtns"><span>_</span><span>□</span><span>×</span></div>
-    </div>
-    <div class="mirc-toolbar">
-      <button class="mirc-toolbtn" id="mircNew" type="button" aria-expanded="false" aria-controls="newChannelPanel" onclick="toggleNewChannel()">New</button>
-      <span class="mirc-toolbtn" onclick="promptTopic()">Topic</span>
-      <span class="mirc-toolbtn" onclick="sendRaw('/stop')">Abort</span>
-      <span class="mirc-toolbtn" onclick="promptTheme()">Theme</span>
     </div>
   </div>
 
@@ -1751,6 +1716,7 @@ function renderHtml() {
     <p class="startup-label"><span aria-hidden="true">[ </span>Pi workers &amp; attached sessions<span aria-hidden="true"> ]</span></p>
     <div class="startup-copy">
       <span><code>/new &lt;channel&gt;</code> here</span>
+      <span>Type <code>/help</code> for commands</span>
       <span><code>/mirc [channel]</code> in Pi</span>
     </div>
   </header>
@@ -1773,22 +1739,8 @@ function renderHtml() {
       </select>
       <span class="badge" id="typeBadge">lobby</span>
       <button class="pill" type="button" id="sessionToggle" aria-expanded="false" aria-controls="sessionPanel" onclick="toggleSession()" hidden>Session</button>
-      <button class="pill" type="button" id="newChannelToggle" aria-expanded="false" aria-controls="newChannelPanel" onclick="toggleNewChannel()">New channel</button>
     </div>
   </div>
-
-  <form class="session-panel" id="newChannelPanel" aria-label="New channel" onsubmit="submitNewChannel(event)" hidden>
-    <div class="session-group">
-      <label for="newChannelName">Channel name</label>
-      <input id="newChannelName" type="text" maxlength="65" autocomplete="off" required />
-    </div>
-    <div class="session-group">
-      <label for="newChannelCwd">Working directory on the host</label>
-      <input id="newChannelCwd" type="text" maxlength="4096" autocomplete="off" placeholder="Default: board directory" />
-      <button class="pill" type="submit" id="newChannelSubmit">Create channel</button>
-    </div>
-    <p class="control-result" id="newChannelResult" role="status"></p>
-  </form>
 
   <section class="session-panel" id="sessionPanel" aria-label="Session controls" hidden>
     <div class="session-group">
@@ -1824,13 +1776,7 @@ function renderHtml() {
 
   <div class="status-line" id="statusLine"></div>
   <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
-  <div class="quick-pills">
-    <button class="pill" type="button" onclick="sendRaw('/stop')">/stop</button>
-    <button class="pill" type="button" onclick="promptTopic()">/topic</button>
-    <button class="pill" type="button" onclick="promptTheme()">/theme</button>
-    <button class="pill" type="button" onclick="sendRaw('/kill')">/kill</button>
-    <span class="session-readout" id="sessionReadout" hidden></span>
-  </div>
+  <div class="session-readout" id="sessionReadout" hidden></div>
   <form class="composer" onsubmit="handleSubmit(event)">
     <span class="erc-prompt">ERC&gt;</span>
     <div class="composer-entry">
@@ -1864,7 +1810,10 @@ function renderHtml() {
   let slashDismissed;
   let slashRequest;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
-  const sessionAliases = ${JSON.stringify(SESSION_ALIASES)};
+  const newChannelUsage = ${JSON.stringify(BOARD_COMMANDS['/new'].args)};
+  const sessionAliases = ${JSON.stringify(
+    Object.fromEntries(Object.entries(SESSION_ALIASES).map(([name, { args }]) => [name, args])),
+  )};
   const thinkingLevels = ${JSON.stringify(THINKING_LEVELS)};
   const el = (id) => document.getElementById(id);
   const composer = el('input');
@@ -2048,7 +1997,8 @@ function renderHtml() {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
-      option.textContent = Object.hasOwn(sessionAliases, name) ? name + ' ' + sessionAliases[name] : name;
+      const hint = name === '/new' ? newChannelUsage : Object.hasOwn(sessionAliases, name) ? sessionAliases[name] : '';
+      option.textContent = hint ? name + ' ' + hint : name;
       option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
       return option;
     }));
@@ -2078,6 +2028,7 @@ function renderHtml() {
       if (event.key === 'Enter') event.preventDefault();
       return;
     }
+    if (event.key === 'Enter' && composer.value.toLowerCase() === '/help') return;
     renderSlash();
     if (!slashMatches.length) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -2354,7 +2305,11 @@ function renderHtml() {
     closeSlash();
     try {
       const data = await sendRaw(text);
-      if (!keepDraft || epoch !== controlEpoch) return;
+      if (epoch !== controlEpoch) return;
+      if (!keepDraft) {
+        if (token.toLowerCase() === '/new' && !data.ok) showControlResult(data.error);
+        return;
+      }
       if (!data.ok) {
         showControlResult({
           'slash-unavailable': 'Command unavailable. Type / for suggestions.',
@@ -2373,55 +2328,6 @@ function renderHtml() {
     } finally {
       if (slashRequest === request) slashRequest = undefined;
     }
-  }
-
-  function toggleNewChannel(open = el('newChannelPanel').hidden) {
-    el('newChannelPanel').hidden = !open;
-    for (const id of ['newChannelToggle', 'mircNew']) el(id).setAttribute('aria-expanded', String(open));
-    if (open) el('newChannelName').focus();
-  }
-
-  async function submitNewChannel(event) {
-    event.preventDefault();
-    const button = el('newChannelSubmit');
-    if (button.disabled) return;
-    const name = el('newChannelName');
-    const cwd = el('newChannelCwd');
-    const result = el('newChannelResult');
-    button.disabled = true;
-    result.textContent = '';
-    try {
-      const res = await fetch('/api/channels', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: name.value, cwd: cwd.value }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        result.textContent = data.error;
-        return;
-      }
-      await loadChannels();
-      await switchChannel(data.switchTo);
-      name.value = '';
-      cwd.value = '';
-      toggleNewChannel(false);
-      composer.focus();
-    } catch {
-      result.textContent = 'Lost contact with the board. Check the channel list before retrying.';
-    } finally {
-      button.disabled = false;
-    }
-  }
-
-  function promptTopic() {
-    const t = prompt("Set channel topic:");
-    if (t) sendRaw("/topic " + t.trim());
-  }
-
-  function promptTheme() {
-    const t = prompt("Theme (default, bitchx, mirc, irssi, textual, thelounge, quassel, erc, colloquy, glowingbear):");
-    if (t) sendRaw("/theme " + t.trim());
   }
 
   const es = new EventSource("/api/events");
@@ -2501,11 +2407,6 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (req.method === 'POST' && url.pathname === '/api/channels') {
-    await handleCreateChannel(req, res, base);
-    return;
-  }
-
   if (req.method === 'GET' && url.pathname === '/api/messages') {
     const ch = sanitizeChannel(url.searchParams.get('channel') || 'lobby');
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -2574,8 +2475,32 @@ async function handleRequest(req, res) {
     const ch = sanitizeChannel(body.channel || 'lobby');
     const text = typeof body.text === 'string' ? body.text.trimStart() : '';
     const author = String(body.author || 'rob').trim();
-    if (text.startsWith('/')) {
-      const result = await handleSlash(ch, text, author, body.view);
+    const token = text.split(/\s/, 1)[0];
+    if (token.toLowerCase() === '/new') {
+      const args = text.slice(token.length).trimStart();
+      const [prefix, name, cwdFlag] = /^(?:(\S+)(?:\s+(--cwd)(?=\s|$))?)?\s*/.exec(args);
+      if (cwdFlag) {
+        if (res.destroyed) return;
+        if (req.headers.origin !== undefined && req.headers.origin !== new URL(base).origin)
+          return controlResponse(
+            res,
+            { ok: false, error: 'Set the worker directory from this board.' },
+            403,
+          );
+        if (
+          req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json'
+        )
+          return controlResponse(
+            res,
+            { ok: false, error: 'Send the worker directory request as JSON.' },
+            415,
+          );
+      }
+      const result = openRpcChannel(ch, name, args.slice(prefix.length), author, Boolean(cwdFlag));
+      return controlResponse(res, { ok: true, ...result });
+    }
+    if (token.startsWith('/')) {
+      const result = await handleSlash(ch, token, text, author, body.view);
       return controlResponse(res, { ok: true, ...result });
     }
     if (text.startsWith('!')) return controlResponse(res, { ok: false, error: 'shell-command' });
