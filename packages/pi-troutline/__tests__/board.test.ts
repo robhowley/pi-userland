@@ -5738,6 +5738,11 @@ test('BitchX lays out chat timestamp, nick and multiline body as separate column
   expect(html).toMatch(
     /\[data-theme="bitchx"\] \.msg:is\(\.chat-human, \.chat-agent\)\s*\{\s*display: grid;/,
   );
+  expect(html).toContain('[data-theme="bitchx"] .msg .nick { color: inherit; }');
+  expect(html).toContain('[data-theme="bitchx"] .chat-bracket { color: var(--ansi-blue); }');
+  expect(html).toContain(
+    '[data-theme="bitchx"] .chat-bracket.sent { color: var(--ansi-magenta); }',
+  );
   event('message', {
     channel: 'lobby',
     kind: 'chat',
@@ -5748,7 +5753,8 @@ test('BitchX lays out chat timestamp, nick and multiline body as separate column
   const rendered = node('log').children.at(-1);
   expect(rendered?.className).toBe('msg chat-agent');
   expect(rendered?.innerHTML).toBe(
-    '<span class="ts">[00:07]</span><span class="nick agent">&lt;agent&lt;&amp;&gt;&gt;</span> ' +
+    '<span class="ts">[00:07]</span><span class="nick agent">' +
+      '<span class="chat-bracket">&lt;</span>agent&lt;&amp;&gt;<span class="chat-bracket">&gt;</span></span> ' +
       '<span class="chat-body">first  words\n  &lt;next &amp; last&gt;</span>',
   );
 });
@@ -5809,7 +5815,9 @@ test('RPC replies and saved worker joins use the exact nick, including real pi- 
     expect(rendered.children[4]?.innerHTML).toBeUndefined();
     expect(
       log.children.find(({ className }) => className === 'msg chat-agent')?.innerHTML,
-    ).toContain(`<span class="nick agent">&lt;${channel}&gt;</span>`);
+    ).toContain(
+      `<span class="nick agent"><span class="chat-bracket">&lt;</span>${channel}<span class="chat-bracket">&gt;</span></span>`,
+    );
 
     event('message', { channel, kind: 'system', text: joinText });
     expect(log.children.at(-1)?.className).toBe('msg system');
@@ -5866,12 +5874,12 @@ test('all skins keep literal history and distinguish human rob from the assistan
   );
 
   const expected = [
-    ['agent', '@pi-rob', 'legacy @pi-rob'],
-    ['human', 'rob', 'legacy human rob'],
-    ['human', 'rob', literal],
-    ['agent', 'rob', `fixture received: ${literal}`],
-    ['human', 'pi-rob', 'pi-rob'],
-    ['human', '@pi-guest', '@pi-guest'],
+    ['agent', '@pi-rob', 'legacy @pi-rob', 'chat-bracket'],
+    ['human', 'rob', 'legacy human rob', 'chat-bracket sent'],
+    ['human', 'rob', literal, 'chat-bracket sent'],
+    ['agent', 'rob', `fixture received: ${literal}`, 'chat-bracket'],
+    ['human', 'pi-rob', 'pi-rob', 'chat-bracket'],
+    ['human', '@pi-guest', '@pi-guest', 'chat-bracket'],
   ] as const;
   for (const skin of [
     'bitchx',
@@ -5890,12 +5898,12 @@ test('all skins keep literal history and distinguish human rob from the assistan
       skin,
     );
     const log = node('log');
-    for (const [role, author, text] of expected) {
+    for (const [role, author, text, bracket] of expected) {
       const nick = ['irssi', 'glowingbear'].includes(skin)
         ? author
         : ['textual', 'colloquy'].includes(skin)
           ? `${author}:`
-          : `&lt;${author}&gt;`;
+          : `<span class="${bracket}">&lt;</span>${author}<span class="${bracket}">&gt;</span>`;
       expect(log.children, `${skin}: ${role} ${author}`).toContainEqual(
         expect.objectContaining({
           className: `msg chat-${role}`,

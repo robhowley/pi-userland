@@ -1784,6 +1784,7 @@ function renderHtml() {
       --radius: 0px;
       --ansi-blue: #6e9cff;
       --ansi-cyan: #79e7e9;
+      --ansi-magenta: #ff55ff;
       --ansi-white: #eef7ff;
       --telemetry-bg: #0a2244;
     }
@@ -2190,6 +2191,9 @@ function renderHtml() {
       overflow-wrap: anywhere;
     }
     [data-theme="bitchx"] .msg > .chat-body { padding-inline-start: 1ch; }
+    [data-theme="bitchx"] .msg .nick { color: inherit; }
+    [data-theme="bitchx"] .chat-bracket { color: var(--ansi-blue); }
+    [data-theme="bitchx"] .chat-bracket.sent { color: var(--ansi-magenta); }
 
     .command-reference {
       --reference-rule: var(--ansi-cyan, var(--human));
@@ -3625,11 +3629,12 @@ function renderHtml() {
       const cls = isHuman ? "human" : "agent";
       div.className = \`msg \${isHuman ? "chat-human" : "chat-agent"}\`;
       const nick = escapeHtml(m.author);
-      let nickDisplay = \`&lt;\${nick}&gt;\`;
-      if (currentTheme === "irssi" || currentTheme === "glowingbear") {
-        nickDisplay = nick;
-      } else if (currentTheme === "textual" || currentTheme === "colloquy") {
+      let nickDisplay = nick;
+      if (currentTheme === "textual" || currentTheme === "colloquy") {
         nickDisplay = \`\${nick}:\`;
+      } else if (currentTheme !== "irssi" && currentTheme !== "glowingbear") {
+        const bracket = isHuman && m.author === localNick ? 'chat-bracket sent' : 'chat-bracket';
+        nickDisplay = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
       }
       div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span> <span class="chat-body">\${escapeHtml(m.text)}</span>\`;
     }
