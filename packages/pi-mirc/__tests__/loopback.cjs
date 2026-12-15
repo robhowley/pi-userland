@@ -32,9 +32,40 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
       value: bonjour === 'unsupported' ? 'linux' : 'darwin',
     });
   }
+  if (process.env.TEST_FAIL_SELECTION_RENAME) {
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to.endsWith('/active.json') && fs.existsSync(process.env.TEST_FAIL_SELECTION_RENAME)) {
+        if (fs.readFileSync(process.env.TEST_FAIL_SELECTION_RENAME, 'utf8') === 'crash-after') {
+          rename(from, to);
+          process.kill(process.pid, 'SIGKILL');
+        }
+        throw new Error('fixture rename fault');
+      }
+      return rename(from, to);
+    };
+  }
   const spawn = childProcess.spawn;
   childProcess.spawn = function (command, args, options) {
-    if (!/(^|\/)dns-sd$/.test(command)) return spawn(command, args, options);
+    if (!/(^|\/)dns-sd$/.test(command)) {
+      const child = spawn(command, args, options);
+      if (process.env.TEST_SESSION_TRACE && args.includes('rpc')) {
+        const write = child.stdin.write.bind(child.stdin);
+        child.stdin.write = (chunk, ...rest) => {
+          const record = JSON.parse(String(chunk));
+          fs.appendFileSync(
+            process.env.TEST_PI_WIRE,
+            JSON.stringify({ pid: child.pid, record }) + '\n',
+          );
+          const result = write(chunk, ...rest);
+          // Read the actual model context on this pipe. Do not substitute any board replies.
+          if (record.type === 'get_state')
+            write(JSON.stringify({ type: 'get_messages', id: `proof-${record.id}` }) + '\n');
+          return result;
+        };
+      }
+      return child;
+    }
     // Stub every registrar attempt, even when the test expects none.
     const child =
       bonjour === 'running' || bonjour === 'exit'
@@ -120,7 +151,10 @@ if (process.env.TEST_PI_WIRE && process.argv.includes('rpc')) {
     } catch {
       /* not a JSON record */
     }
-    if (record?.type === 'response' && record.command === 'get_state') {
+    if (
+      record?.type === 'response' &&
+      ['get_state', 'new_session', 'get_messages'].includes(record.command)
+    ) {
       fs.appendFileSync(
         process.env.TEST_PI_WIRE,
         `${JSON.stringify({ entry, pid: process.pid, record })}\n`,

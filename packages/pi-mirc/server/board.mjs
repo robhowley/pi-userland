@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveBoardDir, boardStoreId } from './board-location.mjs';
+import { readSelection, checkSessionHeader, commitSelection } from './session-selection.mjs';
 import { acquireBoardLock } from './board-lock.mjs';
 import {
   CONTROL_PROTOCOL,
@@ -27,6 +28,8 @@ import {
   readWorkerState,
   runWorkerControl,
   runWorkerSlash,
+  rpc,
+  workerState,
   waitForReply,
   workerReadout,
 } from './worker-controls.mjs';
@@ -41,14 +44,16 @@ const HOST_CLI = process.env.PI_MIRC_HOST_CLI;
 const WORKER_START_NOTICE = 10_000;
 const WORKER_START_TIMEOUT = 30_000;
 const HANDSHAKE_ID = 'mirc-ready';
+const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
 const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
 const BOARD_COMMANDS = {
-  '/new': {
+  '/open': {
     args: '<channel> [--cwd "/absolute/path"] [prompt]',
     description:
       'Start a Pi worker with an optional prompt. Use --cwd to choose a new channel’s host directory.',
   },
+  '/new': { description: 'Start a fresh Pi conversation in this idle browser worker.' },
   '/theme': { args: '<name>', description: 'Switch skins. Use /theme list to see the choices.' },
   '/topic': { args: '<text>', description: 'Set the current channel topic.' },
   '/session': { description: 'Show or hide controls for the current worker or attached terminal.' },
@@ -172,12 +177,20 @@ function openStore() {
   }
   for (const channel of Object.values(meta.channels)) {
     if (channel.type === 'rpc' || channel.type === 'attached') {
-      const status = channel.type === 'rpc' ? 'offline' : 'detached';
+      let status = channel.type === 'rpc' ? 'offline' : 'detached';
+      if (channel.type === 'rpc') {
+        try {
+          generations.set(channel.name, readSelection(channelsDir, channel.name).generation);
+        } catch {
+          status = 'startup failed';
+        }
+      }
       Object.assign(channel, { status, busy: false, turnStart: null });
     }
   }
 }
 
+const generations = new Map();
 const rpcWorkers = new Map();
 const rpcChildren = new Set();
 const attachments = new Map();
@@ -238,10 +251,6 @@ function channelLogPath(ch) {
   return path.join(channelsDir, `${ch}.jsonl`);
 }
 
-function channelSessionPath(ch) {
-  return path.join(channelsDir, `${ch}.pi.jsonl`);
-}
-
 function appendMessage(ch, msg) {
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const requestId = msg.browserRequest ? id : msg.requestId;
@@ -249,6 +258,9 @@ function appendMessage(ch, msg) {
     id,
     ts: new Date().toISOString(),
     channel: ch,
+    ...(generations.get(ch) && meta.channels[ch]?.type === 'rpc'
+      ? { generation: generations.get(ch) }
+      : {}),
     kind: msg.kind || 'chat',
     author: msg.author || 'system',
     text: msg.text || '',
@@ -392,22 +404,44 @@ function ensureRpcWorker(ch) {
     return null;
   }
 
-  const boundCwd = boundRpcCwd(ch);
+  let selection;
+  try {
+    selection = readSelection(channelsDir, ch, true);
+    if (selection.generation !== (generations.get(ch) ?? null))
+      throw new Error('Selection changed');
+    if (selection.cwd) checkSessionHeader(selection.file, selection.cwd);
+  } catch {
+    setChannelStatus(ch, 'startup failed', false);
+    appendMessage(ch, {
+      kind: 'system',
+      text: 'Cannot verify the saved conversation. No worker was started.',
+    });
+    return null;
+  }
+  const boundCwd = selection.cwd ?? boundRpcCwd(ch);
   if (boundCwd && !canUseDirectory(boundCwd)) {
     setChannelStatus(ch, 'startup failed', false);
     appendMessage(ch, {
       kind: 'system',
-      text: `pi-${ch} failed to start: cannot use host directory ${boundCwd}. Restore access to that directory and retry with /new ${ch} without a prompt, or create a channel with a different name and directory.`,
+      text: `pi-${ch} failed to start: cannot use host directory ${boundCwd}. Restore access to that directory and retry with /open ${ch} without a prompt, or create a channel with a different name and directory.`,
     });
     return null;
   }
   const cwd = boundCwd ?? (info.cwd && fs.existsSync(info.cwd) ? info.cwd : process.cwd());
   const hostEntry = !WORKER_CLI && HOST_CLI;
   const executable = WORKER_CLI || (hostEntry ? process.execPath : 'pi');
-  const sessionFile = channelSessionPath(ch);
+  const sessionFile = selection.file;
   const existingSession = fs.existsSync(sessionFile);
   const entryArgs = hostEntry ? [hostEntry] : [];
-  const rpcArgs = [...entryArgs, '--mode', 'rpc', '--session', sessionFile];
+  const rpcArgs = [
+    ...entryArgs,
+    '--mode',
+    'rpc',
+    '--session',
+    sessionFile,
+    '--session-dir',
+    selection.dir,
+  ];
   const started = performance.now();
   const elapsed = () => Math.round(performance.now() - started);
   const stages = {};
@@ -421,6 +455,9 @@ function ensureRpcWorker(ch) {
     proc,
     lifetime,
     sessionSettings: false,
+    sessionFile,
+    cwd,
+    stopWorker,
     readout: null,
     readoutRequest: 0,
     updateReadout: (next) => {
@@ -431,7 +468,12 @@ function ensureRpcWorker(ch) {
     ready: false,
     pending: [],
     sendPrompt,
-    prompting: 0,
+    sends: new Set(),
+    get prompting() {
+      return (
+        this.sends.size + [...this.replies.values()].filter((r) => r.expected === 'prompt').length
+      );
+    },
     textAccum: '',
     turnStart: null,
     view: randomUUID(),
@@ -470,7 +512,10 @@ function ensureRpcWorker(ch) {
       setChannelStatus(ch, 'offline', false);
       const recovery = promptWriteFailed
         ? 'Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.'
-        : 'Send a message to restart it.';
+        : help ||
+          (worker.switchEvents
+            ? `Use /open ${ch} without a prompt once the worker closes. Nothing will be replayed.`
+            : 'Send a message to restart it.');
       appendMessage(ch, {
         kind: 'system',
         text: `pi-${ch} disconnected (${reason}). ${recovery}`,
@@ -488,7 +533,7 @@ function ensureRpcWorker(ch) {
       ];
       if (writeError) diagnostic.push(`get_state write failed (${writeError})`);
       const unsent = worker.pending.length;
-      const retry = `Use /new ${ch} without a prompt to check startup.`;
+      const retry = `Use /open ${ch} without a prompt to check startup.`;
       const resend = unsent
         ? ` ${unsent} queued ${unsent === 1 ? 'prompt was' : 'prompts were'} not sent. Resend ${unsent === 1 ? 'it' : 'them'} explicitly if still needed.`
         : '';
@@ -541,6 +586,7 @@ function ensureRpcWorker(ch) {
     if (!worker.ready) stages['first stdout'] ??= elapsed();
     buffer += chunk;
     let newline;
+    const held = worker.switchEvents;
     while (rpcWorkers.get(ch) === worker && (newline = buffer.indexOf('\n')) !== -1) {
       const line = buffer.slice(0, newline);
       buffer = buffer.slice(newline + 1);
@@ -548,10 +594,23 @@ function ensureRpcWorker(ch) {
       try {
         event = JSON.parse(line);
       } catch {
+        // Outside a native switch, keep ignoring non-RPC output as before.
+      }
+      if (!event || typeof event !== 'object' || (held && typeof event.type !== 'string')) {
+        if (held) return stopWorker('invalid RPC output while switching');
         continue;
       }
-      if (!event || typeof event !== 'object') continue;
-      if (worker.ready) {
+      if (held) {
+        // Capture the position on the correlated reply, before parsing the next line.
+        if (event.type === 'response') acceptWorkerReply(worker, event, held.events.length);
+        else {
+          // Before the verification reply, untagged activity is only safe to replay on veto.
+          held.chars += line.length;
+          if (held.events.length >= 128 || held.chars > MAX_SWITCH_ACTIVITY_CHARS)
+            return stopWorker('too much activity while switching');
+          held.events.push(event);
+        }
+      } else if (worker.ready) {
         handleRpcEvent(ch, worker, event);
       } else if (
         event.type === 'response' &&
@@ -559,7 +618,12 @@ function ensureRpcWorker(ch) {
         event.command === 'get_state'
       ) {
         stages['matching get_state reply'] = elapsed();
-        if (event.success !== true || typeof event.data?.sessionId !== 'string') {
+        if (
+          event.success !== true ||
+          typeof event.data?.sessionId !== 'string' ||
+          !event.data.sessionId.trim() ||
+          event.data.sessionFile !== sessionFile
+        ) {
           stopWorker(
             event.success === false ? 'get_state was rejected' : 'malformed get_state reply',
           );
@@ -567,6 +631,7 @@ function ensureRpcWorker(ch) {
         }
         clearStartupTimers(worker);
         worker.ready = true;
+        worker.sessionId = event.data.sessionId;
         worker.readout = workerReadout(event.data);
         setChannelStatus(ch, 'idle', false);
         appendMessage(ch, {
@@ -576,12 +641,13 @@ function ensureRpcWorker(ch) {
         if (stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
         for (const message of worker.pending.splice(0)) worker.sendPrompt(message);
-        void discoverWorkerCommands(worker, RESERVED_WORKER_NAMES).then((commands) => {
-          if (rpcWorkers.get(ch) !== worker || !commands.size) return;
-          worker.slashCommands = commands;
-          if (worker.sessionSettings) broadcast('channels', getChannelList());
-        });
+        refreshCommands(ch, worker);
       }
+    }
+    if (held) {
+      held.partial = buffer.length > 0;
+      if (held.chars + buffer.length > MAX_SWITCH_ACTIVITY_CHARS)
+        stopWorker('too much activity while switching');
     }
   });
   proc.once('spawn', () => {
@@ -613,9 +679,10 @@ function ensureRpcWorker(ch) {
       if (!stillRunning() || (attempt === 2 && !retryLaunchMatches())) return;
       const result = await probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChild);
       if (!stillRunning()) return;
-      if (result === 'supported') {
+      if (result === 'supported' || result === 'native-new') {
         if (attempt === 2 && !retryLaunchMatches()) return;
         worker.sessionSettings = true;
+        worker.nativeNew = result === 'native-new';
         if (worker.ready) broadcast('channels', getChannelList());
         return;
       }
@@ -632,11 +699,12 @@ function ensureRpcWorker(ch) {
   }
 
   function sendPrompt(message) {
-    worker.prompting++;
+    const id = `mirc-send-${randomUUID()}`;
+    worker.sends.add(id);
     proc.stdin.write(
       JSON.stringify({
         type: 'prompt',
-        id: `mirc-send-${randomUUID()}`,
+        id,
         message,
         streamingBehavior: 'steer',
       }) + '\n',
@@ -651,9 +719,17 @@ function ensureRpcWorker(ch) {
   }
 }
 
+function refreshCommands(ch, worker) {
+  const view = worker.view;
+  void discoverWorkerCommands(worker, RESERVED_WORKER_NAMES).then((commands) => {
+    if (rpcWorkers.get(ch) !== worker || worker.view !== view || !commands.size) return;
+    worker.slashCommands = commands;
+    if (worker.sessionSettings) broadcast('channels', getChannelList());
+  });
+}
+
 function handleRpcEvent(ch, worker, ev) {
-  const normalPromptReply =
-    ev.command === 'prompt' && typeof ev.id === 'string' && ev.id.startsWith('mirc-send-');
+  const normalPromptReply = ev.command === 'prompt' && worker.sends.has(ev.id);
   if (ev.type === 'response' && typeof ev.id === 'string') {
     if (
       ev.success === true &&
@@ -670,7 +746,9 @@ function handleRpcEvent(ch, worker, ev) {
       return;
     }
     if (normalPromptReply) {
-      worker.prompting = Math.max(0, worker.prompting - 1);
+      if (ev.success === true || ev.success === false) worker.sends.delete(ev.id);
+      if (ev.success === true && !['handled', 'started', 'queued'].includes(ev.data?.disposition))
+        worker.unconfirmedMutation = true;
     }
   }
   if (
@@ -714,19 +792,19 @@ function handleRpcEvent(ch, worker, ev) {
 }
 
 function blocksPrompt(target) {
-  return target?.controlAction === 'model' || target?.controlAction === 'compact';
+  return ['model', 'compact', 'new'].includes(target?.controlAction);
 }
 
 function sendPromptToChannel(ch, text, author = 'rob') {
   const info = meta.channels[ch];
-  if (!info) return;
+  if (!info) return { ok: false, error: 'disconnected' };
 
   if (info.type === 'lobby') {
     appendMessage(ch, { kind: 'chat', author, text });
     appendMessage(ch, {
       kind: 'system',
       author: 'system',
-      text: 'Tip: /new <channel> [prompt] starts a worker, /theme <name> switches skins. In terminal Pi, use /mirc [channel] to attach or /mirc detach to disconnect.',
+      text: 'Tip: /open <channel> [prompt] starts a worker, /theme <name> switches skins. In terminal Pi, use /mirc [channel] to attach or /mirc detach to disconnect.',
     });
     return;
   }
@@ -737,7 +815,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
       kind: 'system',
       text: 'Prompt not sent: wait for the session control to finish, then resend.',
     });
-    return;
+    return { ok: false, error: 'pending' };
   }
 
   if (info.type === 'attached') {
@@ -747,7 +825,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
         kind: 'system',
         text: `Prompt not sent: no terminal is connected to #${ch}. Attach with /mirc #${ch}, then resend.`,
       });
-      return;
+      return { ok: false, error: 'offline' };
     }
     const entry = appendMessage(ch, { kind: 'chat', author, text, browserRequest: true });
     stream.write(eventFrame('message', entry));
@@ -756,7 +834,8 @@ function sendPromptToChannel(ch, text, author = 'rob') {
 
   if (info.type === 'rpc') {
     const worker = ensureRpcWorker(ch);
-    if (!worker) return;
+    if (!worker)
+      return { ok: false, error: 'Worker unavailable. Check the channel before resending.' };
     appendMessage(ch, { kind: 'chat', author, text });
     if (worker.ready) worker.sendPrompt(text);
     else worker.pending.push(text);
@@ -790,16 +869,37 @@ function createRpcChannel(ch, topic, cwd) {
   broadcast('channels', getChannelList());
 }
 
-function openRpcChannel(ch, rawName, args, author, explicitCwd) {
+function mutationConflict(ch, body, generation = generations.get(ch)) {
+  const worker = rpcWorkers.get(ch);
+  if (worker?.controlAction === 'new') return { ok: false, error: 'pending' };
+  const liveView = worker?.ready ? worker.view : attachments.get(ch)?.view;
+  if (
+    (body.generation ?? null) !== (generation ?? null) ||
+    (body.view != null && body.view !== liveView)
+  )
+    return { ok: false, error: 'disconnected' };
+}
+
+function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
   const reject = (text) => {
     appendMessage(ch, { kind: 'system', text });
-    return {};
+    return { ok: false, error: text };
   };
-  if (/^--cwd(?:=|$)/.test(rawName ?? '') || (!explicitCwd && args.startsWith('--cwd=')))
-    return reject(`Usage: ${commandUsage('/new', BOARD_COMMANDS['/new'].args)}`);
-  const target = sanitizeChannel(rawName || `task-${Date.now().toString().slice(-4)}`);
+  if (
+    !rawName ||
+    /^--cwd(?:=|$)/.test(rawName ?? '') ||
+    (!explicitCwd && args.startsWith('--cwd='))
+  )
+    return reject(`Usage: ${commandUsage('/open', BOARD_COMMANDS['/open'].args)}`);
+  const target = sanitizeChannel(rawName);
   if (workerClosing(target)) return reject(closingNotice(target));
-  let cwd = boundRpcCwd(target);
+  let selection;
+  try {
+    selection = readSelection(channelsDir, target);
+  } catch {
+    return reject('Cannot verify the saved conversation. No worker was started.');
+  }
+  let cwd = selection.cwd ?? boundRpcCwd(target);
   let initialPrompt = args;
   if (explicitCwd) {
     const name = rawName.replace(/^#/, '');
@@ -808,7 +908,8 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd) {
     if (
       meta.channels[target] ||
       Object.hasOwn(meta.rpcCwds ?? {}, target) ||
-      fs.existsSync(channelSessionPath(target))
+      selection.generation ||
+      fs.existsSync(selection.file)
     )
       return reject(
         `#${target} is already in use or reserved by a saved session. Choose another name.`,
@@ -827,14 +928,46 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd) {
   }
 
   if (initialPrompt && !isPlainPrompt(initialPrompt))
-    return reject('Use plain prompt text after /new <channel>, not a slash or shell command.');
+    return reject('Use plain prompt text after /open <channel>, not a slash or shell command.');
+  if (meta.channels[target] && meta.channels[target].type !== 'rpc')
+    return reject('Use /open for browser workers. Select an attached terminal directly.');
+  let promptWithheld = false;
+  if (initialPrompt) {
+    const conflict = mutationConflict(target, body, selection.generation);
+    if (conflict) {
+      if (
+        !rpcWorkers.has(target) &&
+        selection.generation &&
+        body.generation == null &&
+        body.view == null
+      ) {
+        // The browser hasn't seen this saved conversation. Open it without sending.
+        initialPrompt = '';
+        promptWithheld = true;
+      } else return conflict;
+    }
+  }
   if (!meta.channels[target]) {
+    generations.set(target, selection.generation);
     createRpcChannel(target, cwd ? undefined : initialPrompt, cwd);
     appendMessage(ch, { kind: 'system', author: 'system', text: `Created channel #${target}` });
   }
-  if (initialPrompt) sendPromptToChannel(target, initialPrompt, author);
-  else ensureRpcWorker(target);
-  return { switchTo: target };
+  if (initialPrompt) {
+    const result = sendPromptToChannel(target, initialPrompt, author);
+    if (result) return { switchTo: target, ...result };
+  } else if (!ensureRpcWorker(target)) {
+    return {
+      switchTo: target,
+      ok: false,
+      error: 'Worker unavailable. Check the channel before resending.',
+    };
+  }
+  return {
+    switchTo: target,
+    ...(promptWithheld
+      ? { ok: false, error: 'Check the reopened conversation and submit the prompt explicitly.' }
+      : {}),
+  };
 }
 
 function handleBoardCommand(ch, cmd, parts) {
@@ -896,7 +1029,10 @@ function handleBoardCommand(ch, cmd, parts) {
       worker.pending.length = 0;
       appendMessage(ch, { kind: 'system', text: `Cleared queued prompts for pi-${ch}` });
     } else if (worker) {
-      worker.proc.stdin.write(JSON.stringify({ type: 'abort' }) + '\n');
+      void rpc(worker, { type: 'abort' }).then((reply) => {
+        if (!reply.ok && rpcWorkers.get(ch) === worker)
+          appendMessage(ch, { kind: 'system', text: 'Pi did not confirm the abort.' });
+      });
       appendMessage(ch, {
         kind: 'system',
         author: 'system',
@@ -932,6 +1068,7 @@ function handleBoardCommand(ch, cmd, parts) {
     const owner = attachments.get(target);
     if (owner)
       releaseAttachment(target, owner, eventFrame('control', { channel: target, action: 'close' }));
+    generations.delete(target);
     delete meta.channels[target];
     saveMeta(meta);
     broadcast('channels', getChannelList());
@@ -942,8 +1079,31 @@ function handleBoardCommand(ch, cmd, parts) {
   return {};
 }
 
-async function handleSlash(ch, token, text, author, view) {
+async function handleSlash(ch, token, text, body) {
+  const { view } = body;
   const cmd = token.toLowerCase();
+  if (cmd === '/new') {
+    if (text.trimEnd() !== token)
+      return {
+        ok: false,
+        error: 'Usage: /new (no arguments). To open a channel use /open <channel>.',
+      };
+    if (meta.channels[ch]?.type !== 'rpc')
+      return { ok: false, error: 'Select a browser worker to start a fresh conversation.' };
+    if (!rpcWorkers.get(ch)?.ready)
+      return {
+        ok: false,
+        error: `Use /open ${ch} without a prompt and wait for the worker to be ready.`,
+      };
+    const conflict = mutationConflict(ch, body);
+    if (conflict) return conflict;
+    return (await dispatchSessionControl(meta.channels[ch], view, { action: 'new' })).result;
+  }
+  if (['/kill', '/stop', '/abort', '/topic'].includes(cmd)) {
+    const target = cmd === '/kill' ? sanitizeChannel(text.split(/\s+/)[1] || ch) : ch;
+    const conflict = mutationConflict(target, body);
+    if (conflict) return conflict;
+  }
   if (Object.hasOwn(BOARD_COMMANDS, cmd)) {
     return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/));
   }
@@ -1027,6 +1187,7 @@ function channelConnection(channel) {
     channel?.type === 'attached' ? attachments.get(channel.name) : rpcWorkers.get(channel?.name);
   return {
     online,
+    ...(channel?.type === 'rpc' ? { generation: generations.get(channel.name) ?? null } : {}),
     controlView: online ? (target?.view ?? null) : null,
     controls: online && (channel?.type === 'rpc' || target?.controls === CONTROL_PROTOCOL),
     sessionSettings: online && target?.sessionSettings === true,
@@ -1103,6 +1264,8 @@ async function dispatchSessionControl(channel, view, control) {
   target.control = controller;
   target.controlAction = control.action;
   try {
+    if (control.action === 'new')
+      return { result: await newConversation(ch, worker, controller.signal) };
     const result = worker
       ? await runWorkerControl(worker, control, controller.signal)
       : await waitForReply(owner, control.action, controller.signal, (id) => {
@@ -1121,6 +1284,109 @@ async function dispatchSessionControl(channel, view, control) {
     target.control = undefined;
     target.controlAction = undefined;
   }
+}
+
+async function newConversation(ch, worker, signal) {
+  if (!worker.nativeNew) return { ok: false, error: 'unsupported' };
+  const current = () =>
+    listening &&
+    !signal.aborted &&
+    rpcWorkers.get(ch) === worker &&
+    worker.proc.exitCode === null &&
+    worker.proc.signalCode === null;
+  const busy = () =>
+    meta.channels[ch]?.busy ||
+    worker.pending.length ||
+    worker.prompting ||
+    [...worker.replies.values()].some((r) => r.expected === 'abort');
+  if (worker.unconfirmedMutation)
+    return {
+      ok: false,
+      error: 'A previous action is unconfirmed. Close and reopen this worker before using /new.',
+    };
+  if (busy()) return { ok: false, error: 'busy' };
+  worker.slashLookup++;
+  const before = await rpc(worker, { type: 'get_state' }, signal);
+  if (!current()) return { ok: false, error: 'disconnected' };
+  if (!before.ok) return before;
+  function retire(reason) {
+    const help = `Use /open ${ch} without a prompt after the worker closes. Nothing will be replayed.`;
+    worker.stopWorker(reason, { help });
+    return { ok: false, error: help };
+  }
+  const { sessionFile, sessionId } = before.data ?? {};
+  const hasPath = typeof sessionFile === 'string' && path.isAbsolute(sessionFile);
+  const hasId = typeof sessionId === 'string' && !!sessionId.trim();
+  if ((hasPath && sessionFile !== worker.sessionFile) || (hasId && sessionId !== worker.sessionId))
+    return retire('worker reports a different conversation');
+  const idle = workerState(before.data);
+  if (!idle || !hasPath || !hasId)
+    return { ok: false, error: 'Cannot verify the current conversation. Nothing was switched.' };
+  if (busy() || idle.busy || idle.compacting || idle.pending) return { ok: false, error: 'busy' };
+  let selection;
+  try {
+    selection = readSelection(channelsDir, ch);
+    if (
+      !canUseDirectory(worker.cwd) ||
+      selection.file !== worker.sessionFile ||
+      selection.generation !== (generations.get(ch) ?? null)
+    )
+      throw new Error();
+    checkSessionHeader(selection.file, worker.cwd);
+  } catch {
+    return {
+      ok: false,
+      error: 'Cannot verify the saved conversation or its working directory. Nothing was switched.',
+    };
+  }
+
+  const generation = randomUUID();
+  const nextView = randomUUID();
+  let after, heldEventCount;
+  const held = (worker.switchEvents = { events: [], chars: 0, partial: false });
+  worker.readoutRequest++;
+  try {
+    const reply = await rpc(worker, { type: 'new_session' }, signal);
+    if (!current() || !reply.ok) throw new Error();
+    ({ data: after, heldEventCount } = await rpc(worker, { type: 'get_state' }, signal));
+    const snapshot = workerState(after);
+    if (!current() || !snapshot || held.partial || heldEventCount === undefined) throw new Error();
+    if (reply.data.cancelled) {
+      if (after.sessionFile !== worker.sessionFile || after.sessionId !== worker.sessionId)
+        throw new Error();
+      for (const event of held.events) handleRpcEvent(ch, worker, event);
+      return { ok: false, error: 'Pi declined the switch. The conversation is unchanged.' };
+    }
+    if (
+      snapshot.busy ||
+      snapshot.compacting ||
+      snapshot.pending ||
+      after.messageCount !== 0 ||
+      after.sessionId === worker.sessionId ||
+      after.sessionFile === worker.sessionFile
+    )
+      throw new Error();
+    const active = readSelection(channelsDir, ch);
+    if (active.file !== selection.file || active.generation !== selection.generation)
+      throw new Error();
+    commitSelection(selection.dir, after.sessionFile, after.sessionId, worker.cwd, generation);
+  } catch {
+    return retire('could not confirm the fresh conversation');
+  } finally {
+    worker.switchEvents = undefined;
+  }
+  // Rename committed. Never classify a publication failure as a rollback.
+  generations.set(ch, generation);
+  worker.sessionFile = after.sessionFile;
+  worker.sessionId = after.sessionId;
+  worker.view = nextView;
+  worker.slashCommands.clear();
+  worker.textAccum = '';
+  worker.readout = workerReadout(after);
+  broadcast('channels', getChannelList());
+  for (const event of held.events.slice(heldEventCount)) handleRpcEvent(ch, worker, event);
+  refreshCommands(ch, worker);
+  return { ok: true, generation };
 }
 
 function renderHtml() {
@@ -1987,6 +2253,9 @@ function renderHtml() {
   let clockHandle;
   let channelUpdates = 0;
   let logChannel;
+  let logGeneration;
+  let navigation = 0;
+  let displayed = new Set();
   let loadingHistory;
   let showedStartup = false;
   let controlsConnected = false;
@@ -1995,12 +2264,15 @@ function renderHtml() {
   let controlRequest;
   let composing = false;
   let draftRevision = 0;
+  let draftFor;
   let slashMatches = [];
   let slashIndex = 0;
   let slashDismissed;
   let slashRequest;
+  let pendingDraft;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
-  const newChannelUsage = ${JSON.stringify(BOARD_COMMANDS['/new'].args)};
+  const openUsage = ${JSON.stringify(BOARD_COMMANDS['/open'].args)};
+  const sanitizeTarget = ${sanitizeChannel.toString()};
   const sessionAliases = ${JSON.stringify(
     Object.fromEntries(Object.entries(SESSION_ALIASES).map(([name, { args }]) => [name, args])),
   )};
@@ -2268,7 +2540,7 @@ function renderHtml() {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
-      const hint = name === '/new' ? newChannelUsage : Object.hasOwn(sessionAliases, name) ? sessionAliases[name] : '';
+      const hint = name === '/open' ? openUsage : Object.hasOwn(sessionAliases, name) ? sessionAliases[name] : '';
       option.textContent = hint ? name + ' ' + hint : name;
       option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
       return option;
@@ -2280,6 +2552,8 @@ function renderHtml() {
 
   function updateDraft() {
     draftRevision++;
+    const { name, generation } = sendTarget(composer.value);
+    draftFor = { name, generation };
     slashDismissed = undefined;
     updateCursor();
     closeSlash();
@@ -2303,7 +2577,7 @@ function renderHtml() {
       if (event.key === 'Enter') event.preventDefault();
       return;
     }
-    if (event.key === 'Enter' && ['/help', '/session', '/theme'].includes(composer.value.toLowerCase())) return;
+    if (event.key === 'Enter' && ['/help', '/session', '/theme', '/new'].includes(composer.value.toLowerCase())) return;
     renderSlash();
     if (!slashMatches.length) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -2468,8 +2742,9 @@ function renderHtml() {
     log.appendChild(el('bitchxSplash').content.cloneNode(true));
   }
 
-  function appendMsgDom(m) {
-    if (m.channel !== currentChannel) return;
+  function appendMsgDom(m, parent = log) {
+    if (m.channel !== currentChannel || (m.id && displayed.has(m.id))) return;
+    if (m.id) displayed.add(m.id);
     const div = document.createElement("div");
     const hhmm = (m.ts || "").slice(11, 16);
     const time = hhmm ? "[" + hhmm + "]" : "";
@@ -2500,12 +2775,15 @@ function renderHtml() {
       reference.textContent = " [request " + m.requestId + "]";
       (div.querySelector(".chat-body") || div).appendChild(reference);
     }
-    log.appendChild(div);
+    parent.appendChild(div);
   }
 
   async function switchChannel(name) {
-    if (name === logChannel) return;
-    if (currentChannel !== name) resetControls();
+    const generation = channels.find(c => c.name === name)?.generation;
+    if (name === logChannel && generation === logGeneration) return;
+    if (currentChannel !== name) { navigation++; resetControls(); }
+    logGeneration = generation;
+    displayed = new Set();
     currentChannel = logChannel = name;
     localStorage.setItem('pi_irc_channel', name);
     const pending = [];
@@ -2517,12 +2795,29 @@ function renderHtml() {
     try {
       const res = await fetch(\`/api/messages?channel=\${encodeURIComponent(name)}\`);
       if (!res.ok) throw new Error('Unable to load history');
+      const snapshot = res.headers.get('X-Mirc-Generation');
+      if (snapshot && snapshot !== generation) {
+        if (loadingHistory !== pending) return;
+        await loadChannels();
+        if (loadingHistory !== pending) return;
+        if (channels.find(c => c.name === name)?.generation !== generation) return switchChannel(name);
+        throw new Error('Conversation changed during history load');
+      }
       msgs = await res.json();
     } catch {
       failed = true;
     }
     if (loadingHistory !== pending) return;
     loadingHistory = null;
+    if (generation) {
+      const history = document.createElement('details');
+      const label = document.createElement('summary');
+      label.textContent = 'Previous conversation';
+      history.appendChild(label);
+      log.appendChild(history);
+      for (const m of msgs) if (m.generation !== generation) appendMsgDom(m, history);
+      msgs = msgs.filter(m => m.generation === generation);
+    }
     msgs.forEach((m, idx) => {
       if (idx === Math.max(0, msgs.length - 2) && msgs.length > 2) {
         const marker = document.createElement("div");
@@ -2533,10 +2828,8 @@ function renderHtml() {
       appendMsgDom(m);
     });
     appendStartupSplash();
-    // A message received during the fetch can already be part of its history snapshot.
-    const restored = new Set(msgs.map(m => m.id));
     for (const msg of pending) {
-      if (!restored.has(msg.id)) appendMsgDom(msg);
+      if ((msg.generation ?? null) === (generation ?? null)) appendMsgDom(msg);
     }
     if (failed) {
       logChannel = undefined;
@@ -2555,20 +2848,51 @@ function renderHtml() {
     if (updates === channelUpdates) channels = list;
   }
 
-  async function sendRaw(text) {
+  function sendTarget(text) {
+    const [token, named] = text.trimStart().split(/\\s+/, 2);
+    const name = named && ['/open', '/kill'].includes(token.toLowerCase()) ? sanitizeTarget(named) : currentChannel;
+    return channels.find(c => c.name === name) || { name };
+  }
+
+  async function sendRaw(text, request) {
     if (!text.trim()) return;
+    const nav = navigation;
+    const epoch = controlEpoch;
+    const [token] = text.trimStart().split(/\\s+/, 1);
+    const target = sendTarget(text);
+    const staleDraft = draftFor && (draftFor.name === target.name
+      ? (draftFor.generation ?? null) !== (target.generation ?? null)
+      : target.generation != null);
+    if (request && staleDraft) {
+      if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
+      draftFor = { name: target.name, generation: target.generation };
+    }
+    const needsLiveView = token.toLowerCase() === '/new' || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
+    const view = needsLiveView ? controlView : target?.controlView ?? null;
     const res = await fetch("/api/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel: currentChannel, view: controlView, text, author: localNick })
+      body: JSON.stringify({ channel: currentChannel, view, generation: target?.generation, text, author: localNick })
     });
     const data = await res.json();
+    // The command can cause its own channels event before this reply (e.g. /kill).
+    if (data.ok && request && request === pendingDraft && request.revision === draftRevision && !composing && composer.value === text) {
+      composer.value = '';
+      draftFor = undefined;
+      updateCursor();
+    }
+    if (nav !== navigation || epoch !== controlEpoch) return;
     if (data.setTheme) {
       applyTheme(data.setTheme);
     }
-    if (data.switchTo) {
+    if (data.switchTo || data.generation) {
       await loadChannels();
-      await switchChannel(data.switchTo);
+      if (nav !== navigation || epoch !== controlEpoch || (data.generation && data.generation !== channels.find(c => c.name === currentChannel)?.generation)) return;
+      const switching = switchChannel(data.switchTo || currentChannel);
+      const destination = navigation;
+      const destinationEpoch = controlEpoch;
+      await switching;
+      if (navigation !== destination || controlEpoch !== destinationEpoch) return;
     }
     return data;
   }
@@ -2580,25 +2904,21 @@ function renderHtml() {
     const token = text.trimStart().split(/\\s/, 1)[0];
     if (!token) return;
     const alias = Object.hasOwn(sessionAliases, token) ? token.slice(1) : null;
-    const keepDraft = token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
+    const slash = token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
     const epoch = controlEpoch;
     const revision = draftRevision;
-    if (keepDraft && slashRequest?.epoch === epoch) return;
-    const request = { epoch };
-    if (keepDraft) slashRequest = request;
-    else composer.value = '';
+    if ((slash && slashRequest?.epoch === epoch) || (pendingDraft?.revision === revision && pendingDraft.text === text && pendingDraft.navigation === navigation)) return;
+    const request = { epoch, text, revision, navigation };
+    pendingDraft = request;
+    if (slash) slashRequest = request;
     updateCursor();
     slashDismissed = text;
     closeSlash();
     try {
-      const data = await sendRaw(text);
-      if (epoch !== controlEpoch) return;
-      if (!keepDraft) {
-        if (data.toggleSession) toggleSession();
-        else if (token.toLowerCase() === '/new' && !data.ok) showControlResult(data.error);
-        return;
-      }
+      const data = await sendRaw(text, request);
+      if (!data || (slash && epoch !== controlEpoch)) return;
       if (!data.ok) {
+        if (!slash) { showControlResult(controlErrors[data.error] || data.error); return; }
         showControlResult({
           'slash-unavailable': 'Command unavailable. Type / for suggestions.',
           'slash-length': 'Keep slash commands to 8,192 characters or fewer.',
@@ -2607,15 +2927,16 @@ function renderHtml() {
           'shell-command': 'Shell commands are not accepted by the board.',
         }[data.error] || controlErrors[data.error] || controlFailures[alias] || 'Pi did not acknowledge the command. Check the worker before retrying.');
       } else {
-        if (!composing && revision === draftRevision && composer.value === text) composer.value = '';
-        updateCursor();
-        if (alias) showSettingResult(alias, data);
-        else showControlResult(data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the command.');
+        if (data.toggleSession) toggleSession();
+        else if (data.generation) showControlResult('Started a fresh conversation.');
+        else if (alias) showSettingResult(alias, data);
+        else if (slash) showControlResult(data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the command.');
       }
     } catch {
       if (epoch === controlEpoch) showControlResult('Lost contact with the board. Check the session before retrying.');
     } finally {
       if (slashRequest === request) slashRequest = undefined;
+      if (pendingDraft === request) pendingDraft = undefined;
     }
   }
 
@@ -2627,6 +2948,7 @@ function renderHtml() {
       loadingHistory.push(msg);
       return;
     }
+    if ((msg.generation ?? null) !== (logGeneration ?? null)) return;
     const pinned = logPinned();
     appendMsgDom(msg);
     if (pinned) log.scrollTop = log.scrollHeight;
@@ -2640,6 +2962,7 @@ function renderHtml() {
     channelUpdates++;
     channels = JSON.parse(e.data);
     if (logChannel && !channels.some(c => c.name === currentChannel)) void switchChannel('lobby');
+    else if (logChannel && channels.find(c => c.name === currentChannel)?.generation !== logGeneration) void switchChannel(currentChannel);
     else renderTabs();
   });
   es.addEventListener("status", (e) => {
@@ -2712,6 +3035,8 @@ async function handleRequest(req, res) {
 
   if (req.method === 'GET' && url.pathname === '/api/messages') {
     const ch = sanitizeChannel(url.searchParams.get('channel') || 'lobby');
+    if (meta.channels[ch]?.type === 'rpc' && generations.get(ch))
+      res.setHeader('X-Mirc-Generation', generations.get(ch));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(readMessages(ch)));
     return;
@@ -2779,7 +3104,7 @@ async function handleRequest(req, res) {
     const text = typeof body.text === 'string' ? body.text.trimStart() : '';
     const author = String(body.author || 'rob').trim();
     const token = text.split(/\s/, 1)[0];
-    if (token.toLowerCase() === '/new') {
+    if (token.toLowerCase() === '/open') {
       const args = text.slice(token.length).trimStart();
       const [prefix, name, cwdFlag] = /^(?:(\S+)(?:\s+(--cwd)(?=\s|$))?)?\s*/.exec(args);
       if (cwdFlag) {
@@ -2799,16 +3124,25 @@ async function handleRequest(req, res) {
             415,
           );
       }
-      const result = openRpcChannel(ch, name, args.slice(prefix.length), author, Boolean(cwdFlag));
+      const result = openRpcChannel(
+        ch,
+        name,
+        args.slice(prefix.length),
+        author,
+        Boolean(cwdFlag),
+        body,
+      );
       return controlResponse(res, { ok: true, ...result });
     }
     if (token.startsWith('/')) {
-      const result = await handleSlash(ch, token, text, author, body.view);
+      const result = await handleSlash(ch, token, text, body);
       return controlResponse(res, { ok: true, ...result });
     }
     if (text.startsWith('!')) return controlResponse(res, { ok: false, error: 'shell-command' });
-    if (text) sendPromptToChannel(ch, text.trimEnd(), author);
-    controlResponse(res, { ok: true });
+    const conflict = mutationConflict(ch, body);
+    if (conflict) return controlResponse(res, conflict);
+    const result = text && sendPromptToChannel(ch, text.trimEnd(), author);
+    controlResponse(res, result || { ok: true });
     return;
   }
 

@@ -68,7 +68,7 @@ async function control(harness, channel, action, args = {}) {
 }
 
 async function checkWorker(harness, name) {
-  await harness.request('/api/send', { channel: 'lobby', text: `/new ${name}` });
+  await harness.request('/api/send', { channel: 'lobby', text: `/open ${name}` });
   const channel = await waitFor(
     async () => {
       const channels = await harness.request('/api/channels');
@@ -130,6 +130,149 @@ async function checkWorker(harness, name) {
   return response.pid;
 }
 
+async function proveFreshConversation(harness) {
+  const name = 'fresh-proof';
+  const marker = 'offline marker from before the native switch';
+  const original = path.join(harness.env.PI_MIRC_DIR, 'channels', `${name}.pi.jsonl`);
+  const veto = path.join(harness.root, 'veto');
+  const extensions = path.join(harness.env.PI_CODING_AGENT_DIR, 'extensions');
+  await fs.mkdir(extensions);
+  await fs.writeFile(
+    path.join(extensions, 'proof.ts'),
+    `
+    import fs from 'node:fs';
+    import { SessionManager } from '@earendil-works/pi-coding-agent';
+    export default pi => {
+      pi.registerCommand('seed-proof', { handler: async (_, ctx) => {
+        SessionManager.open(${JSON.stringify(original)}, undefined, ctx.cwd).appendMessage({
+          role: 'user', content: ${JSON.stringify(marker)}, timestamp: Date.now()
+        });
+      }});
+      pi.on('session_before_switch', event => {
+        if (event.reason === 'new' && fs.existsSync(${JSON.stringify(veto)})) return {cancel: true};
+      });
+    }`,
+  );
+  const seed = launchRpc(harness, ['--no-session']);
+  assert.equal(
+    (await seed.send({ type: 'prompt', id: 'seed', message: '/seed-proof' })).data?.disposition,
+    'handled',
+  );
+  await seed.shutdown();
+  const records = async () =>
+    (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  const channel = async () => (await harness.request('/api/channels')).find((c) => c.name === name);
+  const open = async () => {
+    assert((await harness.request('/api/send', { channel: name, text: `/open ${name}` })).ok);
+    return waitFor(
+      async () => {
+        const c = await channel();
+        return c?.online && c.sessionSettings && c;
+      },
+      'verified Pi',
+      12000,
+    );
+  };
+  const sendNew = async (c) =>
+    (
+      await harness.fetchBoard(`${harness.url}/api/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(10000),
+        body: JSON.stringify({
+          channel: name,
+          text: '/new',
+          view: c.controlView,
+          generation: c.generation,
+        }),
+      })
+    ).json();
+  const old = await open();
+  // Pi can append its effective thinking level when it loads the seeded session.
+  const originalBytes = await fs.readFile(original, 'utf8');
+  const { pid, record: before } = (await records()).find(
+    ({ record }) => record.data?.sessionFile === original,
+  );
+  const context = async (pid, state) =>
+    (
+      await waitFor(
+        async () =>
+          (await records()).find((row) => row.pid === pid && row.record.id === `proof-${state.id}`),
+        'actual get_messages reply',
+      )
+    ).record.data.messages;
+  const oldMessages = await context(pid, before);
+  assert(JSON.stringify(oldMessages).includes(marker));
+  await fs.writeFile(veto, '');
+  assert.match((await sendNew(old)).error, /declined/);
+  assert.equal((await channel()).controlView, old.controlView);
+  const vetoWire = (await records()).filter((row) => row.pid === pid).map((row) => row.record);
+  const declined = vetoWire.findIndex((r) => r.command === 'new_session' && r.data?.cancelled);
+  assert(declined >= 0);
+  const verified = vetoWire.slice(declined + 1).find((r) => r.command === 'get_state');
+  assert.equal(verified?.data.sessionFile, original);
+  assert.equal(verified.data.sessionId, before.data.sessionId);
+  assert.deepEqual(await context(pid, verified), oldMessages);
+  await fs.unlink(veto);
+  const result = await sendNew(old);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const wire = (await records()).filter((row) => row.pid === pid).map((row) => row.record);
+  const switches = wire.filter((r) => r.type === 'new_session');
+  assert.equal(switches.length, 2);
+  switches.forEach((r, i) => {
+    assert.deepEqual(Object.keys(r).sort(), ['id', 'type']);
+    assert.deepEqual(
+      wire.find((reply) => reply.type === 'response' && reply.id === r.id),
+      {
+        type: 'response',
+        command: 'new_session',
+        id: r.id,
+        success: true,
+        data: { cancelled: i === 0 },
+      },
+    );
+  });
+  const after = wire.find((r) => r.command === 'get_state' && r.data.sessionFile !== original);
+  assert(after && after.data.sessionId !== before.data.sessionId);
+  assert.equal(after.data.messageCount, 0);
+  const freshMessages = await context(pid, after);
+  assert.deepEqual(freshMessages, []);
+  assert.equal(await fs.readFile(original, 'utf8'), originalBytes);
+  const blank = after.data.sessionFile;
+  await assert.rejects(fs.stat(blank), { code: 'ENOENT' });
+  console.log(
+    JSON.stringify({
+      pid,
+      exchanges: wire.filter((r) => r.type === 'new_session' || r.command === 'new_session'),
+      before: { file: original, id: before.data.sessionId, messages: oldMessages },
+      verifiedVeto: { file: verified.data.sessionFile, id: verified.data.sessionId },
+      after: { file: blank, id: after.data.sessionId, messages: freshMessages },
+    }),
+  );
+  return async () => {
+    const reopened = await open();
+    assert.equal(reopened.generation, result.generation);
+    const restart = (await records()).find(
+      (row) =>
+        row.pid !== pid && row.record.id === 'mirc-ready' && row.record.data?.sessionFile === blank,
+    );
+    assert(restart && restart.record.data.sessionId !== after.data.sessionId);
+    assert.deepEqual(await context(restart.pid, restart.record), []);
+    assert.equal(await fs.readFile(original, 'utf8'), originalBytes);
+    console.log(
+      JSON.stringify({
+        reopenedPid: restart.pid,
+        file: blank,
+        id: restart.record.data.sessionId,
+        messages: [],
+      }),
+    );
+  };
+}
+
 const vacuum = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-mirc-pack-'));
 try {
   const cwd = fileURLToPath(new URL('..', import.meta.url));
@@ -166,13 +309,19 @@ try {
     assert.equal(state.data.messageCount, 0);
     await direct.shutdown();
     console.log(`Direct CLI: ${pi} returned get_state for a new isolated --session path`);
-    const boardProcess = await standalone.startBoard({ PI_MIRC_PI: pi });
+    const launch = { PI_MIRC_PI: pi, TEST_SESSION_TRACE: '1' };
+    const boardProcess = await standalone.startBoard(launch);
     const workerPid = await checkWorker(standalone, 'standalone');
+    const verifyReopen = await proveFreshConversation(standalone);
     const unattached = launchRpc(standalone, ['--no-session', '--no-extensions', '-e', packed]);
     await command(unattached, 'stop-standalone', '/mirc stop', 'Stopped the mPiRC board');
     assert.equal(await boardProcess.closed, 0, boardProcess.stderr());
     assert.throws(() => process.kill(workerPid, 0), { code: 'ESRCH' });
     await command(unattached, 'stop-down', '/mirc stop', 'No mPiRC board is running');
+    const restarted = await standalone.startBoard(launch);
+    await verifyReopen();
+    await command(unattached, 'stop-blank', '/mirc stop', 'Stopped the mPiRC board');
+    assert.equal(await restarted.closed, 0, restarted.stderr());
     await unattached.shutdown();
     console.log(
       'Packed extension: unattached /mirc stop reaped a standalone board and its real Pi worker',
