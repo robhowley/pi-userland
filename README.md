@@ -15,7 +15,7 @@ Small, focused Pi packages that improve your environment without adding unnecess
 | [`pi-remembrancer`](packages/pi-remembrancer/README.md)           | Track and review commitments across Pi sessions to keep your personal Taskwarrior TODO list current.                                                                                                        |
 | [`pi-openrouter`](packages/pi-openrouter/README.md)               | OpenRouter usage/account overlays, model sync, api key management, and session tagging for Pi.                                                                                                         |
 | [`pi-cmux-junction`](packages/pi-cmux-junction/README.md)         | Fork and run parallel Pi sessions in isolated Git worktrees and cmux workspaces, with fast session jumping and safe teardown.                                                                          |
-| [`pi-mirc`](packages/pi-mirc/README.md) | IRC-style webui for pi rpc and attached tui sessions. UX skins for several of the IRC classics. |
+| [`pi-troutline`](packages/pi-troutline/README.md)               | Connect to Pi terminal sessions and run Pi workers from an IRC-style board with classic client skins. |
 | [`pi-session-hygiene`](packages/pi-session-hygiene/README.md)     | Status bar indicator for session cost, context, and cache rate to track session health                                                                                                                 |
 | [`pi-spinner-verbs`](packages/pi-spinner-verbs/README.md)         | Customizes thinking text with themed verbs (e.g., "Paying the iron price...", "With fire and blood...") for sessions with more personality.                                                            |
 | [`pi-yolo-seatbelt`](packages/pi-yolo-seatbelt/README.md)         | Configurable guardrails for destructive commands. Keep the YOLO workflow but avoid bash catastrophe.                                                                                                   |
@@ -28,7 +28,7 @@ Small, focused Pi packages that improve your environment without adding unnecess
 pi install npm:@robhowley/[name-of-package]
 ```
 
-`pi-mirc` isn't published to npm. See its [local install instructions](packages/pi-mirc/README.md#install-and-connect).
+`pi-troutline` isn't published to npm. See its [local install instructions](packages/pi-troutline/README.md#install-and-connect).
 
 ### The full bundle
 

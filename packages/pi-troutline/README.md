@@ -1,6 +1,6 @@
-# mPiRC
+# troutline
 
-IRC-style webui for pi rpc and attached tui sessions. UX skins for several of the IRC classics.
+Connect to Pi terminal sessions and run Pi workers from an IRC-style board with classic client skins.
 
 **Trusted LAN only.** There is no login or TLS. Anyone who can reach the board can read logs, prompt Pi with your tool permissions, run exposed extension commands, or stop sessions. Don't expose it to the internet or an untrusted network.
 
@@ -9,18 +9,26 @@ IRC-style webui for pi rpc and attached tui sessions. UX skins for several of th
 From a local clone of `pi-userland`:
 
 ```sh
-pi install ./packages/pi-mirc
+pi install ./packages/pi-troutline
 ```
 
-- In Pi, run `/mirc` to start or reuse the board and attach to a channel named after your current folder. Use `/mirc my-session` to pick a name. Each channel accepts one attached terminal.
-- Open the URL Pi shows, or `http://127.0.0.1:8787` on the host. `/mirc detach` disconnects your session but leaves the board running.
-- In Pi on the board's host, run `/mirc stop` to stop the whole board, even if you aren't attached. This stops its RPC workers and disconnects browsers and terminal attachments without quitting those terminals or deleting history. Run `/mirc` to start it again.
+- In Pi, run `/troutline` to start or reuse the board and attach to a channel named after your current folder. Use `/troutline my-session` to pick a name. Each channel accepts one attached terminal.
+- Open the URL Pi shows, or `http://127.0.0.1:8787` on the host. `/troutline detach` disconnects your session but leaves the board running.
+- In Pi on the board's host, run `/troutline stop` to stop the whole board, even if you aren't attached. This stops its RPC workers and disconnects browsers and terminal attachments without quitting those terminals or deleting history. Run `/troutline` to start it again.
 - On the board, type `/open work [prompt]` in the composer to start a separate Pi RPC worker in the board's working directory. The worker needs a configured model and credentials to answer.
 - In a ready browser worker on Pi 1.9.x, type `/new` to start a fresh Pi conversation without changing the worker, channel, topic, or directory. Earlier chat stays under **Previous conversation**; Pi does not receive it as context. `/new` takes no channel name and does not switch an attached terminal.
 - `/stop` (or `/abort`) aborts a turn, `/kill` closes a channel without deleting logs, `/topic <text>` sets its topic, and `/theme <name>` switches skins. Use `/theme list` for the choices.
 - `/slap @pi-work` (or `/slap #work`) requests an abort for that busy Pi from any channel. The trout joke stays in your browser. Bare `/slap` is only a joke.
 
 Seeing a prompt in chat is not proof it reached Pi. If Pi can't verify the attachment, it skips the action and warns in the terminal. The browser gets a notice if reachable. Nothing retries automatically.
+
+### Switch from pi-mirc
+
+1. Stop the old board with `/mirc stop` while the old extension is still loaded, or use Ctrl+C in its launch terminal. Wait for its workers to exit. `/troutline stop` cannot stop an old board.
+2. Remove the old `pi-mirc` package source from Pi and install `./packages/pi-troutline` in its place. Use `pi list` and `pi remove <source>` for an installed package, with `--local` for project settings. Update any direct extension paths to `packages/pi-troutline/extensions/troutline`.
+3. Rename the `mirc` settings key to `troutline` (keep `enableLocalHostname`) and change launch overrides from `PI_MIRC_*` to `PI_TROUTLINE_*`. The old command, settings, and overrides have no aliases. If you use Bonjour, update bookmarks to `troutline.local`. Reopen the board page and choose your theme and channel again; old browser preferences are not carried over.
+4. For a fresh start, leave `PI_TROUTLINE_DIR` unset. To keep existing board and worker history, explicitly set it to the old store's absolute path before starting Pi or the standalone board. The old default was `$XDG_STATE_HOME/mpirc` (when absolute) or `~/.local/state/mpirc`. Nothing is copied, moved, or read from the old store by default.
+5. Start Pi with the updated settings and environment, then run `/troutline` to start the new board.
 
 ### Start a worker in another directory
 
@@ -38,9 +46,9 @@ After a successful `/new`, `/open` resumes the new conversation even after `/kil
 
 ### Board state and locking
 
-Projects share one default store for board logs and RPC sessions: `$XDG_STATE_HOME/mpirc` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/mpirc`. The port only selects the address. The launching project still supplies the working directory for new RPC channels unless you pass `--cwd`. Terminal attachments use their current project's directory.
+Projects share one default store for board logs and RPC sessions: `$XDG_STATE_HOME/troutline` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/troutline`. The port only selects the address. The launching project still supplies the working directory for new RPC channels unless you pass `--cwd`. Terminal attachments use their current project's directory.
 
-To keep using an existing history directory, stop the known old board and set `PI_MIRC_DIR` to that directory's absolute path for both the board and Pi. For example, `PI_MIRC_DIR=/path/to/project/.pi-irc-board`. No existing history is moved or imported. `/mirc` and `/mirc stop` refuse a board on the selected port if it cannot confirm the selected store.
+Set `PI_TROUTLINE_DIR` to the same absolute directory for Pi and any standalone board you want to attach to. `/troutline` and `/troutline stop` refuse a board on the selected port if it cannot confirm the selected store.
 
 Only one board can write a store, even through a symlink or from another port. The board requires `/usr/bin/lockf` with descriptor support on macOS or util-linux `/usr/bin/flock` on Linux. Other platforms and missing helpers cannot start the board. Do not remove `board.lock` or move an active store. If the board is killed, surviving RPC workers keep the store locked until they exit.
 
@@ -49,12 +57,12 @@ Only one board can write a store, even through a symlink or from another port. T
 Add this to Pi's `settings.json` (or a trusted project's `.pi/settings.json`):
 
 ```json
-{ "mirc": { "enableLocalHostname": true } }
+{ "troutline": { "enableLocalHostname": true } }
 ```
 
-Reload Pi's settings (`/reload`), run `/mirc stop`, then run `/mirc` to start the board again. Reusing a board does not change its advertisement. `/mirc detach` or quitting Pi leaves the board and its advertisement running.
+Reload Pi's settings (`/reload`), run `/troutline stop`, then run `/troutline` to start the board again. Reusing a board does not change its advertisement. `/troutline detach` or quitting Pi leaves the board and its advertisement running.
 
-Try `http://mirc.local:8787` from a device on the same trusted LAN. With `PI_MIRC_PORT=9000`, use `http://mirc.local:9000` instead. The hostname needs macOS Bonjour (`dns-sd`), a LAN interface the device can reach, and a network and client that support `.local` resolution. If the name does not reach this board, for example because another device owns it, use the IP URL that Pi shows.
+Try `http://troutline.local:8787` from a device on the same trusted LAN. With `PI_TROUTLINE_PORT=9000`, use `http://troutline.local:9000` instead. The hostname needs macOS Bonjour (`dns-sd`), a LAN interface the device can reach, and a network and client that support `.local` resolution. If the name does not reach this board, for example because another device owns it, use the IP URL that Pi shows.
 
 This is off by default and ignored by Pi versions without `pi.getSettings()`. A directly launched board does not read Pi settings or advertise by default.
 
@@ -63,7 +71,7 @@ This is off by default and ignored by Pi versions without `pi.getSettings()`. A 
 Type `/` at the start of the composer. Search ignores case and ranks exact matches, prefixes, then matches with letters in order. Use the arrow keys and Tab or Enter to insert a suggestion without sending. Clicking or tapping also inserts it. Esc dismisses the list, so the next Enter submits the text as typed. Exact `/help` posts the board command list to the current channel on the first Enter, without starting Pi. Exact `/compact` also submits on the first Enter unless you use the arrow keys to select a different suggestion.
 
 - Board commands appear first for `/` and ignore case. Ready browser workers on verified Pi 1.2 or newer in the 1.x series can also offer registered extension commands, prompt templates, and `/skill:<name>` commands. These use the exact registered spelling. They are not forwarded to an attached terminal.
-- The board asks for the registry as soon as the worker is ready, but only offers or runs its commands after verifying the Pi version. A version check that times out or fails temporarily gets one retry without restarting the worker, provided the board can still verify that the launch files match. The board rechecks the exact name and kind before sending a listed command. New names appear on recheck or worker restart. The board does not forward Pi's terminal built-ins or reserved commands (including `/mirc`), leading `!` or `!!` shell commands, or inline `!{…}` in worker slash input.
+- The board asks for the registry as soon as the worker is ready, but only offers or runs its commands after verifying the Pi version. A version check that times out or fails temporarily gets one retry without restarting the worker, provided the board can still verify that the launch files match. The board rechecks the exact name and kind before sending a listed command. New names appear on recheck or worker restart. The board does not forward Pi's terminal built-ins or reserved commands (including `/troutline`), leading `!` or `!!` shell commands, or inline `!{…}` in worker slash input.
 - An extension command can run while Pi is busy, but not during a board model change or compaction. A prompt template or skill requires an idle worker and may start a model turn. The board never asks Pi to queue slash text or shows or answers extension dialogs.
 - Pi's registry check and prompt submission are separate calls. A resource can change after the check, including a skill file after its readability check. Pi can then treat stale slash text as ordinary input. Pi input hooks can also handle or rewrite template and skill invocations before expansion. The board does not retry or fall back to chat. If acknowledgement times out, check Pi before retrying.
 - Exact lowercase session aliases act on the selected online worker or attached terminal with session controls. They never start a worker or send a prompt.
@@ -79,19 +87,17 @@ Type `/` at the start of the composer. Search ignores case and ranks exact match
 - `/session` opens or closes the current worker or attached terminal's controls. The panel shows current status and thinking level. Workers also show message, tool call, token, and queue counts. **Clear queues** removes queued messages from the worker without stopping its current turn; it never returns the removed text. `/stop` works as before.
 - Rename the current session without changing its channel. **Compact** uses the current model to summarize the session and requires an idle session. The browser shows completion or failure, not the summary.
 - Enter a known `provider/model-id` to change models. Model and thinking changes apply only to the current session, not Pi defaults. The board withholds those changes if it cannot verify Pi 1.2 or newer in the 1.x series. No model catalogue or attached session name is shown.
-- Attached controls need the current `/mirc` extension and board. Reconnect after updating. If an action times out or disconnects, check Pi before retrying: Pi may already have received it.
+- Attached controls need the current `/troutline` extension and board. Reconnect after updating. If an action times out or disconnects, check Pi before retrying: Pi may already have received it.
 
 ## Run the board directly
 
-With Node.js 20+, run `node /path/to/pi-mirc/server/board.mjs` from the project you want workers to use. `/mirc stop` works for both a directly launched board and a background board, using the same `PI_MIRC_PORT`. If an older board doesn't support the command, use `Ctrl+C` in its launch terminal or stop the known board process on the host, then run `/mirc` to restart.
+With Node.js 20+, run `node /path/to/pi-troutline/server/board.mjs` from the project you want workers to use. `/troutline stop` works for both a directly launched board and a background board, using the same `PI_TROUTLINE_PORT`.
 
-| Setting          | Default or purpose                                                     |
-| ---------------- | ---------------------------------------------------------------------- |
-| `PI_MIRC_PORT`   | `8787`. Selects the board address, not the state directory.            |
-| `PI_MIRC_DIR`    | Absolute override for the shared state directory. See above.           |
-| `PI_MIRC_PI`     | Override the worker executable if the default Pi is missing or a shim. |
-| `PI_MIRC_SCRIPT` | Override the extension's bundled server script.                        |
-
-Replace the `PI_BOARD_` prefix with `PI_MIRC_` in your launch environment. The old keys are ignored.
+| Setting               | Default or purpose                                                     |
+| --------------------- | ---------------------------------------------------------------------- |
+| `PI_TROUTLINE_PORT`   | `8787`. Selects the board address, not the state directory.            |
+| `PI_TROUTLINE_DIR`    | Absolute override for the shared state directory. See above.           |
+| `PI_TROUTLINE_PI`     | Override the worker executable if the default Pi is missing or a shim. |
+| `PI_TROUTLINE_SCRIPT` | Override the extension's bundled server script.                        |
 
 The board listens on localhost and the first non-internal IPv4 address it finds. On hosts with multiple interfaces, the printed LAN URL may point at a VPN or an unreachable interface.

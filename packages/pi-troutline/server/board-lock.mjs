@@ -21,9 +21,9 @@ export function acquireBoardLock(dir) {
       env: { ...process.env, LC_ALL: 'C' },
     });
     if (version.status !== 0 || !version.stdout?.startsWith('flock from util-linux '))
-      throw new Error(`Could not verify the mPiRC lock helper. ${requirement}`);
+      throw new Error(`Could not verify the troutline lock helper. ${requirement}`);
   } else {
-    throw new Error(`mPiRC store locking is not supported on ${platform}. Use macOS or Linux.`);
+    throw new Error(`troutline store locking is not supported on ${platform}. Use macOS or Linux.`);
   }
 
   const fd = openSync(path.join(dir, 'board.lock'), 'a+', 0o600);
@@ -35,12 +35,12 @@ export function acquireBoardLock(dir) {
     });
     if (result.status === 75)
       throw new Error(
-        `mPiRC store is already in use: ${dir}. Stop its board or wait for its Pi workers to exit.`,
+        `troutline store is already in use: ${dir}. Stop its board or wait for its Pi workers to exit.`,
       );
     if (result.status !== 0) {
       const detail =
         result.error?.message || result.stderr?.trim() || result.signal || `exit ${result.status}`;
-      throw new Error(`Could not lock the mPiRC store (${detail}). ${requirement}`);
+      throw new Error(`Could not lock the troutline store (${detail}). ${requirement}`);
     }
     return fd;
   } catch (err) {

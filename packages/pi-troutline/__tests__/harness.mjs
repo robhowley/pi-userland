@@ -22,7 +22,7 @@ export async function waitFor(get, description, ms = 5000) {
 }
 
 export async function setup(script = boardScript) {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pi-mirc-test-')));
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pi-troutline-test-')));
   const pidFile = path.join(root, 'board.pid');
   const cwd = path.join(root, 'project');
   const home = path.join(root, 'home');
@@ -43,8 +43,8 @@ export async function setup(script = boardScript) {
     PI_CODING_AGENT_DIR: agent,
     PI_OFFLINE: '1',
     PATH: '/usr/bin:/bin',
-    PI_MIRC_PORT: String(port),
-    PI_MIRC_DIR: path.join(root, 'board'),
+    PI_TROUTLINE_PORT: String(port),
+    PI_TROUTLINE_DIR: path.join(root, 'board'),
     NODE_OPTIONS: `--require ${JSON.stringify(fileURLToPath(new URL('./loopback.cjs', import.meta.url)))}`,
     TEST_BOARD_SCRIPT: await fs.realpath(script),
     TEST_BOARD_PID: pidFile,
@@ -59,8 +59,8 @@ export async function setup(script = boardScript) {
   /** @param {string} route @param {unknown} [body] */
   async function request(route, body) {
     if (route === '/api/attach') {
-      const { mircStoreId } = await request('/api/health');
-      body = { mircStoreId, ...body };
+      const { troutlineStoreId } = await request('/api/health');
+      body = { troutlineStoreId, ...body };
     }
     const res = await fetchBoard(url + route, {
       ...(body === undefined

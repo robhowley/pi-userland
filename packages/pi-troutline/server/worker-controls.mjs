@@ -22,7 +22,7 @@ export function waitForReply(target, expected, signal, write) {
   const timeout = expected === 'compact' ? 120_000 : 4_000;
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(failed('disconnected'));
-    const id = `mirc-control-${randomUUID()}`;
+    const id = `troutline-control-${randomUUID()}`;
     function finish(result) {
       target.replies.delete(id);
       clearTimeout(timer);

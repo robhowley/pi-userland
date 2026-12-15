@@ -15,12 +15,12 @@
       ]
     },
     "packages/pi-merge-ready": {},
-    "packages/pi-mirc": {},
     "packages/pi-proc": {},
     "packages/pi-remembrancer": {},
     "packages/pi-openrouter": {},
     "packages/pi-session-hygiene": {},
     "packages/pi-spinner-verbs": {},
+    "packages/pi-troutline": {},
     "packages/pi-yolo-seatbelt": {}
   },
   "always-update": true,

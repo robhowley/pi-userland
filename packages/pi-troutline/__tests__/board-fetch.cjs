@@ -2,7 +2,7 @@ const http = require('node:http');
 const { Readable } = require('node:stream');
 const { finished } = require('node:stream/promises');
 
-const identityHeader = 'x-mirc-test-board';
+const identityHeader = 'x-troutline-test-board';
 
 /**
  * @param {string} origin
