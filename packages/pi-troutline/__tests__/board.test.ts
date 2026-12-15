@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { afterEach, expect, test, vi } from 'vitest';
-import mirc from '../extensions/mirc/index.ts';
+import troutline from '../extensions/troutline/index.ts';
 import { acquireBoardLock } from '../server/board-lock.mjs';
 import { boardStoreId } from '../server/board-location.mjs';
 import type { SessionReadout } from '../server/control-protocol.mjs';
@@ -88,7 +88,7 @@ function extension(
 ) {
   for (const [key, value] of Object.entries({ ...harness.env, ...overrides }))
     vi.stubEnv(key, value);
-  vi.stubEnv('PI_MIRC_SCRIPT', undefined);
+  vi.stubEnv('PI_TROUTLINE_SCRIPT', undefined);
   vi.stubGlobal('fetch', harness.fetchBoard);
   const registerCommand = vi.fn<ExtensionAPI['registerCommand']>();
   const on = vi.fn();
@@ -103,7 +103,7 @@ function extension(
   const find = vi.fn();
   const setModel = vi.fn();
   const compact = vi.fn<ExtensionCommandContext['compact']>();
-  mirc({
+  troutline({
     registerCommand,
     on,
     sendUserMessage,
@@ -113,7 +113,7 @@ function extension(
     setModel,
     getSettings,
   } as unknown as ExtensionAPI);
-  expect(registerCommand.mock.calls.map(([name]) => name)).toEqual(['mirc']);
+  expect(registerCommand.mock.calls.map(([name]) => name)).toEqual(['troutline']);
   const handler = registerCommand.mock.calls[0]![1].handler;
   const ui = { notify: vi.fn(), setStatus: vi.fn() };
   const ctx = {
@@ -187,7 +187,7 @@ function holdFirstPiStreamThroughClose() {
 test('history returns empty, short, and unterminated final JSONL records without changing the store', async () => {
   harness = await setup();
   await harness.startBoard();
-  const logs = path.join(harness.env.PI_MIRC_DIR, 'channels');
+  const logs = path.join(harness.env.PI_TROUTLINE_DIR, 'channels');
   const row = { id: 'last', channel: 'short', text: 'café & <tag>' };
   const short = '\u00a0 \n'.repeat(9000) + JSON.stringify(row) + ' \t';
   await fs.writeFile(path.join(logs, 'empty.jsonl'), '');
@@ -215,7 +215,7 @@ test('history keeps the latest 120 JSONL rows, including a long row with UTF-8 a
     'a'.repeat(100_000) + '😀' + 'b'.repeat(32 * 1024 - 3 - Buffer.byteLength(`"}${rest}`));
   const history = Buffer.from(`\nnot JSON\n${encode(rows.slice(0, 11))}${rest}`);
   expect(history.at(-32 * 1024)).toBe(0x9f);
-  const log = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.jsonl');
+  const log = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl');
   await fs.writeFile(log, history);
   expect(await messages('work')).toEqual(rows.slice(-120));
   expect(await fs.readFile(log)).toEqual(history);
@@ -224,7 +224,7 @@ test('history keeps the latest 120 JSONL rows, including a long row with UTF-8 a
 test('history still errors on a whitespace-only interior JSONL row in the retained tail', async () => {
   harness = await setup();
   const board = await harness.startBoard();
-  const log = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.jsonl');
+  const log = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl');
   await fs.writeFile(
     log,
     '{"id":"first"}\n' + ' \r\n'.repeat(11_000) + '{"id":"last"}\n'.repeat(119),
@@ -234,15 +234,15 @@ test('history still errors on a whitespace-only interior JSONL row in the retain
   expect(board.stderr()).toContain('SyntaxError');
 });
 
-test('/mirc reports a board bind failure, then starts, attaches and detaches on retry', async () => {
+test('/troutline reports a board bind failure, then starts, attaches and detaches on retry', async () => {
   harness = await setup();
   const { command, ui, emit, sendUserMessage } = extension();
   await command('help');
-  expect(ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('/mirc detach'), 'info');
+  expect(ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('/troutline detach'), 'info');
   expect(await fs.stat(harness.env.TEST_BOARD_PID).catch(() => undefined)).toBeUndefined();
   await command('Desk');
   expect(ui.notify).toHaveBeenLastCalledWith(
-    expect.stringMatching(/mPiRC board did not start.*EADDRINUSE.*retry \/mirc/s),
+    expect.stringMatching(/troutline board did not start.*EADDRINUSE.*retry \/troutline/s),
     'error',
   );
   await harness.releasePort();
@@ -272,14 +272,18 @@ test('/mirc reports a board bind failure, then starts, attaches and detaches on 
   expect(await state('desk')).toMatchObject({ status: 'detached', online: false });
 });
 
-test('/mirc uses port 8787 when only the obsolete port variable is set', async () => {
+test('/troutline uses port 8787 when only obsolete port variables are set', async () => {
   harness = await setup();
-  const { command } = extension(undefined, { PI_MIRC_PORT: undefined, PI_BOARD_PORT: '9000' });
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  const { command } = extension(undefined, {
+    PI_TROUTLINE_PORT: undefined,
+    PI_MIRC_PORT: '9000',
+    PI_BOARD_PORT: '9001',
+  });
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   const fetch = vi
     .fn()
     .mockResolvedValueOnce(
-      Response.json({ ok: true, mircStoreId: boardStoreId(harness.env.PI_MIRC_DIR) }),
+      Response.json({ ok: true, troutlineStoreId: boardStoreId(harness.env.PI_TROUTLINE_DIR) }),
     )
     .mockResolvedValueOnce(Response.json({ error: 'no test attachment' }, { status: 409 }));
   vi.stubGlobal('fetch', fetch);
@@ -313,12 +317,12 @@ test.each(['absolute XDG state home', 'relative XDG state home', 'unset XDG stat
           : undefined;
     const dir = path.join(
       xdg === harness.env.XDG_STATE_HOME ? xdg : path.join(harness.env.HOME, '.local', 'state'),
-      'mpirc',
+      'troutline',
     );
     const env = {
-      PI_MIRC_DIR: undefined,
+      PI_TROUTLINE_DIR: undefined,
       XDG_STATE_HOME: xdg,
-      PI_MIRC_PI: exe,
+      PI_TROUTLINE_PI: exe,
       TEST_RPC_GATE: gate,
       TEST_RPC_WIRE: path.join(harness.root, 'wire'),
       TEST_RPC_STARTS: starts,
@@ -331,7 +335,9 @@ test.each(['absolute XDG state home', 'relative XDG state home', 'unset XDG stat
     await second.command('');
     expect(await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8')).toBe(pid);
     expect(await state('other-project')).toMatchObject({ cwd: otherCwd });
-    expect(await harness.request('/api/health')).toMatchObject({ mircStoreId: boardStoreId(dir) });
+    expect(await harness.request('/api/health')).toMatchObject({
+      troutlineStoreId: boardStoreId(dir),
+    });
     await expect(fs.stat(path.join(harness.cwd, '.pi-irc-board'))).rejects.toMatchObject({
       code: 'ENOENT',
     });
@@ -353,17 +359,45 @@ test.each(['absolute XDG state home', 'relative XDG state home', 'unset XDG stat
     ]);
     await second.command('stop');
     expect(second.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining('Stopped the mPiRC board'),
+      expect.stringContaining('Stopped the troutline board'),
       'info',
     );
   },
 );
 
+test('legacy history is ignored by default and available unchanged through PI_TROUTLINE_DIR', async () => {
+  harness = await setup();
+  await harness.releasePort();
+  const legacy = path.join(harness.env.XDG_STATE_HOME, 'mpirc');
+  const log = path.join(legacy, 'channels', 'lobby.jsonl');
+  const row = { id: 'old-message', channel: 'lobby', text: 'previous board history' };
+  const jsonl = `${JSON.stringify(row)}\n`;
+  await fs.mkdir(path.dirname(log), { recursive: true });
+  await fs.writeFile(log, jsonl);
+  const fresh = extension(undefined, { PI_TROUTLINE_DIR: undefined, PI_MIRC_DIR: legacy });
+  await fresh.command('desk');
+  expect(await messages('lobby')).toEqual([]);
+  expect(await harness.request('/api/health')).toMatchObject({
+    troutlineStoreId: boardStoreId(path.join(harness.env.XDG_STATE_HOME, 'troutline')),
+  });
+  await expect(fs.stat(path.join(legacy, 'board.lock'))).rejects.toMatchObject({ code: 'ENOENT' });
+  await fresh.command('stop');
+
+  const retained = extension(undefined, { PI_TROUTLINE_DIR: legacy });
+  await retained.command('desk');
+  expect(await messages('lobby')).toEqual([row]);
+  expect(await harness.request('/api/health')).toMatchObject({
+    troutlineStoreId: boardStoreId(legacy),
+  });
+  await retained.command('stop');
+  expect(await fs.readFile(log, 'utf8')).toBe(jsonl);
+});
+
 test('wrong-store attach and stop are refused, and stop does not create a store', async () => {
   harness = await setup();
   await harness.startBoard();
   const wrong = path.join(harness.root, 'wrong-store');
-  const terminal = extension(undefined, { PI_MIRC_DIR: wrong });
+  const terminal = extension(undefined, { PI_TROUTLINE_DIR: wrong });
   await terminal.command('stop');
   await expect(fs.stat(wrong)).rejects.toMatchObject({ code: 'ENOENT' });
   await fs.mkdir(wrong);
@@ -372,7 +406,7 @@ test('wrong-store attach and stop are refused, and stop does not create a store'
   for (const cmd of ['desk', 'stop']) {
     await terminal.command(cmd);
     expect(terminal.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining('different mPiRC store'),
+      expect.stringContaining('different troutline store'),
       'error',
     );
   }
@@ -382,7 +416,11 @@ test('wrong-store attach and stop are refused, and stop does not create a store'
   ]);
 
   // The actual listener must check the identity even after a successful local health probe.
-  for (const body of [{ channel: 'desk' }, { channel: 'desk', mircStoreId: boardStoreId(wrong) }]) {
+  for (const body of [
+    { channel: 'desk' },
+    { channel: 'desk', troutlineStoreId: boardStoreId(wrong) },
+    { channel: 'desk', mircStoreId: boardStoreId(harness.env.PI_TROUTLINE_DIR) },
+  ]) {
     const res = await harness.fetchBoard(`${harness.url}/api/attach`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -390,7 +428,7 @@ test('wrong-store attach and stop are refused, and stop does not create a store'
     expect(res.status).toBe(409);
     expect(await res.json()).toEqual({
       ok: false,
-      error: 'Cannot attach to a different mPiRC store.',
+      error: 'Cannot attach to a different troutline store.',
     });
   }
   expect(await state('desk')).toBeUndefined();
@@ -399,15 +437,15 @@ test('wrong-store attach and stop are refused, and stop does not create a store'
 
 test('an absolute override is required before starting or attaching', async () => {
   harness = await setup();
-  const terminal = extension(undefined, { PI_MIRC_DIR: 'relative' });
+  const terminal = extension(undefined, { PI_TROUTLINE_DIR: 'relative' });
   await terminal.command('desk');
   expect(terminal.ui.notify).toHaveBeenLastCalledWith(
-    'PI_MIRC_DIR must be an absolute path.',
+    'PI_TROUTLINE_DIR must be an absolute path.',
     'error',
   );
-  const board = harness.launch(process.execPath, [boardScript], { PI_MIRC_DIR: 'relative' });
+  const board = harness.launch(process.execPath, [boardScript], { PI_TROUTLINE_DIR: 'relative' });
   expect(await board.closed).toBe(1);
-  expect(board.stderr()).toContain('PI_MIRC_DIR must be an absolute path.');
+  expect(board.stderr()).toContain('PI_TROUTLINE_DIR must be an absolute path.');
   await expect(fs.stat(path.join(harness.cwd, 'relative'))).rejects.toMatchObject({
     code: 'ENOENT',
   });
@@ -425,7 +463,9 @@ test.each(['missing', 'unsupported'])(
         ? /lock.*(?:\/usr\/bin\/lockf|util-linux)/is
         : /locking is not supported on UnverifiedOS/,
     );
-    await expect(fs.stat(path.join(harness.env.PI_MIRC_DIR, 'channels'))).rejects.toMatchObject({
+    await expect(
+      fs.stat(path.join(harness.env.PI_TROUTLINE_DIR, 'channels')),
+    ).rejects.toMatchObject({
       code: 'ENOENT',
     });
     await harness.startBoard();
@@ -436,24 +476,24 @@ test('a physical store is locked across ports and symlink aliases, without block
   harness = await setup();
   await harness.startBoard();
   const alias = path.join(harness.root, 'alias');
-  const first = (await harness.request('/api/health')) as { mircStoreId: string };
-  await fs.symlink(harness.env.PI_MIRC_DIR, alias);
+  const first = (await harness.request('/api/health')) as { troutlineStoreId: string };
+  await fs.symlink(harness.env.PI_TROUTLINE_DIR, alias);
   const other = await setup();
   try {
     await other.releasePort();
-    const refused = other.launch(process.execPath, [boardScript], { PI_MIRC_DIR: alias });
+    const refused = other.launch(process.execPath, [boardScript], { PI_TROUTLINE_DIR: alias });
     expect(await refused.closed).toBe(1);
-    expect(refused.stderr()).toContain('mPiRC store is already in use');
+    expect(refused.stderr()).toContain('troutline store is already in use');
     await other.startBoard();
     const another = await other.request('/api/health');
-    expect(another).toMatchObject({ mircStoreId: expect.any(String) });
-    expect(another).not.toMatchObject({ mircStoreId: first.mircStoreId });
-    const terminal = extension(undefined, { PI_MIRC_DIR: alias });
+    expect(another).toMatchObject({ troutlineStoreId: expect.any(String) });
+    expect(another).not.toMatchObject({ troutlineStoreId: first.troutlineStoreId });
+    const terminal = extension(undefined, { PI_TROUTLINE_DIR: alias });
     await terminal.command('desk');
     expect(await state('desk')).toMatchObject({ online: true });
     await terminal.command('stop');
     expect(terminal.ui.notify).toHaveBeenLastCalledWith(
-      expect.stringContaining('Stopped the mPiRC board'),
+      expect.stringContaining('Stopped the troutline board'),
       'info',
     );
     const lockPath = path.join(alias, 'board.lock');
@@ -468,10 +508,10 @@ test('SIGKILL does not release the store while an RPC child can still write its 
   harness = await setup();
   const gate = path.join(harness.root, 'ready');
   const crashGate = path.join(harness.root, 'end-writer');
-  const session = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.pi.jsonl');
+  const session = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.pi.jsonl');
   await fs.writeFile(gate, 'ready');
   const board = await harness.startBoard({
-    PI_MIRC_HOST_CLI: fixture,
+    PI_TROUTLINE_HOST_CLI: fixture,
     TEST_RPC_GATE: gate,
     TEST_RPC_WIRE: path.join(harness.root, 'wire'),
     TEST_RPC_CRASH_GATE: crashGate,
@@ -484,13 +524,13 @@ test('SIGKILL does not release the store while an RPC child can still write its 
     await waitFor(() => fs.readFile(session, 'utf8').catch(() => undefined), 'late session write');
     const refused = harness.launch(process.execPath, [boardScript]);
     expect(await refused.closed).toBe(1);
-    expect(refused.stderr()).toContain('mPiRC store is already in use');
+    expect(refused.stderr()).toContain('troutline store is already in use');
   } finally {
     await fs.writeFile(crashGate, '');
   }
   await waitFor(() => {
     try {
-      closeSync(acquireBoardLock(harness.env.PI_MIRC_DIR));
+      closeSync(acquireBoardLock(harness.env.PI_TROUTLINE_DIR));
       return true;
     } catch (err) {
       if (!(err instanceof Error) || !err.message.includes('already in use')) throw err;
@@ -528,11 +568,11 @@ async function expectNoBonjour() {
 
 test('Bonjour starts after both listeners bind and outlives an attachment, not the board', async () => {
   harness = await setup();
-  const getSettings = vi.fn(() => ({ mirc: { enableLocalHostname: true } }));
+  const getSettings = vi.fn(() => ({ troutline: { enableLocalHostname: true } }));
   const { command, ui, emit } = extension(getSettings);
   vi.stubEnv('TEST_LAN_IP', lan);
   vi.stubEnv('TEST_BONJOUR', 'running');
-  vi.stubEnv('PI_BOARD_PORT', 'obsolete'); // Only the configured PI_MIRC_PORT should affect startup.
+  vi.stubEnv('PI_BOARD_PORT', 'obsolete'); // Only the configured PI_TROUTLINE_PORT should affect startup.
 
   await command('desk'); // The harness still holds the loopback port, so only the LAN bind succeeds.
   expect(ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('EADDRINUSE'), 'error');
@@ -552,11 +592,11 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
         '-i',
         'testLan',
         '-P',
-        'mirc',
+        'troutline',
         '_http._tcp',
         'local',
         String(harness.port),
-        'mirc.local.',
+        'troutline.local.',
         lan,
       ],
       pid: expect.any(Number),
@@ -566,7 +606,7 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
   await command('detach');
   expect(await state('desk')).toMatchObject({ online: false });
   expect(alive(registrarPid)).toBe(true);
-  getSettings.mockReturnValue({ mirc: { enableLocalHostname: false } });
+  getSettings.mockReturnValue({ troutline: { enableLocalHostname: false } });
   getSettings.mockClear();
   await command('another');
   expect(await state('another')).toMatchObject({ online: true });
@@ -585,16 +625,17 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
 test.each([
   ['no settings API', undefined],
   ['no setting', () => ({})],
-  ['false', () => ({ mirc: { enableLocalHostname: false } })],
-  ['a non-boolean', () => ({ mirc: { enableLocalHostname: 'true' } })],
-  ['the previous setting name', () => ({ mirc: { advertiseLocal: true } })],
-] as const)('/mirc ignores an inherited Bonjour flag with %s', async (_label, getSettings) => {
+  ['false', () => ({ troutline: { enableLocalHostname: false } })],
+  ['a non-boolean', () => ({ troutline: { enableLocalHostname: 'true' } })],
+  ['the previous setting name', () => ({ troutline: { advertiseLocal: true } })],
+  ['the old settings key', () => ({ mirc: { enableLocalHostname: true } })],
+] as const)('/troutline ignores an inherited Bonjour flag with %s', async (_label, getSettings) => {
   harness = await setup();
   await harness.releasePort();
   const { command, ui, emit } = extension(getSettings);
   vi.stubEnv('TEST_LAN_IP', lan);
   vi.stubEnv('TEST_BONJOUR', 'missing');
-  vi.stubEnv('PI_MIRC_ADVERTISE_LOCAL', '1');
+  vi.stubEnv('PI_TROUTLINE_ADVERTISE_LOCAL', '1');
   await command('desk');
   expect(ui.notify).toHaveBeenLastCalledWith(
     `Attached to #desk → http://${lan}:${harness.port}`,
@@ -607,10 +648,14 @@ test.each([
 test.each([
   ['direct launch by default', { TEST_LAN_IP: lan, TEST_BONJOUR: 'missing' }],
   [
-    'unsupported platform',
-    { TEST_LAN_IP: lan, TEST_BONJOUR: 'unsupported', PI_MIRC_ADVERTISE_LOCAL: '1' },
+    'direct launch with the old Bonjour flag',
+    { TEST_LAN_IP: lan, TEST_BONJOUR: 'missing', PI_MIRC_ADVERTISE_LOCAL: '1' },
   ],
-  ['loopback only', { TEST_BONJOUR: 'missing', PI_MIRC_ADVERTISE_LOCAL: '1' }],
+  [
+    'unsupported platform',
+    { TEST_LAN_IP: lan, TEST_BONJOUR: 'unsupported', PI_TROUTLINE_ADVERTISE_LOCAL: '1' },
+  ],
+  ['loopback only', { TEST_BONJOUR: 'missing', PI_TROUTLINE_ADVERTISE_LOCAL: '1' }],
 ] as const)('Bonjour does not start on %s', async (_label, env) => {
   harness = await setup();
   await harness.startBoard(env);
@@ -622,7 +667,7 @@ test.each(['missing', 'exit'])(
   async (bonjour) => {
     harness = await setup();
     await harness.releasePort();
-    const { command, ui, emit } = extension(() => ({ mirc: { enableLocalHostname: true } }));
+    const { command, ui, emit } = extension(() => ({ troutline: { enableLocalHostname: true } }));
     vi.stubEnv('TEST_LAN_IP', lan);
     vi.stubEnv('TEST_BONJOUR', bonjour);
     await command('desk');
@@ -664,7 +709,7 @@ test('SIGTERM during the first bind releases the store without opening the secon
     board.child.kill('SIGTERM');
     const contender = harness.launch(process.execPath, [boardScript]);
     expect(await contender.closed).toBe(1);
-    expect(contender.stderr()).toContain('mPiRC store is already in use');
+    expect(contender.stderr()).toContain('troutline store is already in use');
     await fs.writeFile(gate, '');
     await board.closed;
     expect(board.child.signalCode).toBe('SIGTERM');
@@ -682,7 +727,7 @@ test.each(['SIGINT', 'SIGHUP'] as const)('the board reaps Bonjour on %s', async 
   const board = await harness.startBoard({
     TEST_LAN_IP: lan,
     TEST_BONJOUR: 'running',
-    PI_MIRC_ADVERTISE_LOCAL: '1',
+    PI_TROUTLINE_ADVERTISE_LOCAL: '1',
   });
   const { pid } = (await registrations())[0]!;
   board.child.kill(signal);
@@ -706,20 +751,27 @@ test('host stop refuses browser and LAN requests without disconnecting Pi', asyn
     await harness.fetchBoard(`${harness.url}/api/health`, { headers: { Origin: harness.url } })
   ).json();
   for (const health of [lanHealth, originHealth]) {
-    expect(health).not.toHaveProperty('mircHostStop');
-    expect(health).not.toHaveProperty('mircStoreId');
+    expect(health).not.toHaveProperty('troutlineHostStop');
+    expect(health).not.toHaveProperty('troutlineStoreId');
   }
-  const { mircHostStop } = (await harness.request('/api/health')) as { mircHostStop: string };
-  expect(mircHostStop).toMatch(/^mirc-stop-v1:/);
-  const header = { 'X-Mirc-Host-Stop': mircHostStop };
+  const health = (await harness.request('/api/health')) as { troutlineHostStop: string };
+  expect(health).not.toHaveProperty('mircHostStop');
+  expect(health).not.toHaveProperty('mircStoreId');
+  const { troutlineHostStop } = health;
+  expect(troutlineHostStop).toMatch(/^troutline-stop-v1:/);
+  const header = { 'X-Troutline-Host-Stop': troutlineHostStop };
   const terminal = extension();
   await terminal.command('desk');
   const localStop = `${harness.url}/api/host/stop`;
   const post = { method: 'POST', signal: AbortSignal.timeout(3000) };
   const responses = await Promise.all([
     harness.fetchBoard(localStop, post),
+    harness.fetchBoard(localStop, { ...post, headers: { 'X-Mirc-Host-Stop': troutlineHostStop } }),
     harness.fetchBoard(localStop, { ...post, headers: { ...header, Origin: harness.url } }),
-    harness.fetchBoard(localStop, { ...post, headers: { 'X-Mirc-Host-Stop': 'old-instance' } }),
+    harness.fetchBoard(localStop, {
+      ...post,
+      headers: { 'X-Troutline-Host-Stop': 'old-instance' },
+    }),
     lanFetch(`${lanOrigin}/api/host/stop`, {
       ...post,
       headers: { ...header, Host: `127.0.0.1:${harness.port}`, 'X-Forwarded-For': '127.0.0.1' },
@@ -736,7 +788,7 @@ test('host stop refuses browser and LAN requests without disconnecting Pi', asyn
     headers: {
       Origin: 'http://other.invalid',
       'Access-Control-Request-Method': 'POST',
-      'Access-Control-Request-Headers': 'x-mirc-host-stop',
+      'Access-Control-Request-Headers': 'x-troutline-host-stop',
     },
   });
   expect(preflight.status).toBe(404);
@@ -748,7 +800,7 @@ test('host stop refuses browser and LAN requests without disconnecting Pi', asyn
   await terminal.command('detach');
 });
 
-test('/mirc stop reaps a busy worker and Bonjour, ends streams and allows restart with history', async () => {
+test('/troutline stop reaps a busy worker and Bonjour, ends streams and allows restart with history', async () => {
   harness = await setup();
   const exe = path.join(harness.root, 'worker');
   const wire = path.join(harness.root, 'wire');
@@ -761,8 +813,8 @@ test('/mirc stop reaps a busy worker and Bonjour, ends streams and allows restar
   const board = await harness.startBoard({
     TEST_LAN_IP: lan,
     TEST_BONJOUR: 'running',
-    PI_MIRC_ADVERTISE_LOCAL: '1',
-    PI_MIRC_PI: exe,
+    PI_TROUTLINE_ADVERTISE_LOCAL: '1',
+    PI_TROUTLINE_PI: exe,
     TEST_RPC_WIRE: wire,
     TEST_RPC_GATE: gate,
     TEST_STUBBORN_PID: pidFile,
@@ -786,12 +838,12 @@ test('/mirc stop reaps a busy worker and Bonjour, ends streams and allows restar
   const unattached = extension();
   await unattached.command('stop');
   expect(unattached.ui.notify).toHaveBeenLastCalledWith(
-    expect.stringContaining('Stopped the mPiRC board'),
+    expect.stringContaining('Stopped the troutline board'),
     'info',
   );
   expect(alive(workerPid)).toBe(false);
   expect(alive(registrarPid)).toBe(false);
-  closeSync(acquireBoardLock(harness.env.PI_MIRC_DIR));
+  closeSync(acquireBoardLock(harness.env.PI_TROUTLINE_DIR));
   expect(await frames).toContain(': connected');
   await waitFor(
     () => attached.ui.notify.mock.calls.some(([message]) => message.includes('disconnected')),
@@ -801,7 +853,7 @@ test('/mirc stop reaps a busy worker and Bonjour, ends streams and allows restar
   expect(await board.closed).toBe(0);
   await unattached.command('stop');
   expect(unattached.ui.notify).toHaveBeenLastCalledWith(
-    expect.stringContaining('No mPiRC board is running'),
+    expect.stringContaining('No troutline board is running'),
     'info',
   );
 
@@ -815,7 +867,7 @@ test('/mirc stop reaps a busy worker and Bonjour, ends streams and allows restar
   await attached.command('detach');
 });
 
-test('/mirc cannot replace the lobby or a running RPC worker', async () => {
+test('/troutline cannot replace the lobby or a running RPC worker', async () => {
   harness = await setup();
   const exe = path.join(harness.root, 'worker');
   const wire = path.join(harness.root, 'wire');
@@ -824,7 +876,7 @@ test('/mirc cannot replace the lobby or a running RPC worker', async () => {
     mode: 0o755,
   });
   await fs.writeFile(gate, 'ready');
-  await harness.startBoard({ PI_MIRC_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
+  await harness.startBoard({ PI_TROUTLINE_PI: exe, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
   const { command, ui } = extension();
   await send('lobby', '/open work initial worker prompt');
   try {
@@ -919,7 +971,7 @@ test('a second terminal cannot take a live channel and can reuse it after owner 
     expect.soft(other.abort).not.toHaveBeenCalled();
     await owner.command('detach');
     await other.command('desk');
-    expect(other.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    expect(other.ui.setStatus).toHaveBeenLastCalledWith('troutline', 'IRC #desk');
     await send('desk', 'for the new owner');
     await send('desk', '/stop');
     await waitFor(() => other.abort.mock.calls.length, 'new owner receives abort');
@@ -947,7 +999,7 @@ test('a killed terminal cannot bridge or detach its replacement while its close 
   });
   try {
     await old.command('Desk');
-    expect(old.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    expect(old.ui.setStatus).toHaveBeenLastCalledWith('troutline', 'IRC #desk');
     await send('lobby', '/kill desk');
     await replacement.command('Desk');
     expect(await state('desk')).toMatchObject({ status: 'idle', online: true });
@@ -1010,7 +1062,7 @@ test('only the selected stream can deliver, and buffered frames cannot follow a 
     await waitFor(() => terminal.abort.mock.calls.length, 'new attachment receives abort');
     expect(terminal.sendUserMessage.mock.calls).toEqual([['for the new attachment', undefined]]);
     expect(terminal.abort).toHaveBeenCalledTimes(1);
-    expect(terminal.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    expect(terminal.ui.setStatus).toHaveBeenLastCalledWith('troutline', 'IRC #desk');
     expect(terminal.ui.notify).not.toHaveBeenCalledWith(
       expect.stringContaining('Closed #desk'),
       'info',
@@ -1038,15 +1090,15 @@ test('a killed terminal drops buffered prompt and abort frames after a different
       /buffered for the killed terminal[\s\S]*"action":"abort"[\s\S]*"action":"close"/,
     );
     await replacement.command('Desk');
-    expect(replacement.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
-    expect(old.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    expect(replacement.ui.setStatus).toHaveBeenLastCalledWith('troutline', 'IRC #desk');
+    expect(old.ui.setStatus).toHaveBeenLastCalledWith('troutline', 'IRC #desk');
 
     oldStream.release();
     await waitFor(
       () => old.ui.notify.mock.calls.some(([text]) => text.includes('Closed #desk')),
       'the killed terminal processes close',
     );
-    expect(old.ui.setStatus).toHaveBeenLastCalledWith('mirc', undefined);
+    expect(old.ui.setStatus).toHaveBeenLastCalledWith('troutline', undefined);
     expect(old.ui.notify).not.toHaveBeenCalledWith(
       expect.stringContaining('could not verify'),
       'warning',
@@ -1096,7 +1148,7 @@ test.each(['selected', 'unverified'])(
       const res = await waitFor(() => confirmation, 'board confirms the old stream');
       expect(res.status).toBe(200);
       await terminal.command('Desk');
-      expect(terminal.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+      expect(terminal.ui.setStatus).toHaveBeenLastCalledWith('troutline', 'IRC #desk');
       release();
 
       await send('desk', 'for the new local attachment');
@@ -1455,7 +1507,7 @@ test('losing the selected stream frees the channel for the next terminal', async
   const next = extension();
   try {
     await next.command('Desk');
-    expect(next.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    expect(next.ui.setStatus).toHaveBeenLastCalledWith('troutline', 'IRC #desk');
     expect(await state('desk')).toMatchObject({ status: 'idle', online: true });
   } finally {
     await next.command('detach');
@@ -1472,7 +1524,7 @@ test('/kill clears the old attachment without detaching or prompting through its
     await old.command('Desk');
     await send('desk', '/stop');
     await waitFor(() => old.abort.mock.calls.length, 'abort delivered');
-    expect(old.ui.setStatus).toHaveBeenLastCalledWith('mirc', 'IRC #desk');
+    expect(old.ui.setStatus).toHaveBeenLastCalledWith('troutline', 'IRC #desk');
     await send('desk', 'for the old session');
     await waitFor(() => old.sendUserMessage.mock.calls.length, 'original prompt delivered');
     await send('lobby', '/kill desk');
@@ -1483,7 +1535,7 @@ test('/kill clears the old attachment without detaching or prompting through its
       'closure delivered',
       1500,
     );
-    expect(old.ui.setStatus).toHaveBeenLastCalledWith('mirc', undefined);
+    expect(old.ui.setStatus).toHaveBeenLastCalledWith('troutline', undefined);
     await old.emit('session_shutdown');
     await send('desk', 'for the replacement');
     await waitFor(
@@ -1504,9 +1556,9 @@ test('/kill clears the old attachment without detaching or prompting through its
 
 test('loaded attached sessions are detached until Pi attaches again', async () => {
   harness = await setup();
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({
       channels: {
         desk: { name: 'desk', type: 'attached', status: 'thinking...', busy: true, turnStart: 123 },
@@ -1539,11 +1591,12 @@ test('loaded attached sessions are detached until Pi attaches again', async () =
   }
 });
 
-test('a healthy foreign listener cannot receive test or /mirc mutations', async () => {
+test('a healthy foreign listener cannot receive test or /troutline mutations', async () => {
   harness = await setup();
   await harness.releasePort();
   const mutations: string[] = [];
   let advertiseIdentity = false;
+  let oldProtocol = true;
   const foreign = http.createServer((req, res) => {
     if (req.method !== 'GET' || req.url !== '/api/health')
       mutations.push(`${req.method} ${req.url}`);
@@ -1553,10 +1606,16 @@ test('a healthy foreign listener cannot receive test or /mirc mutations', async 
     res.end(
       JSON.stringify({
         ok: true,
-        mircHostStop: 'mirc-stop-v1:00000000-0000-0000-0000-000000000000',
+        ...(oldProtocol
+          ? {
+              mircHostStop: 'mirc-stop-v1:00000000-0000-0000-0000-000000000000',
+              mircStoreId: boardStoreId(harness.env.PI_TROUTLINE_DIR),
+            }
+          : { troutlineHostStop: 'troutline-stop-v1:00000000-0000-0000-0000-000000000000' }),
       }),
     );
   });
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   foreign.listen(harness.port, '127.0.0.1');
   await once(foreign, 'listening');
   try {
@@ -1564,15 +1623,26 @@ test('a healthy foreign listener cannot receive test or /mirc mutations', async 
     const { command, ui } = extension();
     await command('Desk');
     expect(ui.notify).toHaveBeenLastCalledWith(
-      expect.stringMatching(/EADDRINUSE.*retry \/mirc/s),
+      expect.stringMatching(/EADDRINUSE.*retry \/troutline/s),
       'error',
     );
-    // Even a matching test header does not identify the store or permit a new connection.
     advertiseIdentity = true;
+    await command('Desk');
+    expect(ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('did not identify its troutline store'),
+      'error',
+    );
+    await command('stop');
+    expect(ui.notify).toHaveBeenLastCalledWith(
+      expect.stringContaining('does not support /troutline stop'),
+      'warning',
+    );
+    // Even the current stop capability does not establish store identity.
+    oldProtocol = false;
     for (const cmd of ['Desk', 'stop']) {
       await command(cmd);
       expect(ui.notify).toHaveBeenLastCalledWith(
-        expect.stringContaining('did not identify its mPiRC store'),
+        expect.stringContaining('did not identify its troutline store'),
         'error',
       );
     }
@@ -1603,7 +1673,7 @@ async function workerStarts(file: string) {
 }
 
 test.each([
-  ['override ENOENT', 'could not spawn worker (ENOENT)', 'Check that PI_MIRC_PI'],
+  ['override ENOENT', 'could not spawn worker (ENOENT)', 'Check that PI_TROUTLINE_PI'],
   ['PATH ENOENT', 'could not spawn worker (ENOENT)', 'Check that pi is executable'],
   ['missing host entry', 'worker exited before RPC ready (exit 1)', 'Check the host Pi entry'],
   ['early exit', 'worker exited before RPC ready (exit 127)', undefined],
@@ -1630,10 +1700,10 @@ test.each([
   }
   const launch =
     failure === 'missing host entry'
-      ? { PI_MIRC_HOST_CLI: entry }
+      ? { PI_TROUTLINE_HOST_CLI: entry }
       : failure === 'PATH ENOENT'
         ? { PATH: harness.root }
-        : { PI_MIRC_PI: exe, PI_MIRC_HOST_CLI: entry };
+        : { PI_TROUTLINE_PI: exe, PI_TROUTLINE_HOST_CLI: entry };
   await harness.startBoard({ ...launch, TEST_RPC_WIRE: wire, TEST_RPC_GATE: gate });
   expect(await send('lobby', '/open work fixture-unsent-5ca6')).toMatchObject({ switchTo: 'work' });
   await waitFor(async () => (await state('work'))?.status === 'startup failed', 'startup failure');
@@ -1654,11 +1724,11 @@ test.each([
   else expect(text).not.toContain('Check the');
   if (failure === 'PATH ENOENT') {
     expect(text).toContain('PATH fallback: executable "pi"');
-    expect(text).not.toContain('PI_MIRC_PI');
+    expect(text).not.toContain('PI_TROUTLINE_PI');
   } else if (failure === 'missing host entry') {
     expect(text).toContain(`host Node + entry: executable ${JSON.stringify(process.execPath)}`);
     expect(text).toContain(`host entry ${JSON.stringify(entry)}`);
-    expect(text).not.toMatch(/PI_MIRC_PI|PATH/);
+    expect(text).not.toMatch(/PI_TROUTLINE_PI|PATH/);
   } else {
     expect(text).toContain(`override: executable ${JSON.stringify(exe)}`);
     expect(text).not.toMatch(/host entry|PATH/);
@@ -1682,7 +1752,7 @@ test('startup retries do not resend old prompts and flush only the ready attempt
   const gate = path.join(harness.root, 'gate');
   const startupStderr = 'fixture-stderr-on-ready-b4bf';
   await harness.startBoard({
-    PI_MIRC_HOST_CLI: fixture,
+    PI_TROUTLINE_HOST_CLI: fixture,
     TEST_RPC_WIRE: wire,
     TEST_RPC_GATE: gate,
     TEST_RPC_STARTUP_STDERR: startupStderr,
@@ -1695,7 +1765,8 @@ test('startup retries do not resend old prompts and flush only the ready attempt
       .filter(Boolean)
       .map((line) => JSON.parse(line))
       .filter(
-        ({ type, id }) => type !== 'get_commands' && (type !== 'get_state' || id === 'mirc-ready'),
+        ({ type, id }) =>
+          type !== 'get_commands' && (type !== 'get_state' || id === 'troutline-ready'),
       );
   const reject = async (attempt: number) => {
     await fs.writeFile(`${gate}.next`, 'reject');
@@ -1770,9 +1841,9 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
   const wire = path.join(harness.root, 'wire');
   const gate = path.join(harness.root, 'gate');
   const starts = path.join(harness.root, 'starts');
-  const silentSession = path.join(harness.env.PI_MIRC_DIR, 'channels', 'silent.pi.jsonl');
+  const silentSession = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'silent.pi.jsonl');
   await harness.startBoard({
-    PI_MIRC_HOST_CLI: fixture,
+    PI_TROUTLINE_HOST_CLI: fixture,
     TEST_RPC_WIRE: wire,
     TEST_RPC_GATE: gate,
     TEST_RPC_SILENT_SESSION: silentSession,
@@ -1808,7 +1879,7 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
       expect(text).toContain(`timed out after 30 seconds: ${output}`);
       expect(text).toContain(`Use /open ${name} without a prompt to check startup.`);
       expect(text).not.toMatch(
-        /PI_MIRC_PI|PATH|fixture-session-contents|not-the-request|wrong-command/,
+        /PI_TROUTLINE_PI|PATH|fixture-session-contents|not-the-request|wrong-command/,
       );
       if (name === 'silent') {
         expect(text).toContain('session file existed at launch');
@@ -1845,13 +1916,13 @@ test('a broken normal-prompt pipe retires its live worker without replaying prom
   const gate = path.join(harness.root, 'gate');
   const wire = path.join(harness.root, 'wire');
   const pidFile = path.join(harness.root, 'broken-pipe.pid');
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({ channels: { work: { name: 'work', type: 'rpc', cwd: harness.cwd } } }),
   );
   await harness.startBoard({
-    PI_MIRC_HOST_CLI: fixture,
+    PI_TROUTLINE_HOST_CLI: fixture,
     TEST_RPC_GATE: gate,
     TEST_RPC_WIRE: wire,
     TEST_RPC_BROKEN_PIPE_PID: pidFile,
@@ -1898,7 +1969,7 @@ test('a broken normal-prompt pipe retires its live worker without replaying prom
       .split('\n')
       .map((line) => JSON.parse(line));
     expect(
-      commands.filter(({ type, id }) => type === 'get_state' && id === 'mirc-ready'),
+      commands.filter(({ type, id }) => type === 'get_state' && id === 'troutline-ready'),
     ).toHaveLength(1);
     expect(commands.filter(({ type }) => type === 'prompt').map(({ message }) => message)).toEqual([
       fresh,
@@ -1922,7 +1993,7 @@ test('/kill reaps a starting worker and its timers do not affect a ready replace
     mode: 0o755,
   });
   await harness.startBoard({
-    PI_MIRC_PI: exe,
+    PI_TROUTLINE_PI: exe,
     TEST_STUBBORN_PID: pidFile,
     TEST_RPC_STARTUP_TIMERS: '1',
     TEST_RPC_WIRE: path.join(harness.root, 'wire'),
@@ -1968,7 +2039,7 @@ test('a retired worker keeps its channel until close, even after exit and /kill'
   });
   await fs.writeFile(gate, 'reject');
   await harness.startBoard({
-    PI_MIRC_PI: exe,
+    PI_TROUTLINE_PI: exe,
     TEST_RPC_GATE: gate,
     TEST_RPC_HOLD_STDOUT: closeGate,
     TEST_RPC_STARTS: starts,
@@ -2018,7 +2089,9 @@ test('a retired worker keeps its channel until close, even after exit and /kill'
 
 function startupAndActions(records: { type: string; id?: string }[], ...omit: string[]) {
   return records
-    .filter(({ type, id }) => !omit.includes(type) && (type !== 'get_state' || id === 'mirc-ready'))
+    .filter(
+      ({ type, id }) => !omit.includes(type) && (type !== 'get_state' || id === 'troutline-ready'),
+    )
     .map(({ type }) => type);
 }
 
@@ -2033,7 +2106,7 @@ async function startControlWorker(version?: string, probes?: string[], usePath =
   await fs.writeFile(gate, 'ready');
   await Promise.all([fs.writeFile(wire, ''), fs.writeFile(starts, '')]);
   const options = {
-    PI_MIRC_PI: usePath ? undefined : exe,
+    PI_TROUTLINE_PI: usePath ? undefined : exe,
     PATH: usePath ? '..:/usr/bin:/bin' : harness.env.PATH,
     TEST_RPC_GATE: gate,
     TEST_RPC_WIRE: wire,
@@ -2090,9 +2163,9 @@ async function submitFresh(view: string | null, generation?: string | null) {
 
 test('named slap aborts only the resolved busy worker without logging or forwarding the command', async () => {
   harness = await setup();
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({ channels: { 'pi-work': { name: 'pi-work', type: 'rpc', cwd: harness.cwd } } }),
   );
   const worker = await startControlWorker();
@@ -2171,7 +2244,7 @@ test('named slap aborts only the resolved busy worker without logging or forward
   expect(await state('work')).toMatchObject({ status: 'idle', controlView: work.controlView });
   const commands = await worker.commands();
   expect(commands.filter(({ type }) => type === 'abort')).toEqual([
-    { type: 'abort', id: expect.stringMatching(/^mirc-control-/) },
+    { type: 'abort', id: expect.stringMatching(/^troutline-control-/) },
   ]);
   expect(commands.filter(({ type }) => type === 'prompt').map(({ message }) => message)).toEqual([
     'hold run',
@@ -2351,7 +2424,12 @@ test('native switch applies activity following the verification reply in the sam
   await worker.start('work');
   await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
   const old = (await state('work'))!;
-  const record = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.sessions', 'active.json');
+  const record = path.join(
+    harness.env.PI_TROUTLINE_DIR,
+    'channels',
+    'work.sessions',
+    'active.json',
+  );
   await worker.configureCommands({
     holdNew: true,
     switchEvents: [switchMessage],
@@ -2462,7 +2540,12 @@ test.each([
     await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
     const first = await submitFresh((await state('work'))!.controlView);
     expect(first.ok).toBe(true);
-    const record = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.sessions', 'active.json');
+    const record = path.join(
+      harness.env.PI_TROUTLINE_DIR,
+      'channels',
+      'work.sessions',
+      'active.json',
+    );
     const committed = await fs.readFile(record, 'utf8');
     const beforeFault = (await worker.commands()).length;
     if (fault === 'rename failure') await fs.writeFile(path.join(harness.root, 'fail-rename'), '');
@@ -2521,7 +2604,7 @@ test.each([
 ])('native selection fails closed: %s', async (fault) => {
   harness = await setup();
   const worker = await startControlWorker(fault === 'legacy version' ? '1.8.0' : '1.9.0');
-  const dir = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.sessions');
+  const dir = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.sessions');
   if (fault === 'directory symlink') await fs.symlink(harness.cwd, dir);
   else await fs.mkdir(dir);
   if (fault === 'record') await fs.writeFile(path.join(dir, 'active.json'), '{');
@@ -2739,8 +2822,8 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
         'Look:01',
         'Look:0',
         'a'.repeat(65),
-        'miRC',
-        'mirc:2',
+        'Troutline',
+        'troutline:2',
         'new:1',
         'RELOAD:3',
         'settings:1',
@@ -2837,7 +2920,7 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
     expect(JSON.stringify(await harness.request('/api/channels'))).not.toMatch(hiddenMetadata);
     expect(await control('work', 'status')).toMatchObject({ ok: true });
     expect((await worker.commands()).filter((c) => c.type === 'get_commands')).toEqual([
-      { id: expect.stringMatching(/^mirc-control-/), type: 'get_commands' },
+      { id: expect.stringMatching(/^troutline-control-/), type: 'get_commands' },
     ]);
   } finally {
     await reader.cancel();
@@ -2903,7 +2986,7 @@ test.each(['temporary-failure', 'timeout'])(
       );
       expect(discovery).toEqual({
         type: 'get_commands',
-        id: expect.stringMatching(/^mirc-control-/),
+        id: expect.stringMatching(/^troutline-control-/),
       });
       expect(alive(first.pid)).toBe(true);
       expect((await worker.trace()).filter(({ type }) => type === 'probe-finish')).toEqual([]);
@@ -2961,7 +3044,7 @@ test.each(['temporary-failure', 'timeout'])(
       expect(await worker.workerStarts()).toEqual([
         expect.objectContaining({
           cwd: first.cwd,
-          session: path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.pi.jsonl'),
+          session: path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.pi.jsonl'),
         }),
       ]);
       const log = JSON.stringify(await messages('work'));
@@ -3257,6 +3340,8 @@ test('slash send invokes only the exact worker name, preserves args and never qu
       '/Inspect-extra',
       '/mIRC stop',
       '/mirc:2',
+      '/troutline stop',
+      '/troutline:2',
       '/ReLoAd',
       '/skill:test',
     ]) {
@@ -3301,13 +3386,13 @@ test('slash send invokes only the exact worker name, preserves args and never qu
     expect(wire.filter(({ type }) => type === 'abort')).toHaveLength(1);
     expect(wire.filter(({ type }) => type === 'prompt')).toEqual([
       {
-        id: expect.stringMatching(/^mirc-send-/),
+        id: expect.stringMatching(/^troutline-send-/),
         type: 'prompt',
         message: 'hold run',
         streamingBehavior: 'steer',
       },
       ...['/Inspect  one\t  two  ', '/Refused', '/Unexpected'].map((message) => ({
-        id: expect.stringMatching(/^mirc-control-/),
+        id: expect.stringMatching(/^troutline-control-/),
         type: 'prompt',
         message,
       })),
@@ -3396,7 +3481,7 @@ test('prompt and skill slash use native prompt dispositions and an exact readabl
         '/Queued',
         '/skill:Example   original  ',
       ].map((message) => ({
-        id: expect.stringMatching(/^mirc-control-/),
+        id: expect.stringMatching(/^troutline-control-/),
         type: 'prompt',
         message,
       })),
@@ -3446,7 +3531,7 @@ test('prompt forms reject known runs, maintenance and pending work without grant
     await worker.configureCommands({ commands, busyOnPrompt: true });
     expect(await send('work', '/Draft raced', view)).toEqual({ ok: false, error: 'failed' });
     expect((await worker.commands()).filter(({ message }) => message?.startsWith('/'))).toEqual([
-      { id: expect.stringMatching(/^mirc-control-/), type: 'prompt', message: '/Draft raced' },
+      { id: expect.stringMatching(/^troutline-control-/), type: 'prompt', message: '/Draft raced' },
     ]);
   } finally {
     await send('work', '/kill');
@@ -3465,7 +3550,7 @@ test('a template removed during the idle check is never sent as literal input', 
     await waitFor(
       async () =>
         (await worker.commands()).some(
-          ({ type, id }) => type === 'get_state' && id !== 'mirc-ready',
+          ({ type, id }) => type === 'get_state' && id !== 'troutline-ready',
         ),
       'template waiting on idle check',
     );
@@ -3594,7 +3679,7 @@ test('attached terminals receive board stop and plain prompts, but not worker sl
     expect(await send('desk', '/thinking high', view)).toEqual({ ok: true, level: 'off' });
     expect(terminal.setThinkingLevel).toHaveBeenCalledExactlyOnceWith('high');
     expect(terminal.sendUserMessage).not.toHaveBeenCalled();
-    expect(await send('desk', '/mirc stop', (await state('work'))!.controlView)).toEqual({
+    expect(await send('desk', '/troutline stop', (await state('work'))!.controlView)).toEqual({
       ok: false,
       error: 'slash-unavailable',
     });
@@ -3735,9 +3820,9 @@ test('worker compact and name aliases use typed RPC even without settings suppor
       {
         type: 'set_session_name',
         name: 'Private new name',
-        id: expect.stringMatching(/^mirc-control-/),
+        id: expect.stringMatching(/^troutline-control-/),
       },
-      { type: 'compact', id: expect.stringMatching(/^mirc-control-/) },
+      { type: 'compact', id: expect.stringMatching(/^troutline-control-/) },
     ]);
     expect(JSON.stringify(await messages('work'))).not.toMatch(
       /\/name|\/compact|Private new name|private prior name|private compaction/,
@@ -3825,14 +3910,19 @@ test('worker controls route prompt modes, project counts, and never echo raw mod
       ['explicit steer', 'steer'],
       ['explicit follow-up', 'followUp'],
     ]);
-    expect(wire).toContainEqual({ type: 'compact', id: expect.stringMatching(/^mirc-control-/) });
+    expect(wire).toContainEqual({
+      type: 'compact',
+      id: expect.stringMatching(/^troutline-control-/),
+    });
     expect(wire).toContainEqual({
       type: 'set_session_name',
       name: 'New name',
-      id: expect.stringMatching(/^mirc-control-/),
+      id: expect.stringMatching(/^troutline-control-/),
     });
-    expect(wire.map(({ id }) => id).filter((id) => id?.startsWith('mirc-control-'))).toHaveLength(
-      new Set(wire.map(({ id }) => id).filter((id) => id?.startsWith('mirc-control-'))).size,
+    expect(
+      wire.map(({ id }) => id).filter((id) => id?.startsWith('troutline-control-')),
+    ).toHaveLength(
+      new Set(wire.map(({ id }) => id).filter((id) => id?.startsWith('troutline-control-'))).size,
     );
   } finally {
     await send('work', '/kill');
@@ -4069,7 +4159,7 @@ test('attach controls require capability and accept replies only from the select
         frames += new TextDecoder().decode(part.value);
       }
       const { id } = JSON.parse(frames.match(/event: session-control\ndata: (.*)\n/)![1]!);
-      expect(id).toMatch(/^mirc-control-/);
+      expect(id).toMatch(/^troutline-control-/);
       return id;
     }
     const request = control('desk', 'status');
@@ -4153,6 +4243,7 @@ async function loadBrowser(
   fetch: (route: string, init?: RequestInit) => Promise<Response>,
   initialChannel: string | null = null,
   initialTheme: string | null = null,
+  initialStorage: Record<string, string> = {},
 ) {
   const html = await (await harness.fetchBoard(`${harness.url}/`)).text();
   const script = html.match(/<script>([\s\S]*?)<\/script>/)![1]!;
@@ -4200,8 +4291,9 @@ async function loadBrowser(
     cloneNode: () => Object.assign(new Element(), { className: 'startup-splash' }),
   };
   const storage = new Map<string, string | null>([
-    ['pi_irc_channel', initialChannel],
-    ['pi_irc_theme', initialTheme],
+    ...Object.entries(initialStorage),
+    ['pi_troutline_channel', initialChannel],
+    ['pi_troutline_theme', initialTheme],
   ]);
   const listeners = new Map<string, (event: { data: string }) => void>();
   const document = Object.assign(new EventTarget(), {
@@ -4262,12 +4354,12 @@ test('browser brackets chat and system timestamps only when present', async () =
 test('typed /help submits on the first Enter and posts multiline help without starting Pi', async () => {
   harness = await setup();
   const starts = path.join(harness.root, 'starts');
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({ channels: { work: { name: 'work', type: 'rpc', cwd: harness.cwd } } }),
   );
-  await harness.startBoard({ PI_MIRC_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
+  await harness.startBoard({ PI_TROUTLINE_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
 
   const requests: unknown[] = [];
   const browser = await loadBrowser(async (route, init) => {
@@ -4346,9 +4438,9 @@ test.each([
   { topic: 'Welcome to <lobby> & friends', shown: true },
 ])('shows only custom persisted lobby topics ($shown)', async ({ topic, shown }) => {
   harness = await setup();
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({ channels: { lobby: { name: 'lobby', type: 'lobby', topic } } }),
   );
   await harness.startBoard();
@@ -4366,9 +4458,9 @@ test.each([
 test('typed /session toggles the selected session panel without starting Pi', async () => {
   harness = await setup();
   const starts = path.join(harness.root, 'starts');
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({
       channels: {
         work: { name: 'work', type: 'rpc', cwd: harness.cwd },
@@ -4376,7 +4468,7 @@ test('typed /session toggles the selected session panel without starting Pi', as
       },
     }),
   );
-  await harness.startBoard({ PI_MIRC_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
+  await harness.startBoard({ PI_TROUTLINE_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
   const { node, run } = await loadBrowser(async (route, init) => {
     const body = init?.body ? JSON.parse(init.body as string) : undefined;
     return Response.json(await harness.request(route, body));
@@ -4429,7 +4521,7 @@ test('the browser /open command queues its prompt and keeps a literal cwd across
   const wire = path.join(harness.root, 'wire');
   await fs.mkdir(cwd);
   const launch = {
-    PI_MIRC_HOST_CLI: fixture,
+    PI_TROUTLINE_HOST_CLI: fixture,
     TEST_RPC_GATE: gate,
     TEST_RPC_WIRE: wire,
     TEST_RPC_STARTS: starts,
@@ -4466,7 +4558,7 @@ test('the browser /open command queues its prompt and keeps a literal cwd across
       async () => (await fs.readFile(wire, 'utf8').catch(() => '')).trim(),
       'child receives get_state',
     );
-    expect(JSON.parse(preReady)).toMatchObject({ type: 'get_state', id: 'mirc-ready' });
+    expect(JSON.parse(preReady)).toMatchObject({ type: 'get_state', id: 'troutline-ready' });
     const first = (await workerStarts(starts))[0]!;
     expect(first.cwd).toBe(await fs.realpath(cwd));
     expect(await state('work-trees')).toMatchObject({ status: 'starting...', online: false });
@@ -4540,12 +4632,12 @@ test('/open --cwd rejects invalid paths, conflicts, and transport before saving 
   harness = await setup();
   const file = path.join(harness.root, 'file');
   const missing = path.join(harness.root, '<missing>');
-  const metaFile = path.join(harness.env.PI_MIRC_DIR, 'meta.json');
+  const metaFile = path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json');
   const starts = path.join(harness.root, 'starts');
-  const saved = path.join(harness.env.PI_MIRC_DIR, 'channels', 'saved.pi.jsonl');
+  const saved = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'saved.pi.jsonl');
   const gate = path.join(harness.root, 'gate');
   await harness.startBoard({
-    PI_MIRC_HOST_CLI: fixture,
+    PI_TROUTLINE_HOST_CLI: fixture,
     TEST_RPC_STARTS: starts,
     TEST_RPC_GATE: gate,
     TEST_RPC_WIRE: path.join(harness.root, 'wire'),
@@ -5772,9 +5864,9 @@ test('browser sends the drafted slap destination fences and displays only accept
 
 test('browser theme suggestions stage a skin and only apply it on submit, including without a worker', async () => {
   harness = await setup();
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({ channels: { work: { name: 'work', type: 'rpc', cwd: harness.cwd } } }),
   );
   await harness.startBoard();
@@ -5844,7 +5936,7 @@ test('browser theme suggestions stage a skin and only apply it on submit, includ
   expect(press('Enter', { repeat: true })).toBe(true);
   expect(sends).toHaveLength(1);
   await enter();
-  expect(storage.get('pi_irc_theme')).toBe('textual');
+  expect(storage.get('pi_troutline_theme')).toBe('textual');
 
   type('/theme  GlO');
   expect(suggestions()).toEqual(['glowingbear']);
@@ -5852,7 +5944,7 @@ test('browser theme suggestions stage a skin and only apply it on submit, includ
   expect(input.value).toBe('/theme glowingbear');
   expect(sends).toHaveLength(2);
   await enter();
-  expect(storage.get('pi_irc_theme')).toBe('glowingbear');
+  expect(storage.get('pi_troutline_theme')).toBe('glowingbear');
 
   type('/theme qu');
   expect(press('Escape')).toBe(true);
@@ -5870,30 +5962,36 @@ test('browser theme suggestions stage a skin and only apply it on submit, includ
     expect(input.value).toBe('');
   }
   expect(sends).toHaveLength(6);
-  expect(storage.get('pi_irc_theme')).toBe('mirc');
+  expect(storage.get('pi_troutline_theme')).toBe('mirc');
   expect(await state('work')).toMatchObject({ status: 'offline' });
 });
 
-test('BitchX is the default for fresh and legacy storage and named themes stay available', async () => {
+test('browser ignores old preferences, uses BitchX by default and still supports other skins', async () => {
   harness = await setup();
   await harness.startBoard();
   const fetchBoard = async (route: string, init?: RequestInit) =>
     Response.json(await harness.request(route, init?.body && JSON.parse(String(init.body))));
+  await harness.request('/api/attach', { channel: 'desk', cwd: harness.cwd });
+  const legacy = { pi_irc_channel: 'desk', pi_irc_theme: 'mirc' };
   for (const [stored, expected] of [
     [null, 'bitchx'],
     ['default', 'bitchx'],
     ['irssi', 'irssi'],
   ] as const) {
-    const { node, run, storage } = await loadBrowser(fetchBoard, null, stored);
-    expect(storage.get('pi_irc_theme')).toBe(expected);
+    const { node, run, storage } = await loadBrowser(fetchBoard, null, stored, legacy);
+    expect(storage.get('pi_troutline_theme')).toBe(expected);
+    expect(storage.get('pi_troutline_channel')).toBe('lobby');
+    expect(node('input').attributes.get('aria-label')).toBe('Message #lobby');
     expect(node('body').attributes.get('data-theme')).toBe(expected);
     expect(node('input').placeholder).toBe(
       expected === 'bitchx' ? '' : 'Message channel, or type / for commands…',
     );
     await run("sendRaw('/theme mirc')");
-    expect(storage.get('pi_irc_theme')).toBe('mirc');
+    expect(storage.get('pi_troutline_theme')).toBe('mirc');
     await run("sendRaw('/theme bitchx')");
-    expect(storage.get('pi_irc_theme')).toBe('bitchx');
+    expect(storage.get('pi_troutline_theme')).toBe('bitchx');
+    expect(storage.get('pi_irc_channel')).toBe(legacy.pi_irc_channel);
+    expect(storage.get('pi_irc_theme')).toBe(legacy.pi_irc_theme);
   }
   expect(await send('lobby', '/theme default')).not.toHaveProperty('setTheme');
   await send('lobby', '/theme list');
@@ -5906,9 +6004,9 @@ test('BitchX is the default for fresh and legacy storage and named themes stay a
 
 test('BitchX appends startup once, preserves a scrolled-up reader, and switches to offline history', async () => {
   harness = await setup();
-  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
   await fs.writeFile(
-    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
     JSON.stringify({ channels: { work: { name: 'work', type: 'rpc', cwd: harness.cwd } } }),
   );
   await harness.startBoard();
@@ -5986,7 +6084,7 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
     expect.stringContaining('Board commands:'),
   ]);
   await windows.children.find((button) => button.value === 'lobby')!.onclick!();
-  expect(storage.get('pi_irc_channel')).toBe('lobby');
+  expect(storage.get('pi_troutline_channel')).toBe('lobby');
   expect(node('bitchxPrompt').textContent).toBe('[#lobby] >');
   expect(log.children).not.toContain(splash);
   expect(log.children.map((child) => child.className)).not.toContain('startup-splash');
@@ -6135,11 +6233,20 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
   expect(html).not.toMatch(/<header class="startup"|Commands: \/new|data-theme="default"/);
   const top = html.match(/<h1 class="bitchx-top" id="bitchxTop">(.*?)<\/h1>/)?.[1];
   expect(top?.replace(/<[^>]+>/g, '')).toBe(
-    '[mPiRC-1.0] (#lobby) :: Local Pi Agent Board | Type /help for commands',
+    '[troutline-1.0] (#lobby) :: Local Pi Agent Board | Type /help for commands',
   );
   const startup = html.match(/<template id="bitchxSplash">([\s\S]*?)<\/template>/)?.[1];
-  expect(startup).toContain('class="startup-splash" aria-label="mPiRC startup"');
-  expect(startup).toMatch(/╔═+╗[\s\S]*████[\s\S]*╚═+╝/);
+  expect(startup).toContain('class="startup-splash" aria-label="troutline startup"');
+  const [ink, shadow] = startup!
+    .match(
+      /class="startup-logo"><span>([^<]+)<\/span><span class="startup-shadow">([^<]+)<\/span>/,
+    )!
+    .slice(1);
+  expect(ink!.split('\n')).toHaveLength(5);
+  expect(shadow!.split('\n')).toHaveLength(6);
+  for (const row of `${ink}\n${shadow}`.split('\n')) expect(row.length).toBeLessThanOrEqual(35);
+  expect(startup).toContain(`╔${'═'.repeat(37)}╗`);
+  expect(startup).toContain(`╚${'═'.repeat(37)}╝`);
   expect(html).toContain('aria-label="Channel windows"');
   expect(html).not.toContain('id="bitchxWorkers"');
   expect(html).not.toMatch(/<button\b[^>]*\/help[^>]*>|\/help<\/button>/);
@@ -6151,7 +6258,7 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
   expect(html).toContain('id="sessionPanel"');
   expect(html).not.toMatch(/themeSelect|typeBadge|sessionToggle|controls-right|theme-select/);
   expect(html).not.toMatch(
-    /newChannel(?:Panel|Toggle|Submit)|mircNew|promptNew|>\s*(?:New channel|Create channel|New|\+ \/new)\s*</i,
+    /newChannel(?:Panel|Toggle|Submit)|troutlineNew|promptNew|>\s*(?:New channel|Create channel|New|\+ \/new)\s*</i,
   );
   expect(await send('lobby', '/theme bitchx')).toEqual({ ok: true, setTheme: 'bitchx' });
 });

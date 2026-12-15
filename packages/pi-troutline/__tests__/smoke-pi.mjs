@@ -1,4 +1,4 @@
-// From repo root: node packages/pi-mirc/__tests__/smoke-pi.mjs /absolute/path/to/pi [cmux-shim-dir]
+// From repo root: node packages/pi-troutline/__tests__/smoke-pi.mjs /absolute/path/to/pi [cmux-shim-dir]
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -92,7 +92,7 @@ async function checkWorker(harness, name) {
     record.data?.sessionFile?.endsWith(`/${name}.pi.jsonl`),
   );
   assert(response, JSON.stringify(wire));
-  assert.equal(response.record.id, 'mirc-ready');
+  assert.equal(response.record.id, 'troutline-ready');
   assert.equal(response.record.success, true);
   assert.equal(response.record.data.messageCount, 0);
   const status = await control(harness, name, 'status');
@@ -133,7 +133,7 @@ async function checkWorker(harness, name) {
 async function proveFreshConversation(harness) {
   const name = 'fresh-proof';
   const marker = 'offline marker from before the native switch';
-  const original = path.join(harness.env.PI_MIRC_DIR, 'channels', `${name}.pi.jsonl`);
+  const original = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', `${name}.pi.jsonl`);
   const veto = path.join(harness.root, 'veto');
   const extensions = path.join(harness.env.PI_CODING_AGENT_DIR, 'extensions');
   await fs.mkdir(extensions);
@@ -257,7 +257,9 @@ async function proveFreshConversation(harness) {
     assert.equal(reopened.generation, result.generation);
     const restart = (await records()).find(
       (row) =>
-        row.pid !== pid && row.record.id === 'mirc-ready' && row.record.data?.sessionFile === blank,
+        row.pid !== pid &&
+        row.record.id === 'troutline-ready' &&
+        row.record.data?.sessionFile === blank,
     );
     assert(restart && restart.record.data.sessionId !== after.data.sessionId);
     assert.deepEqual(await context(restart.pid, restart.record), []);
@@ -273,7 +275,7 @@ async function proveFreshConversation(harness) {
   };
 }
 
-const vacuum = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-mirc-pack-'));
+const vacuum = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-troutline-pack-'));
 try {
   const cwd = fileURLToPath(new URL('..', import.meta.url));
   const [pack] = JSON.parse(
@@ -309,22 +311,22 @@ try {
     assert.equal(state.data.messageCount, 0);
     await direct.shutdown();
     console.log(`Direct CLI: ${pi} returned get_state for a new isolated --session path`);
-    const launch = { PI_MIRC_PI: pi, TEST_SESSION_TRACE: '1' };
+    const launch = { PI_TROUTLINE_PI: pi, TEST_SESSION_TRACE: '1' };
     const boardProcess = await standalone.startBoard(launch);
     const workerPid = await checkWorker(standalone, 'standalone');
     const verifyReopen = await proveFreshConversation(standalone);
     const unattached = launchRpc(standalone, ['--no-session', '--no-extensions', '-e', packed]);
-    await command(unattached, 'stop-standalone', '/mirc stop', 'Stopped the mPiRC board');
+    await command(unattached, 'stop-standalone', '/troutline stop', 'Stopped the troutline board');
     assert.equal(await boardProcess.closed, 0, boardProcess.stderr());
     assert.throws(() => process.kill(workerPid, 0), { code: 'ESRCH' });
-    await command(unattached, 'stop-down', '/mirc stop', 'No mPiRC board is running');
+    await command(unattached, 'stop-down', '/troutline stop', 'No troutline board is running');
     const restarted = await standalone.startBoard(launch);
     await verifyReopen();
-    await command(unattached, 'stop-blank', '/mirc stop', 'Stopped the mPiRC board');
+    await command(unattached, 'stop-blank', '/troutline stop', 'Stopped the troutline board');
     assert.equal(await restarted.closed, 0, restarted.stderr());
     await unattached.shutdown();
     console.log(
-      'Packed extension: unattached /mirc stop reaped a standalone board and its real Pi worker',
+      'Packed extension: unattached /troutline stop reaped a standalone board and its real Pi worker',
     );
   } finally {
     await standalone.cleanup();
@@ -336,27 +338,27 @@ try {
     const obsolete = path.join(viaExtension.root, 'obsolete');
     await fs.writeFile(
       path.join(viaExtension.env.PI_CODING_AGENT_DIR, 'settings.json'),
-      '{"mirc":{"enableLocalHostname":true}}',
+      '{"troutline":{"enableLocalHostname":true}}',
     );
     await viaExtension.releasePort();
     const parent = launchRpc(viaExtension, ['--no-session', '--no-extensions', '-e', packed], {
       TEST_LAN_IP: lanIp,
       TEST_BONJOUR: 'missing',
       // Legacy overrides must not affect the server, state directory or worker.
-      PI_BOARD_PORT: 'obsolete',
-      PI_BOARD_DIR: obsolete,
-      PI_BOARD_SCRIPT: obsolete,
-      PI_BOARD_PI: obsolete,
-      PI_BOARD_HOST_CLI: obsolete,
+      PI_MIRC_PORT: 'obsolete',
+      PI_MIRC_DIR: obsolete,
+      PI_MIRC_SCRIPT: obsolete,
+      PI_MIRC_PI: obsolete,
+      PI_MIRC_HOST_CLI: obsolete,
     });
     const commands = await parent.send({ id: 'commands', type: 'get_commands' });
     assert.equal(commands.success, true);
     assert.deepEqual(
       commands.data.commands.map((c) => c.name),
-      ['mirc'],
+      ['troutline'],
     );
-    const mirc = (id, text, notification) => command(parent, id, text, notification);
-    await mirc('help', '/mirc help', '/mirc detach');
+    const troutline = (id, text, notification) => command(parent, id, text, notification);
+    await troutline('help', '/troutline help', '/troutline detach');
     // Exercise the guard inside the installed Pi, not just in the test runner.
     const foreignRequests = [];
     let legacy = false;
@@ -369,10 +371,10 @@ try {
     foreign.listen(viaExtension.port, '127.0.0.1');
     await once(foreign, 'listening');
     try {
-      await mirc('foreign', '/mirc Desk', 'EADDRINUSE');
-      await mirc('foreign-stop', '/mirc stop', 'Could not confirm mPiRC stopped');
+      await troutline('foreign', '/troutline Desk', 'EADDRINUSE');
+      await troutline('foreign-stop', '/troutline stop', 'Could not confirm troutline stopped');
       legacy = true;
-      await mirc('legacy-stop', '/mirc stop', 'does not support /mirc stop');
+      await troutline('legacy-stop', '/troutline stop', 'does not support /troutline stop');
       assert(
         foreignRequests.length > 0 && foreignRequests.every((req) => req === 'GET /api/health'),
         JSON.stringify(foreignRequests),
@@ -381,14 +383,19 @@ try {
     } finally {
       await new Promise((resolve) => foreign.close(resolve));
     }
-    await mirc('attach', '/mirc Desk', `Attached to #desk → http://${lanIp}:${viaExtension.port}`);
+    await troutline(
+      'attach',
+      '/troutline Desk',
+      `Attached to #desk → http://${lanIp}:${viaExtension.port}`,
+    );
     await assert.rejects(fs.stat(obsolete), { code: 'ENOENT' });
     const registration = JSON.parse(await fs.readFile(viaExtension.env.TEST_BONJOUR_LOG, 'utf8'));
     assert.deepEqual(registration.args.slice(-3), [
       String(viaExtension.port),
-      'mirc.local.',
+      'troutline.local.',
       lanIp,
     ]);
+    assert.deepEqual(registration.args.slice(2, 5), ['-P', 'troutline', '_http._tcp']);
     assert.deepEqual(await control(viaExtension, 'desk', 'status'), {
       ok: true,
       busy: false,
@@ -418,11 +425,15 @@ try {
     await checkWorker(viaExtension, 'extension-started');
     await viaExtension.request('/api/send', { channel: 'extension-started', text: '/kill' });
     console.log('Packed extension: legacy env keys ignored; Bonjour stub used the custom port');
-    await mirc('detach', '/mirc detach', 'Detached from #desk');
-    await mirc('default-channel', '/mirc', 'Attached to #project');
-    await mirc('off', '/mirc off', 'Detached from #project');
-    await mirc('lobby-conflict', '/mirc lobby', '#lobby is reserved. Choose a different channel');
-    await mirc('reattach', '/mirc reattach', 'Attached to #reattach');
+    await troutline('detach', '/troutline detach', 'Detached from #desk');
+    await troutline('default-channel', '/troutline', 'Attached to #project');
+    await troutline('off', '/troutline off', 'Detached from #project');
+    await troutline(
+      'lobby-conflict',
+      '/troutline lobby',
+      '#lobby is reserved. Choose a different channel',
+    );
+    await troutline('reattach', '/troutline reattach', 'Attached to #reattach');
     await viaExtension.request('/api/send', { channel: 'lobby', text: '/kill reattach' });
     await waitFor(
       () =>
@@ -430,31 +441,33 @@ try {
       'Pi sees attachment closure',
     );
     assert.equal(
-      parent.records.filter((r) => r.method === 'setStatus' && r.statusKey === 'mirc').at(-1)
+      parent.records.filter((r) => r.method === 'setStatus' && r.statusKey === 'troutline').at(-1)
         ?.statusText,
       undefined,
     );
-    await mirc('already-closed', '/mirc detach', 'No mPiRC channel attached.');
-    await mirc('reuse-name', '/mirc reattach', 'Attached to #reattach');
+    await troutline('already-closed', '/troutline detach', 'No troutline channel attached.');
+    await troutline('reuse-name', '/troutline reattach', 'Attached to #reattach');
     await parent.shutdown();
     const channels = await viaExtension.request('/api/channels');
     assert(channels.find((c) => c.name === 'reattach' && c.status === 'detached' && !c.online));
     console.log(
-      `Packed extension: only /mirc registered; conflict, close, help, attach, detach, off and shutdown worked with ${shimDir ? 'cmux shim-only Pi PATH' : 'no Pi executable on PATH'}`,
+      `Packed extension: only /troutline registered; conflict, close, help, attach, detach, off and shutdown worked with ${shimDir ? 'cmux shim-only Pi PATH' : 'no Pi executable on PATH'}`,
     );
 
     const attached = launchRpc(viaExtension, ['--no-session', '--no-extensions', '-e', packed]);
-    await command(attached, 'reuse-board', '/mirc reattach', 'Attached to #reattach');
-    await command(attached, 'stop-reused', '/mirc stop', 'Stopped the mPiRC board');
+    await command(attached, 'reuse-board', '/troutline reattach', 'Attached to #reattach');
+    await command(attached, 'stop-reused', '/troutline stop', 'Stopped the troutline board');
     assert.equal(
-      attached.records.filter((r) => r.method === 'setStatus' && r.statusKey === 'mirc').at(-1)
+      attached.records.filter((r) => r.method === 'setStatus' && r.statusKey === 'troutline').at(-1)
         ?.statusText,
       undefined,
     );
-    await command(attached, 'restart', '/mirc reattach', 'Attached to #reattach');
-    await command(attached, 'stop-restart', '/mirc stop', 'Stopped the mPiRC board');
+    await command(attached, 'restart', '/troutline reattach', 'Attached to #reattach');
+    await command(attached, 'stop-restart', '/troutline stop', 'Stopped the troutline board');
     await attached.shutdown();
-    console.log('Packed extension: attached /mirc stop worked on a reused board and after restart');
+    console.log(
+      'Packed extension: attached /troutline stop worked on a reused board and after restart',
+    );
   } finally {
     await viaExtension.cleanup();
   }

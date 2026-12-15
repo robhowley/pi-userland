@@ -171,7 +171,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
           .map((event) => JSON.stringify(event))
           .join('\n') + '\n',
       );
-    else if (commandConfig.holdState && request.id !== 'mirc-ready')
+    else if (commandConfig.holdState && request.id !== 'troutline-ready')
       void holdReply('state-reply').then(() => reply(data));
     else reply(data);
   } else if (request.type === 'new_session') {
@@ -202,7 +202,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     };
     if (commandConfig.hold) {
       const data = { commands: [{ source: 'extension', name: 'wrongReply' }] };
-      send({ ...response, id: 'mirc-control-stale', data });
+      send({ ...response, id: 'troutline-control-stale', data });
       send({ ...response, command: 'get_state', data });
       void holdReply('commands-reply').then(respond);
     } else respond();

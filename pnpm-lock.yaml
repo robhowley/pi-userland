@@ -61,15 +61,6 @@ importers:
         specifier: ^22.15.17
         version: 22.19.17
 
-  packages/pi-mirc:
-    devDependencies:
-      '@earendil-works/pi-coding-agent':
-        specifier: 1.2.0
-        version: 1.2.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.3.6)
-      '@types/node':
-        specifier: ^22.15.17
-        version: 22.19.17
-
   packages/pi-openrouter:
     dependencies:
       '@openrouter/sdk':
@@ -133,6 +124,15 @@ importers:
         specifier: '*'
         version: 0.74.0(ws@8.20.0)(zod@4.3.6)
     devDependencies:
+      '@types/node':
+        specifier: ^22.15.17
+        version: 22.19.17
+
+  packages/pi-troutline:
+    devDependencies:
+      '@earendil-works/pi-coding-agent':
+        specifier: 1.2.0
+        version: 1.2.0(@smithy/signature-v4@5.7.5)(google-auth-library@10.9.1)(ws@8.23.1)(zod@4.3.6)
       '@types/node':
         specifier: ^22.15.17
         version: 22.19.17

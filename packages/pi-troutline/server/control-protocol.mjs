@@ -34,7 +34,7 @@ export function isCount(value) {
 
 /** @param {unknown} value @returns {value is string} */
 export function isControlId(value) {
-  return typeof value === 'string' && /^mirc-control-[0-9a-f-]{36}$/.test(value);
+  return typeof value === 'string' && /^troutline-control-[0-9a-f-]{36}$/.test(value);
 }
 
 /** @param {unknown} version */

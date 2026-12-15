@@ -132,7 +132,7 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     };
   }
 } else if (token) {
-  const fetchBoard = guardBoardFetch(`http://127.0.0.1:${process.env.PI_MIRC_PORT}`, token);
+  const fetchBoard = guardBoardFetch(`http://127.0.0.1:${process.env.PI_TROUTLINE_PORT}`, token);
   // Pi installs Undici's globals during startup. That assignment must not remove the guard.
   Object.defineProperty(globalThis, 'fetch', {
     configurable: false,

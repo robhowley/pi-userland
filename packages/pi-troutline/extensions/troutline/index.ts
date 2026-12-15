@@ -18,13 +18,13 @@ import {
 } from '../../server/control-protocol.mjs';
 
 const USAGE =
-  '/mirc [channel] to start and attach; /mirc detach (or off) to disconnect; /mirc stop to stop the board.';
+  '/troutline [channel] to start and attach; /troutline detach (or off) to disconnect; /troutline stop to stop the board.';
 
 type BoardHealth = {
   ok?: unknown;
   lanUrl?: unknown;
-  mircStoreId?: unknown;
-  mircHostStop?: unknown;
+  troutlineStoreId?: unknown;
+  troutlineHostStop?: unknown;
 };
 
 type Attachment = {
@@ -47,10 +47,10 @@ function hostCli() {
 }
 
 export default function (pi: ExtensionAPI) {
-  const port = process.env['PI_MIRC_PORT'] || '8787';
+  const port = process.env['PI_TROUTLINE_PORT'] || '8787';
   const baseUrl = `http://127.0.0.1:${port}`;
   const boardScript =
-    process.env['PI_MIRC_SCRIPT'] ||
+    process.env['PI_TROUTLINE_SCRIPT'] ||
     fileURLToPath(new URL('../../server/board.mjs', import.meta.url));
   let attachment: Attachment | undefined;
   let pendingChange = Promise.resolve();
@@ -64,12 +64,12 @@ export default function (pi: ExtensionAPI) {
   function checkStore(actual: unknown, expected: string) {
     if (typeof actual !== 'string' || !actual) {
       throw new Error(
-        `The listener at ${baseUrl} did not identify its mPiRC store. Check the listener before retrying.`,
+        `The listener at ${baseUrl} did not identify its troutline store. Check the listener before retrying.`,
       );
     }
     if (actual !== expected) {
       throw new Error(
-        `The listener at ${baseUrl} uses a different mPiRC store. Check PI_MIRC_DIR.`,
+        `The listener at ${baseUrl} uses a different troutline store. Check PI_TROUTLINE_DIR.`,
       );
     }
   }
@@ -87,7 +87,7 @@ export default function (pi: ExtensionAPI) {
       // No healthy board listening yet.
     }
     if (body?.ok !== true) return undefined;
-    checkStore(body.mircStoreId, expected);
+    checkStore(body.troutlineStoreId, expected);
     return typeof body.lanUrl === 'string' ? body.lanUrl : baseUrl;
   }
 
@@ -102,7 +102,7 @@ export default function (pi: ExtensionAPI) {
         throw err;
       });
       if (!probe) {
-        ctx.ui.notify(`No mPiRC board is running at ${baseUrl}.`, 'info');
+        ctx.ui.notify(`No troutline board is running at ${baseUrl}.`, 'info');
         return;
       }
       if (!probe.ok) {
@@ -111,19 +111,19 @@ export default function (pi: ExtensionAPI) {
       }
       const health = (await probe.json()) as BoardHealth | null;
       if (health?.ok !== true) throw new Error('the listener did not report a healthy board');
-      const capability = health.mircHostStop;
-      if (typeof capability !== 'string' || !/^mirc-stop-v1:[a-f0-9-]{36}$/.test(capability)) {
+      const capability = health.troutlineHostStop;
+      if (typeof capability !== 'string' || !/^troutline-stop-v1:[a-f0-9-]{36}$/.test(capability)) {
         ctx.ui.notify(
-          `The listener at ${baseUrl} does not support /mirc stop. If it is an older mPiRC board, stop it in its launch terminal (Ctrl+C) or stop the known board process on this host, then run /mirc to restart.`,
+          `The listener at ${baseUrl} does not support /troutline stop. If this is your old board, stop it in its launch terminal (Ctrl+C) or stop the known board process on this host.`,
           'warning',
         );
         return;
       }
 
-      checkStore(health.mircStoreId, boardStoreId(dir));
+      checkStore(health.troutlineStoreId, boardStoreId(dir));
       const response = await fetch(`${baseUrl}/api/host/stop`, {
         method: 'POST',
-        headers: { 'X-Mirc-Host-Stop': capability },
+        headers: { 'X-Troutline-Host-Stop': capability },
         redirect: 'error',
         signal: AbortSignal.timeout(3500),
       });
@@ -134,12 +134,12 @@ export default function (pi: ExtensionAPI) {
       const receipt = (await response.json()) as { stopped?: unknown } | null;
       if (receipt?.stopped !== capability) throw new Error('invalid stop confirmation');
       clearAttachment();
-      ctx.ui.setStatus('mirc', undefined);
-      ctx.ui.notify('Stopped the mPiRC board. Run /mirc to start it again.', 'info');
+      ctx.ui.setStatus('troutline', undefined);
+      ctx.ui.notify('Stopped the troutline board. Run /troutline to start it again.', 'info');
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       ctx.ui.notify(
-        `Could not confirm mPiRC stopped at ${baseUrl}: ${reason}. Check the board on this host before retrying.`,
+        `Could not confirm troutline stopped at ${baseUrl}: ${reason}. Check the board on this host before retrying.`,
         'error',
       );
     }
@@ -149,14 +149,16 @@ export default function (pi: ExtensionAPI) {
     const existing = await health(expected);
     if (existing) return existing;
 
-    const settings = pi.getSettings?.() as { mirc?: { enableLocalHostname?: unknown } } | undefined;
+    const settings = pi.getSettings?.() as
+      | { troutline?: { enableLocalHostname?: unknown } }
+      | undefined;
     const child = spawn(process.execPath, [boardScript], {
       cwd,
       detached: true,
       env: {
         ...process.env,
-        PI_MIRC_HOST_CLI: hostCli(),
-        PI_MIRC_ADVERTISE_LOCAL: settings?.mirc?.enableLocalHostname === true ? '1' : '0',
+        PI_TROUTLINE_HOST_CLI: hostCli(),
+        PI_TROUTLINE_ADVERTISE_LOCAL: settings?.troutline?.enableLocalHostname === true ? '1' : '0',
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     });
@@ -185,7 +187,7 @@ export default function (pi: ExtensionAPI) {
       }
       const reason = failure || `no healthy board at ${baseUrl} after 5 seconds`;
       throw new Error(
-        `mPiRC board did not start (${reason})${stderr.trim() ? `: ${stderr.trim()}` : ''}. Fix the cause and retry /mirc.`,
+        `troutline board did not start (${reason})${stderr.trim() ? `: ${stderr.trim()}` : ''}. Fix the cause and retry /troutline.`,
       );
     } finally {
       if (!ready) child.kill();
@@ -265,7 +267,8 @@ export default function (pi: ExtensionAPI) {
         signal: AbortSignal.timeout(1000),
       });
       if (res.status === 409) return 'unselected';
-      if (res.status === 200 && res.headers.get('X-Mirc-Stream') === 'selected') return 'selected';
+      if (res.status === 200 && res.headers.get('X-Troutline-Stream') === 'selected')
+        return 'selected';
     } catch {
       // A request failure does not tell us whether the board released the attachment.
     }
@@ -396,7 +399,7 @@ export default function (pi: ExtensionAPI) {
                   ? 'Enter the prompt here if still needed.'
                   : 'Stop the turn from this terminal if still needed.';
                 ctx.ui.notify(
-                  `mPiRC ignored a browser ${action} for #${channel}: could not verify the attachment${reference}. ${next}`,
+                  `troutline ignored a browser ${action} for #${channel}: could not verify the attachment${reference}. ${next}`,
                   'warning',
                 );
                 if (hasRequestId) {
@@ -417,8 +420,11 @@ export default function (pi: ExtensionAPI) {
             } else if (event === 'control' && payload.action === 'close') {
               // The board already released this attachment.
               clearAttachment();
-              ctx.ui.setStatus('mirc', undefined);
-              ctx.ui.notify(`Closed #${channel} on the board. Run /mirc to attach again.`, 'info');
+              ctx.ui.setStatus('troutline', undefined);
+              ctx.ui.notify(
+                `Closed #${channel} on the board. Run /troutline to attach again.`,
+                'info',
+              );
               return;
             }
           }
@@ -432,8 +438,8 @@ export default function (pi: ExtensionAPI) {
           void changeAttachment(async () => {
             if (attachment !== current) return;
             const detached = detach();
-            ctx.ui.setStatus('mirc', undefined);
-            ctx.ui.notify('mPiRC disconnected. Run /mirc to attach again.', 'warning');
+            ctx.ui.setStatus('troutline', undefined);
+            ctx.ui.notify('troutline disconnected. Run /troutline to attach again.', 'warning');
             await detached;
           });
         }
@@ -441,7 +447,7 @@ export default function (pi: ExtensionAPI) {
     })();
   }
 
-  pi.registerCommand('mirc', {
+  pi.registerCommand('troutline', {
     description: USAGE,
     handler: (args, ctx) =>
       changeAttachment(async () => {
@@ -456,9 +462,9 @@ export default function (pi: ExtensionAPI) {
         }
         if (sub === 'off' || sub === 'detach') {
           const channel = await detach();
-          ctx.ui.setStatus('mirc', undefined);
+          ctx.ui.setStatus('troutline', undefined);
           ctx.ui.notify(
-            channel ? `Detached from #${channel}` : 'No mPiRC channel attached.',
+            channel ? `Detached from #${channel}` : 'No troutline channel attached.',
             'info',
           );
           return;
@@ -468,12 +474,12 @@ export default function (pi: ExtensionAPI) {
         try {
           const dir = resolveBoardDir();
           mkdirSync(dir, { recursive: true, mode: 0o700 });
-          const mircStoreId = boardStoreId(dir);
-          const lanUrl = await ensureServerRunning(ctx.cwd, mircStoreId);
+          const troutlineStoreId = boardStoreId(dir);
+          const lanUrl = await ensureServerRunning(ctx.cwd, troutlineStoreId);
           const channel = sub || path.basename(ctx.cwd);
           await detach();
           const res = await postJson('/api/attach', {
-            mircStoreId,
+            troutlineStoreId,
             channel,
             cwd: ctx.cwd,
             topic: `Terminal session in ${ctx.cwd}`,
@@ -488,7 +494,7 @@ export default function (pi: ExtensionAPI) {
           };
           if (!info.channel || !info.attachmentId) {
             throw new Error(
-              'Board did not return an attachment ID. Restart the board and retry /mirc.',
+              'Board did not return an attachment ID. Restart the board and retry /troutline.',
             );
           }
           const current = {
@@ -502,11 +508,11 @@ export default function (pi: ExtensionAPI) {
           if (attachment === current) await publishReadout(ctx);
           if (attachment === current && !ctx.isIdle()) await bridge({ status: 'busy', busy: true });
           if (attachment !== current) return;
-          ctx.ui.setStatus('mirc', `IRC #${info.channel}`);
+          ctx.ui.setStatus('troutline', `IRC #${info.channel}`);
           ctx.ui.notify(`Attached to #${info.channel} → ${info.lanUrl || lanUrl}`, 'info');
         } catch (err) {
           if (attachment !== previous) await detach();
-          if (!attachment) ctx.ui.setStatus('mirc', undefined);
+          if (!attachment) ctx.ui.setStatus('troutline', undefined);
           ctx.ui.notify(err instanceof Error ? err.message : String(err), 'error');
         }
       }),

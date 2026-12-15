@@ -35,16 +35,16 @@ import {
   workerReadout,
 } from './worker-controls.mjs';
 
-const PORT = Number(process.env.PI_MIRC_PORT || 8787);
+const PORT = Number(process.env.PI_TROUTLINE_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
-  throw new Error('PI_MIRC_PORT must be an integer from 1 to 65535');
+  throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
 }
 let channelsDir, metaFile, storeId, storeFd, meta;
-const WORKER_CLI = process.env.PI_MIRC_PI;
-const HOST_CLI = process.env.PI_MIRC_HOST_CLI;
+const WORKER_CLI = process.env.PI_TROUTLINE_PI;
+const HOST_CLI = process.env.PI_TROUTLINE_HOST_CLI;
 const WORKER_START_NOTICE = 10_000;
 const WORKER_START_TIMEOUT = 30_000;
-const HANDSHAKE_ID = 'mirc-ready';
+const HANDSHAKE_ID = 'troutline-ready';
 const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
 const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
@@ -112,7 +112,7 @@ const BOARD_HELP = [
 const RESERVED_WORKER_NAMES = new Set([
   ...BOARD_NAMES.map((name) => name.slice(1)),
   ...Object.keys(SESSION_ALIASES).map((name) => name.slice(1)),
-  'mirc',
+  'troutline',
   // Remaining Pi 1.8/1.9 built-ins from dist/core/slash-commands.js.
   'settings',
   'tree',
@@ -616,7 +616,7 @@ function ensureRpcWorker(ch) {
     let help = '';
     if (['ENOENT', 'EACCES', 'ENOTDIR', 'ENOEXEC'].includes(err.code)) {
       help = WORKER_CLI
-        ? 'Check that PI_MIRC_PI points to an executable. '
+        ? 'Check that PI_TROUTLINE_PI points to an executable. '
         : hostEntry
           ? 'Check the host Node executable. '
           : "Check that pi is executable on the board's PATH. ";
@@ -766,7 +766,7 @@ function ensureRpcWorker(ch) {
   }
 
   function sendPrompt(message) {
-    const id = `mirc-send-${randomUUID()}`;
+    const id = `troutline-send-${randomUUID()}`;
     worker.sends.add(id);
     proc.stdin.write(
       JSON.stringify({
@@ -808,7 +808,7 @@ function handleRpcEvent(ch, worker, ev) {
       void readWorkerState(worker);
     }
     // Consume even late/mismatched replies; never use the legacy error broadcast.
-    if (ev.id.startsWith('mirc-control-')) {
+    if (ev.id.startsWith('troutline-control-')) {
       acceptWorkerReply(worker, ev);
       return;
     }
@@ -871,7 +871,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
     appendMessage(ch, {
       kind: 'system',
       author: 'system',
-      text: 'Tip: /open <channel> [prompt] starts a worker, /theme <name> switches skins. In terminal Pi, use /mirc [channel] to attach or /mirc detach to disconnect.',
+      text: 'Tip: /open <channel> [prompt] starts a worker, /theme <name> switches skins. In terminal Pi, use /troutline [channel] to attach or /troutline detach to disconnect.',
     });
     return;
   }
@@ -890,7 +890,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
     if (!stream?.writable) {
       appendMessage(ch, {
         kind: 'system',
-        text: `Prompt not sent: no terminal is connected to #${ch}. Attach with /mirc #${ch}, then resend.`,
+        text: `Prompt not sent: no terminal is connected to #${ch}. Attach with /troutline #${ch}, then resend.`,
       });
       return { ok: false, error: 'offline' };
     }
@@ -1503,7 +1503,7 @@ function renderHtml() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>mPiRC</title>
+  <title>troutline</title>
   <link rel="icon" type="image/png" href="/favicon.png">
   <style>
     /* ==========================================================================
@@ -2233,11 +2233,11 @@ function renderHtml() {
   </style>
 </head>
 <body data-theme="${DEFAULT_THEME}">
-  <h1 class="bitchx-top" id="bitchxTop"><span class="bitchx-delimiter">[</span>mPiRC-1.0<span class="bitchx-delimiter">]</span> <span class="bitchx-delimiter-alt">(</span><span id="bitchxTopChannel">#lobby</span><span class="bitchx-delimiter-alt">)</span> <span class="bitchx-delimiter">::</span> <span id="bitchxTopTopic">Local Pi Agent Board</span> | Type /help for commands</h1>
+  <h1 class="bitchx-top" id="bitchxTop"><span class="bitchx-delimiter">[</span>troutline-1.0<span class="bitchx-delimiter">]</span> <span class="bitchx-delimiter-alt">(</span><span id="bitchxTopChannel">#lobby</span><span class="bitchx-delimiter-alt">)</span> <span class="bitchx-delimiter">::</span> <span id="bitchxTopTopic">Local Pi Agent Board</span> | Type /help for commands</h1>
   <!-- mIRC Windows 95 MDI Chrome -->
   <div class="mirc-chrome">
     <div class="mirc-titlebar">
-      <span id="mircTitle">mIRC32 - [#lobby]</span>
+      <span id="mircTitle">troutline - [#lobby]</span>
       <div class="mirc-winbtns"><span>_</span><span>□</span><span>×</span></div>
     </div>
   </div>
@@ -2245,7 +2245,7 @@ function renderHtml() {
   <!-- macOS Traffic Light Window Chrome (Textual & Colloquy) -->
   <div class="mac-titlebar">
     <div class="traffic-lights"><span class="tl-red"></span><span class="tl-yel"></span><span class="tl-grn"></span></div>
-    <span id="macTitle">pi-local / #lobby</span>
+    <span id="macTitle">troutline / #lobby</span>
     <span style="width:36px"></span>
   </div>
 
@@ -2253,7 +2253,7 @@ function renderHtml() {
   <div class="gb-hotlist" id="gbHotlist"></div>
 
   <template id="bitchxSplash">
-    <section class="startup-splash" aria-label="mPiRC startup">
+    <section class="startup-splash" aria-label="troutline startup">
       <div class="startup-frame" aria-hidden="true">
         <span class="startup-rule">╔═════════════════════════════════════╗</span>
         <span>║
@@ -2262,16 +2262,16 @@ function renderHtml() {
 ║
 ║
 ║</span>
-        <div class="startup-logo"><span>         ████▄   ▄   ████▄   ▄████
-▄██▄██▄  ██  █       ██  █   ██
-██ █ ██  ████▀   █   ████▀   ██
-██ █ ██  ██      █   ██ ▀█▄  ██
-██ █ ██  ██     ▄█▄  ██   ▀█ ▀████</span><span class="startup-shadow">
-           ╔═ ╗   ╕    ╔═ ╗    ╔══╝
-  ║ ║  ║      ║           ╝    ║
-  ║ ║  ║   ╔══╝   ║    ║       ║
-  ║ ║  ║   ║           ║ ╚        ╗
- ╚╝╚╝╚═╝  ╚╝     ╚═╝  ╚╝  ╚╝  ╚═══╝</span></div>
+        <div class="startup-logo"><span>  █               █  █  ▄
+ ███ █▀▄ ▄█▄ █ █ ███ █    █▀▄ ▄█▄
+  █  █   █ █ █ █  █  █  █ █ █ █▄█
+  █  █   █ █ █ █  █  █  █ █ █ █▀▀
+  ▀█ █   ▀█▀ ▀██  ▀█ ▀█ █ █ █ ▀██</span><span class="startup-shadow">
+                      ╕
+   ╚╝ ╚═╝          ╚╝            ╕
+   ║  ║            ║             ║
+      ║                          ║
+   ╚╝ ╚   ╚═╝ ╚═╝  ╚╝ ╚╝ ╚ ╚ ╚ ╚═╝</span></div>
         <span> ║
  ║
  ║
@@ -2349,7 +2349,7 @@ function renderHtml() {
 <script>
   const localNick = "rob";
   const themes = ${JSON.stringify(VALID_THEMES)};
-  let currentChannel = localStorage.getItem("pi_irc_channel") || "lobby";
+  let currentChannel = localStorage.getItem("pi_troutline_channel") || "lobby";
   let currentTheme;
   let channels = [];
   // A fresh channel snapshot has new objects, so its first status is always applied.
@@ -2434,7 +2434,7 @@ function renderHtml() {
   function applyTheme(theme) {
     const pinned = logPinned();
     currentTheme = themes.includes(theme) ? theme : ${JSON.stringify(DEFAULT_THEME)};
-    localStorage.setItem('pi_irc_theme', currentTheme);
+    localStorage.setItem('pi_troutline_theme', currentTheme);
     document.body.setAttribute('data-theme', currentTheme);
     const bitchx = currentTheme === 'bitchx';
     composer.placeholder = bitchx ? '' : 'Message channel, or type / for commands…';
@@ -2531,8 +2531,8 @@ function renderHtml() {
     if (cur) {
       el('topicBar').hidden = !cur.topic;
       el('topicText').textContent = cur.topic || '';
-      el('mircTitle').textContent = \`mIRC32 - [#\${cur.name}]\`;
-      el('macTitle').textContent = \`pi-local / #\${cur.name}\`;
+      el('mircTitle').textContent = \`troutline - [#\${cur.name}]\`;
+      el('macTitle').textContent = \`troutline / #\${cur.name}\`;
 
       // Nicklist Sidebar (Desktop mIRC / Textual / The Lounge / Quassel)
       const agentNick = cur.type === "lobby" ? "@dispatcher" : \`@pi-\${cur.name}\`;
@@ -2753,7 +2753,7 @@ function renderHtml() {
     panel.hidden = !panel.hidden;
     if (panel.hidden) return;
     if (!controlView) showControlResult('Session offline. Reconnect before using controls.');
-    else if (!channel?.controls) showControlResult('This terminal needs an updated /mirc extension.');
+    else if (!channel?.controls) showControlResult('This terminal needs an updated /troutline extension.');
     else if (!controlRequest) void runControl('status');
   }
 
@@ -2771,12 +2771,12 @@ function renderHtml() {
     channel: 'Select a worker or attached terminal.',
     offline: 'Session offline. Reconnect and try again.',
     disconnected: 'Session connection changed. Check it before retrying.',
-    legacy: 'Update the terminal extension and run /mirc again.',
+    legacy: 'Update the terminal extension and run /troutline again.',
     mode: 'Queue clearing is only available for browser workers.',
     pending: 'A session control is already in progress.',
     busy: 'Wait for the session and any queued work to finish.',
     unsupported: 'This Pi version or mode does not support this session control safely.',
-    unverified: 'The terminal could not verify its board connection. Check /mirc before retrying.',
+    unverified: 'The terminal could not verify its board connection. Check /troutline before retrying.',
     timeout: 'No confirmation from Pi. Check the session before retrying.',
   };
   const controlFailures = {
@@ -2943,7 +2943,7 @@ function renderHtml() {
     logGeneration = generation;
     displayed = new Set();
     currentChannel = logChannel = name;
-    localStorage.setItem('pi_irc_channel', name);
+    localStorage.setItem('pi_troutline_channel', name);
     const pending = [];
     loadingHistory = pending;
     log.replaceChildren();
@@ -2954,7 +2954,7 @@ function renderHtml() {
     try {
       const res = await fetch(\`/api/messages?channel=\${encodeURIComponent(name)}\`);
       if (!res.ok) throw new Error('Unable to load history');
-      const snapshot = res.headers.get('X-Mirc-Generation');
+      const snapshot = res.headers.get('X-Troutline-Generation');
       if (snapshot && snapshot !== generation) {
         if (loadingHistory !== pending) return;
         await loadChannels();
@@ -3170,7 +3170,7 @@ function renderHtml() {
   });
 
   (async () => {
-    applyTheme(localStorage.getItem('pi_irc_theme'));
+    applyTheme(localStorage.getItem('pi_troutline_theme'));
     const focusOnStart = composerFocusIfUnchanged();
     await loadChannels();
     const restored = channels.some(c => c.name === currentChannel);
@@ -3185,7 +3185,7 @@ function renderHtml() {
 
 const lan = getLanAddress();
 const LAN_IP = lan?.address ?? '127.0.0.1';
-const hostStop = `mirc-stop-v1:${randomUUID()}`;
+const hostStop = `troutline-stop-v1:${randomUUID()}`;
 let listening = false;
 
 async function handleRequest(req, res) {
@@ -3204,7 +3204,7 @@ async function handleRequest(req, res) {
       {
         ok: listening,
         lanUrl: `http://${LAN_IP}:${PORT}`,
-        ...(local && listening ? { mircHostStop: hostStop, mircStoreId: storeId } : {}),
+        ...(local && listening ? { troutlineHostStop: hostStop, troutlineStoreId: storeId } : {}),
       },
       listening ? 200 : 503,
     );
@@ -3212,7 +3212,7 @@ async function handleRequest(req, res) {
   if (!listening) return controlResponse(res, { ok: false, error: 'Board is not ready.' }, 503);
 
   if (req.method === 'POST' && url.pathname === '/api/host/stop') {
-    if (!local || req.headers['x-mirc-host-stop'] !== hostStop)
+    if (!local || req.headers['x-troutline-host-stop'] !== hostStop)
       return controlResponse(res, { ok: false, error: 'Host stop forbidden.' }, 403);
     await stopBoard(res);
     return;
@@ -3240,7 +3240,7 @@ async function handleRequest(req, res) {
   if (req.method === 'GET' && url.pathname === '/api/messages') {
     const ch = sanitizeChannel(url.searchParams.get('channel') || 'lobby');
     if (meta.channels[ch]?.type === 'rpc' && generations.get(ch))
-      res.setHeader('X-Mirc-Generation', generations.get(ch));
+      res.setHeader('X-Troutline-Generation', generations.get(ch));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(readMessages(ch)));
     return;
@@ -3255,7 +3255,7 @@ async function handleRequest(req, res) {
       (controlId === null || owner.replies.has(controlId));
     res.writeHead(selected ? 200 : 409, {
       'Cache-Control': 'no-store',
-      ...(selected ? { 'X-Mirc-Stream': 'selected' } : {}),
+      ...(selected ? { 'X-Troutline-Stream': 'selected' } : {}),
     });
     res.end();
     return;
@@ -3370,10 +3370,10 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && url.pathname === '/api/attach') {
     const body = await readJsonBody(req);
     if (!listening) return controlResponse(res, { ok: false, error: 'Board is stopping.' }, 503);
-    if (!local || body.mircStoreId !== storeId) {
+    if (!local || body.troutlineStoreId !== storeId) {
       return controlResponse(
         res,
-        { ok: false, error: 'Cannot attach to a different mPiRC store.' },
+        { ok: false, error: 'Cannot attach to a different troutline store.' },
         409,
       );
     }
@@ -3389,7 +3389,7 @@ async function handleRequest(req, res) {
       res.end(
         JSON.stringify({
           ok: false,
-          error: `#${ch} is ${conflict}. Choose a different channel for /mirc.`,
+          error: `#${ch} is ${conflict}. Choose a different channel for /troutline.`,
         }),
       );
       return;
@@ -3541,7 +3541,17 @@ function advertiseLocal({ name, address }) {
   try {
     registrar = spawn(
       '/usr/bin/dns-sd',
-      ['-i', name, '-P', 'mirc', '_http._tcp', 'local', String(PORT), 'mirc.local.', address],
+      [
+        '-i',
+        name,
+        '-P',
+        'troutline',
+        '_http._tcp',
+        'local',
+        String(PORT),
+        'troutline.local.',
+        address,
+      ],
       { stdio: 'ignore' },
     );
   } catch {
@@ -3559,11 +3569,11 @@ async function startBoard() {
   if (localServer) await listen(localServer, '127.0.0.1');
   if (stopping) return;
   listening = true;
-  console.log(`mPiRC LAN URL:   http://${LAN_IP}:${PORT}`);
-  console.log(`mPiRC host URL:  http://127.0.0.1:${PORT}`);
+  console.log(`troutline LAN URL:   http://${LAN_IP}:${PORT}`);
+  console.log(`troutline host URL:  http://127.0.0.1:${PORT}`);
   if (
     process.platform === 'darwin' &&
-    process.env.PI_MIRC_ADVERTISE_LOCAL === '1' &&
+    process.env.PI_TROUTLINE_ADVERTISE_LOCAL === '1' &&
     lan &&
     !lan.address.startsWith('127.')
   ) {
@@ -3581,7 +3591,7 @@ const startup = startBoard();
 try {
   await startup;
 } catch (err) {
-  console.error(`mPiRC could not start: ${err.message}`);
+  console.error(`troutline could not start: ${err.message}`);
   process.exitCode = 1;
   await stopBoard();
 }
