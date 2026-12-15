@@ -686,10 +686,7 @@ function handleRpcEvent(ch, worker, ev) {
     worker.textAccum = '';
     setChannelStatus(ch, 'thinking...', true, Date.now());
   } else if (ev.type === 'tool_execution_start') {
-    const toolName = ev.toolName || 'tool';
-    const argHint = ev.args?.path || ev.args?.command || '';
-    const shortHint = String(argHint).slice(0, 48);
-    setChannelStatus(ch, `running ${toolName}${shortHint ? ` (${shortHint})` : ''}...`, true);
+    setChannelStatus(ch, `running ${ev.toolName || 'tool'}`, true);
   } else if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'text_delta') {
     worker.textAccum += ev.assistantMessageEvent.delta || '';
     setChannelStatus(ch, 'writing response...', true);
