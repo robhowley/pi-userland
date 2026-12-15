@@ -3457,12 +3457,29 @@ test('typed /help submits on the first Enter and posts multiline help without st
   expect(rendered).toContain(
     '\nCommands for supported sessions:\n  /model &lt;provider/model-id&gt;',
   );
-  expect(await state('lobby')).toMatchObject({
-    topic: `Commands: ${newChannelHint} | /theme <name> | /topic <text> | /session | /stop | /abort | /kill [channel] | /help`,
-  });
+  expect(await state('lobby')).not.toHaveProperty('topic');
   expect(await messages('lobby')).toEqual([]);
   expect(await state('work')).toMatchObject({ status: 'offline' });
   expect(await workerStarts(starts)).toEqual([]);
+});
+
+test.each([
+  {
+    topic: `Commands: ${newChannelHint} | /theme <name> | /topic <text> | /session | /stop | /abort | /kill [channel] | /help`,
+    shown: false,
+  },
+  { topic: 'Welcome to the lobby', shown: true },
+])('shows only custom persisted lobby topics ($shown)', async ({ topic, shown }) => {
+  harness = await setup();
+  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.writeFile(
+    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    JSON.stringify({ channels: { lobby: { name: 'lobby', type: 'lobby', topic } } }),
+  );
+  await harness.startBoard();
+  const { node } = await loadBrowser(async (route) => Response.json(await harness.request(route)));
+  expect(node('topicBar').hidden).toBe(!shown);
+  expect(node('topicText').textContent).toBe(shown ? topic : '');
 });
 
 test('typed /session toggles the selected session panel without starting Pi', async () => {
