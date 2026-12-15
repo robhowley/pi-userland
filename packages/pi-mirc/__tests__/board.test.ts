@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
@@ -1206,6 +1207,18 @@ async function startupFailures(channel: string) {
   return log.filter((m) => m.kind === 'system' && m.text.includes('failed to start:'));
 }
 
+async function startupNotices(channel: string) {
+  const log = (await messages(channel)) as { kind: string; text: string }[];
+  return log.filter((m) => m.kind === 'system' && m.text.includes('is still starting'));
+}
+
+async function workerStarts(file: string) {
+  return (await fs.readFile(file, 'utf8').catch(() => ''))
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { pid: number; cwd: string; session: string });
+}
+
 test.each([
   ['override ENOENT', 'could not spawn worker (ENOENT)', 'Check that PI_MIRC_PI'],
   ['PATH ENOENT', 'could not spawn worker (ENOENT)', 'Check that pi is executable'],
@@ -1290,6 +1303,7 @@ test('startup retries do not resend old prompts and flush only the ready attempt
     TEST_RPC_WIRE: wire,
     TEST_RPC_GATE: gate,
     TEST_RPC_STARTUP_STDERR: startupStderr,
+    TEST_RPC_STARTUP_TIMERS: '1',
   });
   const commands = async () =>
     (await fs.readFile(wire, 'utf8').catch(() => ''))
@@ -1321,11 +1335,8 @@ test('startup retries do not resend old prompts and flush only the ready attempt
       if (route === '/api/send') requests.push(body);
       return Response.json(await harness.request(route, body));
     });
-    browser.run('promptNew()', { prompt: () => 'work' });
-    await waitFor(
-      () => browser.run('currentChannel') === 'work',
-      'browser switches to retry channel',
-    );
+    await browser.run("sendRaw('/new work')");
+    expect(browser.run('currentChannel')).toBe('work');
     expect(requests).toEqual([expect.objectContaining({ channel: 'lobby', text: '/new work' })]);
     expect((await reject(2)).text).not.toMatch(/queued|Resend/);
     expect((await commands()).map(({ type }) => type)).toEqual(['get_state', 'get_state']);
@@ -1333,13 +1344,15 @@ test('startup retries do not resend old prompts and flush only the ready attempt
 
     expect(await send('lobby', '/new fresh')).toMatchObject({ switchTo: 'fresh' });
     await waitFor(async () => (await commands()).length === 3, 'fresh channel startup check');
-    expect(await state('fresh')).toMatchObject({ status: 'starting...', online: false });
+    expect(await state('fresh')).toMatchObject({ online: false });
+    const priorNotices = (await startupNotices('work')).length;
     const first = 'fixture-fresh-first-8eee';
     const second = 'fixture-fresh-second-96b9';
     await send('work', first);
     await send('work', second);
-    await waitFor(async () => (await commands()).length === 4, 'ordinary retry get_state');
-    expect(await state('work')).toMatchObject({ status: 'starting...', online: false });
+    await waitFor(async () => (await state('work'))?.status === 'still starting', 'grace period');
+    expect(await state('work')).toMatchObject({ online: false });
+    expect((await commands()).map(({ type }) => type)).toEqual(Array(4).fill('get_state'));
     await fs.writeFile(gate, 'ready');
     await waitFor(
       async () => JSON.stringify(await messages('work')).includes(`fixture received: ${second}`),
@@ -1361,6 +1374,7 @@ test('startup retries do not resend old prompts and flush only the ready attempt
     expect(await messages('work')).toContainEqual(
       expect.objectContaining({ author: 'stderr', text: startupStderr }),
     );
+    expect(await startupNotices('work')).toHaveLength(priorNotices + 1);
     expect(await startupFailures('work')).toHaveLength(2);
   } finally {
     await send('lobby', '/kill fresh');
@@ -1372,12 +1386,15 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
   harness = await setup();
   const wire = path.join(harness.root, 'wire');
   const gate = path.join(harness.root, 'gate');
+  const starts = path.join(harness.root, 'starts');
   const silentSession = path.join(harness.env.PI_MIRC_DIR, 'channels', 'silent.pi.jsonl');
   await harness.startBoard({
     PI_MIRC_HOST_CLI: fixture,
     TEST_RPC_WIRE: wire,
     TEST_RPC_GATE: gate,
     TEST_RPC_SILENT_SESSION: silentSession,
+    TEST_RPC_STARTUP_TIMERS: '1',
+    TEST_RPC_STARTS: starts,
   });
   await fs.writeFile(silentSession, 'fixture-session-contents-659c\n');
   const scenarios = [
@@ -1385,28 +1402,30 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
     ['mismatch', 'stdout observed, but no matching get_state reply'],
   ] as const;
   try {
-    for (const [name] of scenarios) await send('lobby', `/new ${name}`);
+    await send('lobby', '/new silent');
+    await send('lobby', '/new mismatch dropped on timeout');
+    const starting = await waitFor(async () => {
+      const records = await workerStarts(starts);
+      return records.length === 2 ? records : undefined;
+    }, 'both worker launches');
+    await waitFor(async () => {
+      const workers = await Promise.all(scenarios.map(([name]) => state(name)));
+      return workers.every((worker) => worker?.status === 'startup failed');
+    }, 'both handshake timeouts');
     await waitFor(
-      async () => (await fs.readFile(wire, 'utf8').catch(() => '')).trim().split('\n').length === 2,
-      'both get_state requests',
-    );
-    await waitFor(
-      async () => {
-        const workers = await Promise.all(scenarios.map(([name]) => state(name)));
-        return workers.every((worker) => worker?.status === 'startup failed');
-      },
-      'both handshake timeouts',
-      12_000,
+      () => starting.every(({ pid }: { pid: number }) => !alive(pid)),
+      'both workers reaped',
     );
     for (const [name, output] of scenarios) {
       expect(await state(name)).toMatchObject({ online: false });
+      expect(await startupNotices(name)).toHaveLength(1);
       const failures = await startupFailures(name);
       expect(failures).toHaveLength(1);
       const { text } = failures[0]!;
-      expect(text).toContain(`timed out after 10 seconds: ${output}`);
+      expect(text).toContain(`timed out after 30 seconds: ${output}`);
       expect(text).toContain(`Use /new ${name} without a prompt to check startup.`);
       expect(text).not.toMatch(
-        /PI_MIRC_PI|PATH|Resend|fixture-session-contents|not-the-request|wrong-command/,
+        /PI_MIRC_PI|PATH|fixture-session-contents|not-the-request|wrong-command/,
       );
       if (name === 'silent') {
         expect(text).toContain('session file existed at launch');
@@ -1414,13 +1433,29 @@ test('the handshake deadline distinguishes silence from uncorrelated stdout', as
       } else {
         expect(text).toContain('session file absent at launch');
         expect(text).toMatch(/first stdout \+\d+ms/);
+        expect(text).toContain('1 queued prompt was not sent');
       }
     }
     expect(await fs.readFile(silentSession, 'utf8')).toBe('fixture-session-contents-659c\n');
+    await fs.writeFile(gate, 'ready');
+    await send('lobby', '/new mismatch fresh after timeout');
+    await waitFor(
+      async () =>
+        JSON.stringify(await messages('mismatch')).includes(
+          'fixture received: fresh after timeout',
+        ),
+      'retry delivers only the fresh prompt',
+    );
+    const prompts = (await fs.readFile(wire, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .filter(({ type }) => type === 'prompt');
+    expect(prompts.map(({ message }) => message)).toEqual(['fresh after timeout']);
   } finally {
     for (const [name] of scenarios) await send('lobby', `/kill ${name}`);
   }
-}, 15_000);
+});
 
 test('a broken normal-prompt pipe retires its live worker without replaying prompts', async () => {
   harness = await setup();
@@ -1496,7 +1531,7 @@ test('a broken normal-prompt pipe retires its live worker without replaying prom
   }
 });
 
-test('/kill reaps a starting worker that ignores SIGTERM', async () => {
+test('/kill reaps a starting worker and its timers do not affect a ready replacement', async () => {
   harness = await setup();
   const exe = path.join(harness.root, 'stubborn-worker');
   const pidFile = path.join(harness.root, 'worker.pid');
@@ -1506,6 +1541,7 @@ test('/kill reaps a starting worker that ignores SIGTERM', async () => {
   await harness.startBoard({
     PI_MIRC_PI: exe,
     TEST_STUBBORN_PID: pidFile,
+    TEST_RPC_STARTUP_TIMERS: '1',
     TEST_RPC_WIRE: path.join(harness.root, 'wire'),
     TEST_RPC_GATE: path.join(harness.root, 'gate'),
   });
@@ -1519,7 +1555,16 @@ test('/kill reaps a starting worker that ignores SIGTERM', async () => {
     await send('stubborn', '/kill');
     await waitFor(() => !alive(pid), 'starting worker exit after /kill', 1000);
     expect(await state('stubborn')).toBeUndefined();
+
+    await fs.writeFile(path.join(harness.root, 'gate'), 'ready');
+    await send('lobby', '/new stubborn');
+    await waitFor(async () => (await state('stubborn'))?.online, 'ready replacement');
+    await delay(2_000); // Both original deadlines would have elapsed by now.
+    expect(await state('stubborn')).toMatchObject({ status: 'idle', online: true });
+    expect(await startupNotices('stubborn')).toEqual([]);
+    expect(await startupFailures('stubborn')).toEqual([]);
   } finally {
+    await send('lobby', '/kill stubborn');
     const pid = Number(await fs.readFile(pidFile, 'utf8').catch(() => ''));
     if (pid && alive(pid)) {
       process.kill(pid, 'SIGKILL');
@@ -2681,6 +2726,7 @@ async function loadBrowser(
     value = '';
     textContent = '';
     hidden = true;
+    disabled = false;
     selectionEnd = 0;
     children: Element[] = [];
     attributes = new Map<string, string>();
@@ -2736,6 +2782,155 @@ async function loadBrowser(
     event: (name: string, data?: unknown) => listeners.get(name)!({ data: JSON.stringify(data) }),
   };
 }
+
+test('the served form creates a worker with a literal cwd that survives retries and reopening', async () => {
+  harness = await setup();
+  const cwd = path.join(harness.root, ' work <tag> & notes ');
+  const gate = path.join(harness.root, 'gate');
+  const starts = path.join(harness.root, 'starts');
+  await fs.mkdir(cwd);
+  await fs.writeFile(gate, 'reject');
+  const launch = {
+    PI_MIRC_HOST_CLI: fixture,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_WIRE: path.join(harness.root, 'wire'),
+    TEST_RPC_STARTS: starts,
+  };
+  let board = await harness.startBoard(launch);
+  const ready = (channel: string) =>
+    waitFor(async () => (await state(channel))?.online, `${channel} ready`);
+  const statuses: number[] = [];
+  try {
+    const browser = await loadBrowser(async (route, init) => {
+      const res = await harness.fetchBoard(harness.url + route, {
+        method: init?.method ?? 'GET',
+        ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+        headers: {
+          ...Object.fromEntries(new Headers(init?.headers).entries()),
+          ...(init?.method === 'POST' ? { Origin: harness.url } : {}),
+        },
+        signal: AbortSignal.timeout(1000),
+      });
+      if (init?.method === 'POST') statuses.push(res.status);
+      return res;
+    });
+    browser.run("applyTheme('erc'); toggleNewChannel()");
+    const name = browser.node('newChannelName');
+    const directory = browser.node('newChannelCwd');
+    const result = browser.node('newChannelResult');
+    const submit = () => browser.run('submitNewChannel(event)', { event: { preventDefault() {} } });
+    const missing = path.join(cwd, '<missing>');
+    name.value = '#Work--Trees';
+    directory.value = missing;
+    await submit();
+    expect(statuses).toEqual([400]);
+    expect(result.textContent).toBe(`Cannot use host directory ${missing}.`);
+    expect(result).not.toHaveProperty('innerHTML');
+    expect(name.value).toBe('#Work--Trees');
+    expect(directory.value).toBe(missing);
+    expect(await state('work-trees')).toBeUndefined();
+    expect(await workerStarts(starts)).toEqual([]);
+
+    directory.value = cwd;
+    await Promise.all([submit(), submit()]);
+    expect(statuses).toEqual([400, 201]);
+    expect(browser.run('currentChannel')).toBe('work-trees');
+    expect(browser.node('newChannelPanel').hidden).toBe(true);
+    await waitFor(
+      async () => (await state('work-trees'))?.status === 'startup failed',
+      'first attempt fails',
+    );
+    const first = (await workerStarts(starts))[0]!;
+    expect(first.cwd).toBe(await fs.realpath(cwd));
+
+    browser.run('toggleNewChannel()');
+    name.value = 'work-trees';
+    expect(directory.value).toBe('');
+    await submit();
+    expect(statuses.at(-1)).toBe(409);
+    expect(await workerStarts(starts)).toHaveLength(1);
+    await fs.writeFile(gate, 'ready');
+    await send('lobby', '/new work-trees');
+    await ready('work-trees');
+
+    name.value = 'default-cwd';
+    await submit();
+    expect(statuses.at(-1)).toBe(201);
+    await ready('default-cwd');
+    expect((await workerStarts(starts)).at(-1)?.cwd).toBe(await fs.realpath(harness.cwd));
+
+    board.child.kill('SIGTERM');
+    await board.closed;
+    board = await harness.startBoard(launch);
+    await send('lobby', '/new work-trees');
+    await ready('work-trees');
+    await send('work-trees', '/kill');
+    name.value = 'work--trees';
+    await submit(); // Still reserved even without a channel or a fixture session file.
+    expect(statuses.at(-1)).toBe(409);
+    await send('lobby', '/new work-trees');
+    await ready('work-trees');
+    const restored = (await workerStarts(starts)).filter(
+      ({ session }) => session === first.session,
+    );
+    expect(restored.map((record) => record.cwd)).toEqual(Array(4).fill(first.cwd));
+
+    await send('work-trees', '/kill');
+    await fs.rmdir(cwd);
+    await send('lobby', '/new work-trees unsent prompt');
+    expect(await state('work-trees')).toMatchObject({ status: 'startup failed', online: false });
+    const failures = await startupFailures('work-trees');
+    expect(failures).toHaveLength(2); // Initial rejection plus one missing-directory failure.
+    expect(failures.at(-1)!.text).toContain(
+      'Restore access to that directory and retry with /new work-trees',
+    );
+    expect(JSON.stringify(await messages('work-trees'))).not.toContain('unsent prompt');
+    expect(JSON.stringify(await state('work-trees'))).not.toContain('unsent prompt');
+    expect(await workerStarts(starts)).toHaveLength(5);
+  } finally {
+    board.child.kill('SIGTERM');
+    await board.closed;
+  }
+});
+
+test('channel creation rejects invalid requests before saving or starting a worker', async () => {
+  harness = await setup();
+  const file = path.join(harness.root, 'file');
+  const metaFile = path.join(harness.env.PI_MIRC_DIR, 'meta.json');
+  const starts = path.join(harness.root, 'starts');
+  await harness.startBoard({ PI_MIRC_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
+  await fs.writeFile(file, 'not a directory');
+  await fs.writeFile(path.join(harness.env.PI_MIRC_DIR, 'channels', 'saved.pi.jsonl'), 'session');
+  const cases: [number, unknown, Record<string, string>?][] = [
+    [403, { channel: 'cross-origin' }, { Origin: 'http://other.invalid' }],
+    [415, { channel: 'not-json' }, { 'Content-Type': 'text/plain' }],
+    [413, { channel: 'too-large', extra: 'é'.repeat(16_384) }],
+    [400, '{'],
+    [400, { channel: '_bad' }],
+    [400, { channel: 'a'.repeat(65) }],
+    [400, { channel: 'relative', cwd: './project' }],
+    [400, { channel: 'spaces-only', cwd: ' ' }],
+    [400, { channel: 'file', cwd: file }],
+    [400, { channel: 'long-path', cwd: '/' + 'a'.repeat(4096) }],
+    [409, { channel: '#LOBBY' }],
+    [409, { channel: '#Constructor' }],
+    [409, { channel: 'saved' }],
+  ];
+  for (const [status, body, headers] of cases) {
+    const response = await harness.fetchBoard(`${harness.url}/api/channels`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    });
+    expect(response.status, JSON.stringify(body).slice(0, 80)).toBe(status);
+    expect(await response.json()).toMatchObject({ ok: false, error: expect.any(String) });
+  }
+  await send('lobby', '/new constructor');
+  await send('lobby', '/new __proto__');
+  expect(await harness.request('/api/channels')).toMatchObject([{ name: 'lobby' }]);
+  await expect(fs.stat(metaFile)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await workerStarts(starts)).toEqual([]);
+});
 
 async function watchReadout(initialChannel: string) {
   const browser = await loadBrowser(
@@ -3224,6 +3419,10 @@ test('default header and all skins ship with the original LAN plus loopback list
   expect(startup).toMatch(/<span[^>]*aria-hidden="true">[^<]*╚/);
   expect(startup).toContain('<code>/new &lt;channel&gt;</code> here');
   expect(startup).toContain('<code>/mirc [channel]</code> in Pi');
+  expect(html).toMatch(
+    /id="sessionToggle"[^\n]+\n\s*<button[^\n]+onclick="toggleNewChannel\(\)">New channel<\/button>/,
+  );
+  expect(html).toMatch(/id="mircNew"[^\n]+onclick="toggleNewChannel\(\)">New<\/button>/);
   expect([...html.matchAll(/<option value="([a-z]+)">/g)].map((match) => match[1])).toEqual([
     'default',
     'bitchx',

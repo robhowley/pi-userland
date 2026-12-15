@@ -3,6 +3,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
@@ -37,7 +38,8 @@ const CHANNELS_DIR = path.join(DATA_DIR, 'channels');
 const META_FILE = path.join(DATA_DIR, 'meta.json');
 const WORKER_CLI = process.env.PI_MIRC_PI;
 const HOST_CLI = process.env.PI_MIRC_HOST_CLI;
-const WORKER_START_TIMEOUT = 10_000;
+const WORKER_START_NOTICE = 10_000;
+const WORKER_START_TIMEOUT = 30_000;
 const HANDSHAKE_ID = 'mirc-ready';
 const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
@@ -257,13 +259,33 @@ function detachChannel(ch, owner, text = `Terminal session detached from #${ch}`
   setChannelStatus(ch, 'detached', false);
 }
 
+function clearStartupTimers(worker) {
+  clearTimeout(worker.startupNotice);
+  clearTimeout(worker.startupDeadline);
+}
+
 function releaseWorker(ch, worker) {
   if (rpcWorkers.get(ch) !== worker) return false;
   rpcWorkers.delete(ch);
-  clearTimeout(worker.startupDeadline);
+  clearStartupTimers(worker);
   disconnectControls(worker);
   worker.lifetime.abort();
   return true;
+}
+
+function canUseDirectory(cwd) {
+  try {
+    if (!fs.statSync(cwd).isDirectory()) return false;
+    fs.accessSync(cwd, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function boundRpcCwd(ch) {
+  const cwd = meta.rpcCwds?.[ch];
+  return typeof cwd === 'string' ? cwd : undefined;
 }
 
 function ensureRpcWorker(ch) {
@@ -271,7 +293,16 @@ function ensureRpcWorker(ch) {
   if (!info || info.type !== 'rpc') return null;
   if (rpcWorkers.has(ch)) return rpcWorkers.get(ch);
 
-  const cwd = info.cwd && fs.existsSync(info.cwd) ? info.cwd : process.cwd();
+  const boundCwd = boundRpcCwd(ch);
+  if (boundCwd && !canUseDirectory(boundCwd)) {
+    setChannelStatus(ch, 'startup failed', false);
+    appendMessage(ch, {
+      kind: 'system',
+      text: `pi-${ch} failed to start: cannot use host directory ${boundCwd}. Restore access to that directory and retry with /new ${ch} without a prompt, or create a channel with a different name and directory.`,
+    });
+    return null;
+  }
+  const cwd = boundCwd ?? (info.cwd && fs.existsSync(info.cwd) ? info.cwd : process.cwd());
   const hostEntry = !WORKER_CLI && HOST_CLI;
   const executable = WORKER_CLI || (hostEntry ? process.execPath : 'pi');
   const sessionFile = channelSessionPath(ch);
@@ -309,7 +340,17 @@ function ensureRpcWorker(ch) {
   let stderr = '';
   let writeError;
   let buffer = '';
+  const awaitingReady = () => rpcWorkers.get(ch) === worker && !worker.ready;
+  worker.startupNotice = setTimeout(() => {
+    if (!awaitingReady()) return;
+    setChannelStatus(ch, 'still starting', false);
+    appendMessage(ch, {
+      kind: 'system',
+      text: `pi-${ch} is still starting. Waiting for RPC readiness.`,
+    });
+  }, WORKER_START_NOTICE);
   worker.startupDeadline = setTimeout(() => {
+    if (!awaitingReady()) return;
     const output =
       stages['first stdout'] === undefined
         ? 'no stdout observed'
@@ -419,7 +460,7 @@ function ensureRpcWorker(ch) {
           );
           continue;
         }
-        clearTimeout(worker.startupDeadline);
+        clearStartupTimers(worker);
         worker.ready = true;
         worker.readout = workerReadout(event.data);
         setChannelStatus(ch, 'idle', false);
@@ -581,6 +622,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
 
   if (info.type === 'rpc') {
     const worker = ensureRpcWorker(ch);
+    if (!worker) return;
     appendMessage(ch, { kind: 'chat', author, text });
     if (worker.ready) worker.sendPrompt(text);
     else worker.pending.push(text);
@@ -599,6 +641,20 @@ const VALID_THEMES = [
   'colloquy',
   'glowingbear',
 ];
+
+function createRpcChannel(ch, topic, cwd) {
+  meta.channels[ch] = {
+    name: ch,
+    type: 'rpc',
+    topic: topic || `RPC worker #${ch}`,
+    cwd: cwd || process.cwd(),
+    status: 'offline',
+    busy: false,
+  };
+  if (cwd) (meta.rpcCwds ??= {})[ch] = cwd;
+  saveMeta(meta);
+  broadcast('channels', getChannelList());
+}
 
 function handleBoardCommand(ch, cmd, parts, author) {
   if (cmd === '/theme') {
@@ -638,22 +694,12 @@ function handleBoardCommand(ch, cmd, parts, author) {
       return {};
     }
     if (!meta.channels[target]) {
-      meta.channels[target] = {
-        name: target,
-        type: 'rpc',
-        topic: initialPrompt || `RPC worker #${target}`,
-        cwd: process.cwd(),
-        status: 'offline',
-        busy: false,
-      };
-      saveMeta(meta);
-      broadcast('channels', getChannelList());
+      const cwd = boundRpcCwd(target);
+      createRpcChannel(target, cwd ? undefined : initialPrompt, cwd);
       appendMessage(ch, { kind: 'system', author: 'system', text: `Created channel #${target}` });
     }
-    ensureRpcWorker(target);
-    if (initialPrompt) {
-      sendPromptToChannel(target, initialPrompt, author);
-    }
+    if (initialPrompt) sendPromptToChannel(target, initialPrompt, author);
+    else ensureRpcWorker(target);
     return { switchTo: target };
   }
 
@@ -820,19 +866,24 @@ function getChannelList() {
   }));
 }
 
-function readJsonBody(req, limit = Infinity) {
+function readJsonBody(req, limit = Infinity, tooLarge = {}) {
   return new Promise((resolve) => {
-    let body = '';
+    const chunks = [];
     let length = 0;
-    req.setEncoding('utf8');
     req.on('data', (chunk) => {
+      if (length > limit) return;
       length += chunk.length;
-      if (length <= limit) body += chunk;
+      if (length <= limit) chunks.push(chunk);
+      else {
+        chunks.length = 0;
+        resolve(tooLarge);
+      }
     });
     req.on('error', () => resolve({}));
     req.on('end', () => {
+      if (length > limit) return;
       try {
-        resolve(length <= limit ? (JSON.parse(body || '{}') ?? {}) : {});
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') ?? {});
       } catch {
         resolve({});
       }
@@ -844,6 +895,42 @@ function controlResponse(res, result, status = 200) {
   if (res.destroyed) return;
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(result));
+}
+
+async function handleCreateChannel(req, res, base) {
+  const fail = (status, error) => controlResponse(res, { ok: false, error }, status);
+  if (req.headers.origin !== undefined && req.headers.origin !== new URL(base).origin)
+    return fail(403, 'Create channels from this board.');
+  if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json')
+    return fail(415, 'Send the channel request as JSON.');
+
+  const body = await readJsonBody(req, 32 * 1024, null);
+  if (!listening) return fail(503, 'Board is stopping.');
+  if (res.destroyed) return;
+  if (body === null) return fail(413, 'Keep the channel request within 32 KiB.');
+  const name = typeof body.channel === 'string' ? body.channel.replace(/^#/, '') : '';
+  if (name.length > 64 || !/^[a-z0-9]/i.test(name))
+    return fail(400, 'Enter a channel name of 1 to 64 characters starting with a letter or digit.');
+  const ch = sanitizeChannel(name);
+  if (
+    meta.channels[ch] ||
+    Object.hasOwn(meta.rpcCwds ?? {}, ch) ||
+    fs.existsSync(channelSessionPath(ch))
+  )
+    return fail(
+      409,
+      `#${ch} is already in use or reserved by a saved session. Choose another name.`,
+    );
+
+  const cwd = body.cwd;
+  if (cwd !== undefined && cwd !== '') {
+    if (typeof cwd !== 'string' || cwd.length > 4096 || !path.isAbsolute(cwd))
+      return fail(400, 'Enter an absolute host directory path of at most 4,096 characters.');
+    if (!canUseDirectory(cwd)) return fail(400, `Cannot use host directory ${cwd}.`);
+  }
+  createRpcChannel(ch, undefined, cwd);
+  ensureRpcWorker(ch);
+  controlResponse(res, { ok: true, switchTo: ch }, 201);
 }
 
 async function handleBrowserControl(req, res) {
@@ -1179,6 +1266,8 @@ function renderHtml() {
       font-family: Tahoma, sans-serif;
     }
     .mirc-toolbtn {
+      font: inherit;
+      color: inherit;
       padding: 2px 6px;
       background: #c0c0c0;
       border-top: 1px solid #fff;
@@ -1315,7 +1404,15 @@ function renderHtml() {
     }
     [data-theme="erc"] .topic-bar { background: #1c1c1c; border-bottom: none; padding-bottom: 2px; }
     .topic-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .controls-right { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+    .controls-right {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+      max-width: 100%;
+    }
     .theme-select {
       font-family: var(--font-mono);
       font-size: 11px;
@@ -1596,12 +1693,12 @@ function renderHtml() {
     }
     .group-label { color: var(--human); font-weight: bold; }
     .session-group input[type="text"] { flex: 0 1 15em; padding: 3px 6px; }
-    .session-group .pill, .delivery .pill, #sessionToggle { color: var(--text); min-height: 28px; }
+    .session-group .pill, .delivery .pill, .controls-right .pill { color: var(--text); min-height: 28px; }
     [data-theme="mirc"] .session-group .pill,
     [data-theme="mirc"] .delivery .pill,
-    [data-theme="mirc"] #sessionToggle { color: #000; }
+    [data-theme="mirc"] .controls-right .pill { color: #000; }
     .pill:disabled, .session-group select:disabled { opacity: .55; cursor: default; }
-    .session-panel :focus-visible, #sessionToggle:focus-visible, .delivery :focus-visible {
+    .session-panel :focus-visible, .controls-right .pill:focus-visible, .delivery :focus-visible {
       outline: 2px solid var(--status);
       outline-offset: 1px;
     }
@@ -1623,7 +1720,7 @@ function renderHtml() {
       <div class="mirc-winbtns"><span>_</span><span>□</span><span>×</span></div>
     </div>
     <div class="mirc-toolbar">
-      <span class="mirc-toolbtn" onclick="promptNew()">New</span>
+      <button class="mirc-toolbtn" id="mircNew" type="button" aria-expanded="false" aria-controls="newChannelPanel" onclick="toggleNewChannel()">New</button>
       <span class="mirc-toolbtn" onclick="promptTopic()">Topic</span>
       <span class="mirc-toolbtn" onclick="sendRaw('/stop')">Abort</span>
       <span class="mirc-toolbtn" onclick="promptTheme()">Theme</span>
@@ -1676,8 +1773,22 @@ function renderHtml() {
       </select>
       <span class="badge" id="typeBadge">lobby</span>
       <button class="pill" type="button" id="sessionToggle" aria-expanded="false" aria-controls="sessionPanel" onclick="toggleSession()" hidden>Session</button>
+      <button class="pill" type="button" id="newChannelToggle" aria-expanded="false" aria-controls="newChannelPanel" onclick="toggleNewChannel()">New channel</button>
     </div>
   </div>
+
+  <form class="session-panel" id="newChannelPanel" aria-label="New channel" onsubmit="submitNewChannel(event)" hidden>
+    <div class="session-group">
+      <label for="newChannelName">Channel name</label>
+      <input id="newChannelName" type="text" maxlength="65" autocomplete="off" required />
+    </div>
+    <div class="session-group">
+      <label for="newChannelCwd">Working directory on the host</label>
+      <input id="newChannelCwd" type="text" maxlength="4096" autocomplete="off" placeholder="Default: board directory" />
+      <button class="pill" type="submit" id="newChannelSubmit">Create channel</button>
+    </div>
+    <p class="control-result" id="newChannelResult" role="status"></p>
+  </form>
 
   <section class="session-panel" id="sessionPanel" aria-label="Session controls" hidden>
     <div class="session-group">
@@ -1714,7 +1825,6 @@ function renderHtml() {
   <div class="status-line" id="statusLine"></div>
   <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
   <div class="quick-pills">
-    <button class="pill" type="button" onclick="promptNew()">+ /new</button>
     <button class="pill" type="button" onclick="sendRaw('/stop')">/stop</button>
     <button class="pill" type="button" onclick="promptTopic()">/topic</button>
     <button class="pill" type="button" onclick="promptTheme()">/theme</button>
@@ -2265,9 +2375,43 @@ function renderHtml() {
     }
   }
 
-  function promptNew() {
-    const name = prompt("New channel name (e.g. auth-fix):");
-    if (name) sendRaw("/new " + name.trim());
+  function toggleNewChannel(open = el('newChannelPanel').hidden) {
+    el('newChannelPanel').hidden = !open;
+    for (const id of ['newChannelToggle', 'mircNew']) el(id).setAttribute('aria-expanded', String(open));
+    if (open) el('newChannelName').focus();
+  }
+
+  async function submitNewChannel(event) {
+    event.preventDefault();
+    const button = el('newChannelSubmit');
+    if (button.disabled) return;
+    const name = el('newChannelName');
+    const cwd = el('newChannelCwd');
+    const result = el('newChannelResult');
+    button.disabled = true;
+    result.textContent = '';
+    try {
+      const res = await fetch('/api/channels', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ channel: name.value, cwd: cwd.value }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        result.textContent = data.error;
+        return;
+      }
+      await loadChannels();
+      await switchChannel(data.switchTo);
+      name.value = '';
+      cwd.value = '';
+      toggleNewChannel(false);
+      composer.focus();
+    } catch {
+      result.textContent = 'Lost contact with the board. Check the channel list before retrying.';
+    } finally {
+      button.disabled = false;
+    }
   }
 
   function promptTopic() {
@@ -2319,7 +2463,8 @@ const hostStop = `mirc-stop-v1:${randomUUID()}`;
 let listening = false;
 
 async function handleRequest(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const base = `http://${req.headers.host || 'localhost'}`;
+  const url = new URL(req.url, base);
   // Host and proxy headers cannot authorize a stop. Browser POSTs cannot omit Origin
   // and set this custom header, and there is no CORS authorization for the route.
   const local = req.socket.remoteAddress === '127.0.0.1' && req.headers.origin === undefined;
@@ -2353,6 +2498,11 @@ async function handleRequest(req, res) {
   if (req.method === 'GET' && url.pathname === '/api/channels') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(getChannelList()));
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/channels') {
+    await handleCreateChannel(req, res, base);
     return;
   }
 
