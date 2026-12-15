@@ -184,6 +184,56 @@ function holdFirstPiStreamThroughClose() {
   return { url, release, frames: () => buffered?.toString() };
 }
 
+test('history returns empty, short, and unterminated final JSONL records without changing the store', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const logs = path.join(harness.env.PI_MIRC_DIR, 'channels');
+  const row = { id: 'last', channel: 'short', text: 'café & <tag>' };
+  const short = '\u00a0 \n'.repeat(9000) + JSON.stringify(row) + ' \t';
+  await fs.writeFile(path.join(logs, 'empty.jsonl'), '');
+  await fs.writeFile(path.join(logs, 'blank.jsonl'), ' \n\t\r\n');
+  await fs.writeFile(path.join(logs, 'short.jsonl'), short);
+  for (const channel of ['missing', 'empty', 'blank']) expect(await messages(channel)).toEqual([]);
+  expect(await messages('short')).toEqual([row]);
+  expect(await fs.readFile(path.join(logs, 'short.jsonl'), 'utf8')).toBe(short);
+});
+
+test('history keeps the latest 120 JSONL rows, including a long row with UTF-8 across a read boundary', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const rows = Array.from({ length: 128 }, (_, i) => ({
+    id: String(i),
+    channel: 'work',
+    text: `row ${i} · café`,
+  }));
+  const encode = (entries: typeof rows) =>
+    entries.map((entry) => JSON.stringify(entry)).join('\r\n');
+  const rest = `\r\n\n${encode(rows.slice(11))}\n\u3000 `;
+  // Split a code point across the first 32 KiB of the reverse read. This row
+  // spans several reads, and the old malformed row is outside the retained tail.
+  rows[10]!.text =
+    'a'.repeat(100_000) + '😀' + 'b'.repeat(32 * 1024 - 3 - Buffer.byteLength(`"}${rest}`));
+  const history = Buffer.from(`\nnot JSON\n${encode(rows.slice(0, 11))}${rest}`);
+  expect(history.at(-32 * 1024)).toBe(0x9f);
+  const log = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.jsonl');
+  await fs.writeFile(log, history);
+  expect(await messages('work')).toEqual(rows.slice(-120));
+  expect(await fs.readFile(log)).toEqual(history);
+});
+
+test('history still errors on a whitespace-only interior JSONL row in the retained tail', async () => {
+  harness = await setup();
+  const board = await harness.startBoard();
+  const log = path.join(harness.env.PI_MIRC_DIR, 'channels', 'work.jsonl');
+  await fs.writeFile(
+    log,
+    '{"id":"first"}\n' + ' \r\n'.repeat(11_000) + '{"id":"last"}\n'.repeat(119),
+  );
+  await expect(messages('work')).rejects.toThrow();
+  await board.closed;
+  expect(board.stderr()).toContain('SyntaxError');
+});
+
 test('/mirc reports a board bind failure, then starts, attaches and detaches on retry', async () => {
   harness = await setup();
   const { command, ui, emit, sendUserMessage } = extension();
@@ -5842,6 +5892,122 @@ test('BitchX appends startup once, preserves a scrolled-up reader, and switches 
   expect(log.children).not.toContain(splash);
   expect(log.children.map((child) => child.className)).not.toContain('startup-splash');
   expect(await messages('lobby')).toHaveLength(3);
+});
+
+test('only skips an identical status already applied to the current channel snapshot', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const work = { name: 'work', type: 'rpc', slashNames: ['fixture'] };
+  const lobby = { name: 'lobby', type: 'lobby' };
+  const status = {
+    channel: 'work',
+    status: 'writing response...',
+    busy: true,
+    turnStart: Date.now(),
+    online: true,
+    controls: true,
+    sessionSettings: true,
+    controlView: 'view-a',
+    readout: { provider: 'fixture', modelId: 'old', level: 'low' },
+  };
+  const snapshot = [lobby, { ...work, ...status, busy: false }];
+  let load = () => Promise.resolve(Response.json(snapshot));
+  const { node, event, run } = await loadBrowser(
+    (route) => (route === '/api/channels' ? load() : Promise.resolve(Response.json([]))),
+    'work',
+  );
+  event('channels', snapshot);
+  const renders = vi.fn();
+  run('const render = renderTabs; renderTabs = () => { countRender(); render(); };', {
+    countRender: renders,
+  });
+  const input = node('input');
+  input.focus();
+  input.value = 'unsent draft';
+  input.setSelectionRange(2, 2);
+  node('log').scrollHeight = 500;
+  node('log').clientHeight = 100;
+  node('log').scrollTop = 200;
+  event('status', status);
+  event('status', status);
+  expect(renders).toHaveBeenCalledTimes(1);
+  expect(node('bitchxActivity').textContent).toBe('[Act: 2]');
+  expect([input.value, input.selectionEnd, node('log').scrollTop]).toEqual([
+    'unsent draft',
+    2,
+    200,
+  ]);
+  expect(run('document.activeElement')).toBe(input);
+
+  const sessionPanel = node('sessionPanel');
+  sessionPanel.hidden = false;
+  const model = { ...status, readout: { ...status.readout, modelId: 'new' } };
+  event('status', model);
+  expect(node('bitchxModel').textContent).toContain('new');
+  expect(sessionPanel.hidden).toBe(false);
+  const nextTurn = { ...model, turnStart: status.turnStart + 1000 };
+  event('status', nextTurn);
+  expect(run("channels.find(c => c.name === 'work').turnStart")).toBe(nextTurn.turnStart);
+  const replacement = { ...nextTurn, controlView: 'view-b' };
+  event('status', replacement);
+  expect(sessionPanel.hidden).toBe(true);
+  expect(run('controlView')).toBe('view-b');
+  expect(run("channels.find(c => c.name === 'work').slashNames")).toEqual([]);
+
+  await run("switchChannel('lobby')");
+  event('status', { ...replacement, busy: false });
+  expect(node('bitchxActivity').textContent).toBe('[Act: none]');
+  event('status', replacement);
+  expect(node('bitchxActivity').textContent).toBe('[Act: 2]');
+  event('error');
+  expect(node('bitchxActivity').textContent).toBe('[Act: —]');
+  event('channels', snapshot);
+  expect(node('bitchxActivity').textContent).toBe('[Act: none]');
+  event('status', replacement);
+  expect(node('bitchxActivity').textContent).toBe('[Act: 2]');
+
+  // A repeated status still outranks a channels request that started before it.
+  let resolve!: (response: Response) => void;
+  load = () =>
+    new Promise((done) => {
+      resolve = done;
+    });
+  const staleLoad = run('loadChannels()');
+  event('status', replacement);
+  resolve(Response.json(snapshot));
+  await staleLoad;
+  expect(run("channels.find(c => c.name === 'work').busy")).toBe(true);
+
+  load = () => Promise.resolve(Response.json(snapshot));
+  await run('loadChannels()');
+  expect(run("channels.find(c => c.name === 'work').busy")).toBe(false);
+  event('status', replacement);
+  expect(run("channels.find(c => c.name === 'work').busy")).toBe(true);
+});
+
+test('identical irssi statuses refresh elapsed time before the 500 ms timer fires', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const work = { name: 'work', type: 'rpc' };
+  const { node, event, run } = await loadBrowser(
+    async (route) => Response.json(route === '/api/channels' ? [work] : []),
+    'work',
+    'irssi',
+  );
+  event('channels', [work]);
+  const clock = { now: 1_000 };
+  run('Date.now = () => clock.now', { clock });
+  const status = {
+    channel: 'work',
+    status: 'writing response...',
+    busy: true,
+    turnStart: clock.now,
+  };
+  event('status', status);
+  expect(node('statusLine').textContent).toContain('[writing response... 0.0s]');
+  clock.now += 100;
+  event('status', status);
+  expect(node('statusLine').textContent).toContain('[writing response... 0.1s]');
 });
 
 test('BitchX terminal chrome is shipped with the original LAN plus loopback listener requests', async () => {
