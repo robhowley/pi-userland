@@ -2161,16 +2161,11 @@ function renderHtml() {
       max-width: 45%;
       color: var(--ansi-cyan);
     }
-    [data-theme="bitchx"] .composer:has(#input:focus-visible) .bitchx-prompt {
-      color: var(--ansi-white);
-      text-decoration: underline;
-    }
     [data-theme="bitchx"] #input {
       padding: 6px 0;
       border: 0;
       border-radius: 0;
       background: transparent;
-      outline: none;
       caret-color: var(--ansi-white);
       caret-shape: block;
     }
@@ -2333,7 +2328,6 @@ function renderHtml() {
   </div>
   <div class="bitchx-telemetry" id="bitchxTelemetry">
     <span id="bitchxWindow"></span>
-    <span id="bitchxWorkers"></span>
     <span id="bitchxModel"></span>
     <span id="bitchxState"></span>
   </div>
@@ -2411,6 +2405,21 @@ function renderHtml() {
     renderSlash();
   });
 
+  // A delayed response must not take focus after a newer interaction.
+  let focusActivity = 0;
+  const recordFocusActivity = () => { focusActivity++; };
+  for (const event of ['pointerdown', 'wheel', 'focusin', 'input']) {
+    document.addEventListener(event, recordFocusActivity, { capture: true, passive: true });
+  }
+  window.addEventListener('blur', recordFocusActivity);
+
+  function composerFocusIfUnchanged() {
+    const activity = focusActivity;
+    const active = document.activeElement;
+    return () => activity === focusActivity && active === document.activeElement && document.hasFocus() &&
+      !document.querySelector(':modal') && document.getSelection()?.isCollapsed !== false;
+  }
+
   function updateCursor() {
     el('bitchxCursor').hidden = composing || !!composer.value;
   }
@@ -2468,7 +2477,7 @@ function renderHtml() {
         button.type = 'button';
         button.value = c.name;
         button.title = '#' + c.name;
-        button.onclick = () => switchChannel(c.name);
+        button.onclick = () => switchChannel(c.name, true);
         return button;
       });
       windows.replaceChildren(...buttons);
@@ -2483,12 +2492,10 @@ function renderHtml() {
     restoreFocus?.focus();
 
     const activity = channels.flatMap((c, i) => c.busy ? [i + 1] : []);
-    const activeWorkers = channels.filter(c => c.type === 'rpc' && c.online).length;
     const act = el('bitchxActivity');
     act.textContent = \`[Act: \${controlsConnected ? activity.join(',') || 'none' : '—'}]\`;
     act.title = act.textContent;
     el('bitchxWindow').textContent = \`[W:\${number || '—'}/\${target}]\`;
-    el('bitchxWorkers').textContent = \`[Workers: \${controlsConnected ? activeWorkers + ' active' : '—'}]\`;
     const readout = controlsConnected && cur?.readout;
     const model = el('bitchxModel');
     model.textContent = readout ? formatReadout(readout) : '[M:—]';
@@ -2513,7 +2520,7 @@ function renderHtml() {
         ? \`[\${idx + 1}:#\${c.name}\${c.busy ? "*" : ""}]\`
         : \`#\${c.name}\`;
       const showDot = !["irssi", "erc", "mirc"].includes(currentTheme);
-      return \`<button class="tab \${active}" onclick="switchChannel('\${c.name}')">\${showDot ? \`<span class="dot \${dotClass}"></span>\` : ""}\${label}</button>\`;
+      return \`<button class="tab \${active}" onclick="switchChannel('\${c.name}', true)">\${showDot ? \`<span class="dot \${dotClass}"></span>\` : ""}\${label}</button>\`;
     }).join("");
 
     // Glowing Bear hotlist
@@ -2918,9 +2925,12 @@ function renderHtml() {
     parent.appendChild(div);
   }
 
-  async function switchChannel(name) {
+  async function switchChannel(name, focusComposer = false) {
     const generation = channels.find(c => c.name === name)?.generation;
-    if (name === logChannel && generation === logGeneration) return;
+    if (name === logChannel && generation === logGeneration) {
+      if (focusComposer) composer.focus({ preventScroll: true });
+      return;
+    }
     if (currentChannel !== name) { navigation++; resetControls(); }
     logGeneration = generation;
     displayed = new Set();
@@ -2930,6 +2940,7 @@ function renderHtml() {
     loadingHistory = pending;
     log.replaceChildren();
     renderTabs();
+    if (focusComposer) composer.focus({ preventScroll: true });
     let msgs = [];
     let failed = false;
     try {
@@ -3001,7 +3012,8 @@ function renderHtml() {
     const nav = navigation;
     const epoch = controlEpoch;
     const [token] = text.trimStart().split(/\\s+/, 1);
-    const slap = token.toLowerCase() === slapCommand;
+    const cmd = token.toLowerCase();
+    const slap = cmd === slapCommand;
     const { target, error } = sendTarget(text);
     if (error) return { ok: false, error };
     const staleDraft = draftFor && (draftFor.name === target.name
@@ -3014,7 +3026,10 @@ function renderHtml() {
       if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
       draftFor = { name: target.name, generation: target.generation };
     }
-    const needsLiveView = token.toLowerCase() === '/new' || (token.startsWith('/') && !boardNames.includes(token.toLowerCase()));
+    const active = document.activeElement;
+    const fromComposer = active === composer || (request?.submitter && (active === request.submitter || active === document.body));
+    const focusAfterNavigation = request && (cmd === '/open' || cmd === '/kill') && fromComposer && composerFocusIfUnchanged();
+    const needsLiveView = cmd === '/new' || (token.startsWith('/') && !boardNames.includes(cmd));
     const view = slap ? draftFor.view ?? null : needsLiveView ? controlView : target.controlView ?? null;
     const generation = slap ? draftFor.generation ?? null : target.generation;
     if (text.trim() === '/compact') showControlResult(compactProgress);
@@ -3037,7 +3052,8 @@ function renderHtml() {
     if (data.switchTo || data.generation) {
       await loadChannels();
       if (nav !== navigation || epoch !== controlEpoch || (data.generation && data.generation !== channels.find(c => c.name === currentChannel)?.generation)) return;
-      const switching = switchChannel(data.switchTo || currentChannel);
+      const focus = data.switchTo && focusAfterNavigation && focusAfterNavigation();
+      const switching = switchChannel(data.switchTo || currentChannel, focus);
       const destination = navigation;
       const destinationEpoch = controlEpoch;
       await switching;
@@ -3074,7 +3090,7 @@ function renderHtml() {
     const epoch = controlEpoch;
     const revision = draftRevision;
     if ((slash && slashRequest?.epoch === epoch) || (pendingDraft?.revision === revision && pendingDraft.text === text && pendingDraft.navigation === navigation)) return;
-    const request = { epoch, text, revision, navigation };
+    const request = { epoch, text, revision, navigation, submitter: e.submitter };
     pendingDraft = request;
     if (slash) slashRequest = request;
     updateCursor();
@@ -3147,8 +3163,12 @@ function renderHtml() {
 
   (async () => {
     applyTheme(localStorage.getItem('pi_irc_theme'));
+    const focusOnStart = composerFocusIfUnchanged();
     await loadChannels();
-    await switchChannel(channels.some(c => c.name === currentChannel) ? currentChannel : 'lobby');
+    const restored = channels.some(c => c.name === currentChannel);
+    const focus = restored && !logChannel && document.activeElement === document.body &&
+      matchMedia('(hover: hover) and (pointer: fine)').matches && focusOnStart();
+    await switchChannel(restored ? currentChannel : 'lobby', focus);
   })();
 </script>
 </body>
