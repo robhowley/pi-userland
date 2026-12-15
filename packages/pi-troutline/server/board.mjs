@@ -377,23 +377,36 @@ function readMessages(ch) {
     const stat = fs.fstatSync(fd);
     const chunks = [];
     let lines;
+    // Keep one complete row before the retained rows as a guard against trimming.
+    let neededLFs = limit + 1;
     for (let end = stat.isFile() ? stat.size : 0, span = 32 * 1024; end > 0; span *= 2) {
       const start = Math.max(0, end - span);
       const chunk = Buffer.allocUnsafe(end - start);
       if (fs.readSync(fd, chunk, 0, chunk.length, start) !== chunk.length) break;
-      chunks.unshift(chunk);
-      const tail = chunks.length === 1 ? chunk : Buffer.concat(chunks);
-      // A nonzero start may bisect a line or a UTF-8 character. Trim only whole rows.
-      const firstLine = start ? tail.indexOf(10) + 1 : 0;
-      if (!start || firstLine) {
-        const suffix = historyLines(tail.toString('utf8', firstLine));
-        // Require a previous nonblank row so trimming this suffix cannot hide a
-        // whitespace-only interior line that the full-file parser would keep.
+      // An LF at EOF ends the last row; it doesn't start another one.
+      let lf = end === stat.size && chunk.at(-1) === 10 ? chunk.length - 1 : chunk.length;
+      while (start && lf > 0 && neededLFs) {
+        lf = chunk.lastIndexOf(10, lf - 1);
+        if (lf === -1) break;
+        neededLFs--;
+      }
+      if (!start || !neededLFs) {
+        const first = start ? chunk.subarray(lf + 1) : chunk;
+        const tail = chunks.length ? Buffer.concat([first, ...chunks]) : first;
+        const text = tail.toString('utf8');
+        let suffix = historyLines(text);
+        if (start && suffix.length <= limit) {
+          // Blank lines don't count. Try all complete rows already in memory.
+          suffix = historyLines(chunk.toString('utf8', chunk.indexOf(10) + 1, lf + 1) + text);
+        }
+        // Trimming a suffix must not hide a whitespace-only interior row.
         if (!start || suffix.length > limit) {
           lines = suffix;
           break;
         }
+        neededLFs = 1;
       }
+      chunks.unshift(chunk);
       end = start;
     }
     // Preserve whole-file behavior for non-regular files and short reads.

@@ -216,7 +216,8 @@ test('history keeps the latest 120 JSONL rows, including a long row with UTF-8 a
   }));
   const encode = (entries: typeof rows) =>
     entries.map((entry) => JSON.stringify(entry)).join('\r\n');
-  const rest = `\r\n\n${encode(rows.slice(11))}\n\u3000 `;
+  // Empty lines count as LF bytes but not as retained rows.
+  const rest = `\r\n${'\n'.repeat(150)}${encode(rows.slice(11))}\n\u3000 `;
   // Split a code point across the first 32 KiB of the reverse read. This row
   // spans several reads, and the old malformed row is outside the retained tail.
   rows[10]!.text =
