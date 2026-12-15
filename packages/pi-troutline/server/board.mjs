@@ -1701,6 +1701,7 @@ const COMMAND_REFERENCE_HTML = `<section class="command-reference"><h2>${escapeH
       .join('')}</dl>${notes.map((note) => `<p>${escapeHtml(note)}</p>`).join('')}</section>`,
 ).join('')}</section>`;
 
+let htmlBytes;
 function renderHtml() {
   return `<!doctype html>
 <html lang="en">
@@ -3835,7 +3836,8 @@ async function routeRequest(req, res, url, base, local) {
 
   if (req.method === 'GET' && url.pathname === '/') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(renderHtml());
+    htmlBytes ??= Buffer.from(renderHtml());
+    res.end(htmlBytes);
     return;
   }
 

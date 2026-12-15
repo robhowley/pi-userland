@@ -8018,9 +8018,17 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
   expect(await harness.request('/api/health')).toMatchObject({
     lanUrl: `http://${lan}:${harness.port}`,
   });
-  const html = await (
-    await harness.fetchBoard(`${harness.url}/`, { signal: AbortSignal.timeout(1000) })
-  ).text();
+  const page = await harness.fetchBoard(`${harness.url}/`, { signal: AbortSignal.timeout(1000) });
+  const warmPage = await harness.fetchBoard(`${harness.url}/`, {
+    signal: AbortSignal.timeout(1000),
+  });
+  for (const response of [page, warmPage]) {
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('text/html; charset=utf-8');
+  }
+  const pageBytes = Buffer.from(await page.arrayBuffer());
+  expect(Buffer.from(await warmPage.arrayBuffer())).toEqual(pageBytes);
+  const html = pageBytes.toString('utf8');
   expect(html).toContain('<body data-theme="bitchx">');
   expect(html).toContain('<link rel="icon" type="image/png" href="/favicon.png">');
   const icon = await harness.fetchBoard(`${harness.url}/favicon.png`, {
