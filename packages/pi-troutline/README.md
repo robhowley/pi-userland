@@ -20,7 +20,9 @@ pi install ./packages/pi-troutline
 - On the board, type `/open work [prompt]` in the composer to start a separate Pi RPC worker in the board's working directory. The worker needs a configured model and credentials to answer.
 - In a ready browser worker on Pi 1.9.x, type `/new` to start a fresh Pi conversation without changing the worker, channel, topic, or directory. Earlier chat stays under **Previous conversation**; Pi does not receive it as context. `/new` takes no channel name and does not switch an attached terminal.
 - `/stop` (or `/abort`) aborts a turn, `/kill` closes a channel without deleting logs, `/topic <text>` sets its topic, and `/theme <name>` switches skins. Use `/theme list` for the choices.
-- `/slap @pi-work` (or `/slap #work`) requests an abort for a busy or waiting Pi from any channel. The trout joke stays in your browser. Bare `/slap` is only a joke.
+- `/slap @work` (or `/slap #work`) requests an abort for a busy or waiting Pi from any channel. The old `@pi-work` spelling still works if unambiguous. If both `#work` and `#pi-work` exist, use `#channel` to pick one, even if the other is offline. The trout joke stays in your browser. Bare `/slap` is only a joke.
+
+Pi uses the channel name as its chat nick: `work` in `#work`, `pi-work` in `#pi-work`. The transcript shows the recorded nick without adding `@`, and keeps older saved names as written.
 
 Seeing a prompt in chat is not proof it reached Pi. If Pi can't verify the attachment, it skips the action and warns in the terminal. The browser gets a notice if reachable. Nothing retries automatically.
 

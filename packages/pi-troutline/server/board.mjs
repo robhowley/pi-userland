@@ -111,7 +111,7 @@ const COMMANDS = {
   '/slap': {
     args: '[target]',
     description:
-      'Abort a busy, online Pi or a browser worker waiting for a reply by #channel or @pi-channel from any channel. Bare /slap is a local joke only.',
+      'Abort a busy, online Pi or a browser worker waiting for a reply by @nick or #channel. The nick matches the channel name without #. Legacy @pi-name works only when unambiguous. Bare /slap is a local joke only.',
   },
   ...SESSION_ALIASES,
 };
@@ -200,15 +200,15 @@ function getLanAddress() {
 function resolveSlap(text, channels) {
   const name = text.trim().slice('/slap'.length).trim().toLowerCase();
   if (!name || /\s/.test(name)) return { error: 'Usage: /slap <agent> (one target).' };
+  const exactChannel = name.startsWith('#');
+  const nick = exactChannel || name.startsWith('@') ? name.slice(1) : name;
   const matches = channels.filter((channel) => {
     if (channel.type !== 'rpc' && channel.type !== 'attached') return false;
     const ch = channel.name.toLowerCase();
-    if (name.startsWith('#')) return name === `#${ch}`;
-    if (name.startsWith('@')) return name === `@pi-${ch}`;
-    return name === ch || name === `pi-${ch}`;
+    return nick === ch || (!exactChannel && nick === `pi-${ch}`);
   });
-  if (matches.length > 1) return { error: 'Ambiguous slap target. Use #channel or @pi-channel.' };
-  if (!matches.length) return { error: 'Unknown slap target. Use #channel or @pi-channel.' };
+  if (matches.length > 1) return { error: 'Ambiguous slap target. Use #channel.' };
+  if (!matches.length) return { error: 'Unknown slap target. Use @nick or #channel.' };
   return { target: matches[0] };
 }
 
@@ -355,6 +355,9 @@ function appendMessage(ch, msg) {
     kind: msg.kind || 'chat',
     author: msg.author || 'system',
     text: msg.text || '',
+    ...(msg.kind === 'chat' && typeof msg.assistant === 'boolean'
+      ? { assistant: msg.assistant }
+      : {}),
     ...(msg.presentation ? { presentation: msg.presentation } : {}),
     ...(msg.fromTerminal ? { fromTerminal: true } : {}),
     ...(requestId ? { requestId } : {}),
@@ -571,7 +574,7 @@ function ensureRpcWorker(ch) {
     appendNotice(
       ch,
       '',
-      `pi-${ch}`,
+      ch,
       ` failed to start: cannot verify the saved conversation. No worker was started. Restore the saved conversation and retry with /open ${ch} without a prompt.`,
     );
     return null;
@@ -582,7 +585,7 @@ function ensureRpcWorker(ch) {
     appendNotice(
       ch,
       '',
-      `pi-${ch}`,
+      ch,
       ` failed to start: cannot use host directory ${boundCwd}. Restore access to that directory and retry with /open ${ch} without a prompt, or create a channel with a different name and directory.`,
     );
     return null;
@@ -679,7 +682,7 @@ function ensureRpcWorker(ch) {
           (worker.switchEvents
             ? `Use /open ${ch} without a prompt once the worker closes. Nothing will be replayed.`
             : 'Send a message to restart it.');
-      appendNotice(ch, '', `pi-${ch}`, ` disconnected: ${reason}. ${recovery}`);
+      appendNotice(ch, '', ch, ` disconnected: ${reason}. ${recovery}`);
     } else {
       setChannelStatus(ch, 'startup failed', false);
       const route = WORKER_CLI ? 'override' : hostEntry ? 'host Node + entry' : 'PATH fallback';
@@ -700,7 +703,7 @@ function ensureRpcWorker(ch) {
       appendNotice(
         ch,
         '',
-        `pi-${ch}`,
+        ch,
         ` failed to start: ${reason}. ${help}${retry}${resend}`,
         diagnostic.join('; '),
       );
@@ -855,8 +858,8 @@ function ensureRpcWorker(ch) {
         const directory = path.basename(cwd) || cwd;
         appendMessage(ch, {
           kind: 'system',
-          text: `pi-${ch} [pi@${directory}] has joined #${ch}`,
-          presentation: { type: 'worker-join', directory, cwd },
+          text: `${ch} [pi@${directory}] has joined #${ch}`,
+          presentation: { type: 'worker-join', nick: ch, directory, cwd },
         });
         if (stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
@@ -1023,7 +1026,7 @@ function handleRpcEvent(ch, worker, ev) {
         .trim() || worker.textAccum.trim();
 
     if (finalText) {
-      appendMessage(ch, { kind: 'chat', author: `pi-${ch}`, text: finalText });
+      appendMessage(ch, { kind: 'chat', author: ch, assistant: true, text: finalText });
     }
     worker.textAccum = '';
   } else if (ev.type === 'thinking_level_changed') {
@@ -1070,7 +1073,13 @@ function sendPromptToChannel(ch, text, author = 'rob') {
       });
       return { ok: false, error: 'offline' };
     }
-    const entry = appendMessage(ch, { kind: 'chat', author, text, browserRequest: true });
+    const entry = appendMessage(ch, {
+      kind: 'chat',
+      author,
+      assistant: false,
+      text,
+      browserRequest: true,
+    });
     stream.write(eventFrame('message', entry));
     return;
   }
@@ -1079,7 +1088,7 @@ function sendPromptToChannel(ch, text, author = 'rob') {
     const worker = ensureRpcWorker(ch);
     if (!worker)
       return { ok: false, error: 'Worker unavailable. Check the channel before resending.' };
-    appendMessage(ch, { kind: 'chat', author, text });
+    appendMessage(ch, { kind: 'chat', author, assistant: false, text });
     if (worker.ready) worker.sendPrompt(text);
     else worker.pending.push(text);
   }
@@ -1275,7 +1284,7 @@ function handleBoardCommand(ch, cmd, parts, author) {
     const worker = rpcWorkers.get(ch);
     if (worker && !worker.ready) {
       worker.pending.length = 0;
-      appendMessage(ch, { kind: 'system', text: `Cleared queued prompts for pi-${ch}` });
+      appendMessage(ch, { kind: 'system', text: `Cleared queued prompts for ${ch}` });
     } else if (worker) {
       void abortWorker(worker).then((reply) => {
         if (!reply.ok && rpcWorkers.get(ch) === worker)
@@ -1284,7 +1293,7 @@ function handleBoardCommand(ch, cmd, parts, author) {
       appendMessage(ch, {
         kind: 'system',
         author: 'system',
-        text: `Sent abort signal to pi-${ch}`,
+        text: `Sent abort signal to ${ch}`,
       });
     } else if (meta.channels[ch]?.type === 'attached') {
       const stream = attachments.get(ch)?.stream;
@@ -1587,7 +1596,7 @@ async function dispatchSessionControl(channel, view, control) {
       (control.action === 'steer' || control.action === 'followUp') &&
       result.disposition !== 'handled'
     ) {
-      appendMessage(ch, { kind: 'chat', author: 'rob', text: control.text });
+      appendMessage(ch, { kind: 'chat', author: 'rob', assistant: false, text: control.text });
     }
     return { result };
   } finally {
@@ -2968,7 +2977,7 @@ function renderHtml() {
       el('macTitle').textContent = \`troutline / #\${cur.name}\`;
 
       // Nicklist Sidebar (Desktop mIRC / Textual / The Lounge / Quassel)
-      const agentNick = cur.type === "lobby" ? "@dispatcher" : \`@pi-\${cur.name}\`;
+      const agentNick = cur.type === "lobby" ? "@dispatcher" : \`@\${cur.name}\`;
       el('nicklist').innerHTML = \`
         <div class="nicklist-title">Users (2)</div>
         <div style="color:var(--agent);font-weight:bold;">\${agentNick}</div>
@@ -3543,7 +3552,7 @@ function renderHtml() {
       }
 
       if (state !== "idle") {
-        line.textContent = \`* pi-\${ch} \${state}\${elapsed}\`;
+        line.textContent = \`* \${ch} \${state}\${elapsed}\`;
         line.classList.add("visible");
       } else {
         line.classList.remove("visible");
@@ -3577,7 +3586,7 @@ function renderHtml() {
       div.className = 'msg system bitchx-join';
       const stamp = workerUiText('span', time);
       stamp.className = 'ts';
-      const nick = workerUiText('span', 'pi-' + m.channel);
+      const nick = workerUiText('span', presentation.nick ?? 'pi-' + m.channel);
       nick.className = 'bitchx-join-nick';
       const host = workerUiText('span', 'pi@' + presentation.directory);
       host.className = 'bitchx-join-host';
@@ -3607,16 +3616,16 @@ function renderHtml() {
       }
       div.innerHTML = \`<span class="ts">\${time}</span>\${prefix}\${body}\`;
     } else {
-      const isHuman = m.author === localNick;
+      // Rows without an assistant flag keep their original color.
+      const isHuman = (m.assistant ?? (m.author !== localNick)) === false;
       const cls = isHuman ? "human" : "agent";
       div.className = \`msg \${isHuman ? "chat-human" : "chat-agent"}\`;
-      let nickDisplay = \`&lt;\${escapeHtml(m.author)}&gt;\`;
+      const nick = escapeHtml(m.author);
+      let nickDisplay = \`&lt;\${nick}&gt;\`;
       if (currentTheme === "irssi" || currentTheme === "glowingbear") {
-        nickDisplay = \`\${isHuman ? "" : "@"}\${escapeHtml(m.author)}\`;
-      } else if (currentTheme === "bitchx") {
-        nickDisplay = \`&lt;\${isHuman ? "" : "@"}\${escapeHtml(m.author)}&gt;\`;
+        nickDisplay = nick;
       } else if (currentTheme === "textual" || currentTheme === "colloquy") {
-        nickDisplay = \`\${escapeHtml(m.author)}:\`;
+        nickDisplay = \`\${nick}:\`;
       }
       div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span> <span class="chat-body">\${escapeHtml(m.text)}</span>\`;
     }
@@ -3810,7 +3819,7 @@ function renderHtml() {
     }
     const slap = token.toLowerCase() === slapCommand;
     if (slap && trimmed.trimEnd() === token) {
-      showSlap(currentChannel === 'lobby' ? 'dispatcher' : 'pi-' + currentChannel);
+      showSlap(currentChannel === 'lobby' ? 'dispatcher' : currentChannel);
       composer.value = '';
       draftFor = undefined;
       slashDismissed = undefined;
@@ -3842,7 +3851,7 @@ function renderHtml() {
           'shell-command': 'Shell commands are not accepted by the board.',
         }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.', true);
       } else {
-        if (slap) showSlap('pi-' + data.slapTarget);
+        if (slap) showSlap(data.slapTarget);
         else if (data.toggleSession) toggleSession();
         else if (data.generation) showControlResult('Started a fresh conversation.');
         else if (alias) showSessionActionResult(alias.action, data);
@@ -4252,9 +4261,15 @@ async function routeRequest(req, res, url, base, local) {
         }
         if (body.status !== undefined) setChannelStatus(ch, body.status, Boolean(body.busy));
         if (body.message) {
+          const author = typeof body.author === 'string' ? body.author : '';
+          // Older extensions identify assistant replies by the channel's old nick.
+          const assistant =
+            !author ||
+            (typeof body.assistant === 'boolean' ? body.assistant : author === `pi-${ch}`);
           appendMessage(ch, {
             kind: body.kind || 'chat',
-            author: body.author || `pi-${ch}`,
+            author: author || ch,
+            assistant,
             text: body.message,
             fromTerminal: true,
           });

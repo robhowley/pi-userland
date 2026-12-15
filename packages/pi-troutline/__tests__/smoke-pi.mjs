@@ -86,8 +86,13 @@ async function checkWorker(harness, name) {
   const join = messages.find((m) => m.presentation?.type === 'worker-join');
   const directory = path.basename(harness.cwd);
   assert.equal(join?.kind, 'system');
-  assert.equal(join?.text, `pi-${name} [pi@${directory}] has joined #${name}`);
-  assert.deepEqual(join?.presentation, { type: 'worker-join', directory, cwd: harness.cwd });
+  assert.equal(join?.text, `${name} [pi@${directory}] has joined #${name}`);
+  assert.deepEqual(join?.presentation, {
+    type: 'worker-join',
+    nick: name,
+    directory,
+    cwd: harness.cwd,
+  });
   const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
     .trim()
     .split('\n')

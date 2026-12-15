@@ -574,6 +574,7 @@ export default function (pi: ExtensionAPI) {
     if (event.source !== 'extension' && !event.text.startsWith('/')) {
       await bridge({
         author: 'rob',
+        assistant: false,
         kind: 'chat',
         message: event.text,
       });
@@ -599,7 +600,8 @@ export default function (pi: ExtensionAPI) {
       .trim();
     if (text) {
       await bridge({
-        author: `pi-${attachment.channel}`,
+        author: attachment.channel,
+        assistant: true,
         kind: 'chat',
         message: text,
       });

@@ -936,14 +936,14 @@ test('named slap uses the selected terminal abort, not input or a same-name repl
   const replacement = extension();
   await original.command('desk');
   const view = (await state('desk'))!.controlView;
-  expect(await send('lobby', '/slap PI-DESK', view)).toEqual({
+  expect(await send('lobby', '/slap @DESK', view)).toEqual({
     ok: false,
     error: '#desk is idle.',
   });
   original.isIdle.mockReturnValue(false);
   await original.emit('agent_start');
   const log = await messages('desk');
-  expect(await send('lobby', '/slap PI-DESK', view)).toEqual({ ok: true });
+  expect(await send('lobby', '/slap @PI-DESK', view)).toEqual({ ok: true });
   await waitFor(() => original.abort.mock.calls.length, 'slap reaches ctx.abort');
   expect(await messages('desk')).toEqual(log);
 
@@ -1362,6 +1362,80 @@ test.each(['selected', 'unverified'])(
     }
   },
 );
+
+test('attached chat emits the exact nick and role even when the terminal human has the same name', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = extension();
+  const posts: unknown[] = [];
+  vi.stubGlobal('fetch', (...args: Parameters<typeof harness.fetchBoard>) => {
+    if (new URL(args[0]).pathname === '/api/bridge')
+      posts.push(JSON.parse(args[1]!.body as string));
+    return harness.fetchBoard(...args);
+  });
+  await terminal.command('#ROB');
+  const text = 'reply for @rob in #pi-freshie';
+  try {
+    await terminal.emit('input', { source: 'interactive', text });
+    await terminal.emit('message_end', {
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    });
+    const chat = (assistant: boolean) => ({ author: 'rob', kind: 'chat', assistant });
+    expect(posts).toEqual([
+      expect.objectContaining({ ...chat(false), channel: 'rob', message: text }),
+      expect.objectContaining({ ...chat(true), channel: 'rob', message: text }),
+    ]);
+    expect(await chatEchoes('rob', text)).toEqual([
+      expect.objectContaining({ ...chat(false), fromTerminal: true, text }),
+      expect.objectContaining({ ...chat(true), fromTerminal: true, text }),
+    ]);
+  } finally {
+    await terminal.command('detach');
+  }
+});
+
+test('bridge fallback and legacy chat keep distinct roles and require the matching attachment ID', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const { channel, attachmentId } = (await harness.request('/api/attach', {
+    channel: '#freshie',
+  })) as { channel: string; attachmentId: string };
+  const owner = { channel, attachmentId };
+  const cases = [
+    [{ message: 'no supplied author' }, 'freshie', true],
+    [{ message: 'legacy assistant', author: 'pi-freshie' }, 'pi-freshie', true],
+    [{ message: 'legacy human', author: 'rob' }, 'rob', false],
+    [{ message: 'custom human', author: '@pi-guest', assistant: 'true' }, '@pi-guest', false],
+    [
+      { message: 'human with legacy nick', author: 'pi-freshie', assistant: false },
+      'pi-freshie',
+      false,
+    ],
+  ] as const;
+  try {
+    for (const [body] of cases) await harness.request('/api/bridge', { ...owner, ...body });
+    await harness.request('/api/bridge', {
+      ...owner,
+      attachmentId: 'wrong',
+      message: 'forged role',
+      author: 'freshie',
+      assistant: true,
+    });
+    expect(await messages(channel)).toEqual(
+      cases.map(([{ message }, author, assistant]) =>
+        expect.objectContaining({
+          kind: 'chat',
+          author,
+          assistant,
+          text: message,
+          fromTerminal: true,
+        }),
+      ),
+    );
+  } finally {
+    await harness.request('/api/detach', owner);
+  }
+});
 
 test('bridge check notices need a selected stream for the same attachment ID', async () => {
   harness = await setup();
@@ -1975,13 +2049,13 @@ test('a broken normal-prompt pipe retires its live worker without replaying prom
     expect(await messages('work')).toContainEqual(
       expect.objectContaining({
         kind: 'system',
-        text: 'pi-work [pi@project] has joined #work',
-        presentation: { type: 'worker-join', directory: 'project', cwd: harness.cwd },
+        text: 'work [pi@project] has joined #work',
+        presentation: { type: 'worker-join', nick: 'work', directory: 'project', cwd: harness.cwd },
       }),
     );
     expect(await warnings()).toEqual([
       expect.objectContaining({
-        text: 'pi-work disconnected: prompt write failed: EPIPE. Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.',
+        text: 'work disconnected: prompt write failed: EPIPE. Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.',
         presentation: expect.objectContaining({ type: 'notice' }),
       }),
     ]);
@@ -3157,7 +3231,8 @@ test('named slap aborts only the resolved busy worker without logging or forward
   }
   for (const [text, error] of [
     ['/SlAp', /Usage/],
-    ['/slap pi-work', /Ambiguous.*#channel or @pi-channel/],
+    ['/slap @pi-work', /^Ambiguous slap target\. Use #channel\.$/],
+    ['/slap pi-work', /^Ambiguous slap target\. Use #channel\.$/],
     ['/slap #pi-work', /offline/],
     ['/slap #work!', /Unknown/],
     ['/slap @pi-work extra', /Usage/],
@@ -3170,7 +3245,7 @@ test('named slap aborts only the resolved busy worker without logging or forward
     });
   }
   for (const view of [undefined, null, other.controlView]) {
-    expect(await send('other', '/slap @pi-work', view)).toEqual({
+    expect(await send('other', '/slap @work', view)).toEqual({
       ok: false,
       error: 'disconnected',
     });
@@ -3189,6 +3264,18 @@ test('named slap aborts only the resolved busy worker without logging or forward
       JSON.stringify(await messages('pi-work')).includes('fixture received: queued at startup'),
     'slap did not clear the startup queue',
   );
+  const prefixed = await waitFor(async () => {
+    const channel = await state('pi-work');
+    return channel?.status === 'idle' && channel;
+  }, 'prefixed room settles');
+  expect(await send('other', '/slap @pi-work', work.controlView)).toEqual({
+    ok: false,
+    error: 'Ambiguous slap target. Use #channel.',
+  });
+  expect(await send('other', '/slap #pi-work', prefixed.controlView)).toEqual({
+    ok: false,
+    error: '#pi-work is idle.',
+  });
 
   const before = await Promise.all(['work', 'other', 'lobby'].map(messages));
   const observer = await harness.fetchBoard(`${harness.url}/api/events`, {
@@ -3196,7 +3283,7 @@ test('named slap aborts only the resolved busy worker without logging or forward
   });
   const reader = observer.body!.getReader();
   try {
-    expect(await send('other', '\t/SLAP  @Pi-WORK  ', work.controlView)).toEqual({ ok: true });
+    expect(await send('other', '\t/SLAP  @WORK  ', work.controlView)).toEqual({ ok: true });
     const decoder = new TextDecoder();
     let feed = '';
     while (!feed.includes('"channel":"work","status":"idle"')) {
@@ -3377,13 +3464,13 @@ test('native veto releases held activity only after verifying the old conversati
     async () => (await worker.commands()).at(-1)?.type === 'get_state',
     'post-veto verification',
   );
-  const activity = () => chatEchoes('work', text, 'pi-work');
+  const activity = () => chatEchoes('work', text, 'work');
   expect(await activity()).toEqual([]);
   expect(await state('work')).toEqual(old);
   await worker.releaseReply('state-reply');
   expect(await switching).toMatchObject({ ok: false, error: expect.stringContaining('declined') });
   expect(await activity()).toEqual([
-    expect.objectContaining({ generation: first.generation, author: 'pi-work' }),
+    expect.objectContaining({ generation: first.generation, author: 'work', assistant: true }),
   ]);
   expect(await state('work')).toMatchObject({
     controlView: old.controlView,
@@ -3439,10 +3526,10 @@ test('native switch applies activity following the verification reply in the sam
     busy: true,
     status: 'thinking...',
   });
-  expect(await chatEchoes('work', 'already active', 'pi-work')).toEqual([
+  expect(await chatEchoes('work', 'already active', 'work')).toEqual([
     expect.objectContaining({ generation: fresh.generation }),
   ]);
-  expect(await chatEchoes('work', 'activity during switch', 'pi-work')).toEqual([]);
+  expect(await chatEchoes('work', 'activity during switch', 'work')).toEqual([]);
   const ui = (await harness.request(uiRoute(current))) as UiSnapshot;
   expect(ui).toMatchObject({ pending: 1, notice: null, dialog: { title: 'Current conversation' } });
   expect(await postWorkerUi(old.controlView, ui.dialog.token, { confirmed: true })).toMatchObject({
@@ -3549,7 +3636,7 @@ test.each([
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining('/open work') });
     expect(await state('work')).toMatchObject({ online: false, generation: first.generation });
     expect(await fs.readFile(record, 'utf8')).toBe(committed);
-    expect(await chatEchoes('work', 'activity during switch', 'pi-work')).toEqual([]);
+    expect(await chatEchoes('work', 'activity during switch', 'work')).toEqual([]);
     await worker.configureCommands({});
     await worker.start('work');
     expect((await worker.workerStarts()).at(-1).session).toBe(
@@ -4606,7 +4693,7 @@ test('worker exit clears its names, slash does not restart it, and a replacement
     expect(await messages('work')).toContainEqual(
       expect.objectContaining({
         kind: 'system',
-        text: 'pi-work disconnected: exit 0. Send a message to restart it.',
+        text: 'work disconnected: exit 0. Send a message to restart it.',
       }),
     );
     expect(await startupFailures('work')).toEqual([]);
@@ -5638,47 +5725,171 @@ test('BitchX lays out chat timestamp, nick and multiline body as separate column
   const rendered = node('log').children.at(-1);
   expect(rendered?.className).toBe('msg chat-agent');
   expect(rendered?.innerHTML).toBe(
-    '<span class="ts">[00:07]</span><span class="nick agent">&lt;@agent&lt;&amp;&gt;&gt;</span> ' +
+    '<span class="ts">[00:07]</span><span class="nick agent">&lt;agent&lt;&amp;&gt;&gt;</span> ' +
       '<span class="chat-body">first  words\n  &lt;next &amp; last&gt;</span>',
   );
 });
 
-test('BitchX colors only marked worker joins and shows their literal workspace', async () => {
+test('RPC replies and saved worker joins use the exact nick, including real pi- channel names', async () => {
   harness = await setup();
-  await harness.startBoard();
-  const directory = 'research <notes> "one"';
-  const cwd = `/worktrees/${directory}`;
-  const join = {
-    channel: 'work',
-    kind: 'system',
-    ts: '2026-12-15T00:07:00.000Z',
-    text: `pi-work [pi@${directory}] has joined #work`,
-    presentation: { type: 'worker-join', directory, cwd },
-  };
-  const { node, event } = await loadBrowser(
-    async (route) => {
-      if (route === '/api/channels') return Response.json([{ name: 'work', type: 'rpc' }]);
-      if (route === '/api/messages?channel=work') return Response.json([join]);
-      return Response.json([]);
-    },
-    'work',
-    'bitchx',
-  );
-  const log = node('log');
-  const joined = () => log.children.find(({ className }) => className === 'msg system bitchx-join');
-  await waitFor(joined, 'saved BitchX join');
-  const rendered = joined()!;
-  expect(rendered.children.map(({ textContent }) => textContent).join('')).toBe(
-    `[00:07]*** ${join.text}`,
-  );
-  expect(rendered.children[2]?.className).toBe('bitchx-join-nick');
-  expect(rendered.children[4]?.className).toBe('bitchx-join-host');
-  expect(rendered.children[4]?.attributes.get('title')).toBe(cwd);
-  expect(rendered.children[4]?.innerHTML).toBeUndefined();
+  await startControlWorker();
+  const directory = 'research <notes> & work';
+  const cwd = path.join(harness.root, directory);
+  await fs.mkdir(cwd);
+  const prompt = 'keep @freshie and pi-freshie';
+  for (const channel of ['freshie', 'pi-freshie']) {
+    expect(await send('lobby', `/open #${channel} --cwd "${cwd}" ${prompt}`)).toEqual({
+      ok: true,
+      switchTo: channel,
+    });
+    const text = `fixture received: ${prompt}`;
+    const [reply] = await waitFor(async () => {
+      const replies = await chatEchoes(channel, text, channel);
+      return replies.length && replies;
+    }, `${channel} replies under its own nick`);
+    expect(reply).toMatchObject({ kind: 'chat', author: channel, assistant: true, text });
 
-  event('message', { ...join, presentation: undefined });
-  expect(log.children.at(-1)?.className).toBe('msg system');
-  expect(log.children.at(-1)?.innerHTML).toContain('research &lt;notes&gt;');
+    const joinText = `${channel} [pi@${directory}] has joined #${channel}`;
+    const stored = await messages(channel);
+    const jsonl = await fs.readFile(
+      path.join(harness.env.PI_TROUTLINE_DIR, 'channels', `${channel}.jsonl`),
+      'utf8',
+    );
+    expect(
+      jsonl
+        .trimEnd()
+        .split('\n')
+        .map((line) => JSON.parse(line)),
+    ).toEqual(stored);
+    expect(stored).toContainEqual(
+      expect.objectContaining({
+        kind: 'system',
+        text: joinText,
+        presentation: { type: 'worker-join', nick: channel, directory, cwd },
+      }),
+    );
+    const { node, event } = await loadBrowser(
+      async (route) => Response.json(await harness.request(route)),
+      channel,
+      'bitchx',
+    );
+    const log = node('log');
+    const rendered = await waitFor(
+      () => log.children.find(({ className }) => className === 'msg system bitchx-join'),
+      'saved BitchX join',
+    );
+    expect(rendered.textContent).toMatch(/^\[\d\d:\d\d\]\*\*\* /);
+    expect(rendered.textContent.slice(11)).toBe(joinText);
+    expect(rendered.children[2]?.className).toBe('bitchx-join-nick');
+    expect(rendered.children[4]?.className).toBe('bitchx-join-host');
+    expect(rendered.children[4]?.attributes.get('title')).toBe(cwd);
+    expect(rendered.children[4]?.innerHTML).toBeUndefined();
+    expect(
+      log.children.find(({ className }) => className === 'msg chat-agent')?.innerHTML,
+    ).toContain(`<span class="nick agent">&lt;${channel}&gt;</span>`);
+
+    event('message', { channel, kind: 'system', text: joinText });
+    expect(log.children.at(-1)?.className).toBe('msg system');
+    expect(log.children.at(-1)?.innerHTML).toContain('research &lt;notes&gt;');
+    event('message', {
+      channel,
+      kind: 'system',
+      text: `pi-${joinText}`,
+      presentation: { type: 'worker-join', directory, cwd },
+    });
+    expect(log.children.at(-1)?.textContent).toBe(`*** pi-${joinText}`);
+  }
+});
+
+test('all skins keep literal history and distinguish human rob from the assistant in #rob', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  const logFile = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'rob.jsonl');
+  const legacy = [
+    { id: 'old-agent', kind: 'chat', channel: 'rob', author: '@pi-rob', text: 'legacy @pi-rob' },
+    { id: 'old-human', kind: 'chat', channel: 'rob', author: 'rob', text: 'legacy human rob' },
+  ];
+  const saved = legacy.map((row) => JSON.stringify(row)).join('\n') + '\n';
+  await fs.writeFile(logFile, saved);
+  await worker.start('rob');
+  const literal = 'literal @rob and pi-rob';
+  await send('rob', literal);
+  for (const author of ['pi-rob', '@pi-guest']) {
+    expect(
+      await harness.request('/api/send', {
+        channel: 'rob',
+        text: author,
+        author,
+        assistant: true,
+      }),
+    ).toEqual({ ok: true });
+  }
+  await waitFor(
+    async () => (await chatEchoes('rob', 'fixture received: @pi-guest')).length,
+    'RPC replies',
+  );
+  expect(await messages('rob')).toEqual(
+    expect.arrayContaining([
+      ...legacy,
+      expect.objectContaining({ author: 'rob', assistant: false, text: literal }),
+      expect.objectContaining({
+        author: 'rob',
+        assistant: true,
+        text: `fixture received: ${literal}`,
+      }),
+      expect.objectContaining({ author: 'pi-rob', assistant: false, text: 'pi-rob' }),
+      expect.objectContaining({ author: '@pi-guest', assistant: false, text: '@pi-guest' }),
+    ]),
+  );
+
+  const expected = [
+    ['agent', '@pi-rob', 'legacy @pi-rob'],
+    ['human', 'rob', 'legacy human rob'],
+    ['human', 'rob', literal],
+    ['agent', 'rob', `fixture received: ${literal}`],
+    ['human', 'pi-rob', 'pi-rob'],
+    ['human', '@pi-guest', '@pi-guest'],
+  ] as const;
+  for (const skin of [
+    'bitchx',
+    'irssi',
+    'mirc',
+    'textual',
+    'thelounge',
+    'quassel',
+    'erc',
+    'colloquy',
+    'glowingbear',
+  ]) {
+    const { node, event } = await loadBrowser(
+      async (route) => Response.json(await harness.request(route)),
+      'rob',
+      skin,
+    );
+    const log = node('log');
+    for (const [role, author, text] of expected) {
+      const nick = ['irssi', 'glowingbear'].includes(skin)
+        ? author
+        : ['textual', 'colloquy'].includes(skin)
+          ? `${author}:`
+          : `&lt;${author}&gt;`;
+      expect(log.children, `${skin}: ${role} ${author}`).toContainEqual(
+        expect.objectContaining({
+          className: `msg chat-${role}`,
+          innerHTML: expect.stringContaining(
+            `<span class="nick ${role}">${nick}</span> <span class="chat-body">${text}</span>`,
+          ),
+        }),
+      );
+    }
+    if (skin === 'mirc') {
+      expect(node('nicklist').innerHTML).toContain('>@rob<');
+      expect(node('nicklist').innerHTML).toContain('>+rob<');
+      event('status', { channel: 'rob', status: 'running pi-tool@local', busy: true });
+      expect(node('statusLine').textContent).toBe('* rob running pi-tool@local');
+    }
+  }
+  expect((await fs.readFile(logFile, 'utf8')).startsWith(saved)).toBe(true);
 });
 
 test('/open and /kill from a different channel record only real board entries in the lobby', async () => {
@@ -5717,7 +5928,7 @@ test('/open and /kill from a different channel record only real board entries in
   await waitFor(async () => (await state('review'))?.online, 'review ready');
   const ready = await messages('review');
   expect(ready).toEqual([
-    expect.objectContaining({ text: 'pi-review [pi@project] has joined #review' }),
+    expect.objectContaining({ text: 'review [pi@project] has joined #review' }),
   ]);
   expect(await command('/open review', 'bob')).toEqual(opened);
   expect(await command('/kill review', 'bob')).toEqual({ ok: true, switchTo: 'lobby' });
@@ -5760,7 +5971,7 @@ test('an accepted /open from a different channel reports startup failure to the 
   const log = (await messages('review')) as { kind: string; text: string }[];
   expect(log.filter(({ kind }) => kind === 'system')).toEqual([
     expect.objectContaining({
-      text: expect.stringMatching(/^pi-review failed to start: get_state was rejected\./),
+      text: expect.stringMatching(/^review failed to start: get_state was rejected\./),
     }),
   ]);
   const { node } = await loadBrowser(
@@ -5769,7 +5980,7 @@ test('an accepted /open from a different channel reports startup failure to the 
   );
   expect(node('log').children.map(({ innerHTML }) => innerHTML)).toContainEqual(
     expect.stringContaining(
-      '<span class="bitchx-system-marker">***</span> <span class="bitchx-notice-highlight">pi-review</span> failed to start: get_state was rejected. Use /open review without a prompt to check startup. 1 queued prompt was not sent. Resend it explicitly if still needed.<details><summary>Startup details</summary>',
+      '<span class="bitchx-system-marker">***</span> <span class="bitchx-notice-highlight">review</span> failed to start: get_state was rejected. Use /open review without a prompt to check startup. 1 queued prompt was not sent. Resend it explicitly if still needed.<details><summary>Startup details</summary>',
     ),
   );
 });
@@ -5957,7 +6168,7 @@ test('typed /help posts a stored reference to the selected channel on the first 
     [
       '/slap [target]',
       expect.stringMatching(
-        /busy, online.*waiting for a reply.*#channel or @pi-channel.*local joke/,
+        /busy, online.*waiting for a reply.*@nick or #channel.*Legacy @pi-name.*unambiguous.*local joke/,
       ),
     ],
     ['/model <provider/model-id>', expect.stringContaining('idle with no queued work')],
@@ -7931,7 +8142,7 @@ test('browser completes slap without sending and keeps bare slap in the local tr
   await submit();
   expect(log.children.at(-1)).toMatchObject({
     className: 'msg system',
-    innerHTML: expect.stringContaining('rob slaps pi-work around a bit with a large trout'),
+    innerHTML: expect.stringContaining('rob slaps work around a bit with a large trout'),
   });
   expect(log.scrollTop).toBe(log.scrollHeight);
   expect(input.value).toBe('');
@@ -7979,6 +8190,7 @@ test('browser sends the drafted slap destination fences and displays only accept
     generation: 'work-generation',
   };
   const channels = [lobby, desk, work];
+  const prefixed = { name: 'pi-work', type: 'rpc', controlView: null };
   const requests: unknown[] = [];
   let reply!: (response: Response) => void;
   const { node, run, event } = await loadBrowser(async (route, init) => {
@@ -8001,7 +8213,7 @@ test('browser sends the drafted slap destination fences and displays only accept
   };
   const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
 
-  const text = '  /SLAP  @Pi-WORK  ';
+  const text = '  /SLAP  @WORK  ';
   type(text);
   const accepted = submit();
   expect(requests).toEqual([
@@ -8013,7 +8225,7 @@ test('browser sends the drafted slap destination fences and displays only accept
   await accepted;
   expect(node('log').children.at(-1)).toMatchObject({
     className: 'msg system',
-    innerHTML: expect.stringContaining('rob slaps pi-work around a bit with a large trout'),
+    innerHTML: expect.stringContaining('rob slaps work around a bit with a large trout'),
   });
   expect(input.value).toBe('keep this newer draft');
 
@@ -8023,6 +8235,12 @@ test('browser sends the drafted slap destination fences and displays only accept
   await refused;
   expect(node('controlResult').textContent).toBe('#work is idle.');
   expect(jokeCount()).toBe(1);
+
+  event('channels', [...channels, prefixed]);
+  type('/slap @pi-work');
+  await submit();
+  expect(node('controlResult').textContent).toBe('Ambiguous slap target. Use #channel.');
+  expect(requests).toHaveLength(2);
 
   for (const update of [{ controlView: 'replacement' }, { generation: 'fresh' }]) {
     event('channels', channels);
