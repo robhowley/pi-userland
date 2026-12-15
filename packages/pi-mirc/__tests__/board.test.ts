@@ -29,7 +29,16 @@ afterEach(async () => {
 
 const fixture = fileURLToPath(new URL('./rpc-fixture.mjs', import.meta.url));
 const newChannelHint = '/new <channel> [--cwd "/absolute/path"] [prompt]';
-const boardCommandHints = [newChannelHint, '/theme', '/topic', '/stop', '/abort', '/kill', '/help'];
+const boardCommandHints = [
+  newChannelHint,
+  '/theme',
+  '/topic',
+  '/session',
+  '/stop',
+  '/abort',
+  '/kill',
+  '/help',
+];
 const messages = (channel: string) => harness.request(`/api/messages?channel=${channel}`);
 async function state(name: string) {
   const list = (await harness.request('/api/channels')) as {
@@ -3183,6 +3192,7 @@ test('typed /help submits on the first Enter and posts multiline help without st
     [newChannelHint, expect.stringContaining('host directory')],
     ['/theme <name>', expect.stringContaining('skins')],
     ['/topic <text>', expect.stringContaining('channel topic')],
+    ['/session', expect.stringContaining('Show or hide controls')],
     ['/stop', expect.stringContaining('current turn')],
     ['/abort', expect.stringContaining('/stop')],
     ['/kill [channel]', expect.stringContaining('Close')],
@@ -3199,10 +3209,68 @@ test('typed /help submits on the first Enter and posts multiline help without st
     '\nCommands for supported sessions:\n  /model &lt;provider/model-id&gt;',
   );
   expect(await state('lobby')).toMatchObject({
-    topic: `Commands: ${newChannelHint} | /theme <name> | /topic <text> | /stop | /abort | /kill [channel] | /help`,
+    topic: `Commands: ${newChannelHint} | /theme <name> | /topic <text> | /session | /stop | /abort | /kill [channel] | /help`,
   });
   expect(await messages('lobby')).toEqual([]);
   expect(await state('work')).toMatchObject({ status: 'offline' });
+  expect(await workerStarts(starts)).toEqual([]);
+});
+
+test('typed /session toggles the selected session panel without starting Pi', async () => {
+  harness = await setup();
+  const starts = path.join(harness.root, 'starts');
+  await fs.mkdir(harness.env.PI_MIRC_DIR);
+  await fs.writeFile(
+    path.join(harness.env.PI_MIRC_DIR, 'meta.json'),
+    JSON.stringify({
+      channels: {
+        work: { name: 'work', type: 'rpc', cwd: harness.cwd },
+        desk: { name: 'desk', type: 'attached', cwd: harness.cwd },
+      },
+    }),
+  );
+  await harness.startBoard({ PI_MIRC_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
+  const { node, run } = await loadBrowser(async (route, init) => {
+    const body = init?.body ? JSON.parse(init.body as string) : undefined;
+    return Response.json(await harness.request(route, body));
+  }, 'work');
+  const submit = async () => {
+    const input = node('input');
+    input.focus();
+    input.value = '/SeSsIoN';
+    input.setSelectionRange(input.value.length, input.value.length);
+    run('updateDraft()');
+    expect(node('slashList').children.map((item) => item.textContent)).toEqual(['/session']);
+    const event = { key: 'Enter', preventDefault: vi.fn() };
+    run('slashKey(event)', { event });
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    await run('handleSubmit(event)', { event });
+    expect(input.value).toBe('');
+  };
+  await submit();
+  expect(node('sessionPanel').hidden).toBe(false);
+  expect(node('controlResult').textContent).toContain('Session offline');
+  await submit();
+  expect(node('sessionPanel').hidden).toBe(true);
+  await submit();
+  node('sessionName').value = 'Work draft';
+  await run("switchChannel('desk')");
+  expect(node('sessionPanel').hidden).toBe(true);
+  expect(node('sessionName').value).toBe('');
+  expect(node('controlNotice').hidden).toBe(true);
+  await submit();
+  expect(node('sessionPanel').hidden).toBe(false);
+  await run("switchChannel('lobby')");
+  await submit();
+  expect(node('sessionPanel').hidden).toBe(true);
+  expect(await messages('lobby')).toEqual([
+    expect.objectContaining({
+      kind: 'system',
+      text: 'Select a worker or attached terminal to use /session.',
+    }),
+  ]);
+  expect(await messages('work')).toEqual([]);
+  expect(await messages('desk')).toEqual([]);
   expect(await workerStarts(starts)).toEqual([]);
 });
 
@@ -3843,7 +3911,7 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
   type('/sksp');
   expect(suggestions()).toEqual(['/skill:sample']);
   type('/');
-  expect(suggestions().slice(0, 9)).toEqual([
+  expect(suggestions().slice(0, boardCommandHints.length + 2)).toEqual([
     ...boardCommandHints,
     '/model <provider/model-id>',
     '/thinking <level>',
@@ -3860,7 +3928,7 @@ test('browser ranks slash matches, scopes setting aliases and distinguishes a st
   slashResult = { ok: false, error: 'slash-usage' };
   await submit();
   expect(node('controlResult').textContent).toBe(
-    'Use /model <provider/model-id> or the Session controls.',
+    'Use /model <provider/model-id> or open the controls with /session.',
   );
   expect(input.value).toBe('/model ');
   type('/thnk');
@@ -3912,20 +3980,10 @@ test('default header and all skins ship with the original LAN plus loopback list
   );
   expect(html).toContain('<div class="session-readout" id="sessionReadout" hidden></div>');
   expect(html).toContain('<button class="send" type="submit">Send</button>');
-  expect(html).toContain('id="sessionToggle"');
+  expect(html).toContain('id="sessionPanel"');
+  expect(html).not.toMatch(/themeSelect|typeBadge|sessionToggle|controls-right|theme-select/);
   expect(html).not.toMatch(
     /newChannel(?:Panel|Toggle|Submit)|mircNew|promptNew|>\s*(?:New channel|Create channel|New|\+ \/new)\s*</i,
   );
-  expect([...html.matchAll(/<option value="([a-z]+)">/g)].map((match) => match[1])).toEqual([
-    'default',
-    'bitchx',
-    'mirc',
-    'irssi',
-    'textual',
-    'thelounge',
-    'quassel',
-    'erc',
-    'colloquy',
-    'glowingbear',
-  ]);
+  expect(await send('lobby', '/theme bitchx')).toEqual({ ok: true, setTheme: 'bitchx' });
 });
