@@ -26,7 +26,7 @@ import {
   disconnectControls,
   discoverWorkerCommands,
   probeWorkerRpcSupport,
-  readWorkerState,
+  refreshWorkerReadout,
   runWorkerControl,
   runWorkerSlash,
   rpc,
@@ -376,7 +376,9 @@ function updateReadout(target, next) {
   if (
     prior?.provider === next?.provider &&
     prior?.modelId === next?.modelId &&
-    prior?.level === next?.level
+    prior?.level === next?.level &&
+    prior?.contextUsage?.percent === next?.contextUsage?.percent &&
+    prior?.contextUsage?.contextWindow === next?.contextUsage?.contextWindow
   )
     return;
   target.readout = next;
@@ -714,6 +716,7 @@ function ensureRpcWorker(ch) {
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
         for (const message of worker.pending.splice(0)) worker.sendPrompt(message);
         refreshCommands(ch, worker);
+        void refreshWorkerReadout(worker, 'context');
       }
     }
     if (held) {
@@ -810,7 +813,7 @@ function handleRpcEvent(ch, worker, ev) {
       (normalPromptReply || worker.replies.get(ev.id)?.expected === 'prompt')
     ) {
       // An extension command or input hook can change models without starting a turn.
-      void readWorkerState(worker);
+      void refreshWorkerReadout(worker);
     }
     // Consume even late/mismatched replies; never use the legacy error broadcast.
     if (ev.id.startsWith('troutline-control-')) {
@@ -855,11 +858,13 @@ function handleRpcEvent(ch, worker, ev) {
     worker.textAccum = '';
   } else if (ev.type === 'thinking_level_changed') {
     // A model switch may also change thinking; read the pair, not a lone level.
-    void readWorkerState(worker);
+    void refreshWorkerReadout(worker);
   } else if (ev.type === 'agent_settled') {
     setChannelStatus(ch, 'idle', false);
     // There is no RPC model-change event for switches that leave thinking alone.
-    void readWorkerState(worker);
+    void refreshWorkerReadout(worker);
+  } else if (ev.type === 'compaction_end' && ev.aborted === false && ev.result) {
+    void refreshWorkerReadout(worker);
   }
 }
 
@@ -1398,6 +1403,11 @@ async function dispatchSessionControl(channel, view, control) {
   } finally {
     target.control = undefined;
     target.controlAction = undefined;
+    if (worker?.pendingReadout) {
+      const refresh = worker.pendingReadout;
+      worker.pendingReadout = undefined;
+      void refreshWorkerReadout(worker, refresh);
+    }
   }
 }
 
@@ -1501,6 +1511,7 @@ async function newConversation(ch, worker, signal) {
   broadcast('channels', getChannelList());
   for (const event of held.events.slice(heldEventCount)) handleRpcEvent(ch, worker, event);
   refreshCommands(ch, worker);
+  void refreshWorkerReadout(worker, 'context');
   return { ok: true, generation };
 }
 
@@ -2470,8 +2481,21 @@ function renderHtml() {
     return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   }
 
+  // Match Pi's footer token count abbreviations.
+  function formatTokens(count) {
+    if (count < 1000) return String(count);
+    if (count < 10000) return (count / 1000).toFixed(1) + 'k';
+    if (count < 1000000) return Math.round(count / 1000) + 'k';
+    if (count < 10000000) return (count / 1000000).toFixed(1) + 'M';
+    return Math.round(count / 1000000) + 'M';
+  }
+
   function formatReadout(readout) {
-    return \`[M:\${readout.modelId}(+\${readout.level})] [P:\${readout.provider}]\`;
+    const model = \`[M:\${readout.modelId}(+\${readout.level})] [P:\${readout.provider}]\`;
+    if (!readout.contextUsage) return model;
+    const { percent, contextWindow } = readout.contextUsage;
+    const fullness = percent === null ? '?' : percent.toFixed(1) + '%';
+    return \`\${model} [Ctx:\${fullness}/\${formatTokens(contextWindow)}]\`;
   }
 
   function renderBitchx(cur) {
@@ -3511,8 +3535,8 @@ async function routeRequest(req, res, url, base, local) {
           body.readoutRevision > owner.readoutRevision
         ) {
           owner.readoutRevision = body.readoutRevision;
-          const { provider, modelId, level } = body.readout ?? {};
-          updateReadout(owner, sessionReadout(provider, modelId, level));
+          const { provider, modelId, level, contextUsage } = body.readout ?? {};
+          updateReadout(owner, sessionReadout(provider, modelId, level, contextUsage));
         }
         if (body.status !== undefined) setChannelStatus(ch, body.status, Boolean(body.busy));
         if (body.message) {

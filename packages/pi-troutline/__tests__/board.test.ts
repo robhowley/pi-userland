@@ -11,7 +11,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import troutline from '../extensions/troutline/index.ts';
 import { acquireBoardLock } from '../server/board-lock.mjs';
 import { boardStoreId } from '../server/board-location.mjs';
-import type { SessionReadout } from '../server/control-protocol.mjs';
+import { sessionReadout, type SessionReadout } from '../server/control-protocol.mjs';
 import { requestWatch } from '../server/watch-control.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { boardScript, setup, waitFor } from './harness.mjs';
@@ -99,6 +99,7 @@ function extension(
   const hasPendingMessages = vi.fn(() => false);
   const getThinkingLevel = vi.fn(() => 'off');
   const getModel = vi.fn<() => { provider: string; id: string; baseUrl?: string } | undefined>();
+  const getContextUsage = vi.fn<ExtensionCommandContext['getContextUsage']>();
   const setThinkingLevel = vi.fn();
   const setSessionName = vi.fn();
   const find = vi.fn();
@@ -124,6 +125,7 @@ function extension(
     isIdle,
     abort,
     compact,
+    getContextUsage,
     modelRegistry: { find },
     get model() {
       return getModel();
@@ -147,6 +149,7 @@ function extension(
     setThinkingLevel,
     getThinkingLevel,
     getModel,
+    getContextUsage,
   };
 }
 
@@ -908,7 +911,11 @@ test('/troutline cannot replace the lobby or a running RPC worker', async () => 
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
-    expect(startupAndActions(commands, 'get_commands')).toEqual(['get_state', 'prompt', 'prompt']);
+    expect(startupAndActions(commands, 'get_commands', 'get_session_stats')).toEqual([
+      'get_state',
+      'prompt',
+      'prompt',
+    ]);
   } finally {
     await command('detach');
     await send('work', '/kill');
@@ -1767,7 +1774,8 @@ test('startup retries do not resend old prompts and flush only the ready attempt
       .map((line) => JSON.parse(line))
       .filter(
         ({ type, id }) =>
-          type !== 'get_commands' && (type !== 'get_state' || id === 'troutline-ready'),
+          !['get_commands', 'get_session_stats'].includes(type) &&
+          (type !== 'get_state' || id === 'troutline-ready'),
       );
   const reject = async (attempt: number) => {
     await fs.writeFile(`${gate}.next`, 'reject');
@@ -3403,7 +3411,7 @@ test.each([{ unsupported: true }, { commands: { name: 'broken reply' } }])(
         ok: false,
         error: 'slash-unavailable',
       });
-      expect(startupAndActions(await worker.commands())).toEqual([
+      expect(startupAndActions(await worker.commands(), 'get_session_stats')).toEqual([
         'get_state',
         'get_commands',
         'prompt',
@@ -3722,11 +3730,11 @@ test.each([
         ok: false,
         error: 'slash-unavailable',
       });
-      expect((await worker.commands()).map(({ type }) => type)).toEqual([
-        'get_state',
-        'get_commands',
-        'get_commands',
-      ]);
+      expect(
+        (await worker.commands())
+          .map(({ type }) => type)
+          .filter((type) => type !== 'get_session_stats'),
+      ).toEqual(['get_state', 'get_commands', 'get_commands']);
     } finally {
       await send('work', '/kill');
     }
@@ -4079,12 +4087,11 @@ test('worker exit clears its names, slash does not restart it, and a replacement
       error: 'offline',
     });
     expect(await state('work')).toMatchObject({ status: 'offline' });
-    expect((await worker.commands()).map(({ type }) => type)).toEqual([
-      'get_state',
-      'get_commands',
-      'get_commands',
-      'abort',
-    ]);
+    expect(
+      (await worker.commands())
+        .map(({ type }) => type)
+        .filter((type) => type !== 'get_session_stats'),
+    ).toEqual(['get_state', 'get_commands', 'get_commands', 'abort']);
     await worker.configureCommands({ commands: ['Inspect', 'Fresh'].map(registered) });
     await worker.start('work');
     expect(await waitForNames('work')).toEqual(['Inspect', 'Fresh']);
@@ -4233,9 +4240,11 @@ test('worker setting aliases require explicit valid args and share the control l
 test('worker compact and name aliases use typed RPC even without settings support', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.1.0');
+  await worker.configureCommands({ unsupportedStats: true });
   await worker.start('work');
   try {
-    const { controlView: view, sessionSettings } = (await state('work'))!;
+    const { controlView: view, sessionSettings, readout } = (await state('work'))!;
+    expect(readout).toEqual({ provider: 'hidden-provider', modelId: 'hidden-model', level: 'off' });
     expect(sessionSettings).toBe(false);
     for (const text of [
       '/compact instructions',
@@ -4267,7 +4276,9 @@ test('worker compact and name aliases use typed RPC even without settings suppor
     expect(await compact).toEqual({ ok: true });
 
     expect(
-      (await worker.commands()).filter(({ type }) => !['get_state', 'get_commands'].includes(type)),
+      (await worker.commands()).filter(
+        ({ type }) => !['get_state', 'get_commands', 'get_session_stats'].includes(type),
+      ),
     ).toEqual([
       {
         type: 'set_session_name',
@@ -5222,51 +5233,62 @@ async function watchReadout(initialChannel: string) {
 test('the selected ready worker pushes effective settings and clears the readout for offline or unconfigured workers', async () => {
   harness = await setup();
   const worker = await startControlWorker();
-  await worker.configureCommands({ commands: [registered('ChangeModel')], exitOnAbort: true });
+  const commands = [registered('ChangeModel')];
+  const contextUsage = { percent: 25.36, contextWindow: 500_000 };
+  await worker.configureCommands({ commands, contextUsage });
   await worker.start('work');
   const browser = await watchReadout('work');
+  const modelLabel = '[M:hidden-model(+off)] [P:hidden-provider]';
   try {
-    await browser.wait('[M:hidden-model(+off)] [P:hidden-provider]');
+    const label = `${modelLabel} [Ctx:25.4%/500k]`;
+    await browser.wait(label);
     expect(browser.node('bitchxWindow').textContent).toBe('[W:2/#work]');
-    expect(browser.node('bitchxModel').textContent).toBe(
-      '[M:hidden-model(+off)] [P:hidden-provider]',
-    );
+    expect(browser.node('bitchxModel').textContent).toBe(label);
+    browser.run("applyTheme('erc')");
+    expect(browser.readout).toMatchObject({ hidden: false, textContent: label });
     expect(browser.node('bitchxState').textContent).toBe('[State: idle]');
     const original = (await state('work'))!;
     expect(original.readout).toEqual({
       provider: 'hidden-provider',
       modelId: 'hidden-model',
       level: 'off',
+      contextUsage,
     });
     expect(JSON.stringify(original)).not.toMatch(
       /apiKey|baseUrl|hidden\.invalid|private prior|session\.jsonl/,
     );
+    await worker.configureCommands({ contextUsage: { ...contextUsage, percent: 28 } });
+    await send('work', 'update context without changing settings');
+    await browser.wait(`${modelLabel} [Ctx:28.0%/500k]`);
+    browser.run("applyTheme('bitchx')");
+    expect(browser.node('bitchxModel').textContent).toBe(`${modelLabel} [Ctx:28.0%/500k]`);
+    await worker.configureCommands({ contextUsage: { ...contextUsage, percent: null } });
+    expect(await control('work', 'compact')).toEqual({ ok: true });
+    await browser.wait(`${modelLabel} [Ctx:?/500k]`);
     expect(await send('work', '/thinking max', original.controlView)).toEqual({
       ok: true,
       level: 'high',
     });
-    await browser.wait('[M:hidden-model(+high)] [P:hidden-provider]');
+    await browser.wait('[M:hidden-model(+high)] [P:hidden-provider] [Ctx:?/500k]');
 
     // A model control must read back the actual clamp, even without a notification.
-    await worker.configureCommands({
-      commands: [registered('ChangeModel')],
-      noThinkingEvent: true,
-    });
+    await worker.configureCommands({ commands, noThinkingEvent: true });
     expect(
       await control('work', 'model', { provider: 'custom', modelId: 'vendor/model:tag' }),
     ).toEqual({ ok: true });
     await browser.wait('[M:vendor/model:tag(+off)] [P:custom]');
     expect(browser.node('bitchxModel').textContent).toBe('[M:vendor/model:tag(+off)] [P:custom]');
     await worker.configureCommands({
-      commands: [registered('ChangeModel')],
+      commands,
       modelOnCommand: { provider: 'extension', id: 'same-thinking' },
       levelOnRun: 'medium',
       exitOnAbort: true,
+      contextUsage: { percent: 0, contextWindow: 128_000 },
     });
     expect(await send('work', '/ChangeModel', original.controlView)).toEqual({ ok: true });
-    await browser.wait('[M:same-thinking(+off)] [P:extension]');
+    await browser.wait('[M:same-thinking(+off)] [P:extension] [Ctx:0.0%/128k]');
     await send('work', 'hold run');
-    await browser.wait('[M:same-thinking(+medium)] [P:extension]');
+    await browser.wait('[M:same-thinking(+medium)] [P:extension] [Ctx:0.0%/128k]');
     await waitFor(() => browser.node('bitchxActivity').textContent === '[Act: 2]', 'busy window');
     expect(browser.node('bitchxWindows').children[1]?.textContent).toBe('[2*:#work]');
     expect(browser.node('bitchxState').textContent).not.toBe('[State: idle]');
@@ -5275,7 +5297,7 @@ test('the selected ready worker pushes effective settings and clears the readout
     expect(browser.node('bitchxActivity').textContent).toBe('[Act: 2]');
     expect(browser.node('bitchxModel').textContent).toBe('[M:—]');
     await browser.run("switchChannel('work')");
-    await browser.wait('[M:same-thinking(+medium)] [P:extension]');
+    await browser.wait('[M:same-thinking(+medium)] [P:extension] [Ctx:0.0%/128k]');
     await send('work', '/stop');
     await waitFor(() => browser.readout.hidden, 'offline worker readout to clear');
     expect(browser.readout.textContent).toBe('');
@@ -5295,6 +5317,140 @@ test('the selected ready worker pushes effective settings and clears the readout
   }
 });
 
+test('optional worker stats do not block readiness, prompts, or controls and cannot overwrite a newer model or conversation', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const contextUsage = { percent: 25.4, contextWindow: 500_000 };
+  const statsCount = async () =>
+    (await worker.commands()).filter(({ type }) => type === 'get_session_stats').length;
+  const releaseStats = async (marker: string) => {
+    await worker.releaseReply(marker);
+    await waitFor(
+      () => fs.stat(path.join(harness.root, `gate.${marker}-sent`)).catch(() => undefined),
+      `${marker} sent`,
+    );
+    // Fence the released reply on the same worker stdout, without reading its state.
+    expect(await control('work', 'rename', { name: 'after late reply' })).toEqual({ ok: true });
+  };
+  await worker.configureCommands({ contextUsage, holdStats: 'startup-stats' });
+  await worker.start('work');
+  const browser = await watchReadout('work');
+  let generation: string | undefined;
+  try {
+    await waitFor(async () => (await statsCount()) === 1, 'held startup stats');
+    expect((await worker.commands()).map(({ type }) => type)).toEqual([
+      'get_state',
+      'get_commands',
+      'get_session_stats',
+    ]);
+    const oldModel = '[M:hidden-model(+off)] [P:hidden-provider]';
+    await browser.wait(oldModel);
+    await worker.configureCommands({ contextUsage: { ...contextUsage, percent: 36 } });
+    expect(await send('work', 'while startup stats are held')).toEqual({ ok: true });
+    await browser.wait(`${oldModel} [Ctx:36.0%/500k]`);
+
+    await worker.configureCommands({
+      contextUsage: { ...contextUsage, percent: 6 },
+      holdStats: 'new-model-stats',
+    });
+    expect(await control('work', 'model', { provider: 'new', modelId: 'model' })).toEqual({
+      ok: true,
+    });
+    await waitFor(async () => (await statsCount()) === 3, 'held new-model stats');
+    const model = '[M:model(+off)] [P:new]';
+    await browser.wait(model);
+    await releaseStats('startup-stats');
+    expect((await state('work'))?.readout).toEqual({
+      provider: 'new',
+      modelId: 'model',
+      level: 'off',
+    });
+    await browser.run("switchChannel('lobby')");
+    await releaseStats('new-model-stats');
+    await waitFor(
+      () =>
+        browser.run("channels.find(c => c.name === 'work').readout.contextUsage?.percent === 6"),
+      'browser receives a context update for the unselected channel',
+    );
+    expect(browser.node('bitchxModel').textContent).toBe('[M:—]');
+    await browser.run("switchChannel('work')");
+    await browser.wait(`${model} [Ctx:6.0%/500k]`);
+
+    await worker.configureCommands({
+      contextUsage: { ...contextUsage, percent: null },
+      holdStats: 'pre-new-stats',
+    });
+    const beforeCompact = (await worker.commands()).length;
+    expect(await control('work', 'compact')).toEqual({ ok: true });
+    await waitFor(async () => (await statsCount()) === 4, 'held compaction stats');
+    expect((await worker.commands()).slice(beforeCompact).map(({ type }) => type)).toEqual([
+      'get_state',
+      'compact',
+      'get_state',
+      'get_session_stats',
+    ]);
+    await worker.configureCommands({
+      contextUsage: { ...contextUsage, percent: 0 },
+      holdStats: 'fresh-stats',
+    });
+    const beforeNew = (await state('work'))!;
+    const fresh = await submitFresh(beforeNew.controlView);
+    expect(fresh.ok).toBe(true);
+    generation = fresh.generation;
+    await browser.wait(model);
+    expect((await state('work'))?.controlView).not.toBe(beforeNew.controlView);
+    await waitFor(async () => (await statsCount()) === 5, 'held fresh conversation stats');
+    await releaseStats('pre-new-stats');
+    expect((await state('work'))?.readout?.contextUsage).toBeUndefined();
+    await releaseStats('fresh-stats');
+    await browser.wait(`${model} [Ctx:0.0%/500k]`);
+  } finally {
+    await browser.close();
+    await harness.request('/api/send', { channel: 'work', text: '/kill', generation });
+  }
+});
+
+test.each([{ sessionId: 'different-id' }, { sessionFile: '/different.jsonl' }])(
+  'worker stats for a different conversation (%j) clear only context usage',
+  async (statsIdentity) => {
+    harness = await setup();
+    const worker = await startControlWorker();
+    const contextUsage = { percent: 25.4, contextWindow: 500_000 };
+    await worker.configureCommands({ contextUsage });
+    await worker.start('work');
+    const browser = await watchReadout('work');
+    const model = '[M:hidden-model(+off)] [P:hidden-provider]';
+    try {
+      await browser.wait(`${model} [Ctx:25.4%/500k]`);
+      await worker.configureCommands({ contextUsage, statsIdentity });
+      await send('work', 'stats report another conversation');
+      await browser.wait(model);
+      expect(await control('work', 'status')).toMatchObject({ ok: true, tokens: 42 });
+    } finally {
+      await browser.close();
+      await send('work', '/kill');
+    }
+  },
+);
+
+test('malformed context usage does not discard otherwise valid model settings', () => {
+  for (const contextUsage of [
+    {},
+    { percent: NaN, contextWindow: 500_000 },
+    { percent: Infinity, contextWindow: 500_000 },
+    { percent: '25.4', contextWindow: 500_000 },
+    { percent: 0, contextWindow: 0 },
+    { percent: 0, contextWindow: 500.5 },
+    { percent: 0, contextWindow: Number.MAX_SAFE_INTEGER + 1 },
+  ]) {
+    expect(sessionReadout('provider', 'model', 'off', contextUsage)).toEqual({
+      provider: 'provider',
+      modelId: 'model',
+      level: 'off',
+    });
+  }
+});
+
 test('the attached terminal pushes live settings without accepting updates from an older revision or owner', async () => {
   harness = await setup();
   await harness.startBoard();
@@ -5305,6 +5461,11 @@ test('the attached terminal pushes live settings without accepting updates from 
     baseUrl: 'https://secret.invalid',
   });
   terminal.getThinkingLevel.mockReturnValue('medium');
+  terminal.getContextUsage.mockReturnValue({
+    percent: 25.36,
+    contextWindow: 500_000,
+    tokens: 126_800,
+  });
   let first!: {
     channel: string;
     attachmentId: string;
@@ -5319,17 +5480,48 @@ test('the attached terminal pushes live settings without accepting updates from 
   await terminal.command('desk');
   const browser = await watchReadout('desk');
   try {
-    await browser.wait('[M:reasoning/model(+medium)] [P:terminal]');
+    const modelLabel = '[M:reasoning/model(+medium)] [P:terminal]';
+    const label = `${modelLabel} [Ctx:25.4%/500k]`;
+    await browser.wait(label);
+    expect(browser.node('bitchxModel').textContent).toBe(label);
+    browser.run("applyTheme('erc')");
+    expect(browser.readout).toMatchObject({ hidden: false, textContent: label });
     expect(first.readout).toEqual({
       provider: 'terminal',
       modelId: 'reasoning/model',
       level: 'medium',
+      contextUsage: { percent: 25.36, contextWindow: 500_000 },
     });
+    terminal.getContextUsage.mockReturnValue({
+      percent: 25.36,
+      contextWindow: 2_000_000,
+      tokens: 507_200,
+    });
+    await terminal.emit('message_end', { message: { role: 'assistant', content: [] } });
+    expect(terminal.getContextUsage).toHaveBeenCalledTimes(1);
+    await terminal.emit('agent_settled');
+    await browser.wait(`${modelLabel} [Ctx:25.4%/2.0M]`);
+    terminal.getContextUsage.mockReturnValue({
+      percent: null,
+      contextWindow: 2_000_000,
+      tokens: null,
+    });
+    await terminal.emit('session_compact');
+    await browser.wait(`${modelLabel} [Ctx:?/2.0M]`);
+    terminal.getContextUsage.mockReturnValue({
+      percent: 102.51,
+      contextWindow: 2_000_000,
+      tokens: 2_050_200,
+    });
+    await terminal.emit('session_tree');
+    await browser.wait(`${modelLabel} [Ctx:102.5%/2.0M]`);
     terminal.getThinkingLevel.mockReturnValue('high');
+    terminal.getContextUsage.mockReturnValue({ percent: -1, contextWindow: 2_000_000, tokens: -1 });
     await terminal.emit('thinking_level_select');
     await browser.wait('[M:reasoning/model(+high)] [P:terminal]');
     terminal.getModel.mockReturnValue({ provider: 'terminal', id: 'small' });
     terminal.getThinkingLevel.mockReturnValue('off');
+    terminal.getContextUsage.mockReturnValue(undefined);
     await terminal.emit('model_select');
     await browser.wait('[M:small(+off)] [P:terminal]');
     await harness.request('/api/bridge', first);
@@ -5381,18 +5573,23 @@ test('browser renders readout text literally and only while its event stream is 
     type: 'rpc',
     controlView: 'worker',
     online: true,
-    readout: { provider: 'literal&', modelId: '<img onerror=alert(1)>', level: 'off' },
+    readout: {
+      provider: 'literal&',
+      modelId: '<img onerror=alert(1)>',
+      level: 'off',
+      contextUsage: { percent: 25.4, contextWindow: 500_000 },
+    },
   };
   // Inject strings the server would reject to prove the DOM path itself never parses HTML.
   await browser.run("switchChannel('work')");
   browser.event('channels', [work]);
   expect(browser.node('sessionReadout')).toMatchObject({
     hidden: false,
-    textContent: '[M:<img onerror=alert(1)>(+off)] [P:literal&]',
+    textContent: '[M:<img onerror=alert(1)>(+off)] [P:literal&] [Ctx:25.4%/500k]',
   });
   expect(browser.node('sessionReadout')).not.toHaveProperty('innerHTML');
   expect(browser.node('bitchxModel').textContent).toBe(
-    '[M:<img onerror=alert(1)>(+off)] [P:literal&]',
+    '[M:<img onerror=alert(1)>(+off)] [P:literal&] [Ctx:25.4%/500k]',
   );
   browser.event('error');
   expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
@@ -6368,7 +6565,9 @@ test('browser acknowledges typed compact and rename through the RPC worker witho
     type(compact);
     const delayed = submit();
     const mutations = async () =>
-      (await worker.commands()).filter(({ type }) => !['get_state', 'get_commands'].includes(type));
+      (await worker.commands()).filter(
+        ({ type }) => !['get_state', 'get_commands', 'get_session_stats'].includes(type),
+      );
     await waitFor(async () => (await mutations()).length === 4, 'held compaction dispatched');
     try {
       expect(input.value).toBe('');

@@ -112,6 +112,7 @@ let level = 'off';
 let model = {
   provider: 'hidden-provider',
   id: 'hidden-model',
+  contextWindow: 900_000,
   apiKey: 'secret',
   baseUrl: 'https://hidden.invalid',
 };
@@ -273,12 +274,26 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     reply();
     send({ type: 'agent_settled' });
   } else if (request.type === 'get_session_stats') {
-    reply({
+    const data = {
       totalMessages: 9,
       toolCalls: 3,
       tokens: { total: 42 },
-      sessionFile: '/private/session.jsonl',
-    });
+      sessionFile,
+      sessionId,
+      contextUsage: commandConfig.contextUsage,
+      ...commandConfig.statsIdentity,
+    };
+    const respond = () => {
+      if (commandConfig.unsupportedStats) send({ ...response, success: false });
+      else reply(data);
+    };
+    if (commandConfig.holdStats) {
+      const marker = commandConfig.holdStats;
+      void holdReply(marker).then(() => {
+        respond();
+        fs.writeFileSync(`${gate}.${marker}-sent`, '');
+      });
+    } else respond();
   } else if (request.type === 'get_available_thinking_levels') {
     reply({ levels: ['off', 'high'] });
   } else if (request.type === 'set_thinking_level') {
@@ -293,8 +308,19 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     reply();
   } else if (request.type === 'compact') {
     const respond = () => {
-      if (commandConfig.rejectCompact) send({ ...response, success: false });
-      else reply({ summary: 'private compaction', tokensBefore: 123 });
+      if (commandConfig.rejectCompact) {
+        send({ ...response, success: false });
+      } else {
+        const result = { summary: 'private compaction', tokensBefore: 123 };
+        send({
+          type: 'compaction_end',
+          reason: 'manual',
+          result,
+          aborted: false,
+          willRetry: false,
+        });
+        reply(result);
+      }
     };
     if (commandConfig.holdControls) void holdReply('compact').then(respond);
     else respond();

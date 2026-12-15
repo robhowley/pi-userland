@@ -11,7 +11,8 @@ export const THINKING_LEVELS = /** @type {const} */ ([
 ]);
 
 /** @typedef {(typeof THINKING_LEVELS)[number]} ThinkingLevel */
-/** @typedef {{provider: string, modelId: string, level: ThinkingLevel}} SessionReadout */
+/** @typedef {{percent: number | null, contextWindow: number}} ContextUsage */
+/** @typedef {{provider: string, modelId: string, level: ThinkingLevel, contextUsage?: ContextUsage}} SessionReadout */
 /** @typedef {{action: 'steer' | 'followUp', text: string} | {action: 'clearQueue' | 'status' | 'compact'} | {action: 'rename', name: string} | {action: 'thinking', level: ThinkingLevel} | {action: 'model', provider: string, modelId: string}} Control */
 /** @typedef {'busy' | 'idle' | 'unsupported' | 'unverified' | 'failed' | 'timeout' | 'disconnected'} ControlError */
 /** @typedef {{ok: false, error: ControlError}} Failure */
@@ -64,10 +65,21 @@ function modelIdentity(provider, modelId) {
   }
 }
 
-/** @param {unknown} provider @param {unknown} modelId @param {unknown} level @returns {SessionReadout | null} */
-export function sessionReadout(provider, modelId, level) {
+/** @param {unknown} provider @param {unknown} modelId @param {unknown} level @param {unknown} [contextUsage] @returns {SessionReadout | null} */
+export function sessionReadout(provider, modelId, level, contextUsage) {
   const model = modelIdentity(provider, modelId);
-  return model && isThinkingLevel(level) ? { ...model, level } : null;
+  if (!model || !isThinkingLevel(level)) return null;
+  if (isRecord(contextUsage)) {
+    const { percent, contextWindow } = contextUsage;
+    if (
+      isCount(contextWindow) &&
+      contextWindow > 0 &&
+      (percent === null ||
+        (typeof percent === 'number' && Number.isFinite(percent) && percent >= 0))
+    )
+      return { ...model, level, contextUsage: { percent, contextWindow } };
+  }
+  return { ...model, level };
 }
 
 /** @param {unknown} input @returns {Control | undefined} */

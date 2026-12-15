@@ -274,7 +274,12 @@ export default function (pi: ExtensionAPI) {
   function publishReadout(ctx: ExtensionContext) {
     if (!attachment) return;
     const model = ctx.model;
-    const readout = sessionReadout(model?.provider, model?.id, pi.getThinkingLevel());
+    const readout = sessionReadout(
+      model?.provider,
+      model?.id,
+      pi.getThinkingLevel(),
+      ctx.getContextUsage?.(),
+    );
     if (!readout && !attachment.readoutRevision) return;
     return bridge({
       readout,
@@ -601,8 +606,18 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
-  pi.on('agent_settled', async () => {
+  pi.on('agent_settled', async (_event, ctx) => {
+    // Pi has persisted the turn by this event, unlike message_end.
+    void publishReadout(ctx);
     await bridge({ status: 'idle', busy: false });
+  });
+
+  pi.on('session_compact', (_event, ctx) => {
+    void publishReadout(ctx);
+  });
+
+  pi.on('session_tree', (_event, ctx) => {
+    void publishReadout(ctx);
   });
 
   pi.on('session_shutdown', () =>

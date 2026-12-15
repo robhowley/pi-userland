@@ -66,13 +66,61 @@ export function workerReadout(data) {
   return sessionReadout(data?.model?.provider, data?.model?.id, data?.thinkingLevel);
 }
 
-export async function readWorkerState(worker, signal = worker.lifetime.signal) {
-  const request = ++worker.readoutRequest;
+function matchesWorkerSession(worker, data) {
+  return data?.sessionId === worker.sessionId && data?.sessionFile === worker.sessionFile;
+}
+
+async function readWorkerState(
+  worker,
+  signal = worker.lifetime.signal,
+  request = ++worker.readoutRequest,
+) {
   const reply = await rpc(worker, { type: 'get_state' }, signal);
   if (request === worker.readoutRequest && !signal.aborted) {
-    worker.updateReadout(reply.ok ? workerReadout(reply.data) : null);
+    const next = reply.ok ? workerReadout(reply.data) : null;
+    const prior = worker.readout;
+    if (
+      next &&
+      prior?.contextUsage &&
+      next.provider === prior.provider &&
+      next.modelId === prior.modelId &&
+      matchesWorkerSession(worker, reply.data)
+    )
+      next.contextUsage = prior.contextUsage;
+    worker.updateReadout(next);
   }
   return reply;
+}
+
+export async function refreshWorkerReadout(worker, refresh = 'state') {
+  const {
+    view,
+    lifetime: { signal },
+  } = worker;
+  if (signal.aborted) return;
+  const request = ++worker.readoutRequest;
+  if (worker.control) {
+    // Pi can emit events while a control still needs to send another RPC.
+    if (refresh === 'state' || !worker.pendingReadout) worker.pendingReadout = refresh;
+    return;
+  }
+  const current = () =>
+    !signal.aborted && worker.view === view && worker.readoutRequest === request;
+  if (refresh === 'state') {
+    const state = await readWorkerState(worker, signal, request);
+    if (!state.ok || !matchesWorkerSession(worker, state.data)) return;
+  }
+  if (!current() || !worker.readout) return;
+  if (worker.control) {
+    worker.pendingReadout ??= 'context';
+    return;
+  }
+  const { provider, modelId, level } = worker.readout;
+  const stats = await rpc(worker, { type: 'get_session_stats' });
+  if (!current()) return;
+  const contextUsage =
+    stats.ok && matchesWorkerSession(worker, stats.data) ? stats.data.contextUsage : undefined;
+  worker.updateReadout(sessionReadout(provider, modelId, level, contextUsage));
 }
 
 const SIMPLE_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -231,16 +279,22 @@ export async function runWorkerControl(worker, control, signal) {
       if (!reply.ok) return reply;
       return isCount(reply.data?.tokensBefore) ? { ok: true } : unconfirmedReply(worker);
     }
+    // Don't let a stats reply for the previous model publish during the switch.
+    worker.readoutRequest++;
+    if (worker.readout?.contextUsage) {
+      const { provider, modelId, level } = worker.readout;
+      worker.updateReadout(sessionReadout(provider, modelId, level));
+    }
     const reply = await rpc(
       worker,
       { type: 'set_model', provider: control.provider, modelId: control.modelId },
       signal,
     );
+    // set_model returns a model, not the effective thinking level after switching.
+    void refreshWorkerReadout(worker);
     if (!reply.ok) return reply;
     if (reply.data?.provider !== control.provider || reply.data.id !== control.modelId)
       return unconfirmedReply(worker);
-    // set_model returns a model, not the effective thinking level after switching.
-    void readWorkerState(worker);
     return { ok: true };
   }
   const stats = await rpc(worker, { type: 'get_session_stats' }, signal);
