@@ -1983,6 +1983,47 @@ async function startControlWorker(version?: string, probes?: string[], usePath =
   };
 }
 
+const toolStarts = [
+  { toolName: 'read', args: { path: '/private/fake-notes.txt' }, status: 'running read' },
+  { toolName: 'bash', args: { command: 'printf fixture-only' }, status: 'running bash' },
+];
+
+test.each([...toolStarts, { toolName: undefined, args: {}, status: 'running tool' }])(
+  'RPC worker tool status is exactly "$status"',
+  async ({ toolName, args, status }) => {
+    harness = await setup();
+    const worker = await startControlWorker();
+    try {
+      await worker.configureCommands({ toolStart: { toolName, args } });
+      await worker.start('work');
+      await send('work', 'hold run');
+      const channel = await waitFor(async () => {
+        const current = await state('work');
+        return current?.status.startsWith('running ') ? current : undefined;
+      }, 'worker tool start');
+      expect(channel).toMatchObject({ status, busy: true });
+    } finally {
+      await send('work', '/kill');
+    }
+  },
+);
+
+test.each(toolStarts)(
+  'attached Pi tool status is exactly "$status"',
+  async ({ toolName, args, status }) => {
+    harness = await setup();
+    await harness.startBoard();
+    const { command, emit } = extension();
+    await command('desk');
+    try {
+      await emit('tool_execution_start', { toolName, args });
+      expect(await state('desk')).toMatchObject({ status, busy: true });
+    } finally {
+      await command('detach');
+    }
+  },
+);
+
 async function chatEchoes(channel: string, text: string) {
   const log = (await messages(channel)) as { kind: string; author: string; text: string }[];
   return log.filter(

@@ -209,6 +209,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     send({ type: 'agent_start' });
     if (request.message === 'hold run') {
       busy = true;
+      if (commandConfig.toolStart) {
+        send({ type: 'tool_execution_start', ...commandConfig.toolStart });
+      }
       if (commandConfig.levelOnRun) {
         level = commandConfig.levelOnRun;
         send({ type: 'thinking_level_changed', level });

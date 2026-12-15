@@ -537,12 +537,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('tool_execution_start', async (event) => {
     if (!attachment) return;
-    const args = event.args as Record<string, unknown> | undefined;
-    const hint = String(args?.['path'] || args?.['command'] || '').slice(0, 48);
-    await bridge({
-      status: `running ${event.toolName}${hint ? ` (${hint})` : ''}...`,
-      busy: true,
-    });
+    await bridge({ status: `running ${event.toolName}`, busy: true });
   });
 
   pi.on('message_end', async (event) => {
