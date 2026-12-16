@@ -696,7 +696,7 @@ function workerLaunchIdentity(executable, cwd, hostEntry) {
   return JSON.stringify(files);
 }
 
-function ensureRpcWorker(ch) {
+function ensureRpcWorker(ch, { newChannel = false } = {}) {
   if (!listening || storeFenced) return null;
   const slot = slots.get(ch);
   const info = ownerInfo(ch);
@@ -762,6 +762,7 @@ function ensureRpcWorker(ch) {
   const stages = {};
   const launchIdentity = workerLaunchIdentity(executable, cwd, hostEntry);
   const launchDirectory = canUseDirectory(cwd) ? cwdIdentity(cwd) : undefined;
+  const launchStartedAt = performance.now();
   const proc = ownChild(
     spawn(executable, rpcArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe', storeFd] }),
     ch,
@@ -785,6 +786,8 @@ function ensureRpcWorker(ch) {
     slashCommands: new Map(),
     slashLookup: 0,
     ready: false,
+    channelStartup:
+      newChannel && proc.pid ? { id: randomUUID(), nick, startedAt: launchStartedAt } : undefined,
     startupCancels: new Set(),
     pending: [],
     sendPrompt,
@@ -1036,6 +1039,10 @@ function ensureRpcWorker(ch) {
         clearStartupTimers(worker);
         worker.ui.expireDue();
         if (rpcWorkers.get(ch) !== worker) continue;
+        const startupMs = worker.channelStartup
+          ? performance.now() - worker.channelStartup.startedAt
+          : undefined;
+        worker.channelStartup = undefined;
         rotateToken(ch);
         worker.ready = true;
         worker.sessionId = event.data.sessionId;
@@ -1049,8 +1056,8 @@ function ensureRpcWorker(ch) {
         const directory = path.basename(cwd) || cwd;
         appendMessage(ch, {
           kind: 'system',
-          text: `${nick} [pi@${directory}] has joined #${room}`,
-          presentation: { type: 'worker-join', nick, directory, cwd },
+          text: `${nick} [pi@${directory}] has joined #${room}${joinDuration(startupMs)}`,
+          presentation: { type: 'worker-join', nick, directory, cwd, startupMs },
         });
         if (!slots.has(ch) && stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
@@ -1536,7 +1543,7 @@ async function flushDeferredPrompts(ch, worker) {
   }
 }
 
-function sendPromptToChannel(ch, text, author = 'rob', position) {
+function sendPromptToChannel(ch, text, author = 'rob', { position, newChannel } = {}) {
   const info = meta.channels[ch];
   if (!info) return { ok: false, error: 'disconnected' };
 
@@ -1578,7 +1585,7 @@ function sendPromptToChannel(ch, text, author = 'rob', position) {
   }
 
   if (info.type === 'rpc') {
-    const worker = ensureRpcWorker(ch);
+    const worker = ensureRpcWorker(ch, { newChannel });
     if (!worker)
       return { ok: false, error: 'Worker unavailable. Check the channel before resending.' };
     appendMessage(ch, { kind: 'chat', author, assistant: false, text });
@@ -1589,6 +1596,11 @@ function sendPromptToChannel(ch, text, author = 'rob', position) {
 
 const DEFAULT_THEME = 'bitchx';
 const BITCHX_NOTICE_BANNER = '*** ';
+
+function joinDuration(startupMs) {
+  return Number.isFinite(startupMs) ? ` (${(startupMs / 1000).toFixed(1)} secs)` : '';
+}
+
 const VALID_THEMES = [
   DEFAULT_THEME,
   'mirc',
@@ -1730,6 +1742,8 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
       } else return conflict;
     }
   }
+  // /kill removes the registration, not the saved channel files.
+  const newChannel = !rpcChannelTaken(target);
   if (!meta.channels[target]) {
     generations.set(target, selection.generation);
     saveRpcChannel(target, cwd ? undefined : initialPrompt, cwd);
@@ -1737,9 +1751,9 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
     appendNotice('lobby', '', `#${target}`, ` opened by ${author}`);
   }
   if (initialPrompt) {
-    const result = sendPromptToChannel(target, initialPrompt, author);
+    const result = sendPromptToChannel(target, initialPrompt, author, { newChannel });
     if (result) return { switchTo: target, ...result };
-  } else if (!ensureRpcWorker(target)) {
+  } else if (!ensureRpcWorker(target, { newChannel })) {
     return {
       switchTo: target,
       ok: false,
@@ -2057,8 +2071,16 @@ function channelConnection(channel) {
   const online = isOnline(channel);
   const target =
     channel?.type === 'attached' ? attachments.get(channel.name) : rpcWorkers.get(channel?.name);
+  const startup = target?.channelStartup;
   return {
     online,
+    ...(startup && {
+      startup: {
+        id: startup.id,
+        nick: startup.nick,
+        elapsedMs: performance.now() - startup.startedAt,
+      },
+    }),
     ...(channel?.type === 'rpc'
       ? {
           generation: generations.get(channel.name) ?? null,
@@ -3246,7 +3268,7 @@ function renderHtml() {
     /* Main Workspace (Supports Desktop-style Nicklist Drawer on Wide Screens for mIRC/Textual/Quassel/TheLounge) */
     .board-main {
       display: grid;
-      grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
+      grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
       flex: 1;
     }
     .workspace {
@@ -3306,8 +3328,9 @@ function renderHtml() {
     .msg .nick { font-weight: bold; font-family: var(--font-mono); }
     .nick.human { color: var(--human); }
     .nick.agent { color: var(--agent); }
-    .msg.system { color: var(--muted); font-size: 12px; font-family: var(--font-mono); white-space: pre-wrap; }
+    .msg.system, .worker-startup { color: var(--muted); font-size: 12px; font-family: var(--font-mono); white-space: pre-wrap; }
     .lobby-hint { margin: 0; padding: 4px 12px; }
+    .worker-startup:has(#workerStartupPhase:not(:empty)) { padding: 4px 12px; }
     .msg .chat-body {
       white-space: pre-wrap;
       font-family: var(--font-body);
@@ -3890,6 +3913,7 @@ function renderHtml() {
   </section>
 
   <div class="board-main">
+    <div class="worker-startup"><span id="workerStartupPhase" role="status"></span><span id="workerStartupTime" aria-live="off"></span></div>
     <div class="workspace">
       <div class="log" id="log" tabindex="0" role="region" aria-label="Channel log"></div>
       <aside class="nicklist" id="nicklist"></aside>
@@ -3959,8 +3983,17 @@ function renderHtml() {
   let disconnected = false, reconciling = false;
   const drafts = new Map();
   const addressPrompt = ${addressPrompt.toString()};
+  function startupClock(startup, previous) {
+    if (!startup) return;
+    const { id, nick, elapsedMs } = startup;
+    const startedAt = performance.now() - elapsedMs;
+    // A delayed sample must not move the same launch's clock backwards.
+    return { id, nick, startedAt: previous && previous.id === id ? Math.min(previous.startedAt, startedAt) : startedAt };
+  }
   function setChannels(list) {
     cwdLookup = undefined;
+    const previous = new Map(channels.map(ch => [ch.name, ch.startup]));
+    for (const ch of list) ch.startup = startupClock(ch.startup, previous.get(ch.name));
     closedRooms = list.filter(c => c.closed);
     channels = list.filter(c => !c.closed);
   }
@@ -3984,6 +4017,7 @@ function renderHtml() {
   const appliedStatus = new WeakMap();
   let timerHandle;
   let clockHandle;
+  let startupTimer;
   let channelUpdates = 0;
   let logChannel;
   let logGeneration;
@@ -4018,6 +4052,7 @@ function renderHtml() {
   const multilineCommandNotice = 'Commands starting with / or ! must be on one line. Remove the line breaks, or start a prompt with plain text.';
   const commandUsage = ${JSON.stringify(COMMAND_USAGE)};
   const bitchxNoticeBanner = ${JSON.stringify(BITCHX_NOTICE_BANNER)};
+  const joinDuration = ${joinDuration.toString()};
   const commandReference = ${JSON.stringify({ text: BOARD_HELP, html: COMMAND_REFERENCE_HTML })};
   const sanitizeTarget = ${sanitizeChannel.toString()};
   const resolveSlap = ${resolveSlap.toString()};
@@ -4035,6 +4070,8 @@ function renderHtml() {
   const el = (id) => document.getElementById(id);
   const composer = el('input');
   const log = el('log');
+  const workerStartupPhase = el('workerStartupPhase');
+  const workerStartupTime = el('workerStartupTime');
   const screenshotFile = el('screenshotFile');
   let pickTarget;
   el('screenshotPick').onclick = () => {
@@ -4341,7 +4378,8 @@ function renderHtml() {
   }
 
   function renderTabs() {
-    const cur = channels.find(c => c.name === currentChannel);
+    const cur = currentRoom();
+    renderWorkerStartup(cur);
     renderScreenshot();
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
     el('lobbyHint').hidden = currentChannel !== 'lobby';
@@ -5081,6 +5119,24 @@ function renderHtml() {
     return log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
   }
 
+  function renderWorkerStartup(room = currentRoom()) {
+    const startup = !disconnected && room?.startup;
+    let phase = '', time = '';
+    if (startup) {
+      const status = room.status === 'still starting'
+        ? 'Still waiting for ' + startup.nick + ' to join #' + room.name
+        : 'Connecting to ' + startup.nick;
+      phase = bitchxNoticeBanner + status + '…';
+      time = ' [Startup: ' + ((performance.now() - startup.startedAt) / 1000).toFixed(1) + 's]';
+      startupTimer ??= setInterval(renderWorkerStartup, 100);
+    } else if (startupTimer !== undefined) {
+      clearInterval(startupTimer);
+      startupTimer = undefined;
+    }
+    if (workerStartupPhase.textContent !== phase) workerStartupPhase.textContent = phase;
+    if (workerStartupTime.textContent !== time) workerStartupTime.textContent = time;
+  }
+
   function prependStartupSplash() {
     if (showedStartup || currentTheme !== 'bitchx' || !logChannel || loadingHistory) return;
     showedStartup = true;
@@ -5107,7 +5163,7 @@ function renderHtml() {
       const close = workerUiText('span', ']');
       open.className = close.className = 'bitchx-join-bracket';
       for (const part of [stamp, workerUiText('span', bitchxNoticeBanner), nick, open, host, close,
-        workerUiText('span', ' has joined #' + m.channel)]) div.appendChild(part);
+        workerUiText('span', ' has joined #' + m.channel + joinDuration(presentation.startupMs))]) div.appendChild(part);
     } else if (m.kind === "system") {
       div.className = "msg system";
       let prefix = "* ";
@@ -5511,7 +5567,7 @@ function renderHtml() {
     // Other themes refresh their clock or elapsed status on every event.
     if (!ch || (currentTheme === 'bitchx' && appliedStatus.get(ch) === e.data)) return;
     if (ch.controlView !== s.controlView) ch.slashNames = [];
-    Object.assign(ch, s);
+    Object.assign(ch, s, { startup: startupClock(s.startup, ch.startup) });
     appliedStatus.set(ch, e.data);
     renderTabs();
   });
@@ -5634,7 +5690,7 @@ async function openHostChannel(req, res, local, named) {
   }
   let workerStartRequested = false;
   try {
-    workerStartRequested = !!ensureRpcWorker(channel);
+    workerStartRequested = !!ensureRpcWorker(channel, { newChannel: true });
   } catch {
     try {
       setChannelStatus(channel, 'startup failed', false);
@@ -5724,11 +5780,8 @@ async function routeRequest(req, res, url, base, local) {
     return controlResponse(res, []);
   }
 
-  if (req.method === 'GET' && url.pathname === '/api/channels') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(getChannelList()));
-    return;
-  }
+  if (req.method === 'GET' && url.pathname === '/api/channels')
+    return controlResponse(res, getChannelList());
 
   if (url.pathname === '/api/worker-ui') {
     const stale = () => controlResponse(res, { ok: false, error: 'stale' }, 409);
@@ -6001,7 +6054,7 @@ async function routeRequest(req, res, url, base, local) {
         return (
           (await deferExtensionMaintenance(ch, worker, prompt, author, position, () =>
             res.destroyed ? rejected('disconnected') : mutationConflict(ch, body),
-          )) ?? sendPromptToChannel(ch, prompt, author, position)
+          )) ?? sendPromptToChannel(ch, prompt, author, { position })
         );
       });
       return controlResponse(res, result ?? { ok: true });

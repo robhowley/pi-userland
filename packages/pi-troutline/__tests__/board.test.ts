@@ -71,6 +71,7 @@ async function state(name: string) {
     generation?: string | null;
     slashNames: string[];
     readout: SessionReadout | null;
+    startup?: { id: string; nick: string; elapsedMs: number };
     waiting?: boolean;
     uiRevision?: number;
   }[];
@@ -2009,6 +2010,8 @@ test('startup retries do not resend old prompts and flush only the ready attempt
     });
     await browser.run("sendRaw('/open work')");
     expect(browser.run('currentChannel')).toBe('work');
+    expect(await state('work')).not.toHaveProperty('startup');
+    expect(browserStartupLine(browser)).toBeUndefined();
     expect(requests).toEqual([expect.objectContaining({ channel: 'lobby', text: '/open work' })]);
     expect((await reject(2)).text).not.toMatch(/queued|Resend/);
     expect((await commands()).map(({ type }) => type)).toEqual(['get_state', 'get_state']);
@@ -2023,6 +2026,10 @@ test('startup retries do not resend old prompts and flush only the ready attempt
     await send('work', second);
     await waitFor(async () => (await state('work'))?.status === 'still starting', 'grace period');
     expect(await state('work')).toMatchObject({ online: false });
+    expect(await state('fresh')).toMatchObject({
+      status: 'still starting',
+      startup: { nick: 'fresh', elapsedMs: expect.any(Number) },
+    });
     expect((await commands()).map(({ type }) => type)).toEqual(Array(4).fill('get_state'));
     await fs.writeFile(gate, 'ready');
     await waitFor(
@@ -3498,6 +3505,30 @@ test('troutline open reuses a watched board and never replaces its offline owner
     await watchOwner(true).catch(() => false);
   }
 }, 12000);
+
+test('troutline open reports first worker startup for named and unnamed channels', async () => {
+  harness = await setup();
+  const launch = await openFixture();
+  await fs.rm(launch.TEST_RPC_GATE);
+  await harness.startBoard(launch);
+
+  for (const [name, channel] of [
+    [undefined, 'project'],
+    ['Pi-Review', 'pi-review'],
+  ] as const) {
+    const cli = openFrom(harness.cwd, {}, name);
+    expect(await cli.closed, cli.stderr()).toBe(0);
+    expect(cli.stdout()).toContain(
+      `Created #${channel} at ${harness.url}. Pi worker start requested.`,
+    );
+    expect(await state(channel)).toMatchObject({
+      online: false,
+      status: 'starting...',
+      startup: { nick: channel, elapsedMs: expect.any(Number) },
+    });
+    expect(await messages(channel)).toEqual([]);
+  }
+});
 
 test('host open rejects unsafe requests before allocating a channel', async () => {
   harness = await setup();
@@ -6727,6 +6758,7 @@ async function loadBrowser(
     },
     setInterval: () => 1,
     clearInterval: vi.fn(),
+    performance: { now: () => 0 },
     fetch,
     URL,
     location: new URL(harness.url),
@@ -6748,6 +6780,197 @@ async function loadBrowser(
     event: (name: string, data?: unknown) => listeners.get(name)!({ data: JSON.stringify(data) }),
   };
 }
+
+type JoinLogRow = { text: string; presentation?: { type: string; startupMs?: number } };
+
+function browserStartupLine(browser: Awaited<ReturnType<typeof loadBrowser>>) {
+  const phase = browser.node('workerStartupPhase').textContent;
+  return phase ? phase + browser.node('workerStartupTime').textContent : undefined;
+}
+
+test('browser /open shows startup until the first worker verifies ready and saves one timed join', async () => {
+  harness = await setup();
+  const launch = await openFixture();
+  await fs.rm(launch.TEST_RPC_GATE);
+  await harness.startBoard(launch);
+  // A closed room can have saved state even with no chat or Pi session yet.
+  await fs.writeFile(path.join(watchDir(), 'channels', 'closed.jsonl'), '');
+  await send('lobby', '/open closed');
+  expect(await state('closed')).toMatchObject({ online: false, status: 'starting...' });
+  expect(await state('closed')).not.toHaveProperty('startup');
+
+  const fetch = (route: string, init?: RequestInit) =>
+    harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]);
+  const browser = await loadBrowser(fetch);
+  const logPane = browser.node('log');
+  logPane.scrollHeight = 500;
+  logPane.clientHeight = 100;
+  expect(browser.html).toMatch(
+    /<div class="board-main">\s*<div class="worker-startup">[^\n]*<\/div>\s*<div class="workspace">\s*<div class="log"/,
+  );
+  expect(browser.html).toContain(
+    '<span id="workerStartupPhase" role="status"></span><span id="workerStartupTime" aria-live="off"></span>',
+  );
+  const close = await connectBrowserFeed(browser);
+  try {
+    await browser.run("sendRaw('/open pi-review queued prompt')");
+    const line = await waitFor(() => browserStartupLine(browser), 'visible startup line');
+    expect(line).toMatch(/^\*\*\* Connecting to pi-review… \[Startup: \d+\.\ds\]$/);
+    expect(logPane.scrollTop).toBe(logPane.scrollHeight);
+    expect(logPane.children.some((row) => row.innerHTML?.includes('queued prompt'))).toBe(true);
+    expect(browser.run('document.activeElement')).toBe(browser.node('input'));
+    await waitFor(
+      async () =>
+        (await fs.readFile(launch.TEST_RPC_WIRE, 'utf8').catch(() => '')).includes(
+          'troutline-ready',
+        ),
+      'startup RPC',
+    );
+    const early = (await state('pi-review'))!;
+    expect(early).toMatchObject({
+      online: false,
+      startup: { id: expect.any(String), nick: 'pi-review' },
+    });
+    expect(await messages('pi-review')).toEqual([
+      expect.objectContaining({ kind: 'chat', text: 'queued prompt' }),
+    ]);
+
+    let reloadElapsed = 0;
+    const reload = await loadBrowser(async (route, init) => {
+      const response = await fetch(route, init);
+      if (route === '/api/channels') {
+        const channels = (await response.clone().json()) as {
+          name: string;
+          startup: { id: string; elapsedMs: number };
+        }[];
+        const startup = channels.find((room) => room.name === 'pi-review')!.startup;
+        expect(startup.id).toBe(early.startup!.id);
+        reloadElapsed = startup.elapsedMs;
+      }
+      return response;
+    }, 'pi-review');
+    expect(reloadElapsed).toBeGreaterThanOrEqual(early.startup!.elapsedMs);
+    expect(browserStartupLine(reload)).toBe(
+      `*** Connecting to pi-review… [Startup: ${(reloadElapsed / 1000).toFixed(1)}s]`,
+    );
+
+    await fs.writeFile(launch.TEST_RPC_GATE, 'ready');
+    await waitFor(
+      () => browser.node('log').children.some((row) => row.className.includes('bitchx-join')),
+      'live confirmed join',
+    );
+    expect(browserStartupLine(browser)).toBeUndefined();
+    expect(await state('pi-review')).not.toHaveProperty('startup');
+    const log = (await messages('pi-review')) as JoinLogRow[];
+    const joins = log.filter((row) => row.presentation?.type === 'worker-join');
+    expect(joins).toHaveLength(1);
+    const [join] = joins;
+    const startupMs = join?.presentation?.startupMs;
+    expect(startupMs).toBeGreaterThanOrEqual(reloadElapsed);
+    expect(join?.text).toBe(
+      `pi-review [pi@project] has joined #pi-review (${(startupMs! / 1000).toFixed(1)} secs)`,
+    );
+    expect(browser.node('log').textContent).toContain(`*** ${join?.text}`);
+    expect(JSON.stringify(log)).not.toContain('[Startup:');
+    await waitForOnline('closed');
+    expect(await messages('closed')).toEqual([
+      expect.objectContaining({ text: 'closed [pi@project] has joined #closed' }),
+    ]);
+  } finally {
+    await close();
+  }
+});
+
+test('the startup clock follows the selected launch without rolling back on late samples', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const lobby = { name: 'lobby', type: 'lobby' };
+  const review = { name: 'review', type: 'rpc', status: 'starting...' };
+  const other = { name: 'other', type: 'rpc', status: 'still starting' };
+  const startup = { id: 'first-launch', nick: 'pi-review', elapsedMs: 0 };
+  const browser = await loadBrowser(async (route) =>
+    Response.json(route === '/api/channels' ? [lobby, review, other] : []),
+  );
+  let now = 5000;
+  let tick: (() => void) | undefined;
+  browser.run('0', {
+    performance: { now: () => now },
+    setInterval: (callback: () => void) => {
+      tick = callback;
+      return 2;
+    },
+    clearInterval: (id: number) => {
+      if (id === 2) tick = undefined;
+    },
+  });
+  const line = () => browserStartupLine(browser);
+  const phaseWrites = vi.spyOn(browser.node('workerStartupPhase'), 'textContent', 'set');
+  browser.event('status', { channel: 'review', status: review.status, startup });
+  expect(line()).toBeUndefined();
+  await browser.run("switchChannel('review')");
+  expect(line()).toBe('*** Connecting to pi-review… [Startup: 0.0s]');
+  now += 3000;
+  tick!();
+  browser.event('status', {
+    channel: 'review',
+    status: review.status,
+    startup: { ...startup, elapsedMs: 1500 },
+  });
+  expect(line()).toBe('*** Connecting to pi-review… [Startup: 3.0s]');
+  browser.event('channels', [
+    lobby,
+    { ...review, startup: { ...startup, elapsedMs: 1000 } },
+    other,
+  ]);
+  expect(line()).toBe('*** Connecting to pi-review… [Startup: 3.0s]');
+  expect(phaseWrites.mock.calls).toEqual([['*** Connecting to pi-review…']]);
+
+  await browser.run("switchChannel('other')");
+  expect(line()).toBeUndefined();
+  expect(tick).toBeUndefined();
+  now += 600;
+  await browser.run("switchChannel('review')");
+  expect(line()).toBe('*** Connecting to pi-review… [Startup: 3.6s]');
+
+  browser.event('error');
+  expect(line()).toBeUndefined();
+  expect(tick).toBeUndefined();
+  browser.event('channels', [
+    lobby,
+    { ...review, startup: { ...startup, elapsedMs: 3300 } },
+    other,
+  ]);
+  expect(line()).toBe('*** Connecting to pi-review… [Startup: 3.6s]');
+  now += 6400;
+  tick!();
+  expect(line()).toBe('*** Connecting to pi-review… [Startup: 10.0s]');
+  phaseWrites.mockClear();
+  browser.event('status', {
+    channel: 'review',
+    status: 'still starting',
+    startup: { ...startup, elapsedMs: 10_000 },
+  });
+  expect(line()).toBe('*** Still waiting for pi-review to join #review… [Startup: 10.0s]');
+  now += 100;
+  tick!();
+  expect(line()).toBe('*** Still waiting for pi-review to join #review… [Startup: 10.1s]');
+  expect(phaseWrites.mock.calls).toEqual([['*** Still waiting for pi-review to join #review…']]);
+
+  const next = { ...startup, id: 'next-launch' };
+  browser.event('channels', [lobby, { ...review, startup: next }, other]);
+  expect(line()).toBe('*** Connecting to pi-review… [Startup: 0.0s]');
+  now += 1200;
+  tick!();
+  browser.event('status', { channel: 'review', status: 'startup failed' });
+  expect(line()).toBeUndefined();
+  expect(browser.node('workerStartupTime').textContent).toBe('');
+  expect(tick).toBeUndefined();
+  browser.event('status', { channel: 'review', status: review.status, startup: next });
+  expect(line()).toBe('*** Connecting to pi-review… [Startup: 0.0s]');
+  browser.event('channels', [lobby, other]);
+  expect(line()).toBeUndefined();
+  expect(tick).toBeUndefined();
+});
 
 test('only flagged assistant chat renders Markdown on history and live; the log keeps its source', async () => {
   harness = await setup();
@@ -7504,7 +7727,7 @@ test('RPC replies and saved worker joins use the exact nick, including real pi- 
     expect(reply).toMatchObject({ kind: 'chat', author: channel, assistant: true, text });
 
     const joinText = `${channel} [pi@${directory}] has joined #${channel}`;
-    const stored = await messages(channel);
+    const stored = (await messages(channel)) as JoinLogRow[];
     const jsonl = await fs.readFile(
       path.join(harness.env.PI_TROUTLINE_DIR, 'channels', `${channel}.jsonl`),
       'utf8',
@@ -7515,12 +7738,19 @@ test('RPC replies and saved worker joins use the exact nick, including real pi- 
         .split('\n')
         .map((line) => JSON.parse(line)),
     ).toEqual(stored);
-    expect(stored).toContainEqual(
-      expect.objectContaining({
-        kind: 'system',
-        text: joinText,
-        presentation: { type: 'worker-join', nick: channel, directory, cwd },
-      }),
+    const join = stored.find((row) => row.presentation?.type === 'worker-join')!;
+    expect(join).toMatchObject({
+      kind: 'system',
+      presentation: {
+        type: 'worker-join',
+        nick: channel,
+        directory,
+        cwd,
+        startupMs: expect.any(Number),
+      },
+    });
+    expect(join.text).toBe(
+      `${joinText} (${(join.presentation!.startupMs! / 1000).toFixed(1)} secs)`,
     );
     const { node, event } = await loadBrowser(
       async (route) => Response.json(await harness.request(route)),
@@ -7533,7 +7763,7 @@ test('RPC replies and saved worker joins use the exact nick, including real pi- 
       'saved BitchX join',
     );
     expect(rendered.textContent).toMatch(/^\[\d\d:\d\d\]\*\*\* /);
-    expect(rendered.textContent.slice(11)).toBe(joinText);
+    expect(rendered.textContent.slice(11)).toBe(join.text);
     expect(rendered.children[2]?.className).toBe('bitchx-join-nick');
     expect(rendered.children[4]?.className).toBe('bitchx-join-host');
     expect(rendered.children[4]?.attributes.get('title')).toBe(cwd);
@@ -7684,7 +7914,9 @@ test('/open and /kill from a different channel record only real board entries in
   await waitFor(async () => (await state('review'))?.online, 'review ready');
   const ready = await messages('review');
   expect(ready).toEqual([
-    expect.objectContaining({ text: 'review [pi@project] has joined #review' }),
+    expect.objectContaining({
+      text: expect.stringMatching(/^review \[pi@project\] has joined #review \(\d+\.\d secs\)$/),
+    }),
   ]);
   expect(await command('/open review', 'bob')).toEqual(opened);
   expect(await command('/kill review', 'bob')).toEqual({ ok: true, switchTo: 'lobby' });
@@ -7701,10 +7933,9 @@ test('/open and /kill from a different channel record only real board entries in
   ]);
 });
 
-test('an accepted /open from a different channel reports startup failure to the target', async () => {
+test('an accepted /open from a different channel replaces startup with failure and retry help', async () => {
   harness = await setup();
   const gate = path.join(harness.root, 'gate');
-  await fs.writeFile(gate, 'reject');
   await harness.startBoard({
     PI_TROUTLINE_HOST_CLI: fixture,
     TEST_RPC_GATE: gate,
@@ -7715,10 +7946,22 @@ test('an accepted /open from a different channel reports startup failure to the 
     ok: true,
     switchTo: 'review',
   });
-  await waitFor(
-    async () => (await state('review'))?.status === 'startup failed',
-    'review startup failed',
+  const browser = await loadBrowser(
+    async (route) => Response.json(await harness.request(route)),
+    'review',
   );
+  expect(browserStartupLine(browser)).toContain('Connecting to review');
+  const close = await connectBrowserFeed(browser);
+  try {
+    await fs.writeFile(gate, 'reject');
+    await waitFor(
+      () => browser.node('log').children.some((row) => row.innerHTML?.includes('failed to start:')),
+      'startup failure in chat',
+    );
+    expect(browserStartupLine(browser)).toBeUndefined();
+  } finally {
+    await close();
+  }
   expect(await messages('desk')).toEqual([]);
   expect(await messages('lobby')).toEqual([
     expect.objectContaining({ text: '#desk opened by rob' }),
@@ -7730,11 +7973,7 @@ test('an accepted /open from a different channel reports startup failure to the 
       text: expect.stringMatching(/^review failed to start: get_state was rejected\./),
     }),
   ]);
-  const { node } = await loadBrowser(
-    async (route) => Response.json(await harness.request(route)),
-    'review',
-  );
-  expect(node('log').children.map(({ innerHTML }) => innerHTML)).toContainEqual(
+  expect(browser.node('log').children.map(({ innerHTML }) => innerHTML)).toContainEqual(
     expect.stringContaining(
       '<span class="bitchx-system-marker">***</span> <span class="bitchx-notice-highlight">review</span> failed to start: get_state was rejected. Use /open review without a prompt to check startup. 1 queued prompt was not sent. Resend it explicitly if still needed.<details><summary>Startup details</summary>',
     ),
@@ -8337,14 +8576,10 @@ test('/open --cwd rejects invalid paths, conflicts, and transport before saving 
   expect(await workerStarts(starts)).toMatchObject([{ cwd: await fs.realpath(cwd) }]);
 });
 
-async function watchReadout(initialChannel: string) {
-  const browser = await loadBrowser(
-    (route) =>
-      route === '/api/channels'
-        ? harness.fetchBoard(harness.url + route)
-        : Promise.resolve(Response.json([])),
-    initialChannel,
-  );
+async function connectBrowserFeed(
+  browser: Awaited<ReturnType<typeof loadBrowser>>,
+  events = ['status', 'channels', 'message'],
+) {
   const res = await harness.fetchBoard(`${harness.url}/api/events`);
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
@@ -8355,20 +8590,32 @@ async function watchReadout(initialChannel: string) {
       for (let end; (end = buffer.indexOf('\n\n')) !== -1; ) {
         const frame = buffer.slice(0, end);
         buffer = buffer.slice(end + 2);
-        const event = /^event: (status|channels)\ndata: (.+)$/.exec(frame);
-        if (event) browser.event(event[1]!, JSON.parse(event[2]!));
+        const event = /^event: (\w+)\ndata: (.+)$/.exec(frame);
+        if (event && events.includes(event[1]!)) browser.event(event[1]!, JSON.parse(event[2]!));
       }
     }
   })();
+  return async () => {
+    await reader.cancel();
+    await pump;
+  };
+}
+
+async function watchReadout(initialChannel: string) {
+  const browser = await loadBrowser(
+    (route) =>
+      route === '/api/channels'
+        ? harness.fetchBoard(harness.url + route)
+        : Promise.resolve(Response.json([])),
+    initialChannel,
+  );
+  const close = await connectBrowserFeed(browser, ['status', 'channels']);
   const node = browser.node('sessionReadout');
   return {
     ...browser,
     readout: node,
     wait: (text: string) => waitFor(() => !node.hidden && node.textContent === text, text),
-    close: async () => {
-      await reader.cancel();
-      await pump;
-    },
+    close,
   };
 }
 
