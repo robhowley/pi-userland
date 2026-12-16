@@ -176,11 +176,12 @@ Run `troutline` to serve the board in the foreground, or create a channel from a
 ```sh
 cd '/path/to/my project'
 troutline open
+troutline open Project-Review
 ```
 
-`troutline open` takes no additional arguments. It uses the caller's absolute directory as-is, including spaces or quotes, and creates a fresh RPC channel named from the folder, with a numeric suffix if needed. It never reuses a saved conversation or sends a prompt. It starts a background board only when needed and prints the board URL and channel name without opening a browser.
+`troutline open [name]` creates a fresh RPC channel in the caller's absolute directory, including spaces or quotes in the path. Without a name, it uses the directory name with a numeric suffix if needed. An explicit name accepts an optional `#` (quote it in the shell) followed by 1 to 64 letters, digits, underscores or hyphens, starting with a letter or digit. Troutline normalizes it to its usual channel spelling, such as `Project-Review` to `#project-review`. If the name is taken or reserved, the command refuses it without adding a suffix. It never reuses a saved conversation or sends a prompt. It starts a background board only when needed and prints the board URL and channel name without opening a browser.
 
-Channel creation confirms the directory was saved, not that Pi is ready. If worker startup fails, check the named channel in the browser and retry with `/open <channel>` (no `--cwd` or prompt). That retry uses the saved directory, even after `/kill` or a board restart. Running `troutline open` again creates another channel. If the command cannot confirm creation, check the board before retrying.
+Channel creation confirms the directory was saved, not that Pi is ready. If worker startup fails, check the named channel in the browser and retry with `/open <channel>` (no `--cwd` or prompt). That retry uses the saved directory, even after `/kill` or a board restart. Running `troutline open` again without a name creates another channel. If the command cannot confirm creation, check the board before retrying.
 
 npm includes the extension files but does not register them with Pi. To use the same install inside Pi, run:
 
@@ -190,7 +191,7 @@ pi install "$(npm root -g)/@robhowley/pi-troutline"
 
 Open the printed URL on the host. Press Ctrl+C to stop a foreground board. The background board stays up after the command exits. If the Pi extension is installed, `/troutline stop` works for either board using the same store and port. Run `troutline --help` to see usage without starting a server. The board can start without Pi installed, but its workers require a Pi executable.
 
-Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` (add `open` for a fresh channel). Shell launches use environment variables, not Pi settings; a reused board keeps its own launch environment. `PI_TROUTLINE_HOT_RELOAD=1` only starts a watcher with bare `troutline`. `troutline open` can reuse a watched board but won't start a watcher or take over while the selected watcher is offline. If an older board does not support `troutline open`, update the package, stop that board, then retry. The command never stops it for you.
+Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` (add `open` for a fresh channel). Shell launches use environment variables, not Pi settings; a reused board keeps its own launch environment. `PI_TROUTLINE_HOT_RELOAD=1` only starts a watcher with bare `troutline`. `troutline open` can reuse a watched board but won't start a watcher or take over while the selected watcher is offline. If an older board does not support the requested form of `troutline open`, update the package, stop that board, then retry. The command never stops it for you or falls back to opening an unnamed channel.
 
 | Setting               | Default or purpose                                                     |
 | --------------------- | ---------------------------------------------------------------------- |

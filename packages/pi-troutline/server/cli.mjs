@@ -10,8 +10,9 @@ import { requestWatch } from './watch-control.mjs';
 
 const args = process.argv.slice(2);
 const usage = `Usage: troutline [--help|-h]
-       troutline open
-Start the board in the foreground, or create a fresh channel in the current directory.`;
+       troutline open [name]
+Start the board in the foreground, or create a fresh channel in the current directory.
+Omit the name to use the directory name with a numeric suffix if needed.`;
 const STARTUP_TIMEOUT_MS = 5000;
 
 async function probeBoard(baseUrl, timeout) {
@@ -103,7 +104,7 @@ async function findOrStartBoard(baseUrl, dir, port, cwd) {
   }
 }
 
-async function openProject() {
+async function openProject(name) {
   const cwd = process.cwd();
   const port = Number(process.env.PI_TROUTLINE_PORT || 8787);
   if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -112,14 +113,16 @@ async function openProject() {
   const troutlineStoreId = await findOrStartBoard(baseUrl, resolveBoardDir(), port, cwd);
 
   const uncertain = `Could not confirm channel creation. Check the board at ${baseUrl} before retrying.`;
+  // Older boards ignore unknown fields on /api/host/open and would create an unnamed channel.
+  const route = name === undefined ? 'open' : 'open-named';
   let res, receipt;
   try {
-    res = await fetch(`${baseUrl}/api/host/open`, {
+    res = await fetch(`${baseUrl}/api/host/${route}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       redirect: 'error',
       signal: AbortSignal.timeout(2500),
-      body: JSON.stringify({ cwd, troutlineStoreId }),
+      body: JSON.stringify({ cwd, troutlineStoreId, name }),
     });
     if (res.status === 404) await res.body?.cancel();
     else receipt = await res.json();
@@ -128,7 +131,7 @@ async function openProject() {
   }
   if (res.status === 404)
     throw new Error(
-      'This board does not support `troutline open`. Upgrade and stop the existing board manually before restarting.',
+      `This board does not support \`troutline open${name === undefined ? '' : ' <name>'}\`. Upgrade and stop the existing board manually before restarting.`,
     );
   if ([400, 403, 409, 413, 415, 503].includes(res.status) && typeof receipt?.error === 'string')
     throw new Error(receipt.error);
@@ -150,9 +153,9 @@ if (args.length === 0) {
   await import(process.env.PI_TROUTLINE_HOT_RELOAD === '1' ? './board-watch.mjs' : './board.mjs');
 } else if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
   console.log(usage);
-} else if (args.length === 1 && args[0] === 'open') {
+} else if (args[0] === 'open' && args.length <= 2 && !args[1]?.startsWith('-')) {
   try {
-    await openProject();
+    await openProject(args[1]);
   } catch (err) {
     console.error(`troutline: ${err.message}`);
     process.exitCode = 1;

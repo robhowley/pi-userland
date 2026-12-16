@@ -1372,23 +1372,25 @@ function saveRpcChannel(ch, topic, cwd) {
   );
 }
 
+function rpcChannelTaken(name) {
+  return (
+    name === 'lobby' ||
+    Object.hasOwn(Object.prototype, name) ||
+    Object.hasOwn(meta.channels, name) ||
+    Object.hasOwn(meta.rpcCwds ?? {}, name) ||
+    rpcChildren.has(name) ||
+    ['.jsonl', '.pi.jsonl', '.sessions'].some((ext) =>
+      fs.lstatSync(path.join(channelsDir, name + ext), { throwIfNoEntry: false }),
+    )
+  );
+}
+
 function allocateRpcChannel(cwd) {
   const base = sanitizeChannel(path.basename(cwd)).replace(/^[^a-z0-9]+/, '') || 'project';
   for (let i = 1; ; i++) {
     const suffix = i === 1 ? '' : `-${i}`;
     const name = base.slice(0, 64 - suffix.length).replace(/-$/, '') + suffix;
-    if (
-      name === 'lobby' ||
-      Object.hasOwn(Object.prototype, name) ||
-      Object.hasOwn(meta.channels, name) ||
-      Object.hasOwn(meta.rpcCwds ?? {}, name) ||
-      rpcChildren.has(name) ||
-      ['.jsonl', '.pi.jsonl', '.sessions'].some((ext) =>
-        fs.lstatSync(path.join(channelsDir, name + ext), { throwIfNoEntry: false }),
-      )
-    )
-      continue;
-    return name;
+    if (!rpcChannelTaken(name)) return name;
   }
 }
 
@@ -5210,6 +5212,7 @@ async function handleRequest(req, res) {
       '/api/detach',
       '/api/bridge',
       '/api/host/open',
+      '/api/host/open-named',
     ].includes(url.pathname);
   if (req.method !== 'POST') return routeRequest(req, res, url, base, local);
   if (tracked) {
@@ -5232,7 +5235,7 @@ async function handleRequest(req, res) {
   }
 }
 
-async function openHostChannel(req, res, local) {
+async function openHostChannel(req, res, local, named) {
   if (!local) return controlResponse(res, rejected('Host open forbidden.'), 403);
   if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json')
     return controlResponse(res, rejected('Host open requires application/json.'), 415);
@@ -5251,7 +5254,28 @@ async function openHostChannel(req, res, local) {
   if (error) return controlResponse(res, rejected(error), 400);
 
   // Allocate and commit without yielding. Everything after this save is best effort.
-  const channel = allocateRpcChannel(body.cwd);
+  let channel;
+  if (named) {
+    if (typeof body.name !== 'string' || !/^#?[a-z0-9][a-z0-9_-]{0,63}$/i.test(body.name))
+      return controlResponse(
+        res,
+        rejected(
+          'Use 1 to 64 letters, digits, underscores or hyphens, starting with a letter or digit.',
+        ),
+        400,
+      );
+    channel = sanitizeChannel(body.name);
+    if (rpcChannelTaken(channel))
+      return controlResponse(
+        res,
+        rejected(
+          `#${channel} is already in use or reserved by a saved session. Choose another name.`,
+        ),
+        409,
+      );
+  } else {
+    channel = allocateRpcChannel(body.cwd);
+  }
   saveRpcChannel(channel, undefined, body.cwd);
   try {
     broadcast('channels', getChannelList());
@@ -5287,8 +5311,8 @@ async function routeRequest(req, res, url, base, local) {
   }
   if (!listening) return controlResponse(res, { ok: false, error: 'Board is not ready.' }, 503);
 
-  if (req.method === 'POST' && url.pathname === '/api/host/open')
-    return openHostChannel(req, res, local);
+  if (req.method === 'POST' && ['/api/host/open', '/api/host/open-named'].includes(url.pathname))
+    return openHostChannel(req, res, local, url.pathname === '/api/host/open-named');
 
   if (req.method === 'POST' && url.pathname === '/api/host/stop') {
     if (!local || req.headers['x-troutline-host-stop'] !== hostStop)

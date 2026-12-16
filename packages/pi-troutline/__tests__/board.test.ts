@@ -3088,7 +3088,8 @@ test.each([
   { args: ['-h'], code: 0 },
   { args: ['--unknown'], code: 2 },
   { args: ['--help', 'project'], code: 2 },
-  { args: ['open', 'project'], code: 2 },
+  { args: ['open', 'project', 'extra'], code: 2 },
+  { args: ['open', '--name'], code: 2 },
 ])('troutline $args prints usage without starting the board', async ({ args, code }) => {
   harness = await setup(cliScript);
   const { child, closed, stderr } = harness.launch(process.execPath, [cliScript, ...args], {
@@ -3101,7 +3102,7 @@ test.each([
   });
   await closed;
   expect(child.exitCode).toBe(code);
-  expect(code === 0 ? stdout : stderr()).toContain('Usage: troutline');
+  expect(code === 0 ? stdout : stderr()).toContain('troutline open [name]');
   await expect(fs.stat(watchDir())).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
@@ -3126,8 +3127,10 @@ test.each([false, true])(
   },
 );
 
-function openFrom(cwd: string, env: NodeJS.ProcessEnv = {}) {
-  const cli = harness.launch(process.execPath, [cliScript, 'open'], env, cwd);
+function openFrom(cwd: string, env: NodeJS.ProcessEnv = {}, name?: string) {
+  const args = [cliScript, 'open'];
+  if (name !== undefined) args.push(name);
+  const cli = harness.launch(process.execPath, args, env, cwd);
   let stdout = '';
   cli.child.stdout!.setEncoding('utf8').on('data', (chunk) => {
     stdout += chunk;
@@ -3203,6 +3206,50 @@ test('troutline open binds fresh cold and warm channels to literal caller direct
     warm,
   ]);
   expect(await fs.readFile(launch.TEST_RPC_WIRE, 'utf8')).not.toContain('"type":"prompt"');
+});
+
+test('troutline open with a name uses the caller directory and refuses to change taken channels', async () => {
+  harness = await setup();
+  const launch = await openFixture();
+  const cwd = path.join(harness.root, 'Review "work"');
+  await fs.mkdir(cwd);
+  await harness.startBoard(launch);
+
+  const first = openFrom(cwd, {}, '#My--Review_1-');
+  expect(await first.closed, first.stderr()).toBe(0);
+  expect(first.stdout()).toContain(`Created #my-review_1 at ${harness.url}`);
+  await waitForOnline('my-review_1');
+  expect(await state('my-review_1')).toMatchObject({ type: 'rpc', cwd });
+  const channels = path.join(watchDir(), 'channels');
+  const starts = await workerStarts(launch.TEST_RPC_STARTS);
+  expect(starts).toMatchObject([{ cwd, session: path.join(channels, 'my-review_1.pi.jsonl') }]);
+
+  const saved = path.join(channels, 'saved.pi.jsonl');
+  await fs.writeFile(saved, 'past context\n');
+  const metaFile = path.join(watchDir(), 'meta.json');
+  const before = await fs.readFile(metaFile, 'utf8');
+  const lobby = await messages('lobby');
+  const files = (await fs.readdir(channels)).sort();
+  for (const [name, message] of [
+    ['MY-REVIEW_1', '#my-review_1 is already in use'],
+    ['Lobby', '#lobby is already in use'],
+    ['Constructor', '#constructor is already in use'],
+    ['Saved', '#saved is already in use'],
+    ['', 'Use 1 to 64'],
+    ['#_hidden', 'Use 1 to 64'],
+    ['bad name', 'Use 1 to 64'],
+    ['a'.repeat(65), 'Use 1 to 64'],
+  ]) {
+    const cli = openFrom(harness.cwd, {}, name);
+    expect(await cli.closed).toBe(1);
+    expect(cli.stderr()).toContain(message);
+    expect(cli.stdout()).toBe('');
+  }
+  expect(await fs.readFile(metaFile, 'utf8')).toBe(before);
+  expect(await messages('lobby')).toEqual(lobby);
+  expect((await fs.readdir(channels)).sort()).toEqual(files);
+  expect(await fs.readFile(saved, 'utf8')).toBe('past context\n');
+  expect(await workerStarts(launch.TEST_RPC_STARTS)).toEqual(starts);
 });
 
 test('overlapping cold troutline open calls survive the losing candidate exiting before bind', async () => {
@@ -3285,20 +3332,22 @@ test('troutline open only sends one POST, and distinguishes an old board from an
   listener.listen(harness.port, '127.0.0.1');
   await once(listener, 'listening');
   try {
-    for (const [scenario, message, count] of [
+    for (const [scenario, message, count, name] of [
       ['foreign', 'listener did not identify its troutline board', 0],
       ['redirect', 'HTTP 302', 0],
       ['old', 'Upgrade and stop the existing board manually', 1],
-      ['lost', 'Check the board', 2],
+      ['old', 'Upgrade and stop the existing board manually', 1, 'Custom'],
+      ['lost', 'Check the board', 1],
     ] as const) {
       mode = scenario;
-      const cli = openFrom(harness.cwd);
+      posts.length = 0;
+      const cli = openFrom(harness.cwd, {}, name);
       expect(await cli.closed).toBe(1);
       expect(cli.stderr()).toContain(message);
       expect(posts).toEqual(
         Array(count).fill({
-          route: '/api/host/open',
-          body: { cwd: harness.cwd, troutlineStoreId: storeId },
+          route: name === undefined ? '/api/host/open' : '/api/host/open-named',
+          body: { cwd: harness.cwd, troutlineStoreId: storeId, ...(name && { name }) },
         }),
       );
       expect(gets.every((route) => route === '/api/health')).toBe(true);
@@ -3359,15 +3408,20 @@ test('host open rejects unsafe requests before allocating a channel', async () =
     [400, { ...valid, cwd: path.join(harness.root, 'missing') }, {}, false],
     [413, { ...valid, cwd: 'x'.repeat(32768) }, { 'Transfer-Encoding': 'chunked' }, false],
   ] as const) {
-    const fetchBoard = onLan ? lanFetch : harness.fetchBoard;
-    const res = await fetchBoard(`${onLan ? lanOrigin : harness.url}/api/host/open`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(1000),
-    });
-    expect(res.status).toBe(status);
-    expect(await res.json()).toMatchObject({ ok: false });
+    for (const [action, name] of [
+      ['open', undefined],
+      ['open-named', 'custom'],
+    ]) {
+      const fetchBoard = onLan ? lanFetch : harness.fetchBoard;
+      const res = await fetchBoard(`${onLan ? lanOrigin : harness.url}/api/host/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
+        body: JSON.stringify({ ...body, name }),
+        signal: AbortSignal.timeout(1000),
+      });
+      expect(res.status).toBe(status);
+      expect(await res.json()).toMatchObject({ ok: false });
+    }
   }
   expect(await harness.request('/api/channels')).toMatchObject([{ name: 'lobby' }]);
   await expect(fs.stat(path.join(watchDir(), 'meta.json'))).rejects.toMatchObject({
