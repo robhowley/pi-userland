@@ -9,7 +9,20 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveBoardDir, boardStoreId } from './board-location.mjs';
-import { readSelection, checkSessionHeader, commitSelection } from './session-selection.mjs';
+import {
+  readSelection,
+  checkSessionHeader,
+  commitSelection,
+  durableJson,
+} from './session-selection.mjs';
+import {
+  addressPrompt,
+  inviteNick,
+  cwdIdentity,
+  checkRoomDirectory,
+  validateMeta,
+  memberSelection,
+} from './room-members.mjs';
 import { acquireBoardLock } from './board-lock.mjs';
 import {
   CONTROL_PROTOCOL,
@@ -61,6 +74,16 @@ const BOARD_COMMANDS = {
   '/new': {
     description:
       'Start a fresh conversation in this ready, idle browser worker (Pi 1.9.x). No queued work or unanswered dialogs; not for attached terminals.',
+  },
+  '/scan': { description: 'Print this channel’s roster in this browser only.' },
+  '/invite': {
+    args: '<nick>',
+    description:
+      'Add an independent Pi in the ready worker’s directory. No prompt or conversation is copied.',
+  },
+  '/part': {
+    args: '<nick>',
+    description: 'Remove an offline guest. Its saved files and board history remain.',
   },
   '/theme': {
     args: '[name]',
@@ -122,7 +145,7 @@ const HELP_TITLE = 'Troutline Command Reference';
 const HELP_SECTIONS = [
   {
     title: 'Board & Channel',
-    commands: ['/help', '/open', '/topic', '/theme', '/kill'],
+    commands: ['/help', '/open', '/invite', '/part', '/scan', '/topic', '/theme', '/kill'],
   },
   {
     title: 'Worker & Session',
@@ -224,7 +247,13 @@ function sanitizeChannel(name) {
 }
 
 function loadMeta() {
-  if (!fs.existsSync(metaFile)) {
+  const stat = fs.lstatSync(metaFile, { throwIfNoEntry: false });
+  if (!stat) {
+    if (
+      fs.existsSync(channelsDir) &&
+      fs.readdirSync(channelsDir).some((name) => name !== 'lobby.jsonl')
+    )
+      throw new Error('Missing Troutline metadata');
     return {
       channels: {
         lobby: {
@@ -235,15 +264,31 @@ function loadMeta() {
       },
     };
   }
-  try {
-    return JSON.parse(fs.readFileSync(metaFile, 'utf8'));
-  } catch {
-    return { channels: {} };
-  }
+  if (!stat.isFile()) throw new Error('Invalid Troutline metadata file');
+  const value = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  validateMeta(value);
+  return value;
 }
 
-function saveMeta(meta) {
-  fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2), 'utf8');
+let storeFenced = false;
+function fenceStore() {
+  storeFenced = true;
+  if (managed) tellOwner('stop-owner');
+  void stopBoard();
+  for (const [key, worker] of rpcWorkers) releaseWorker(key, worker);
+  for (const [key, owner] of attachments) releaseAttachment(key, owner);
+}
+
+function saveChannel(name, channel, boundCwd) {
+  if (!listening || storeFenced) throw new Error('Board is stopping');
+  const channels = Object.assign(Object.create(null), meta.channels);
+  if (channel) channels[name] = channel;
+  else delete channels[name];
+  const next = { ...meta, version: 1, channels };
+  if (boundCwd) next.rpcCwds = { ...meta.rpcCwds, [name]: boundCwd };
+  validateMeta(next);
+  durableJson(metaFile, next, fenceStore);
+  meta = next;
 }
 
 function openStore(expectedStoreId) {
@@ -258,29 +303,71 @@ function openStore(expectedStoreId) {
     throw new Error('troutline hot reload store changed while locking');
   channelsDir = path.join(physicalDir, 'channels');
   metaFile = path.join(physicalDir, 'meta.json');
-  fs.mkdirSync(channelsDir, { recursive: true });
+  const dirStat = fs.lstatSync(channelsDir, { throwIfNoEntry: false });
+  if (dirStat && (!dirStat.isDirectory() || fs.realpathSync(channelsDir) !== channelsDir))
+    throw new Error('Invalid channels directory');
   meta = loadMeta();
+  if (!dirStat) fs.mkdirSync(channelsDir, { mode: 0o700 });
+  meta.channels = Object.assign(Object.create(null), meta.channels);
   if (!meta.channels.lobby) {
     meta.channels.lobby = { name: 'lobby', type: 'lobby', cwd: process.cwd() };
-    saveMeta(meta);
   } else if (meta.channels.lobby.topic === OLD_LOBBY_TOPIC) {
     delete meta.channels.lobby.topic;
   }
   for (const channel of Object.values(meta.channels)) {
+    channelLogPath(channel.name);
     if (channel.type === 'rpc' || channel.type === 'attached') {
-      let status = channel.type === 'rpc' ? 'offline' : 'detached';
-      if (channel.type === 'rpc') {
-        try {
-          generations.set(channel.name, readSelection(channelsDir, channel.name).generation);
-        } catch {
-          status = 'startup failed';
+      const status = channel.type === 'rpc' ? 'offline' : 'detached';
+      if (channel.shared) {
+        for (const member of channel.shared.members) {
+          const slot = addSlot(channel.name, member);
+          const selection = selectionFor(slot.name);
+          if (selection.cwd && fs.realpathSync(selection.cwd) !== channel.shared.cwd)
+            throw new Error('Invalid shared selection cwd');
+          if (selection.file) checkSessionHeader(selection.file, channel.shared.cwd);
+          generations.set(slot.name, selection.generation);
         }
+      } else if (channel.type === 'rpc') {
+        const selection = readSelection(channelsDir, channel.name);
+        if (selection.cwd) checkSessionHeader(selection.file, selection.cwd);
+        generations.set(channel.name, selection.generation);
       }
-      Object.assign(channel, { status, busy: false, turnStart: null });
+      if (!channel.shared) Object.assign(channel, { status, busy: false, turnStart: null });
     }
   }
 }
 
+// The primary keeps its room key and original storage. Extra slots use keys which
+// cannot be channel slugs. No extra room, log, or RPC client is created.
+const slots = new Map();
+function memberKey(room, member) {
+  return member.nick === room ? room : ':' + member.id;
+}
+function addSlot(room, member) {
+  const name = memberKey(room, member);
+  const slot = {
+    ...member,
+    room,
+    name,
+    type: 'rpc',
+    status: 'offline',
+    busy: false,
+    targetToken: randomUUID(),
+  };
+  slots.set(name, slot);
+  return slot;
+}
+function selectionFor(key, create = false) {
+  const slot = slots.get(key);
+  return memberSelection(channelsDir, slot?.room ?? key, slot, create);
+}
+function ownerInfo(key) {
+  return slots.get(key) ?? meta.channels[key];
+}
+function rotateToken(key) {
+  const slot = slots.get(key);
+  if (slot) slot.targetToken = randomUUID();
+}
 const generations = new Map();
 const rpcWorkers = new Map();
 const rpcChildren = new Set();
@@ -295,7 +382,13 @@ function ownChild(child, channel) {
     child.once('close', () => {
       clearTimeout(owner.escalation);
       ownedChildren.delete(child);
-      if (channel) rpcChildren.delete(channel);
+      if (channel) {
+        rpcChildren.delete(channel);
+        if (slots.has(channel) && !rpcWorkers.has(channel) && listening) {
+          rotateToken(channel);
+          broadcast('channels', getChannelList());
+        }
+      }
       resolve();
     });
   });
@@ -331,7 +424,10 @@ function broadcast(event, payload) {
   const data = eventFrame(event, payload);
   for (const res of sseClients) {
     try {
-      res.write(data);
+      if (!res.write(data)) {
+        sseClients.delete(res);
+        res.destroy();
+      }
     } catch {
       sseClients.delete(res);
     }
@@ -339,18 +435,28 @@ function broadcast(event, payload) {
 }
 
 function channelLogPath(ch) {
-  return path.join(channelsDir, `${ch}.jsonl`);
+  const file = path.join(channelsDir, `${ch}.jsonl`);
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error('Invalid transcript path');
+  return file;
 }
 
-function appendMessage(ch, msg) {
+function appendMessage(key, msg) {
+  if (storeFenced) throw new Error('Store stopped');
+  const slot = slots.get(key);
+  const ch = slot?.room ?? key;
   const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const requestId = msg.browserRequest ? id : msg.requestId;
   const entry = {
     id,
     ts: new Date().toISOString(),
     channel: ch,
-    ...(generations.get(ch) && meta.channels[ch]?.type === 'rpc'
-      ? { generation: generations.get(ch) }
+    ...(slot ? { roomId: meta.channels[ch].shared.roomId } : {}),
+    ...(slot && (msg.kind === 'chat' || msg.conversationMarker)
+      ? { [msg.assistant ? 'senderMemberId' : 'targetMemberId']: slot.id, nickAtWrite: slot.nick }
+      : {}),
+    ...(generations.get(key) && (!slot || msg.kind === 'chat' || msg.conversationMarker)
+      ? { generation: generations.get(key) }
       : {}),
     kind: msg.kind || 'chat',
     author: msg.author || 'system',
@@ -363,7 +469,13 @@ function appendMessage(ch, msg) {
     ...(requestId ? { requestId } : {}),
   };
   fs.appendFileSync(channelLogPath(ch), JSON.stringify(entry) + '\n', 'utf8');
-  broadcast('message', entry);
+  if (slot) {
+    // The feed has no replay cursor. A tail snapshot can overtake older live
+    // frames, even ones already outside its 120 rows. Skip those on this connection.
+    const primary = slots.get(ch);
+    primary.sequence = (primary.sequence ?? 0) + 1;
+    broadcast('message', { ...entry, roomSequence: primary.sequence });
+  } else broadcast('message', entry);
   return entry;
 }
 
@@ -438,6 +550,18 @@ function setChannelStatus(ch, statusText, busy = false, turnStart = null) {
     if (turnStart !== undefined && turnStart !== null) worker.turnStart = turnStart;
     if (!busy) worker.turnStart = null;
   }
+  const slot = slots.get(ch);
+  if (slot) {
+    if (slot.status === statusText && slot.busy === busy && !turnStart) return;
+    activityRevision++;
+    Object.assign(slot, {
+      status: statusText,
+      busy,
+      turnStart: busy ? worker?.turnStart || Date.now() : null,
+    });
+    if (listening) broadcast('channels', getChannelList());
+    return;
+  }
   if (meta.channels[ch]) {
     meta.channels[ch].status = statusText;
     meta.channels[ch].busy = busy;
@@ -491,6 +615,7 @@ function clearStartupTimers(worker) {
 function releaseWorker(ch, worker) {
   if (rpcWorkers.get(ch) !== worker) return false;
   rpcWorkers.delete(ch);
+  rotateToken(ch);
   worker.ui.clear();
   worker.startupCancels.clear();
   clearStartupTimers(worker);
@@ -555,7 +680,14 @@ function workerLaunchIdentity(executable, cwd, hostEntry) {
 }
 
 function ensureRpcWorker(ch) {
-  const info = meta.channels[ch];
+  if (!listening || storeFenced) return null;
+  const slot = slots.get(ch);
+  const info = ownerInfo(ch);
+  const room = slot?.room ?? ch;
+  const nick = slot?.nick ?? ch;
+  const reopen = slot ? `/open --nick ${nick}` : `/open ${ch} without a prompt`;
+  const shared = meta.channels[room]?.shared;
+  if (shared?.closed) return null;
   if (!info || info.type !== 'rpc') return null;
   if (rpcWorkers.has(ch)) return rpcWorkers.get(ch);
   if (workerClosing(ch)) {
@@ -565,28 +697,31 @@ function ensureRpcWorker(ch) {
 
   let selection;
   try {
-    selection = readSelection(channelsDir, ch, true);
+    if (shared) checkRoomDirectory(shared);
+    selection = selectionFor(ch, true);
     if (selection.generation !== (generations.get(ch) ?? null))
       throw new Error('Selection changed');
-    if (selection.cwd) checkSessionHeader(selection.file, selection.cwd);
+    if (shared && selection.cwd && fs.realpathSync(selection.cwd) !== shared.cwd)
+      throw new Error('Working directory changed');
+    if (shared || selection.cwd) checkSessionHeader(selection.file, shared?.cwd ?? selection.cwd);
   } catch {
     setChannelStatus(ch, 'startup failed', false);
     appendNotice(
       ch,
       '',
-      ch,
-      ` failed to start: cannot verify the saved conversation. No worker was started. Restore the saved conversation and retry with /open ${ch} without a prompt.`,
+      nick,
+      ` failed to start: cannot verify the saved conversation. No worker was started. Restore the saved conversation and retry with ${reopen}.`,
     );
     return null;
   }
-  const boundCwd = selection.cwd ?? boundRpcCwd(ch);
+  const boundCwd = shared?.cwd ?? selection.cwd ?? boundRpcCwd(ch);
   if (boundCwd && !canUseDirectory(boundCwd)) {
     setChannelStatus(ch, 'startup failed', false);
     appendNotice(
       ch,
       '',
-      ch,
-      ` failed to start: cannot use host directory ${boundCwd}. Restore access to that directory and retry with /open ${ch} without a prompt, or create a channel with a different name and directory.`,
+      nick,
+      ` failed to start: cannot use host directory ${boundCwd}. Restore access to that directory and retry with ${reopen}, or create a channel with a different name and directory.`,
     );
     return null;
   }
@@ -609,6 +744,7 @@ function ensureRpcWorker(ch) {
   const elapsed = () => Math.round(performance.now() - started);
   const stages = {};
   const launchIdentity = workerLaunchIdentity(executable, cwd, hostEntry);
+  const launchDirectory = canUseDirectory(cwd) ? cwdIdentity(cwd) : undefined;
   const proc = ownChild(
     spawn(executable, rpcArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe', storeFd] }),
     ch,
@@ -620,6 +756,7 @@ function ensureRpcWorker(ch) {
     sessionSettings: false,
     sessionFile,
     cwd,
+    launchDirectory,
     stopWorker,
     ui: createWorkerUi(uiChanged, writeUiReply),
     updateDialogScope: () => worker.ui.retainScope(dialogScope(worker)),
@@ -635,6 +772,7 @@ function ensureRpcWorker(ch) {
     pending: [],
     sendPrompt,
     sends: new Set(),
+    unsettled: new Set(),
     get prompting() {
       return (
         this.sends.size + [...this.replies.values()].filter((r) => r.expected === 'prompt').length
@@ -645,9 +783,12 @@ function ensureRpcWorker(ch) {
     view: randomUUID(),
     replies: new Map(),
   };
+  rotateToken(ch);
   rpcWorkers.set(ch, worker);
   setChannelStatus(ch, 'starting...', false);
-  void verifyWorkerRpc();
+  void verifyWorkerRpc().finally(() => {
+    worker.probed = true;
+  });
 
   let stderr = '';
   let writeError;
@@ -676,13 +817,15 @@ function ensureRpcWorker(ch) {
     terminateChild(proc, worker.ready && !promptWriteFailed ? 'SIGTERM' : 'SIGKILL');
     if (worker.ready) {
       setChannelStatus(ch, 'offline', false);
-      const recovery = promptWriteFailed
-        ? 'Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.'
-        : help ||
-          (worker.switchEvents
-            ? `Use /open ${ch} without a prompt once the worker closes. Nothing will be replayed.`
-            : 'Send a message to restart it.');
-      appendNotice(ch, '', ch, ` disconnected: ${reason}. ${recovery}`);
+      const recovery = slots.has(ch)
+        ? `Use /open --nick ${nick} after it closes. Check the session before resending; nothing will be replayed.`
+        : promptWriteFailed
+          ? 'Prompt delivery could not be confirmed. Nothing will be replayed. Check the session before resending.'
+          : help ||
+            (worker.switchEvents
+              ? `Use /open ${ch} without a prompt once the worker closes. Nothing will be replayed.`
+              : 'Send a message to restart it.');
+      appendNotice(ch, '', nick, ` disconnected: ${reason}. ${recovery}`);
     } else {
       setChannelStatus(ch, 'startup failed', false);
       const route = WORKER_CLI ? 'override' : hostEntry ? 'host Node + entry' : 'PATH fallback';
@@ -696,16 +839,18 @@ function ensureRpcWorker(ch) {
       ];
       if (writeError) diagnostic.push(`get_state write failed (${writeError})`);
       const unsent = worker.pending.length;
-      const retry = `Use /open ${ch} without a prompt to check startup.`;
+      const retry = slots.has(ch)
+        ? `Retry with /open --nick ${nick}.`
+        : `Use /open ${ch} without a prompt to check startup.`;
       const resend = unsent
         ? ` ${unsent} queued ${unsent === 1 ? 'prompt was' : 'prompts were'} not sent. Resend ${unsent === 1 ? 'it' : 'them'} explicitly if still needed.`
         : '';
       appendNotice(
         ch,
         '',
-        ch,
+        nick,
         ` failed to start: ${reason}. ${help}${retry}${resend}`,
-        diagnostic.join('; '),
+        slot ? undefined : diagnostic.join('; '),
       );
     }
   }
@@ -718,6 +863,7 @@ function ensureRpcWorker(ch) {
   }
 
   function writeUiReply(record) {
+    if (!listening || rpcWorkers.get(ch) !== worker) return Promise.resolve(false);
     // Pi can emit a dialog before it reads stdin. Keep only rejected IDs until ready.
     if (!worker.ready) {
       if (record.cancelled === true && !worker.startupCancels.has(record.id)) {
@@ -787,14 +933,22 @@ function ensureRpcWorker(ch) {
       const line = buffer + chunk.slice(start, newline);
       buffer = '';
       start = newline + 1;
+      const sharedFrame = slots.has(ch);
+      if (sharedFrame && Buffer.byteLength(line) > 1024 * 1024)
+        return stopWorker('RPC line too large');
       let event;
       try {
         event = JSON.parse(line);
       } catch {
+        if (sharedFrame) return stopWorker('invalid RPC output');
         // Outside a native switch, keep ignoring non-RPC output as before.
       }
-      if (!event || typeof event !== 'object' || (held && typeof event.type !== 'string')) {
-        if (held) return stopWorker('invalid RPC output while switching');
+      if (
+        !event ||
+        typeof event !== 'object' ||
+        ((held || sharedFrame) && typeof event.type !== 'string')
+      ) {
+        if (sharedFrame || held) return stopWorker('invalid RPC output');
         continue;
       }
       if (event.type === 'extension_ui_request' && !held?.verified) {
@@ -844,9 +998,22 @@ function ensureRpcWorker(ch) {
           );
           continue;
         }
+        const snapshot = slot && workerState(event.data);
+        if (slot) {
+          try {
+            if (!snapshot) throw new Error();
+            checkRoomDirectory(shared);
+            if (fs.statSync(sessionFile, { throwIfNoEntry: false })?.size)
+              checkSessionHeader(sessionFile, cwd, event.data.sessionId);
+          } catch {
+            stopWorker('could not verify shared worker state or directory');
+            continue;
+          }
+        }
         clearStartupTimers(worker);
         worker.ui.expireDue();
         if (rpcWorkers.get(ch) !== worker) continue;
+        rotateToken(ch);
         worker.ready = true;
         worker.sessionId = event.data.sessionId;
         for (const id of worker.startupCancels)
@@ -854,14 +1021,21 @@ function ensureRpcWorker(ch) {
         worker.startupCancels.clear();
         if (rpcWorkers.get(ch) !== worker) continue;
         worker.readout = workerReadout(event.data);
-        setChannelStatus(ch, 'idle', false);
+        const status = snapshot?.busy
+          ? 'thinking...'
+          : snapshot?.compacting
+            ? 'compacting'
+            : snapshot?.pending
+              ? 'queued'
+              : 'idle';
+        setChannelStatus(ch, status, status !== 'idle');
         const directory = path.basename(cwd) || cwd;
         appendMessage(ch, {
           kind: 'system',
-          text: `${ch} [pi@${directory}] has joined #${ch}`,
-          presentation: { type: 'worker-join', nick: ch, directory, cwd },
+          text: `${nick} [pi@${directory}] has joined #${room}`,
+          presentation: { type: 'worker-join', nick, directory, cwd },
         });
-        if (stderr.trim())
+        if (!slots.has(ch) && stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
         for (const message of worker.pending.splice(0)) worker.sendPrompt(message);
         refreshCommands(ch, worker);
@@ -869,6 +1043,8 @@ function ensureRpcWorker(ch) {
       }
     }
     buffer += chunk.slice(start);
+    if (slots.has(ch) && Buffer.byteLength(buffer) > 1024 * 1024)
+      return stopWorker('RPC line too large');
     if (held) {
       held.partial = buffer.length > 0;
       if (held.chars + buffer.length > MAX_SWITCH_ACTIVITY_CHARS)
@@ -876,6 +1052,7 @@ function ensureRpcWorker(ch) {
     }
   });
   proc.once('spawn', () => {
+    if (!listening || rpcWorkers.get(ch) !== worker) return;
     stages.spawn = elapsed();
     stages['get_state write attempted'] = elapsed();
     proc.stdin.write(JSON.stringify({ type: 'get_state', id: HANDSHAKE_ID }) + '\n', (err) => {
@@ -925,6 +1102,7 @@ function ensureRpcWorker(ch) {
 
   function sendPrompt(message) {
     const id = `troutline-send-${randomUUID()}`;
+    worker.unsettled.add(id);
     worker.sends.add(id);
     worker.updateDialogScope();
     proc.stdin.write(
@@ -970,6 +1148,17 @@ function dialogScope(worker) {
 }
 
 function handleRpcEvent(ch, worker, ev) {
+  if (ev.type === 'agent_start' && worker.reservation) {
+    worker.reservation.settled = false;
+    worker.reservation.check = undefined;
+  }
+  if (ev.type === 'agent_settled') {
+    worker.unsettled.clear();
+    if (worker.reservation) {
+      worker.reservation.settled = true;
+      void verifyReservation(ch, worker, worker.reservation);
+    }
+  }
   if (ev.type === 'extension_ui_request') {
     worker.ui.receive(ev, dialogScope(worker));
     return;
@@ -981,7 +1170,10 @@ function handleRpcEvent(ch, worker, ev) {
       (normalPromptReply || worker.replies.get(ev.id)?.expected === 'prompt')
     ) {
       const handled = ev.success === true && ev.data?.disposition === 'handled';
-      if (handled || ev.success === false) worker.ui.settle(ev.id);
+      if (handled || ev.success === false) {
+        worker.unsettled.delete(ev.id);
+        worker.ui.settle(ev.id);
+      }
       // An extension command or input hook can change models without starting a turn.
       if (handled) void refreshWorkerReadout(worker);
     }
@@ -1026,7 +1218,19 @@ function handleRpcEvent(ch, worker, ev) {
         .trim() || worker.textAccum.trim();
 
     if (finalText) {
-      appendMessage(ch, { kind: 'chat', author: ch, assistant: true, text: finalText });
+      try {
+        appendMessage(ch, {
+          kind: 'chat',
+          author: slots.get(ch)?.nick ?? ch,
+          assistant: true,
+          text: finalText,
+        });
+      } catch {
+        broadcast('health-error', {
+          channel: slots.get(ch)?.room ?? ch,
+          text: 'Could not save Pi output. Check the session; nothing was replayed.',
+        });
+      }
     }
     worker.textAccum = '';
   } else if (ev.type === 'thinking_level_changed') {
@@ -1109,21 +1313,24 @@ const VALID_THEMES = [
 ];
 
 function createRpcChannel(ch, topic, cwd) {
-  meta.channels[ch] = {
-    name: ch,
-    type: 'rpc',
-    topic: topic || `RPC worker #${ch}`,
-    cwd: cwd || process.cwd(),
-    status: 'offline',
-    busy: false,
-  };
-  if (cwd) (meta.rpcCwds ??= {})[ch] = cwd;
-  saveMeta(meta);
+  saveChannel(
+    ch,
+    {
+      name: ch,
+      type: 'rpc',
+      topic: topic || `RPC worker #${ch}`,
+      cwd: cwd || process.cwd(),
+      status: 'offline',
+      busy: false,
+    },
+    cwd,
+  );
   broadcast('channels', getChannelList());
 }
 
 function mutationConflict(ch, body, generation = generations.get(ch), interrupt = false) {
   const worker = rpcWorkers.get(ch);
+  if (worker?.enrolling) return rejected('pending');
   const waiting = worker?.ready && worker.ui.waiting;
   if (!(interrupt && waiting)) {
     if (worker?.controlAction === 'new') return { ok: false, error: 'pending' };
@@ -1149,6 +1356,12 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
   )
     return reject(`Usage: ${COMMAND_USAGE['/open']}`);
   const target = sanitizeChannel(rawName);
+  if (!Object.hasOwn(meta.channels, target) && Object.hasOwn(Object.prototype, target))
+    return reject(
+      `#${target} is already in use or reserved by a saved session. Choose another name.`,
+    );
+  if (meta.channels[target]?.shared || rpcWorkers.get(target)?.enrolling)
+    return rejected('Select the current shared room.');
   if (workerClosing(target)) return reject(closingNotice(target));
   let selection;
   try {
@@ -1272,8 +1485,7 @@ function handleBoardCommand(ch, cmd, parts, author) {
   if (cmd === '/topic') {
     const newTopic = parts.slice(1).join(' ').trim();
     if (meta.channels[ch] && newTopic) {
-      meta.channels[ch].topic = newTopic;
-      saveMeta(meta);
+      saveChannel(ch, { ...meta.channels[ch], topic: newTopic });
       broadcast('channels', getChannelList());
       appendNotice(ch, '', author, ` has changed the topic on channel #${ch} to: ${newTopic}`);
     }
@@ -1319,6 +1531,9 @@ function handleBoardCommand(ch, cmd, parts, author) {
     if (target === 'lobby') return { ok: false, error: 'Cannot close #lobby.' };
     if (!Object.hasOwn(meta.channels, target))
       return { ok: false, error: `No such channel: #${target}.` };
+    if (meta.channels[target].shared)
+      return { ok: false, error: 'Close a shared room from its own tab.' };
+    saveChannel(target, null);
     const worker = rpcWorkers.get(target);
     if (worker) {
       releaseWorker(target, worker);
@@ -1328,8 +1543,6 @@ function handleBoardCommand(ch, cmd, parts, author) {
     if (owner)
       releaseAttachment(target, owner, eventFrame('control', { channel: target, action: 'close' }));
     generations.delete(target);
-    delete meta.channels[target];
-    saveMeta(meta);
     broadcast('channels', getChannelList());
     appendNotice('lobby', '', `#${target}`, ` closed by ${author}`);
     return { switchTo: 'lobby' };
@@ -1348,6 +1561,7 @@ function abortWorker(worker) {
 async function handleSlap(text, body) {
   const { target, error } = resolveSlap(text, Object.values(meta.channels));
   if (error) return { ok: false, error };
+  if (target.shared) return rejected('Use /stop <nick> in the shared room.');
   const { name } = target;
   const worker = rpcWorkers.get(name);
   if (worker && !worker.ready) return { ok: false, error: `#${name} is still starting.` };
@@ -1400,6 +1614,8 @@ async function handleSlash(ch, token, text, body, author) {
   }
   if (['/kill', '/stop', '/abort', '/topic'].includes(cmd)) {
     const target = cmd === '/kill' ? sanitizeChannel(text.split(/\s+/)[1] || ch) : ch;
+    if (cmd === '/kill' && meta.channels[target]?.shared)
+      return rejected('Close a shared room from its own tab.');
     const conflict = mutationConflict(target, body, undefined, cmd !== '/topic');
     if (conflict) return conflict;
   }
@@ -1412,7 +1628,7 @@ async function handleSlash(ch, token, text, body, author) {
   if (alias && !alias.args && args) return { ok: false, error: 'slash-usage' };
   if (text.includes('!{')) return { ok: false, error: 'shell-command' };
   if (alias) {
-    const channel = meta.channels[ch];
+    const channel = ownerInfo(ch);
     const { action, requiresSettings } = alias;
     if (requiresSettings && !channelConnection(channel).sessionSettings)
       return { ok: false, error: 'slash-unavailable' };
@@ -1448,39 +1664,66 @@ async function handleSlash(ch, token, text, body, author) {
   // Pi can reload resources without replacing the worker. Don't let older
   // in-flight lookups overwrite newer results or dispatch from an old snapshot.
   const lookup = ++worker.slashLookup;
-  const promptLike = cached.kind !== 'extension';
-  if (promptLike) {
-    if (meta.channels[ch].busy || worker.prompting) return { ok: false, error: 'busy' };
-    const idle = await checkWorkerSlashIdle(worker);
-    if (rpcWorkers.get(ch) !== worker) return { ok: false, error: 'disconnected' };
+  const currentTarget = () =>
+    listening &&
+    rpcWorkers.get(ch) === worker &&
+    worker.view === view &&
+    (!slots.has(ch) || fencedSlot(meta.channels[ch], body, ch)) &&
+    !worker.enrolling;
+  worker.registryPending = (worker.registryPending || 0) + 1;
+  try {
+    const promptLike = cached.kind !== 'extension';
+    if (promptLike) {
+      if (meta.channels[ch].busy || worker.prompting) return { ok: false, error: 'busy' };
+      const idle = await checkWorkerSlashIdle(worker);
+      if (!currentTarget()) return { ok: false, error: 'disconnected' };
+      if (lookup !== worker.slashLookup) return { ok: false, error: 'slash-unavailable' };
+      if (worker.ui.waiting) return { ok: false, error: 'needs-reply' };
+      if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
+      if (!idle.ok) return idle;
+      if (meta.channels[ch].busy || worker.prompting) return { ok: false, error: 'busy' };
+    }
+
+    // Fetch the registry last so there's no idle-check wait after validating the name.
+    const current = await discoverWorkerCommands(worker, RESERVED_WORKER_NAMES);
+    if (!currentTarget()) return { ok: false, error: 'disconnected' };
     if (lookup !== worker.slashLookup) return { ok: false, error: 'slash-unavailable' };
+    const previous = [...worker.slashCommands.keys()];
+    worker.slashCommands = current;
+    if (
+      current.size !== previous.length ||
+      [...current.keys()].some((name, i) => name !== previous[i])
+    )
+      broadcast('channels', getChannelList());
     if (worker.ui.waiting) return { ok: false, error: 'needs-reply' };
     if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
-    if (!idle.ok) return idle;
-    if (meta.channels[ch].busy || worker.prompting) return { ok: false, error: 'busy' };
+    const command = current.get(name);
+    if (command?.kind !== cached.kind) return { ok: false, error: 'slash-unavailable' };
+    if (promptLike && (meta.channels[ch].busy || worker.prompting))
+      return { ok: false, error: 'busy' };
+
+    // Pi looks only for an ASCII space. Normalize the first separator, not the args.
+    const message = token.length < text.length ? token + ' ' + text.slice(token.length + 1) : token;
+    const priorHold = worker.reservation;
+    const hold =
+      slots.has(ch) && (worker.reservation = { ack: false, settled: false, needsSettle: true });
+    const result = await runWorkerSlash(worker, command, message);
+    if (!currentTarget()) return rejected('disconnected');
+    if (hold) {
+      if (worker.unconfirmedMutation) {
+        worker.stopWorker('slash outcome unknown');
+        return rejected('unknown');
+      }
+      hold.ack = true;
+      hold.needsSettle =
+        result.disposition === 'started' || (priorHold?.needsSettle && !priorHold.settled);
+      await verifyReservation(ch, worker, hold);
+      if (!currentTarget()) return rejected('disconnected');
+    }
+    return result;
+  } finally {
+    worker.registryPending--;
   }
-
-  // Fetch the registry last so there's no idle-check wait after validating the name.
-  const current = await discoverWorkerCommands(worker, RESERVED_WORKER_NAMES);
-  if (rpcWorkers.get(ch) !== worker) return { ok: false, error: 'disconnected' };
-  if (lookup !== worker.slashLookup) return { ok: false, error: 'slash-unavailable' };
-  const previous = [...worker.slashCommands.keys()];
-  worker.slashCommands = current;
-  if (
-    current.size !== previous.length ||
-    [...current.keys()].some((name, i) => name !== previous[i])
-  )
-    broadcast('channels', getChannelList());
-  if (worker.ui.waiting) return { ok: false, error: 'needs-reply' };
-  if (blocksPrompt(worker)) return { ok: false, error: 'pending' };
-  const command = current.get(name);
-  if (command?.kind !== cached.kind) return { ok: false, error: 'slash-unavailable' };
-  if (promptLike && (meta.channels[ch].busy || worker.prompting))
-    return { ok: false, error: 'busy' };
-
-  // Pi looks only for an ASCII space. Normalize the first separator, not the args.
-  const message = token.length < text.length ? token + ' ' + text.slice(token.length + 1) : token;
-  return await runWorkerSlash(worker, command, message);
 }
 
 function isOnline(channel) {
@@ -1513,6 +1756,36 @@ function channelConnection(channel) {
 
 function getChannelList() {
   return Object.values(meta.channels).map((c) => {
+    if (c.shared) {
+      const { roomId, revision, closed, defaultMemberId } = c.shared;
+      const members = c.shared.members.map((m) => {
+        const key = memberKey(c.name, m);
+        const slot = slots.get(key);
+        const w = rpcWorkers.get(key);
+        return {
+          ...m,
+          status: workerClosing(key) ? 'closing' : slot.status,
+          busy: slot.busy || !!w?.reservation,
+          targetToken: slot.targetToken,
+          ...channelConnection(slot),
+          slashNames: w?.ready && w.sessionSettings ? [...w.slashCommands.keys()] : [],
+        };
+      });
+      const room = { ...c };
+      delete room.shared;
+      return {
+        ...room,
+        roomId,
+        revision,
+        closed,
+        defaultMemberId,
+        members,
+        online: members.some((m) => m.online),
+        busy: members.some((m) => m.busy),
+        waiting: members.some((m) => m.waiting),
+        status: closed ? 'closed' : members.some((m) => m.online) ? 'open' : 'offline',
+      };
+    }
     const worker = rpcWorkers.get(c.name);
     return {
       ...c,
@@ -1528,7 +1801,8 @@ function readJsonBody(req, limit = Infinity) {
     let length = 0;
     req.setEncoding('utf8');
     req.on('data', (chunk) => {
-      length += chunk.length;
+      length += Buffer.byteLength(chunk);
+      req.bodyBytes = length;
       if (length <= limit) body += chunk;
     });
     req.on('error', () => resolve({}));
@@ -1548,12 +1822,351 @@ function controlResponse(res, result, status = 200) {
   res.end(JSON.stringify(result));
 }
 
+function sharedTransport(req) {
+  if (req.headers.origin !== undefined && req.headers.origin !== `http://${req.headers.host}`)
+    return 403;
+  if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json')
+    return 415;
+  if (req.bodyBytes > 65536) return 413;
+}
+const rejected = (error) => ({ ok: false, error });
+const stale = () => rejected('stale');
+function fencedRoom(channel, body, revision = false) {
+  return (
+    listening &&
+    !!channel?.shared &&
+    channel.shared.roomId === body.roomId &&
+    (!revision || channel.shared.revision === body.revision)
+  );
+}
+function fencedSlot(channel, body, nick) {
+  if (!fencedRoom(channel, body) || channel.shared.closed) return;
+  const member = channel.shared.members.find((m) => m.id === body.memberId);
+  if (!member || (nick !== undefined && member.nick !== nick)) return;
+  const slot = slots.get(memberKey(channel.name, member));
+  if (slot && slot.targetToken === body.targetToken) return slot;
+}
+function availableSlots(enrolling) {
+  const cohort = [...rpcChildren].filter((key) => slots.has(key));
+  return (
+    cohort.length + (enrolling ? 2 : 1) <= 8 &&
+    Number(!!enrolling && !enrolling.probed) +
+      cohort.filter((key) => {
+        const w = rpcWorkers.get(key);
+        return w && (!w.ready || !w.probed);
+      }).length <
+      2
+  );
+}
+function saveRoster(channel, changes) {
+  const shared = { ...channel.shared, ...changes, revision: (channel.shared?.revision ?? 0) + 1 };
+  const record = { ...channel, shared };
+  for (const transient of ['status', 'busy', 'turnStart']) delete record[transient];
+  saveChannel(channel.name, record);
+}
+function sameSession(worker, data) {
+  return (
+    data?.sessionFile === worker.sessionFile &&
+    data.sessionId === worker.sessionId &&
+    workerState(data)
+  );
+}
+async function invite(channel, body, raw) {
+  const nick = inviteNick(raw);
+  if (!nick || !channel || channel.type !== 'rpc')
+    return rejected('Use /invite <nick> in a browser worker.');
+  const room = channel.name;
+  const member = { id: randomUUID(), nick };
+  if (channel.shared) {
+    if (!fencedRoom(channel, body, true) || channel.shared.closed) return stale();
+    if (channel.shared.members.some((m) => m.nick === nick)) return rejected('Already a member.');
+    if (channel.shared.members.length === 4 || !availableSlots()) return rejected('capacity');
+    checkRoomDirectory(channel.shared);
+    saveRoster(channel, { members: [...channel.shared.members, member] });
+  } else {
+    const worker = rpcWorkers.get(room);
+    if (
+      !worker?.ready ||
+      worker.view !== body.view ||
+      body.generation !== (generations.get(room) ?? null) ||
+      body.roomId !== undefined
+    )
+      return stale();
+    if (nick === room) return rejected('Already a member.');
+    const occupied = () =>
+      channel.busy ||
+      worker.run ||
+      worker.control ||
+      worker.ui.waiting ||
+      worker.pending.length ||
+      worker.prompting ||
+      worker.unconfirmedMutation ||
+      worker.unsettled.size ||
+      worker.registryPending;
+    if (occupied() || worker.enrolling) return rejected('busy');
+    worker.enrolling = true;
+    try {
+      const reply = await rpc(worker, { type: 'get_state' });
+      if (
+        !listening ||
+        rpcWorkers.get(room) !== worker ||
+        meta.channels[room] !== channel ||
+        worker.view !== body.view
+      )
+        return stale();
+      const state = sameSession(worker, reply.data);
+      if (!state || occupied() || state.busy || state.pending || state.compacting)
+        return rejected('busy');
+      if (!availableSlots(worker)) return rejected('capacity');
+      const pin = cwdIdentity(worker.cwd);
+      const selection = selectionFor(room);
+      if (
+        pin.cwd !== worker.launchDirectory?.cwd ||
+        pin.cwdId !== worker.launchDirectory.cwdId ||
+        selection.file !== worker.sessionFile ||
+        selection.generation !== (generations.get(room) ?? null)
+      )
+        return stale();
+      checkSessionHeader(
+        selection.file,
+        pin.cwd,
+        fs.statSync(selection.file, { throwIfNoEntry: false })?.size ? worker.sessionId : undefined,
+      );
+      const primary = { id: randomUUID(), nick: room };
+      saveRoster(channel, {
+        roomId: randomUUID(),
+        defaultMemberId: primary.id,
+        closed: false,
+        ...pin,
+        members: [primary, member],
+      });
+      addSlot(room, primary).status = 'idle';
+    } finally {
+      worker.enrolling = false;
+    }
+  }
+  const slot = addSlot(room, member);
+  broadcast('channels', getChannelList());
+  try {
+    appendNotice(room, '', nick, ' invited.');
+  } catch {
+    return {
+      ok: false,
+      inviteCommitted: true,
+      error: `${nick} is a member and is offline. The invite notice could not be saved. Repair the room log, then use /open --nick ${nick}.`,
+    };
+  }
+  return ensureRpcWorker(slot.name)
+    ? { ok: true }
+    : {
+        ok: false,
+        inviteCommitted: true,
+        error: `${nick} is a member and is offline. Check the startup notice, then retry with /open --nick ${nick}.`,
+      };
+}
+
+async function verifyReservation(key, worker, hold) {
+  if (!hold || worker.reservation !== hold || !hold.ack || (!hold.settled && hold.needsSettle))
+    return;
+  const check = (hold.check = {});
+  const reply = await rpc(worker, { type: 'get_state' });
+  if (
+    !listening ||
+    rpcWorkers.get(key) !== worker ||
+    worker.reservation !== hold ||
+    hold.check !== check ||
+    worker.delivering
+  )
+    return;
+  const state = sameSession(worker, reply.data);
+  if (!state) return worker.stopWorker('could not verify prompt outcome');
+  if (!state.busy && !state.compacting && !state.pending && !worker.run) {
+    worker.reservation = undefined;
+    broadcast('channels', getChannelList());
+  }
+}
+
+async function deliverShared(channel, slot, body, payload, author, mode) {
+  const key = slot.name;
+  const worker = rpcWorkers.get(key);
+  if (!worker?.ready) return rejected('offline');
+  if (worker.ui.waiting) return rejected('needs-reply');
+  if (!isPlainPrompt(payload) || Buffer.byteLength(payload) > 32768) return rejected('invalid');
+  if (
+    worker.delivering ||
+    worker.control ||
+    worker.registryPending ||
+    worker.unconfirmedMutation ||
+    (!mode && (worker.reservation || slot.busy || worker.prompting)) ||
+    (mode && !slot.busy)
+  )
+    return rejected('busy');
+  worker.delivering = true;
+  const previous = worker.reservation;
+  let hold;
+  try {
+    const preflight = await rpc(worker, { type: 'get_state' });
+    if (!fencedSlot(meta.channels[channel.name], body, slot.nick) || rpcWorkers.get(key) !== worker)
+      return stale();
+    const state = sameSession(worker, preflight.data);
+    if (!state) {
+      worker.stopWorker('could not verify idle state');
+      return rejected('unverified');
+    }
+    if (
+      state.compacting ||
+      worker.ui.waiting ||
+      (!mode && (state.busy || state.pending || slot.busy))
+    )
+      return rejected('busy');
+    if (mode && state.pending >= 4) return rejected('capacity');
+    appendMessage(key, { kind: 'chat', author, assistant: false, text: payload });
+    hold = worker.reservation = { settled: false, ack: false, needsSettle: true };
+    const reply = await rpc(worker, {
+      type: 'prompt',
+      message: payload,
+      ...(mode ? { streamingBehavior: mode } : {}),
+    });
+    if (!fencedSlot(meta.channels[channel.name], body, slot.nick) || rpcWorkers.get(key) !== worker)
+      return rejected('unknown');
+    const disposition = reply.data?.disposition;
+    if (
+      (!reply.ok && reply.error !== 'failed') ||
+      (reply.ok && !['handled', 'started', ...(mode ? ['queued'] : [])].includes(disposition))
+    ) {
+      worker.stopWorker('prompt acknowledgement unknown');
+      return rejected('unknown');
+    }
+    hold.ack = true;
+    hold.needsSettle =
+      (reply.ok && disposition !== 'handled') || (previous?.needsSettle && !previous.settled);
+    return reply.ok ? { ok: true, disposition } : rejected('Pi rejected the prompt.');
+  } finally {
+    worker.delivering = false;
+    if (listening && rpcWorkers.get(key) === worker) {
+      await verifyReservation(key, worker, worker.reservation);
+      broadcast('channels', getChannelList());
+    }
+  }
+}
+
+async function sharedSend(channel, token, text, body, author) {
+  const { name: room, shared } = channel;
+  const cmd = token.toLowerCase();
+  const parts = text.trim().split(/\s+/);
+  const named = parts[1];
+  if (!fencedRoom(channel, body) || shared.closed) return stale();
+  const memberFlag = ['/kill', '/open'].includes(cmd) && named?.startsWith('--');
+  if (memberFlag && (named !== '--nick' || parts.length !== 3))
+    return rejected('Use --nick <nick>.');
+  if (cmd === '/kill' && !memberFlag) {
+    if (
+      parts.length > 2 ||
+      (named && named.replace(/^#/, '').toLowerCase() !== room) ||
+      !fencedRoom(channel, body, true) ||
+      body.confirm !== true
+    )
+      return rejected('Confirm close in this room.');
+    if (shared.members.some((m) => rpcChildren.has(memberKey(room, m))))
+      return rejected('Stop each member and wait for it to exit first.');
+    saveRoster(channel, { closed: true });
+    broadcast('channels', getChannelList());
+    return { ok: true, switchTo: 'lobby' };
+  }
+  if (['/topic', '/help', '/theme'].includes(cmd)) {
+    if (cmd === '/topic' && !fencedRoom(channel, body, true)) return stale();
+    return handleBoardCommand(room, cmd, parts, author);
+  }
+  if (cmd === '/reset') return rejected('Use /new [nick].');
+  const addressed = !token.startsWith('/') && addressPrompt(text, room);
+  const namedCommand = ['/part', '/new', '/stop', '/abort', '/session', '/slap'].includes(cmd);
+  if (namedCommand && (parts.length > 2 || (['/part', '/slap'].includes(cmd) && !named)))
+    return rejected('Use an exact local nick.');
+  const rawNick = memberFlag ? parts[2] : (namedCommand && named) || room;
+  if (!addressed && !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(rawNick))
+    return rejected('Use an exact local nick.');
+  const nick = addressed ? addressed.nick : rawNick.toLowerCase();
+  if (!shared.members.some((m) => m.nick === nick)) return rejected(`Unknown member: ${nick}.`);
+  const slot = fencedSlot(channel, body, nick);
+  if (!slot || ((memberFlag || cmd === '/part') && !fencedRoom(channel, body, true)))
+    return stale();
+  const key = slot.name,
+    worker = rpcWorkers.get(key);
+  if (cmd === '/part') {
+    if (nick === room || rpcChildren.has(key)) return rejected('Only an offline guest can part.');
+    saveRoster(channel, { members: shared.members.filter((m) => m.id !== slot.id) });
+    slots.delete(key);
+    generations.delete(key);
+    appendNotice(room, '', nick, ' left the channel.');
+  } else if (memberFlag && cmd === '/open') {
+    if (worker) return { ok: true };
+    if (workerClosing(key)) return rejected('closing');
+    if (!availableSlots()) return rejected('capacity');
+    if (!ensureRpcWorker(key)) return rejected('Could not open the saved worker.');
+  } else if (memberFlag && cmd === '/kill') {
+    if (worker) {
+      releaseWorker(key, worker);
+      terminateChild(worker.proc, worker.ready ? 'SIGTERM' : 'SIGKILL');
+      setChannelStatus(key, 'offline');
+    }
+  } else if (cmd === '/session') return { toggleSession: true, memberId: slot.id };
+  else if (addressed) {
+    const result = await deliverShared(channel, slot, body, addressed.payload, author);
+    return result.ok && !fencedSlot(meta.channels[room], body, nick) ? rejected('unknown') : result;
+  } else {
+    if (!worker?.ready) return rejected('offline');
+    if (['/stop', '/abort', '/slap'].includes(cmd)) {
+      if (!slot.busy && !worker.ui.waiting) return rejected('idle');
+      const reply = await abortWorker(worker);
+      return fencedSlot(meta.channels[room], body, nick)
+        ? { ok: reply.ok, ...(!reply.ok && { error: reply.error }) }
+        : stale();
+    }
+    if (cmd === '/new')
+      return (await dispatchSessionControl(slot, worker.view, { action: 'new' })).result;
+    if (
+      worker.delivering ||
+      worker.registryPending ||
+      (worker.reservation &&
+        (!worker.reservation.ack ||
+          (worker.slashCommands.get(token.slice(1))?.kind !== 'extension' &&
+            !Object.hasOwn(SESSION_ALIASES, token))))
+    )
+      return rejected('busy');
+    const result = await handleSlash(room, token, text, { ...body, view: worker.view }, author);
+    return result?.error === 'unknown' || fencedSlot(meta.channels[room], body, nick)
+      ? result
+      : stale();
+  }
+  broadcast('channels', getChannelList());
+  return { ok: true };
+}
+
 async function handleBrowserControl(req, res) {
   const body = await readJsonBody(req, 64 * 1024);
   if (!listening || res.destroyed) return;
   const control = parseControl(body);
   if (!control) return controlResponse(res, { ok: false, error: 'invalid' }, 400);
   const channel = typeof body.channel === 'string' ? meta.channels[body.channel] : undefined;
+  if (channel?.shared) {
+    const invalid = sharedTransport(req);
+    if (invalid) return controlResponse(res, rejected('invalid'), invalid);
+    const slot = fencedSlot(channel, body);
+    if (!slot) return controlResponse(res, stale(), 409);
+    const worker = rpcWorkers.get(slot.name);
+    if (control.action === 'steer' || control.action === 'followUp') {
+      const result = await deliverShared(channel, slot, body, control.text, 'rob', control.action);
+      return controlResponse(
+        res,
+        result.ok && !fencedSlot(meta.channels[channel.name], body) ? rejected('unknown') : result,
+      );
+    }
+    const { result, status } = await dispatchSessionControl(slot, worker?.view, control);
+    return result.error === 'unknown' || fencedSlot(meta.channels[channel.name], body)
+      ? controlResponse(res, result, status)
+      : controlResponse(res, stale(), 409);
+  }
+  if (body.roomId != null) return controlResponse(res, stale(), 409);
   const { result, status } = await dispatchSessionControl(channel, body.view, control);
   controlResponse(res, result, status);
 }
@@ -1574,7 +2187,13 @@ async function dispatchSessionControl(channel, view, control) {
   if (owner && (owner.controls !== CONTROL_PROTOCOL || control.action === 'clearQueue'))
     return controlConflict(control.action === 'clearQueue' ? 'mode' : 'legacy');
   if (worker?.ui.waiting && control.action !== 'status') return controlConflict('needs-reply');
-  if (target.control) return controlConflict('pending');
+  if (
+    target.control ||
+    target.enrolling ||
+    target.delivering ||
+    (target.reservation && ['new', 'model', 'compact'].includes(control.action))
+  )
+    return controlConflict('pending');
 
   // Once dispatched, the wait belongs to this Pi target, not the HTTP client.
   const controller = new AbortController();
@@ -1589,6 +2208,10 @@ async function dispatchSessionControl(channel, view, control) {
           owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
         });
     if (controller.signal.aborted) return controlConflict('disconnected');
+    if (slots.has(ch) && worker.unconfirmedMutation) {
+      worker.stopWorker('control outcome unknown');
+      return controlConflict('unknown');
+    }
     if (managed && owner && control.action !== 'status' && !result.ok && result.error === 'timeout')
       owner.unconfirmedMutation = true;
     if (
@@ -1620,7 +2243,8 @@ async function newConversation(ch, worker, signal) {
     worker.proc.signalCode === null;
   const busy = () =>
     worker.ui.waiting ||
-    meta.channels[ch]?.busy ||
+    ownerInfo(ch)?.busy ||
+    worker.reservation ||
     worker.pending.length ||
     worker.prompting ||
     [...worker.replies.values()].some((r) => r.expected === 'abort');
@@ -1635,7 +2259,10 @@ async function newConversation(ch, worker, signal) {
   if (!current()) return { ok: false, error: 'disconnected' };
   if (!before.ok) return before;
   function retire(reason) {
-    const help = `Use /open ${ch} without a prompt after the worker closes. Nothing will be replayed.`;
+    const slot = slots.get(ch);
+    if (slot && !current()) return rejected('disconnected');
+    const reopen = slot ? `/open --nick ${slot.nick}` : `/open ${ch} without a prompt`;
+    const help = `Use ${reopen} after the worker closes. Nothing will be replayed.`;
     worker.stopWorker(reason, { help });
     return { ok: false, error: help };
   }
@@ -1650,7 +2277,8 @@ async function newConversation(ch, worker, signal) {
   if (busy() || idle.busy || idle.compacting || idle.pending) return { ok: false, error: 'busy' };
   let selection;
   try {
-    selection = readSelection(channelsDir, ch);
+    if (slots.has(ch)) checkRoomDirectory(meta.channels[slots.get(ch).room].shared);
+    selection = selectionFor(ch);
     if (
       !canUseDirectory(worker.cwd) ||
       selection.file !== worker.sessionFile ||
@@ -1690,12 +2318,22 @@ async function newConversation(ch, worker, signal) {
         after.sessionFile === worker.sessionFile
       )
         throw new Error();
-      const active = readSelection(channelsDir, ch);
+      if (slots.has(ch)) checkRoomDirectory(meta.channels[slots.get(ch).room].shared);
+      const active = selectionFor(ch);
       if (active.file !== selection.file || active.generation !== selection.generation)
         throw new Error();
-      commitSelection(selection.dir, after.sessionFile, after.sessionId, worker.cwd, generation);
+      commitSelection(
+        selection.dir,
+        after.sessionFile,
+        after.sessionId,
+        worker.cwd,
+        generation,
+        fenceStore,
+      );
     }
   } catch {
+    if (storeFenced)
+      return { ok: false, error: 'Store stopped. Inspect the saved selection before reopening.' };
     return retire('could not confirm the fresh conversation');
   } finally {
     worker.switchEvents = undefined;
@@ -1711,6 +2349,22 @@ async function newConversation(ch, worker, signal) {
   worker.sessionFile = after.sessionFile;
   worker.sessionId = after.sessionId;
   worker.view = nextView;
+  rotateToken(ch);
+  const member = slots.get(ch);
+  if (member) {
+    try {
+      appendMessage(ch, {
+        kind: 'system',
+        conversationMarker: true,
+        text: `${member.nick} started a fresh conversation.`,
+      });
+    } catch {
+      broadcast('health-error', {
+        channel: member.room,
+        text: `${member.nick} switched conversations, but the board could not save the marker.`,
+      });
+    }
+  }
   worker.ui.clear();
   worker.slashCommands.clear();
   worker.textAccum = '';
@@ -2162,6 +2816,16 @@ function renderHtml() {
       [data-theme="quassel"] .nicklist {
         display: flex;
       }
+    }
+    .workspace:has(#roster:not([hidden])) { flex-direction:column; }
+    .workspace:has(#roster:not([hidden])) .nicklist { display:none; }
+    #roster:not([hidden]) { display:flex; flex-wrap:wrap; gap:0.3em; padding:4px; border-top:1px solid var(--border); background:var(--panel); }
+    #roster button { text-align:left; font:inherit; color:var(--agent); background:transparent; border:1px solid var(--border); overflow-wrap:anywhere; }
+    #recipient:not([hidden]) { font:12px var(--font-mono); padding:2px 8px; overflow-wrap:anywhere; }
+    body:has(#roster:not([hidden])) .msg .nick { white-space:normal; overflow-wrap:anywhere; }
+    @media(min-width:680px) {
+      [data-theme="mirc"] .workspace:has(#roster:not([hidden])) { flex-direction:row; }
+      [data-theme="mirc"] #roster:not([hidden]) { width:clamp(10em,20%,18em); flex-direction:column; align-content:start; border-left:1px solid var(--border); }
     }
     .nicklist-title {
       font-size: 10px;
@@ -2686,6 +3350,13 @@ function renderHtml() {
   </div>
 
   <section class="session-panel" id="sessionPanel" aria-label="Session controls" hidden>
+    <div class="session-group" id="sharedPanel" hidden>
+      <label>Session controls for <select id="sessionMember" onchange="choosePanel(this.value)"></select></label>
+      <label>Queue text <input id="queueText" maxlength="8192" /></label>
+      <button type="button" class="pill" data-control="steer" onclick="runControl('steer')">Steer</button>
+      <button type="button" class="pill" data-control="followUp" onclick="runControl('followUp')">Follow up</button>
+      <span>If the turn just ended, this starts a turn on this member.</span>
+    </div>
     <div class="session-group">
       <span class="group-label">[run]</span>
       <button class="pill" type="button" data-control="status" onclick="runControl('status')">Refresh status</button>
@@ -2714,6 +3385,7 @@ function renderHtml() {
     <div class="workspace">
       <div class="log" id="log" tabindex="0" role="region" aria-label="Channel log"></div>
       <aside class="nicklist" id="nicklist"></aside>
+      <aside id="roster" aria-label="Channel members" hidden></aside>
     </div>
     <div>
       <div class="status-line" id="statusLine"></div>
@@ -2739,6 +3411,7 @@ function renderHtml() {
     <p class="control-result" id="workerUiResult" role="status"></p>
     <div class="worker-ui-feedback" id="workerUiFeedback"></div>
   </section>
+  <div id="recipient" hidden></div>
   <form class="composer" onsubmit="handleSubmit(event)">
     <span class="erc-prompt">ERC&gt;</span>
     <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
@@ -2750,7 +3423,7 @@ function renderHtml() {
       <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
-    <button class="send" type="submit">Send</button>
+    <button class="send" id="sendButton" type="submit">Send</button>
   </form>
 
 <script>
@@ -2759,6 +3432,28 @@ function renderHtml() {
   let currentChannel = localStorage.getItem("pi_troutline_channel") || "lobby";
   let currentTheme;
   let channels = [];
+  let closedRooms = [];
+  let panelMemberId, panelToken, logRoomId;
+  let disconnected = false, reconciling = false;
+  const drafts = new Map();
+  const addressPrompt = ${addressPrompt.toString()};
+  function setChannels(list) { closedRooms=list.filter(c=>c.closed); channels=list.filter(c=>!c.closed); }
+  function currentRoom() { return channels.find(c=>c.name===currentChannel); }
+  function memberTarget(room, member) {
+    return {...member, type:'rpc',name:room.name, nick:member?.nick,memberId:member?.id,roomId:room.roomId,revision:room.revision};
+  }
+  function panelTarget(room=currentRoom()) {
+    if (!room?.members) return room;
+    const member=room.members.find(m=>m.id===(panelMemberId ?? room.defaultMemberId));
+    return memberTarget(room, member);
+  }
+  function targetFence(target) {
+    return target?.roomId ? {roomId:target.roomId,memberId:target.memberId,targetToken:target.targetToken} : {};
+  }
+  function choosePanel(id) {
+    panelMemberId=id; renderTabs(); el('sessionPanel').hidden=false;
+    if (controlView) void runControl('status');
+  }
   // A fresh channel snapshot has new objects, so its first status is always applied.
   const appliedStatus = new WeakMap();
   let timerHandle;
@@ -2766,6 +3461,7 @@ function renderHtml() {
   let channelUpdates = 0;
   let logChannel;
   let logGeneration;
+  let tailSequence=0, connectionEpoch=0;
   let navigation = 0;
   let displayed = new Set();
   let loadingHistory;
@@ -2960,7 +3656,8 @@ function renderHtml() {
     const cur = channels.find(c => c.name === currentChannel);
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
     el('lobbyHint').hidden = currentChannel !== 'lobby';
-    syncWorkerUi(cur);
+    renderRoster(cur);
+    syncWorkerUi(panelTarget(cur));
     if (currentTheme === 'bitchx') {
       const pinned = logPinned();
       renderBitchx(cur);
@@ -3005,6 +3702,57 @@ function renderHtml() {
     renderControls();
   }
 
+  function scanRoster(room) {
+    if (!room) return 'Roster unavailable.';
+    const roster=room.members || (room.type==='lobby' ? [] : [{nick:room.name,status:room.status,online:room.online,busy:room.busy}]);
+    const cached=!controlsConnected || reconciling;
+    const labels=roster.map(m=> {
+      const primary=room.members ? m.id===room.defaultMemberId : room.type==='rpc';
+      return (primary?'@':'')+m.nick+' ['+(primary?'default, ':'')+(cached?'last known':m.busy && m.status==='idle'?'busy':m.status || (m.online?'idle':'offline'))+']';
+    });
+    return '#'+room.name+' ('+roster.length+' agent'+(roster.length===1?'':'s')+(cached?', last known':'')+'): '+labels.join(', ');
+  }
+  function insertNick(nick) {
+    const prefix=/^\\s*(?:[A-Za-z0-9_][A-Za-z0-9_-]*:(?:\\s+|$)|[A-Za-z0-9_-]+$)/.exec(composer.value);
+    composer.value=nick+': '+composer.value.slice(prefix?.[0].length || 0);
+    composer.focus();composer.setSelectionRange(nick.length+2,nick.length+2);updateDraft();
+  }
+  function renderRoster(room) {
+    const roster=el('roster'); roster.hidden=!room?.members;
+    el('sharedPanel').hidden=roster.hidden;
+    if (roster.hidden) {el('recipient').hidden=true;el('sendButton').disabled=false;return;}
+    const signature=scanRoster(room)+room.members.map(m=>m.id+String(m.waiting)).join();
+    if (roster.signature!==signature) {
+      roster.signature=signature;
+      roster.replaceChildren(...room.members.map(m=>{
+        const primary=m.id===room.defaultMemberId;
+        const status=!controlsConnected || reconciling?'last known':m.busy && m.status==='idle'?'busy':m.status;
+        const b=workerUiText('button',(primary?'@':'')+m.nick+' ['+(primary?'default, ':'')+status+(m.waiting?', needs reply':'')+']');
+        b.type='button';b.setAttribute('data-member-nick',m.nick);b.onclick=()=>insertNick(m.nick);return b;
+      }));
+      el('sessionMember').replaceChildren(...room.members.map(m=>new Option(m.nick,m.id)));
+    }
+    el('sessionMember').value=panelMemberId ?? room.defaultMemberId;
+    renderRecipient(room);
+  }
+  function renderRecipient(room=currentRoom()) {
+    const line=el('recipient');line.hidden=!room?.members;
+    if (line.hidden) return;
+    const text=composer.value.trimStart();
+    const {nick}=addressPrompt(text,room.name);
+    const m=room.members.find(m=>m.nick===nick);
+    const command=text.startsWith('/') && sendTarget(text);
+    const stale=!command && composer.value && (draftFor?.roomId!==room.roomId || draftFor.memberId!==m?.id || draftFor.targetToken!==m?.targetToken);
+    el('sendButton').disabled=command ? (!controlsConnected || reconciling || !!loadingHistory) && !/^\\/(?:scan|slap)\\s*$/i.test(text) : !controlsConnected || reconciling || !!loadingHistory || !m?.online || m.busy || m.waiting || !!stale || !text;
+    line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) : 'To '+nick+(m?.id===room.defaultMemberId?' (default)':'')+' · '+(!controlsConnected || reconciling?'disconnected; last known':!m?'unknown member':m.busy?'busy':m.status)+(m?.readout?' · '+m.readout.modelId:'');
+    if (stale) line.textContent+=' · Target changed; edit the draft.';
+    const notice=draftFor?.retryNotice || draftFor?.inviteNotice;
+    if (notice) line.textContent+=' · '+notice;
+    if (draftFor?.sending) el('sendButton').disabled=true;
+    if (/^[A-Za-z0-9_][A-Za-z0-9_-]*:(?:\\s|$)/.test(text)) {
+      const escape=workerUiText('button','Treat as text');escape.type='button';escape.onclick=()=>{composer.value='\\\\'+text;composer.focus();updateDraft();};line.append(' ',escape);
+    }
+  }
   function workerUiText(tag, text) {
     const node = document.createElement(tag);
     node.textContent = text;
@@ -3142,10 +3890,10 @@ function renderHtml() {
     const view = controlsConnected && channel?.controlView;
     const generation = channel?.generation ?? null;
     const selected = view && Number.isInteger(channel.uiRevision);
-    if (!selected || uiSelection?.view !== view || uiSelection?.channel !== channel.name || uiSelection?.generation !== generation) {
+    if (!selected || uiSelection?.view !== view || uiSelection?.channel !== channel.name || uiSelection?.generation !== generation || uiSelection?.targetToken !== channel?.targetToken) {
       if (!selected && !uiSelection) return;
       const lostReply = !view && uiSubmission && uiSelection?.channel === channel?.name && uiSelection?.generation === generation;
-      uiSelection = selected ? { channel: channel.name, view, generation } : undefined;
+      uiSelection = selected ? { channel: channel.name, view, generation, ...targetFence(channel), ...(channel.nick ? {nick:channel.nick}:{}) } : undefined;
       uiFetch = uiSubmission = undefined;
       renderWorkerDialog(null);
       el('workerUiHeading').hidden = true;
@@ -3157,7 +3905,7 @@ function renderHtml() {
     if (!channel.waiting) renderWorkerDialog(null);
     const heading = el('workerUiHeading');
     heading.hidden = !channel.waiting;
-    const title = '[#' + channel.name + '] Pi needs a reply';
+    const title = '[#' + channel.name + (channel.nick?' / '+channel.nick:'') + '] Pi needs a reply';
     if (channel.waiting && !uiForm && heading.textContent !== title) heading.textContent = title;
     updateWorkerUiVisibility();
     if (uiFetch?.revision !== channel.uiRevision) void loadWorkerUi(uiSelection, channel.uiRevision);
@@ -3169,7 +3917,7 @@ function renderHtml() {
     const query = 'channel=' + encodeURIComponent(channel) + '&view=' + encodeURIComponent(view) +
       '&generation=' + encodeURIComponent(generation ?? '') + '&revision=' + revision;
     try {
-      const res = await fetch('/api/worker-ui?' + query, { cache: 'no-store' });
+      const res = await fetch('/api/worker-ui?' + query + Object.entries(targetFence(selection)).map(([k,v])=>'&'+k+'='+encodeURIComponent(v)).join(''), { cache: 'no-store' });
       const data = await res.json();
       if (uiFetch !== request || uiSelection !== selection) return;
       if (!data.ok) {
@@ -3178,7 +3926,7 @@ function renderHtml() {
       }
       renderWorkerDialog(data.dialog);
       const heading = el('workerUiHeading');
-      const title = '[#' + channel + '] Pi needs a reply' + (data.pending > 1 ? ' (' + data.pending + ' pending)' : '');
+      const title = '[#' + channel + (selection.nick?' / '+selection.nick:'') + '] Pi needs a reply' + (data.pending > 1 ? ' (' + data.pending + ' pending)' : '');
       if (data.dialog && heading.textContent !== title) heading.textContent = title;
       renderExtensionStatuses(data.statuses);
       const feedback = data.widgets.map(lines => workerUiText('pre', lines.join('\\n')));
@@ -3257,11 +4005,13 @@ function renderHtml() {
   }
 
   function renderControls() {
-    const channel = channels.find(c => c.name === currentChannel);
-    const view = controlsConnected ? channel?.controlView || null : null;
+    const channel = panelTarget();
+    const view = controlsConnected && !(channel?.roomId && reconciling) ? channel?.controlView || null : null;
     const hasSession = channel?.type === 'rpc' || channel?.type === 'attached';
-    if (view !== controlView || (!hasSession && !el('sessionPanel').hidden)) {
+    if (view !== controlView || panelToken !== channel?.targetToken || (!hasSession && !el('sessionPanel').hidden)) {
       controlView = view;
+      panelToken = channel?.targetToken;
+      el('queueText').value='';
       resetControls();
     }
     const readout = hasSession && view && channel.readout;
@@ -3272,7 +4022,7 @@ function renderHtml() {
     el('clearQueue').hidden = channel?.type !== 'rpc';
     for (const button of document.querySelectorAll('[data-control]')) {
       const action = button.dataset.control;
-      button.disabled = !available || !!controlRequest || (channel?.waiting && action !== 'status') ||
+      button.disabled = !available || !!controlRequest || (['steer','followUp'].includes(action) && !channel?.busy) || (channel?.waiting && action !== 'status') ||
         ((action === 'compact' || action === 'model') && channel?.busy);
     }
     renderSlash();
@@ -3323,10 +4073,11 @@ function renderHtml() {
   }
 
   function slashCommandNames() {
-    const channel = channels.find(c => c.name === currentChannel);
+    const room=currentRoom();
+    const channel = room?.members ? memberTarget(room,room.members.find(m=>m.id===room.defaultMemberId)):room;
     const workerNames = controlsConnected && channel?.type === 'rpc' && channel.controlView
       ? channel.slashNames || [] : [];
-    const aliases = controlView && channel?.controls && !controlRequest
+    const aliases = (room?.members ? controlsConnected && channel.controlView : controlView) && channel?.controls && !controlRequest
       ? Object.keys(sessionAliases).filter(name => {
           const { requiresSettings, requiresIdle } = sessionAliases[name];
           return (!requiresSettings || channel.sessionSettings) && (!requiresIdle || !channel.busy);
@@ -3371,7 +4122,8 @@ function renderHtml() {
     draftRevision++;
     const text = composer.value;
     const { target } = sendTarget(text);
-    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView };
+    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision };
+    renderRecipient();
     slashDismissed = undefined;
     if (el('controlResult').textContent === multilineCommandNotice) showControlResult('');
     updateComposer();
@@ -3408,12 +4160,16 @@ function renderHtml() {
     // Leave code-less Enter and text insertion to the textarea.
     if (enter && (!event.isTrusted || (event.code !== 'Enter' && event.code !== 'NumpadEnter'))) return;
     if (enter && event.repeat) { event.preventDefault(); return; }
+    if (event.key==='Tab' && /^[A-Za-z0-9_-]+$/.test(composer.value) && composer.selectionEnd===composer.value.length) {
+      const matches=currentRoom()?.members?.filter(m=>m.nick.startsWith(composer.value.toLowerCase()));
+      if (matches?.length===1) {event.preventDefault();insertNick(matches[0].nick);return;}
+    }
     slashKey(event);
     if (enter && !event.defaultPrevented) return handleSubmit(event);
   }
 
   function slashKey(event) {
-    if (event.key === 'Enter' && ['/help', '/session', '/theme', '/new'].includes(composer.value.toLowerCase())) return;
+    if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/theme', '/new'].includes(composer.value.trim().toLowerCase())) return;
     renderSlash();
     if (!slashMatches.length) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -3439,7 +4195,7 @@ function renderHtml() {
   }
 
   function toggleSession() {
-    const channel = channels.find(c => c.name === currentChannel);
+    const channel = panelTarget();
     if (channel?.type !== 'rpc' && channel?.type !== 'attached') return;
     const panel = el('sessionPanel');
     panel.hidden = !panel.hidden;
@@ -3459,7 +4215,10 @@ function renderHtml() {
   }
 
   const controlErrors = {
-    invalid: 'Enter a valid name, thinking level, or provider/model ID.',
+    stale:'Target changed. Refresh and edit the draft before retrying.',
+    unknown:'Delivery unknown. Check this Pi session before resending.',
+    capacity:'No capacity available. Wait for a member or queue slot.',
+    invalid: 'Enter a valid name, prompt, thinking level, or provider/model ID.',
     channel: 'Select a worker or attached terminal.',
     offline: 'Session offline. Reconnect and try again.',
     disconnected: 'Session connection changed. Check it before retrying.',
@@ -3492,11 +4251,12 @@ function renderHtml() {
   }
 
   async function runControl(action) {
-    const channel = channels.find(c => c.name === currentChannel);
+    const channel = panelTarget();
     if (!controlView || !channel?.controls || controlRequest) return;
     if (channel.waiting && action !== 'status') { showControlResult(controlErrors['needs-reply']); return; }
     const args = {};
-    if (action === 'rename') args.name = el('sessionName').value;
+    if (action === 'steer' || action === 'followUp') args.text=el('queueText').value;
+    else if (action === 'rename') args.name = el('sessionName').value;
     else if (action === 'thinking') args.level = el('thinkingLevel').value;
     else if (action === 'model') {
       const model = el('sessionModel').value.trim();
@@ -3513,7 +4273,7 @@ function renderHtml() {
     try {
       const res = await fetch('/api/control', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: currentChannel, view: controlView, action, ...args }),
+        body: JSON.stringify({ channel: currentChannel, view: controlView, ...targetFence(channel), action, ...args }),
         signal: request.signal,
       });
       const data = await res.json();
@@ -3529,6 +4289,9 @@ function renderHtml() {
           ? \` · \${data.pending} queued · \${data.messages} messages · \${data.toolCalls} tool calls · \${data.tokens} tokens\`
           : '';
         showControlResult(\`[\${state}] Thinking: \${data.level}\${counts}\`);
+      } else if (action==='steer' || action==='followUp') {
+        if (el('queueText').value===args.text) el('queueText').value='';
+        showControlResult(channel.nick+': '+data.disposition+'.');
       } else if (action === 'clearQueue') {
         showControlResult(\`Cleared \${data.steering} steering and \${data.followUp} follow-up messages.\`);
       } else {
@@ -3636,7 +4399,7 @@ function renderHtml() {
       const isHuman = (m.assistant ?? (m.author !== localNick)) === false;
       const cls = isHuman ? "human" : "agent";
       div.className = \`msg \${isHuman ? "chat-human" : "chat-agent"}\`;
-      const nick = escapeHtml(m.author);
+      const nick = escapeHtml(m.author + (m.targetMemberId && m.nickAtWrite ? ' → ' + m.nickAtWrite : ''));
       let nickDisplay = nick;
       if (currentTheme === "textual" || currentTheme === "colloquy") {
         nickDisplay = \`\${nick}:\`;
@@ -3656,14 +4419,22 @@ function renderHtml() {
     return div;
   }
 
-  async function switchChannel(name, focusComposer = false) {
-    const generation = channels.find(c => c.name === name)?.generation;
-    if (name === logChannel && generation === logGeneration) {
+  async function switchChannel(name, focusComposer = false, refresh = false) {
+    const next=channels.find(c=>c.name===name);
+    const generation = next?.generation;
+    const roomId=next?.roomId;
+    if (!refresh && name === logChannel && generation === logGeneration && logRoomId===roomId) {
       if (focusComposer) composer.focus({ preventScroll: true });
       return;
     }
-    if (currentChannel !== name) { navigation++; resetControls(); }
-    logGeneration = generation;
+    if (currentChannel !== name) {
+      if (currentRoom()?.members || roomId || draftFor?.roomId || drafts.has(name)) {
+        drafts.set(currentChannel,{text:composer.value,fence:draftFor});
+        const saved=drafts.get(name);composer.value=saved?.text || ''; draftFor=saved?.fence;draftRevision++;
+      }
+      navigation++; panelMemberId=undefined; resetControls();
+    }
+    logRoomId=roomId; logGeneration = generation;
     displayed = new Set();
     currentChannel = logChannel = name;
     localStorage.setItem('pi_troutline_channel', name);
@@ -3673,11 +4444,13 @@ function renderHtml() {
     renderTabs();
     updateComposer();
     if (focusComposer) composer.focus({ preventScroll: true });
-    let msgs = [];
+    let msgs = [], through=0;
     let failed = false;
     try {
       const res = await fetch(\`/api/messages?channel=\${encodeURIComponent(name)}\`);
       if (!res.ok) throw new Error('Unable to load history');
+      if ((res.headers.get('X-Troutline-Room') ?? undefined)!==roomId) throw new Error('Room changed during history load');
+      through=Number(res.headers.get('X-Troutline-Room-Sequence')) || 0;
       const snapshot = res.headers.get('X-Troutline-Generation');
       if (snapshot && snapshot !== generation) {
         if (loadingHistory !== pending) return;
@@ -3692,6 +4465,7 @@ function renderHtml() {
     }
     if (loadingHistory !== pending) return;
     loadingHistory = null;
+    tailSequence=through;
     if (generation) {
       const history = document.createElement('details');
       const label = document.createElement('summary');
@@ -3712,7 +4486,7 @@ function renderHtml() {
     });
     prependStartupSplash();
     for (const msg of pending) {
-      if ((msg.generation ?? null) === (generation ?? null)) appendMsgDom(msg);
+      if (roomId ? msg.roomId===roomId && !(msg.roomSequence<=through) : (msg.generation ?? null) === (generation ?? null)) appendMsgDom(msg);
     }
     if (failed) {
       logChannel = undefined;
@@ -3721,6 +4495,12 @@ function renderHtml() {
       notice.textContent = 'Could not load channel history. Select the channel to retry.';
       log.appendChild(notice);
     }
+    if (reconciling && !disconnected && !failed) {
+      reconciling=false;controlsConnected=true;
+      appendMsgDom({channel:name,kind:'system',text:'Reconnected. Catch-up is limited to the latest 120 rows.'});
+      renderTabs();
+    }
+    renderRecipient();
     log.scrollTop = log.scrollHeight;
   }
 
@@ -3728,12 +4508,24 @@ function renderHtml() {
     const updates = channelUpdates;
     const res = await fetch("/api/channels");
     const list = await res.json();
-    if (updates === channelUpdates) channels = list;
+    if (updates === channelUpdates) setChannels(list);
   }
 
   function sendTarget(text) {
     const [token, named] = text.trimStart().split(/\\s+/, 2);
     const cmd = token.toLowerCase();
+    const room=currentRoom();
+    const words=text.trim().split(/\\s+/);
+    if (cmd==='/open' && named && !named.startsWith('--')) {
+      const dest=[...channels,...closedRooms].find(c=>c.name===sanitizeTarget(named));
+      if (dest?.roomId) return {target:dest};
+    }
+    if (room?.members) {
+      if (['/invite','/topic','/help','/theme'].includes(cmd) || (cmd==='/kill' && named!=='--nick') || (cmd==='/open' && named!=='--nick')) return {target:room};
+      const nick = ['/open','/kill'].includes(cmd) && named==='--nick' ? words[2]?.toLowerCase() : ['/new','/part','/session','/stop','/abort','/slap'].includes(cmd) ? (named || room.name).toLowerCase() : token.startsWith('/') ? room.name : addressPrompt(text,room.name).nick;
+      const member=room.members.find(m=>m.nick===nick);
+      return member ? {target:memberTarget(room,member)} : {error:'Unknown member: '+(nick || '(missing)')+'.'};
+    }
     if (cmd === slapCommand) return resolveSlap(text, channels);
     const name = named && ['/open', '/kill'].includes(cmd) ? sanitizeTarget(named) : currentChannel;
     return { target: channels.find(c => c.name === name) || { name } };
@@ -3748,10 +4540,19 @@ function renderHtml() {
     const slap = cmd === slapCommand;
     const { target, error } = sendTarget(text);
     if (error) return { ok: false, error };
+    const connection=connectionEpoch;
+    const shared=!!(target.roomId || draftFor?.roomId);
+    const lifecycle=['/invite','/part','/kill','/open','/topic'].includes(cmd);
+    if (!shared && cmd==='/invite' && (draftFor?.view!==target.controlView || draftFor?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
+    if (shared && (!controlsConnected || reconciling || loadingHistory || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
+    if (shared && (!draftFor || draftFor.roomId!==target.roomId || draftFor.memberId!==target.memberId || draftFor.targetToken!==target.targetToken || (lifecycle && draftFor.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
+    const roomClose=shared && cmd==='/kill' && text.trim().split(/\\s+/)[1]!=='--nick';
+    if (shared && cmd==='/new' && !confirm('Start a fresh conversation for '+target.nick+' in #'+target.name+'?')) return;
+    if (roomClose && !confirm('Close #'+target.name+'? Its offline roster and history will be kept.')) return;
     const staleDraft = draftFor && (draftFor.name === target.name
       ? (draftFor.generation ?? null) !== (target.generation ?? null)
       : target.generation != null);
-    if (slap) {
+    if (slap && !shared) {
       if (draftFor?.text !== text || draftFor.name !== target.name || staleDraft || draftFor.view !== target.controlView)
         return { ok: false, error: 'Slap target changed. Check the session and edit the command before retrying.' };
     } else if (request && staleDraft) {
@@ -3763,27 +4564,37 @@ function renderHtml() {
     const focusAfterNavigation = request && (cmd === '/open' || cmd === '/kill') && fromComposer && composerFocusIfUnchanged();
     const needsLiveView = cmd === '/new' || (token.startsWith('/') && !boardNames.includes(cmd));
     const targetView = target.controlView ?? null;
-    const view = slap ? draftFor.view ?? null : needsLiveView ? controlView : targetView;
+    const view = shared ? targetView : slap ? draftFor.view ?? null : needsLiveView ? controlView : targetView;
     const generation = slap ? draftFor.generation ?? null : target.generation;
     const ownsDraft = value => request && request === pendingDraft && request.revision === draftRevision && !composing && composer.value === value;
     const clearDraft = () => {
       composer.value = '';
       draftFor = undefined;
-      updateComposer();
+      updateComposer();renderRecipient();
     };
-    const clearedAlias = request?.alias && ownsDraft(text);
+    if (shared && !token.startsWith('/') && (!target.online || target.busy || target.waiting)) return {ok:false,error:target.waiting?'needs-reply':target.online?'busy':'offline'};
+    const clearedAlias = !shared && request?.alias && ownsDraft(text);
     const submittedDraft = draftFor;
+    if (shared) {
+      if (submittedDraft.sending) return;
+      if (submittedDraft.retryNotice && !confirm(submittedDraft.retryNotice+' Send this draft again?')) return;
+      submittedDraft.sending=true;
+      renderRecipient();
+    }
     if (clearedAlias) clearDraft();
     if (text.trim() === '/compact') showControlResult(compactProgress);
     let data;
     try {
       const res = await fetch("/api/send", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ channel: currentChannel, view, generation, text, author: localNick })
+        headers: { "Content-Type": "application/json", ...((shared || cmd==='/invite') ? {'X-Troutline-Room-Request':'1'}:{}) },
+        body: JSON.stringify({ channel: currentChannel, view, generation:cmd==='/invite' ? generation ?? null : generation, ...targetFence(target), ...(shared && lifecycle ? {revision:target.revision}:{}), ...(roomClose?{confirm:true}:{}), text, author: localNick })
       });
       data = await res.json();
-      if (clearedAlias && typeof data?.ok !== 'boolean') throw new Error('Invalid command acknowledgement');
+      if ((shared || clearedAlias) && typeof data?.ok !== 'boolean') throw new Error('Invalid command acknowledgement');
+    } catch (err) {
+      if (!shared) throw err;
+      data={ok:false,error:'unknown'};
     } finally {
       // The event stream can disconnect without changing the POST target.
       // A lost reply can still have run the command. Restore the text, but never resend it.
@@ -3797,6 +4608,26 @@ function renderHtml() {
         }
       }
     }
+    // The durable roster event can replace the old primary panel before the invite receipt.
+    if (data.inviteCommitted && submittedDraft) {
+      submittedDraft.inviteNotice=data.error;
+      if (draftFor===submittedDraft) renderRecipient();
+    }
+    if (shared) {
+      const current=connection===connectionEpoch && nav===navigation && controlsConnected && !reconciling && ownsDraft(text);
+      submittedDraft.sending=false;
+      if (data.error==='unknown') submittedDraft.retryNotice=controlErrors.unknown;
+      else if (data.ok && !current) submittedDraft.retryNotice='Board acknowledged this send. Check the session before sending again.';
+      if (draftFor===submittedDraft) {
+        renderRecipient();
+        if (submittedDraft.retryNotice && !currentRoom()?.members) showControlResult(submittedDraft.retryNotice,true);
+      }
+      if (!current) return;
+    }
+    if (shared && target.memberId && !['/new','/kill','/part','/open'].includes(cmd)) {
+      const now=sendTarget(text).target;
+      if (now?.memberId!==target.memberId || now?.targetToken!==target.targetToken) return;
+    }
     if (request?.restoredAliasDraft) return data;
     // Other sends still clear on acknowledgement even after their own channels event (e.g. /kill).
     if (!clearedAlias && data.ok && ownsDraft(text)) clearDraft();
@@ -3804,7 +4635,7 @@ function renderHtml() {
     if (data.setTheme) {
       applyTheme(data.setTheme);
     }
-    if (data.switchTo || data.generation) {
+    if (data.switchTo || (!shared && data.generation)) {
       await loadChannels();
       if (nav !== navigation || epoch !== controlEpoch || (data.generation && data.generation !== channels.find(c => c.name === currentChannel)?.generation)) return;
       const focus = data.switchTo && focusAfterNavigation && focusAfterNavigation();
@@ -3830,6 +4661,11 @@ function renderHtml() {
     const trimmed = text.trimStart();
     const token = trimmed.split(/\\s/, 1)[0];
     if (!token) return;
+    if (token.toLowerCase()==='/scan') {
+      const pinned=logPinned();
+      appendMsgDom({channel:currentChannel,kind:'system',text:trimmed.trimEnd()===token ? scanRoster(currentRoom()):'Usage: /scan (current channel only).'});
+      composer.value='';updateDraft();if (pinned) log.scrollTop=log.scrollHeight;return;
+    }
     if (text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
       showControlResult(multilineCommandNotice, true);
       return;
@@ -3869,6 +4705,7 @@ function renderHtml() {
         }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.', true);
       } else {
         if (slap) showSlap(data.slapTarget);
+        else if (data.toggleSession && data.memberId) choosePanel(data.memberId);
         else if (data.toggleSession) toggleSession();
         else if (data.generation) showControlResult('Started a fresh conversation.');
         else if (alias) showSessionActionResult(alias.action, data);
@@ -3890,7 +4727,7 @@ function renderHtml() {
       loadingHistory.push(msg);
       return;
     }
-    if ((msg.generation ?? null) !== (logGeneration ?? null)) return;
+    if (logRoomId ? msg.roomId!==logRoomId || msg.roomSequence<=tailSequence : (msg.generation ?? null) !== (logGeneration ?? null)) return;
     const pinned = logPinned();
     const appended = appendMsgDom(msg);
     if (!pinned) return;
@@ -3901,16 +4738,19 @@ function renderHtml() {
       log.scrollTop = log.scrollHeight;
     }
   });
+  es.addEventListener('health-error',e=>{ const notice=JSON.parse(e.data); if (notice.channel===currentChannel) showControlResult(notice.text,true); });
   es.addEventListener("error", () => {
-    controlsConnected = false;
+    connectionEpoch++;disconnected=true;controlsConnected = false;
     renderTabs();
   });
   es.addEventListener("channels", (e) => {
-    controlsConnected = true;
+    const catchUp=disconnected;
+    if (catchUp) {disconnected=false;reconciling=true;}
     channelUpdates++;
-    channels = JSON.parse(e.data);
+    setChannels(JSON.parse(e.data));
+    controlsConnected = !reconciling || !currentRoom()?.members;
     if (logChannel && !channels.some(c => c.name === currentChannel)) void switchChannel('lobby');
-    else if (logChannel && channels.find(c => c.name === currentChannel)?.generation !== logGeneration) void switchChannel(currentChannel);
+    else if (catchUp || (logChannel && (currentRoom()?.generation !== logGeneration || currentRoom()?.roomId !== logRoomId))) void switchChannel(currentChannel,false,catchUp);
     else renderTabs();
   });
   es.addEventListener("status", (e) => {
@@ -3967,13 +4807,24 @@ async function handleRequest(req, res) {
       '/api/detach',
       '/api/bridge',
     ].includes(url.pathname);
-  if (!tracked) return routeRequest(req, res, url, base, local);
-  activityRevision++;
-  activeRequests++;
+  if (req.method !== 'POST') return routeRequest(req, res, url, base, local);
+  if (tracked) {
+    activityRevision++;
+    activeRequests++;
+  }
   try {
     await routeRequest(req, res, url, base, local);
+  } catch {
+    controlResponse(
+      res,
+      rejected(
+        storeFenced
+          ? 'Store commit uncertain. Board stopped.'
+          : 'Operation failed. Check the store and worker before retrying.',
+      ),
+    );
   } finally {
-    activeRequests--;
+    if (tracked) activeRequests--;
   }
 }
 
@@ -4022,12 +4873,15 @@ async function routeRequest(req, res, url, base, local) {
   if (url.pathname === '/api/worker-ui') {
     const stale = () => controlResponse(res, { ok: false, error: 'stale' }, 409);
     if (req.method === 'GET') {
-      const { channel, view, generation, revision } = Object.fromEntries(url.searchParams);
-      const worker = rpcWorkers.get(channel);
+      const query = Object.fromEntries(url.searchParams);
+      const { channel, view, generation, revision } = query;
+      const room = meta.channels[channel];
+      const key = room?.shared ? fencedSlot(room, query)?.name : room?.name;
+      const worker = rpcWorkers.get(key);
       if (
         !worker?.ready ||
         worker.view !== view ||
-        generation !== (generations.get(channel) ?? '') ||
+        generation !== (generations.get(key) ?? '') ||
         revision !== String(worker.ui.revision)
       )
         return stale();
@@ -4043,15 +4897,25 @@ async function routeRequest(req, res, url, base, local) {
       if (!listening || res.destroyed) return;
       if (!isRecord(body) || typeof body.token !== 'string' || !isRecord(body.answer))
         return controlResponse(res, { ok: false, error: 'invalid' }, 400);
-      const worker = rpcWorkers.get(body.channel);
+      const room = meta.channels[body.channel];
+      if (room?.shared && sharedTransport(req))
+        return controlResponse(res, rejected('invalid'), 413);
+      const key = room?.shared ? fencedSlot(room, body)?.name : room?.name;
+      const worker = rpcWorkers.get(key);
       if (
         !worker?.ready ||
         worker.view !== body.view ||
-        body.generation !== (generations.get(body.channel) ?? null)
+        body.generation !== (generations.get(key) ?? null)
       )
         return stale();
       const error = await worker.ui.answer(body.token, body.answer);
-      if (error === 'stale') return stale();
+      if (
+        error === 'stale' ||
+        !listening ||
+        worker !== rpcWorkers.get(key) ||
+        (meta.channels[body.channel]?.shared && !fencedSlot(meta.channels[body.channel], body))
+      )
+        return stale();
       return error
         ? controlResponse(res, { ok: false, error }, error === 'invalid' ? 400 : 503)
         : controlResponse(res, { ok: true });
@@ -4060,7 +4924,10 @@ async function routeRequest(req, res, url, base, local) {
 
   if (req.method === 'GET' && url.pathname === '/api/messages') {
     const ch = sanitizeChannel(url.searchParams.get('channel') || 'lobby');
-    if (meta.channels[ch]?.type === 'rpc' && generations.get(ch))
+    if (meta.channels[ch]?.shared) {
+      res.setHeader('X-Troutline-Room', meta.channels[ch].shared.roomId);
+      res.setHeader('X-Troutline-Room-Sequence', String(slots.get(ch).sequence ?? 0));
+    } else if (meta.channels[ch]?.type === 'rpc' && generations.get(ch))
       res.setHeader('X-Troutline-Generation', generations.get(ch));
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(readMessages(ch)));
@@ -4123,13 +4990,60 @@ async function routeRequest(req, res, url, base, local) {
   }
 
   if (req.method === 'POST' && url.pathname === '/api/send') {
-    const body = await readJsonBody(req);
+    // Shared composers identify the size class before the body arrives. Older
+    // clients send the room only inside JSON, so check actual bytes again at routing.
+    const limit = req.headers['x-troutline-room-request'] === '1' ? 65536 : 8 * 1024 * 1024;
+    const body = await readJsonBody(req, limit);
+    if (req.bodyBytes > limit) return controlResponse(res, rejected('invalid'), 413);
     if (!listening) return controlResponse(res, { ok: false, error: 'Board is stopping.' }, 503);
+    if (
+      !isRecord(body) ||
+      typeof body.text !== 'string' ||
+      (body.channel !== undefined && typeof body.channel !== 'string')
+    )
+      return controlResponse(res, rejected('invalid'), 400);
     const ch = sanitizeChannel(body.channel || 'lobby');
     const text = typeof body.text === 'string' ? body.text.trimStart() : '';
     const author = String(body.author || 'rob').trim() || 'rob';
     const token = text.split(/\s/, 1)[0];
-    if (token.toLowerCase() === '/open') {
+    const cmd = token.toLowerCase();
+    const channel = meta.channels[ch];
+    const parts = text.trim().split(/\s+/);
+    const memberFlag = ['/open', '/kill'].includes(cmd) && /^--nick/i.test(parts[1] || '');
+    const destination =
+      cmd === '/open' && !memberFlag && parts[1] && meta.channels[sanitizeChannel(parts[1])];
+    if (cmd === '/scan') return controlResponse(res, rejected('browser-only'));
+    if (channel?.shared || destination?.shared || cmd === '/invite') {
+      const invalid = sharedTransport(req);
+      if (invalid) return controlResponse(res, rejected('invalid'), invalid);
+      if (Buffer.byteLength(body.text) > 32768)
+        return controlResponse(res, rejected('invalid'), 413);
+      if (destination?.shared) {
+        if (parts.length !== 2 || !fencedRoom(destination, body, true))
+          return controlResponse(res, stale());
+        if (destination.shared.closed) {
+          saveRoster(destination, { closed: false });
+          for (const m of destination.shared.members) rotateToken(memberKey(destination.name, m));
+          broadcast('channels', getChannelList());
+        }
+        return controlResponse(res, { ok: true, switchTo: destination.name });
+      }
+      if (cmd === '/invite')
+        return controlResponse(res, await invite(channel, body, parts.length === 2 && parts[1]));
+      if (channel?.shared && (cmd !== '/open' || memberFlag || parts[1]?.startsWith('--'))) {
+        const result = await sharedSend(channel, token, text, body, author);
+        return controlResponse(res, { ok: true, ...result });
+      }
+      if (channel?.shared && (channel.shared.closed || !fencedRoom(channel, body, true)))
+        return controlResponse(res, stale());
+    } else if (memberFlag || cmd === '/part' || body.roomId !== undefined)
+      return controlResponse(res, rejected('Not a current shared room.'));
+    if (
+      rpcWorkers.get(ch)?.enrolling ||
+      (destination && rpcWorkers.get(destination.name)?.enrolling)
+    )
+      return controlResponse(res, rejected('pending'));
+    if (cmd === '/open') {
       const args = text.slice(token.length).trimStart();
       const [prefix, name, cwdFlag] = /^(?:(\S+)(?:\s+(--cwd)(?=\s|$))?)?\s*/.exec(args);
       if (cwdFlag) {
@@ -4178,6 +5092,7 @@ async function routeRequest(req, res, url, base, local) {
 
   if (req.method === 'POST' && url.pathname === '/api/control-result') {
     const body = await readJsonBody(req, 4096);
+    if (!listening) return controlResponse(res, rejected('stopping'), 503);
     const owner = attachments.get(body.channel);
     const pending =
       owner?.id === body.attachmentId && owner?.stream?.writable && owner.replies.get(body.id);
@@ -4216,14 +5131,15 @@ async function routeRequest(req, res, url, base, local) {
       return;
     }
     const created = !Object.hasOwn(meta.channels, ch);
-    meta.channels[ch] = {
+    saveChannel(ch, {
+      ...meta.channels[ch],
       name: ch,
       type: 'attached',
       topic: body.topic || `Attached terminal session (${body.cwd || ''})`,
       cwd: body.cwd || process.cwd(),
       status: 'idle',
       busy: false,
-    };
+    });
     const attachmentId = randomUUID();
     const owner = {
       id: attachmentId,
@@ -4240,7 +5156,6 @@ async function routeRequest(req, res, url, base, local) {
     owner.pendingTimeout = setTimeout(() => {
       if (!owner.stream) detachChannel(ch, owner, true);
     }, ATTACH_STREAM_TIMEOUT);
-    saveMeta(meta);
     broadcast('channels', getChannelList());
     if (created) appendNotice('lobby', '', `#${ch}`, ' opened by rob');
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -4252,6 +5167,7 @@ async function routeRequest(req, res, url, base, local) {
 
   if (req.method === 'POST' && ['/api/detach', '/api/bridge'].includes(url.pathname)) {
     const body = await readJsonBody(req);
+    if (!listening) return controlResponse(res, rejected('stopping'), 503);
     const ch = body.channel;
     const owner = attachments.get(ch);
     if (owner && owner.id === body.attachmentId) {
@@ -4471,7 +5387,12 @@ function canCheckReloadIdle() {
     [...rpcWorkers].every(
       ([ch, worker]) =>
         worker.ready &&
-        !meta.channels[ch].busy &&
+        (!slots.has(ch) || worker.probed) &&
+        !ownerInfo(ch).busy &&
+        !worker.reservation &&
+        !worker.enrolling &&
+        !worker.delivering &&
+        !worker.registryPending &&
         !worker.pending.length &&
         !worker.ui.waiting &&
         !worker.prompting &&

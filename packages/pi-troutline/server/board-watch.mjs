@@ -25,6 +25,7 @@ const sources = [
   'board-lock.mjs',
   'control-protocol.mjs',
   'session-selection.mjs',
+  'room-members.mjs',
   'worker-controls.mjs',
   'worker-ui.mjs',
 ];

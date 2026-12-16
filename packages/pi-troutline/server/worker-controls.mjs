@@ -72,6 +72,7 @@ export function disconnectControls(target) {
 /** @param {WorkerCommand} command */
 export async function rpc(worker, command, signal = worker.lifetime.signal) {
   const reply = await waitForReply(worker, command.type, signal, (id) => {
+    if (command.type === 'prompt') worker.unsettled.add(id);
     worker.proc.stdin.write(JSON.stringify({ ...command, id }) + '\n');
   });
   if (!command.type.startsWith('get_') && ['timeout', 'disconnected'].includes(reply.error)) {

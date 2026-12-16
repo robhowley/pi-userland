@@ -120,8 +120,9 @@ const queue = { steering: [], followUp: [] };
 const configFile = `${gate}.commands`;
 if (process.env.TEST_RPC_UI) {
   // These records are independent of incoming RPCs (timers, background extensions, run events).
-  const output = `${gate}.ui`;
   setInterval(() => {
+    const targeted = `${gate}.ui-${process.pid}`;
+    const output = fs.existsSync(targeted) ? targeted : `${gate}.ui`;
     if (!fs.existsSync(output)) return;
     const events = JSON.parse(fs.readFileSync(output, 'utf8'));
     fs.unlinkSync(output);
@@ -265,7 +266,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       reply({ disposition: 'queued' });
       continue;
     }
-    reply({ disposition: 'started' });
+    if (commandConfig.breakAfterDispatch === request.message) process.exit(31);
+    const lateAck = commandConfig.settleBeforeAck === request.message;
+    if (!lateAck) reply({ disposition: 'started' });
+    if (commandConfig.holdStart === request.message) await holdReply('start');
     send({ type: 'agent_start' });
     if (request.message === 'hold run') {
       busy = true;
@@ -282,10 +286,19 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       type: 'message_end',
       message: {
         role: 'assistant',
-        content: [{ type: 'text', text: `fixture received: ${request.message}` }],
+        content: [
+          {
+            type: 'text',
+            text: commandConfig.assistantText ?? `fixture received: ${request.message}`,
+          },
+        ],
       },
     });
     send({ type: 'agent_settled' });
+    if (lateAck) {
+      await holdReply('ack');
+      reply({ disposition: 'started' });
+    }
   } else if (request.type === 'abort') {
     if (commandConfig.holdAbort) await holdReply('abort');
     if (commandConfig.exitOnAbort) process.exit(0);

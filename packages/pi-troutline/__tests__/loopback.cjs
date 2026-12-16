@@ -45,8 +45,38 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
       return rename(from, to);
     };
   }
+  // Arm one filesystem failure after the test board is healthy. The uncertain
+  // directory fsync also releases requests whose bodies started before the fault.
+  const fault = process.env.TEST_STORE_FAULT;
+  const delayed = [];
+  let afterSync = false;
+  if (fault) {
+    let renamed;
+    const rename = fs.renameSync,
+      sync = fs.fsyncSync;
+    fs.renameSync = (from, to) => {
+      const mode = fs.existsSync(fault) && fs.readFileSync(fault, 'utf8');
+      if (!mode || !to.endsWith('/' + mode.split(':')[0])) return rename(from, to);
+      const stage = mode.split(':')[1];
+      if (stage === 'before') throw new Error('fixture before rename');
+      rename(from, to);
+      renamed = stage;
+    };
+    fs.fsyncSync = (fd) => {
+      if (!renamed || !fs.fstatSync(fd).isDirectory()) return sync(fd);
+      const stage = renamed;
+      renamed = undefined;
+      if (stage === 'uncertain') {
+        for (const release of delayed.splice(0)) queueMicrotask(release);
+        throw new Error('fixture uncertain directory sync');
+      }
+      sync(fd);
+      afterSync = stage === 'after-sync';
+    };
+  }
   const spawn = childProcess.spawn;
   childProcess.spawn = function (command, args, options) {
+    if (afterSync && args.includes('rpc')) process.exit(87);
     if (!/(^|\/)dns-sd$/.test(command)) {
       const child = spawn(command, args, options);
       if (process.env.TEST_SESSION_TRACE && args.includes('rpc')) {
@@ -98,7 +128,18 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     const createServer = http.createServer;
     http.createServer = function (...args) {
       const server = createServer.apply(this, args);
-      server.prependListener('request', (_req, res) => res.setHeader(identityHeader, token));
+      server.prependListener('request', (req, res) => {
+        res.setHeader(identityHeader, token);
+        if (!fault || !req.headers['x-test-delay']) return;
+        const on = req.on;
+        req.on = function (name, fn) {
+          if (name !== 'end') return on.call(this, name, fn);
+          return on.call(this, name, () => {
+            delayed.push(fn);
+            fs.appendFileSync(fault + '.waiting', '1');
+          });
+        };
+      });
       return server;
     };
   }

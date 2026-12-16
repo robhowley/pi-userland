@@ -10,6 +10,20 @@ function physicalDirectory(dir) {
     throw new Error('Invalid session directory');
 }
 
+function syncDirectory(dir) {
+  const fd = fs.openSync(dir, 'r');
+  try {
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function createSessionDirectory(dir) {
+  fs.mkdirSync(dir, { mode: 0o700 });
+  syncDirectory(path.dirname(dir));
+}
+
 function statIfPresent(file) {
   try {
     return fs.lstatSync(file);
@@ -40,7 +54,7 @@ export function readSelection(channelsDir, ch, createDir = false) {
   physicalDirectory(channelsDir);
   if (path.basename(ch) !== ch) throw new Error('Invalid channel name');
   const dir = path.join(channelsDir, `${ch}.sessions`);
-  if (createDir) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (createDir && !statIfPresent(dir)) createSessionDirectory(dir);
   if (statIfPresent(dir)) {
     physicalDirectory(dir);
     const record = path.join(dir, 'active.json');
@@ -93,24 +107,38 @@ export function checkSessionHeader(file, cwd, sessionId) {
   }
 }
 
-export function commitSelection(dir, file, sessionId, cwd, generation) {
+export function commitSelection(dir, file, sessionId, cwd, generation, fence) {
   if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('Missing session ID');
   selectedFile(dir, file);
   const record = path.join(dir, 'active.json');
   regularFile(record);
-  const tmp = path.join(dir, `.active-${randomUUID()}.tmp`);
+  durableJson(record, { basename: path.basename(file), cwd, generation }, fence, () =>
+    checkSessionHeader(file, cwd, sessionId),
+  );
+}
+
+export function durableJson(record, value, fence, beforeRename) {
+  const dir = path.dirname(record);
+  regularFile(record);
+  const tmp = path.join(dir, `.troutline-${randomUUID()}.tmp`);
   const fd = fs.openSync(tmp, 'wx', 0o600);
   try {
     try {
-      fs.writeFileSync(fd, JSON.stringify({ basename: path.basename(file), cwd, generation }));
+      fs.writeFileSync(fd, JSON.stringify(value, null, 2));
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
-    checkSessionHeader(file, cwd, sessionId);
-    fs.renameSync(tmp, record); // Commit point. No fallible cleanup after rename.
+    beforeRename?.();
+    fs.renameSync(tmp, record);
   } catch (err) {
     fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+  try {
+    syncDirectory(dir);
+  } catch (err) {
+    fence();
     throw err;
   }
 }
