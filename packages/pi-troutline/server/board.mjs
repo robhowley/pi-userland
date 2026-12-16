@@ -1393,7 +1393,7 @@ function canDeferPrompt(worker, shared = false) {
   if (!worker?.ready || worker.unconfirmedMutation || isWorkerSessionAction(worker.controlAction))
     return false;
   if (worker.compacting) return true;
-  // Shared Return remains idle-only outside maintenance, even with held text to drain.
+  // Outside compaction, do not add plain shared sends to a held batch during a run.
   if (shared && (worker.activity !== 'idle' || worker.reservation || worker.prompting))
     return false;
   const queue = worker.deferred;
@@ -2551,22 +2551,24 @@ async function deliverShared(channel, slot, body, payload, author, mode) {
 
 async function deliverSharedPrompt(channel, slot, body, worker, payload, author, mode, position) {
   const key = slot.name;
+  const previous = worker.reservation;
+  // Keep the start-to-event gap protected, but allow native admission in an observed run.
+  const awaitingRun = previous?.needsSettle && !previous.settled && !worker.run;
   if (
     worker.delivering ||
     worker.control ||
     worker.registryPending ||
     worker.unconfirmedMutation ||
     (!mode &&
-      (worker.reservation ||
+      ((previous && !previous.ack) ||
+        awaitingRun ||
         worker.deferred?.messages[0] !== position ||
-        slot.busy ||
-        worker.prompting)) ||
+        worker.prompting ||
+        [...worker.replies.values()].some(({ expected }) => expected === 'abort'))) ||
     (mode && !slot.busy)
   )
     return rejected('busy');
   worker.delivering = true;
-  const previous = worker.reservation;
-  let hold;
   try {
     const preflight = await rpc(worker, { type: 'get_state' });
     if (!fencedSlot(meta.channels[channel.name], body, slot.nick) || rpcWorkers.get(key) !== worker)
@@ -2587,23 +2589,25 @@ async function deliverSharedPrompt(channel, slot, body, worker, payload, author,
       const result = deferAfterPreflight(key, worker, payload, author, position, state);
       if (result) return result;
     }
-    if (state.compacting || (!mode && (state.busy || state.pending || slot.busy)))
-      return rejected('busy');
-    if (mode && state.pending >= 4) return rejected('capacity');
+    if (state.compacting) return rejected('busy');
+    if (state.pending >= 4) return rejected('capacity');
+    if (!mode && !state.busy && state.pending) return rejected('busy');
     appendMessage(key, { kind: 'chat', author, assistant: false, text: payload });
     if (position) worker.deferred.messages.shift();
-    hold = worker.reservation = { settled: false, ack: false, needsSettle: true };
+    const hold = (worker.reservation = { settled: false, ack: false, needsSettle: true });
+    // Pi chooses start or queue at admission. A maintenance race can reject this request;
+    // once written, it must never fall back to the board-held queue.
     const reply = await rpc(worker, {
       type: 'prompt',
       message: payload,
-      ...(mode ? { streamingBehavior: mode } : {}),
+      streamingBehavior: mode ?? 'steer',
     });
     if (!fencedSlot(meta.channels[channel.name], body, slot.nick) || rpcWorkers.get(key) !== worker)
       return rejected('unknown');
     const disposition = reply.data?.disposition;
     if (
       (!reply.ok && reply.error !== 'failed') ||
-      (reply.ok && !['handled', 'started', ...(mode ? ['queued'] : [])].includes(disposition))
+      (reply.ok && !['handled', 'started', 'queued'].includes(disposition))
     ) {
       worker.stopWorker('prompt acknowledgement unknown');
       return rejected('unknown');
@@ -5759,7 +5763,8 @@ function renderHtml() {
       draftFor = undefined;
       updateComposer();renderRecipient();
     };
-    if (shared && !token.startsWith('/') && (!target.online || (target.busy && !target.deferText) || target.waiting)) return {ok:false,error:target.waiting?'needs-reply':target.online?'busy':'offline'};
+    const sharedText = shared && !token.startsWith('/');
+    if (sharedText && (!target.online || target.waiting)) return {ok:false,error:target.waiting?'needs-reply':'offline'};
     const clearedAlias = !shared && request?.alias && ownsDraft(text);
     const submittedDraft = draftFor;
     if (shared) {
@@ -5814,6 +5819,7 @@ function renderHtml() {
         }
       }
       if ((shared || clearedAlias) && typeof data?.ok !== 'boolean') throw new Error('Invalid command acknowledgement');
+      if (sharedText && data.ok && !['handled','started','queued'].includes(data.disposition)) throw new Error('Invalid prompt acknowledgement');
     } catch (err) {
       if (!shared) throw err;
       data={ok:false,error:'unknown'};

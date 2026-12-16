@@ -148,6 +148,7 @@ if (process.env.TEST_RPC_UI) {
     const events = JSON.parse(fs.readFileSync(output, 'utf8'));
     fs.unlinkSync(output);
     for (const event of events) {
+      if (event.type === 'agent_start') busy = true;
       if (event.type === 'agent_settled') busy = false;
       if (event.type === 'compaction_start') compacting = true;
       if (event.type === 'compaction_end') compacting = false;

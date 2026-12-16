@@ -2509,7 +2509,7 @@ test.each(['123', '_ops'])(
     expect(
       prompts.map(({ pid, record }) => [pid, record.message, record.streamingBehavior]),
     ).toEqual(
-      cases.map(([nick, , payload]) => [starts[nick === 'review' ? 2 : 1].pid, payload, undefined]),
+      cases.map(([nick, , payload]) => [starts[nick === 'review' ? 2 : 1].pid, payload, 'steer']),
     );
     expect(log.filter((m: { senderMemberId?: string }) => m.senderMemberId)).toHaveLength(
       cases.length,
@@ -2560,8 +2560,10 @@ test('shared reservations cover start before events, settled before ack, explici
   expect(await post('hold run')).toMatchObject({ ok: true });
   const queue = (action: string, text?: string) =>
     harness.request('/api/control', { channel: 'work', ...fenced(room, 'review'), action, text });
-  for (const action of ['steer', 'followUp', 'steer', 'followUp'])
+  expect(await post('plain native steer')).toEqual({ ok: true, disposition: 'queued' });
+  for (const action of ['steer', 'followUp', 'followUp'])
     expect(await queue(action, 'manual')).toMatchObject({ ok: true, disposition: 'queued' });
+  expect(await post('overflow')).toEqual({ ok: false, error: 'capacity' });
   expect(await queue('steer', 'overflow')).toMatchObject({ ok: false, error: 'capacity' });
   expect(await queue('clearQueue')).toEqual({ ok: true, steering: 2, followUp: 2 });
   expect(await roomSend(room, '/stop review', 'review')).toMatchObject({ ok: true });
@@ -2573,6 +2575,40 @@ test('shared reservations cover start before events, settled before ack, explici
     (await worker.commands()).filter((r) => ['no duplicate', 'overflow'].includes(r.message)),
   ).toEqual([]);
 });
+
+test.each([false, true])(
+  'shared plain text lets Pi choose admission when a busy snapshot (%s) reverses',
+  async (startedBusy) => {
+    harness = await setup();
+    const worker = await startUiWorker();
+    const room = await enroll(worker, 'work');
+    const { pid } = (await worker.workerStarts())[1];
+    const member = async () => (await sharedRoom('work')).members[1]!;
+    const reads = async () =>
+      (await worker.commands()).filter((r) => r.type === 'get_state').length;
+    if (startedBusy) {
+      await emitMemberEvents(pid, { type: 'agent_start' });
+      await waitFor(async () => (await member()).busy, 'member starts a run');
+    }
+    await worker.configureCommands({ holdState: true });
+    const before = await reads();
+    const sent = roomSend(room, 'review: racing status', 'review');
+    const checking = waitFor(async () => (await reads()) > before, 'prompt state snapshot held');
+    expect(await Promise.race([sent, checking.then(() => 'checking')])).toBe('checking');
+    await emitMemberEvents(pid, { type: startedBusy ? 'agent_settled' : 'agent_start' });
+    await waitFor(async () => (await member()).busy !== startedBusy, 'member status reverses');
+    await worker.releaseReply('state-reply');
+    expect(await sent).toEqual({ ok: true, disposition: startedBusy ? 'started' : 'queued' });
+    expect((await worker.commands()).filter((r) => r.type === 'prompt')).toEqual([
+      {
+        id: expect.stringMatching(/^troutline-control-/),
+        type: 'prompt',
+        message: 'racing status',
+        streamingBehavior: 'steer',
+      },
+    ]);
+  },
+);
 
 test.each(['before', 'uncertain', 'after-sync'])(
   'shared metadata %s fault never starts the invitee; restart reads only durable membership',
@@ -7686,12 +7722,112 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   expect(fallback).toContain(inlineOnlySource);
 });
 
-test.each(['reconnected receipt', 'lost receipt', 'newer sibling draft'])(
+test.each([
+  { nick: 'review', panel: 'work', key: 'Enter' },
+  { nick: 'work', panel: 'review', key: 'Send' },
+])('shared $key sends to busy $nick with the $panel panel open', async ({ nick, panel, key }) => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
+    harness.startBoard({ ...env, TEST_SESSION_TRACE: '2' }),
+  );
+  const room = await enroll(worker, 'work');
+  const { pid } = (await worker.workerStarts())[nick === 'work' ? 0 : 1];
+  const receipts: unknown[] = [];
+  let release!: () => void;
+  const receiptGate = new Promise<void>((resolve) => (release = resolve));
+  const browser = await loadBrowser(async (route, init) => {
+    const response = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (route === '/api/send') {
+      receipts.push(await response.clone().json());
+      if (receipts.length === 2) await receiptGate;
+    }
+    return response;
+  }, 'work');
+  const { node, run, event } = browser;
+  event('channels', await harness.request('/api/channels'));
+  run('choosePanel(id)', { id: room.members.find((m) => m.nick === panel)!.id });
+  expect(node('sessionPanel').hidden).toBe(false);
+  expect(run('panelTarget().nick')).toBe(panel);
+  const type = (text: string) => {
+    node('input').value = nick === 'work' ? text : `${nick}: ${text}`;
+    run('updateDraft()');
+    return node('input').value;
+  };
+  const submit = () =>
+    run('composerKey(key)', { key: draftKey('Enter', { code: key === 'Send' ? '' : 'Enter' }) });
+  type('hold run');
+  await submit();
+  expect(receipts).toEqual([{ ok: true, disposition: 'started' }]);
+  expect(node('input').value).toBe('');
+  await waitFor(
+    async () =>
+      (await sharedRoom('work')).members.find((m) => m.nick === nick)?.status === 'thinking...',
+    'exact member running',
+  );
+  event('channels', await harness.request('/api/channels'));
+  const text = type('while working');
+  await run('composerKey(key)', { key: Object.assign(draftKey('Enter'), { altKey: true }) });
+  expect(receipts).toHaveLength(1);
+  expect(node('input').value).toBe(text);
+  const sent = submit();
+  try {
+    await Promise.race([sent, waitFor(() => receipts.length === 2, 'Pi native receipt')]);
+    expect(receipts[1], node('controlResult').textContent).toEqual({
+      ok: true,
+      disposition: 'queued',
+    });
+    expect(node('input').value).toBe(text);
+    // A form submit while the same draft is pending does not send again.
+    await run('handleSubmit({preventDefault(){}})');
+  } finally {
+    release();
+    await sent;
+  }
+  expect(node('input').value).toBe('');
+  expect(run('panelTarget().nick')).toBe(panel);
+  expect((await state('work'))?.queuedPromptIds).toBeUndefined();
+  const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .filter(({ record }) => record.type === 'prompt');
+  expect(wire).toEqual(
+    ['hold run', 'while working'].map((message) =>
+      expect.objectContaining({
+        pid,
+        record: {
+          id: expect.stringMatching(/^troutline-control-/),
+          type: 'prompt',
+          message,
+          streamingBehavior: 'steer',
+        },
+      }),
+    ),
+  );
+  expect(await control('work', 'clearQueue', fenced(room, nick))).toEqual({
+    ok: true,
+    steering: 1,
+    followUp: 0,
+  });
+});
+
+test.each(['reconnected receipt', 'lost receipt', 'invalid receipt', 'newer sibling draft'])(
   'shared browser retry guard: %s',
   async (scenario) => {
     harness = await setup();
     const worker = await startControlWorker('1.9.0');
-    await enroll(worker, 'patch');
+    const room = await enroll(worker, 'patch');
+    expect(await roomSend(room, 'review: hold run', 'review')).toEqual({
+      ok: true,
+      disposition: 'started',
+    });
+    await waitFor(
+      async () => (await sharedRoom('patch')).members[1]?.status === 'thinking...',
+      'guest running before the native queue receipt',
+    );
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -7707,6 +7843,7 @@ test.each(['reconnected receipt', 'lost receipt', 'newer sibling draft'])(
         delivered = true;
         await gate;
         if (scenario === 'lost receipt') throw new Error('lost HTTP acknowledgement');
+        if (scenario === 'invalid receipt') return Response.json({ ok: true });
       }
       return response;
     }, 'patch');
@@ -7723,7 +7860,7 @@ test.each(['reconnected receipt', 'lost receipt', 'newer sibling draft'])(
     type(text);
     const sent = submit();
     await waitFor(() => delivered, 'first Pi receipt held');
-    if (scenario !== 'lost receipt') {
+    if (scenario === 'reconnected receipt' || scenario === 'newer sibling draft') {
       event('error');
       event('channels', await harness.request('/api/channels'));
       await waitFor(
@@ -7740,16 +7877,16 @@ test.each(['reconnected receipt', 'lost receipt', 'newer sibling draft'])(
       expect(posts).toBe(1);
       expect(confirm).toHaveBeenCalledOnce();
       expect(node('recipient').textContent).toMatch(
-        scenario === 'lost receipt' ? /unknown|unconfirmed/i : /acknowledged/i,
+        scenario === 'reconnected receipt' ? /acknowledged/i : /unknown|unconfirmed/i,
       );
       expect(node('input').value).toBe(text);
       if (scenario === 'lost receipt') {
-        await worker.configureCommands({ stateBusy: true });
+        await worker.configureCommands({ pending: 4 });
         confirm.mockReturnValueOnce(true);
         await submit();
         expect(posts).toBe(2);
         expect(node('controlResult').textContent).toBe(
-          'Wait for the session and any queued work to finish.',
+          'No capacity available. Wait for a member or queue slot.',
         );
         await worker.configureCommands({});
         await submit();
@@ -7765,7 +7902,7 @@ test.each(['reconnected receipt', 'lost receipt', 'newer sibling draft'])(
     expect(node('input').value).toBe('');
     expect(
       (await worker.commands()).filter((r) => r.type === 'prompt').map((r) => r.message),
-    ).toEqual(['only once', 'untagged sibling']);
+    ).toEqual(['hold run', 'only once', 'untagged sibling']);
   },
 );
 
@@ -7820,7 +7957,7 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
     if (route === '/api/channels') return Response.json([lobby, room]);
     if (route === '/api/send') {
       posts.push(JSON.parse(String(init?.body)));
-      return Response.json({ ok: true });
+      return Response.json({ ok: true, disposition: 'started' });
     }
     if (route.startsWith('/api/messages?channel=_ops'))
       return delayTail
@@ -7872,7 +8009,7 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   expect(posts).toEqual([]);
   expect(input.value).toBe('Review: retained');
   type('Review: edited');
-  for (const unavailable of [{ online: false }, { busy: true }, { waiting: true }]) {
+  for (const unavailable of [{ online: false }, { waiting: true }]) {
     event('channels', [
       lobby,
       {
@@ -11283,6 +11420,71 @@ test.each([false, true])('session commands wait for held Return (shared: %s)', a
       type: 'switch_session',
       sessionPath: path.join(saved, 'prior.jsonl'),
     }),
+  ]);
+});
+
+test('shared native admission racing compaction is rejected once, without joining the held FIFO', async () => {
+  harness = await setup();
+  const worker = await startUiWorker();
+  const room = await enroll(worker, 'work');
+  const { pid } = (await worker.workerStarts())[1];
+  const post = (text: string) => roomSend(room, 'review: ' + text, 'review');
+  const newSession = () => roomSend(room, '/new review', 'review');
+  const status = async () => (await sharedRoom('work')).members[1]?.status;
+  const prompts = async () => (await worker.commands()).filter((r) => r.type === 'prompt');
+  expect(await post('hold run')).toEqual({ ok: true, disposition: 'started' });
+  await waitFor(async () => (await status()) === 'thinking...', 'member running');
+  const browser = await queueBrowser();
+  browser.event('channels', await harness.request('/api/channels'));
+  const input = browser.node('input');
+  input.value = 'review: racing prompt';
+  browser.run('updateDraft()');
+  await worker.configureCommands({ holdPrompt: true });
+  const sent = browser.run('composerKey(key)', { key: draftKey('Enter') });
+  await waitFor(async () => (await prompts()).length === 2, 'native prompt dispatched');
+  expect(await post('competing native prompt')).toEqual({ ok: false, error: 'busy' });
+  expect(await newSession()).toEqual({ ok: false, error: 'pending' });
+  await emitMemberEvents(pid, { type: 'compaction_start', reason: 'threshold' });
+  await waitFor(async () => (await status()) === 'compacting', 'auto-compaction begins');
+  for (const text of ['held first', 'held second'])
+    expect(await post(text)).toEqual({ ok: true, disposition: 'queued' });
+  expect((await state('work'))?.queuedPromptIds).toEqual([
+    ...(await humanPromptIds('held first')),
+    ...(await humanPromptIds('held second')),
+  ]);
+
+  await worker.configureCommands({ holdStartedAck: 'held first' });
+  await worker.releaseReply('prompt');
+  await sent;
+  expect(input.value).toBe('review: racing prompt');
+  expect(browser.node('controlResult').textContent).toBe('Pi rejected the prompt.');
+  expect((await prompts()).map(({ message }) => message)).toEqual(['hold run', 'racing prompt']);
+  await emitMemberEvents(
+    pid,
+    { type: 'compaction_end', reason: 'threshold', aborted: false, willRetry: false },
+    { type: 'agent_settled' },
+  );
+  await waitFor(
+    async () => (await chatEchoes('work', 'fixture received: held first', 'review')).length,
+    'first held prompt started and settled without an acknowledgement',
+  );
+  expect((await state('work'))?.queuedPromptIds).toHaveLength(2);
+  expect(await newSession()).toEqual({ ok: false, error: 'pending' });
+  expect((await prompts()).map(({ message }) => message)).toEqual([
+    'hold run',
+    'racing prompt',
+    'held first',
+  ]);
+  await worker.releaseReply('ack');
+  await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'held FIFO acknowledged');
+  expect(input.value).toBe('review: racing prompt');
+  expect(
+    (await prompts()).map(({ message, streamingBehavior }) => [message, streamingBehavior]),
+  ).toEqual([
+    ['hold run', 'steer'],
+    ['racing prompt', 'steer'],
+    ['held first', undefined],
+    ['held second', undefined],
   ]);
 });
 
