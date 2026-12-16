@@ -145,6 +145,39 @@
     }
   }
 
+  function appendSimpleList(parent, block) {
+    if (block.ordered) return parent.append(block.raw);
+    const rawItems = block.items.map((item) => item.raw).join('');
+    // Marked can attach the following newline to the list but not its last item.
+    const trailing = block.raw.slice(rawItems.length);
+    if (!block.raw.startsWith(rawItems) || !/^\n*$/.test(trailing)) return parent.append(block.raw);
+
+    // Marked strips list indentation. Only render when each item's inline
+    // tokens account for exactly one source line after its original marker.
+    const items = [];
+    for (const item of block.items) {
+      const line = /^( {0,3}[-+*][ \t]+)([^\n]+)(\n*)$/.exec(item.raw);
+      const [content] = item.tokens;
+      if (
+        !line ||
+        item.task ||
+        item.tokens.length !== 1 ||
+        (content.type !== 'text' && content.type !== 'paragraph') ||
+        !content.tokens ||
+        content.tokens.map((token) => token.raw).join('') !== line[2] ||
+        hasInlineHtml(content.tokens)
+      )
+        return parent.append(block.raw);
+      items.push({ prefix: line[1], tokens: content.tokens, ending: line[3] });
+    }
+    for (const { prefix, tokens, ending } of items) {
+      parent.append(prefix);
+      appendInline(parent, tokens);
+      parent.append(ending);
+    }
+    parent.append(trailing);
+  }
+
   function appendTable(parent, block) {
     const scroller = document.createElement('div');
     scroller.className = 'chat-table';
@@ -193,6 +226,7 @@
       const fragment = document.createDocumentFragment();
       for (const block of blocks) {
         if (block.type === 'table') appendTable(fragment, block);
+        else if (block.type === 'list') appendSimpleList(fragment, block);
         else if (
           block.type === 'paragraph' &&
           !hasInlineHtml(block.tokens) &&

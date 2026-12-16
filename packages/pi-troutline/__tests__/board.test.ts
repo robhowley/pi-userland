@@ -19,6 +19,7 @@ import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { boardScript, setup, waitFor } from './harness.mjs';
 import {
   brokenTables,
+  commitUrl,
   destination,
   inlineOnlySource,
   literalCode,
@@ -6658,8 +6659,8 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   await post(source);
   await post(underscoreSource);
   await post(inlineOnlySource);
-  const human = '**Human** `human code`';
-  const notice = '**Notice** `notice code`';
+  const human = '- **Human** `human code`';
+  const notice = '- **Notice** `notice code`';
   await post(human, false);
   await post(notice, true, 'system');
   const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', `${channel}.jsonl`);
@@ -6705,13 +6706,30 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   const labels = (tag: string) => descendants(body, tag).map((el) => el.textContent);
   const literalRows = log.children.map((row) => row.innerHTML).join('\n');
   for (const text of [human, notice, legacy.text, oversized]) expect(literalRows).toContain(text);
+  expect(body.textContent).toContain(
+    [
+      '- Pushed bca49e8d (github.com, new tab) URL to origin/feat/pi-troutline.',
+      '',
+      'Saved this artifact:',
+      '',
+      '- /absolute/path.md',
+      '-  Flat and one line.  ',
+      '',
+      '- [Across',
+      '- items](https://example.org/)',
+      '- [Local path](file:///absolute/path.md)',
+      ' +  plus',
+      '* star',
+    ].join('\n'),
+  );
   expect(labels('strong')).toEqual([
     'Result',
     'Guide',
+    'Flat',
     'emphasis',
     'Still works after literal blocks',
   ]);
-  expect(labels('em')).toEqual(['detail', 'cell code']);
+  expect(labels('em')).toEqual(['detail', 'one line', 'cell code']);
   expect(labels('table')).toHaveLength(1);
   expect(labels('th')).toEqual(['Name', 'Notes', 'A', 'B', 'C', 'D', 'E', 'F']);
   expect(descendants(body, 'th').every((header) => Reflect.get(header, 'scope') === 'col')).toBe(
@@ -6725,18 +6743,30 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   });
   expect(descendants(body, 'code').map((el) => el.childNodes)).toEqual([
     [literalCode],
+    ['bca49e8d'],
+    ['origin/feat/pi-troutline'],
+    ['/absolute/path.md'],
+    ['plus'],
+    ['star'],
     ['cell code'],
   ]);
-  expect(labels('a')).toEqual(['Guide (example.org:8443, new tab)']);
+  expect(labels('a')).toEqual([
+    'Guide (example.org:8443, new tab)',
+    'bca49e8d (github.com, new tab)',
+  ]);
   expect(descendants(body, 'a')[0]).toMatchObject({
     href: destination,
     target: '_blank',
     rel: 'noopener noreferrer',
     referrerPolicy: 'no-referrer',
   });
+  const commitLink = descendants(body, 'a')[1]!;
+  expect(commitLink).toMatchObject({ href: commitUrl });
+  expect(descendants(commitLink, 'code').map((el) => el.textContent)).toEqual(['bca49e8d']);
   expect(descendants(body, 'textarea')[0]).toMatchObject({ value: destination, readOnly: true });
-  expect(labels('summary')).toEqual(['URL']);
-  for (const tag of ['img', 'pre', 'h1', 'ul', 'blockquote', 'del'])
+  expect(descendants(body, 'textarea')[1]).toMatchObject({ value: commitUrl, readOnly: true });
+  expect(labels('summary')).toEqual(['URL', 'URL']);
+  for (const tag of ['img', 'pre', 'h1', 'ul', 'ol', 'li', 'blockquote', 'del'])
     expect(labels(tag)).toEqual([]);
   for (const plain of [...brokenTables, ...unsupported, ...rejectedCitations])
     expect(body.textContent).toContain(plain);

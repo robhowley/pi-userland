@@ -13,9 +13,31 @@ export const brokenTables = [
   '| **Head** | B |\n| --x | --- |\n| *Bad delimiter* | B |',
   '| **Head** | B |\n| --- | --- |\n| `code | [not a link](https://example.org/)` |',
 ];
+export const commitUrl =
+  'https://github.com/robhowley/pi-userland/commit/bca49e8d28793bc68b3cf79d755968bd4a9da401';
+const bulletList = [
+  `- Pushed [\`bca49e8d\`](${commitUrl}) to \`origin/feat/pi-troutline\`.`,
+  '',
+  'Saved this artifact:',
+  '',
+  '- `/absolute/path.md`',
+  '-  **Flat** and *one line*.  ',
+  '',
+  '- [Across',
+  '- items](https://example.org/)',
+  '- [Local path](file:///absolute/path.md)',
+  ' +  `plus`',
+  '* `star`',
+].join('\n');
 export const unsupported = [
   '# **Heading**',
-  '- **List** ' + citation,
+  '- **Parent**\n  - `nested`',
+  '+ **Tasks**\n+ [x] `checked`',
+  '* [Continued\n  label](https://example.org/) with **emphasis**',
+  '- **Fenced**\n  ```md\n  `fenced`\n  ```',
+  '+     `indented`',
+  '* **HTML** <img src="https://example.org/image">',
+  '1. **Ordered** ' + citation,
   '> **Quote** ' + citation,
   '```md\n**Fence** ' + citation + '\n```',
   '    **Indented code** ' + citation,
@@ -62,6 +84,7 @@ export const literalCode =
 export const source = [
   `**Result** and *detail*: ${citation}`,
   '`' + literalCode + '`',
+  bulletList,
   table + '\nProse with **emphasis**, not another table row.',
   ...brokenTables,
   ...unsupported,
