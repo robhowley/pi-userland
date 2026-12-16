@@ -17,6 +17,14 @@ import { acceptWorkerReply, waitForReply } from '../server/worker-controls.mjs';
 import { createWorkerUi } from '../server/worker-ui.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { boardScript, setup, waitFor } from './harness.mjs';
+import {
+  brokenTables,
+  destination,
+  rejectedCitations,
+  source,
+  underscoreSource,
+  unsupported,
+} from './markdown-fixture.mjs';
 
 let harness: Awaited<ReturnType<typeof setup>>;
 
@@ -6132,11 +6140,15 @@ async function loadBrowser(
   initialChannel: string | null = null,
   initialTheme: string | null = null,
   initialStorage: Record<string, string> = {},
+  loadMarkdown = false,
 ) {
   const html = await (await harness.fetchBoard(`${harness.url}/`)).text();
   const script = html.match(/<script>([\s\S]*?)<\/script>/)![1]!;
   const focus: { current?: Element } = {};
   class Element extends EventTarget {
+    constructor(readonly tagName = '') {
+      super();
+    }
     id = '';
     className = '';
     value = '';
@@ -6156,6 +6168,9 @@ async function loadBrowser(
     get children() {
       return this.childNodes.filter((node): node is Element => typeof node !== 'string');
     }
+    get childElementCount() {
+      return this.children.length;
+    }
     get firstElementChild(): Element | null {
       return this.children[0] ?? null;
     }
@@ -6172,7 +6187,12 @@ async function loadBrowser(
     onclick?: () => void | Promise<void>;
     setAttribute = this.attributes.set.bind(this.attributes);
     removeAttribute = this.attributes.delete.bind(this.attributes);
-    append = (...nodes: (Element | string)[]) => this.childNodes.push(...nodes);
+    append = (...nodes: (Element | string)[]) =>
+      this.childNodes.push(
+        ...nodes.flatMap((node) =>
+          node instanceof Element && node.tagName === '#fragment' ? node.childNodes : [node],
+        ),
+      );
     appendChild = (child: Element) => this.append(child);
     prepend = (...nodes: (Element | string)[]) => this.childNodes.unshift(...nodes);
     getBoundingClientRect = () => ({ width: 0 });
@@ -6206,7 +6226,8 @@ async function loadBrowser(
   const document = Object.assign(new EventTarget(), {
     body: node('body'),
     getElementById: node,
-    createElement: () => new Element(),
+    createElement: (name: string) => new Element(name),
+    createDocumentFragment: () => new Element('#fragment'),
     getSelection: () => null,
     hasFocus: () => true,
     querySelector: () => null,
@@ -6230,7 +6251,16 @@ async function loadBrowser(
     setInterval: () => 1,
     clearInterval: vi.fn(),
     fetch,
+    URL,
+    location: new URL(harness.url),
   };
+  if (loadMarkdown) {
+    const asset = html.match(/<script src="([^"]+)"><\/script>/)?.[1];
+    expect(asset).toBe('/chat-markdown.js');
+    const response = await harness.fetchBoard(harness.url + asset);
+    expect(response.headers.get('content-type')).toBe('text/javascript; charset=utf-8');
+    runInNewContext(await response.text(), browser);
+  }
   await runInNewContext(script, browser);
   return {
     html,
@@ -6241,6 +6271,127 @@ async function loadBrowser(
     event: (name: string, data?: unknown) => listeners.get(name)!({ data: JSON.stringify(data) }),
   };
 }
+
+test('only flagged assistant chat renders Markdown on history and live; the log keeps its source', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const channel = 'markdown';
+  const { attachmentId } = (await harness.request('/api/attach', { channel })) as {
+    attachmentId: string;
+  };
+  const post = (text: string, assistant = true, kind = 'chat') =>
+    harness.request('/api/bridge', {
+      channel,
+      attachmentId,
+      author: 'pi-markdown',
+      assistant,
+      kind,
+      message: text,
+    });
+  await post(source);
+  await post(underscoreSource);
+  await post('**Human**', false);
+  await post('**Notice**', true, 'system');
+  const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', `${channel}.jsonl`);
+  const legacy = { id: 'legacy', channel, kind: 'chat', author: 'pi-markdown', text: '**Legacy**' };
+  await fs.appendFile(file, JSON.stringify(legacy) + '\n');
+  const originalLog = await fs.readFile(file, 'utf8');
+  const oversized = '**Too long** ' + 'x'.repeat(8192);
+  await post(oversized);
+
+  const fetch = (route: string) => harness.fetchBoard(harness.url + route);
+  const page = await fetch('/');
+  expect(page.headers.get('x-dns-prefetch-control')).toBe('off');
+  await page.body?.cancel();
+  const { node, event } = await loadBrowser(fetch, channel, null, {}, true);
+  const log = node('log');
+  const formattedBodies = log.children.flatMap((row) =>
+    row.children.filter((child) => child.className === 'chat-body formatted'),
+  );
+  const body = formattedBodies[0]!;
+  const underscores = formattedBodies[1];
+  expect(underscores?.children.map((child) => [child.tagName, child.textContent])).toEqual([
+    ['strong', 'Underline style bold'],
+    ['em', 'underline style italic'],
+  ]);
+  expect(underscores?.textContent).toContain('keep foo_bar_baz and a__b__c.');
+  type Node = typeof body;
+  const descendants = (parent: Node, tag: string): Node[] =>
+    parent.children.flatMap((child) => [
+      ...(child.tagName === tag ? [child] : []),
+      ...descendants(child, tag),
+    ]);
+  const labels = (tag: string) => descendants(body, tag).map((el) => el.textContent);
+  const literalRows = log.children.map((row) => row.innerHTML).join('\n');
+  for (const text of ['**Human**', '**Notice**', '**Legacy**', oversized])
+    expect(literalRows).toContain(text);
+  expect(labels('strong')).toEqual([
+    'Result',
+    'Guide',
+    'emphasis',
+    'Still works after literal blocks',
+  ]);
+  expect(labels('em')).toEqual(['detail']);
+  expect(labels('table')).toHaveLength(1);
+  expect(labels('th')).toEqual(['Name', 'Notes', 'A', 'B', 'C', 'D', 'E', 'F']);
+  expect(descendants(body, 'th').every((header) => Reflect.get(header, 'scope') === 'col')).toBe(
+    true,
+  );
+  expect(labels('td')).toHaveLength(8);
+  expect(labels('td')[0]).toBe('one|two');
+  expect(labels('a')).toEqual(['Guide (example.org:8443, new tab)']);
+  expect(descendants(body, 'a')[0]).toMatchObject({
+    href: destination,
+    target: '_blank',
+    rel: 'noopener noreferrer',
+    referrerPolicy: 'no-referrer',
+  });
+  expect(descendants(body, 'textarea')[0]).toMatchObject({ value: destination, readOnly: true });
+  expect(labels('summary')).toEqual(['URL']);
+  for (const tag of ['img', 'code', 'pre', 'h1', 'ul', 'blockquote', 'del'])
+    expect(labels(tag)).toEqual([]);
+  for (const plain of [...brokenTables, ...unsupported, ...rejectedCitations])
+    expect(body.textContent).toContain(plain);
+
+  const res = await harness.fetchBoard(harness.url + '/api/events', {
+    signal: AbortSignal.timeout(4000),
+  });
+  const reader = res.body!.getReader();
+  try {
+    await post(source);
+    const decoder = new TextDecoder();
+    let feed = '';
+    let match;
+    do {
+      const chunk = await reader.read();
+      expect(chunk.done).toBe(false);
+      feed += decoder.decode(chunk.value, { stream: true });
+      match = feed.match(/event: message\ndata: (.+)\n\n/);
+    } while (!match);
+    const live = JSON.parse(match[1]!);
+    expect(live.text).toBe(source);
+    event('message', live);
+    const snapshot = (element: Node | undefined) =>
+      JSON.stringify(element, (_key, value) => (value instanceof Map ? [...value] : value));
+    expect(snapshot(log.children.at(-1)?.children[0])).toBe(snapshot(body));
+    const saved = (await messages(channel)) as { text: string; assistant?: boolean }[];
+    expect(
+      saved.filter((row) => row.assistant && row.text !== oversized).map((row) => row.text),
+    ).toEqual([source, underscoreSource, source]);
+    const persisted = await fs.readFile(file, 'utf8');
+    expect(persisted.startsWith(originalLog)).toBe(true);
+    expect(JSON.parse(persisted.trimEnd().split('\n').at(-1)!).text).toBe(source);
+  } finally {
+    await reader.cancel();
+  }
+
+  const withoutAsset = await loadBrowser(fetch, channel);
+  const fallback = withoutAsset
+    .node('log')
+    .children.map((row) => row.innerHTML)
+    .join('\n');
+  expect(fallback).toContain('**Result** and *detail*');
+});
 
 test.each(['reconnected receipt', 'lost receipt', 'newer sibling draft'])(
   'shared browser retry guard: %s',

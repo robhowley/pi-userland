@@ -116,6 +116,10 @@ Press **Enter** or **Return** to send. On a physical keyboard, **Shift+Enter** a
 
 If the first non-whitespace character is `/` or `!`, the browser requires a single line, including no line breaks before or after the command. Open a worker with `/open <channel>` first, then send a multiline prompt. In ordinary prompts that start with plain text, later lines starting with `/` or `!` are part of the same prompt.
 
+## Browser transcript
+
+Completed assistant chat shows bold, italics, and complete pipe tables. Focus a table and use the arrow keys to scroll wide columns, or swipe inside the table. Explicit labeled HTTPS citations show the destination host and open in a new tab. Open **URL** next to a citation to inspect and select its full address without navigating. Other rows and unsupported formatting stay literal. The saved transcript still contains the original text.
+
 ## Browser slash commands
 
 Type `/` at the start of the composer. Search ignores case and ranks exact matches, prefixes, then matches with letters in order. Use the arrow keys and Tab or Enter to insert a suggestion without sending. Clicking or tapping also inserts it. Esc dismisses the list, so the next Enter submits the text as typed. Exact `/help` posts the Troutline Command Reference to the current channel on the first Enter, without starting Pi. It covers board commands, supported session aliases, and channel shortcuts. The current worker’s own commands appear separately in slash suggestions. Exact `/compact` also submits on the first Enter unless you use the arrow keys to select a different suggestion.

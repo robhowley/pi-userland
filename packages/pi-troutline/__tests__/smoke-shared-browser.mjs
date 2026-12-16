@@ -51,6 +51,7 @@ export async function relay(h) {
         method === 'GET'
           ? [
               '/',
+              '/chat-markdown.js',
               '/favicon.png',
               '/favicon.ico',
               '/api/messages',

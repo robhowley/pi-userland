@@ -2391,6 +2391,7 @@ const COMMAND_REFERENCE_HTML = `<section class="command-reference"><h2>${escapeH
 ).join('')}</section>`;
 
 let htmlBytes;
+let markdownBytes;
 function renderHtml() {
   return `<!doctype html>
 <html lang="en">
@@ -2845,6 +2846,51 @@ function renderHtml() {
     .msg .chat-body {
       white-space: pre-wrap;
       font-family: var(--font-body);
+    }
+    .chat-body.formatted:not(:has(.chat-table)) { display: inline; }
+    .chat-table {
+      max-inline-size: 100%;
+      overflow-x: auto;
+      margin-block: 3px;
+    }
+    .chat-table table { inline-size: max-content; border-collapse: collapse; }
+    .chat-table :is(th, td) {
+      min-inline-size: 8ch;
+      max-inline-size: 30ch;
+      padding: 2px 0.75ch;
+      border: 1px solid var(--border);
+      text-align: start;
+      vertical-align: top;
+      white-space: normal;
+      overflow-wrap: anywhere;
+      word-break: normal;
+    }
+    .chat-table th { background: var(--panel); }
+    .chat-citation { color: var(--human); overflow-wrap: anywhere; }
+    .chat-link-address { display: inline-block; max-inline-size: 100%; white-space: normal; }
+    .chat-link-address[open] { display: block; }
+    .chat-link-address summary {
+      min-block-size: 24px;
+      padding-inline: 0.4ch;
+      color: var(--human);
+      cursor: pointer;
+      align-content: center;
+      font-family: var(--font-mono);
+    }
+    .chat-link-address textarea {
+      display: block;
+      inline-size: min(100%, 64ch);
+      resize: vertical;
+      color: var(--text);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font: 12px/1.4 var(--font-mono);
+    }
+    .chat-table:focus-visible,
+    .chat-citation:focus-visible,
+    .chat-link-address :focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    @media (pointer: coarse) {
+      .chat-link-address summary { min-block-size: 44px; }
     }
 
     [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) {
@@ -3410,6 +3456,7 @@ function renderHtml() {
     </div>
   </form>
 
+<script src="/chat-markdown.js"></script>
 <script>
   const localNick = "rob";
   const themes = ${JSON.stringify(VALID_THEMES)};
@@ -4395,7 +4442,16 @@ function renderHtml() {
         const bracket = isHuman && m.author === localNick ? 'chat-bracket sent' : 'chat-bracket';
         nickDisplay = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
       }
-      div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span> <span class="chat-body">\${escapeHtml(m.text)}</span>\`;
+      const formatted = m.kind === 'chat' && m.assistant === true
+        ? globalThis.renderAssistantMarkdown?.(m.text) : null;
+      const literal = formatted ? '' : \`<span class="chat-body">\${escapeHtml(m.text)}</span>\`;
+      div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span> \${literal}\`;
+      if (formatted) {
+        const body = document.createElement('div');
+        body.className = 'chat-body formatted';
+        body.append(formatted);
+        div.append(body);
+      }
     }
     if (m.requestId) {
       const reference = document.createElement("span");
@@ -4838,9 +4894,32 @@ async function routeRequest(req, res, url, base, local) {
   }
 
   if (req.method === 'GET' && url.pathname === '/') {
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'X-DNS-Prefetch-Control': 'off',
+    });
     htmlBytes ??= Buffer.from(renderHtml());
     res.end(htmlBytes);
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/chat-markdown.js') {
+    try {
+      markdownBytes ??= Buffer.from(
+        (await fs.promises.readFile(new URL('./vendor/marked-18.0.11.umd', import.meta.url), 'utf8')) +
+          '\n;' +
+          (await fs.promises.readFile(new URL('./chat-markdown.js', import.meta.url), 'utf8')),
+      );
+    } catch {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/javascript; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(markdownBytes);
     return;
   }
 
