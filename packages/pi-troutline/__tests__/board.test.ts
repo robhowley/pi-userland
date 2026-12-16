@@ -75,6 +75,7 @@ async function state(name: string) {
     queuedPromptIds?: string[];
     waiting?: boolean;
     uiRevision?: number;
+    newSessionWait?: number;
   }[];
   return list.find((c) => c.name === name);
 }
@@ -4021,7 +4022,7 @@ async function submitFresh(view: string | null, generation?: string | null) {
     await harness.fetchBoard(`${harness.url}/api/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(30_000),
       body: JSON.stringify({ channel: 'work', text: '/new', view, generation }),
     })
   ).json() as Promise<{ ok: boolean; generation?: string; error?: string }>;
@@ -4078,8 +4079,103 @@ describe('worker RPC deadlines', () => {
   });
 
   function target() {
-    return { replies: new Map(), ui: { waiting: false }, updateDialogScope: vi.fn() };
+    return {
+      replies: new Map(),
+      ui: { waiting: false },
+      updateDialogScope: vi.fn(),
+      updateNewSessionWait: vi.fn(),
+    };
   }
+
+  test.each([
+    { ms: 200, data: { cancelled: false } },
+    { ms: 4_500, data: { cancelled: false } },
+    { ms: 5_500, data: { cancelled: false } },
+    { ms: 5_500, data: { cancelled: true } },
+    { ms: 5_500, data: undefined },
+  ])('new_session settles after $ms ms (data: $data)', async ({ ms, data }) => {
+    const worker = target();
+    const write = vi.fn<(id: string) => void>();
+    const reply = waitForReply(worker, 'new_session', new AbortController().signal, write);
+
+    vi.advanceTimersByTime(ms);
+    acceptWorkerReply(
+      worker,
+      {
+        type: 'response',
+        id: write.mock.lastCall?.[0],
+        command: 'new_session',
+        success: !!data,
+        data,
+      },
+      undefined,
+    );
+    await expect(reply).resolves.toEqual(
+      data ? { ok: true, data } : { ok: false, error: 'failed' },
+    );
+    expect(worker.updateNewSessionWait.mock.calls).toEqual(ms < 5000 ? [] : [[5], [undefined]]);
+    expect(worker.replies.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('new_session reports at 5, 10 and 15 seconds, then gives up at 20 seconds', async () => {
+    const worker = target();
+    const settled = vi.fn();
+    void waitForReply(worker, 'new_session', new AbortController().signal, vi.fn()).then(settled);
+
+    const notices = worker.updateNewSessionWait;
+    for (const [index, seconds] of [5, 10, 15].entries()) {
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(notices).toHaveBeenCalledTimes(index);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(notices).toHaveBeenNthCalledWith(index + 1, seconds);
+    }
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledWith({ ok: false, error: 'timeout' });
+    expect(notices.mock.calls).toEqual([[5], [10], [15], [undefined]]);
+    expect(worker.replies.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('new_session waits for a dialog without notices and restarts its reply window after it closes', async () => {
+    const worker = target();
+    const lifetime = new AbortController();
+    const reply = waitForReply(worker, 'new_session', lifetime.signal, vi.fn());
+    const [pending] = worker.replies.values();
+    const notices = worker.updateNewSessionWait;
+
+    vi.advanceTimersByTime(5_000);
+    worker.ui.waiting = true;
+    pending.updateDeadline();
+    vi.advanceTimersByTime(25_000);
+    expect(notices.mock.calls).toEqual([[5], [undefined]]);
+    worker.ui.waiting = false;
+    pending.updateDeadline();
+    vi.advanceTimersByTime(4_999);
+    expect(notices).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1);
+    expect(notices).toHaveBeenLastCalledWith(5);
+    lifetime.abort();
+    await expect(reply).resolves.toEqual({ ok: false, error: 'disconnected' });
+    expect(notices.mock.calls).toEqual([[5], [undefined], [5], [undefined]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('stop silences new_session notices without changing its reply deadline', async () => {
+    const worker = target();
+    const settled = vi.fn();
+    void waitForReply(worker, 'new_session', new AbortController().signal, vi.fn()).then(settled);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const [pending] = worker.replies.values();
+    pending.silenceWait();
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(settled).not.toHaveBeenCalled();
+    expect(worker.updateNewSessionWait.mock.calls).toEqual([[5], [undefined]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledWith({ ok: false, error: 'timeout' });
+  });
 
   test('accepts a prompt acknowledgement after four seconds', async () => {
     const worker = target();
@@ -4099,6 +4195,7 @@ describe('worker RPC deadlines', () => {
   test.each([
     { command: 'prompt', deadline: 11_000 },
     { command: 'get_state', deadline: 4_000 },
+    { command: 'clone', deadline: 4_000 },
     { command: 'compact', deadline: 120_000 },
   ])('$command times out at $deadline ms', async ({ command, deadline }) => {
     const settled = vi.fn();
@@ -5113,7 +5210,21 @@ test('native switch applies activity following the verification reply in the sam
     error: 'pending',
   });
   await expect(fs.stat(record)).rejects.toMatchObject({ code: 'ENOENT' });
-  await worker.releaseReply('new');
+  const browser = await loadBrowser((route) => harness.fetchBoard(harness.url + route), 'work');
+  const closeFeed = await connectBrowserFeed(browser, ['channels']);
+  const notice = browser.node('newSessionNotice');
+  const waitText = () => browser.node('newSessionWait').textContent;
+  try {
+    await waitFor(
+      () => !notice.hidden && waitText().includes('5 seconds'),
+      'slow /new notice',
+      7000,
+    );
+    await worker.releaseReply('new');
+    await waitFor(() => notice.hidden && !waitText(), 'notice cleared on reply');
+  } finally {
+    await closeFeed();
+  }
   const fresh = await switching;
   expect(fresh.ok).toBe(true);
   expect(JSON.parse(await fs.readFile(record, 'utf8')).generation).toBe(fresh.generation);
@@ -5146,7 +5257,7 @@ test('native switch applies activity following the verification reply in the sam
   });
   expect((await worker.commands()).filter((c) => c.type === 'new_session')).toHaveLength(1);
   expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
-});
+}, 12_000);
 
 test.each([{ sessionId: 'another-id' }, { sessionFile: '/different.jsonl' }])(
   'native preflight identity mismatch (%j) retires the worker without dispatch',
@@ -5227,11 +5338,21 @@ test.each([
     const beforeFault = (await worker.commands()).length;
     if (fault === 'rename failure') await fs.writeFile(path.join(harness.root, 'fail-rename'), '');
     await worker.configureCommands(config);
-    const result = await submitFresh((await state('work'))!.controlView, first.generation);
+    const switching = submitFresh((await state('work'))!.controlView, first.generation);
+    if (fault === 'timeout') {
+      await waitFor(
+        async () => (await state('work'))?.newSessionWait === 5,
+        'pending notice',
+        7000,
+      );
+    }
+    const result = await switching;
     const exchange = (await worker.commands()).slice(beforeFault);
     expect(exchange.filter((c) => c.type === 'new_session')).toHaveLength(1);
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining('/open work') });
-    expect(await state('work')).toMatchObject({ online: false, generation: first.generation });
+    const offline = await state('work');
+    expect(offline).toMatchObject({ online: false, generation: first.generation });
+    expect(offline?.newSessionWait).toBeUndefined();
     expect(await fs.readFile(record, 'utf8')).toBe(committed);
     expect(await chatEchoes('work', 'activity during switch', 'work')).toEqual([]);
     await worker.configureCommands({});
@@ -5242,7 +5363,7 @@ test.each([
     expect((await worker.commands()).filter((c) => c.type === 'new_session')).toHaveLength(2);
     expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
   },
-  12000,
+  32_000,
 );
 
 test('preflight timeout leaves the exact worker usable, but an unconfirmed abort forbids native switching', async () => {

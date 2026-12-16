@@ -8,8 +8,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 const { TEST_RPC_GATE: gate, TEST_RPC_WIRE: wire, TEST_STUBBORN_PID: pidFile } = process.env;
-const holdReply = async (marker) => {
-  const deadline = Date.now() + 8000;
+const holdReply = async (marker, timeout = 8000) => {
+  const deadline = Date.now() + timeout;
   while (!fs.existsSync(`${gate}.${marker}`) && Date.now() < deadline) await delay(15);
 };
 
@@ -215,7 +215,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     else reply(data);
   } else if (request.type === 'new_session') {
     for (const event of commandConfig.switchEvents ?? []) send(event);
-    if (commandConfig.holdNew) await holdReply('new');
+    if (commandConfig.holdNew) await holdReply('new', 25_000);
     nextState = commandConfig.afterState;
     if (commandConfig.rejectNew) send({ ...response, success: false });
     else if (commandConfig.newReply) send({ ...response, ...commandConfig.newReply });

@@ -815,6 +815,12 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     updateReadout: (next) => {
       if (rpcWorkers.get(ch) === worker) updateReadout(worker, next);
     },
+    updateNewSessionWait: (seconds) => {
+      if (!listening || rpcWorkers.get(ch) !== worker) return;
+      if (seconds && (proc.exitCode !== null || proc.signalCode !== null)) return;
+      worker.newSessionWait = seconds;
+      broadcast('channels', getChannelList());
+    },
     slashCommands: new Map(),
     slashLookup: 0,
     ready: false,
@@ -1929,6 +1935,8 @@ function handleBoardCommand(ch, cmd, parts, author) {
 
 function abortWorker(ch, worker) {
   discardDeferredPrompts(ch, worker);
+  for (const reply of worker.replies.values())
+    if (reply.expected === 'new_session') reply.silenceWait();
   const reply = rpc(worker, { type: 'abort' });
   // Abort can itself wait for an extension which did not pass an AbortSignal.
   worker.ui.cancel();
@@ -2142,6 +2150,7 @@ function channelConnection(channel) {
           uiRevision: online ? target.ui.revision : null,
           sessionCommands: online && target.nativeNew === true,
           reloadReady: online && target.nativeNew === true && target.reloadReady === true,
+          ...(online && target.newSessionWait && { newSessionWait: target.newSessionWait }),
         }
       : {}),
     controlView: online ? (target?.view ?? null) : null,
@@ -4179,6 +4188,7 @@ function renderHtml() {
     <div>
       <div class="status-line" id="statusLine"></div>
       <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
+      <div class="session-panel" id="newSessionNotice" hidden><p class="control-result" id="newSessionWait" role="status"></p></div>
       <div class="session-readout" id="sessionReadout" hidden></div>
       <p class="msg system lobby-hint" id="lobbyHint" hidden>Use <code>/open</code> to start a worker.</p>
       <div class="bitchx-windows-line">
@@ -5059,6 +5069,14 @@ function renderHtml() {
       el('queueText').value='';
       resetControls();
     }
+    const room = currentRoom();
+    const waitText = controlsConnected && !reconciling ? (room?.members || [room])
+      .filter(target => target?.newSessionWait)
+      .map(target => (target.nick ? target.nick + ': ' : '') + '/new: Still waiting for Pi after ' + target.newSessionWait + ' seconds.')
+      .join(' ') : '';
+    const wait = el('newSessionWait');
+    if (wait.textContent !== waitText) wait.textContent = waitText;
+    el('newSessionNotice').hidden = !waitText;
     const readout = hasSession && view && channel.readout;
     const indicator = el('sessionReadout');
     indicator.textContent = readout ? formatReadoutFields(readout).join(' ') : '';

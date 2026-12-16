@@ -90,6 +90,8 @@ These commands require a ready, idle browser worker on verified Pi 1.9.x, with n
 
 An extension can ask you to confirm a switch. Canceling leaves the existing selection. If a choice expires or the target changes, reopen the picker. None of these commands aborts a turn, clears a queue, or replays a prompt. Your draft stays in the composer if another tab switches conversations or you change channels. Before sending a retained draft into a different conversation, edit it or confirm its destination.
 
+`/new` gives Pi 20 seconds to acknowledge the switch. While waiting for that reply, the board shows **Still waiting** at 5, 10, and 15 seconds without adding notices to chat history. If Pi opens a dialog, the notice clears and the reply window restarts once the dialog closes, within the existing five-minute dialog allowance plus the reply window. The board still verifies the conversation after Pi replies.
+
 After a successful switch, `/open` resumes the saved selection even after `/kill` or a board restart, including before a fresh session's first message. `/kill` does not delete chat, Pi files, or the saved selection. If the board loses confirmation during a switch or reload, it stops that worker rather than guessing or retrying. Wait for it to close, then use `/open <channel>` (or `/open --nick <nick>` in a shared room) without a prompt. This cannot undo side effects from Pi extensions.
 
 ### Board state and locking

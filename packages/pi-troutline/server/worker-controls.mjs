@@ -47,16 +47,36 @@ const interactiveCommands = new Set([
 // Kept on the exact worker or attachment object, never on a reusable channel name.
 /** @param {number} [timeout] */
 export function waitForReply(target, expected, signal, write, timeout) {
-  timeout ??= expected === 'compact' ? 120_000 : expected === 'prompt' ? 11_000 : 4_000;
+  timeout ??=
+    expected === 'new_session'
+      ? 20_000
+      : expected === 'compact'
+        ? 120_000
+        : expected === 'prompt'
+          ? 11_000
+          : 4_000;
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(failed('disconnected'));
     const id = `troutline-control-${randomUUID()}`;
     const interactive = !!target.ui && interactiveCommands.has(expected);
     const hardDeadline = performance.now() + UI_WAIT_LIMIT + timeout;
     let timer, held;
+    let reportWait = expected === 'new_session' && !!target.updateNewSessionWait;
+    const noticeTimers = [];
+    let noticeShown = false;
+    function clearNotices() {
+      for (const notice of noticeTimers.splice(0)) clearTimeout(notice);
+      if (noticeShown) target.updateNewSessionWait(undefined);
+      noticeShown = false;
+    }
+    function silenceWait() {
+      reportWait = false;
+      clearNotices();
+    }
     function finish(result) {
       target.replies.delete(id);
       clearTimeout(timer);
+      clearNotices();
       signal.removeEventListener('abort', abort);
       if (interactive) target.updateDialogScope();
       resolve(result);
@@ -66,12 +86,26 @@ export function waitForReply(target, expected, signal, write, timeout) {
       if (held === waiting) return;
       held = waiting;
       clearTimeout(timer);
+      clearNotices();
       // Pausing for a worker dialog does not establish which RPC caused it.
-      const left = hardDeadline - performance.now();
-      timer = setTimeout(() => finish(failed('timeout')), Math.min(left, held ? left : timeout));
+      const now = performance.now();
+      const left = hardDeadline - now;
+      const duration = held ? left : Math.min(left, timeout);
+      timer = setTimeout(() => finish(failed('timeout')), duration);
+      if (held || !reportWait) return;
+      for (const seconds of [5, 10, 15]) {
+        if (seconds * 1000 >= duration) break;
+        noticeTimers.push(
+          setTimeout(() => {
+            if (performance.now() - now >= duration) return;
+            noticeShown = true;
+            target.updateNewSessionWait(seconds);
+          }, seconds * 1000),
+        );
+      }
     }
     const abort = () => finish(failed('disconnected'));
-    target.replies.set(id, { expected, signal, finish, interactive, updateDeadline });
+    target.replies.set(id, { expected, signal, finish, interactive, updateDeadline, silenceWait });
     signal.addEventListener('abort', abort, { once: true });
     if (interactive) target.updateDialogScope();
     updateDeadline();
