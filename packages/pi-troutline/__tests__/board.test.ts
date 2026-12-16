@@ -6379,6 +6379,18 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   expect(posts).toEqual([]);
   expect(input.value).toBe('Review: retained');
   type('Review: edited');
+  for (const unavailable of [{ online: false }, { busy: true }, { waiting: true }]) {
+    event('channels', [
+      lobby,
+      {
+        ...room,
+        members: [room.members[0]!, { ...room.members[1]!, ...unavailable }],
+      },
+    ]);
+    await press('Enter');
+    expect(posts).toEqual([]);
+    expect(input.value).toBe('Review: edited');
+  }
   room = { ...room, revision: 2, members: [...room.members, member('third', 'extra')] };
   event('channels', [lobby, room]);
   await press('Enter');
@@ -7999,7 +8011,7 @@ test('browser renders readout text literally and only while its event stream is 
   expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
 });
 
-test('the browser composer leaves line breaks to the textarea and only submits on Send or Enter', async () => {
+test('the browser composer leaves line breaks to the textarea and sends on trusted Enter', async () => {
   harness = await setup();
   await harness.startBoard();
   const work = { name: 'work', type: 'rpc', controlView: 'worker', controls: true, busy: false };
@@ -8015,12 +8027,11 @@ test('the browser composer leaves line breaks to the textarea and only submits o
   const composer = html.match(/<form class="composer"[^>]*>([\s\S]*?)<\/form>/)![1]!;
   expect(composer).toContain('<textarea id="input" rows="1"');
   expect(composer).not.toContain('role="combobox"');
-  expect(composer.match(/<button\b/g)).toHaveLength(1);
-  expect(composer).toContain('type="submit">Send</button>');
+  expect(composer).not.toMatch(/<button\b/);
+  expect(composer).toContain('enterkeyhint="send"');
 
   const input = node('input');
   const cursor = node('bitchxCursor');
-  const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
   const press = (key: Event) => run('composerKey(key)', { key });
   const type = (text: string) => {
     input.focus();
@@ -8032,16 +8043,10 @@ test('the browser composer leaves line breaks to the textarea and only submits o
   input.dispatchEvent(new Event('compositionstart'));
   expect(cursor.hidden).toBe(true);
   type('preedit');
-  await press(draftKey('Enter'));
-  await submit();
+  await press(draftKey('Enter', { code: '' }));
   expect(input.value).toBe('preedit');
   input.dispatchEvent(new Event('compositionend'));
-  for (const overrides of [
-    { shiftKey: true },
-    { code: '' },
-    { isComposing: true },
-    { keyCode: 229 },
-  ]) {
+  for (const overrides of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
     const key = draftKey('Enter', overrides);
     await press(key);
     expect(key.defaultPrevented).toBe(false); // Keep the textarea/IME default action.
@@ -8057,7 +8062,6 @@ test('the browser composer leaves line breaks to the textarea and only submits o
     run('renderSlash()');
     expect(node('slashList').hidden).toBe(true);
     await press(draftKey('Enter'));
-    await submit();
     expect(node('controlResult').textContent).toContain('must be on one line');
     expect(input.value).toBe(command);
     expect(posts).toEqual([]);
@@ -8065,17 +8069,19 @@ test('the browser composer leaves line breaks to the textarea and only submits o
 
   event('status', { channel: work.name, controlView: work.controlView, busy: true });
   const prompt = 'Review this.\n\n\tα\n/ordinary text\n!also text';
-  type(prompt);
-  expect(node('controlResult').textContent).toBe('');
-  expect(posts).toEqual([]);
-  const submitted = submit();
-  await submit();
-  await submitted;
-  expect(input.value).toBe('');
-  expect(cursor.hidden).toBe(false);
-  expect(posts).toEqual([
-    ['/api/send', { channel: 'work', view: 'worker', text: prompt, author: 'rob' }],
-  ]);
+  for (const code of ['Enter', 'NumpadEnter', '']) {
+    type(prompt);
+    expect(node('controlResult').textContent).toBe('');
+    expect(posts).toEqual([]);
+    const submitted = press(draftKey('Enter', { code }));
+    await press(draftKey('Enter', { code }));
+    await submitted;
+    expect(input.value).toBe('');
+    expect(cursor.hidden).toBe(false);
+    expect(posts.splice(0)).toEqual([
+      ['/api/send', { channel: 'work', view: 'worker', text: prompt, author: 'rob' }],
+    ]);
+  }
 });
 
 test('untrusted composer Enter neither sends nor completes a draft', async () => {
@@ -8093,7 +8099,7 @@ test('untrusted composer Enter neither sends nor completes a draft', async () =>
     input.setSelectionRange(draft.length, draft.length);
     run('updateDraft()');
     expect(node('slashList').hidden).toBe(draft !== '/hel');
-    for (const code of ['Enter', 'NumpadEnter']) {
+    for (const code of ['Enter', 'NumpadEnter', '']) {
       const key = draftKey('Enter', { code, isTrusted: false });
       await run('composerKey(key)', { key });
       expect(input.value).toBe(draft);
@@ -8440,18 +8446,19 @@ test.each([
       return Response.json([]);
     });
     const input = node('input');
-    const submitter = node('send');
-    submitter.focus();
+    input.focus();
+    const focus = vi.spyOn(input, 'focus');
     const draft = '/open work review this';
     input.value = draft;
+    input.setSelectionRange(draft.length, draft.length);
     run('updateDraft()');
-    const opening = run('handleSubmit(e)', { e: { preventDefault() {}, submitter } });
+    const opening = run('composerKey(key)', { key: draftKey('Enter') });
     await waitFor(() => finishChannels, 'delayed /open channels');
     if (interrupted) run('document.dispatchEvent(e)', { e: new Event('pointerdown') });
     finishChannels!();
     await opening;
     expect(run('currentChannel')).toBe('work');
-    expect(run('document.activeElement')).toBe(interrupted ? submitter : input);
+    expect(focus).toHaveBeenCalledTimes(interrupted ? 0 : 1);
     expect(input.value).toBe(ok ? '' : draft);
     expect(node('controlResult').textContent).toBe(ok ? '' : error);
   },
@@ -9720,7 +9727,7 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
     />\s*(?:\/(?:stop|topic|theme|kill)|Topic|Abort|Theme)\s*<\/(?:button|span)>/,
   );
   expect(html).toContain('<div class="session-readout" id="sessionReadout" hidden></div>');
-  expect(html).toContain('<button class="send" id="sendButton" type="submit">Send</button>');
+  expect(html).not.toContain('sendButton');
   expect(html).toContain('id="sessionPanel"');
   expect(html).not.toMatch(/themeSelect|typeBadge|sessionToggle|controls-right|theme-select/);
   expect(html).not.toMatch(

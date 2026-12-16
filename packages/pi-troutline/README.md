@@ -112,7 +112,7 @@ Use `/troutline stop` with the same store and port to cancel hot reload, even be
 
 ## Browser composer
 
-Paste or type multiple lines, then select **Send** to send one prompt. On a physical keyboard, **Enter** sends and **Shift+Enter** adds a line. Sending trims only the outer whitespace of ordinary prompts, not interior line breaks, blank lines, or indentation.
+Press **Enter** or **Return** to send. On a physical keyboard, **Shift+Enter** adds a line. You can also paste multiple lines and send them as one prompt. Sending trims only the outer whitespace of ordinary prompts, not interior line breaks, blank lines, or indentation.
 
 If the first non-whitespace character is `/` or `!`, the browser requires a single line, including no line breaks before or after the command. Open a worker with `/open <channel>` first, then send a multiline prompt. In ordinary prompts that start with plain text, later lines starting with `/` or `!` are part of the same prompt.
 

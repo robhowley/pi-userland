@@ -2695,7 +2695,7 @@ function renderHtml() {
 
     /* mIRC Win95 Switchbar */
     [data-theme="mirc"] .tabs { padding: 4px 6px; gap: 3px; background: #c0c0c0; }
-    [data-theme="mirc"] .tab, [data-theme="mirc"] .pill, [data-theme="mirc"] button.send {
+    [data-theme="mirc"] .tab, [data-theme="mirc"] .pill {
       border-top: 2px solid #ffffff;
       border-left: 2px solid #ffffff;
       border-right: 2px solid #404040;
@@ -3100,7 +3100,7 @@ function renderHtml() {
     [data-theme="erc"] .erc-prompt { display: inline; }
 
     .composer-entry { position: relative; display: flex; flex: 1; min-width: 0; }
-    .composer :is(#input, button):focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    .composer #input:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
     .slash-list {
       position: absolute;
       inset: auto auto calc(100% + 4px) 0;
@@ -3151,22 +3151,6 @@ function renderHtml() {
     }
     [data-theme="erc"] input[type="text"], [data-theme="erc"] #input { border: none; padding: 6px 4px; outline: none; }
 
-    .composer button {
-      flex: none;
-      font-family: var(--font-mono);
-      font-size: 14px;
-      font-weight: bold;
-      padding: 10px 14px;
-      border-radius: var(--radius);
-      border: none;
-      background: var(--btn-bg);
-      color: var(--btn-fg);
-      cursor: pointer;
-    }
-    @media (pointer: coarse) {
-      .composer button { min-height: 44px; }
-    }
-
     [data-theme="bitchx"] .composer {
       padding: 0 10px;
       border: 0;
@@ -3210,7 +3194,6 @@ function renderHtml() {
     @supports (caret-shape: block) {
       [data-theme="bitchx"] #input:focus + .bitchx-cursor { display: none; }
     }
-    [data-theme="bitchx"] button.send { min-height: 44px; padding: 4px 6px; background: transparent; }
 
     .session-panel {
       padding: 6px 10px;
@@ -3419,13 +3402,12 @@ function renderHtml() {
     <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
     <div class="composer-entry">
       <textarea id="input" rows="1" aria-label="Message #lobby" aria-autocomplete="list" aria-controls="slashList"
-        autocomplete="off" spellcheck="false"
+        autocomplete="off" spellcheck="false" enterkeyhint="send"
         oninput="updateDraft()" onfocus="renderSlash()" onblur="closeSlash()" onclick="renderSlash()" onkeyup="renderSlash()"
         onkeydown="composerKey(event)"></textarea>
       <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
-    <button class="send" id="sendButton" type="submit">Send</button>
   </form>
 
 <script>
@@ -3729,7 +3711,7 @@ function renderHtml() {
   function renderRoster(room) {
     const roster=el('roster'); roster.hidden=!room?.members;
     el('sharedPanel').hidden=roster.hidden;
-    if (roster.hidden) {el('recipient').hidden=true;el('sendButton').disabled=false;return;}
+    if (roster.hidden) {el('recipient').hidden=true;return;}
     const signature=scanRoster(room)+room.members.map(m=>m.id+String(m.waiting)).join();
     if (roster.signature!==signature) {
       roster.signature=signature;
@@ -3752,12 +3734,10 @@ function renderHtml() {
     const m=room.members.find(m=>m.nick===nick);
     const command=text.startsWith('/') && sendTarget(text);
     const stale=!command && composer.value && (draftFor?.roomId!==room.roomId || draftFor.memberId!==m?.id || draftFor.targetToken!==m?.targetToken);
-    el('sendButton').disabled=command ? (!controlsConnected || reconciling || !!loadingHistory) && !/^\\/(?:scan|slap)\\s*$/i.test(text) : !controlsConnected || reconciling || !!loadingHistory || !m?.online || m.busy || m.waiting || !!stale || !text;
     line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) : 'To '+nick+(m?.id===room.defaultMemberId?' (default)':'')+' · '+(!controlsConnected || reconciling?'disconnected; last known':!m?'unknown member':m.busy?'busy':m.status)+(m?.readout?' · '+m.readout.modelId:'');
     if (stale) line.textContent+=' · Target changed; edit the draft.';
     const notice=draftFor?.retryNotice || draftFor?.inviteNotice;
     if (notice) line.textContent+=' · '+notice;
-    if (draftFor?.sending) el('sendButton').disabled=true;
     if (/^[A-Za-z0-9_][A-Za-z0-9_-]*:(?:\\s|$)/.test(text)) {
       const escape=workerUiText('button','Treat as text');escape.type='button';escape.onclick=()=>{composer.value='\\\\'+text;composer.focus();updateDraft();};line.append(' ',escape);
     }
@@ -4165,9 +4145,8 @@ function renderHtml() {
       return;
     }
     if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-    // Bind the shortcut only to trusted events with an Enter key code.
-    // Leave code-less Enter and text insertion to the textarea.
-    if (enter && (!event.isTrusted || (event.code !== 'Enter' && event.code !== 'NumpadEnter'))) return;
+    // Virtual keyboards may report Enter without a physical key code.
+    if (enter && !event.isTrusted) return;
     if (enter && event.repeat) { event.preventDefault(); return; }
     if (event.key==='Tab' && /^[A-Za-z0-9_-]+$/.test(composer.value) && composer.selectionEnd===composer.value.length) {
       const matches=currentRoom()?.members?.filter(m=>m.nick.startsWith(composer.value.toLowerCase()));
@@ -4568,9 +4547,8 @@ function renderHtml() {
       if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
       draftFor = { name: target.name, generation: target.generation };
     }
-    const active = document.activeElement;
-    const fromComposer = active === composer || (request?.submitter && (active === request.submitter || active === document.body));
-    const focusAfterNavigation = request && (cmd === '/open' || cmd === '/kill') && fromComposer && composerFocusIfUnchanged();
+    const focusAfterNavigation = request && (cmd === '/open' || cmd === '/kill') &&
+      document.activeElement === composer && composerFocusIfUnchanged();
     const needsLiveView = cmd === '/new' || (token.startsWith('/') && !boardNames.includes(cmd));
     const targetView = target.controlView ?? null;
     const view = shared ? targetView : slap ? draftFor.view ?? null : needsLiveView ? controlView : targetView;
@@ -4694,7 +4672,7 @@ function renderHtml() {
     const epoch = controlEpoch;
     const revision = draftRevision;
     if ((slash && slashRequest?.epoch === epoch) || (pendingDraft?.revision === revision && pendingDraft.text === text && pendingDraft.navigation === navigation)) return;
-    const request = { epoch, text, alias, revision, navigation, submitter: e.submitter };
+    const request = { epoch, text, alias, revision, navigation };
     pendingDraft = request;
     if (slash) slashRequest = request;
     slashDismissed = text;
