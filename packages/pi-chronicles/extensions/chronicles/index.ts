@@ -14,6 +14,7 @@ import {
 import { searchParameters, writeParameters } from './memory/parameters.js';
 import { readKnowledge } from './memory/read.js';
 import { renderReadCall, renderReadResult } from './read-render.js';
+import { renderSearchCall, renderSearchResult } from './search-render.js';
 import type { MemorySearch } from './memory/search.js';
 import { RemoteMemorySearch } from './memory/remote.js';
 import { orderedBranches, readHistoricalContext } from './memory/history-navigation.js';
@@ -638,6 +639,8 @@ export default function chronicles(pi: ExtensionAPI): void {
     promptSnippet:
       'Search both curated knowledge and full Pi history for prior decisions and evidence.',
     parameters: SearchParameters,
+    renderCall: renderSearchCall,
+    renderResult: renderSearchResult,
     async execute(_id, args: SearchInput, signal, _update, ctx) {
       const optionsFor = actionOptions(ctx);
       const history = track(ctx, optionsFor);
