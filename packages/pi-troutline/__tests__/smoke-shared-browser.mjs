@@ -277,9 +277,11 @@ export async function browser(h, name) {
   }
   async function send(text, confirm = false) {
     await edit(text);
+    // Submit as typed even when a slash suggestion is open.
+    await key('Escape', 'Escape', 27);
     confirmNext = confirm;
     try {
-      await dom('document.querySelector(".composer button[type=submit]").click()');
+      await key('Enter', 'Enter', 13);
       await until(`document.querySelector('#input').value === ''`, 'submission acknowledged');
     } finally {
       confirmNext = false;

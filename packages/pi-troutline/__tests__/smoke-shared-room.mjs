@@ -687,7 +687,7 @@ async function shared(a, b, primary, initial) {
       });
       await roster(a);
       const fits = await a.dom(
-        `(() => { const visible = n => {const r=n?.getBoundingClientRect();return r && r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= innerWidth+1 && r.top >= -1 && r.bottom <= innerHeight+1}; return document.documentElement.scrollWidth <= innerWidth+1 && ['#input','.composer button[type=submit]','#log','#roster','[data-member-nick="patch"]','[data-member-nick="review"]'].every(s => Array.from(document.querySelectorAll(s)).some(visible)); })()`,
+        `(() => { const visible = n => {const r=n?.getBoundingClientRect();return r && r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= innerWidth+1 && r.top >= -1 && r.bottom <= innerHeight+1}; return document.documentElement.scrollWidth <= innerWidth+1 && ['#input','#log','#roster','[data-member-nick="patch"]','[data-member-nick="review"]'].every(s => Array.from(document.querySelectorAll(s)).some(visible)); })()`,
       );
       assert(fits, `Roster, history or composer clipped at ${theme} ${width}px`);
       await labeled(a);
@@ -708,11 +708,17 @@ async function shared(a, b, primary, initial) {
     `${rowList}.some(r => /review/i.test(r) && /fresh|new conversation/i.test(r))`,
     'live review switch marker',
   );
-  await a.dom(`document.querySelector('.composer button[type=submit]').click()`); // declines any retarget confirmation
   await a.until(
-    `document.querySelector('#input').value === 'review: SMOKE-STALE'`,
-    'retained stale draft',
+    `document.querySelector('#recipient').textContent.includes('Target changed')`,
+    'stale recipient after the worker switches conversations',
   );
+  const beforeStale = a.posts();
+  await a.key('Enter', 'Enter', 13);
+  await a.until(
+    `document.querySelector('#input').value === 'review: SMOKE-STALE' && document.querySelector('#controlResult').textContent.includes('Target changed')`,
+    'Enter refused to send the stale draft',
+  );
+  assert.equal(a.posts(), beforeStale, 'Stale draft posted to board');
   const unchangedPrimary = await sample('patch', primary, ['SMOKE-P', 'SMOKE-P2', 'SMOKE-HANDOFF']);
   assert(
     unchangedPrimary.sessionId === initial.sessionId &&
@@ -755,7 +761,7 @@ async function shared(a, b, primary, initial) {
   );
   // /open switches channels and restores the destination draft. Check the submitted draft in #lobby.
   await b.edit('/open patch');
-  await b.dom(`document.querySelector('.composer button[type=submit]').click()`);
+  await b.key('Enter', 'Enter', 13);
   await b.until(
     `document.querySelector('#input').getAttribute('aria-label') === 'Message #patch'`,
     'reopen switched to #patch',
