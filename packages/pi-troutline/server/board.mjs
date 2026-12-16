@@ -5335,7 +5335,10 @@ async function routeRequest(req, res, url, base, local) {
   if (req.method === 'GET' && url.pathname === '/chat-markdown.js') {
     try {
       markdownBytes ??= Buffer.from(
-        (await fs.promises.readFile(new URL('./vendor/marked-18.0.11.umd', import.meta.url), 'utf8')) +
+        (await fs.promises.readFile(
+          new URL('./vendor/marked-18.0.11.umd', import.meta.url),
+          'utf8',
+        )) +
           '\n;' +
           (await fs.promises.readFile(new URL('./chat-markdown.js', import.meta.url), 'utf8')),
       );
