@@ -260,7 +260,7 @@ test('target admission requires a live solo channel, exact fence and session, id
   expect(await prompts()).toEqual([]);
 });
 
-test('a pending image state check excludes competing mutations and cannot follow a killed target', async () => {
+test('a pending image state check excludes competing mutations and holds text for that target only', async () => {
   await h.startBoard(fixture.options);
   const fence = await open();
   const prior = await fixture.records();
@@ -271,7 +271,8 @@ test('a pending image state check excludes competing mutations and cannot follow
     'image preflight in subprocess',
   );
   expect(await submit(fence)).toEqual({ ok: false, error: 'busy' });
-  expect(await send('work', 'competing text', fence)).toEqual({ ok: false, error: 'pending' });
+  expect(await send('work', 'competing text', fence)).toEqual({ ok: true, disposition: 'queued' });
+  expect(await prompts()).toEqual([]);
   expect(await send('work', '/new', fence)).toEqual({ ok: false, error: 'pending' });
   expect(await send('work', '/invite other', fence)).toEqual({ ok: false, error: 'busy' });
   expect(await send('work', '/help', fence)).toEqual({ ok: true });
@@ -279,6 +280,9 @@ test('a pending image state check excludes competing mutations and cannot follow
   await fs.writeFile(fixture.gate + '.state-reply', '');
   expect(await pending).toEqual({ ok: false, error: 'stale' });
   expect(await prompts()).toEqual([]);
+  expect(await history()).toContainEqual(
+    expect.objectContaining({ text: expect.stringContaining('1 queued prompt was not sent') }),
+  );
 });
 
 test.each([

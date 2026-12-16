@@ -628,6 +628,7 @@ function releaseWorker(ch, worker) {
   worker.ui.clear();
   worker.startupCancels.clear();
   clearStartupTimers(worker);
+  discardDeferredPrompts(ch, worker);
   disconnectControls(worker);
   worker.screenshot?.observe('unknown');
   worker.lifetime.abort();
@@ -795,6 +796,9 @@ function ensureRpcWorker(ch) {
       );
     },
     textAccum: '',
+    activity: 'idle',
+    compacting: false,
+    promptPhase: {},
     turnStart: null,
     view: randomUUID(),
     replies: new Map(),
@@ -876,6 +880,7 @@ function ensureRpcWorker(ch) {
     for (const reply of worker.replies.values()) if (reply.interactive) reply.updateDeadline();
     activityRevision++;
     broadcast('channels', getChannelList());
+    void flushDeferredPrompts(ch, worker);
   }
 
   function writeUiReply(record) {
@@ -997,6 +1002,8 @@ function ensureRpcWorker(ch) {
         }
       } else if (worker.ready) {
         handleRpcEvent(ch, worker, event);
+      } else if (event.type === 'compaction_start' || event.type === 'compaction_end') {
+        worker.compacting = event.type === 'compaction_start';
       } else if (
         event.type === 'response' &&
         event.id === HANDSHAKE_ID &&
@@ -1014,7 +1021,7 @@ function ensureRpcWorker(ch) {
           );
           continue;
         }
-        const snapshot = slot && workerState(event.data);
+        const snapshot = workerState(event.data);
         if (slot) {
           try {
             if (!snapshot) throw new Error();
@@ -1037,14 +1044,8 @@ function ensureRpcWorker(ch) {
         worker.startupCancels.clear();
         if (rpcWorkers.get(ch) !== worker) continue;
         worker.readout = workerReadout(event.data);
-        const status = snapshot?.busy
-          ? 'thinking...'
-          : snapshot?.compacting
-            ? 'compacting'
-            : snapshot?.pending
-              ? 'queued'
-              : 'idle';
-        setChannelStatus(ch, status, status !== 'idle');
+        worker.activity = snapshot?.busy ? 'thinking...' : snapshot?.pending ? 'queued' : 'idle';
+        showWorkerActivity(ch, worker);
         const directory = path.basename(cwd) || cwd;
         appendMessage(ch, {
           kind: 'system',
@@ -1053,7 +1054,12 @@ function ensureRpcWorker(ch) {
         });
         if (!slots.has(ch) && stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
-        for (const message of worker.pending.splice(0)) worker.sendPrompt(message);
+        for (const message of worker.pending.splice(0)) {
+          if (snapshot?.compacting || worker.compacting) {
+            const result = deferPrompt(ch, worker, message);
+            if (!result.ok) deferredNotice(ch, `A startup prompt was not sent (${result.error}).`);
+          } else worker.sendPrompt(message);
+        }
         refreshCommands(ch, worker);
         void refreshWorkerReadout(worker, 'context');
       }
@@ -1066,6 +1072,7 @@ function ensureRpcWorker(ch) {
       if (held.chars + buffer.length > MAX_SWITCH_ACTIVITY_CHARS)
         stopWorker('too much activity while switching');
     }
+    void flushDeferredPrompts(ch, worker);
   });
   proc.once('spawn', () => {
     if (!listening || rpcWorkers.get(ch) !== worker) return;
@@ -1218,6 +1225,12 @@ function handleRpcEvent(ch, worker, ev) {
       if (handled || ev.success === false) {
         worker.unsettled.delete(ev.id);
         worker.ui.settle(ev.id);
+        // Pre-run auto-compaction can be followed by a failed preflight, before
+        // Pi has emitted either agent_start or agent_settled.
+        if (!worker.run && !worker.compacting && worker.activity === 'thinking...') {
+          worker.activity = 'idle';
+          showWorkerActivity(ch, worker);
+        }
       }
       // An extension command or input hook can change models without starting a turn.
       if (handled) void refreshWorkerReadout(worker);
@@ -1247,12 +1260,15 @@ function handleRpcEvent(ch, worker, ev) {
     worker.run ??= {};
     worker.updateDialogScope();
     worker.textAccum = '';
-    setChannelStatus(ch, 'thinking...', true, Date.now());
+    worker.activity = 'thinking...';
+    showWorkerActivity(ch, worker, Date.now());
   } else if (ev.type === 'tool_execution_start') {
-    setChannelStatus(ch, `running ${ev.toolName || 'tool'}`, true);
+    worker.activity = `running ${ev.toolName || 'tool'}`;
+    showWorkerActivity(ch, worker);
   } else if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'text_delta') {
     worker.textAccum += ev.assistantMessageEvent.delta || '';
-    setChannelStatus(ch, 'writing response...', true);
+    worker.activity = 'writing response...';
+    showWorkerActivity(ch, worker);
   } else if (ev.type === 'message_end' && ev.message?.role === 'assistant') {
     const blocks = Array.isArray(ev.message.content) ? ev.message.content : [];
     const imageError = worker.screenshotRun && ['error', 'aborted'].includes(ev.message.stopReason);
@@ -1286,20 +1302,241 @@ function handleRpcEvent(ch, worker, ev) {
   } else if (ev.type === 'agent_settled') {
     worker.ui.settle(worker.run);
     worker.run = undefined;
+    worker.promptPhase = {};
+    worker.compactionRetry = false;
     worker.screenshotRun = false;
-    setChannelStatus(ch, 'idle', false);
+    worker.activity = 'idle';
+    showWorkerActivity(ch, worker);
     // There is no RPC model-change event for switches that leave thinking alone.
     void refreshWorkerReadout(worker);
-  } else if (ev.type === 'compaction_end' && ev.aborted === false && ev.result) {
-    void refreshWorkerReadout(worker);
+  } else if (ev.type === 'compaction_start') {
+    worker.compacting = true;
+    worker.promptPhase = {};
+    worker.compactionRetry = false;
+    if (ev.reason === 'threshold' || ev.reason === 'overflow') worker.activity = 'thinking...';
+    showWorkerActivity(ch, worker);
+  } else if (ev.type === 'compaction_end') {
+    worker.compacting = false;
+    worker.compactionRetry = ev.willRetry === true;
+    showWorkerActivity(ch, worker);
+    if (ev.aborted === false && ev.result) void refreshWorkerReadout(worker);
   }
+}
+
+function showWorkerActivity(ch, worker, turnStart) {
+  const status = worker.compacting ? 'compacting' : worker.activity;
+  setChannelStatus(ch, status, status !== 'idle', turnStart);
 }
 
 function blocksPrompt(target) {
   return target?.delivering || ['model', 'compact', 'new'].includes(target?.controlAction);
 }
 
-function sendPromptToChannel(ch, text, author = 'rob') {
+function canDeferPrompt(worker, shared = false) {
+  if (!worker?.ready || worker.unconfirmedMutation || worker.controlAction === 'new') return false;
+  if (worker.compacting) return true;
+  // Shared Return remains idle-only outside maintenance, even with held text to drain.
+  if (shared && (worker.activity !== 'idle' || worker.reservation || worker.prompting))
+    return false;
+  const queue = worker.deferred;
+  return (
+    queue?.inFlight ||
+    queue?.messages.some(({ text }) => text !== undefined) ||
+    ['compact', 'model'].includes(worker.controlAction) ||
+    (!shared && worker.delivering)
+  );
+}
+
+function deferredQueue(ch, worker) {
+  return worker.deferred ?? { view: worker.view, token: slots.get(ch)?.targetToken, messages: [] };
+}
+
+function queueFull(queue) {
+  return queue.messages.length + Number(!!queue.inFlight) >= 4;
+}
+
+// A read-only preflight reserves space and order, but is not an accepted draft.
+async function withPromptPosition(ch, worker, check) {
+  const queue = deferredQueue(ch, worker);
+  if (queueFull(queue)) return rejected('capacity');
+  const position = {};
+  queue.messages.push(position);
+  worker.deferred = queue;
+  try {
+    return await check(position);
+  } finally {
+    if (position.text === undefined && worker.deferred === queue) {
+      const index = queue.messages.indexOf(position);
+      if (index !== -1) queue.messages.splice(index, 1);
+      void flushDeferredPrompts(ch, worker);
+    }
+  }
+}
+
+function deferPrompt(ch, worker, text, author, position) {
+  if (!isPlainPrompt(text)) return rejected('invalid');
+  if (worker.unconfirmedMutation) return rejected('unverified');
+  const queue = deferredQueue(ch, worker);
+  if (position && !queue.messages.includes(position)) return rejected('pending');
+  if (!position && queueFull(queue)) return rejected('capacity');
+  // Startup prompts were already logged at acceptance.
+  if (author !== undefined) appendMessage(ch, { kind: 'chat', author, assistant: false, text });
+  if (position) position.text = text;
+  else queue.messages.push({ text });
+  worker.deferred = queue;
+  void flushDeferredPrompts(ch, worker);
+  return { ok: true, disposition: 'queued' };
+}
+
+function deferAfterPreflight(ch, worker, text, author, position, state) {
+  const messages = worker.deferred?.messages;
+  const index = messages?.indexOf(position) ?? -1;
+  if (index < 0 || worker.controlAction === 'new') return rejected('pending');
+  // Maintenance can end while the reply is in flight, after a newer Return joined.
+  if (
+    state.compacting ||
+    canDeferPrompt(worker, slots.has(ch)) ||
+    messages.slice(index + 1).some(({ text }) => text !== undefined)
+  )
+    return deferPrompt(ch, worker, text, author, position);
+}
+
+// RPC does not emit branch-summary start/end. An in-flight extension command
+// may be navigating the tree; require a positive state observation, not a busy error.
+async function deferExtensionMaintenance(ch, worker, text, author, position, conflict) {
+  const view = worker.view;
+  const reply = await rpc(worker, { type: 'get_state' });
+  const error = conflict();
+  if (error) return error;
+  if (rpcWorkers.get(ch) !== worker || worker.view !== view) return rejected('disconnected');
+  const state = sameSession(worker, reply.data);
+  if (!state) return rejected('unverified');
+  return deferAfterPreflight(ch, worker, text, author, position, state);
+}
+
+function deferredNotice(ch, text) {
+  const slot = slots.get(ch);
+  const message = `${slot ? `@${slot.nick}: ` : ''}${text}`;
+  try {
+    appendMessage(ch, { kind: 'system', text: message });
+  } catch {
+    broadcast('health-error', { channel: slot?.room ?? ch, text: message });
+  }
+}
+
+function discardDeferredPrompts(ch, worker) {
+  const queue = worker.deferred;
+  if (!queue) return;
+  worker.deferred = undefined;
+  clearTimeout(queue.timer);
+  const count = queue.messages.filter(({ text }) => text !== undefined).length;
+  if (queue.inFlight)
+    deferredNotice(ch, 'Queued prompt delivery unknown. Check this Pi session before resending.');
+  if (count) {
+    const prompts = count === 1 ? 'prompt was' : 'prompts were';
+    deferredNotice(ch, `${count} queued ${prompts} not sent. Nothing will be replayed.`);
+  }
+  if (listening && slots.has(ch) && rpcWorkers.get(ch) === worker)
+    broadcast('channels', getChannelList());
+}
+
+async function flushDeferredPrompts(ch, worker) {
+  const queue = worker.deferred;
+  if (!queue || queue.flushing) return;
+  const shared = slots.has(ch);
+  const canSteer = () =>
+    worker.compactionRetry || (!shared && queue.startedPhase === worker.promptPhase);
+  const currentTarget = () =>
+    listening &&
+    rpcWorkers.get(ch) === worker &&
+    worker.view === queue.view &&
+    slots.get(ch)?.targetToken === queue.token;
+  const current = () => queue === worker.deferred && currentTarget();
+  const blocked = () =>
+    worker.compacting ||
+    worker.control ||
+    worker.delivering ||
+    worker.screenshotRun ||
+    worker.ui.waiting ||
+    worker.registryPending ||
+    worker.enrolling ||
+    (worker.reservation && (!worker.reservation.ack || !canSteer())) ||
+    (worker.run && !canSteer()) ||
+    worker.prompting ||
+    [...worker.replies.values()].some(({ expected }) => expected === 'abort');
+  if (!current() || worker.unconfirmedMutation) return discardDeferredPrompts(ch, worker);
+  if (queue.messages.length && (queue.messages[0].text === undefined || blocked())) return;
+
+  clearTimeout(queue.timer);
+  queue.flushing = true;
+  try {
+    while (queue.messages[0]?.text !== undefined && !blocked()) {
+      const phase = worker.promptPhase;
+      const reply = await rpc(worker, { type: 'get_state' });
+      if (queue !== worker.deferred) return;
+      if (!current() || worker.unconfirmedMutation) return discardDeferredPrompts(ch, worker);
+      const state = sameSession(worker, reply.data);
+      if (!state) return discardDeferredPrompts(ch, worker);
+      if (blocked()) return;
+      if (phase !== worker.promptPhase) continue;
+      const steer = state.busy && canSteer();
+      if (
+        state.compacting ||
+        (steer ? shared && state.pending >= 4 : state.busy || state.pending)
+      ) {
+        // Some maintenance has no terminal RPC event (e.g. a branch summary).
+        // Recheck only after a positive blocked snapshot, never after sending a prompt.
+        queue.waitUntil ??= Date.now() + 120_000;
+        if (Date.now() >= queue.waitUntil) return discardDeferredPrompts(ch, worker);
+        queue.timer = setTimeout(() => void flushDeferredPrompts(ch, worker), 250);
+        return;
+      }
+      queue.waitUntil = undefined;
+      const { text: message } = queue.messages.shift();
+      queue.inFlight = true;
+      const previous = worker.reservation;
+      const hold =
+        shared && (worker.reservation = { settled: false, ack: false, needsSettle: true });
+      // Let Pi choose queued or started if the active run settles before it reads the prompt.
+      const sent = await rpc(worker, {
+        type: 'prompt',
+        message,
+        ...(steer && { streamingBehavior: 'steer' }),
+      });
+      if (!currentTarget()) {
+        if (queue === worker.deferred) discardDeferredPrompts(ch, worker);
+        return;
+      }
+      const disposition = sent.data?.disposition;
+      if (sent.ok && ['started', 'handled', ...(steer ? ['queued'] : [])].includes(disposition)) {
+        queue.inFlight = false;
+        // A delayed receipt cannot authorize steer past compaction or settlement.
+        if (disposition === 'started') queue.startedPhase = phase;
+      } else if (sent.error === 'failed') {
+        queue.inFlight = false;
+        if (current()) deferredNotice(ch, 'Pi rejected a queued prompt. It will not be retried.');
+      } else {
+        worker.stopWorker('queued prompt acknowledgement unknown');
+        return;
+      }
+      if (hold) {
+        hold.ack = true;
+        hold.needsSettle =
+          (sent.ok && disposition !== 'handled') || (previous?.needsSettle && !previous.settled);
+        void verifyReservation(ch, worker, hold);
+      }
+      if (!current()) return;
+    }
+  } finally {
+    queue.flushing = false;
+    if (current() && !queue.messages.length) {
+      worker.deferred = undefined;
+      if (slots.has(ch)) broadcast('channels', getChannelList());
+    }
+  }
+}
+
+function sendPromptToChannel(ch, text, author = 'rob', position) {
   const info = meta.channels[ch];
   if (!info) return { ok: false, error: 'disconnected' };
 
@@ -1308,6 +1545,10 @@ function sendPromptToChannel(ch, text, author = 'rob') {
   const owner = attachments.get(ch);
   const currentWorker = rpcWorkers.get(ch);
   if (currentWorker?.ready && currentWorker.ui.waiting) return { ok: false, error: 'needs-reply' };
+  if (canDeferPrompt(currentWorker)) return deferPrompt(ch, currentWorker, text, author, position);
+  if (currentWorker?.ready && currentWorker.compacting) return rejected('unverified');
+  if (currentWorker?.deferred?.messages[0] && currentWorker.deferred.messages[0] !== position)
+    return rejected('pending');
   if (blocksPrompt(owner || currentWorker)) {
     appendMessage(ch, {
       kind: 'system',
@@ -1571,7 +1812,7 @@ function handleBoardCommand(ch, cmd, parts, author) {
       worker.pending.length = 0;
       appendMessage(ch, { kind: 'system', text: `Cleared queued prompts for ${ch}` });
     } else if (worker) {
-      void abortWorker(worker).then((reply) => {
+      void abortWorker(ch, worker).then((reply) => {
         if (!reply.ok && rpcWorkers.get(ch) === worker)
           appendMessage(ch, { kind: 'system', text: 'Pi did not confirm the abort.' });
       });
@@ -1624,7 +1865,8 @@ function handleBoardCommand(ch, cmd, parts, author) {
   return {};
 }
 
-function abortWorker(worker) {
+function abortWorker(ch, worker) {
+  discardDeferredPrompts(ch, worker);
   const reply = rpc(worker, { type: 'abort' });
   // Abort can itself wait for an extension which did not pass an AbortSignal.
   worker.ui.cancel();
@@ -1652,7 +1894,7 @@ async function handleSlap(text, body) {
   if (!target.busy && !worker?.ui.waiting) return { ok: false, error: `#${name} is idle.` };
 
   if (worker) {
-    const reply = await abortWorker(worker);
+    const reply = await abortWorker(name, worker);
     if (!reply.ok)
       return {
         ok: false,
@@ -1780,7 +2022,10 @@ async function handleSlash(ch, token, text, body, author) {
     const priorHold = worker.reservation;
     const hold =
       slots.has(ch) && (worker.reservation = { ack: false, settled: false, needsSettle: true });
-    const result = await runWorkerSlash(worker, command, message);
+    if (!promptLike) worker.extensionCommands = (worker.extensionCommands ?? 0) + 1;
+    const result = await runWorkerSlash(worker, command, message).finally(() => {
+      if (!promptLike) worker.extensionCommands--;
+    });
     if (!currentTarget()) return rejected('disconnected');
     if (hold) {
       if (worker.unconfirmedMutation) {
@@ -1796,6 +2041,7 @@ async function handleSlash(ch, token, text, body, author) {
     return result;
   } finally {
     worker.registryPending--;
+    void flushDeferredPrompts(ch, worker);
   }
 }
 
@@ -1839,6 +2085,7 @@ function getChannelList() {
           ...m,
           status: workerClosing(key) ? 'closing' : slot.status,
           busy: slot.busy || !!w?.reservation,
+          ...(canDeferPrompt(w, true) && { deferText: true }),
           targetToken: slot.targetToken,
           ...channelConnection(slot),
           slashNames: w?.ready && w.sessionSettings ? [...w.slashCommands.keys()] : [],
@@ -1973,6 +2220,7 @@ async function invite(channel, body, raw) {
       worker.delivering ||
       worker.ui.waiting ||
       worker.pending.length ||
+      worker.deferred ||
       worker.prompting ||
       worker.unconfirmedMutation ||
       worker.unsettled.size ||
@@ -2098,6 +2346,7 @@ async function deliverScreenshot({ channel: ch, generation, view, text }, image,
     worker.enrolling ||
     worker.reservation ||
     worker.pending.length ||
+    worker.deferred ||
     worker.prompting ||
     worker.unsettled.size ||
     worker.ui.waiting ||
@@ -2140,6 +2389,7 @@ async function deliverScreenshot({ channel: ch, generation, view, text }, image,
     // Once matched, observe the first user event or settlement even after HTTP expiry.
     if (!shot?.run || !current()) shot?.observe('unknown');
     worker.delivering = false;
+    void flushDeferredPrompts(ch, worker);
   }
 }
 
@@ -2161,6 +2411,7 @@ async function verifyReservation(key, worker, hold) {
   if (!state.busy && !state.compacting && !state.pending && !worker.run) {
     worker.reservation = undefined;
     broadcast('channels', getChannelList());
+    void flushDeferredPrompts(key, worker);
   }
 }
 
@@ -2170,12 +2421,32 @@ async function deliverShared(channel, slot, body, payload, author, mode) {
   if (!worker?.ready) return rejected('offline');
   if (worker.ui.waiting) return rejected('needs-reply');
   if (!isPlainPrompt(payload) || Buffer.byteLength(payload) > 32768) return rejected('invalid');
+  if (!mode && canDeferPrompt(worker, true)) return deferPrompt(key, worker, payload, author);
+  if (mode) return deliverSharedPrompt(channel, slot, body, worker, payload, author, mode);
+  return withPromptPosition(key, worker, async (position) => {
+    if (worker.extensionCommands) {
+      const result = await deferExtensionMaintenance(key, worker, payload, author, position, () => {
+        if (!fencedSlot(meta.channels[channel.name], body, slot.nick)) return stale();
+        if (worker.ui.waiting) return rejected('needs-reply');
+      });
+      if (result) return result;
+    }
+    return deliverSharedPrompt(channel, slot, body, worker, payload, author, mode, position);
+  });
+}
+
+async function deliverSharedPrompt(channel, slot, body, worker, payload, author, mode, position) {
+  const key = slot.name;
   if (
     worker.delivering ||
     worker.control ||
     worker.registryPending ||
     worker.unconfirmedMutation ||
-    (!mode && (worker.reservation || slot.busy || worker.prompting)) ||
+    (!mode &&
+      (worker.reservation ||
+        worker.deferred?.messages[0] !== position ||
+        slot.busy ||
+        worker.prompting)) ||
     (mode && !slot.busy)
   )
     return rejected('busy');
@@ -2188,17 +2459,25 @@ async function deliverShared(channel, slot, body, payload, author, mode) {
       return stale();
     const state = sameSession(worker, preflight.data);
     if (!state) {
-      worker.stopWorker('could not verify idle state');
+      // The newer, already accepted drafts still get their own state check.
+      if (
+        preflight.ok ||
+        !position ||
+        !worker.deferred?.messages.some(({ text }) => text !== undefined)
+      )
+        worker.stopWorker('could not verify idle state');
       return rejected('unverified');
     }
-    if (
-      state.compacting ||
-      worker.ui.waiting ||
-      (!mode && (state.busy || state.pending || slot.busy))
-    )
+    if (worker.ui.waiting) return rejected('busy');
+    if (!mode) {
+      const result = deferAfterPreflight(key, worker, payload, author, position, state);
+      if (result) return result;
+    }
+    if (state.compacting || (!mode && (state.busy || state.pending || slot.busy)))
       return rejected('busy');
     if (mode && state.pending >= 4) return rejected('capacity');
     appendMessage(key, { kind: 'chat', author, assistant: false, text: payload });
+    if (position) worker.deferred.messages.shift();
     hold = worker.reservation = { settled: false, ack: false, needsSettle: true };
     const reply = await rpc(worker, {
       type: 'prompt',
@@ -2224,6 +2503,7 @@ async function deliverShared(channel, slot, body, payload, author, mode) {
     if (listening && rpcWorkers.get(key) === worker) {
       await verifyReservation(key, worker, worker.reservation);
       broadcast('channels', getChannelList());
+      void flushDeferredPrompts(key, worker);
     }
   }
 }
@@ -2294,8 +2574,8 @@ async function sharedSend(channel, token, text, body, author) {
   } else {
     if (!worker?.ready) return rejected('offline');
     if (['/stop', '/abort', '/slap'].includes(cmd)) {
-      if (!slot.busy && !worker.ui.waiting) return rejected('idle');
-      const reply = await abortWorker(worker);
+      if (!slot.busy && !worker.ui.waiting && !worker.deferred) return rejected('idle');
+      const reply = await abortWorker(key, worker);
       return fencedSlot(meta.channels[room], body, nick)
         ? { ok: reply.ok, ...(!reply.ok && { error: reply.error }) }
         : stale();
@@ -2369,7 +2649,8 @@ async function dispatchSessionControl(channel, view, control) {
     target.control ||
     target.enrolling ||
     target.delivering ||
-    (target.reservation && ['new', 'model', 'compact'].includes(control.action))
+    ((target.reservation || target.deferred) &&
+      ['new', 'model', 'compact'].includes(control.action))
   )
     return controlConflict('pending');
 
@@ -2377,6 +2658,8 @@ async function dispatchSessionControl(channel, view, control) {
   const controller = new AbortController();
   target.control = controller;
   target.controlAction = control.action;
+  const publishDeferral = slots.has(ch) && ['model', 'compact'].includes(control.action);
+  if (publishDeferral) broadcast('channels', getChannelList());
   try {
     if (control.action === 'new')
       return { result: await newConversation(ch, worker, controller.signal) };
@@ -2390,6 +2673,7 @@ async function dispatchSessionControl(channel, view, control) {
       worker.stopWorker('control outcome unknown');
       return controlConflict('unknown');
     }
+    if (worker && control.action === 'clearQueue' && result.ok) discardDeferredPrompts(ch, worker);
     if (managed && owner && control.action !== 'status' && !result.ok && result.error === 'timeout')
       owner.unconfirmedMutation = true;
     if (
@@ -2403,6 +2687,8 @@ async function dispatchSessionControl(channel, view, control) {
   } finally {
     target.control = undefined;
     target.controlAction = undefined;
+    if (publishDeferral) broadcast('channels', getChannelList());
+    if (worker) void flushDeferredPrompts(ch, worker);
     if (worker?.pendingReadout) {
       const refresh = worker.pendingReadout;
       worker.pendingReadout = undefined;
@@ -5036,7 +5322,7 @@ function renderHtml() {
       draftFor = undefined;
       updateComposer();renderRecipient();
     };
-    if (shared && !token.startsWith('/') && (!target.online || target.busy || target.waiting)) return {ok:false,error:target.waiting?'needs-reply':target.online?'busy':'offline'};
+    if (shared && !token.startsWith('/') && (!target.online || (target.busy && !target.deferText) || target.waiting)) return {ok:false,error:target.waiting?'needs-reply':target.online?'busy':'offline'};
     const clearedAlias = !shared && request?.alias && ownsDraft(text);
     const submittedDraft = draftFor;
     if (shared) {
@@ -5708,6 +5994,18 @@ async function routeRequest(req, res, url, base, local) {
     if (text.startsWith('!')) return controlResponse(res, { ok: false, error: 'shell-command' });
     const conflict = mutationConflict(ch, body);
     if (conflict) return controlResponse(res, conflict);
+    const worker = rpcWorkers.get(ch);
+    if (text && worker?.extensionCommands && !canDeferPrompt(worker)) {
+      const result = await withPromptPosition(ch, worker, async (position) => {
+        const prompt = text.trimEnd();
+        return (
+          (await deferExtensionMaintenance(ch, worker, prompt, author, position, () =>
+            res.destroyed ? rejected('disconnected') : mutationConflict(ch, body),
+          )) ?? sendPromptToChannel(ch, prompt, author, position)
+        );
+      });
+      return controlResponse(res, result ?? { ok: true });
+    }
     const result = text && sendPromptToChannel(ch, text.trimEnd(), author);
     controlResponse(res, result || { ok: true });
     return;
@@ -6022,6 +6320,7 @@ function canCheckReloadIdle() {
         !worker.delivering &&
         !worker.registryPending &&
         !worker.pending.length &&
+        !worker.deferred &&
         !worker.ui.waiting &&
         !worker.prompting &&
         !worker.control &&

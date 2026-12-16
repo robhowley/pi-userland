@@ -108,6 +108,7 @@ if (pidFile) {
 let ready = false;
 let nextState;
 let busy = false;
+let compacting = false;
 let level = 'off';
 let model = {
   provider: 'hidden-provider',
@@ -128,6 +129,8 @@ if (process.env.TEST_RPC_UI) {
     fs.unlinkSync(output);
     for (const event of events) {
       if (event.type === 'agent_settled') busy = false;
+      if (event.type === 'compaction_start') compacting = true;
+      if (event.type === 'compaction_end') compacting = false;
       send(event);
     }
   }, 15).unref();
@@ -153,7 +156,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         ? undefined
         : { ...model, input: commandConfig.modelInput ?? model.input },
       isStreaming: busy || commandConfig.stateBusy === true,
-      isCompacting: commandConfig.compacting === true,
+      isCompacting: compacting || commandConfig.compacting === true,
       thinkingLevel: level,
       pendingMessageCount:
         queue.steering.length + queue.followUp.length + (commandConfig.pending ?? 0),
@@ -315,6 +318,14 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       else respond();
       continue;
     }
+    if (compacting) {
+      send({
+        ...response,
+        success: false,
+        error: 'Cannot submit a prompt while compaction is in progress.',
+      });
+      continue;
+    }
     if (busy && !request.streamingBehavior) {
       send({ ...response, success: false, error: 'agent already processing' });
       continue;
@@ -328,10 +339,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     }
     if (commandConfig.breakAfterDispatch === request.message) process.exit(31);
     const lateAck = commandConfig.settleBeforeAck === request.message;
-    if (!lateAck) reply({ disposition: 'started' });
+    const heldAck = commandConfig.holdStartedAck === request.message;
+    if (heldAck) void holdReply('ack').then(() => reply({ disposition: 'started' }));
+    else if (!lateAck) reply({ disposition: 'started' });
     if (commandConfig.holdStart === request.message) await holdReply('start');
     send({ type: 'agent_start' });
-    if (request.message === 'hold run') {
+    if (request.message === 'hold run' || request.message === commandConfig.holdRun) {
       busy = true;
       if (commandConfig.toolStart) {
         send({ type: 'tool_execution_start', ...commandConfig.toolStart });
@@ -399,20 +412,16 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (request.type === 'set_session_name') {
     reply();
   } else if (request.type === 'compact') {
+    compacting = true;
+    send({ type: 'compaction_start', reason: 'manual' });
     const respond = () => {
-      if (commandConfig.rejectCompact) {
-        send({ ...response, success: false });
-      } else {
-        const result = { summary: 'private compaction', tokensBefore: 123 };
-        send({
-          type: 'compaction_end',
-          reason: 'manual',
-          result,
-          aborted: false,
-          willRetry: false,
-        });
-        reply(result);
-      }
+      compacting = false;
+      const result = commandConfig.rejectCompact
+        ? undefined
+        : { summary: 'private compaction', tokensBefore: 123 };
+      send({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+      if (result) reply(result);
+      else send({ ...response, success: false });
     };
     if (commandConfig.holdControls) void holdReply('compact').then(respond);
     else respond();
