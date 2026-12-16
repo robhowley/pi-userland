@@ -1,4 +1,4 @@
-import type { ChroniclesRuntime } from '../capture.js';
+import type { ChroniclesRuntime, FlushResult } from '../capture.js';
 import { historySearchArgs } from '../history-tools.js';
 import type { SearchInput } from '../index.js';
 import { resolveBundleSelection, type MemoryConfig } from './config.js';
@@ -97,7 +97,7 @@ export async function sessionPage(
   args: SearchInput,
   sourceId: string,
   runtime: ChroniclesRuntime,
-  partial: string[],
+  { issues: partial, currentSessionSyncPending }: FlushResult,
   signal?: AbortSignal,
 ) {
   // A source filter contributes to native scoring. Project only AFTER scanning the original ranked stream.
@@ -142,7 +142,7 @@ export async function sessionPage(
   return run.list(
     rows,
     args.limit ?? 5,
-    (matchingEntries) => ({ sourceId, matchingEntries, partial }),
+    (matchingEntries) => ({ sourceId, matchingEntries, partial, currentSessionSyncPending }),
     digest([total, ranks]),
     ranks.length < total!,
   );

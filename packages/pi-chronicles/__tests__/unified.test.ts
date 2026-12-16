@@ -54,7 +54,7 @@ function stubs() {
     })),
   } as unknown as MemorySearch;
   const runtime = {
-    flush: vi.fn(async () => undefined),
+    flush: vi.fn(async () => ({ issues: [] })),
     request: vi.fn(async () => ({
       hits: [{ sourceId: 'src', entryId: 'entry', snippet: 'original' }],
       total: 1,
@@ -103,6 +103,7 @@ describe('unified retrieval', () => {
       entryId: 'entry',
     });
     expect(res.partial).toEqual([]);
+    expect(res).not.toHaveProperty('currentSessionSyncPending');
     expect(memory.search).toHaveBeenCalledTimes(1);
     expect(runtime.request).toHaveBeenCalledWith(
       'search',
@@ -434,6 +435,7 @@ describe('cross-source grouping', () => {
       warnings: [],
       partial: false,
     } as never);
+    vi.mocked(runtime.flush).mockResolvedValueOnce({ issues: [], currentSessionSyncPending: true });
     vi.mocked(runtime.request).mockResolvedValue({
       entry: { sourceId: 'src', sessionId: 'original', sourcePath: '/sessions/original.jsonl' },
     });
@@ -448,6 +450,8 @@ describe('cross-source grouping', () => {
     );
     expect(res.knowledge.hits[0].linkedHistory[0].references[0].resolution).toBe('verified');
     expect(res.knowledge.hits[0].linkedHistory[0].sessionId).toBe('original');
+    expect(res).toMatchObject({ partial: [], currentSessionSyncPending: true });
+    expect(runtime.flush).toHaveBeenCalledExactlyOnceWith(undefined, 'search');
     expect(runtime.request).not.toHaveBeenCalledWith(
       'search',
       expect.anything(),
@@ -526,7 +530,7 @@ describe('explicit continuation', () => {
         memory,
         runtime,
         undefined,
-        { run, flushWarnings: [] },
+        { run, flush: { issues: [] } },
       );
       return JSON.parse(result.content[0]!.text.split('\n')[1]!);
     };
@@ -572,7 +576,7 @@ describe('explicit continuation', () => {
         memory,
         runtime,
         undefined,
-        { run, flushWarnings: [] },
+        { run, flush: { issues: [] } },
       );
       return JSON.parse(response.content[0]!.text.split('\n')[1]!);
     };

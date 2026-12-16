@@ -103,6 +103,12 @@ filters such as role, source and time. History accepts quoted phrases and
 boolean queries. Use `source: "history"` with a blank query for filtered browsing.
 Restricting independent search to knowledge does not suppress its history citations.
 
+When a search stops waiting after 100 ms for the current session to sync, it
+returns `currentSessionSyncPending: true` and searches committed records. This
+flag is omitted otherwise. It is not a `partial` warning or proof that anything
+is missing. If relevant very recent history is missing, retry after indexing
+has had time to catch up.
+
 | To read with `memory_read` | Locator and continuation |
 | --- | --- |
 | A note | `source: "knowledge"`, `bundle`, `path`. Pass `nextStartLine` as `startLine` and `nextColumnOffset` as `columnOffset` until both are `null`. Joining pages of an unchanged file preserves its text and line endings. |

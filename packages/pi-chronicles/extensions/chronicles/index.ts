@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type, type Static } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
-import { ChroniclesRuntime, runtimeOptions } from './capture.js';
+import { ChroniclesRuntime, runtimeOptions, type FlushResult } from './capture.js';
 import { HistoryFilters, historySearchArgs, statusText } from './history-tools.js';
 import { historyPolicy, loadOptions } from './options.js';
 import { blockedMemoryWrite, blockedMemoryWriteWithInvalidConfig } from './memory/access.js';
@@ -197,7 +197,7 @@ export async function unifiedSearch(
   memory: Pick<MemorySearch, 'search'>,
   runtime: ChroniclesRuntime,
   signal?: AbortSignal,
-  continuation?: { run: PageRun; flushWarnings: string[] },
+  continuation?: { run: PageRun; flush: FlushResult },
 ) {
   signal?.throwIfAborted();
   const source = args.source ?? 'all';
@@ -228,6 +228,7 @@ export async function unifiedSearch(
     query: string;
     source: string;
     partial: string[];
+    currentSessionSyncPending?: true;
     knowledge?: { hits: KnowledgeResultHit[]; [key: string]: unknown };
   } = { query: args.query, source, partial };
   let knowledgeHits: KnowledgeResultHit[] = [];
@@ -242,9 +243,9 @@ export async function unifiedSearch(
   const historyPage = doHistory
     ? (async () => {
         try {
-          partial.push(
-            ...(continuation?.flushWarnings ?? (await runtime.flush(signal, 'search')) ?? []),
-          );
+          const flush = continuation?.flush ?? (await runtime.flush(signal, 'search'));
+          partial.push(...flush.issues);
+          if (flush.currentSessionSyncPending) result.currentSessionSyncPending = true;
           signal?.throwIfAborted();
           return (await runtime.request(
             'search',
@@ -380,7 +381,9 @@ export async function unifiedSearch(
   let canResolveLinks = historyAvailable;
   if (canResolveLinks && !doHistory && linkedSourceIds(knowledgeHits).size) {
     try {
-      partial.push(...((await runtime.flush(signal, 'search')) ?? []));
+      const flush = await runtime.flush(signal, 'search');
+      partial.push(...flush.issues);
+      if (flush.currentSessionSyncPending) result.currentSessionSyncPending = true;
     } catch (error) {
       signal?.throwIfAborted();
       partial.push(`history index sync failed before provenance lookup: ${message(error)}`);
@@ -655,15 +658,12 @@ export default function chronicles(pi: ExtensionAPI): void {
           resolveBundleSelection(config, args.bundles);
           if (!args.page.cursor) await ensureMemorySetup(config);
         }
-        const flushWarnings = mode === 'knowledge' ? [] : await runtime.flush(signal, 'search');
+        const flush = mode === 'knowledge' ? { issues: [] } : await runtime.flush(signal, 'search');
         const run = await openPage(args, ctx, optionsFor(), config, signal);
         if (args.page.mode === 'session')
-          return sessionPage(run, args, args.page.sourceId, runtime, flushWarnings, signal);
+          return sessionPage(run, args, args.page.sourceId, runtime, flush, signal);
         if (mode === 'knowledge') return knowledgePage(run, args, config!, memory, signal);
-        return unifiedSearch(args, () => config!, history, memory, runtime, signal, {
-          run,
-          flushWarnings,
-        });
+        return unifiedSearch(args, () => config!, history, memory, runtime, signal, { run, flush });
       }
       return unifiedSearch(
         args,

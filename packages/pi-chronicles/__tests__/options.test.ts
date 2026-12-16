@@ -10,7 +10,7 @@ import type {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChroniclesRuntime } from '../extensions/chronicles/capture.js';
 import { DaemonClient } from '../extensions/chronicles/daemon-client.js';
-import chronicles from '../extensions/chronicles/index.js';
+import chronicles, { type SearchInput } from '../extensions/chronicles/index.js';
 import {
   loadMemoryConfig,
   resolveBundleSelection,
@@ -85,8 +85,18 @@ function hooks() {
         systemPrompt: string;
       }>,
     command: (action: string) => registerCommand.mock.calls[0]![1].handler(action, ctx),
-    search: (source: 'history' | 'knowledge' | 'all' = 'history', signal?: AbortSignal) =>
-      tool.execute('test', { source, query: 'test' }, signal, undefined, ctx),
+    search: (
+      source: SearchInput['source'] = 'history',
+      signal?: AbortSignal,
+      page?: SearchInput['page'],
+    ) =>
+      tool.execute(
+        'test',
+        { source, query: 'test', ...(page && { page }) },
+        signal,
+        undefined,
+        ctx,
+      ),
   };
 }
 
@@ -277,6 +287,7 @@ describe('Chronicles enable settings', () => {
         const result = JSON.parse(block.text.split('\n')[1]!);
         expect(result.history.sessions).toMatchObject([{ sourceId: 'fixture' }]);
         expect(result.knowledge).toBeUndefined();
+        expect(result).not.toHaveProperty('currentSessionSyncPending');
         const noLiveFile =
           'No persisted session file; searching the archive without automatic reconciliation.';
         expect(result.partial).toEqual(
@@ -534,7 +545,9 @@ describe('Chronicles enable settings', () => {
     const partial = async () => {
       const block = (await ext.search()).content[0]!;
       if (block.type !== 'text') throw new Error('expected search text');
-      return JSON.parse(block.text.split('\n').slice(1).join('\n')).partial as string[];
+      const result = JSON.parse(block.text.split('\n')[1]!);
+      expect(result).not.toHaveProperty('currentSessionSyncPending');
+      return result.partial as string[];
     };
     try {
       expect((await partial()).join(' ')).toContain('backfill is running');
@@ -561,20 +574,27 @@ describe('Chronicles enable settings', () => {
     }
   });
 
-  it.each(['deferred', 'rewrite_pending', 'missing'])(
+  it.each(['deferred', 'rewrite_pending', 'missing', 'error'])(
     'search discloses %s and still queries committed records',
     async (status) => {
       await settings('global', { memory: off });
       vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async (op) =>
-        op === 'sync' ? { sources: [{ status }] } : { scanned: 1, hits: [], total: 0 },
+        op === 'sync'
+          ? { sources: [{ status, error: 'fixture read error' }] }
+          : { scanned: 1, hits: [], total: 0 },
       );
       const ext = hooks();
       try {
         await ext.command('sync'); // includes a completed scan; now search observes the live-file result
         const block = (await ext.search()).content[0]!;
         if (block.type !== 'text') throw new Error('expected search text');
-        const data = JSON.parse(block.text.split('\n').slice(1).join('\n'));
-        expect(data.partial).toEqual([expect.stringContaining(status)]);
+        const data = JSON.parse(block.text.split('\n')[1]!);
+        expect(data.partial).toEqual([
+          expect.stringContaining(
+            status === 'error' ? 'Cannot index current session: fixture read error' : status,
+          ),
+        ]);
+        expect(data).not.toHaveProperty('currentSessionSyncPending');
         expect(data.history.totalMatches).toBe(0);
       } finally {
         await ext.fire('session_shutdown');
@@ -582,31 +602,69 @@ describe('Chronicles enable settings', () => {
     },
   );
 
-  it('does not wait behind a writer occupied by another session', async () => {
-    await settings('global', { memory: off });
-    let release!: () => void;
-    const busy = new Promise<void>((done) => {
-      release = done;
-    });
-    vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async (op) => {
-      if (op === 'sync') {
-        await busy;
-        return { sources: [{ status: 'unchanged' }] };
+  it.each([
+    ['legacy history', 'history', undefined],
+    ['legacy mixed', 'all', undefined],
+    ['structured history', 'all', { mode: 'history' }],
+    ['structured session', 'history', { mode: 'session', sourceId: 'fixture' }],
+  ] as const)(
+    '%s search reports a busy writer as freshness metadata only',
+    async (_name, source, page) => {
+      const indexDir = join(directory, 'index');
+      await mkdir(indexDir);
+      await writeFile(join(indexDir, 'meta.json'), '{}');
+      vi.useFakeTimers();
+      let release!: () => void;
+      const busy = new Promise<void>((done) => {
+        release = done;
+      });
+      let startSync!: () => void;
+      const syncStarted = new Promise<void>((done) => {
+        startSync = done;
+      });
+      vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async (op) => {
+        if (op === 'sync') {
+          startSync();
+          await busy;
+          return { sources: [{ status: 'unchanged' }] };
+        }
+        if (op === 'scan_history') return { scanned: 1 };
+        if (op === 'status') return { indexDir };
+        if (op === 'knowledge_search')
+          return { hits: [], bundles: [], warnings: [], partial: false };
+        if (op === 'search') return { hits: [{ sourceId: 'fixture', entryId: 'one' }], total: 1 };
+        throw new Error(`Unexpected ${op}`);
+      });
+      const ext = hooks();
+      const search = async () => {
+        const block = (await ext.search(source, undefined, page)).content[0]!;
+        if (block.type !== 'text') throw new Error('expected search text');
+        return JSON.parse(block.text.split('\n')[1]!);
+      };
+      try {
+        await ext.fire('session_start');
+        await vi.advanceTimersByTimeAsync(0); // Finish the startup scan before holding live sync.
+        const pending = search();
+        await syncStarted;
+        await vi.advanceTimersByTimeAsync(100);
+        const result = await pending;
+        expect(result).toMatchObject({ partial: [], currentSessionSyncPending: true });
+        if (page?.mode === 'session')
+          expect(result.matchingEntries).toMatchObject([{ entryId: 'one' }]);
+        else expect(result.history.sessions).toMatchObject([{ sourceId: 'fixture' }]);
+        if (page) expect(result.page).toEqual({ mode: page.mode, status: 'done' });
+
+        release();
+        const fresh = await search();
+        expect(fresh).not.toHaveProperty('currentSessionSyncPending');
+        expect(result).toEqual({ ...fresh, currentSessionSyncPending: true });
+      } finally {
+        release();
+        await ext.fire('session_shutdown');
+        vi.useRealTimers();
       }
-      return { scanned: 1, hits: [], total: 0 };
-    });
-    const ext = hooks();
-    try {
-      await ext.fire('session_start');
-      // Let the local scan finish. The writer is still busy on an unrelated client's request.
-      await new Promise<void>((done) => setImmediate(done));
-      const block = (await ext.search()).content[0]!;
-      expect(block).toMatchObject({ text: expect.stringContaining('sync is still running') });
-    } finally {
-      release();
-      await ext.fire('session_shutdown');
-    }
-  });
+    },
+  );
 
   it('reports missing roots, deferred files and the current-file result on forced sync and status', async () => {
     await settings('global', { memory: off });

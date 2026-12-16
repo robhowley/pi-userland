@@ -19,6 +19,11 @@ export interface RuntimeOptions {
   historyPolicy?: () => HistoryPolicy;
 }
 
+export interface FlushResult {
+  issues: string[];
+  currentSessionSyncPending?: true;
+}
+
 export function runtimeOptions(): RuntimeOptions {
   const agentDir = expandPath(getAgentDir());
   const roots = [
@@ -300,9 +305,10 @@ export class ChroniclesRuntime {
   }
 
   /** A shared writer can be busy in another Pi process. Never make retrieval wait for a backfill. */
-  async flush(signal?: AbortSignal, mode?: 'search'): Promise<string[]> {
+  async flush(signal?: AbortSignal, mode?: 'search'): Promise<FlushResult> {
     signal?.throwIfAborted();
-    const issues: string[] = [];
+    const result: FlushResult = { issues: [] };
+    const { issues } = result;
     if (mode === 'search' && !this.file && !this.scanning) {
       issues.push(
         'No persisted session file; searching the archive without automatic reconciliation.',
@@ -343,8 +349,7 @@ export class ChroniclesRuntime {
           );
         const current = await Promise.race(waits);
         signal?.throwIfAborted();
-        if (!current)
-          issues.push('Current session sync is still running; searching committed records.');
+        if (!current) result.currentSessionSyncPending = true;
       } catch (error) {
         signal?.throwIfAborted();
         if (generation.aborted || mode !== 'search') throw error;
@@ -359,7 +364,7 @@ export class ChroniclesRuntime {
     if (mode === 'search' && this.scanIssue) issues.push(this.scanIssue);
     if (mode === 'search' && this.scanWarning && this.scanWarning !== this.lastSync?.warning)
       issues.push(this.scanWarning);
-    return issues;
+    return result;
   }
 
   async syncHistory() {

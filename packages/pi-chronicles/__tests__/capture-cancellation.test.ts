@@ -84,7 +84,7 @@ it('abandons only the cancelled search wait and leaves an independent waiter the
   expect(generation?.aborted).toBe(false);
   expect(getEventListeners(owner.signal, 'abort')).toHaveLength(0);
   held.resolve(indexed);
-  await expect(survivor).resolves.toEqual([]);
+  await expect(survivor).resolves.toStrictEqual({ issues: [] });
   expect(request).toHaveBeenCalledTimes(2);
   expect(request.mock.calls[1]?.[2]).toBe(generation);
   expect(onError).not.toHaveBeenCalled();
@@ -138,10 +138,13 @@ it.each([false, true])(
       await vi.advanceTimersByTimeAsync(24);
       expect(completed).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
-      await expect(survivor).resolves.toEqual([expect.stringContaining('sync is still running')]);
+      await expect(survivor).resolves.toStrictEqual({
+        issues: [],
+        currentSessionSyncPending: true,
+      });
     }
     ordinary.resolve(indexed);
-    if (!timesOut) await expect(survivor).resolves.toEqual([]);
+    if (!timesOut) await expect(survivor).resolves.toStrictEqual({ issues: [] });
     await vi.advanceTimersByTimeAsync(0);
     expect(request).toHaveBeenCalledTimes(2);
   },
@@ -154,11 +157,28 @@ it('detaches a timed-out search listener and handles a shared failure even with 
   const owner = new AbortController();
   const timedOut = value.flush(owner.signal, 'search');
   await vi.advanceTimersByTimeAsync(100);
-  await expect(timedOut).resolves.toEqual([expect.stringContaining('sync is still running')]);
+  await expect(timedOut).resolves.toStrictEqual({ issues: [], currentSessionSyncPending: true });
   expect(getEventListeners(owner.signal, 'abort')).toHaveLength(0);
   held.reject(new Error('late failure'));
   await vi.advanceTimersByTimeAsync(0);
   expect(onError.mock.calls).toEqual([['late failure']]);
+});
+
+it('retains the preceding sync warning when a new search wait times out', async () => {
+  const { value, request } = await capture();
+  const warning = 'write committed; refresh failed';
+  request.mockResolvedValueOnce({ sources: [{ status: 'indexed', warning }] });
+  await expect(value.flush(undefined, 'search')).resolves.toStrictEqual({ issues: [warning] });
+
+  const held = gate<unknown>();
+  request.mockReturnValueOnce(held.promise);
+  const pending = value.flush(undefined, 'search');
+  await vi.advanceTimersByTimeAsync(100);
+  await expect(pending).resolves.toStrictEqual({
+    issues: [warning],
+    currentSessionSyncPending: true,
+  });
+  held.resolve(indexed);
 });
 
 it('makes one freshly policy-checked shutdown attempt with newer bytes after an older failure', async () => {
