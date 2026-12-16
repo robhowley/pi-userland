@@ -1040,6 +1040,10 @@ test('a killed terminal cannot bridge or detach its replacement while its close 
 
     await old.emit('input', { source: 'interactive', text: 'old terminal echo' });
     await old.emit('agent_start');
+    await old.emit('message_update', {
+      message: { role: 'assistant' },
+      assistantMessageEvent: { type: 'text_delta', delta: 'old partial reply' },
+    });
     expect
       .soft(await messages('desk'))
       .not.toContainEqual(expect.objectContaining({ text: 'old terminal echo' }));
@@ -1408,6 +1412,105 @@ test('attached chat emits the exact nick and role even when the terminal human h
       expect.objectContaining({ ...chat(true), fromTerminal: true, text }),
     ]);
   } finally {
+    await terminal.command('detach');
+  }
+});
+
+test('attached assistant text reports writing once per phase and bridges only final chat', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = extension();
+  const posts: unknown[] = [];
+  vi.stubGlobal('fetch', (...args: Parameters<typeof harness.fetchBoard>) => {
+    if (new URL(args[0]).pathname === '/api/bridge')
+      posts.push(JSON.parse(args[1]!.body as string));
+    return harness.fetchBoard(...args);
+  });
+  const update = (type: string, delta = 'partial text', role = 'assistant') =>
+    terminal.emit('message_update', { message: { role }, assistantMessageEvent: { type, delta } });
+  const finish = (text: string) =>
+    terminal.emit('message_end', {
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    });
+  const owner = { channel: 'desk', attachmentId: expect.any(String) };
+  const status = (status: string, busy = true) => ({ ...owner, status, busy });
+  const chat = (message: string) => ({
+    ...owner,
+    author: 'desk',
+    assistant: true,
+    kind: 'chat',
+    message,
+  });
+  try {
+    await terminal.command('desk');
+    await terminal.emit('agent_start');
+    for (const type of ['thinking_delta', 'toolcall_delta', 'text_start', 'text_end'])
+      await update(type);
+    await update('text_delta', 'not from the assistant', 'toolResult');
+    await update('text_delta', '');
+    expect(posts).toEqual([status('thinking...')]);
+
+    await update('text_delta');
+    await update('text_delta', 'another partial');
+    expect(posts).toEqual([status('thinking...'), status('writing response...')]);
+    expect(await state('desk')).toMatchObject({ status: 'writing response...', busy: true });
+    expect(await messages('desk')).not.toContainEqual(expect.objectContaining({ kind: 'chat' }));
+
+    await finish('Checking the files.');
+    await terminal.emit('tool_execution_start', { toolName: 'read' });
+    expect(await state('desk')).toMatchObject({ status: 'running read', busy: true });
+    await update('text_delta');
+    await update('text_delta');
+    await finish('The files are checked.');
+    await terminal.emit('agent_settled');
+    expect(posts).toEqual([
+      status('thinking...'),
+      status('writing response...'),
+      chat('Checking the files.'),
+      status('running read'),
+      status('writing response...'),
+      chat('The files are checked.'),
+      status('idle', false),
+    ]);
+    expect(await state('desk')).toMatchObject({ status: 'idle', busy: false });
+  } finally {
+    await terminal.command('detach');
+  }
+});
+
+test('attached writing follows an in-flight initial busy update', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const terminal = extension();
+  terminal.isIdle.mockReturnValue(false);
+  let releaseBusy!: () => void;
+  const held = new Promise<void>((resolve) => {
+    releaseBusy = resolve;
+  });
+  const statuses: string[] = [];
+  vi.stubGlobal('fetch', async (...args: Parameters<typeof harness.fetchBoard>) => {
+    if (new URL(args[0]).pathname === '/api/bridge') {
+      const { status } = JSON.parse(args[1]!.body as string);
+      statuses.push(status);
+      if (status === 'busy') await held;
+    }
+    return harness.fetchBoard(...args);
+  });
+  const attaching = terminal.command('desk');
+  try {
+    await waitFor(() => statuses.includes('busy'), 'initial busy update');
+    const writing = terminal.emit('message_update', {
+      message: { role: 'assistant' },
+      assistantMessageEvent: { type: 'text_delta', delta: 'started while attaching' },
+    });
+    await Promise.resolve();
+    expect(statuses).toEqual(['busy']);
+    releaseBusy();
+    await Promise.all([attaching, writing]);
+    expect(statuses).toEqual(['busy', 'writing response...']);
+    expect(await state('desk')).toMatchObject({ status: 'writing response...', busy: true });
+  } finally {
+    releaseBusy();
     await terminal.command('detach');
   }
 });

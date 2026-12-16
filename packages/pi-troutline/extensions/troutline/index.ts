@@ -21,6 +21,7 @@ import { requestWatch } from '../../server/watch-control.mjs';
 
 const USAGE =
   '/troutline [channel] to start and attach; /troutline detach (or off) to disconnect; /troutline stop to stop the board.';
+const WRITING_STATUS = 'writing response...';
 
 type BoardHealth = {
   ok?: unknown;
@@ -34,6 +35,8 @@ type Attachment = {
   attachmentId: string;
   controller: AbortController;
   readoutRevision: number;
+  writing: boolean;
+  lastStatusPost?: Promise<void>;
 };
 
 function hostCli() {
@@ -281,6 +284,19 @@ export default function (pi: ExtensionAPI) {
     if (!attachment) return;
     const { channel, attachmentId } = attachment;
     return postUpdate('/api/bridge', { ...update, channel, attachmentId });
+  }
+
+  function bridgeStatus(status: string, busy: boolean) {
+    const current = attachment;
+    if (!current) return;
+    const writing = status === WRITING_STATUS;
+    if (writing && current.writing) return;
+    current.writing = writing;
+    // The attach command's initial busy update can overlap Pi's serial lifecycle events.
+    current.lastStatusPost = Promise.resolve(current.lastStatusPost).then(() =>
+      attachment === current ? bridge({ status, busy }) : undefined,
+    );
+    return current.lastStatusPost;
   }
 
   function publishReadout(ctx: ExtensionContext) {
@@ -553,16 +569,18 @@ export default function (pi: ExtensionAPI) {
               'Board did not return an attachment ID. Restart the board and retry /troutline.',
             );
           }
-          const current = {
+          const current: Attachment = {
             channel: info.channel,
             attachmentId: info.attachmentId,
             controller: new AbortController(),
             readoutRevision: 0,
+            writing: false,
           };
           attachment = current;
           await startEventStream(current, ctx);
           if (attachment === current) await publishReadout(ctx);
-          if (attachment === current && !ctx.isIdle()) await bridge({ status: 'busy', busy: true });
+          if (attachment === current && !current.lastStatusPost && !ctx.isIdle())
+            await bridgeStatus('busy', true);
           if (attachment !== current) return;
           ctx.ui.setStatus('troutline', `IRC #${info.channel}`);
           ctx.ui.notify(`Attached to #${info.channel} → ${info.lanUrl || lanUrl}`, 'info');
@@ -594,17 +612,23 @@ export default function (pi: ExtensionAPI) {
     return { action: 'continue' };
   });
 
-  pi.on('agent_start', async () => {
-    await bridge({ status: 'thinking...', busy: true });
-  });
+  pi.on('agent_start', () => bridgeStatus('thinking...', true));
 
-  pi.on('tool_execution_start', async (event) => {
-    if (!attachment) return;
-    await bridge({ status: `running ${event.toolName}`, busy: true });
+  pi.on('tool_execution_start', (event) => bridgeStatus(`running ${event.toolName}`, true));
+
+  pi.on('message_update', (event) => {
+    if (
+      event.message.role !== 'assistant' ||
+      event.assistantMessageEvent.type !== 'text_delta' ||
+      !event.assistantMessageEvent.delta
+    )
+      return;
+    return bridgeStatus(WRITING_STATUS, true);
   });
 
   pi.on('message_end', async (event) => {
     if (!attachment || event.message.role !== 'assistant') return;
+    attachment.writing = false;
     const text = event.message.content
       .filter((block) => block.type === 'text')
       .map((block) => block.text)
@@ -623,7 +647,7 @@ export default function (pi: ExtensionAPI) {
   pi.on('agent_settled', async (_event, ctx) => {
     // Pi has persisted the turn by this event, unlike message_end.
     void publishReadout(ctx);
-    await bridge({ status: 'idle', busy: false });
+    await bridgeStatus('idle', false);
   });
 
   pi.on('session_compact', (_event, ctx) => {
