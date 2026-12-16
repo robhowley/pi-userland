@@ -82,6 +82,7 @@ const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
 const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
 const OPEN_ARGS_PREFIX = /^(?:(\S+)(?:\s+(--cwd)(?=\s|$))?)?\s*/;
+const OPEN_ALL_COMMAND = '/open --nick *';
 const WORKER_SESSION_COMMANDS = {
   '/new': { description: 'Start a fresh Pi conversation.' },
   '/reload': { description: 'Reload Pi resources in the same worker without sending a prompt.' },
@@ -103,7 +104,7 @@ const BOARD_COMMANDS = {
   '/open': {
     args: '<channel> [--cwd "/absolute/path"] [prompt]',
     description:
-      'Start or reopen a browser worker. For a new channel only, --cwd sets the host directory. Type a space after --cwd for any published paths; Tab or tap fills one, and Enter runs the command. You can also type a path. Use plain prompt text. To wake a single worker without a prompt, type /open <channel> with nothing after the name. In a shared room, type /open --nick <nick> to wake only that member without a prompt.',
+      'Start or reopen a browser worker. For a new channel only, --cwd sets the host directory. Type a space after --cwd for any published paths; Tab or tap fills one, and Enter runs the command. You can also type a path. Use plain prompt text. To wake a single worker without a prompt, type /open <channel> with nothing after the name. In a shared room, type /open --nick <nick> to wake only that member without a prompt. Use /open --nick * to wake all offline members.',
   },
   ...WORKER_SESSION_COMMANDS,
   '/scan': { description: 'Print this channel’s roster in this browser only.' },
@@ -2307,17 +2308,14 @@ function fencedSlot(channel, body, nick) {
   const slot = slots.get(memberKey(channel.name, member));
   if (slot && slot.targetToken === body.targetToken) return slot;
 }
-function availableSlots(enrolling) {
+function sharedCapacity(enrolling) {
   const cohort = [...rpcChildren.keys()].filter((key) => slots.has(key));
-  return (
-    cohort.length + (enrolling ? 2 : 1) <= 8 &&
-    Number(!!enrolling && !enrolling.probed) +
-      cohort.filter((key) => {
-        const w = rpcWorkers.get(key);
-        return w && (!w.ready || !w.probed);
-      }).length <
-      2
-  );
+  if (cohort.length + (enrolling ? 2 : 1) > 8) return 'workers';
+  const starting = cohort.filter((key) => {
+    const worker = rpcWorkers.get(key);
+    return worker && (!worker.ready || !worker.probed);
+  }).length;
+  if (starting + Number(!!enrolling && !enrolling.probed) >= 2) return 'starts';
 }
 function roomDirectoryConflict(room, shared, directory) {
   for (const member of shared.members) {
@@ -2353,7 +2351,7 @@ async function invite(channel, body, raw) {
   if (channel.shared) {
     if (!fencedRoom(channel, body, true) || channel.shared.closed) return stale();
     if (channel.shared.members.some((m) => m.nick === nick)) return rejected('Already a member.');
-    if (channel.shared.members.length === 4 || !availableSlots()) return rejected('capacity');
+    if (channel.shared.members.length === 4 || sharedCapacity()) return rejected('capacity');
     const directory = checkRoomDirectory(channel.shared);
     const conflict = roomDirectoryConflict(room, channel.shared, directory);
     if (conflict) return rejected(conflict);
@@ -2394,7 +2392,7 @@ async function invite(channel, body, raw) {
       const state = sameSession(worker, reply.data);
       if (!state || occupied() || state.busy || state.pending || state.compacting)
         return rejected('busy');
-      if (!availableSlots(worker)) return rejected('capacity');
+      if (sharedCapacity(worker)) return rejected('capacity');
       const pin = cwdIdentity(worker.cwd);
       const selection = selectionFor(room);
       if (
@@ -2668,7 +2666,59 @@ async function deliverSharedPrompt(channel, slot, body, worker, payload, author,
   }
 }
 
-async function sharedSend(channel, token, text, body, author) {
+const pendingRoomOpens = new Map();
+
+async function openOfflineMembers({ name: room, shared }, body, res) {
+  if (pendingRoomOpens.has(room)) return rejected('Offline members are already being opened.');
+  const pending = new Map();
+  for (const member of shared.members) {
+    const key = memberKey(room, member);
+    if (!rpcWorkers.has(key)) {
+      pending.set(key, {
+        nick: member.nick,
+        token: slots.get(key).targetToken,
+        closing: workerClosing(key),
+      });
+    }
+  }
+  const started = [],
+    blocked = [];
+  pendingRoomOpens.set(room, pending);
+  try {
+    let deadline = performance.now() + WORKER_START_TIMEOUT;
+    while (pending.size && !res.destroyed) {
+      for (const [key, target] of pending) {
+        let reason;
+        const current = meta.channels[room];
+        if (!fencedRoom(current, body, true) || current.shared.closed) reason = 'room changed';
+        else if (target.canceled) reason = 'canceled by /kill';
+        else if (target.closing || workerClosing(key)) reason = 'still closing';
+        else if (!rpcWorkers.has(key)) {
+          if (slots.get(key)?.targetToken !== target.token) reason = 'worker changed';
+          else {
+            const limit = sharedCapacity();
+            // Wait only for the concurrent-start limit. Nothing here reserves a worker slot.
+            if (limit === 'starts' && performance.now() < deadline) continue;
+            if (limit === 'starts') reason = 'timed out waiting for a startup slot';
+            else if (limit === 'workers') reason = 'worker limit reached';
+            else if (ensureRpcWorker(key)) {
+              started.push(target.nick);
+              deadline = performance.now() + WORKER_START_TIMEOUT;
+            } else reason = 'could not open the saved worker';
+          }
+        }
+        pending.delete(key);
+        if (reason) blocked.push({ nick: target.nick, reason });
+      }
+      if (pending.size) await delay(50);
+    }
+    return { ok: true, openAll: { started, blocked } };
+  } finally {
+    pendingRoomOpens.delete(room);
+  }
+}
+
+async function sharedSend(channel, token, text, body, author, res) {
   const { name: room, shared } = channel;
   const cmd = token.toLowerCase();
   const parts = text.trim().split(/\s+/);
@@ -2677,6 +2727,8 @@ async function sharedSend(channel, token, text, body, author) {
   const memberFlag = ['/kill', '/open'].includes(cmd) && named?.startsWith('--');
   if (memberFlag && (named !== '--nick' || parts.length !== 3))
     return rejected('Use --nick <nick>.');
+  if (body.text === OPEN_ALL_COMMAND)
+    return fencedRoom(channel, body, true) ? openOfflineMembers(channel, body, res) : stale();
   if (cmd === '/kill' && !memberFlag) {
     if (
       parts.length > 2 ||
@@ -2721,9 +2773,11 @@ async function sharedSend(channel, token, text, body, author) {
   } else if (memberFlag && cmd === '/open') {
     if (worker) return { ok: true };
     if (workerClosing(key)) return rejected('closing');
-    if (!availableSlots()) return rejected('capacity');
+    if (sharedCapacity()) return rejected('capacity');
     if (!ensureRpcWorker(key)) return rejected('Could not open the saved worker.');
   } else if (memberFlag && cmd === '/kill') {
+    const pending = pendingRoomOpens.get(room)?.get(key);
+    if (pending) pending.canceled = true;
     if (worker) {
       releaseWorker(key, worker);
       terminateChild(worker.proc, worker.ready ? 'SIGTERM' : 'SIGKILL');
@@ -4367,6 +4421,7 @@ function renderHtml() {
   let tabMarkup;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
   const workerSessionNames = ${JSON.stringify(workerSessionNames)};
+  const openAllCommand = ${JSON.stringify(OPEN_ALL_COMMAND)};
   let sessionDialogGuard;
   const slapCommand = '/slap';
   const multilineCommandNotice = 'Commands starting with / or ! must be on one line. Remove the line breaks, or start a prompt with plain text.';
@@ -4792,6 +4847,7 @@ function renderHtml() {
     const command=text.startsWith('/') && sendTarget(text);
     const stale=!command && composer.value && (draftFor?.roomId!==room.roomId || draftFor.memberId!==m?.id || draftFor.targetToken!==m?.targetToken);
     line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) : 'To '+nick+(m?.id===room.defaultMemberId?' (default)':'')+' · '+(!controlsConnected || reconciling?'disconnected; last known':!m?'unknown member':m.busy?'busy':m.status)+(m?.readout?' · '+m.readout.modelId:'');
+    if (composer.value===openAllCommand) line.textContent=(draftFor?.sending?'Opening offline members in #':'Offline members in #')+room.name;
     if (stale) line.textContent+=' · Target changed; edit the draft.';
     const notice=draftFor?.retryNotice || draftFor?.inviteNotice;
     if (notice) line.textContent+=' · '+notice;
@@ -5740,6 +5796,7 @@ function renderHtml() {
     const [token, named] = text.trimStart().split(/\\s+/, 2);
     const cmd = token.toLowerCase();
     const room=currentRoom();
+    if (text===openAllCommand) return room?.members ? {target:room} : {error:'Not a current shared room.'};
     const words=text.trim().split(/\\s+/);
     if (cmd==='/open' && named && !named.startsWith('--')) {
       const dest=[...channels,...closedRooms].find(c=>c.name===sanitizeTarget(named));
@@ -5908,7 +5965,7 @@ function renderHtml() {
     if (request?.restoredAliasDraft) return data;
     // Other sends still clear on acknowledgement even after their own channels event (e.g. /kill).
     if (!clearedAlias && data.ok && ownsDraft(text)) clearDraft();
-    if (nav !== navigation || epoch !== controlEpoch) return;
+    if (nav !== navigation || (text !== openAllCommand && epoch !== controlEpoch)) return;
     if (data.setTheme) {
       applyTheme(data.setTheme);
     }
@@ -5968,7 +6025,7 @@ function renderHtml() {
     if (slash) slashRequest = request;
     slashDismissed = text;
     closeSlash();
-    if (slap || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
+    if (slap || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
     try {
       const data = await sendRaw(text, request);
       if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
@@ -5983,7 +6040,16 @@ function renderHtml() {
         }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.', true);
       } else {
         if (slap) showSlap(data.slapTarget);
-        else if (data.toggleSession && data.memberId) choosePanel(data.memberId);
+        else if (data.openAll) {
+          const {started, blocked}=data.openAll;
+          const summary=[
+            started.length ? 'Started reopening: '+started.join(', ')+'.' : '',
+            blocked.length ? 'Not reopened: '+blocked.map(({nick,reason})=>nick+' ('+reason+')').join(', ')+'.' : '',
+          ].filter(Boolean).join(' ') || 'No offline members to reopen.';
+          const pinned=logPinned();
+          appendMsgDom({channel:currentChannel,kind:'system',text:summary});
+          if (pinned) log.scrollTop=log.scrollHeight;
+        } else if (data.toggleSession && data.memberId) choosePanel(data.memberId);
         else if (data.toggleSession) toggleSession();
         else if (data.generation) showControlResult({ '/resume':'Resumed a saved conversation.', '/fork':'Forked the conversation.', '/clone':'Cloned the active branch.' }[token.toLowerCase()] || 'Started a fresh conversation.');
         else if (data.downloaded) showControlResult('Downloaded the Pi session HTML.');
@@ -6477,7 +6543,7 @@ async function routeRequest(req, res, url, base, local) {
       if (cmd === '/invite')
         return controlResponse(res, await invite(channel, body, parts.length === 2 && parts[1]));
       if (channel?.shared && (cmd !== '/open' || memberFlag || parts[1]?.startsWith('--'))) {
-        const result = await sharedSend(channel, token, text, body, author);
+        const result = await sharedSend(channel, token, text, body, author, res);
         return sendCommandResponse(res, result);
       }
       if (channel?.shared && (channel.shared.closed || !fencedRoom(channel, body, true)))

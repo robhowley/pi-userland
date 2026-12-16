@@ -2805,6 +2805,272 @@ test('shared capacity includes starting and closing workers, duplicates never la
     expect((await sharedRoom(name)).members.every((m) => m.status === 'offline')).toBe(true);
 }, 15000);
 
+async function addOpenAllGuests(room: SharedRoom, ...nicks: string[]) {
+  for (const nick of nicks) {
+    expect(await roomSend(room, `/invite ${nick}`)).toEqual({ ok: true });
+    room = await waitFor(async () => {
+      const current = await sharedRoom(room.name);
+      return current.members.every((m) => m.online && m.sessionSettings) && current;
+    }, `${nick} is ready`);
+  }
+  return room;
+}
+
+async function stopRoomMembers(room: SharedRoom) {
+  for (const { nick } of room.members) {
+    expect(await roomSend(room, `/kill --nick ${nick}`, nick)).toEqual({ ok: true });
+  }
+  return waitFor(async () => {
+    const current = await sharedRoom(room.name);
+    return current.members.every((m) => m.status === 'offline') && current;
+  }, `${room.name} members exited`);
+}
+
+const openAll = '/open --nick *';
+
+test('the shared browser composer opens all four saved workers in one request without replay', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  let room = await addOpenAllGuests(await enroll(worker, 'patch'), 'left', 'right');
+  const original = await worker.workerStarts();
+  await worker.configureCommands({ freshHeader: {} });
+  const selections = [];
+  for (const [i, { nick }] of room.members.entries()) {
+    expect(await roomSend(room, `/new ${nick}`, nick)).toMatchObject({ ok: true });
+    const dir = path.join(path.dirname(original[i].session), `${i ? 'member' : nick}.sessions`);
+    const active = JSON.parse(await fs.readFile(path.join(dir, 'active.json'), 'utf8'));
+    selections.push(path.join(dir, active.basename));
+  }
+  room = await sharedRoom('patch');
+  expect(await roomSend(room, 'remember this', 'patch')).toMatchObject({ ok: true });
+  const other = await stopRoomMembers(await enroll(worker, 'other'));
+  room = await stopRoomMembers(room);
+  const initialStarts = (await worker.workerStarts()).length;
+  const posts: Record<string, unknown>[] = [];
+  const browser = await loadBrowser((route, init) => {
+    if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+    return harness.fetchBoard(harness.url + route, {
+      ...init,
+      signal: AbortSignal.timeout(8000),
+    } as Parameters<typeof harness.fetchBoard>[1]);
+  }, 'patch');
+  const close = await connectBrowserFeed(browser);
+  const gate = worker.options.TEST_RPC_GATE;
+  const enter = (text: string) => {
+    browser.node('input').value = text;
+    browser.run('updateDraft()'); // The composer's inline oninput handler.
+    return browser.run('handleSubmit(event)', { event: new Event('submit', { cancelable: true }) });
+  };
+  const logHas = (text: string) =>
+    browser.node('log').children.some((r) => r.innerHTML?.includes(text));
+  try {
+    await waitFor(() => browser.run('controlsConnected && !loadingHistory'), 'composer connected');
+    await fs.unlink(gate);
+    const submitting = enter(openAll);
+    await waitFor(
+      async () => (await worker.workerStarts()).length >= initialStarts + 2,
+      'two launches',
+    );
+    expect(posts).toEqual([
+      expect.objectContaining({ channel: 'patch', text: openAll, ...fenced(room) }),
+    ]);
+    expect(posts[0]).not.toHaveProperty('memberId');
+    expect(posts[0]).not.toHaveProperty('targetToken');
+    expect(browser.node('recipient').textContent).toBe('Opening offline members in #patch');
+    const starting = await sharedRoom('patch');
+    expect(starting.members.map((m) => m.status)).toEqual([
+      'starting...',
+      'starting...',
+      'offline',
+      'offline',
+    ]);
+    expect(await roomSend(starting, openAll)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('already'),
+    });
+    expect(await roomSend(starting, '/open --nick review', 'review')).toEqual({ ok: true });
+    expect(await roomSend(starting, '/open --nick left', 'left')).toEqual({
+      ok: false,
+      error: 'capacity',
+    });
+    expect(await worker.workerStarts()).toHaveLength(initialStarts + 2);
+    await fs.writeFile(gate, 'ready');
+    await submitting;
+    await waitFor(
+      async () => (await sharedRoom('patch')).members.every((m) => m.online),
+      'four workers ready',
+    );
+    expect(browser.node('input').value).toBe('');
+    expect(browser.storage.get('pi_troutline_channel')).toBe('patch');
+    expect(logHas('Started reopening: patch, review, left, right.')).toBe(true);
+    expect(
+      (await worker.workerStarts())
+        .slice(initialStarts)
+        .map((s) => s.session)
+        .sort(),
+    ).toEqual(selections.sort());
+    expect(await sharedRoom('other')).toEqual(other);
+
+    await enter(openAll);
+    expect(logHas('No offline members to reopen.')).toBe(true);
+    expect(await worker.workerStarts()).toHaveLength(initialStarts + 4);
+    await enter('/kill --nick *');
+    expect(posts).toHaveLength(2);
+    expect(browser.node('controlResult').textContent).toMatch(/Unknown member/);
+
+    const ready = await sharedRoom('patch');
+    expect(await roomSend(ready, '/kill --nick review', 'review')).toEqual({ ok: true });
+    const offline = await waitFor(async () => {
+      const current = await sharedRoom('patch');
+      return current.members[1]?.status === 'offline' && current;
+    }, 'review exits');
+    await waitFor(
+      () => browser.run('currentRoom().members[1].targetToken') === offline.members[1]!.targetToken,
+      'browser sees review exit',
+    );
+    await enter('/open --nick review');
+    expect(posts.at(-1)).toMatchObject({
+      text: '/open --nick review',
+      ...fenced(offline, 'review'),
+    });
+    await waitFor(async () => (await sharedRoom('patch')).members[1]?.online, 'named worker ready');
+    expect(await worker.workerStarts()).toHaveLength(initialStarts + 5);
+    const prompts = (await worker.commands()).filter((c) => c.type === 'prompt');
+    expect(prompts.map((c) => c.message)).toEqual(['remember this']);
+  } finally {
+    await fs.writeFile(gate, 'ready');
+    await close();
+  }
+}, 15000);
+
+test.each(['kill', 'part', 'close'])(
+  'shared open-all does not undo %s while waiting for a startup slot',
+  async (action) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    const target = await stopRoomMembers(await enroll(worker, 'target'));
+    const busy = await stopRoomMembers(await enroll(worker, 'busy'));
+    const count = (await worker.workerStarts()).length;
+    expect(await send('lobby', openAll)).toMatchObject({ ok: false });
+    expect(await roomSend(target, openAll, undefined, { revision: target.revision - 1 })).toEqual({
+      ok: false,
+      error: 'stale',
+    });
+    expect(await roomSend(target, openAll, undefined, { roomId: busy.roomId })).toEqual({
+      ok: false,
+      error: 'stale',
+    });
+    expect(await roomSend(target, '/open --nick * prompt')).toMatchObject({ ok: false });
+    expect(await roomSend(target, '/kill --nick *', 'review')).toMatchObject({ ok: false });
+    expect(await worker.workerStarts()).toHaveLength(count);
+    const gate = worker.options.TEST_RPC_GATE;
+    await fs.unlink(gate);
+    for (const { nick } of busy.members) {
+      expect(await roomSend(busy, `/open --nick ${nick}`, nick)).toEqual({ ok: true });
+    }
+    const requests = [0, 1].map(() =>
+      harness
+        .fetchBoard(harness.url + '/api/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel: target.name, text: openAll, ...fenced(target) }),
+          signal: AbortSignal.timeout(8000),
+        })
+        .then((r) => r.json()),
+    );
+    const duplicate = await Promise.race(
+      requests.map((request, i) => request.then((result) => ({ result, i }))),
+    );
+    expect(duplicate.result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('already'),
+    });
+    const opening = requests[1 - duplicate.i];
+
+    if (action === 'kill') {
+      expect(await roomSend(target, '/kill --nick review', 'review')).toEqual({ ok: true });
+    } else if (action === 'part') {
+      expect(await roomSend(target, '/part review', 'review')).toEqual({ ok: true });
+    } else {
+      expect(await roomSend(target, '/kill', undefined, { confirm: true })).toEqual({
+        ok: true,
+        switchTo: 'lobby',
+      });
+      const closed = await sharedRoom('target');
+      expect(closed.closed).toBe(true);
+      expect(await roomSend(closed, openAll)).toEqual({ ok: false, error: 'stale' });
+      expect(
+        await harness.request('/api/send', {
+          channel: 'lobby',
+          text: '/open target',
+          ...fenced(closed),
+        }),
+      ).toEqual({ ok: true, switchTo: 'target' });
+    }
+    if (action === 'kill') await fs.writeFile(gate, 'ready');
+    expect(await opening).toMatchObject({
+      ok: true,
+      openAll: {
+        started: action === 'kill' ? ['target'] : [],
+        blocked: expect.arrayContaining([
+          { nick: 'review', reason: action === 'kill' ? 'canceled by /kill' : 'room changed' },
+        ]),
+      },
+    });
+    await fs.writeFile(gate, 'ready');
+    await waitFor(
+      async () => (await sharedRoom('busy')).members.every((m) => m.online),
+      'other workers ready',
+    );
+    if (action === 'kill') {
+      await waitFor(
+        async () => (await sharedRoom('target')).members[0]?.online,
+        'target primary ready',
+      );
+    }
+    expect(await worker.workerStarts()).toHaveLength(count + (action === 'kill' ? 3 : 2));
+    const current = await sharedRoom('target');
+    expect(current.members.slice(1).every((m) => m.status === 'offline')).toBe(true);
+    expect(current.members).toHaveLength(action === 'part' ? 1 : 2);
+  },
+);
+
+test('shared open-all reports partial starts and counts closing workers against the eight-worker limit', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_STUBBORN_PID: path.join(harness.root, 'stubborn') }),
+  );
+  const target = await stopRoomMembers(await enroll(worker, 'target'));
+  await addOpenAllGuests(await enroll(worker, 'first'), 'left', 'right');
+  await addOpenAllGuests(await enroll(worker, 'second'), 'third');
+  const starts = (await worker.workerStarts()).length;
+  expect(await roomSend(target, openAll)).toEqual({
+    ok: true,
+    openAll: {
+      started: ['target'],
+      blocked: [{ nick: 'review', reason: 'worker limit reached' }],
+    },
+  });
+  const ready = await waitFor(async () => {
+    const current = await sharedRoom('target');
+    return current.members[0]?.online && current;
+  }, 'target primary ready');
+  expect(await roomSend(ready, '/kill --nick target', 'target')).toEqual({ ok: true });
+  const closing = await sharedRoom('target');
+  expect(closing.members[0]?.status).toBe('closing');
+  expect(await roomSend(closing, openAll)).toEqual({
+    ok: true,
+    openAll: {
+      started: [],
+      blocked: [
+        { nick: 'target', reason: 'still closing' },
+        { nick: 'review', reason: 'worker limit reached' },
+      ],
+    },
+  });
+  expect(await worker.workerStarts()).toHaveLength(starts + 1);
+});
+
 test('shared worker-ui, controls, and delayed registry reads never use another member or a new conversation', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0');
@@ -3068,6 +3334,16 @@ test('shared enrollment checks the headed primary and restart resumes only the r
   const probes = await worker.probeStarts();
   for (const redirected of [false, true]) {
     if (redirected) await fs.symlink(cwd + '.saved', cwd);
+    expect(await roomSend(room, openAll)).toEqual({
+      ok: true,
+      openAll: {
+        started: [],
+        blocked: ['patch', 'review'].map((nick) => ({
+          nick,
+          reason: 'could not open the saved worker',
+        })),
+      },
+    });
     expect(await roomSend(room, '/open --nick review', 'review')).toMatchObject({ ok: false });
     expect((await sharedRoom('patch')).members[1]!.status).toBe('startup failed');
     const log = (await messages('patch')) as { text: string }[];
@@ -8985,6 +9261,7 @@ test('typed /help posts a stored reference to the selected channel on the first 
   expect(rendered).toContain(
     'In a shared room, type /open --nick &lt;nick&gt; to wake only that member without a prompt.',
   );
+  expect(rendered).toContain('Use /open --nick * to wake all offline members.');
   expect(rendered).toContain('<h3>Worker &amp; Session</h3>');
   expect(rendered).toContain('<dt><code>/model &lt;provider/model-id&gt;</code></dt>');
   await browser.run("switchChannel('lobby')");
