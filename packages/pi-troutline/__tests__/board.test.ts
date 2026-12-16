@@ -19,6 +19,7 @@ import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { boardScript, setup, waitFor } from './harness.mjs';
 import {
   brokenTables,
+  citation,
   commitUrl,
   destination,
   inlineOnlySource,
@@ -6767,7 +6768,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   await post(source);
   await post(underscoreSource);
   await post(inlineOnlySource);
-  const human = '- **Human** `human code`';
+  const human = '- **Human** `human code` ' + citation;
   const notice = '- **Notice** `notice code`';
   await post(human, false);
   await post(notice, true, 'system');
@@ -6813,10 +6814,11 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     ]);
   const labels = (tag: string) => descendants(body, tag).map((el) => el.textContent);
   const literalRows = log.children.map((row) => row.innerHTML).join('\n');
-  for (const text of [human, notice, legacy.text, oversized]) expect(literalRows).toContain(text);
+  expect(literalRows).toContain(human.replaceAll('&', '&amp;'));
+  for (const text of [notice, legacy.text, oversized]) expect(literalRows).toContain(text);
   expect(body.textContent).toContain(
     [
-      '- Pushed bca49e8d (github.com, new tab) URL to origin/feat/pi-troutline.',
+      '- Pushed bca49e8d↗ github.com to origin/feat/pi-troutline.',
       '',
       'Saved this artifact:',
       '',
@@ -6832,7 +6834,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   );
   expect(labels('strong')).toEqual([
     'Result',
-    'Guide',
+    'Factory shadow tests in CI',
     'Flat',
     'emphasis',
     'Still works after literal blocks',
@@ -6858,22 +6860,36 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     ['star'],
     ['cell code'],
   ]);
-  expect(labels('a')).toEqual([
-    'Guide (example.org:8443, new tab)',
-    'bca49e8d (github.com, new tab)',
-  ]);
-  expect(descendants(body, 'a')[0]).toMatchObject({
-    href: destination,
-    target: '_blank',
-    rel: 'noopener noreferrer',
-    referrerPolicy: 'no-referrer',
-  });
-  const commitLink = descendants(body, 'a')[1]!;
-  expect(commitLink).toMatchObject({ href: commitUrl });
-  expect(descendants(commitLink, 'code').map((el) => el.textContent)).toEqual(['bca49e8d']);
-  expect(descendants(body, 'textarea')[0]).toMatchObject({ value: destination, readOnly: true });
-  expect(descendants(body, 'textarea')[1]).toMatchObject({ value: commitUrl, readOnly: true });
-  expect(labels('summary')).toEqual(['URL', 'URL']);
+  const links = descendants(body, 'a');
+  const disclosures = descendants(body, 'details');
+  expect(links).toHaveLength(2);
+  expect(disclosures).toHaveLength(2);
+  for (const [i, [label, host, href]] of [
+    ['Factory shadow tests in CI', 'example.org:8443', destination],
+    ['bca49e8d', 'github.com', commitUrl],
+  ].entries()) {
+    const link = links[i]!;
+    const details = disclosures[i]!;
+    expect(link).toMatchObject({
+      textContent: label + '↗',
+      href,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      referrerPolicy: 'no-referrer',
+    });
+    expect(link.attributes.get('aria-label')).toBe(`${label} (${host}, opens in new tab)`);
+    expect(link.children[1]?.attributes.get('aria-hidden')).toBe('true');
+    const index = body.childNodes.indexOf(link);
+    expect(body.childNodes.slice(index, index + 3)).toEqual([link, ' ', details]);
+    expect(details.children).toMatchObject([
+      { tagName: 'summary', textContent: host },
+      { tagName: 'textarea', value: href, readOnly: true },
+    ]);
+    expect(details.children[0]?.attributes.get('aria-label')).toBe(
+      `Inspect URL for ${label} (${host})`,
+    );
+  }
+  expect(descendants(links[1]!, 'code').map((el) => el.textContent)).toEqual(['bca49e8d']);
   for (const tag of ['img', 'pre', 'h1', 'ul', 'ol', 'li', 'blockquote', 'del'])
     expect(labels(tag)).toEqual([]);
   for (const plain of [...brokenTables, ...unsupported, ...rejectedCitations])

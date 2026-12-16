@@ -1,5 +1,5 @@
 export const destination = 'https://example.org:8443/guide?mode=one&sort=two#chapter';
-export const citation = `[**Guide**](${destination})`;
+export const citation = `[**Factory shadow tests in CI**](${destination.replace('example.org', 'EXAMPLE.ORG')})`;
 export const wideCell = 'verylongword'.repeat(18);
 export const table = [
   '| Name | Notes | A | B | C | D | E | F |',

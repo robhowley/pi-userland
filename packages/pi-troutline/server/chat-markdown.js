@@ -98,12 +98,16 @@
     link.referrerPolicy = 'no-referrer';
     const label = document.createElement('bdi');
     appendInline(label, token.tokens, false);
-    link.append(label, ' (' + url.host + ', new tab)');
+    link.setAttribute('aria-label', label.textContent + ' (' + url.host + ', opens in new tab)');
+    const arrow = document.createElement('span');
+    arrow.setAttribute('aria-hidden', 'true');
+    arrow.textContent = '↗';
+    link.append(label, arrow);
 
     const details = document.createElement('details');
     details.className = 'chat-link-address';
     const summary = document.createElement('summary');
-    summary.textContent = 'URL';
+    summary.textContent = url.host;
     summary.setAttribute(
       'aria-label',
       'Inspect URL for ' + label.textContent + ' (' + url.host + ')',

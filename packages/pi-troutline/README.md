@@ -142,7 +142,7 @@ Troutline records the caption and the literal `[image attached]` marker, not the
 
 ## Browser transcript
 
-Completed assistant chat shows bold, italics, backticked inline code, and complete pipe tables. Focus a table and use the arrow keys to scroll wide columns, or swipe inside the table. Explicit labeled HTTPS citations show the destination host and open in a new tab. Open **URL** next to a citation to inspect and select its full address without navigating. Simple one-line bullet items show the same inline formatting as paragraphs, keeping their original markers and line breaks. Other rows and unsupported formatting stay literal. The saved transcript still contains the original text.
+Completed assistant chat shows bold, italics, backticked inline code, and complete pipe tables. Focus a table and use the arrow keys to scroll wide columns, or swipe inside the table. Eligible labeled HTTPS citations look like `ba01e57c↗ ▸ github.com`. The underlined label and arrow open the link in a new tab. Expand the adjacent destination host (including a non-default port, if present) to inspect and select the full address without navigating. Simple one-line bullet items show the same inline formatting as paragraphs, keeping their original markers and line breaks. Other rows and unsupported formatting stay literal. The saved transcript still contains the original text.
 
 ## Browser slash commands
 
