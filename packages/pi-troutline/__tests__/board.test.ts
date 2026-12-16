@@ -20,6 +20,8 @@ import { boardScript, setup, waitFor } from './harness.mjs';
 import {
   brokenTables,
   destination,
+  inlineOnlySource,
+  literalCode,
   rejectedCitations,
   source,
   underscoreSource,
@@ -6290,10 +6292,19 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     });
   await post(source);
   await post(underscoreSource);
-  await post('**Human**', false);
-  await post('**Notice**', true, 'system');
+  await post(inlineOnlySource);
+  const human = '**Human** `human code`';
+  const notice = '**Notice** `notice code`';
+  await post(human, false);
+  await post(notice, true, 'system');
   const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', `${channel}.jsonl`);
-  const legacy = { id: 'legacy', channel, kind: 'chat', author: 'pi-markdown', text: '**Legacy**' };
+  const legacy = {
+    id: 'legacy',
+    channel,
+    kind: 'chat',
+    author: 'pi-markdown',
+    text: '**Legacy** `legacy code`',
+  };
   await fs.appendFile(file, JSON.stringify(legacy) + '\n');
   const originalLog = await fs.readFile(file, 'utf8');
   const oversized = '**Too long** ' + 'x'.repeat(8192);
@@ -6308,7 +6319,12 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   const formattedBodies = log.children.flatMap((row) =>
     row.children.filter((child) => child.className === 'chat-body formatted'),
   );
+  expect(formattedBodies).toHaveLength(3);
   const body = formattedBodies[0]!;
+  expect(formattedBodies[2]).toMatchObject({
+    textContent: 'npm test',
+    children: [{ tagName: 'code', textContent: 'npm test' }],
+  });
   const underscores = formattedBodies[1];
   expect(underscores?.children.map((child) => [child.tagName, child.textContent])).toEqual([
     ['strong', 'Underline style bold'],
@@ -6323,15 +6339,14 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     ]);
   const labels = (tag: string) => descendants(body, tag).map((el) => el.textContent);
   const literalRows = log.children.map((row) => row.innerHTML).join('\n');
-  for (const text of ['**Human**', '**Notice**', '**Legacy**', oversized])
-    expect(literalRows).toContain(text);
+  for (const text of [human, notice, legacy.text, oversized]) expect(literalRows).toContain(text);
   expect(labels('strong')).toEqual([
     'Result',
     'Guide',
     'emphasis',
     'Still works after literal blocks',
   ]);
-  expect(labels('em')).toEqual(['detail']);
+  expect(labels('em')).toEqual(['detail', 'cell code']);
   expect(labels('table')).toHaveLength(1);
   expect(labels('th')).toEqual(['Name', 'Notes', 'A', 'B', 'C', 'D', 'E', 'F']);
   expect(descendants(body, 'th').every((header) => Reflect.get(header, 'scope') === 'col')).toBe(
@@ -6339,6 +6354,14 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   );
   expect(labels('td')).toHaveLength(8);
   expect(labels('td')[0]).toBe('one|two');
+  expect(descendants(body, 'td')[2]?.children[0]).toMatchObject({
+    tagName: 'em',
+    children: [{ tagName: 'code', textContent: 'cell code' }],
+  });
+  expect(descendants(body, 'code').map((el) => el.childNodes)).toEqual([
+    [literalCode],
+    ['cell code'],
+  ]);
   expect(labels('a')).toEqual(['Guide (example.org:8443, new tab)']);
   expect(descendants(body, 'a')[0]).toMatchObject({
     href: destination,
@@ -6348,7 +6371,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   });
   expect(descendants(body, 'textarea')[0]).toMatchObject({ value: destination, readOnly: true });
   expect(labels('summary')).toEqual(['URL']);
-  for (const tag of ['img', 'code', 'pre', 'h1', 'ul', 'blockquote', 'del'])
+  for (const tag of ['img', 'pre', 'h1', 'ul', 'blockquote', 'del'])
     expect(labels(tag)).toEqual([]);
   for (const plain of [...brokenTables, ...unsupported, ...rejectedCitations])
     expect(body.textContent).toContain(plain);
@@ -6377,7 +6400,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     const saved = (await messages(channel)) as { text: string; assistant?: boolean }[];
     expect(
       saved.filter((row) => row.assistant && row.text !== oversized).map((row) => row.text),
-    ).toEqual([source, underscoreSource, source]);
+    ).toEqual([source, underscoreSource, inlineOnlySource, source]);
     const persisted = await fs.readFile(file, 'utf8');
     expect(persisted.startsWith(originalLog)).toBe(true);
     expect(JSON.parse(persisted.trimEnd().split('\n').at(-1)!).text).toBe(source);
@@ -6391,6 +6414,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     .children.map((row) => row.innerHTML)
     .join('\n');
   expect(fallback).toContain('**Result** and *detail*');
+  expect(fallback).toContain(inlineOnlySource);
 });
 
 test.each(['reconnected receipt', 'lost receipt', 'newer sibling draft'])(

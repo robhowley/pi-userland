@@ -133,6 +133,12 @@
         parent.append(element);
         continue;
       }
+      if (token.type === 'codespan') {
+        const code = document.createElement('code');
+        code.textContent = token.text;
+        parent.append(code);
+        continue;
+      }
       const url = allowLinks && token.type === 'link' && citationUrl(token);
       if (url) parent.append(...citation(token, url));
       else parent.append(token.raw);
@@ -179,7 +185,7 @@
   }
 
   globalThis.renderAssistantMarkdown = (text) => {
-    if (text.length > 8192 || !/[*_[|]/.test(text)) return null;
+    if (text.length > 8192 || !/[*_[|`]/.test(text)) return null;
     try {
       const source = text.replace(/\r\n?/g, '\n');
       const blocks = Lexer.lex(source, { gfm: true, tokenizer: new TranscriptTokenizer() });

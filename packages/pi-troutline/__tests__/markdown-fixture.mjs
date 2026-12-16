@@ -4,7 +4,7 @@ export const wideCell = 'verylongword'.repeat(18);
 export const table = [
   '| Name | Notes | A | B | C | D | E | F |',
   '| :--- | ---: | --- | --- | --- | --- | --- | --- |',
-  `| one\\|two | ${wideCell} | a | b | c | d | e | f |`,
+  `| one\\|two | ${wideCell} | *\`cell code\`* | b | c | d | e | f |`,
 ].join('\n');
 export const brokenTables = [
   '| **Head** | B |\n| --- | --- |\n| *Short* |',
@@ -19,7 +19,7 @@ export const unsupported = [
   '> **Quote** ' + citation,
   '```md\n**Fence** ' + citation + '\n```',
   '    **Indented code** ' + citation,
-  '`inline ' + citation + '`',
+  'Escaped \\`ticks\\` and one unmatched `tick.',
   '~~*Strikethrough*~~',
   '<img src="https://example.org/image">',
   '![image](https://example.org/image)',
@@ -56,8 +56,12 @@ export const rejectedCitations = [
 ].map((url) => `[literal](${url})`);
 export const underscoreSource =
   '__Underline style bold__ and _underline style italic_ keep foo_bar_baz and a__b__c.';
+export const inlineOnlySource = '`npm test`';
+export const literalCode =
+  '**unchanged** ' + citation + ' https://example.org/bare <img src="image"> &amp;';
 export const source = [
   `**Result** and *detail*: ${citation}`,
+  '`' + literalCode + '`',
   table + '\nProse with **emphasis**, not another table row.',
   ...brokenTables,
   ...unsupported,

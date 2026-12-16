@@ -118,7 +118,7 @@ If the first non-whitespace character is `/` or `!`, the browser requires a sing
 
 ## Browser transcript
 
-Completed assistant chat shows bold, italics, and complete pipe tables. Focus a table and use the arrow keys to scroll wide columns, or swipe inside the table. Explicit labeled HTTPS citations show the destination host and open in a new tab. Open **URL** next to a citation to inspect and select its full address without navigating. Other rows and unsupported formatting stay literal. The saved transcript still contains the original text.
+Completed assistant chat shows bold, italics, backticked inline code, and complete pipe tables. Focus a table and use the arrow keys to scroll wide columns, or swipe inside the table. Explicit labeled HTTPS citations show the destination host and open in a new tab. Open **URL** next to a citation to inspect and select its full address without navigating. Other rows and unsupported formatting stay literal. The saved transcript still contains the original text.
 
 ## Browser slash commands
 

@@ -2848,6 +2848,11 @@ function renderHtml() {
       font-family: var(--font-body);
     }
     .chat-body.formatted:not(:has(.chat-table)) { display: inline; }
+    .chat-body code {
+      font-family: var(--font-mono);
+      white-space: pre-wrap;
+      background: color-mix(in srgb, var(--text) 12%, transparent);
+    }
     .chat-table {
       max-inline-size: 100%;
       overflow-x: auto;
