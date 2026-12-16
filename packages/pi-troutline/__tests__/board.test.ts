@@ -10795,6 +10795,65 @@ test.each([false, true])(
   },
 );
 
+test.each(['success', 'failed', 'missing'] as const)(
+  'slow manual compaction keeps the same queued text until its %s receipt or timeout',
+  async (outcome) => {
+    harness = await setup();
+    const worker = await startControlWorker(undefined, undefined, false, (options) =>
+      harness.startBoard({ ...options, TEST_RPC_DEADLINE_CLOCK: '1' }),
+    );
+    await worker.start('work');
+    await worker.configureCommands({
+      holdControls: true,
+      holdCompactReceipt: outcome !== 'missing',
+      rejectCompact: outcome === 'failed',
+    });
+    const view = (await state('work'))?.controlView;
+    const text = 'same queued text through slow compact';
+    const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+    const compact = control('work', 'compact');
+    await waitFor(async () => (await state('work'))?.status === 'compacting', 'compaction start');
+    await harness.request('/__test/tick/38000');
+    expect(await send('work', text, view)).toEqual({ ok: true, disposition: 'queued' });
+    const [id] = await humanPromptIds(text);
+    await harness.request('/__test/tick/119000'); // 157 seconds since compaction began.
+    expect(await state('work')).toMatchObject({
+      controlView: view,
+      status: 'compacting',
+      queuedPromptIds: [id],
+    });
+    expect(await prompts()).toEqual([]);
+
+    if (outcome === 'missing') {
+      await harness.request('/__test/tick/22999');
+      expect((await state('work'))?.queuedPromptIds).toEqual([id]);
+      await harness.request('/__test/tick/1');
+      expect(await compact).toEqual({ ok: false, error: 'timeout' });
+      expect((await state('work'))?.queuedPromptIds).toBeUndefined();
+      expect(JSON.stringify(await messages('work'))).toContain('1 queued prompt was not sent');
+      await worker.releaseReply('compact');
+      await waitFor(async () => (await state('work'))?.status === 'idle', 'late compaction end');
+      expect(await prompts()).toEqual([]);
+      return;
+    }
+
+    await worker.releaseReply('compact');
+    await waitFor(
+      async () => (await state('work'))?.status === 'idle',
+      'compaction end before receipt',
+    );
+    expect((await state('work'))?.queuedPromptIds).toEqual([id]);
+    expect(await prompts()).toEqual([]);
+    await worker.releaseReply('compact-reply');
+    expect(await compact).toEqual(
+      outcome === 'success' ? { ok: true } : { ok: false, error: 'failed' },
+    );
+    await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'queued prompt receipt');
+    expect(await prompts()).toEqual([{ id: expect.any(String), type: 'prompt', message: text }]);
+    expect(await humanPromptIds(text)).toEqual([id]);
+  },
+);
+
 const queueBrowser = () =>
   loadBrowser(
     (route, init) =>

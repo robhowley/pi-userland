@@ -20,6 +20,11 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     globalThis.setTimeout = (callback, ms, ...args) =>
       setTimeout(callback, ms === 10_000 ? 500 : ms === 30_000 ? 2_000 : ms, ...args);
   }
+  // Advance board deadlines without changing worker or HTTP client timers.
+  const deadlineClock = process.env.TEST_RPC_DEADLINE_CLOCK
+    ? require('node:test').mock.timers
+    : null;
+  deadlineClock?.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
   const heartbeatMs = Number(process.env.TEST_SSE_HEARTBEAT_MS);
   if (heartbeatMs) {
     const setInterval = globalThis.setInterval;
@@ -127,6 +132,15 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
   if (token) {
     const createServer = http.createServer;
     http.createServer = function (...args) {
+      if (deadlineClock) {
+        const listener = args.pop();
+        args.push((req, res) => {
+          const tick = /^\/__test\/tick\/(\d+)$/.exec(req.url);
+          if (!tick) return listener(req, res);
+          deadlineClock.tick(Number(tick[1]));
+          res.end('{"ok":true}');
+        });
+      }
       const server = createServer.apply(this, args);
       server.prependListener('request', (req, res) => {
         res.setHeader(identityHeader, token);

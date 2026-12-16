@@ -478,17 +478,18 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (request.type === 'compact') {
     compacting = true;
     send({ type: 'compaction_start', reason: 'manual' });
-    const respond = () => {
+    const respond = async () => {
       compacting = false;
       const result = commandConfig.rejectCompact
         ? undefined
         : { summary: 'private compaction', tokensBefore: 123 };
       send({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+      if (commandConfig.holdCompactReceipt) await holdReply('compact-reply');
       if (result) reply(result);
       else send({ ...response, success: false });
     };
     if (commandConfig.holdControls) void holdReply('compact').then(respond);
-    else respond();
+    else void respond();
   } else if (request.type === 'set_model') {
     if (commandConfig.holdControls) await holdReply('model');
     if (request.modelId === 'refused') {

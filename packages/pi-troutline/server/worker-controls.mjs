@@ -45,8 +45,9 @@ const interactiveCommands = new Set([
 ]);
 
 // Kept on the exact worker or attachment object, never on a reusable channel name.
-export function waitForReply(target, expected, signal, write) {
-  const timeout = expected === 'compact' ? 120_000 : expected === 'prompt' ? 11_000 : 4_000;
+/** @param {number} [timeout] */
+export function waitForReply(target, expected, signal, write, timeout) {
+  timeout ??= expected === 'compact' ? 120_000 : expected === 'prompt' ? 11_000 : 4_000;
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(failed('disconnected'));
     const id = `troutline-control-${randomUUID()}`;
@@ -88,10 +89,20 @@ export function disconnectControls(target) {
 
 /** @param {WorkerCommand} command */
 export async function rpc(worker, command, signal = worker.lifetime.signal) {
-  const reply = await waitForReply(worker, command.type, signal, (id) => {
-    if (command.type === 'prompt') worker.unsettled.add(id);
-    worker.proc.stdin.write(JSON.stringify({ ...command, id }) + '\n');
-  });
+  // Compact replies follow completion. Image prompts can take longer to acknowledge.
+  let timeout;
+  if (command.type === 'compact') timeout = 180_000;
+  if (command.type === 'prompt' && command.images?.length) timeout = 20_000;
+  const reply = await waitForReply(
+    worker,
+    command.type,
+    signal,
+    (id) => {
+      if (command.type === 'prompt') worker.unsettled.add(id);
+      worker.proc.stdin.write(JSON.stringify({ ...command, id }) + '\n');
+    },
+    timeout,
+  );
   if (!command.type.startsWith('get_') && ['timeout', 'disconnected'].includes(reply.error)) {
     // A late mutation can still run after a later get_state reported idle.
     worker.unconfirmedMutation = true;

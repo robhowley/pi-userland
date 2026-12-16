@@ -313,6 +313,47 @@ test.each([
   },
 );
 
+test.each(['started', 'drop', 'missing'] as const)(
+  'a screenshot with a %s outcome has its own prompt receipt deadline',
+  async (outcome) => {
+    await h.startBoard({ ...fixture.options, TEST_RPC_DEADLINE_CLOCK: '1' });
+    const fence = await open();
+    await fixture.configure({ holdPrompt: true, imageOutcome: outcome });
+    const caption = 'slow screenshot receipt';
+    const pending = submit(fence, caption);
+    await waitFor(async () => (await prompts()).length === 1, 'screenshot prompt dispatched');
+    await h.request('/__test/tick/11001');
+    expect((await state('work'))?.online).toBe(true);
+    expect((await history()).filter((row) => row.kind === 'chat')).toEqual([]);
+
+    if (outcome === 'missing') {
+      await h.request('/__test/tick/8998');
+      expect((await state('work'))?.online).toBe(true);
+      await h.request('/__test/tick/1');
+    } else {
+      await fs.writeFile(fixture.gate + '.prompt', '');
+    }
+
+    expect(await pending).toEqual(
+      outcome === 'started'
+        ? { ok: true, disposition: 'started' }
+        : { ok: false, error: outcome === 'drop' ? 'image-dropped' : 'unknown' },
+    );
+    expect(await prompts()).toEqual([
+      {
+        id: expect.any(String),
+        type: 'prompt',
+        message: caption,
+        images: [{ type: 'image', ...png }],
+      },
+    ]);
+    const markers = (await history()).filter((row) => row.text.includes('[image attached]'));
+    expect(markers.map((row) => row.text)).toEqual(
+      outcome === 'started' ? [`${caption}\n[image attached]`] : [],
+    );
+  },
+);
+
 test('late user event with an image posts the marker before its assistant response', async () => {
   await h.startBoard(fixture.options);
   const fence = await open();
