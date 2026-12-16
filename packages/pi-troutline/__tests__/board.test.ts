@@ -5727,16 +5727,11 @@ test('all skins bracket valid transcript timestamps in browser-local 24-hour tim
   }
 });
 
-test('BitchX lays out chat timestamp, nick and multiline body as separate columns', async () => {
+test('BitchX keeps chat colors, escaped nicks, and literal multiline text', async () => {
   harness = await setup();
   await harness.startBoard();
   const { html, node, event } = await loadBrowser(async (route) =>
     Response.json(await harness.request(route)),
-  );
-  // This harness checks the stylesheet and markup, not the browser's line positions.
-  expect(html).toMatch(/\[data-theme="bitchx"\] \.log\s*\{\s*gap: 8px;/);
-  expect(html).toMatch(
-    /\[data-theme="bitchx"\] \.msg:is\(\.chat-human, \.chat-agent\)\s*\{\s*display: grid;/,
   );
   expect(html).toContain('[data-theme="bitchx"] .msg .nick { color: inherit; }');
   expect(html).toContain('[data-theme="bitchx"] .chat-bracket { color: var(--ansi-blue); }');

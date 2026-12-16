@@ -2398,6 +2398,14 @@ function renderHtml() {
     .bitchx-windows button:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
     @media (max-width: 480px) {
       .bitchx-windows { flex-basis: 100%; }
+      [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) {
+        grid-template-columns: max-content minmax(0, 1fr);
+      }
+      [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) > .ts:empty { margin-right: 0; }
+      [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) > .chat-body {
+        grid-column: 1 / -1;
+        padding-inline-start: 0;
+      }
     }
     @media (pointer: coarse) {
       .bitchx-windows button { min-height: 44px; }
