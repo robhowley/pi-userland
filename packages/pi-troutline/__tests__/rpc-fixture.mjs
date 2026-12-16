@@ -398,6 +398,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       continue;
     }
     if (commandConfig.breakAfterDispatch === request.message) process.exit(31);
+    if (commandConfig.rejectPrompt === request.message) {
+      send({ ...response, success: false, error: 'private prompt error' });
+      continue;
+    }
     const lateAck = commandConfig.settleBeforeAck === request.message;
     const heldAck = commandConfig.holdStartedAck === request.message;
     if (heldAck) void holdReply('ack').then(() => reply({ disposition: 'started' }));

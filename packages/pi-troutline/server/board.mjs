@@ -654,7 +654,7 @@ function releaseWorker(ch, worker) {
   worker.ui.clear();
   worker.startupCancels.clear();
   clearStartupTimers(worker);
-  discardDeferredPrompts(ch, worker);
+  discardDeferredPrompts(ch, worker, { targetLost: true });
   disconnectControls(worker);
   worker.screenshot?.observe('unknown');
   worker.lifetime.abort();
@@ -1101,11 +1101,11 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         });
         if (!slots.has(ch) && stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
-        for (const message of worker.pending.splice(0)) {
+        for (const { id, text } of worker.pending.splice(0)) {
           if (snapshot?.compacting || worker.compacting) {
-            const result = deferPrompt(ch, worker, message);
+            const result = deferPrompt(ch, worker, text, undefined, undefined, id);
             if (!result.ok) deferredNotice(ch, `A startup prompt was not sent (${result.error}).`);
-          } else worker.sendPrompt(message);
+          } else worker.sendPrompt(text);
         }
         refreshCommands(ch, worker);
         void refreshWorkerReadout(worker, 'context');
@@ -1425,17 +1425,18 @@ async function withPromptPosition(ch, worker, check) {
   }
 }
 
-function deferPrompt(ch, worker, text, author, position) {
+function deferPrompt(ch, worker, text, author, position, id) {
   if (!isPlainPrompt(text)) return rejected('invalid');
   if (worker.unconfirmedMutation) return rejected('unverified');
   const queue = deferredQueue(ch, worker);
   if (position && !queue.messages.includes(position)) return rejected('pending');
   if (!position && queueFull(queue)) return rejected('capacity');
-  // Startup prompts were already logged at acceptance.
-  if (author !== undefined) appendMessage(ch, { kind: 'chat', author, assistant: false, text });
-  if (position) position.text = text;
-  else queue.messages.push({ text });
+  // Startup prompts already have a chat row.
+  id ??= appendMessage(ch, { kind: 'chat', author, assistant: false, text }).id;
+  if (position) Object.assign(position, { id, text });
+  else queue.messages.push({ id, text });
   worker.deferred = queue;
+  broadcast('channels', getChannelList());
   void flushDeferredPrompts(ch, worker);
   return { ok: true, disposition: 'queued' };
 }
@@ -1476,19 +1477,23 @@ function deferredNotice(ch, text) {
   }
 }
 
-function discardDeferredPrompts(ch, worker) {
+function discardDeferredPrompts(ch, worker, { targetLost = false } = {}) {
   const queue = worker.deferred;
-  if (!queue) return;
+  const unknown = targetLost && worker.deferredWait;
+  if (!queue && !unknown) return;
   worker.deferred = undefined;
-  clearTimeout(queue.timer);
-  const count = queue.messages.filter(({ text }) => text !== undefined).length;
-  if (queue.inFlight)
+  clearTimeout(queue?.timer);
+  const count = queue?.messages.filter(({ text }) => text !== undefined).length;
+  // Clear and abort discard held text, not the receipt for an already dispatched prompt.
+  if (unknown) {
+    worker.deferredWait = undefined;
     deferredNotice(ch, 'Queued prompt delivery unknown. Check this Pi session before resending.');
+  }
   if (count) {
     const prompts = count === 1 ? 'prompt was' : 'prompts were';
     deferredNotice(ch, `${count} queued ${prompts} not sent. Nothing will be replayed.`);
   }
-  if (listening && slots.has(ch) && rpcWorkers.get(ch) === worker)
+  if (listening && (unknown || count || (slots.has(ch) && rpcWorkers.get(ch) === worker)))
     broadcast('channels', getChannelList());
 }
 
@@ -1544,39 +1549,37 @@ async function flushDeferredPrompts(ch, worker) {
         return;
       }
       queue.waitUntil = undefined;
-      const { text: message } = queue.messages.shift();
-      queue.inFlight = true;
+      const prompt = queue.messages.shift();
+      queue.inFlight = worker.deferredWait = prompt;
       const previous = worker.reservation;
       const hold =
         shared && (worker.reservation = { settled: false, ack: false, needsSettle: true });
       // Let Pi choose queued or started if the active run settles before it reads the prompt.
       const sent = await rpc(worker, {
         type: 'prompt',
-        message,
+        message: prompt.text,
         ...(steer && { streamingBehavior: 'steer' }),
       });
-      if (!currentTarget()) {
-        if (queue === worker.deferred) discardDeferredPrompts(ch, worker);
-        return;
-      }
+      if (worker.deferredWait !== prompt) return;
+      if (!currentTarget()) return discardDeferredPrompts(ch, worker, { targetLost: true });
       const disposition = sent.data?.disposition;
-      if (sent.ok && ['started', 'handled', ...(steer ? ['queued'] : [])].includes(disposition)) {
-        queue.inFlight = false;
-        // A delayed receipt cannot authorize steer past compaction or settlement.
-        if (disposition === 'started') queue.startedPhase = phase;
-      } else if (sent.error === 'failed') {
-        queue.inFlight = false;
-        if (current()) deferredNotice(ch, 'Pi rejected a queued prompt. It will not be retried.');
-      } else {
+      const accepted =
+        sent.ok && ['started', 'handled', ...(steer ? ['queued'] : [])].includes(disposition);
+      if (!accepted && sent.error !== 'failed') {
         worker.stopWorker('queued prompt acknowledgement unknown');
         return;
       }
+      queue.inFlight = worker.deferredWait = undefined;
+      // A delayed receipt cannot authorize steer past compaction or settlement.
+      if (disposition === 'started') queue.startedPhase = phase;
+      if (!accepted) deferredNotice(ch, 'Pi rejected a queued prompt. It will not be retried.');
       if (hold) {
         hold.ack = true;
         hold.needsSettle =
           (sent.ok && disposition !== 'handled') || (previous?.needsSettle && !previous.settled);
         void verifyReservation(ch, worker, hold);
       }
+      broadcast('channels', getChannelList());
       if (!current()) return;
     }
   } finally {
@@ -1633,9 +1636,9 @@ function sendPromptToChannel(ch, text, author = 'rob', { position, newChannel } 
     const worker = ensureRpcWorker(ch, { newChannel });
     if (!worker)
       return { ok: false, error: 'Worker unavailable. Check the channel before resending.' };
-    appendMessage(ch, { kind: 'chat', author, assistant: false, text });
+    const entry = appendMessage(ch, { kind: 'chat', author, assistant: false, text });
     if (worker.ready) worker.sendPrompt(text);
-    else worker.pending.push(text);
+    else worker.pending.push({ id: entry.id, text });
   }
 }
 
@@ -2148,6 +2151,12 @@ function channelConnection(channel) {
   };
 }
 
+function queuedPromptIds(worker) {
+  const ids = worker?.deferred?.messages.flatMap(({ id }) => (id ? [id] : [])) ?? [];
+  if (worker?.deferredWait) ids.push(worker.deferredWait.id);
+  return ids;
+}
+
 function getChannelList() {
   return Object.values(meta.channels).map((c) => {
     if (c.shared) {
@@ -2168,8 +2177,12 @@ function getChannelList() {
       });
       const room = { ...c };
       delete room.shared;
+      const queuedIds = c.shared.members.flatMap((m) =>
+        queuedPromptIds(rpcWorkers.get(memberKey(c.name, m))),
+      );
       return {
         ...room,
+        ...(queuedIds.length && { queuedPromptIds: queuedIds }),
         roomId,
         revision,
         closed,
@@ -2182,8 +2195,10 @@ function getChannelList() {
       };
     }
     const worker = rpcWorkers.get(c.name);
+    const queuedIds = queuedPromptIds(worker);
     return {
       ...c,
+      ...(queuedIds.length && { queuedPromptIds: queuedIds }),
       ...channelConnection(c),
       slashNames: worker?.ready && worker.sessionSettings ? [...worker.slashCommands.keys()] : [],
     };
@@ -3567,6 +3582,12 @@ function renderHtml() {
       white-space: pre-wrap;
       font-family: var(--font-body);
     }
+    .prompt-suffix {
+      color: color-mix(in srgb, var(--text) 75%, var(--bg));
+      white-space: nowrap;
+      -webkit-user-select: none;
+      user-select: none;
+    }
     .chat-body.formatted:not(:has(.chat-table)) { display: inline; }
     .chat-body code {
       font-family: var(--font-mono);
@@ -4233,6 +4254,7 @@ function renderHtml() {
     for (const ch of list) ch.startup = startupClock(ch.startup, previous.get(ch.name));
     closedRooms = list.filter(c => c.closed);
     channels = list.filter(c => !c.closed);
+    renderQueuedPrompts();
   }
   function currentRoom() { return channels.find(c=>c.name===currentChannel); }
   function memberTarget(room, member) {
@@ -4260,7 +4282,8 @@ function renderHtml() {
   let logGeneration;
   let tailSequence=0, connectionEpoch=0;
   let navigation = 0;
-  let displayed = new Set();
+  let displayed = new Map();
+  let queuedPromptIds = new Set();
   let loadingHistory;
   let showedStartup = false;
   let controlsConnected = false;
@@ -5444,9 +5467,33 @@ function renderHtml() {
     log.prepend(el('bitchxSplash').content.cloneNode(true));
   }
 
+  function setQueuedSuffix(id, queued) {
+    const body = displayed.get(id)?.querySelector('.chat-body');
+    if (!body) return;
+    const suffix = body.querySelector('.prompt-suffix');
+    if (queued && !suffix) {
+      const label = workerUiText('span', ' [queued]');
+      label.className = 'prompt-suffix';
+      body.appendChild(label);
+    } else if (!queued && suffix) body.removeChild(suffix);
+  }
+
+  function renderQueuedPrompts() {
+    const room = currentRoom();
+    const matchesLog = room && room.name === logChannel && room.roomId === logRoomId && room.generation === logGeneration;
+    const next = new Set(matchesLog ? room.queuedPromptIds : undefined);
+    const removed = [...queuedPromptIds].filter(id => !next.has(id));
+    const added = [...next].filter(id => !queuedPromptIds.has(id));
+    if (!removed.length && !added.length) return;
+    const pinned = logPinned();
+    for (const id of removed) setQueuedSuffix(id, false);
+    for (const id of added) setQueuedSuffix(id, true);
+    queuedPromptIds = next;
+    if (pinned) log.scrollTop = log.scrollHeight;
+  }
+
   function appendMsgDom(m, parent = log) {
     if (m.channel !== currentChannel || (m.id && displayed.has(m.id))) return;
-    if (m.id) displayed.add(m.id);
     const div = document.createElement("div");
     const hhmm = typeof m.ts === 'string' ? formatLocalTime(new Date(m.ts)) : '';
     const time = hhmm ? "[" + hhmm + "]" : "";
@@ -5515,6 +5562,10 @@ function renderHtml() {
       (div.querySelector(".chat-body") || div).appendChild(reference);
     }
     parent.appendChild(div);
+    if (m.id) {
+      displayed.set(m.id, div);
+      if (queuedPromptIds.has(m.id)) setQueuedSuffix(m.id, true);
+    }
     return div;
   }
 
@@ -5541,12 +5592,13 @@ function renderHtml() {
       navigation++; panelMemberId=undefined; resetControls();
     }
     logRoomId=roomId; logGeneration = generation;
-    displayed = new Set();
+    displayed = new Map();
     currentChannel = logChannel = name;
     localStorage.setItem('pi_troutline_channel', name);
     const pending = [];
     loadingHistory = pending;
     log.replaceChildren();
+    renderQueuedPrompts();
     renderTabs();
     updateComposer();
     if (shouldFocus) composer.focus({ preventScroll: true });

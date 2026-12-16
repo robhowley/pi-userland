@@ -72,6 +72,7 @@ async function state(name: string) {
     slashNames: string[];
     readout: SessionReadout | null;
     startup?: { id: string; nick: string; elapsedMs: number };
+    queuedPromptIds?: string[];
     waiting?: boolean;
     uiRevision?: number;
   }[];
@@ -2013,7 +2014,9 @@ test('startup retries do not resend old prompts and flush only the ready attempt
     expect(await state('work')).not.toHaveProperty('startup');
     expect(browserStartupLine(browser)).toBeUndefined();
     expect(requests).toEqual([expect.objectContaining({ channel: 'lobby', text: '/open work' })]);
-    expect((await reject(2)).text).not.toMatch(/queued|Resend/);
+    expect((await reject(2)).text).not.toMatch(
+      /\d+ queued prompts? (?:was|were) not sent|Resend (?:it|them) explicitly/,
+    );
     expect((await commands()).map(({ type }) => type)).toEqual(['get_state', 'get_state']);
     await fs.rm(gate);
 
@@ -6744,6 +6747,7 @@ test('attached controls recheck the selected stream and use the extension API, w
     await waitFor(() => terminal.abort.mock.calls.length, 'stop is not blocked by compaction');
     expect(terminal.sendUserMessage.mock.calls.some(([text]) => text === blocked)).toBe(false);
     expect(await chatEchoes('desk', blocked)).toHaveLength(0);
+    expect((await state('desk'))?.queuedPromptIds).toBeUndefined();
     options.onError(new Error('private provider error'));
     expect(await compact).toEqual({ ok: false, error: 'failed' });
     const success = control('desk', 'compact');
@@ -6984,7 +6988,22 @@ async function loadBrowser(
     appendChild = (child: Element) => this.append(child);
     prepend = (...nodes: (Element | string)[]) => this.childNodes.unshift(...nodes);
     getBoundingClientRect = () => ({ width: 0 });
-    querySelector = () => null;
+    querySelector(selector: string): Element | null {
+      const child = this.children.find((node) => `.${node.className}` === selector);
+      if (child) return child;
+      const body =
+        selector === '.chat-body' &&
+        this.innerHTML?.match(/<span class="chat-body">([\s\S]*?)<\/span>/);
+      if (!body) return null;
+      const span = new Element('span');
+      span.className = 'chat-body';
+      span.textContent = body[1]!;
+      this.append(span);
+      return span;
+    }
+    removeChild(child: Element) {
+      this.childNodes.splice(this.childNodes.indexOf(child), 1);
+    }
     replaceChildren = (...nodes: (Element | string)[]) => {
       this.childNodes = nodes;
     };
@@ -7771,7 +7790,7 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
     () => node('log').children.at(-1)?.innerHTML?.includes('latest 120 rows'),
     'history reconciled',
   );
-  expect(run('[...displayed]')).toEqual(['old', 'overlap', 'live']);
+  expect(run('[...displayed.keys()]')).toEqual(['old', 'overlap', 'live']);
   expect(input.value).toBe('Review: held');
   await press('Enter');
   expect(posts.at(-1)).toMatchObject({ text: 'Review: held', targetToken: 'fresh' });
@@ -9904,8 +9923,14 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   harness = await setup();
   await harness.startBoard();
   const lobby = { name: 'lobby', type: 'lobby' };
-  const old = { name: 'work', type: 'rpc', generation: null, controlView: 'old' };
-  const fresh = { ...old, generation: 'fresh', controlView: 'next' };
+  const old = {
+    name: 'work',
+    type: 'rpc',
+    generation: null,
+    controlView: 'old',
+    queuedPromptIds: ['before'],
+  };
+  const fresh = { ...old, generation: 'fresh', controlView: 'next', queuedPromptIds: ['after'] };
   const history: ((rows: object[]) => void)[] = [];
   const posts: Record<string, unknown>[] = [];
   let finish!: (data: object) => void;
@@ -9947,6 +9972,8 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   expect(log.children.filter((el) => el.innerHTML?.includes('old marker'))).toEqual([]);
   expect(log.children[0]?.children[1]?.innerHTML).toContain('old marker');
   expect(log.children.filter((el) => el.innerHTML?.includes('new marker'))).toHaveLength(1);
+  expect(promptSuffix(browser, 'before')).toBeUndefined();
+  expect(promptSuffix(browser, 'after')).toBe(' [queued]');
   await browser.run("switchChannel('lobby')");
   input.value = 'other draft';
   finish({ ok: true, generation: 'fresh' });
@@ -9955,9 +9982,12 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   expect(browser.run('currentChannel')).toBe('lobby');
   const returning = browser.run("switchChannel('work')");
   browser.event('message', newRow);
+  browser.event('channels', [lobby, { ...fresh, queuedPromptIds: [] }]);
   history[2]!([oldRow, newRow]);
   await returning;
   expect(log.children.filter((el) => el.innerHTML?.includes('new marker'))).toHaveLength(1);
+  expect(promptSuffix(browser, 'before')).toBeUndefined();
+  expect(promptSuffix(browser, 'after')).toBeUndefined();
   input.value = 'rejected draft';
   const rejected = submit();
   expect(posts.at(-1)).toMatchObject({ channel: 'work', view: 'next', generation: 'fresh' });
@@ -10765,6 +10795,203 @@ test.each([false, true])(
   },
 );
 
+const queueBrowser = () =>
+  loadBrowser(
+    (route, init) =>
+      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
+    'work',
+  );
+
+async function humanPromptIds(text: string) {
+  const rows = (await messages('work')) as {
+    id: string;
+    kind: string;
+    author: string;
+    text: string;
+  }[];
+  return rows
+    .filter((row) => row.kind === 'chat' && row.author === 'rob' && row.text === text)
+    .map(({ id }) => id);
+}
+
+function promptSuffix(browser: Awaited<ReturnType<typeof loadBrowser>>, id: string) {
+  return browser.run(
+    "displayed.get(id)?.querySelector('.chat-body')?.querySelector('.prompt-suffix')?.textContent",
+    { id },
+  );
+}
+
+test('queued suffix follows the exact row through hold, RPC acknowledgement, and reconnect', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.start('work');
+  const text = 'Sounds good.';
+  expect(await send('work', text)).toEqual({ ok: true });
+  await waitFor(
+    async () => (await chatEchoes('work', `fixture received: ${text}`, 'work')).length,
+    'ordinary echo',
+  );
+  const [ordinary] = await humanPromptIds(text);
+  await worker.configureCommands({ holdControls: true, holdStartedAck: text, holdRun: text });
+  const browser = await queueBrowser();
+  let close = await connectBrowserFeed(browser);
+  try {
+    const compact = control('work', 'compact');
+    await waitFor(
+      () => browser.node('bitchxState').textContent === '[State: compacting]',
+      'manual compaction',
+    );
+    try {
+      const input = browser.node('input');
+      input.value = text;
+      browser.run('updateDraft()');
+      await browser.run('composerKey(key)', { key: draftKey('Enter') });
+      expect(input.value).toBe('');
+      const [, held] = await humanPromptIds(text);
+      await waitFor(
+        () => promptSuffix(browser, held!) === ' [queued]',
+        'live suffix during compaction',
+      );
+      expect((await worker.commands()).filter((r) => r.type === 'prompt')).toHaveLength(1);
+    } finally {
+      await worker.releaseReply('compact');
+      expect(await compact).toEqual({ ok: true });
+    }
+    const ids = await humanPromptIds(text);
+    expect(ids).toHaveLength(2);
+    const queued = ids[1]!;
+    await waitFor(() => promptSuffix(browser, queued) === ' [queued]', 'live suffix');
+    await waitFor(
+      () => browser.node('bitchxState').textContent === '[State: thinking...]',
+      'Pi began the turn before replying',
+    );
+    expect(promptSuffix(browser, queued)).toBe(' [queued]');
+    expect(promptSuffix(browser, ordinary!)).toBeUndefined();
+    expect((await state('work'))?.queuedPromptIds).toEqual([queued]);
+    const saved = await fs.readFile(
+      path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl'),
+      'utf8',
+    );
+    expect(saved).not.toMatch(/\[queued\]|queuedPromptIds|prompt-suffix/);
+    expect(JSON.stringify(await messages('work'))).not.toMatch(
+      /\[queued\]|queuedPromptIds|prompt-suffix/,
+    );
+
+    // History can catch up while the receipt is still outstanding, without duplicating the live row.
+    await browser.run("switchChannel('lobby')");
+    await browser.run("switchChannel('work')");
+    expect(promptSuffix(browser, queued)).toBe(' [queued]');
+    const reloaded = await queueBrowser();
+    await waitFor(
+      () => promptSuffix(reloaded, queued) === ' [queued]',
+      'suffix survives history reload',
+    );
+    await close();
+    browser.event('error');
+    expect(promptSuffix(browser, queued)).toBe(' [queued]');
+    await worker.releaseReply('ack');
+    await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'explicit started receipt');
+    close = await connectBrowserFeed(browser);
+    await waitFor(
+      () => browser.node('log').children.some((row) => row.innerHTML?.includes('Reconnected.')),
+      'history reconciled',
+    );
+    expect(promptSuffix(browser, queued)).toBeUndefined();
+    expect(
+      browser.node('log').children.filter((row) => row.className === 'msg chat-human'),
+    ).toHaveLength(2);
+
+    // A native steer in the still-running turn is not a Troutline queue entry.
+    expect(await send('work', 'ordinary steer')).toEqual({ ok: true });
+    await waitFor(
+      async () =>
+        (await worker.commands()).some(
+          (r) => r.message === 'ordinary steer' && r.streamingBehavior === 'steer',
+        ),
+      'native steer',
+    );
+    expect((await state('work'))?.queuedPromptIds).toBeUndefined();
+    await send('work', '/help');
+    expect((await state('work'))?.queuedPromptIds).toBeUndefined();
+  } finally {
+    await close();
+  }
+});
+
+test.each(['reject', 'clear'] as const)(
+  'queued suffix ends with an explicit %s notice, not delivery unknown',
+  async (outcome) => {
+    harness = await setup();
+    const worker = await startControlWorker();
+    await worker.start('work');
+    const text = 'held for maintenance';
+    await worker.configureCommands({ holdControls: true, rejectPrompt: text });
+    const model = control('work', 'model', { provider: 'hidden-provider', modelId: 'next' });
+    await waitFor(
+      async () => (await worker.commands()).some((r) => r.type === 'set_model'),
+      'model change held',
+    );
+    try {
+      expect(await send('work', text)).toEqual({ ok: true, disposition: 'queued' });
+      const [queued] = await humanPromptIds(text);
+      const browser = await queueBrowser();
+      await waitFor(() => promptSuffix(browser, queued!) === ' [queued]', 'held suffix');
+      if (outcome === 'clear') await send('work', '/stop');
+    } finally {
+      await worker.releaseReply('model');
+      await model;
+    }
+    const notice =
+      outcome === 'clear' ? '1 queued prompt was not sent' : 'Pi rejected a queued prompt';
+    await waitFor(async () => JSON.stringify(await messages('work')).includes(notice), notice);
+    expect((await state('work'))?.queuedPromptIds).toBeUndefined();
+    const [queued] = await humanPromptIds(text);
+    const browser = await queueBrowser();
+    await waitFor(() => browser.run('displayed.has(id)', { id: queued }), 'reload the same row');
+    expect(promptSuffix(browser, queued!)).toBeUndefined();
+    expect(JSON.stringify(await messages('work'))).not.toContain('delivery unknown');
+    expect(
+      (await worker.commands()).filter((r) => r.type === 'prompt').map((r) => r.message),
+    ).toEqual(outcome === 'clear' ? [] : [text]);
+  },
+);
+
+test('Clear queues drops only held text while the deferred RPC reply is outstanding', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.start('work');
+  const text = 'duplicate held text';
+  await worker.configureCommands({ holdControls: true, holdStartedAck: text, holdRun: text });
+  const compact = control('work', 'compact');
+  await waitFor(async () => (await state('work'))?.status === 'compacting', 'compaction start');
+  try {
+    for (let i = 0; i < 2; i++)
+      expect(await send('work', text)).toEqual({ ok: true, disposition: 'queued' });
+  } finally {
+    await worker.releaseReply('compact');
+    expect(await compact).toEqual({ ok: true });
+  }
+  await waitFor(
+    async () => (await state('work'))?.status === 'thinking...',
+    'first prompt in flight',
+  );
+  const [inFlight, held] = await humanPromptIds(text);
+  expect(await control('work', 'clearQueue')).toEqual({ ok: true, steering: 0, followUp: 0 });
+  expect((await state('work'))?.queuedPromptIds).toEqual([inFlight]);
+  const browser = await queueBrowser();
+  await waitFor(
+    () => promptSuffix(browser, inFlight!) === ' [queued]',
+    'in-flight suffix survives clear',
+  );
+  expect(promptSuffix(browser, held!)).toBeUndefined();
+  await worker.releaseReply('ack');
+  await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'in-flight acknowledgement');
+  const rows = JSON.stringify(await messages('work'));
+  expect(rows).toContain('1 queued prompt was not sent');
+  expect(rows).not.toContain('delivery unknown');
+  expect((await worker.commands()).filter((r) => r.type === 'prompt')).toHaveLength(1);
+});
+
 async function emitMemberEvents(pid: number, ...events: object[]) {
   const file = path.join(harness.root, `gate.ui-${pid}`);
   await fs.writeFile(file + '.tmp', JSON.stringify(events));
@@ -11123,6 +11350,7 @@ test.each([
           text: 'explicit follow-up',
         });
         expect(followUp).toEqual({ ok: true, disposition: 'queued' });
+        expect((await state('work'))?.queuedPromptIds).toBeUndefined();
       }
       expect(await control('work', 'clearQueue', queueScope)).toEqual({
         ok: true,
@@ -11160,23 +11388,68 @@ test('a lost queued receipt is reported and neither it nor the remaining text fo
     expect(await send('work', text)).toEqual({ ok: true, disposition: 'queued' });
   const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
   expect(await prompts()).toEqual([]);
-  await worker.releaseReply('model');
-  expect(await model).toEqual({ ok: true });
+  const [unknown] = await humanPromptIds('possibly sent');
+  const [unsent] = await humanPromptIds('never sent');
+  const beforeLoss = (await messages('work')) as object[];
+  const browser = await queueBrowser();
+  const close = await connectBrowserFeed(browser);
+  try {
+    await waitFor(
+      () => [unknown, unsent].every((id) => promptSuffix(browser, id!) === ' [queued]'),
+      'both held rows marked',
+    );
+    await worker.releaseReply('model');
+    expect(await model).toEqual({ ok: true });
+    await waitFor(
+      () => [unknown, unsent].every((id) => promptSuffix(browser, id!) === undefined),
+      'both queued suffixes cleared after worker loss',
+    );
+  } finally {
+    await close();
+  }
   await waitFor(
     async () => (await state('work'))?.status === 'offline',
     'worker died after dispatch',
   );
-  expect(await messages('work')).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ text: expect.stringMatching(/Queued prompt delivery unknown/) }),
-      expect.objectContaining({ text: expect.stringMatching(/1 queued prompt was not sent/) }),
-    ]),
+  const history = (await messages('work')) as { text: string }[];
+  expect(history.slice(0, beforeLoss.length)).toEqual(beforeLoss);
+  const notices = [
+    'Queued prompt delivery unknown. Check this Pi session before resending.',
+    '1 queued prompt was not sent. Nothing will be replayed.',
+  ];
+  expect(history.filter(({ text }) => notices.includes(text))).toEqual(
+    notices.map((text) => ({
+      id: expect.any(String),
+      ts: expect.any(String),
+      channel: 'work',
+      kind: 'system',
+      author: 'system',
+      text,
+    })),
   );
+  const saved = await fs.readFile(
+    path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl'),
+    'utf8',
+  );
+  expect(
+    saved
+      .trimEnd()
+      .split('\n')
+      .map((line) => JSON.parse(line)),
+  ).toEqual(history);
   await worker.start('work');
   expect((await state('work'))?.controlView).not.toBe(before?.controlView);
   expect(await send('work', 'replacement text')).toEqual({ ok: true });
   await waitFor(async () => (await prompts()).length === 2, 'replacement gets only explicit text');
   expect((await prompts()).map((p) => p.message)).toEqual(['possibly sent', 'replacement text']);
+  expect((await state('work'))?.queuedPromptIds).toBeUndefined();
+  const ids = [unknown!, unsent!, (await humanPromptIds('replacement text'))[0]!];
+  const reloaded = await queueBrowser();
+  await waitFor(
+    () => reloaded.run('ids.every(id => displayed.has(id))', { ids }),
+    'all three rows loaded from history',
+  );
+  for (const id of ids) expect(promptSuffix(reloaded, id)).toBeUndefined();
 });
 
 test('shared Return queues only for the compacting addressed member', async () => {
@@ -11216,6 +11489,15 @@ test('shared Return queues only for the compacting addressed member', async () =
       ok: true,
       disposition: 'started',
     });
+    const [guest] = await humanPromptIds('only for the guest');
+    const [primary] = await humanPromptIds('default stays available');
+    const history = await queueBrowser();
+    await waitFor(
+      () => promptSuffix(history, guest!) === ' [queued]',
+      'only the guest row is queued',
+    );
+    expect(promptSuffix(history, primary!)).toBeUndefined();
+    expect((await state('work'))?.queuedPromptIds).toEqual([guest]);
   } finally {
     await worker.releaseReply('compact');
     expect(await pending).toEqual({ ok: true });

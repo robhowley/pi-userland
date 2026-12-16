@@ -120,6 +120,7 @@ test('sends screenshots to a solo worker without configuration; caption, image-o
   }
   expect(frames).toContain('check\\n caption\\n[image attached]');
   expect(frames).toContain('"text":"[image attached]"');
+  expect(frames).not.toContain('queuedPromptIds');
   expect(await send('work', '/help', fence)).toEqual({ ok: true });
   expect(await send('work', 'ordinary text', fence)).toEqual({ ok: true });
   const wire = await waitFor(async () => {
