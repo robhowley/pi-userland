@@ -2393,6 +2393,7 @@ const COMMAND_REFERENCE_HTML = `<section class="command-reference"><h2>${escapeH
 let htmlBytes;
 let markdownBytes;
 function renderHtml() {
+  const narrowChat = '(max-width: 480px)';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -3111,7 +3112,7 @@ function renderHtml() {
     }
     .bitchx-windows button[aria-current="true"] { color: #061529; background: var(--ansi-cyan); }
     .bitchx-windows button:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
-    @media (max-width: 480px) {
+    @media ${narrowChat} {
       .bitchx-windows { flex-basis: 100%; }
       [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) {
         grid-template-columns: max-content minmax(0, 1fr);
@@ -3560,7 +3561,11 @@ function renderHtml() {
 
   // A delayed response must not take focus after a newer interaction.
   let focusActivity = 0;
-  const recordFocusActivity = () => { focusActivity++; };
+  let composerActivity = 0;
+  const recordFocusActivity = (event) => {
+    focusActivity++;
+    if (event.target === composer && event.type !== 'wheel') composerActivity++;
+  };
   for (const event of ['pointerdown', 'wheel', 'focusin', 'input']) {
     document.addEventListener(event, recordFocusActivity, { capture: true, passive: true });
   }
@@ -3573,7 +3578,7 @@ function renderHtml() {
     const channel = digit && channels[Number(digit[1]) - 1];
     if (!channel) return;
     event.preventDefault();
-    if (!event.repeat) void switchChannel(channel.name, true);
+    if (!event.repeat) void switchChannel(channel.name, { focusComposer: true });
   });
 
   function composerFocusIfUnchanged() {
@@ -3666,7 +3671,7 @@ function renderHtml() {
         button.type = 'button';
         button.value = c.name;
         button.title = '#' + c.name;
-        button.onclick = () => switchChannel(c.name, true);
+        button.onclick = () => switchChannel(c.name, { focusComposer: true });
         return button;
       });
       windows.replaceChildren(...buttons);
@@ -3718,7 +3723,7 @@ function renderHtml() {
       const waiting = controlsConnected && c.waiting;
       const mark = waiting ? '<span class="needs-reply" aria-hidden="true">!</span>' : '';
       const aria = waiting ? \` aria-label="#\${c.name}, Pi needs a reply"\` : '';
-      return \`<button class="tab \${active}"\${aria} onclick="switchChannel('\${c.name}', true)">\${showDot ? \`<span class="dot \${dotClass}"></span>\` : ""}\${mark}\${label}</button>\`;
+      return \`<button class="tab \${active}"\${aria} onclick="switchChannel('\${c.name}', { focusComposer: true })">\${showDot ? \`<span class="dot \${dotClass}"></span>\` : ""}\${mark}\${label}</button>\`;
     }).join("");
     if (markup !== tabMarkup) el('tabs').innerHTML = tabMarkup = markup;
 
@@ -4468,15 +4473,19 @@ function renderHtml() {
     return div;
   }
 
-  async function switchChannel(name, focusComposer = false, refresh = false) {
+  async function switchChannel(name, { focusComposer = false, refresh = false, activityAtStart = composerActivity } = {}) {
+    const narrow = matchMedia('${narrowChat}').matches;
+    const shouldFocus = focusComposer && !narrow;
     const next=channels.find(c=>c.name===name);
     const generation = next?.generation;
     const roomId=next?.roomId;
     if (!refresh && name === logChannel && generation === logGeneration && logRoomId===roomId) {
-      if (focusComposer) composer.focus({ preventScroll: true });
+      if (shouldFocus) composer.focus({ preventScroll: true });
       return;
     }
     if (currentChannel !== name) {
+      // Dismiss old typing focus, not a deliberate composer interaction while navigation was pending.
+      if (narrow && activityAtStart === composerActivity && document.activeElement === composer) composer.blur();
       if (currentRoom()?.members || roomId || draftFor?.roomId || drafts.has(name)) {
         drafts.set(currentChannel,{text:composer.value,fence:draftFor});
         const saved=drafts.get(name);composer.value=saved?.text || ''; draftFor=saved?.fence;draftRevision++;
@@ -4492,7 +4501,7 @@ function renderHtml() {
     log.replaceChildren();
     renderTabs();
     updateComposer();
-    if (focusComposer) composer.focus({ preventScroll: true });
+    if (shouldFocus) composer.focus({ preventScroll: true });
     let msgs = [], through=0;
     let failed = false;
     try {
@@ -4608,6 +4617,7 @@ function renderHtml() {
       if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
       draftFor = { name: target.name, generation: target.generation };
     }
+    const activityAtStart = composerActivity;
     const focusAfterNavigation = request && (cmd === '/open' || cmd === '/kill') &&
       document.activeElement === composer && composerFocusIfUnchanged();
     const needsLiveView = cmd === '/new' || (token.startsWith('/') && !boardNames.includes(cmd));
@@ -4686,8 +4696,8 @@ function renderHtml() {
     if (data.switchTo || (!shared && data.generation)) {
       await loadChannels();
       if (nav !== navigation || epoch !== controlEpoch || (data.generation && data.generation !== channels.find(c => c.name === currentChannel)?.generation)) return;
-      const focus = data.switchTo && focusAfterNavigation && focusAfterNavigation();
-      const switching = switchChannel(data.switchTo || currentChannel, focus);
+      const focusComposer = data.switchTo && focusAfterNavigation && focusAfterNavigation();
+      const switching = switchChannel(data.switchTo || currentChannel, { focusComposer, activityAtStart });
       const destination = navigation;
       const destinationEpoch = controlEpoch;
       await switching;
@@ -4798,7 +4808,7 @@ function renderHtml() {
     setChannels(JSON.parse(e.data));
     controlsConnected = !reconciling || !currentRoom()?.members;
     if (logChannel && !channels.some(c => c.name === currentChannel)) void switchChannel('lobby');
-    else if (catchUp || (logChannel && (currentRoom()?.generation !== logGeneration || currentRoom()?.roomId !== logRoomId))) void switchChannel(currentChannel,false,catchUp);
+    else if (catchUp || (logChannel && (currentRoom()?.generation !== logGeneration || currentRoom()?.roomId !== logRoomId))) void switchChannel(currentChannel, { refresh: catchUp });
     else renderTabs();
   });
   es.addEventListener("status", (e) => {
@@ -4816,11 +4826,12 @@ function renderHtml() {
   (async () => {
     applyTheme(localStorage.getItem('pi_troutline_theme'));
     const focusOnStart = composerFocusIfUnchanged();
+    const activityAtStart = composerActivity;
     await loadChannels();
     const restored = channels.some(c => c.name === currentChannel);
-    const focus = restored && !logChannel && document.activeElement === document.body &&
+    const focusComposer = restored && !logChannel && document.activeElement === document.body &&
       matchMedia('(hover: hover) and (pointer: fine)').matches && focusOnStart();
-    await switchChannel(restored ? currentChannel : 'lobby', focus);
+    await switchChannel(restored ? currentChannel : 'lobby', { focusComposer, activityAtStart });
   })();
 </script>
 </body>

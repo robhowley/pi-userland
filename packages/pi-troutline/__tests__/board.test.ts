@@ -6143,6 +6143,7 @@ async function loadBrowser(
   initialTheme: string | null = null,
   initialStorage: Record<string, string> = {},
   loadMarkdown = false,
+  viewportWidth = 1024,
 ) {
   const html = await (await harness.fetchBoard(`${harness.url}/`)).text();
   const script = html.match(/<script>([\s\S]*?)<\/script>/)![1]!;
@@ -6205,6 +6206,9 @@ async function loadBrowser(
     focus = () => {
       focus.current = this;
     };
+    blur = () => {
+      if (focus.current === this) delete focus.current;
+    };
     setSelectionRange = (start: number, end: number) => {
       this.selectionStart = start;
       this.selectionEnd = end;
@@ -6241,7 +6245,11 @@ async function loadBrowser(
     document,
     window: new EventTarget(),
     getComputedStyle: () => ({ columnGap: '0px', paddingLeft: '0px', paddingRight: '0px' }),
-    matchMedia: () => ({ matches: true }),
+    matchMedia: (query: string) => ({
+      matches:
+        query === '(hover: hover) and (pointer: fine)' ||
+        viewportWidth <= Number(/^\(max-width: (\d+)px\)$/.exec(query)?.[1]),
+    }),
     localStorage: {
       getItem: (name: string) => storage.get(name) ?? null,
       setItem: storage.set.bind(storage),
@@ -8640,13 +8648,16 @@ test('browser confirms a retained draft on navigation to another fresh native co
 });
 
 test.each([
-  { ok: true, interrupted: false },
-  { ok: true, interrupted: true },
-  { ok: false, interrupted: false },
-  { ok: false, interrupted: true },
+  { ok: true, interrupted: false, width: 1024 },
+  { ok: true, interrupted: true, width: 1024 },
+  { ok: false, interrupted: false, width: 1024 },
+  { ok: false, interrupted: true, width: 1024 },
+  { ok: true, interrupted: false, width: 390 },
+  { ok: false, interrupted: false, width: 430 },
+  { ok: true, interrupted: false, width: 481 },
 ])(
-  'browser focuses on /open navigation only without newer pointer intent (ok: $ok, interrupted: $interrupted)',
-  async ({ ok, interrupted }) => {
+  'browser focus after /open at $width px (ok: $ok, interrupted: $interrupted)',
+  async ({ ok, interrupted, width }) => {
     harness = await setup();
     await harness.startBoard();
     const channels = [
@@ -8656,7 +8667,7 @@ test.each([
     let finishChannels: (() => void) | undefined;
     let sent = false;
     const error = 'Check the reopened conversation and submit the prompt explicitly.';
-    const { node, run } = await loadBrowser(async (route) => {
+    const fetch = async (route: string): Promise<Response> => {
       if (route === '/api/send') {
         sent = true;
         return Response.json({ ok, switchTo: 'work', ...(ok ? {} : { error }) });
@@ -8668,7 +8679,8 @@ test.each([
         });
       }
       return Response.json([]);
-    });
+    };
+    const { node, run } = await loadBrowser(fetch, null, null, {}, false, width);
     const input = node('input');
     input.focus();
     const focus = vi.spyOn(input, 'focus');
@@ -8682,7 +8694,16 @@ test.each([
     finishChannels!();
     await opening;
     expect(run('currentChannel')).toBe('work');
-    expect(focus).toHaveBeenCalledTimes(interrupted ? 0 : 1);
+    const narrow = width <= 480;
+    expect(focus).toHaveBeenCalledTimes(narrow || interrupted ? 0 : 1);
+    expect(run('document.activeElement')).toBe(narrow ? node('body') : input);
+    if (narrow) {
+      await run("switchChannel('work', { focusComposer: true })");
+      expect(run('document.activeElement')).toBe(node('body'));
+      input.focus();
+      await run("switchChannel('work', { refresh: true })");
+      expect(run('document.activeElement')).toBe(input);
+    }
     expect(input.value).toBe(ok ? '' : draft);
     expect(node('controlResult').textContent).toBe(ok ? '' : error);
   },
