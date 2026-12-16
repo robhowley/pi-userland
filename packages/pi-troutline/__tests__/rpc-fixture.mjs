@@ -403,10 +403,41 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       send({ ...response, success: false, error: 'private prompt error' });
       continue;
     }
+    if (commandConfig.handlePrompt === request.message) {
+      reply({ disposition: 'handled' });
+      continue;
+    }
+    const assistant = {
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: commandConfig.assistantText ?? `fixture received: ${request.message}`,
+          },
+        ],
+      },
+    };
+    if (commandConfig.batchPrompt === request.message) {
+      const records = [
+        { ...response, data: { disposition: 'started' } },
+        { type: 'agent_start' },
+        assistant,
+        { type: 'agent_settled' },
+      ];
+      process.stdout.write(records.map((record) => JSON.stringify(record)).join('\n') + '\n');
+      continue;
+    }
     const lateAck = commandConfig.settleBeforeAck === request.message;
     const heldAck = commandConfig.holdStartedAck === request.message;
     if (heldAck) void holdReply('ack').then(() => reply({ disposition: 'started' }));
     else if (!lateAck) reply({ disposition: 'started' });
+    if (commandConfig.holdStreamingStart === request.message) {
+      busy = true;
+      void holdReply('start').then(() => send({ type: 'agent_start' }));
+      continue;
+    }
     if (commandConfig.holdStart === request.message) await holdReply('start');
     send({ type: 'agent_start' });
     if (request.message === 'hold run' || request.message === commandConfig.holdRun) {
@@ -420,18 +451,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       }
       continue;
     }
-    send({
-      type: 'message_end',
-      message: {
-        role: 'assistant',
-        content: [
-          {
-            type: 'text',
-            text: commandConfig.assistantText ?? `fixture received: ${request.message}`,
-          },
-        ],
-      },
-    });
+    send(assistant);
     send({ type: 'agent_settled' });
     if (lateAck) {
       await holdReply('ack');

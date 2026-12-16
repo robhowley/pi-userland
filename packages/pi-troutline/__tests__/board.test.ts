@@ -13,7 +13,7 @@ import { acquireBoardLock } from '../server/board-lock.mjs';
 import { boardStoreId } from '../server/board-location.mjs';
 import { sessionReadout, type SessionReadout } from '../server/control-protocol.mjs';
 import { requestWatch } from '../server/watch-control.mjs';
-import { acceptWorkerReply, waitForReply } from '../server/worker-controls.mjs';
+import { acceptWorkerReply, rpc, waitForReply } from '../server/worker-controls.mjs';
 import { createWorkerUi } from '../server/worker-ui.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { boardScript, setup, waitFor } from './harness.mjs';
@@ -2534,21 +2534,56 @@ test.each(['123', '_ops'])(
   },
 );
 
-test('shared reservations cover start before events, settled before ack, explicit queues, and unknown pipe outcomes', async () => {
+test('shared Return steers after ack with verified streaming before agent_start', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0');
   const room = await enroll(worker, 'work');
   const post = (text: string) => roomSend(room, 'review: ' + text, 'review');
-  await worker.configureCommands({
-    holdStart: 'first',
-    settleBeforeAck: 'second',
-    breakAfterDispatch: 'lost',
-  });
-  expect(await post('first')).toMatchObject({ ok: true, disposition: 'started' });
-  expect(await post('no duplicate')).toMatchObject({ ok: false, error: 'busy' });
-  expect(await roomSend(room, 'sibling', 'work')).toMatchObject({ ok: true });
+  const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+  const member = async () => (await sharedRoom('work')).members[1]!;
+  await worker.configureCommands({ holdStreamingStart: 'first', holdStartedAck: 'first' });
+
+  const first = post('first');
+  await waitFor(async () => (await prompts()).length === 1, 'first dispatched before receipt');
+  expect(await post('before ack')).toEqual({ ok: false, error: 'busy' });
+  await worker.releaseReply('ack');
+  expect(await first).toEqual({ ok: true, disposition: 'started' });
+  expect(await member()).toMatchObject({ status: 'idle', busy: true });
+
+  for (const [text, preState] of [
+    ['reports idle', { isStreaming: false }],
+    ['different session', { sessionId: 'different' }],
+    ['invalid state', { isStreaming: 'true' }],
+  ] as const) {
+    await worker.configureCommands({ preState });
+    expect(await post(text)).toEqual({ ok: false, error: 'busy' });
+    expect(await humanPromptIds(text)).toEqual([]);
+  }
+  expect(await prompts()).toHaveLength(1);
+
+  await worker.configureCommands({});
+  expect(await post('verified steer')).toEqual({ ok: true, disposition: 'queued' });
+  expect(await member()).toMatchObject({ status: 'idle', busy: true });
+  expect(await humanPromptIds('verified steer')).toHaveLength(1);
+  await worker.configureCommands({ preState: { pendingMessageCount: 4 } });
+  expect(await post('at capacity')).toEqual({ ok: false, error: 'capacity' });
+  expect(
+    (await prompts()).map(({ message, streamingBehavior }) => [message, streamingBehavior]),
+  ).toEqual([
+    ['first', 'steer'],
+    ['verified steer', 'steer'],
+  ]);
   await worker.releaseReply('start');
-  await waitFor(async () => !(await sharedRoom('work')).members[1]!.busy, 'first settle');
+  await waitFor(async () => (await member()).status === 'thinking...', 'delayed agent_start');
+});
+
+test('shared reservations cover settled before ack, explicit queues, and unknown pipe outcomes', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  const post = (text: string) => roomSend(room, 'review: ' + text, 'review');
+  await worker.configureCommands({ settleBeforeAck: 'second', breakAfterDispatch: 'lost' });
+  expect(await roomSend(room, 'sibling', 'work')).toMatchObject({ ok: true });
   const second = post('second');
   await waitFor(
     async () => (await chatEchoes('work', 'fixture received: second', 'review')).length === 1,
@@ -2569,6 +2604,7 @@ test('shared reservations cover start before events, settled before ack, explici
   expect(await roomSend(room, '/stop review', 'review')).toMatchObject({ ok: true });
   await waitFor(async () => !(await sharedRoom('work')).members[1]!.busy, 'abort settled');
   expect(await post('lost')).toMatchObject({ ok: false, error: 'unknown' });
+  expect(await humanPromptIds('lost')).toEqual([]);
   expect(await post('no duplicate')).toMatchObject({ ok: false });
   expect((await worker.commands()).filter((r) => r.message === 'lost')).toHaveLength(1);
   expect(
@@ -4625,6 +4661,44 @@ describe('worker RPC deadlines', () => {
     );
     await expect(reply).resolves.toEqual({ ok: true, data });
   });
+
+  test.each([13_000, 29_999, 30_000])(
+    'prompt deadline override handles a receipt at %i ms',
+    async (ms) => {
+      const write = vi.fn<(line: string) => void>();
+      const worker = {
+        ...target(),
+        lifetime: new AbortController(),
+        unsettled: new Set(),
+        proc: { stdin: { write } },
+      };
+      const onSuccess = vi.fn();
+      const command = { type: 'prompt', message: 'cold start' } as const;
+      const reply = rpc(worker, command, worker.lifetime.signal, { onSuccess, timeout: 30_000 });
+      expect(write).toHaveBeenCalledOnce();
+      const { id, ...sent } = JSON.parse(write.mock.calls[0]![0]);
+      expect(sent).toEqual(command);
+      const data = { disposition: 'started' };
+      const receipt = { id, command: 'prompt', success: true, data };
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      acceptWorkerReply(worker, { ...receipt, id: 'different-id' }, undefined);
+      acceptWorkerReply(worker, { ...receipt, command: 'get_state' }, undefined);
+      expect(onSuccess).not.toHaveBeenCalled();
+      expect(worker.replies.has(id)).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      acceptWorkerReply(worker, receipt, undefined);
+      acceptWorkerReply(worker, receipt, undefined);
+      if (ms < 30_000) {
+        expect(onSuccess).toHaveBeenCalledExactlyOnceWith(data);
+        await expect(reply).resolves.toEqual({ ok: true, data });
+      } else {
+        expect(onSuccess).not.toHaveBeenCalled();
+        await expect(reply).resolves.toEqual({ ok: false, error: 'timeout' });
+      }
+      expect(write).toHaveBeenCalledOnce();
+      expect(worker.replies.size).toBe(0);
+    },
+  );
 
   test.each([
     { command: 'prompt', deadline: 11_000 },
@@ -7541,6 +7615,17 @@ async function loadBrowser(
         ),
       );
     appendChild = (child: Element) => this.append(child);
+    contains = (node: Element): boolean =>
+      this === node || this.children.some((c) => c.contains(node));
+    insertBefore(child: Element, reference: Element | null) {
+      if (reference === null) {
+        this.appendChild(child);
+        return;
+      }
+      const index = this.childNodes.indexOf(reference);
+      if (index < 0) throw new Error('Reference is not a child');
+      this.childNodes.splice(index, 0, child);
+    }
     prepend = (...nodes: (Element | string)[]) => this.childNodes.unshift(...nodes);
     getBoundingClientRect = () => ({ width: 0 });
     querySelector(selector: string): Element | null {
@@ -7611,6 +7696,9 @@ async function loadBrowser(
   Object.defineProperty(document, 'activeElement', { get: () => focus.current ?? document.body });
   const browser = {
     AbortController,
+    AbortSignal,
+    TextEncoder,
+    crypto: globalThis.crypto,
     document,
     window: new EventTarget(),
     getComputedStyle: () => ({ columnGap: '0px', paddingLeft: '0px', paddingRight: '0px' }),
@@ -8131,16 +8219,18 @@ test.each([
   const room = await enroll(worker, 'work');
   const { pid } = (await worker.workerStarts())[nick === 'work' ? 0 : 1];
   const receipts: unknown[] = [];
-  let release!: () => void;
-  const receiptGate = new Promise<void>((resolve) => (release = resolve));
+  const post = submitGate();
+  const receipt = submitGate();
+  let posts = 0;
   const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/send' && ++posts === 2) await post.promise;
     const response = await harness.fetchBoard(
       harness.url + route,
       init as Parameters<typeof harness.fetchBoard>[1],
     );
     if (route === '/api/send') {
       receipts.push(await response.clone().json());
-      if (receipts.length === 2) await receiptGate;
+      if (receipts.length === 2) await receipt.promise;
     }
     return response;
   }, 'work');
@@ -8155,10 +8245,12 @@ test.each([
     return node('input').value;
   };
   const submit = () =>
-    run('composerKey(key)', { key: draftKey('Enter', { code: key === 'Send' ? '' : 'Enter' }) });
+    key === 'Send'
+      ? run('handleSubmit({preventDefault(){}})')
+      : run('composerKey(key)', { key: draftKey('Enter') });
   type('hold run');
   await submit();
-  expect(receipts).toEqual([{ ok: true, disposition: 'started' }]);
+  expect(receipts).toEqual([expect.objectContaining({ ok: true, disposition: 'started' })]);
   expect(node('input').value).toBe('');
   await waitFor(
     async () =>
@@ -8166,25 +8258,59 @@ test.each([
     'exact member running',
   );
   event('channels', await harness.request('/api/channels'));
+  for (const invalid of ['review:', 'review: /new', '!shell', 'x'.repeat(32769)]) {
+    node('input').value = invalid;
+    run('updateDraft()');
+    await submit();
+    expect(node('input').value).toBe(invalid);
+    expect(posts).toBe(1);
+  }
   const text = type('while working');
   await run('composerKey(key)', { key: Object.assign(draftKey('Enter'), { altKey: true }) });
   expect(receipts).toHaveLength(1);
   expect(node('input').value).toBe(text);
   const sent = submit();
   try {
-    await Promise.race([sent, waitFor(() => receipts.length === 2, 'Pi native receipt')]);
-    expect(receipts[1], node('controlResult').textContent).toEqual({
-      ok: true,
-      disposition: 'queued',
-    });
-    expect(node('input').value).toBe(text);
-    // A form submit while the same draft is pending does not send again.
+    expect(node('input').value).toBe('');
+    const pending = node('localPrompts').children.find((row) =>
+      row.innerHTML.includes('while working'),
+    )!;
+    expect(pending.innerHTML).toContain('→ ' + nick);
+    expect(pending.textContent).toContain('[sending]');
+    expect(await humanPromptIds('while working')).toEqual([]);
+    const otherTab = await queueBrowser();
+    expect(otherTab.node('localPrompts').children).toHaveLength(0);
+    expect(
+      otherTab.node('log').children.some((row) => row.innerHTML?.includes('while working')),
+    ).toBe(false);
     await run('handleSubmit({preventDefault(){}})');
+    expect(posts).toBe(2);
+    type('newer text');
+    post.resolve();
+    await Promise.race([sent, waitFor(() => receipts.length === 2, 'Pi native receipt')]);
+    expect(receipts[1]).toMatchObject({ ok: true, disposition: 'queued' });
+    expect(node('input').value).toContain('newer text');
+    expect(pending.textContent).not.toContain('[queued]');
   } finally {
-    release();
+    post.resolve();
+    receipt.resolve();
     await sent;
   }
-  expect(node('input').value).toBe('');
+  expect(node('input').value).toContain('newer text');
+  const recorded = (receipts[1] as { row: { id: string } }).row;
+  expect(
+    node('localPrompts').children.find((row) => row.innerHTML.includes('while working'))?.innerHTML,
+  ).toContain('while working');
+  expect(node('localPrompts').textContent).not.toMatch(/sending|queued/);
+  event('message', recorded); // HTTP first, then the same authoritative live frame (even if repeated).
+  event('message', recorded);
+  expect(
+    node('localPrompts').children.find((row) => row.innerHTML.includes('while working')),
+  ).toBeUndefined();
+  expect(
+    node('log').children.filter((row) => row.innerHTML?.includes('while working')),
+  ).toHaveLength(1);
+  expect(await humanPromptIds('while working')).toEqual([recorded.id]);
   expect(run('panelTarget().nick')).toBe(panel);
   expect((await state('work'))?.queuedPromptIds).toBeUndefined();
   const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
@@ -8212,97 +8338,202 @@ test.each([
   });
 });
 
-test.each(['reconnected receipt', 'lost receipt', 'invalid receipt', 'newer sibling draft'])(
-  'shared browser retry guard: %s',
-  async (scenario) => {
-    harness = await setup();
-    const worker = await startControlWorker('1.9.0');
-    const room = await enroll(worker, 'patch');
-    expect(await roomSend(room, 'review: hold run', 'review')).toEqual({
-      ok: true,
-      disposition: 'started',
-    });
-    await waitFor(
-      async () => (await sharedRoom('patch')).members[1]?.status === 'thinking...',
-      'guest running before the native queue receipt',
+function submitGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
+test.each([
+  'SSE before HTTP loss',
+  'SSE after HTTP loss',
+  'history after navigation',
+  'history after invalid receipt',
+  'history after failed status',
+])('shared pending chat reconciles through %s', async (scenario) => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  const payload = 'same prompt';
+  const text = `  review: ${payload}\n`;
+  const live = scenario.startsWith('SSE');
+  // An identical prompt from another tab must not claim this tab's pending row.
+  expect(await roomSend(room, text, 'review')).toMatchObject({ ok: true });
+  const [other] = await humanPromptIds(payload);
+  await waitFor(async () => !(await sharedRoom('work')).members[1]?.busy, 'other send settled');
+  const navigated = scenario === 'history after navigation';
+  const handled = !live && !navigated;
+  await worker.configureCommands({
+    holdPrompt: true,
+    ...(handled ? { handlePrompt: payload } : { batchPrompt: payload }),
+  });
+  const loss = submitGate();
+  const receipts: Promise<Response>[] = [];
+  const browser = await loadBrowser((route, init) => {
+    const response = harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
     );
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
+    if (route !== '/api/send') return response;
+    receipts.push(response);
+    return loss.promise.then(async () => {
+      if (scenario === 'history after failed status')
+        return Response.json(await (await response).json(), { status: 503 });
+      if (scenario === 'history after invalid receipt') {
+        const result = (await (await response).json()) as { row: object };
+        return Response.json({ ...result, row: { ...result.row, text: null } });
+      }
+      throw new Error('lost HTTP receipt');
     });
-    let delivered = false;
-    let posts = 0;
-    const browser = await loadBrowser(async (route, init) => {
-      const response = await harness.fetchBoard(
-        harness.url + route,
-        init as Parameters<typeof harness.fetchBoard>[1],
-      );
-      if (route === '/api/send' && ++posts === 1) {
-        delivered = true;
-        await gate;
-        if (scenario === 'lost receipt') throw new Error('lost HTTP acknowledgement');
-        if (scenario === 'invalid receipt') return Response.json({ ok: true });
-      }
-      return response;
-    }, 'patch');
-    const { event, node, run } = browser;
-    event('channels', await harness.request('/api/channels'));
-    const type = (text: string) => {
-      node('input').value = text;
-      run('updateDraft()');
-    };
-    const submit = () => run('handleSubmit({preventDefault(){}})');
-    const confirm = vi.fn(() => false);
-    run('void 0', { confirm });
-    const text = 'review: only once';
-    type(text);
-    const sent = submit();
-    await waitFor(() => delivered, 'first Pi receipt held');
-    if (scenario === 'reconnected receipt' || scenario === 'newer sibling draft') {
-      event('error');
-      event('channels', await harness.request('/api/channels'));
-      await waitFor(
-        () => run('controlsConnected && !reconciling && !loadingHistory'),
-        'same-token reconnect',
-      );
-    }
-    if (scenario === 'newer sibling draft') type('untagged sibling');
-    release();
-    await sent;
-    if (scenario !== 'newer sibling draft') {
-      expect(node('input').value).toBe(text);
-      await submit();
-      expect(posts).toBe(1);
-      expect(confirm).toHaveBeenCalledOnce();
-      expect(node('recipient').textContent).toMatch(
-        scenario === 'reconnected receipt' ? /acknowledged/i : /unknown|unconfirmed/i,
-      );
-      expect(node('input').value).toBe(text);
-      if (scenario === 'lost receipt') {
-        await worker.configureCommands({ pending: 4 });
-        confirm.mockReturnValueOnce(true);
-        await submit();
-        expect(posts).toBe(2);
-        expect(node('controlResult').textContent).toBe(
-          'No capacity available. Wait for a member or queue slot.',
-        );
-        await worker.configureCommands({});
-        await submit();
-        expect(posts).toBe(2);
-        expect(confirm).toHaveBeenCalledTimes(3);
-        expect(node('recipient').textContent).toMatch(/unknown/i);
-        expect(node('input').value).toBe(text);
-      }
-      type('untagged sibling');
-    }
-    expect(node('input').value).toBe('untagged sibling');
-    await submit();
+  }, 'work');
+  const closeFeed = live ? await connectBrowserFeed(browser) : undefined;
+  const { event, node, run } = browser;
+  if (!live) event('channels', await harness.request('/api/channels'));
+  await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+  expect(run('displayed.has(id)', { id: other })).toBe(true);
+  const type = (draft: string) => {
+    node('input').value = draft;
+    run('updateDraft()');
+  };
+  const submit = () => run('composerKey(key)', { key: draftKey('Enter') });
+  type(text);
+  const sent = submit();
+  try {
     expect(node('input').value).toBe('');
+    expect(node('localPrompts').textContent).toContain('[sending]');
+    await waitFor(
+      async () => (await worker.commands()).filter((r) => r.message === payload).length === 2,
+      'own prompt gated in Pi',
+    );
+    expect(await humanPromptIds(payload)).toEqual([other]);
+    if (scenario === 'SSE after HTTP loss') {
+      loss.resolve();
+      await sent;
+      expect(node('localPrompts').textContent).toContain('[delivery unknown]');
+      const recovery = node('localPrompts').children[0]!.children.find(
+        (el) => el.tagName === 'details',
+      );
+      expect(recovery?.children.find((el) => el.tagName === 'textarea')?.value).toBe(text);
+      await submit(); // Blank Enter cannot retry the unknown attempt.
+    }
+    type('newer text');
+    if (navigated) {
+      await run("switchChannel('lobby')");
+      expect(node('localPrompts').children).toHaveLength(0);
+      event('error');
+    }
+    await worker.releaseReply('prompt');
+    const [receipt] = receipts;
+    const result = (await (await receipt!).clone().json()) as { row: { id: string } };
+    expect(result).toMatchObject({ ok: true, disposition: handled ? 'handled' : 'started' });
+    const id = result.row.id;
+    if (live) {
+      await waitFor(() => run('displayed.has(id)', { id }), 'exact SSE arrival');
+      expect(node('localPrompts').children).toHaveLength(0);
+    }
+    loss.resolve();
+    await sent;
+    if (!live) {
+      if (handled) {
+        expect(node('localPrompts').textContent).toContain('[delivery unknown]');
+        event('error');
+      }
+      event('channels', await harness.request('/api/channels'));
+      if (navigated) await run("switchChannel('work')");
+      await waitFor(
+        () => run('controlsConnected && !loadingHistory && displayed.has(id)', { id }),
+        'history reconciles exact submission',
+      );
+    }
+    expect(node('input').value).toBe('newer text');
+    expect(node('localPrompts').children).toHaveLength(0);
+    expect(receipts).toHaveLength(1);
+    expect(await humanPromptIds(payload)).toEqual([other, id]);
+    const rows = (await messages('work')) as { id: string; text: string }[];
+    if (!handled)
+      expect(rows[rows.findIndex((row) => row.id === id) + 1]?.text).toBe(
+        `fixture received: ${payload}`,
+      );
+  } finally {
+    loss.resolve();
+    await worker.releaseReply('prompt');
+    await sent;
+    await closeFeed?.();
+  }
+});
+
+test('two shared drafts in flight keep their own recipients and reconcile in receipt order', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  const first = submitGate();
+  let posts = 0;
+  const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/send' && ++posts === 1) await first.promise;
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  }, 'work');
+  const close = await connectBrowserFeed(browser);
+  const { node, run, event } = browser;
+  await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+  const type = (text: string) => {
+    node('input').value = text;
+    run('updateDraft()');
+  };
+  const submit = () => run('handleSubmit({preventDefault(){}})');
+  type('review: twin');
+  const addressed = submit();
+  try {
+    expect(node('input').value).toBe('');
+    // Even the original submission ID cannot reconcile a different recipient or room.
+    const prompt = run('[...localPrompts.values()][0]');
+    event('message', {
+      ...prompt,
+      id: 'wrong-member',
+      targetMemberId: room.members[0]!.id,
+      roomSequence: 900,
+    });
+    event('message', {
+      ...prompt,
+      id: 'wrong-room',
+      roomId: 'replacement-room',
+      roomSequence: 901,
+    });
+    expect(node('localPrompts').textContent).toContain('[sending]');
+    type('twin');
+    const primary = submit();
+    expect(node('input').value).toBe('');
+    expect(node('localPrompts').children).toHaveLength(2);
+    type('review: newer draft');
+    await primary;
+    const [primaryId] = await humanPromptIds('twin');
+    await waitFor(() => run('displayed.has(id)', { id: primaryId }), 'default member row');
+    expect(node('localPrompts').children).toHaveLength(1);
+    expect(node('localPrompts').children[0]?.innerHTML).toContain('→ review');
+    // In-flight routing is already captured even though the panel and current room have changed.
+    run('choosePanel(id)', { id: room.members[0]!.id });
+    await run("switchChannel('lobby')");
+    first.resolve();
+    await addressed;
+    expect(node('localPrompts').children).toHaveLength(0);
+    await run("switchChannel('work')");
+    expect(node('input').value).toBe('review: newer draft');
+    expect(node('localPrompts').children).toHaveLength(0);
     expect(
-      (await worker.commands()).filter((r) => r.type === 'prompt').map((r) => r.message),
-    ).toEqual(['hold run', 'only once', 'untagged sibling']);
-  },
-);
+      ((await messages('work')) as { text: string }[]).filter((row) => row.text === 'twin'),
+    ).toMatchObject([
+      { targetMemberId: room.members[0]!.id, nickAtWrite: 'work' },
+      { targetMemberId: room.members[1]!.id, nickAtWrite: 'review' },
+    ]);
+    expect(posts).toBe(2);
+  } finally {
+    first.resolve();
+    await addressed;
+    await close();
+  }
+});
 
 test('shared browser uses local nick completion and scan, keeps fenced drafts through navigation, and reconciles a bounded tail', async () => {
   harness = await setup();
@@ -8343,9 +8574,10 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
     targetMemberId: 'q',
     nickAtWrite: 'review',
   };
+  const accepted = new Map<string, typeof addressed>();
   const snapshot = (ids: string[]) =>
     Response.json(
-      ids.map((id) => (id === addressed.id ? addressed : row(id))),
+      ids.map((id) => (id === addressed.id ? addressed : (accepted.get(id) ?? row(id)))),
       { headers: { 'X-Troutline-Room': 'r' } },
     );
   const posts: Record<string, unknown>[] = [];
@@ -8354,8 +8586,17 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   const browser = await loadBrowser(async (route, init) => {
     if (route === '/api/channels') return Response.json([lobby, room]);
     if (route === '/api/send') {
-      posts.push(JSON.parse(String(init?.body)));
-      return Response.json({ ok: true, disposition: 'started' });
+      const body = JSON.parse(String(init?.body));
+      posts.push(body);
+      const row = {
+        ...addressed,
+        id: `sent-${posts.length}`,
+        text: body.text,
+        submissionId: body.submissionId,
+        roomSequence: posts.length,
+      };
+      accepted.set(row.id, row);
+      return Response.json({ ok: true, disposition: 'started', row });
     }
     if (route.startsWith('/api/messages?channel=_ops'))
       return delayTail
@@ -8433,7 +8674,11 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   event('error');
   type('/scan');
   await press('Enter');
-  expect(node('log').children.at(-1)?.innerHTML).toContain('last known');
+  expect(
+    node('log')
+      .children.filter((el) => el.className.includes('system'))
+      .at(-1)?.innerHTML,
+  ).toContain('last known');
   delayTail = true;
   event('channels', [lobby, room]);
   type('Review: held');
@@ -8441,12 +8686,12 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   expect(posts).toHaveLength(1);
   event('message', row('overlap'));
   event('message', row('live'));
-  release!(snapshot(['old', 'overlap']));
+  release!(snapshot(['old', 'sent-1', 'overlap']));
   await waitFor(
     () => node('log').children.at(-1)?.innerHTML?.includes('latest 120 rows'),
     'history reconciled',
   );
-  expect(run('[...displayed.keys()]')).toEqual(['old', 'overlap', 'live']);
+  expect(run('[...displayed.keys()]')).toEqual(['old', 'sent-1', 'overlap', 'live']);
   expect(input.value).toBe('Review: held');
   await press('Enter');
   expect(posts.at(-1)).toMatchObject({ text: 'Review: held', targetToken: 'fresh' });
@@ -11840,6 +12085,10 @@ test('shared native admission racing compaction is rejected once, without joinin
   browser.run('updateDraft()');
   await worker.configureCommands({ holdPrompt: true });
   const sent = browser.run('composerKey(key)', { key: draftKey('Enter') });
+  expect(input.value).toBe('');
+  expect(browser.node('localPrompts').textContent).toContain('[sending]');
+  input.value = 'newer draft';
+  browser.run('updateDraft()');
   await waitFor(async () => (await prompts()).length === 2, 'native prompt dispatched');
   expect(await post('competing native prompt')).toEqual({ ok: false, error: 'busy' });
   expect(await newSession()).toEqual({ ok: false, error: 'pending' });
@@ -11855,8 +12104,15 @@ test('shared native admission racing compaction is rejected once, without joinin
   await worker.configureCommands({ holdStartedAck: 'held first' });
   await worker.releaseReply('prompt');
   await sent;
-  expect(input.value).toBe('review: racing prompt');
-  expect(browser.node('controlResult').textContent).toBe('Pi rejected the prompt.');
+  expect(input.value).toBe('newer draft');
+  const local = browser.node('localPrompts');
+  expect(local.textContent).toContain('[not sent]');
+  expect(local.textContent).toContain('Pi rejected the prompt.');
+  const recovery = local.children[0]?.children.find((el) => el.tagName === 'details');
+  expect(recovery?.children.find((el) => el.tagName === 'textarea')?.value).toBe(
+    'review: racing prompt',
+  );
+  expect(await humanPromptIds('racing prompt')).toEqual([]);
   expect((await prompts()).map(({ message }) => message)).toEqual(['hold run', 'racing prompt']);
   await emitMemberEvents(
     pid,
@@ -11876,7 +12132,7 @@ test('shared native admission racing compaction is rejected once, without joinin
   ]);
   await worker.releaseReply('ack');
   await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'held FIFO acknowledged');
-  expect(input.value).toBe('review: racing prompt');
+  expect(input.value).toBe('newer draft');
   expect(
     (await prompts()).map(({ message, streamingBehavior }) => [message, streamingBehavior]),
   ).toEqual([
@@ -12249,28 +12505,50 @@ test('shared Return queues only for the compacting addressed member', async () =
       signal: AbortSignal.timeout(4000),
     })
     .then((res) => res.json());
-  const { node, run, event } = await loadBrowser(
-    (route, init) =>
-      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
-    'work',
-  );
+  const post = submitGate();
+  const receipt = submitGate();
+  const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/send') await post.promise;
+    const result = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (route === '/api/send') await receipt.promise;
+    return result;
+  }, 'work');
+  const { node, run } = browser;
+  const close = await connectBrowserFeed(browser);
+  let sent: Promise<void> | undefined;
   try {
     await waitFor(
-      async () => (await sharedRoom('work')).members[1]?.status === 'compacting',
+      () =>
+        run(
+          'controlsConnected && !loadingHistory && currentRoom()?.members[1]?.status === "compacting"',
+        ),
       'review compacts',
     );
-    event('channels', await harness.request('/api/channels'));
     const input = node('input');
     input.value = 'review: only for the guest';
     run('updateDraft()');
-    await run('composerKey(key)', { key: draftKey('Enter') });
+    sent = run('composerKey(key)', { key: draftKey('Enter') });
     expect(input.value).toBe('');
+    expect(node('localPrompts').textContent).toContain('[sending]');
+    expect(await humanPromptIds('only for the guest')).toEqual([]);
+    post.resolve();
+    const guest = await waitFor(
+      async () => (await humanPromptIds('only for the guest'))[0],
+      'board holds prompt',
+    );
+    await waitFor(
+      () => promptSuffix(browser, guest) === ' [queued]',
+      'only accepted board hold is marked queued',
+    );
+    expect(node('localPrompts').children).toHaveLength(0);
     expect((await worker.commands()).filter((r) => r.type === 'prompt')).toEqual([]);
     expect(await roomSend(room, 'default stays available', 'work')).toEqual({
       ok: true,
       disposition: 'started',
     });
-    const [guest] = await humanPromptIds('only for the guest');
     const [primary] = await humanPromptIds('default stays available');
     const history = await queueBrowser();
     await waitFor(
@@ -12280,9 +12558,14 @@ test('shared Return queues only for the compacting addressed member', async () =
     expect(promptSuffix(history, primary!)).toBeUndefined();
     expect((await state('work'))?.queuedPromptIds).toEqual([guest]);
   } finally {
+    post.resolve();
+    receipt.resolve();
+    await sent;
+    await close();
     await worker.releaseReply('compact');
     expect(await pending).toEqual({ ok: true });
   }
+  expect(await humanPromptIds('only for the guest')).toHaveLength(1);
   await waitFor(
     async () =>
       (await chatEchoes('work', 'fixture received: only for the guest', 'review')).length === 1,

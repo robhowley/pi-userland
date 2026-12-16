@@ -45,8 +45,11 @@ const interactiveCommands = new Set([
 ]);
 
 // Kept on the exact worker or attachment object, never on a reusable channel name.
-/** @param {number} [timeout] */
-export function waitForReply(target, expected, signal, write, timeout) {
+/**
+ * @param {number} [timeout]
+ * @param {(data: Record<string, unknown> | undefined) => void} [onSuccess]
+ */
+export function waitForReply(target, expected, signal, write, timeout, onSuccess) {
   timeout ??=
     expected === 'new_session'
       ? 20_000
@@ -80,6 +83,8 @@ export function waitForReply(target, expected, signal, write, timeout) {
       signal.removeEventListener('abort', abort);
       if (interactive) target.updateDialogScope();
       resolve(result);
+      // Run before the parser consumes another record from the same chunk.
+      if (result.ok) onSuccess?.(result.data);
     }
     function updateDeadline() {
       const waiting = interactive && target.ui.waiting;
@@ -121,12 +126,19 @@ export function disconnectControls(target) {
   target?.control?.abort();
 }
 
-/** @param {WorkerCommand} command */
-export async function rpc(worker, command, signal = worker.lifetime.signal) {
+/**
+ * @param {WorkerCommand} command
+ * @param {{onSuccess?: (data: Record<string, unknown> | undefined) => void, timeout?: number}} [options]
+ */
+export async function rpc(
+  worker,
+  command,
+  signal = worker.lifetime.signal,
+  { onSuccess, timeout } = {},
+) {
   // Compact replies follow completion. Image prompts can take longer to acknowledge.
-  let timeout;
-  if (command.type === 'compact') timeout = 180_000;
-  if (command.type === 'prompt' && command.images?.length) timeout = 20_000;
+  if (command.type === 'compact') timeout ??= 180_000;
+  if (command.type === 'prompt' && command.images?.length) timeout ??= 20_000;
   const reply = await waitForReply(
     worker,
     command.type,
@@ -136,6 +148,7 @@ export async function rpc(worker, command, signal = worker.lifetime.signal) {
       worker.proc.stdin.write(JSON.stringify({ ...command, id }) + '\n');
     },
     timeout,
+    onSuccess,
   );
   if (!command.type.startsWith('get_') && ['timeout', 'disconnected'].includes(reply.error)) {
     // A late mutation can still run after a later get_state reported idle.
