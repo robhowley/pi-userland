@@ -9480,7 +9480,7 @@ test.each([
   expect(await state('manual')).toMatchObject({ cwd: harness.cwd });
 });
 
-test('CLI cold open reads the default Pi agent-directory shortlist, not launch project settings', async () => {
+test('CLI cold open reads the default Pi agent-directory shortlist, not the inherited Pi handoff', async () => {
   harness = await setup();
   await harness.releasePort();
   const agent = path.join(harness.env.HOME, '.pi', 'agent');
@@ -9492,10 +9492,41 @@ test('CLI cold open reads the default Pi agent-directory shortlist, not launch p
   const cli = openFrom(harness.cwd, {
     PI_CODING_AGENT_DIR: undefined,
     PI_TROUTLINE_HOST_CLI: fixture,
+    PI_TROUTLINE_CWD_SUGGESTIONS: '["/inherited"]',
   });
   expect(await cli.closed).toBe(0);
   expect(await harness.request('/api/open-cwds?name=next')).toEqual(['/default-agent']);
 });
+
+test.each([false, true])(
+  'the foreground CLI ignores the inherited Pi cwd handoff (watched: %s)',
+  async (watched) => {
+    harness = await setup(watched ? boardScript : cliScript);
+    await harness.releasePort();
+    await fs.writeFile(
+      path.join(harness.env.PI_CODING_AGENT_DIR, 'settings.json'),
+      '{"troutline":{"cwdSuggestions":["/active-agent"]}}',
+    );
+    const cli = harness.launch(process.execPath, [cliScript], {
+      PI_TROUTLINE_HOT_RELOAD: watched ? '1' : '0',
+      PI_TROUTLINE_CWD_SUGGESTIONS: '["/inherited"]',
+    });
+    cli.child.stdout.resume();
+    try {
+      await waitFor(async () => {
+        if (cli.child.exitCode !== null) throw new Error(`CLI exited: ${cli.stderr()}`);
+        return harness.request('/api/health').then(
+          () => true,
+          () => false,
+        );
+      }, 'foreground CLI board health');
+      expect(await harness.request('/api/open-cwds?name=next')).toEqual(['/active-agent']);
+    } finally {
+      cli.child.kill('SIGTERM');
+      await cli.closed;
+    }
+  },
+);
 
 test('browser completes only the slash token, preserves args and draft, and never sends on selection', async () => {
   harness = await setup();

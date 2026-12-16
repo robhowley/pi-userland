@@ -8,6 +8,9 @@ import { fileURLToPath, URL } from 'node:url';
 import { boardStoreId, resolveBoardDir } from './board-location.mjs';
 import { requestWatch } from './watch-control.mjs';
 
+// Standalone boards read the agent settings file, not the extension's launch snapshot.
+delete process.env.PI_TROUTLINE_CWD_SUGGESTIONS;
+
 const args = process.argv.slice(2);
 const usage = `Usage: troutline [--help|-h]
        troutline open [name]
