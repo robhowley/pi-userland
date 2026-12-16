@@ -8260,7 +8260,10 @@ test('the browser composer leaves line breaks to the textarea and sends on trust
   const composer = html.match(/<form class="composer"[^>]*>([\s\S]*?)<\/form>/)![1]!;
   expect(composer).toContain('<textarea id="input" rows="1"');
   expect(composer).not.toContain('role="combobox"');
-  expect(composer).not.toMatch(/<button\b/);
+  expect(composer.match(/<button\b[^>]*>/g)).toEqual([
+    expect.stringContaining(' id="screenshotPick" type="button"'),
+    expect.stringContaining(' id="screenshotRemove" type="button"'),
+  ]);
   expect(composer).toContain('enterkeyhint="send"');
 
   const input = node('input');
