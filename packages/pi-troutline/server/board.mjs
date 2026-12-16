@@ -3301,7 +3301,7 @@ function renderHtml() {
     .screenshot-draft p { margin: 2px 0; color: var(--muted); }
     .screenshot-draft p:empty { display: none; }
     .composer .screenshot-button {
-      color: var(--status); background: var(--bg); border: 1px solid var(--border);
+      color: var(--text); background: var(--bg); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 4px 6px; font: 12px var(--font-mono); cursor: pointer;
     }
     .composer .screenshot-button:focus-visible { outline: 2px solid var(--status); }
@@ -3614,7 +3614,7 @@ function renderHtml() {
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
     <input id="screenshotFile" type="file" accept="image/png,image/jpeg" hidden>
-    <button class="screenshot-button" id="screenshotPick" type="button" aria-label="Attach screenshot" hidden>[+ image]</button>
+    <button class="screenshot-button" id="screenshotPick" type="button" aria-label="Attach screenshot" hidden>[+img]</button>
     <div class="screenshot-draft" id="screenshotDraft" hidden>
       <span id="screenshotLabel" role="status"></span>
       <button class="screenshot-button" id="screenshotRemove" type="button" aria-label="Remove screenshot">[remove]</button>
