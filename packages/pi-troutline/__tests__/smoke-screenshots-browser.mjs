@@ -138,9 +138,8 @@ try {
 
   await stage('paste');
   await until(`${label}.includes('PNG')`, 'pasted attachment');
-  assert(
-    await dom(`document.getElementById('screenshotWarning').textContent.includes('Block images')`),
-  );
+  assert.equal(await dom(`document.getElementById('screenshotWarning')`), null);
+  assert.equal(await dom(`${field}.getAttribute('aria-describedby')`), 'screenshotLabel');
   await edit('/help');
   await key();
   await until(`${field}.value === ''`, 'slash command completed');

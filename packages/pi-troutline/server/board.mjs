@@ -4220,7 +4220,6 @@ function renderHtml() {
     <div class="screenshot-draft" id="screenshotDraft" hidden>
       <span id="screenshotLabel" role="status"></span>
       <button class="screenshot-button" id="screenshotRemove" type="button" aria-label="Remove screenshot">[remove]</button>
-      <p id="screenshotWarning">Trusted LAN only: plain HTTP, no login. Turn off Pi’s Block images setting. Pi and your provider may keep the screenshot. A Pi receipt is not provider delivery.</p>
       <p id="screenshotNotice" role="status"></p>
     </div>
   </form>
@@ -4541,9 +4540,9 @@ function renderHtml() {
     picker.hidden = !target || !!screenshot;
     const stale = screenshot && !sameScreenshotTarget(screenshot.fence);
     el('screenshotDraft').hidden = !screenshot && !screenshotNotice;
-    el('screenshotRemove').hidden = el('screenshotWarning').hidden = !screenshot;
+    el('screenshotRemove').hidden = !screenshot;
     el('screenshotRemove').disabled = !!screenshot?.sending;
-    if (screenshot) composer.setAttribute('aria-describedby', 'screenshotLabel screenshotWarning');
+    if (screenshot) composer.setAttribute('aria-describedby', 'screenshotLabel');
     else composer.removeAttribute('aria-describedby');
     const label = screenshot ? '[' + (screenshot.file.type === 'image/png' ? 'PNG' : 'JPEG') + ' · ' +
       Math.ceil(screenshot.file.size / 1024) + ' KiB → #' + screenshot.fence.channel + ']' : '';
