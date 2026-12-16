@@ -7,12 +7,13 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import troutline from '../extensions/troutline/index.ts';
 import { acquireBoardLock } from '../server/board-lock.mjs';
 import { boardStoreId } from '../server/board-location.mjs';
 import { sessionReadout, type SessionReadout } from '../server/control-protocol.mjs';
 import { requestWatch } from '../server/watch-control.mjs';
+import { acceptWorkerReply, waitForReply } from '../server/worker-controls.mjs';
 import { createWorkerUi } from '../server/worker-ui.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
 import { boardScript, setup, waitFor } from './harness.mjs';
@@ -3557,6 +3558,48 @@ async function postWorkerUi(
   return { status: res.status, ...data };
 }
 
+describe('worker RPC deadlines', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function target() {
+    return { replies: new Map(), ui: { waiting: false }, updateDialogScope: vi.fn() };
+  }
+
+  test('accepts a prompt acknowledgement after four seconds', async () => {
+    const worker = target();
+    const write = vi.fn<(id: string) => void>();
+    const reply = waitForReply(worker, 'prompt', new AbortController().signal, write);
+
+    vi.advanceTimersByTime(4_001);
+    const data = { disposition: 'started' };
+    acceptWorkerReply(
+      worker,
+      { id: write.mock.lastCall?.[0], command: 'prompt', success: true, data },
+      undefined,
+    );
+    await expect(reply).resolves.toEqual({ ok: true, data });
+  });
+
+  test.each([
+    { command: 'prompt', deadline: 11_000 },
+    { command: 'get_state', deadline: 4_000 },
+    { command: 'compact', deadline: 120_000 },
+  ])('$command times out at $deadline ms', async ({ command, deadline }) => {
+    const settled = vi.fn();
+    void waitForReply(target(), command, new AbortController().signal, vi.fn()).then(settled);
+
+    await vi.advanceTimersByTimeAsync(deadline - 1);
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledWith({ ok: false, error: 'timeout' });
+  });
+});
+
 type UiSnapshot = { dialog: { token: string; method: string; prefill?: string } };
 
 test('worker UI expires Pi timeouts silently and sends cancellation at the five-minute browser limit', () => {
@@ -5818,7 +5861,13 @@ test('settings mutations are withheld on older workers; a real deadline releases
     });
     const text = 'held follow-up';
     await send('one', 'hold run');
-    expect(await control('one', 'followUp', { text })).toEqual({ ok: false, error: 'timeout' });
+    expect(await control('one', 'status')).toMatchObject({ ok: true, busy: true });
+    // The fixture releases each hold after 8s, so hold both the prompt and the follow-up reply.
+    await worker.configureCommands({ holdPrompt: true });
+    expect(await control('one', 'followUp', { text }, AbortSignal.timeout(15_000))).toEqual({
+      ok: false,
+      error: 'timeout',
+    });
     await worker.releaseReply();
     expect(await control('one', 'status')).toMatchObject({ ok: true, pending: 1 });
     expect(await chatEchoes('one', text)).toHaveLength(0);
@@ -5831,7 +5880,7 @@ test('settings mutations are withheld on older workers; a real deadline releases
     await send('one', '/kill');
     await send('two', '/kill');
   }
-}, 10000);
+}, 20_000);
 
 test('attached controls recheck the selected stream and use the extension API, with no attached stats or session names', async () => {
   harness = await setup();

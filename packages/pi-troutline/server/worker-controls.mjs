@@ -29,7 +29,7 @@ const interactiveCommands = new Set([
 
 // Kept on the exact worker or attachment object, never on a reusable channel name.
 export function waitForReply(target, expected, signal, write) {
-  const timeout = expected === 'compact' ? 120_000 : 4_000;
+  const timeout = expected === 'compact' ? 120_000 : expected === 'prompt' ? 11_000 : 4_000;
   return new Promise((resolve) => {
     if (signal.aborted) return resolve(failed('disconnected'));
     const id = `troutline-control-${randomUUID()}`;
