@@ -44,11 +44,15 @@ This is a hard cutover, not an opt-in store or a mixed-version protocol. Stop th
 
 To roll back, quiesce the new board, retain its complete store offline, and restore the verified **pre-upgrade** backup to a clean directory before starting the old binary. Later writes do not exist in that backup. Do not silently discard them, merge stores, or point an older executable at upgraded data.
 
+### Rename existing Troutline settings
+
+In Pi's `settings.json` and any project `.pi/settings.json` where you configured Troutline, rename the top-level `troutline` key to `pi-troutline`. Keep `enableLocalHostname`, `hotReload`, and `cwdSuggestions` unchanged. Neither `troutline` nor `mirc` is read.
+
 ### Switch from pi-mirc
 
 1. Stop the old board with `/mirc stop` while the old extension is still loaded, or use Ctrl+C in its launch terminal. Wait for its workers to exit. `/troutline stop` cannot stop an old board.
 2. Remove the old `pi-mirc` package source from Pi and install `./packages/pi-troutline` in its place. Use `pi list` and `pi remove <source>` for an installed package, with `--local` for project settings. Update any direct extension paths to `packages/pi-troutline/extensions/troutline`.
-3. Rename the `mirc` settings key to `troutline` (keep `enableLocalHostname`) and change launch overrides from `PI_MIRC_*` to `PI_TROUTLINE_*`. The old command, settings, and overrides have no aliases. If you use Bonjour, update bookmarks to `troutline.local`. Reopen the board page and choose your theme and channel again; old browser preferences are not carried over.
+3. Rename the `mirc` settings key to `pi-troutline` (keep `enableLocalHostname`) and change launch overrides from `PI_MIRC_*` to `PI_TROUTLINE_*`. The old command, settings, and overrides have no aliases. If you use Bonjour, update bookmarks to `troutline.local`. Reopen the board page and choose your theme and channel again; old browser preferences are not carried over.
 4. For a fresh start, leave `PI_TROUTLINE_DIR` unset. To keep existing board and worker history, explicitly set it to the old store's absolute path before starting Pi or the standalone board. The old default was `$XDG_STATE_HOME/mpirc` (when absolute) or `~/.local/state/mpirc`. Nothing is copied, moved, or read from the old store by default.
 5. Start Pi with the updated settings and environment, then run `/troutline` to start the new board.
 
@@ -61,11 +65,11 @@ In the composer, type `/open work --cwd "/absolute/path with spaces" [prompt]`. 
 To publish optional directory suggestions to **anyone who can view the board**, add this to the board host's Pi settings:
 
 ```json
-{ "troutline": { "cwdSuggestions": ["/home/you/projects/app", "/home/you/docs/Release Notes"] } }
+{ "pi-troutline": { "cwdSuggestions": ["/home/you/projects/app", "/home/you/docs/Release Notes"] } }
 ```
 
 - With `/troutline`, use `~/.pi/agent/settings.json` (or the active Pi agent directory's `settings.json`). The launching Pi session's trusted `.pi/settings.json` can replace the list, including with `[]`. Run `/reload`, then stop and restart the board with `/troutline stop` and `/troutline` to apply edits.
-- With standalone `troutline` (including a board started by `troutline open`), the board reads only `troutline.cwdSuggestions` from `$PI_CODING_AGENT_DIR/settings.json`, defaulting to `~/.pi/agent/settings.json`. It does not load project `.pi/settings.json`, since it has no Pi trust decision. Restart the board to apply edits. A development watcher reads the file when it starts a replacement board, but a settings edit alone does not trigger replacement. Pi versions without `pi.getSettings()` use the same agent-directory file rule.
+- With standalone `troutline` (including a board started by `troutline open`), the board reads only `cwdSuggestions` under `pi-troutline` from `$PI_CODING_AGENT_DIR/settings.json`, defaulting to `~/.pi/agent/settings.json`. It does not load project `.pi/settings.json`, since it has no Pi trust decision. Restart the board to apply edits. A development watcher reads the file when it starts a replacement board, but a settings edit alone does not trigger replacement. Pi versions without `pi.getSettings()` use the same agent-directory file rule.
 - Reload the browser page after restarting the board. After `/open <new-name> --cwd ` (with a space after the flag), type part of a folder name or path to filter. Tab or tap a suggestion to fill the quoted path without sending; Enter runs the draft as typed. Esc dismisses the list. No list appears without configured paths. Entries must be absolute and fit on one line without `"` or NUL; duplicates and invalid entries are ignored, and the list stops at 32 KiB of encoded paths. This is not an allowlist: unlisted paths still work, and all submitted paths are checked at launch.
 
 If Pi hasn't answered the startup check after 10 seconds, the board shows **still starting**. After 30 seconds without an answer, startup fails. The board shows and answers extension dialogs only after Pi is ready. If an extension waits for a reply and prevents startup, the timeout notice mentions the dialog without showing its contents. Prompts dropped on failed startup are not replayed. Retry first, then resend any prompt you still want to run.
@@ -89,7 +93,7 @@ Only one board can write a store, even through a symlink or from another port. T
 Add this to Pi's `settings.json` (or a trusted project's `.pi/settings.json`):
 
 ```json
-{ "troutline": { "enableLocalHostname": true } }
+{ "pi-troutline": { "enableLocalHostname": true } }
 ```
 
 Reload Pi's settings (`/reload`), run `/troutline stop`, then run `/troutline` to start the board again. Reusing a board does not change its advertisement. `/troutline detach` or quitting Pi leaves the board and its advertisement running.
@@ -103,7 +107,7 @@ This is off by default and ignored by Pi versions without `pi.getSettings()`. A 
 Set the exact boolean in Pi's `settings.json` or a trusted project's `.pi/settings.json`:
 
 ```json
-{ "troutline": { "hotReload": true } }
+{ "pi-troutline": { "hotReload": true } }
 ```
 
 Run `/reload`, `/troutline stop`, then `/troutline`. The setting only applies when starting a new board, and only to the bundled server, not `PI_TROUTLINE_SCRIPT`. Missing, `false`, and non-boolean values leave hot reload off. For a standalone development board, pass the flag to the [shell command](#run-the-board-from-a-shell):

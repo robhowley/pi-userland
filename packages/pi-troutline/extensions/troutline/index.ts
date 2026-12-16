@@ -169,14 +169,15 @@ export default function (pi: ExtensionAPI) {
 
     const settings = pi.getSettings?.() as
       | {
-          troutline?: {
+          'pi-troutline'?: {
             enableLocalHostname?: unknown;
             hotReload?: unknown;
             cwdSuggestions?: unknown;
           };
         }
       | undefined;
-    const watch = !scriptOverride && settings?.troutline?.hotReload === true;
+    const troutlineSettings = settings?.['pi-troutline'];
+    const watch = !scriptOverride && troutlineSettings?.hotReload === true;
     const script = watch
       ? fileURLToPath(new URL('../../server/board-watch.mjs', import.meta.url))
       : boardScript;
@@ -186,12 +187,12 @@ export default function (pi: ExtensionAPI) {
       env: {
         ...process.env,
         PI_TROUTLINE_HOST_CLI: hostCli(),
-        PI_TROUTLINE_ADVERTISE_LOCAL: settings?.troutline?.enableLocalHostname === true ? '1' : '0',
+        PI_TROUTLINE_ADVERTISE_LOCAL: troutlineSettings?.enableLocalHostname === true ? '1' : '0',
         PI_TROUTLINE_HOT_RELOAD: watch ? '1' : '0',
         PI_TROUTLINE_CWD_SUGGESTIONS:
           settings === undefined
             ? undefined
-            : JSON.stringify(cwdSuggestions(settings?.troutline?.cwdSuggestions)),
+            : JSON.stringify(cwdSuggestions(troutlineSettings?.cwdSuggestions)),
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     });

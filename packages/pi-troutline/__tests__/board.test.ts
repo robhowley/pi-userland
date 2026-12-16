@@ -594,7 +594,7 @@ async function expectNoBonjour() {
 
 test('Bonjour starts after both listeners bind and outlives an attachment, not the board', async () => {
   harness = await setup();
-  const getSettings = vi.fn(() => ({ troutline: { enableLocalHostname: true } }));
+  const getSettings = vi.fn(() => ({ 'pi-troutline': { enableLocalHostname: true } }));
   const { command, ui, emit } = extension(getSettings);
   vi.stubEnv('TEST_LAN_IP', lan);
   vi.stubEnv('TEST_BONJOUR', 'running');
@@ -632,7 +632,7 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
   await command('detach');
   expect(await state('desk')).toMatchObject({ online: false });
   expect(alive(registrarPid)).toBe(true);
-  getSettings.mockReturnValue({ troutline: { enableLocalHostname: false } });
+  getSettings.mockReturnValue({ 'pi-troutline': { enableLocalHostname: false } });
   getSettings.mockClear();
   await command('another');
   expect(await state('another')).toMatchObject({ online: true });
@@ -651,10 +651,11 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
 test.each([
   ['no settings API', undefined],
   ['no setting', () => ({})],
-  ['false', () => ({ troutline: { enableLocalHostname: false } })],
-  ['a non-boolean', () => ({ troutline: { enableLocalHostname: 'true' } })],
-  ['the previous setting name', () => ({ troutline: { advertiseLocal: true } })],
-  ['the old settings key', () => ({ mirc: { enableLocalHostname: true } })],
+  ['false', () => ({ 'pi-troutline': { enableLocalHostname: false } })],
+  ['a non-boolean', () => ({ 'pi-troutline': { enableLocalHostname: 'true' } })],
+  ['the previous setting name', () => ({ 'pi-troutline': { advertiseLocal: true } })],
+  ['the old troutline key', () => ({ troutline: { enableLocalHostname: true } })],
+  ['the old mirc key', () => ({ mirc: { enableLocalHostname: true } })],
 ] as const)('/troutline ignores an inherited Bonjour flag with %s', async (_label, getSettings) => {
   harness = await setup();
   await harness.releasePort();
@@ -693,7 +694,9 @@ test.each(['missing', 'exit'])(
   async (bonjour) => {
     harness = await setup();
     await harness.releasePort();
-    const { command, ui, emit } = extension(() => ({ troutline: { enableLocalHostname: true } }));
+    const { command, ui, emit } = extension(() => ({
+      'pi-troutline': { enableLocalHostname: true },
+    }));
     vi.stubEnv('TEST_LAN_IP', lan);
     vi.stubEnv('TEST_BONJOUR', bonjour);
     await command('desk');
@@ -3483,15 +3486,17 @@ require('node:module').syncBuiltinESMExports();
 });
 
 test.each([
-  ['missing', undefined, false, undefined],
-  ['false', false, false, undefined],
-  ['string true', 'true', false, undefined],
-  ['true with script override', true, false, boardScript],
-  ['true', true, true, undefined],
-] as const)('hot reload setting: %s', async (_label, value, watching, override) => {
+  ['missing', {}, false, undefined],
+  ['false', { 'pi-troutline': { hotReload: false } }, false, undefined],
+  ['string true', { 'pi-troutline': { hotReload: 'true' } }, false, undefined],
+  ['true with script override', { 'pi-troutline': { hotReload: true } }, false, boardScript],
+  ['true', { 'pi-troutline': { hotReload: true } }, true, undefined],
+  ['old troutline key', { troutline: { hotReload: true } }, false, undefined],
+  ['old mirc key', { mirc: { hotReload: true } }, false, undefined],
+] as const)('hot reload setting: %s', async (_label, settings, watching, override) => {
   harness = await setup();
   await harness.releasePort();
-  const getSettings = vi.fn(() => ({ troutline: { hotReload: value } }));
+  const getSettings = vi.fn(() => settings);
   const terminal = extension(getSettings, {
     PI_TROUTLINE_HOT_RELOAD: '1',
     PI_TROUTLINE_SCRIPT: override,
@@ -9276,7 +9281,7 @@ test('published cwd suggestions fill a literal draft and only Enter launches its
     path.join(harness.env.PI_CODING_AGENT_DIR, 'settings.json'),
     JSON.stringify({
       privateField: 'settings-not-for-clients',
-      troutline: {
+      'pi-troutline': {
         cwdSuggestions: [
           published,
           alsoPublished,
@@ -9299,7 +9304,7 @@ test('published cwd suggestions fill a literal draft and only Enter launches its
     await fs.mkdir(dir!, { recursive: true });
     await fs.writeFile(
       path.join(dir!, 'settings.json'),
-      JSON.stringify({ troutline: { cwdSuggestions: [value] } }),
+      JSON.stringify({ 'pi-troutline': { cwdSuggestions: [value] } }),
     );
   }
   const gate = path.join(harness.root, 'gate');
@@ -9427,7 +9432,7 @@ test.each([true, false])(
     const agent = harness.env.PI_CODING_AGENT_DIR;
     const project = path.join(harness.cwd, '.pi');
     await fs.mkdir(project);
-    const settings = (cwd: string) => JSON.stringify({ troutline: { cwdSuggestions: [cwd] } });
+    const settings = (cwd: string) => JSON.stringify({ 'pi-troutline': { cwdSuggestions: [cwd] } });
     await fs.writeFile(path.join(agent, 'settings.json'), settings('/owner-setting'));
     const projectFile = path.join(project, 'settings.json');
     await fs.writeFile(projectFile, settings('/project-setting'));
@@ -9438,7 +9443,7 @@ test.each([true, false])(
     try {
       await host.command('');
       expect(await harness.request(route)).toEqual(published);
-      await fs.writeFile(projectFile, JSON.stringify({ troutline: { cwdSuggestions: [] } }));
+      await fs.writeFile(projectFile, JSON.stringify({ 'pi-troutline': { cwdSuggestions: [] } }));
       manager.reload();
       await host.command('');
       expect(await harness.request(route)).toEqual(published);
@@ -9456,13 +9461,16 @@ test.each([true, false])(
 test.each([
   undefined,
   '{oops',
-  '{"troutline":{"cwdSuggestions":"/not-a-list"}}',
-  '{"troutline":{"cwdSuggestions":[]}}',
+  '{"pi-troutline":{"cwdSuggestions":"/not-a-list"}}',
+  '{"pi-troutline":{"cwdSuggestions":[]}}',
+  '{"troutline":{"cwdSuggestions":["/old-troutline-setting"]}}',
+  '{"mirc":{"cwdSuggestions":["/old-mirc-setting"]}}',
 ])('an absent or invalid cwd shortlist (%s) leaves manual paths available', async (contents) => {
   harness = await setup();
   if (contents !== undefined)
     await fs.writeFile(path.join(harness.env.PI_CODING_AGENT_DIR, 'settings.json'), contents);
   await harness.startBoard({ PI_TROUTLINE_HOST_CLI: fixture });
+  expect(await harness.request('/api/open-cwds?name=manual')).toEqual([]);
   const browser = await loadBrowser((route, init) =>
     harness.fetchBoard(harness.url + route, {
       method: init?.method ?? 'GET',
@@ -9487,7 +9495,7 @@ test('CLI cold open reads the default Pi agent-directory shortlist, not the inhe
   await fs.mkdir(agent, { recursive: true });
   await fs.writeFile(
     path.join(agent, 'settings.json'),
-    '{"troutline":{"cwdSuggestions":["/default-agent"]}}',
+    '{"pi-troutline":{"cwdSuggestions":["/default-agent"]}}',
   );
   const cli = openFrom(harness.cwd, {
     PI_CODING_AGENT_DIR: undefined,
@@ -9505,7 +9513,7 @@ test.each([false, true])(
     await harness.releasePort();
     await fs.writeFile(
       path.join(harness.env.PI_CODING_AGENT_DIR, 'settings.json'),
-      '{"troutline":{"cwdSuggestions":["/active-agent"]}}',
+      '{"pi-troutline":{"cwdSuggestions":["/active-agent"]}}',
     );
     const cli = harness.launch(process.execPath, [cliScript], {
       PI_TROUTLINE_HOT_RELOAD: watched ? '1' : '0',

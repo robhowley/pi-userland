@@ -39,7 +39,9 @@ export function loadCwdSuggestions() {
           ? path.join(home, override.slice(2))
           : override || path.join(home, '.pi', 'agent');
     const contents = fs.readFileSync(path.join(agentDir, 'settings.json'), 'utf8');
-    return cwdSuggestions(JSON.parse(contents.replace(/^\uFEFF/, ''))?.troutline?.cwdSuggestions);
+    return cwdSuggestions(
+      JSON.parse(contents.replace(/^\uFEFF/, ''))?.['pi-troutline']?.cwdSuggestions,
+    );
   } catch {
     return [];
   }
