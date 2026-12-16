@@ -31,7 +31,6 @@ export async function screenshotFixture(h) {
     wire,
     configure,
     options: {
-      PI_TROUTLINE_SCREENSHOTS: '1',
       PI_TROUTLINE_PI: exe,
       TEST_RPC_GATE: gate,
       TEST_RPC_WIRE: wire,

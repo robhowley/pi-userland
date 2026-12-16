@@ -116,11 +116,9 @@ Press **Enter** or **Return** to send. On a physical keyboard, **Shift+Enter** a
 
 If the first non-whitespace character is `/` or `!`, the browser requires a single line, including no line breaks before or after the command. Open a worker with `/open <channel>` first, then send a multiline prompt. In ordinary prompts that start with plain text, later lines starting with `/` or `!` are part of the same prompt.
 
-### Send a screenshot (off by default)
+### Send a screenshot
 
 **Before sending:** Use a trusted LAN only. The board has no login and uses plain HTTP, so the screenshot is not encrypted in transit to the board. Turn off **Block images** (`images.blockImages`) in the Pi settings that apply to the worker. Check who can read the Pi session and what the selected provider and extensions can see or retain. Pi may save the screenshot in its normal session history even if it never reaches the provider.
-
-Start the board with `PI_TROUTLINE_SCREENSHOTS=1`. For the extension, launch Pi with that environment variable, then run `/troutline`; for a standalone board, run `PI_TROUTLINE_SCREENSHOTS=1 troutline`. The hot-reload launcher inherits the variable at launch too. Stop an already running board and its watcher before changing this setting. No store upgrade is needed.
 
 1. Open a solo browser worker and wait until it is ready and idle. Its model must advertise image input. The lobby, attached terminals, and all shared room members are excluded.
 2. Paste a screenshot, drop it onto the composer, or click **[+ image]** to choose a file. Stage one PNG or JPEG, up to 4 MiB, 4,096 pixels per side, and 12 million pixels total. The board accepts non-interlaced PNGs up to 8 bits per sample and 8-bit grayscale or color baseline/progressive JPEGs. Very slow uploads time out after five seconds.
@@ -185,12 +183,11 @@ Open `http://127.0.0.1:8787` on the host (or use your configured port). The boar
 
 Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` from your project. Shell launches use environment variables, not Pi settings. If the Pi extension is also installed, `/troutline stop` works for both shell and background launches using the same store and port.
 
-| Setting                    | Default or purpose                                                               |
-| -------------------------- | -------------------------------------------------------------------------------- |
-| `PI_TROUTLINE_PORT`        | `8787`. Selects the board address, not the state directory.                      |
-| `PI_TROUTLINE_DIR`         | Absolute override for the shared state directory. See above.                     |
-| `PI_TROUTLINE_PI`          | Override the worker executable if the default Pi is missing or a shim.           |
-| `PI_TROUTLINE_SCRIPT`      | Override the extension's bundled server script.                                  |
-| `PI_TROUTLINE_SCREENSHOTS` | Set to `1` at launch to enable [screenshots](#send-a-screenshot-off-by-default). |
+| Setting               | Default or purpose                                                     |
+| --------------------- | ---------------------------------------------------------------------- |
+| `PI_TROUTLINE_PORT`   | `8787`. Selects the board address, not the state directory.            |
+| `PI_TROUTLINE_DIR`    | Absolute override for the shared state directory. See above.           |
+| `PI_TROUTLINE_PI`     | Override the worker executable if the default Pi is missing or a shim. |
+| `PI_TROUTLINE_SCRIPT` | Override the extension's bundled server script.                        |
 
 The board listens on localhost and the first non-internal IPv4 address it finds. On hosts with multiple interfaces, the printed LAN URL may point at a VPN or an unreachable interface.

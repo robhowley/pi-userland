@@ -56,7 +56,6 @@ import {
   readScreenshotBody,
 } from './screenshots.mjs';
 
-const screenshotsEnabled = process.env.PI_TROUTLINE_SCREENSHOTS === '1';
 const PORT = Number(process.env.PI_TROUTLINE_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
@@ -3614,19 +3613,14 @@ function renderHtml() {
       <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
-    ${
-      screenshotsEnabled
-        ? `
-      <input id="screenshotFile" type="file" accept="image/png,image/jpeg" hidden>
-      <button class="screenshot-button" id="screenshotPick" type="button" aria-label="Attach screenshot" hidden>[+ image]</button>
-      <div class="screenshot-draft" id="screenshotDraft" hidden>
-        <span id="screenshotLabel" role="status"></span>
-        <button class="screenshot-button" id="screenshotRemove" type="button" aria-label="Remove screenshot">[remove]</button>
-        <p id="screenshotWarning">Trusted LAN only: plain HTTP, no login. Turn off Pi’s Block images setting. Pi and your provider may keep the screenshot. A Pi receipt is not provider delivery.</p>
-        <p id="screenshotNotice" role="status"></p>
-      </div>`
-        : ''
-    }
+    <input id="screenshotFile" type="file" accept="image/png,image/jpeg" hidden>
+    <button class="screenshot-button" id="screenshotPick" type="button" aria-label="Attach screenshot" hidden>[+ image]</button>
+    <div class="screenshot-draft" id="screenshotDraft" hidden>
+      <span id="screenshotLabel" role="status"></span>
+      <button class="screenshot-button" id="screenshotRemove" type="button" aria-label="Remove screenshot">[remove]</button>
+      <p id="screenshotWarning">Trusted LAN only: plain HTTP, no login. Turn off Pi’s Block images setting. Pi and your provider may keep the screenshot. A Pi receipt is not provider delivery.</p>
+      <p id="screenshotNotice" role="status"></p>
+    </div>
   </form>
 
 <script src="/chat-markdown.js"></script>
@@ -3677,7 +3671,6 @@ function renderHtml() {
   let composing = false;
   let draftRevision = 0;
   let draftFor;
-  const screenshotsEnabled = ${screenshotsEnabled};
   let screenshot, screenshotNotice = '';
   let slashMatches = [];
   let slashIndex = 0;
@@ -3713,40 +3706,38 @@ function renderHtml() {
   const el = (id) => document.getElementById(id);
   const composer = el('input');
   const log = el('log');
-  if (screenshotsEnabled) {
-    const picker = el('screenshotFile');
-    let pickTarget;
-    el('screenshotPick').onclick = () => {
-      pickTarget = screenshotTarget();
-      if (pickTarget) picker.click();
-    };
-    picker.onchange = () => {
-      if (picker.files.length) stageScreenshot(picker.files, pickTarget);
-      picker.value = '';
-    };
-    el('screenshotRemove').onclick = () => {
-      if (screenshot?.sending) return;
-      screenshot = undefined;
-      screenshotNotice = '';
-      renderScreenshot();
-      composer.focus();
-    };
-    composer.addEventListener('paste', (event) => {
-      const files = event.clipboardData?.files;
-      if (!files?.length || (!screenshot && !screenshotTarget() && event.clipboardData.types.includes('text/plain'))) return;
-      event.preventDefault();
-      stageScreenshot(files, screenshotTarget());
-    });
-    const form = composer.form;
-    form.addEventListener('dragover', (event) => {
-      if (event.dataTransfer.types.includes('Files')) event.preventDefault();
-    });
-    form.addEventListener('drop', (event) => {
-      if (!event.dataTransfer.files.length) return;
-      event.preventDefault();
-      stageScreenshot(event.dataTransfer.files, screenshotTarget());
-    });
-  }
+  const screenshotFile = el('screenshotFile');
+  let pickTarget;
+  el('screenshotPick').onclick = () => {
+    pickTarget = screenshotTarget();
+    if (pickTarget) screenshotFile.click();
+  };
+  screenshotFile.onchange = () => {
+    if (screenshotFile.files.length) stageScreenshot(screenshotFile.files, pickTarget);
+    screenshotFile.value = '';
+  };
+  el('screenshotRemove').onclick = () => {
+    if (screenshot?.sending) return;
+    screenshot = undefined;
+    screenshotNotice = '';
+    renderScreenshot();
+    composer.focus();
+  };
+  composer.addEventListener('paste', (event) => {
+    const files = event.clipboardData?.files;
+    if (!files?.length || (!screenshot && !screenshotTarget() && event.clipboardData.types.includes('text/plain'))) return;
+    event.preventDefault();
+    stageScreenshot(files, screenshotTarget());
+  });
+  const form = composer.form;
+  form.addEventListener('dragover', (event) => {
+    if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+  });
+  form.addEventListener('drop', (event) => {
+    if (!event.dataTransfer.files.length) return;
+    event.preventDefault();
+    stageScreenshot(event.dataTransfer.files, screenshotTarget());
+  });
   composer.addEventListener('compositionstart', () => {
     composing = true;
     updateComposer();
@@ -3916,7 +3907,6 @@ function renderHtml() {
   }
 
   function renderScreenshot() {
-    if (!screenshotsEnabled) return;
     const pinned = logPinned();
     const target = screenshotTarget();
     const picker = el('screenshotPick');
@@ -3999,7 +3989,6 @@ function renderHtml() {
         const failures = {
           'image-rejected': 'Pi rejected the screenshot prompt.',
           'image-read': 'Could not read the screenshot file.',
-          'image-disabled': 'The board has screenshots disabled.',
           'image-invalid': 'Use a supported PNG or JPEG within the image limits, and a caption up to 32 KiB.',
           'image-size': 'Screenshot upload is too large.',
           'image-command': 'Use a plain caption, not a command.',
@@ -5406,7 +5395,6 @@ async function routeRequest(req, res, url, base, local) {
       res.setHeader('Connection', 'close');
       return controlResponse(res, rejected(error), status);
     };
-    if (!screenshotsEnabled) return rejectBody('image-disabled', 404);
     if (req.headers.origin !== new URL(base).origin) return rejectBody('origin', 403);
     if (
       req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json' ||

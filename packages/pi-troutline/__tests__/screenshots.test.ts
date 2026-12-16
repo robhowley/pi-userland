@@ -94,7 +94,7 @@ async function streamUpload(write: (request: http.ClientRequest) => void) {
   }
 }
 
-test('solo worker receives exactly one image per send; caption, image-only, SSE, and adjacent commands', async () => {
+test('sends screenshots to a solo worker without configuration; caption, image-only, SSE, and adjacent commands', async () => {
   const board = await h.startBoard(fixture.options);
   const fence = await open();
   const html = await (await h.fetchBoard(h.url + '/')).text();
@@ -155,19 +155,15 @@ test('solo worker receives exactly one image per send; caption, image-only, SSE,
   }
 });
 
-test('opt-in requires exact launch value; disabled UI has no picker or image path and still sends text', async () => {
-  await h.startBoard({ ...fixture.options, PI_TROUTLINE_SCREENSHOTS: 'true' });
+test('a first text-only send uses the ordinary prompt path without an image', async () => {
+  await h.startBoard(fixture.options);
   const fence = await open();
-  const html = await (await h.fetchBoard(h.url + '/')).text();
-  expect(html).not.toContain('id="screenshotPick"');
-  expect(await imageRequest({ ...fence, text: '', image: png })).toEqual({
-    status: 404,
-    result: { ok: false, error: 'image-disabled' },
-  });
   expect(await send('work', 'plain text', fence)).toEqual({ ok: true });
   expect(
     await waitFor(async () => (await prompts()).length && prompts(), 'plain prompt only'),
-  ).toEqual([expect.objectContaining({ message: 'plain text', streamingBehavior: 'steer' })]);
+  ).toEqual([
+    { id: expect.any(String), type: 'prompt', message: 'plain text', streamingBehavior: 'steer' },
+  ]);
 });
 
 test('rejects wrong origin, non-JSON, malformed or oversized images, and commands without sending a caption', async () => {

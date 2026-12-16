@@ -6220,6 +6220,7 @@ async function loadBrowser(
     if (!elements.has(id)) elements.set(id, new Element());
     return elements.get(id)!;
   }
+  Object.assign(node('input'), { form: new Element('form') });
   node('bitchxSplash').content = {
     cloneNode: () => Object.assign(new Element(), { className: 'startup-splash' }),
   };
