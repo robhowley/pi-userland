@@ -18,7 +18,6 @@
     "packages/pi-proc": {},
     "packages/pi-remembrancer": {},
     "packages/pi-openrouter": {},
-    "packages/pi-session-hygiene": {},
     "packages/pi-spinner-verbs": {},
     "packages/pi-yolo-seatbelt": {}
   },

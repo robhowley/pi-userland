@@ -19,11 +19,11 @@ description: |
 ## Before you start
 
 1. Confirm the package name follows the pattern: `pi-*` (lowercase, hyphenated)
-2. Identify the **basename** — the package name without the `pi-` prefix. For `pi-session-hygiene`, the basename is `session-hygiene`.
+2. Identify the **basename**, the package name without the `pi-` prefix. For `pi-spinner-verbs`, the basename is `spinner-verbs`.
 
 ## Quick start
 
-1. Ask for the package name (e.g., `pi-session-hygiene`, `pi-spinner-verbs`)
+1. Ask for the package name (e.g., `pi-spinner-verbs`)
 2. Confirm the name follows pattern: `pi-*` (lowercase, hyphenated)
 3. Ask for a package description
 4. Create the package directory and files using the commands below
@@ -41,7 +41,7 @@ packages/<name>/
 └── tsconfig.json         # Minimalist, relies on base config, no build
 ```
 
-Where `<basename>` is `<name>` without the `pi-` prefix (e.g., `session-hygiene` for package `pi-session-hygiene`).
+Where `<basename>` is `<name>` without the `pi-` prefix (e.g., `spinner-verbs` for package `pi-spinner-verbs`).
 
 ## Commands to run
 
@@ -127,21 +127,20 @@ pi install npm:@robhowley/<name>
 
 ## Example workflow
 
-**Input:** "Add a new package called pi-session-hygiene"
+Using the existing `pi-spinner-verbs` package as an example:
 
-**Process:**
-1. Package name: `pi-session-hygiene` ✓ (follows `pi-*` pattern)
-2. Basename: `session-hygiene`
-3. Run scaffolding commands with `$NAME=pi-session-hygiene`, `$BASENAME=session-hygiene`
+1. Package name: `pi-spinner-verbs` ✓ (follows `pi-*` pattern)
+2. Basename: `spinner-verbs`
+3. Scaffolding variables: `$NAME=pi-spinner-verbs`, `$BASENAME=spinner-verbs`
 
-**Resulting structure:**
+**Core structure:**
 ```
-packages/pi-session-hygiene/
+packages/pi-spinner-verbs/
 ├── extensions/
-│   └── session-hygiene/
+│   └── spinner-verbs/
 │       └── index.ts
 ├── __tests__/
-├── package.json       # name: @robhowley/pi-session-hygiene
+├── package.json       # name: @robhowley/pi-spinner-verbs
 ├── README.md
 └── tsconfig.json
 ```
