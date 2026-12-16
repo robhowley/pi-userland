@@ -3615,9 +3615,9 @@ function renderHtml() {
     [data-theme="irssi"] .tab.active { background: #00aaaa; color: #000000; }
 
     /* BitchX terminal chrome */
-    .bitchx-top, .bitchx-windows-line, .bitchx-telemetry, .bitchx-prompt,
+    .bitchx-top, .bitchx-windows-line, .bitchx-prompt,
     .bitchx-cursor, .startup-splash { display: none; }
-    [data-theme="bitchx"] :is(.tabs, .topic-bar, .session-readout) { display: none; }
+    [data-theme="bitchx"] :is(.tabs, .topic-bar) { display: none; }
     [data-theme="bitchx"] .bitchx-top {
       display: block;
       margin: 0;
@@ -3926,51 +3926,48 @@ function renderHtml() {
     [data-theme="quassel"] .new-marker { display: flex; }
 
     /* Status / Telemetry Bar */
-    .status-line, .extension-status {
-      font-size: 12px;
-      font-family: var(--font-mono);
+    .status-bar {
+      display: none;
+      padding: 3px 12px;
+      white-space: nowrap;
+      font: 12px/1.35 var(--font-mono);
       background: var(--telemetry-bg, var(--panel));
       border-top: 1px solid var(--border);
     }
-    .status-line { display: none; padding: 6px 12px; color: var(--status); }
-    .status-line.visible { display: block; }
-    [data-theme="bitchx"] .status-line { display: none; }
-
-    [data-theme="irssi"] .status-line,
-    [data-theme="erc"] .status-line {
-      display: block;
-    }
-    [data-theme="irssi"] :is(.status-line, .extension-status) { color: #ffffff; border-top: none; }
-    [data-theme="erc"] .status-line { color: var(--text); }
-    .extension-status {
-      display: grid;
-      grid-auto-flow: column;
-      grid-auto-columns: max-content;
-      justify-content: start;
+    .status-bar:has(> .status-fields > :not([hidden], .bitchx-telemetry)),
+    [data-theme="bitchx"] .status-bar { display: block; }
+    .status-fields {
+      display: flex;
+      flex-wrap: wrap;
+      align-content: start;
       column-gap: 1ch;
-      padding: 3px 12px;
-      line-height: 1.35;
+      max-block-size: 2lh;
       overflow: clip;
-      white-space: nowrap;
     }
-    .extension-status > span { display: flex; }
-    .extension-status > span > span {
+    /* All visible groups share the same flex lines, in DOM order. */
+    .status-fields > div { display: contents; }
+    [data-theme="bitchx"] :is(.status-line, .session-readout),
+    body:not([data-theme="bitchx"]) .bitchx-telemetry { display: none; }
+    .status-line { color: var(--status); }
+    [data-theme="irssi"] .status-bar { color: #ffffff; border-top: none; }
+    [data-theme="erc"] .status-bar { color: var(--text); }
+    :is([data-theme="irssi"], [data-theme="erc"]) .status-line { color: inherit; }
+    [data-theme="bitchx"] .status-bar {
+      padding: 3px 10px;
+      border: 0;
+      color: var(--ansi-white);
+    }
+    .status-fields > div > span {
+      flex: none;
+      max-width: 100%;
+    }
+    .status-fields > div > span, .extension-status > span > span {
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .extension-status > span { display: flex; }
 
-    .session-readout {
-      padding: 6px 10px 0;
-      background: var(--panel);
-      flex-shrink: 0;
-      overflow-wrap: anywhere;
-      text-align: right;
-      font: 12px var(--font-mono);
-      color: var(--text);
-    }
-    [data-theme="erc"] .session-readout { background: var(--bg); }
-
-    [data-theme="bitchx"] :is(.bitchx-windows-line, .bitchx-telemetry) {
+    [data-theme="bitchx"] .bitchx-windows-line {
       display: flex;
       flex: none;
       flex-wrap: wrap;
@@ -3981,12 +3978,6 @@ function renderHtml() {
       font: 12px/1.35 var(--font-mono);
     }
     .bitchx-windows-line { background: #061529; }
-    .bitchx-telemetry { background: var(--telemetry-bg); overflow-wrap: anywhere; }
-    [data-theme="bitchx"] .extension-status {
-      padding: 3px 10px;
-      border: 0;
-      color: var(--ansi-white);
-    }
     .bitchx-identity, .bitchx-prompt {
       overflow: hidden;
       white-space: nowrap;
@@ -4341,24 +4332,28 @@ function renderHtml() {
       <aside id="roster" aria-label="Channel members" hidden></aside>
     </div>
     <div>
-      <div class="status-line" id="statusLine"></div>
       <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
       <div class="session-panel" id="newSessionNotice" hidden><p class="control-result" id="newSessionWait" role="status"></p></div>
-      <div class="session-readout" id="sessionReadout" hidden></div>
       <p class="msg system lobby-hint" id="lobbyHint" hidden>Use <code>/open</code> to start a worker.</p>
       <div class="bitchx-windows-line">
         <time id="bitchxClock"></time>
         <span class="bitchx-identity" id="bitchxIdentity"></span>
         <nav class="bitchx-windows" id="bitchxWindows" aria-label="Channel windows"></nav>
       </div>
-      <div class="bitchx-telemetry" id="bitchxTelemetry">
-        <span id="bitchxWindow"></span>
-        <span id="bitchxModel"></span>
-        <span id="bitchxProvider" hidden></span>
-        <span id="bitchxContext" hidden></span>
-        <span id="bitchxState"></span>
+      <div class="status-bar">
+        <div class="status-fields">
+          <div class="status-line" id="statusLine" hidden></div>
+          <div class="session-readout" id="sessionReadout" hidden></div>
+          <div class="bitchx-telemetry" id="bitchxTelemetry">
+            <span id="bitchxWindow"></span>
+            <span id="bitchxModel"></span>
+            <span id="bitchxProvider" hidden></span>
+            <span id="bitchxContext" hidden></span>
+            <span id="bitchxState"></span>
+          </div>
+          <div class="extension-status" id="extensionStatus" hidden></div>
+        </div>
       </div>
-      <div class="extension-status" id="extensionStatus" hidden></div>
     </div>
   </div>
   <section class="worker-ui" id="workerUi" aria-label="Pi extension UI" hidden>
@@ -4546,10 +4541,7 @@ function renderHtml() {
     updateComposer();
     renderSlash();
   });
-  window.addEventListener('resize', () => {
-    updateComposer();
-    sizeExtensionStatuses();
-  });
+  window.addEventListener('resize', updateComposer);
 
   // A delayed response must not take focus after a newer interaction.
   let focusActivity = 0;
@@ -4616,7 +4608,6 @@ function renderHtml() {
     }
     renderTabs();
     updateComposer();
-    sizeExtensionStatuses();
     prependStartupSplash();
     if (pinned) log.scrollTop = log.scrollHeight;
   }
@@ -4818,8 +4809,8 @@ function renderHtml() {
     el('lobbyHint').hidden = currentChannel !== 'lobby';
     renderRoster(cur);
     syncWorkerUi(panelTarget(cur));
+    const pinned = logPinned();
     if (currentTheme === 'bitchx') {
-      const pinned = logPinned();
       renderBitchx(cur);
       renderControls();
       if (pinned) log.scrollTop = log.scrollHeight;
@@ -4860,6 +4851,7 @@ function renderHtml() {
       updateStatus(cur.name, cur.status, cur.busy, cur.turnStart);
     }
     renderControls();
+    if (pinned) log.scrollTop = log.scrollHeight;
   }
 
   function scanRoster(room) {
@@ -5062,44 +5054,21 @@ function renderHtml() {
     });
   }
 
-  function sizeExtensionStatuses() {
-    const strip = el('extensionStatus');
-    if (strip.hidden) return;
-    // Measure max-content tracks in the live theme before applying the final widths.
-    strip.style.gridTemplateColumns = '';
-    const widths = Array.from(strip.children, entry => entry.getBoundingClientRect().width);
-    const style = getComputedStyle(strip);
-    const gap = parseFloat(style.columnGap);
-    const space = strip.getBoundingClientRect().width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - (widths.length - 1) * gap;
-    if (widths.reduce((sum, width) => sum + width, 0) <= space) return;
-
-    // Reserve both brackets and an ellipsis (3ch; the gap is 1ch), then fit the shortest text first.
-    const tracks = widths.map(width => Math.min(width, 3 * gap));
-    let remaining = space - tracks.reduce((sum, width) => sum + width, 0);
-    const byWidth = widths.map((_, i) => i).sort((a, b) => widths[a] - widths[b]);
-    for (const i of byWidth) {
-      const extra = widths[i] - tracks[i];
-      if (extra > remaining) break;
-      tracks[i] = widths[i];
-      remaining -= extra;
-    }
-    const clipped = byWidth.filter(i => tracks[i] < widths[i]);
-    for (const i of clipped) tracks[i] += Math.max(0, remaining) / clipped.length;
-    strip.style.gridTemplateColumns = tracks.map(width => width + 'px').join(' ');
+  function renderStatusFields(group, fields) {
+    group.replaceChildren(...fields.flatMap((field, i) => i ? [' ', field] : [field]));
+    group.hidden = fields.length === 0;
   }
 
   function renderExtensionStatuses(statuses) {
     const strip = el('extensionStatus');
     if (strip.children.length === statuses.length && statuses.every((text, i) => strip.children[i].firstElementChild.textContent === text)) return;
-    const hidden = statuses.length === 0;
-    const pinned = strip.hidden !== hidden && logPinned();
-    strip.replaceChildren(...statuses.flatMap((text, i) => {
+    const pinned = logPinned();
+    renderStatusFields(strip, statuses.map(text => {
       const entry = document.createElement('span');
+      entry.title = text;
       entry.append('[', workerUiText('span', text), ']');
-      return i ? [' ', entry] : [entry];
+      return entry;
     }));
-    strip.hidden = hidden;
-    sizeExtensionStatuses();
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
@@ -5240,9 +5209,7 @@ function renderHtml() {
     if (wait.textContent !== waitText) wait.textContent = waitText;
     el('newSessionNotice').hidden = !waitText;
     const readout = hasSession && view && channel.readout;
-    const indicator = el('sessionReadout');
-    indicator.textContent = readout ? formatReadoutFields(readout).join(' ') : '';
-    indicator.hidden = !readout;
+    renderStatusFields(el('sessionReadout'), readout ? formatReadoutFields(readout).map(text => workerUiText('span', text)) : []);
     const available = !!view && channel?.controls === true;
     el('clearQueue').hidden = channel?.type !== 'rpc';
     for (const button of document.querySelectorAll('[data-control]')) {
@@ -5587,29 +5554,21 @@ function renderHtml() {
     if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
 
     const renderBar = () => {
-      const line = document.getElementById("statusLine");
+      const pinned = logPinned();
       const elapsed = (busy && turnStart) ? \` \${((Date.now() - turnStart) / 1000).toFixed(1)}s\` : "";
-      const chIdx = Math.max(1, channels.findIndex(c => c.name === ch) + 1);
-      const timeStr = new Date().toTimeString().slice(0, 5);
       const state = status || "idle";
-
+      let fields = [];
       if (currentTheme === "irssi") {
-        line.textContent = \`[\${timeStr}] [rob(+i)] [\${chIdx}:#\${ch}] [\${state}\${elapsed}]\`;
-        line.classList.add("visible");
-        return;
+        const chIdx = Math.max(1, channels.findIndex(c => c.name === ch) + 1);
+        const timeStr = new Date().toTimeString().slice(0, 5);
+        fields = [\`[\${timeStr}]\`, '[rob(+i)]', \`[\${chIdx}:#\${ch}]\`, \`[\${state}\${elapsed}]\`];
+      } else if (currentTheme === "erc") {
+        fields = [\`-U:--- #\${ch} (ERC:rob [pi-lan])---\${state}\${elapsed}---------\`];
+      } else if (state !== "idle") {
+        fields = [\`* \${ch} \${state}\${elapsed}\`];
       }
-      if (currentTheme === "erc") {
-        line.textContent = \`-U:--- #\${ch} (ERC:rob [pi-lan])---\${state}\${elapsed}---------\`;
-        line.classList.add("visible");
-        return;
-      }
-
-      if (state !== "idle") {
-        line.textContent = \`* \${ch} \${state}\${elapsed}\`;
-        line.classList.add("visible");
-      } else {
-        line.classList.remove("visible");
-      }
+      renderStatusFields(el('statusLine'), fields.map(text => workerUiText('span', text)));
+      if (pinned) log.scrollTop = log.scrollHeight;
     };
 
     renderBar();

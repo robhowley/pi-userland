@@ -180,7 +180,7 @@ A `!` by a channel means Pi needs a reply, even if the worker is idle. Select th
 - Another board tab can answer first. The board sends one reply to Pi and does not retry. Pi does not confirm receipt, and may already have cancelled or timed out.
 - The board closes a request at Pi's advertised timeout or, at most, after five minutes. At its own five-minute limit the board sends Cancel. Some extensions cancel silently; a dialog can stay visible until the board sees its operation end or the dialog expires.
 - Answer or cancel before sending other work to the worker. `/stop` and `/abort` also cancel pending dialogs; `/kill` closes the worker without answering. Hot reload waits for pending dialogs, even when no browser is connected. Restarting the board discards them.
-- Text notices, statuses and widgets are temporary and appear only in the selected channel. The board does not write them, reply contents, or dialog edits to chat or history. Extensions can use the replies they receive. Terminal attachments handle their own dialogs; custom components and terminal rendering are not available in the browser.
+- Text notices, statuses and widgets are temporary and appear only in the selected channel. The status bar shows built-in fields first, then extension statuses. They share one line when they fit, wrap to a second if needed, and are clipped beyond that. The board does not write feedback, reply contents, or dialog edits to chat or history. Extensions can use the replies they receive. Terminal attachments handle their own dialogs; custom components and terminal rendering are not available in the browser.
 
 ## Browser session controls
 

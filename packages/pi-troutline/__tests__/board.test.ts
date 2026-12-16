@@ -7627,7 +7627,6 @@ async function loadBrowser(
       this.childNodes.splice(index, 0, child);
     }
     prepend = (...nodes: (Element | string)[]) => this.childNodes.unshift(...nodes);
-    getBoundingClientRect = () => ({ width: 0 });
     querySelector(selector: string): Element | null {
       const child = this.children.find((node) => `.${node.className}` === selector);
       if (child) return child;
@@ -7701,7 +7700,6 @@ async function loadBrowser(
     crypto: globalThis.crypto,
     document,
     window: new EventTarget(),
-    getComputedStyle: () => ({ columnGap: '0px', paddingLeft: '0px', paddingRight: '0px' }),
     matchMedia: (query: string) => ({
       matches:
         query === '(hover: hover) and (pointer: fine)' ||
@@ -8697,7 +8695,7 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   expect(posts.at(-1)).toMatchObject({ text: 'Review: held', targetToken: 'fresh' });
 });
 
-test('browser shows one literal extension status strip and clears it on clear or session change', async () => {
+test('browser appends literal extension statuses after built-ins and clears them on session change', async () => {
   harness = await setup();
   await harness.startBoard();
   let work = { name: 'work', type: 'rpc', controlView: 'view', uiRevision: 1, generation: 'one' };
@@ -8721,9 +8719,18 @@ test('browser shows one literal extension status strip and clears it on clear or
     'irssi',
   );
   expect(html.match(/id="extensionStatus"/g)).toHaveLength(1);
-  expect(html).toMatch(
-    /id="bitchxState"><\/span>\s*<\/div>\s*<div class="extension-status" id="extensionStatus" hidden><\/div>/,
-  );
+  const bar = html.slice(html.indexOf('<div class="status-bar">'), html.indexOf('id="workerUi"'));
+  expect([...bar.matchAll(/id="([^"\n]+)"/g)].map((match) => match[1])).toEqual([
+    'statusLine',
+    'sessionReadout',
+    'bitchxTelemetry',
+    'bitchxWindow',
+    'bitchxModel',
+    'bitchxProvider',
+    'bitchxContext',
+    'bitchxState',
+    'extensionStatus',
+  ]);
   expect(html).not.toMatch(/\[Ext:|extensionStatus(?:Count|Preview|List)/);
   const strip = node('extensionStatus');
   const log = node('log');
@@ -8736,7 +8743,11 @@ test('browser shows one literal extension status strip and clears it on clear or
   );
   expect(strip.children[2]?.firstElementChild?.children).toEqual([]);
   expect(strip.children[2]?.firstElementChild?.innerHTML).toBeUndefined();
-  expect(node('statusLine').textContent).toContain('[1:#work] [idle]');
+  expect(
+    node('statusLine')
+      .children.map((field) => field.textContent)
+      .slice(-2),
+  ).toEqual(['[1:#work]', '[idle]']);
   expect(node('workerUi').hidden).toBe(true);
   expect(log.scrollTop).toBe(500);
 
