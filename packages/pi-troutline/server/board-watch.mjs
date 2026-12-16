@@ -24,6 +24,7 @@ const sources = [
   'board-location.mjs',
   'board-lock.mjs',
   'control-protocol.mjs',
+  'cwd-suggestions.mjs',
   'session-selection.mjs',
   'room-members.mjs',
   'screenshots.mjs',

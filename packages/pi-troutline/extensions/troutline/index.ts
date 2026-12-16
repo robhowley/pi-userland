@@ -16,6 +16,7 @@ import {
   type Control,
   type ControlResult,
 } from '../../server/control-protocol.mjs';
+import { cwdSuggestions } from '../../server/cwd-suggestions.mjs';
 import { requestWatch } from '../../server/watch-control.mjs';
 
 const USAGE =
@@ -167,7 +168,13 @@ export default function (pi: ExtensionAPI) {
     if (await requestWatch(dir, Number(port), expected)) throw new Error(waiting);
 
     const settings = pi.getSettings?.() as
-      | { troutline?: { enableLocalHostname?: unknown; hotReload?: unknown } }
+      | {
+          troutline?: {
+            enableLocalHostname?: unknown;
+            hotReload?: unknown;
+            cwdSuggestions?: unknown;
+          };
+        }
       | undefined;
     const watch = !scriptOverride && settings?.troutline?.hotReload === true;
     const script = watch
@@ -181,6 +188,10 @@ export default function (pi: ExtensionAPI) {
         PI_TROUTLINE_HOST_CLI: hostCli(),
         PI_TROUTLINE_ADVERTISE_LOCAL: settings?.troutline?.enableLocalHostname === true ? '1' : '0',
         PI_TROUTLINE_HOT_RELOAD: watch ? '1' : '0',
+        PI_TROUTLINE_CWD_SUGGESTIONS:
+          settings === undefined
+            ? undefined
+            : JSON.stringify(cwdSuggestions(settings?.troutline?.cwdSuggestions)),
       },
       stdio: ['ignore', 'ignore', 'pipe'],
     });

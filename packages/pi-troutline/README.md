@@ -58,6 +58,16 @@ In the composer, type `/open work --cwd "/absolute/path with spaces" [prompt]`. 
 
 `--cwd` only works for new names. To retry an existing worker or reopen one after `/kill`, type `/open <channel>` without `--cwd` or a prompt. An explicitly chosen directory stays with that RPC session, including after a board restart or `/kill`. If the directory is moved, removed, or no longer accessible, restore access to the original path and retry, or create a new channel with a different name and directory.
 
+To publish optional directory suggestions to **anyone who can view the board**, add this to the board host's Pi settings:
+
+```json
+{ "troutline": { "cwdSuggestions": ["/home/you/projects/app", "/home/you/docs/Release Notes"] } }
+```
+
+- With `/troutline`, use `~/.pi/agent/settings.json` (or the active Pi agent directory's `settings.json`). The launching Pi session's trusted `.pi/settings.json` can replace the list, including with `[]`. Run `/reload`, then stop and restart the board with `/troutline stop` and `/troutline` to apply edits.
+- With standalone `troutline` (including a board started by `troutline open`), the board reads only `troutline.cwdSuggestions` from `$PI_CODING_AGENT_DIR/settings.json`, defaulting to `~/.pi/agent/settings.json`. It does not load project `.pi/settings.json`, since it has no Pi trust decision. Restart the board to apply edits. A development watcher reads the file when it starts a replacement board, but a settings edit alone does not trigger replacement. Pi versions without `pi.getSettings()` use the same agent-directory file rule.
+- Reload the browser page after restarting the board. After `/open <new-name> --cwd ` (with a space after the flag), type part of a folder name or path to filter. Tab or tap a suggestion to fill the quoted path without sending; Enter runs the draft as typed. Esc dismisses the list. No list appears without configured paths. Entries must be absolute and fit on one line without `"` or NUL; duplicates and invalid entries are ignored, and the list stops at 32 KiB of encoded paths. This is not an allowlist: unlisted paths still work, and all submitted paths are checked at launch.
+
 If Pi hasn't answered the startup check after 10 seconds, the board shows **still starting**. After 30 seconds without an answer, startup fails. The board shows and answers extension dialogs only after Pi is ready. If an extension waits for a reply and prevents startup, the timeout notice mentions the dialog without showing its contents. Prompts dropped on failed startup are not replayed. Retry first, then resend any prompt you still want to run.
 
 ### Start fresh or resume
@@ -86,7 +96,7 @@ Reload Pi's settings (`/reload`), run `/troutline stop`, then run `/troutline` t
 
 Try `http://troutline.local:8787` from a device on the same trusted LAN. With `PI_TROUTLINE_PORT=9000`, use `http://troutline.local:9000` instead. The hostname needs macOS Bonjour (`dns-sd`), a LAN interface the device can reach, and a network and client that support `.local` resolution. If the name does not reach this board, for example because another device owns it, use the IP URL that Pi shows.
 
-This is off by default and ignored by Pi versions without `pi.getSettings()`. A directly launched board does not read Pi settings or advertise by default.
+This is off by default and ignored by Pi versions without `pi.getSettings()`. A directly launched board does not read this setting or advertise by default.
 
 ### Optional server hot reload for development
 
@@ -191,7 +201,7 @@ pi install "$(npm root -g)/@robhowley/pi-troutline"
 
 Open the printed URL on the host. Press Ctrl+C to stop a foreground board. The background board stays up after the command exits. If the Pi extension is installed, `/troutline stop` works for either board using the same store and port. Run `troutline --help` to see usage without starting a server. The board can start without Pi installed, but its workers require a Pi executable.
 
-Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` (add `open` for a fresh channel). Shell launches use environment variables, not Pi settings; a reused board keeps its own launch environment. `PI_TROUTLINE_HOT_RELOAD=1` only starts a watcher with bare `troutline`. `troutline open` can reuse a watched board but won't start a watcher or take over while the selected watcher is offline. If an older board does not support the requested form of `troutline open`, update the package, stop that board, then retry. The command never stops it for you or falls back to opening an unnamed channel.
+Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` (add `open` for a fresh channel). Shell launches use environment variables except for the optional [directory suggestions](#start-a-worker-in-another-directory). A reused board keeps the settings and environment from its own launch. `PI_TROUTLINE_HOT_RELOAD=1` only starts a watcher with bare `troutline`. `troutline open` can reuse a watched board but won't start a watcher or take over while the selected watcher is offline. If an older board does not support the requested form of `troutline open`, update the package, stop that board, then retry. The command never stops it for you or falls back to opening an unnamed channel.
 
 | Setting               | Default or purpose                                                     |
 | --------------------- | ---------------------------------------------------------------------- |

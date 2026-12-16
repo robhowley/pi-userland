@@ -9263,6 +9263,240 @@ test('browser controls discard a delayed result after switching or reopening the
   expect(node('controlResult').textContent).toBe('');
 });
 
+test('published cwd suggestions fill a literal draft and only Enter launches its worker', async () => {
+  harness = await setup();
+  const published = path.join(harness.root, 'Release <', 'script> & notes');
+  const manual = path.join(harness.root, 'other');
+  const alsoPublished = manual + '-folder';
+  const starts = path.join(harness.root, 'starts');
+  await fs.mkdir(published, { recursive: true });
+  await fs.mkdir(manual);
+  await fs.mkdir(alsoPublished);
+  await fs.writeFile(
+    path.join(harness.env.PI_CODING_AGENT_DIR, 'settings.json'),
+    JSON.stringify({
+      privateField: 'settings-not-for-clients',
+      troutline: {
+        cwdSuggestions: [
+          published,
+          alsoPublished,
+          published,
+          1,
+          'relative',
+          '/a"b',
+          '/a\nb',
+          '/a\rb',
+          '/a\0b',
+          '/' + 'a'.repeat(4096),
+        ],
+      },
+    }),
+  );
+  for (const [dir, value] of [
+    [path.join(harness.env.HOME, '.pi', 'agent'), '/ignored-default'],
+    [path.join(harness.cwd, '.pi'), '/ignored-project'],
+  ]) {
+    await fs.mkdir(dir!, { recursive: true });
+    await fs.writeFile(
+      path.join(dir!, 'settings.json'),
+      JSON.stringify({ troutline: { cwdSuggestions: [value] } }),
+    );
+  }
+  const gate = path.join(harness.root, 'gate');
+  await fs.writeFile(gate, 'ready');
+  await harness.startBoard({
+    PI_TROUTLINE_HOST_CLI: fixture,
+    TEST_RPC_STARTS: starts,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_WIRE: harness.env.TEST_PI_WIRE,
+  });
+  const requests: string[] = [];
+  const sends: string[] = [];
+  const browser = await loadBrowser((route, init) => {
+    requests.push(route);
+    if (init?.method === 'POST') sends.push(JSON.parse(String(init.body)).text);
+    return harness.fetchBoard(harness.url + route, {
+      method: init?.method ?? 'GET',
+      ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+      headers: {
+        ...Object.fromEntries(new Headers(init?.headers).entries()),
+        ...(init?.method === 'POST' ? { Origin: harness.url } : {}),
+      },
+      signal: AbortSignal.timeout(1000),
+    });
+  });
+  const input = browser.node('input');
+  const list = browser.node('slashList');
+  function type(text: string, caret = text.length) {
+    input.focus();
+    input.value = text;
+    input.setSelectionRange(caret, caret);
+    browser.run('updateDraft()');
+  }
+  function press(key: string) {
+    const keyEvent = {
+      key,
+      isTrusted: true,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      defaultPrevented: false,
+    };
+    return browser.run('composerKey(keyEvent)', { keyEvent });
+  }
+  const suggestions = () => list.children.map((option) => option.textContent);
+  expect(browser.html).not.toMatch(/settings-not-for-clients|Release <\/script>/);
+  for (const text of [
+    '/open fresh',
+    '/open fresh --cwd',
+    '/open --nick --cwd ',
+    '/open lobby --cwd ',
+    '/open fresh --CWD ',
+    '/open fresh --cwd=',
+    '/open fresh note --cwd ',
+    '/open --bad --cwd ',
+    '/open fresh --cwd "already quoted"',
+    '/open fresh --cwd /folder a prompt',
+    'say /open fresh --cwd ',
+  ]) {
+    type(text);
+    expect(list.hidden, text).toBe(true);
+  }
+  expect(requests.filter((route) => route.startsWith('/api/open-cwds'))).toEqual([]);
+  const prefix = '/OPEN #Build--One --cwd ';
+  type(prefix);
+  await waitFor(() => !list.hidden, 'directory suggestions');
+  expect(suggestions()).toEqual([published, alsoPublished]);
+  expect(list.attributes.get('aria-label')).toBe('Host directories');
+  type(prefix + '"RELEASE');
+  expect(suggestions()).toEqual([published]);
+  list.children[0]!.onclick!();
+  expect(input.value).toBe(`${prefix}"${published}"`);
+  expect(list.hidden).toBe(true);
+  const prompt = 'keep  this\tprompt';
+  type(`${prefix}release  ${prompt}`, prefix.length + 'release'.length);
+  expect(suggestions()).toEqual([published]);
+  await press('Tab');
+  const selected = `${prefix}"${published}"  ${prompt}`;
+  expect(input.value).toBe(selected);
+  expect(sends).toEqual([]);
+  expect(await state('build-one')).toBeUndefined();
+  expect(list.hidden).toBe(true);
+  await press('Enter');
+  expect(sends).toEqual([selected]);
+  expect(await state('build-one'), browser.node('controlResult').textContent).toMatchObject({
+    cwd: published,
+  });
+  await waitFor(
+    async () => (await chatEchoes('build-one', `fixture received: ${prompt}`, 'build-one')).length,
+    'worker replies to the original prompt',
+  );
+  expect(await workerStarts(starts)).toMatchObject([{ cwd: published }]);
+
+  type('/open #Build--One --cwd ');
+  expect(list.hidden).toBe(true);
+  await send('lobby', '/kill build-one');
+  browser.event('channels', await harness.request('/api/channels'));
+  const reserved = '/api/open-cwds?name=build-one';
+  expect(await harness.request(reserved)).toEqual([]);
+
+  // A partial match never intercepts Enter on a valid manual path.
+  const manualOpen = `/open manual --cwd ${manual}`;
+  type(manualOpen);
+  await waitFor(() => !list.hidden, 'manual path prefix matches a suggestion');
+  expect(suggestions()).toEqual([alsoPublished]);
+  await press('Escape');
+  expect(input.value).toBe(manualOpen);
+  expect(list.hidden).toBe(true);
+  expect(sends).toEqual([selected]);
+  type(manualOpen);
+  expect(suggestions()).toEqual([alsoPublished]);
+  await press('Enter');
+  expect(sends).toEqual([selected, manualOpen]);
+  expect(await state('manual')).toMatchObject({ cwd: manual });
+});
+
+test.each([true, false])(
+  'the extension uses effective Pi settings at launch (trusted project: %s)',
+  async (projectTrusted) => {
+    harness = await setup();
+    await harness.releasePort();
+    const { SettingsManager } = await vi.importActual<
+      typeof import('@earendil-works/pi-coding-agent')
+    >('@earendil-works/pi-coding-agent');
+    const agent = harness.env.PI_CODING_AGENT_DIR;
+    const project = path.join(harness.cwd, '.pi');
+    await fs.mkdir(project);
+    const settings = (cwd: string) => JSON.stringify({ troutline: { cwdSuggestions: [cwd] } });
+    await fs.writeFile(path.join(agent, 'settings.json'), settings('/owner-setting'));
+    const projectFile = path.join(project, 'settings.json');
+    await fs.writeFile(projectFile, settings('/project-setting'));
+    const manager = SettingsManager.create(harness.cwd, agent, { projectTrusted });
+    const host = extension(() => manager.getSettings());
+    const route = '/api/open-cwds?name=fresh';
+    const published = projectTrusted ? ['/project-setting'] : ['/owner-setting'];
+    try {
+      await host.command('');
+      expect(await harness.request(route)).toEqual(published);
+      await fs.writeFile(projectFile, JSON.stringify({ troutline: { cwdSuggestions: [] } }));
+      manager.reload();
+      await host.command('');
+      expect(await harness.request(route)).toEqual(published);
+      if (projectTrusted) {
+        await host.command('stop');
+        await host.command('');
+        expect(await harness.request(route)).toEqual([]);
+      }
+    } finally {
+      await host.command('stop');
+    }
+  },
+);
+
+test.each([
+  undefined,
+  '{oops',
+  '{"troutline":{"cwdSuggestions":"/not-a-list"}}',
+  '{"troutline":{"cwdSuggestions":[]}}',
+])('an absent or invalid cwd shortlist (%s) leaves manual paths available', async (contents) => {
+  harness = await setup();
+  if (contents !== undefined)
+    await fs.writeFile(path.join(harness.env.PI_CODING_AGENT_DIR, 'settings.json'), contents);
+  await harness.startBoard({ PI_TROUTLINE_HOST_CLI: fixture });
+  const browser = await loadBrowser((route, init) =>
+    harness.fetchBoard(harness.url + route, {
+      method: init?.method ?? 'GET',
+      ...(typeof init?.body === 'string' ? { body: init.body } : {}),
+      headers: Object.fromEntries(new Headers(init?.headers).entries()),
+    }),
+  );
+  const input = browser.node('input');
+  input.focus();
+  input.value = `/open manual --cwd ${harness.cwd}`;
+  input.setSelectionRange(input.value.length, input.value.length);
+  browser.run('updateDraft()');
+  expect(browser.node('slashList').hidden).toBe(true);
+  await browser.run('composerKey({ key: "Enter", isTrusted: true, preventDefault() {} })');
+  expect(await state('manual')).toMatchObject({ cwd: harness.cwd });
+});
+
+test('CLI cold open reads the default Pi agent-directory shortlist, not launch project settings', async () => {
+  harness = await setup();
+  await harness.releasePort();
+  const agent = path.join(harness.env.HOME, '.pi', 'agent');
+  await fs.mkdir(agent, { recursive: true });
+  await fs.writeFile(
+    path.join(agent, 'settings.json'),
+    '{"troutline":{"cwdSuggestions":["/default-agent"]}}',
+  );
+  const cli = openFrom(harness.cwd, {
+    PI_CODING_AGENT_DIR: undefined,
+    PI_TROUTLINE_HOST_CLI: fixture,
+  });
+  expect(await cli.closed).toBe(0);
+  expect(await harness.request('/api/open-cwds?name=next')).toEqual(['/default-agent']);
+});
+
 test('browser completes only the slash token, preserves args and draft, and never sends on selection', async () => {
   harness = await setup();
   await harness.startBoard();

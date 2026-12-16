@@ -55,7 +55,9 @@ import {
   parseScreenshot,
   readScreenshotBody,
 } from './screenshots.mjs';
+import { loadCwdSuggestions } from './cwd-suggestions.mjs';
 
+const openCwdSuggestions = loadCwdSuggestions();
 const PORT = Number(process.env.PI_TROUTLINE_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
@@ -71,11 +73,12 @@ const HANDSHAKE_ID = 'troutline-ready';
 const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
 const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
+const OPEN_ARGS_PREFIX = /^(?:(\S+)(?:\s+(--cwd)(?=\s|$))?)?\s*/;
 const BOARD_COMMANDS = {
   '/open': {
     args: '<channel> [--cwd "/absolute/path"] [prompt]',
     description:
-      'Start or reopen a browser worker. For a new channel only, --cwd sets the host directory. Use plain prompt text. To wake a single worker without a prompt, type /open <channel> with nothing after the name. In a shared room, type /open --nick <nick> to wake only that member without a prompt.',
+      'Start or reopen a browser worker. For a new channel only, --cwd sets the host directory. Type a space after --cwd for any published paths; Tab or tap fills one, and Enter runs the command. You can also type a path. Use plain prompt text. To wake a single worker without a prompt, type /open <channel> with nothing after the name. In a shared room, type /open --nick <nick> to wake only that member without a prompt.',
   },
   '/new': {
     description:
@@ -1410,6 +1413,11 @@ function mutationConflict(ch, body, generation = generations.get(ch), interrupt 
     return { ok: false, error: 'disconnected' };
 }
 
+function validOpenCwdName(rawName) {
+  const name = rawName.replace(/^#/, '');
+  return name.length <= 64 && /^[a-z0-9]/i.test(name);
+}
+
 function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
   const reject = (text) => {
     appendMessage(ch, { kind: 'system', text });
@@ -1438,8 +1446,7 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
   let cwd = selection.cwd ?? boundRpcCwd(target);
   let initialPrompt = args;
   if (explicitCwd) {
-    const name = rawName.replace(/^#/, '');
-    if (name.length > 64 || !/^[a-z0-9]/i.test(name))
+    if (!validOpenCwdName(rawName))
       return reject('Enter a channel name of 1 to 64 characters starting with a letter or digit.');
     if (
       meta.channels[target] ||
@@ -3658,11 +3665,19 @@ function renderHtml() {
   let currentTheme;
   let channels = [];
   let closedRooms = [];
+  let cwdLookup;
+  const offersCwdSuggestions = ${openCwdSuggestions.length > 0};
+  const openArgsPrefix = ${OPEN_ARGS_PREFIX};
+  const validOpenCwdName = ${validOpenCwdName.toString()};
   let panelMemberId, panelToken, logRoomId;
   let disconnected = false, reconciling = false;
   const drafts = new Map();
   const addressPrompt = ${addressPrompt.toString()};
-  function setChannels(list) { closedRooms=list.filter(c=>c.closed); channels=list.filter(c=>!c.closed); }
+  function setChannels(list) {
+    cwdLookup = undefined;
+    closedRooms = list.filter(c => c.closed);
+    channels = list.filter(c => !c.closed);
+  }
   function currentRoom() { return channels.find(c=>c.name===currentChannel); }
   function memberTarget(room, member) {
     return {...member, type:'rpc',name:room.name, nick:member?.nick,memberId:member?.id,roomId:room.roomId,revision:room.revision};
@@ -3700,6 +3715,7 @@ function renderHtml() {
   let draftFor;
   let screenshot, screenshotNotice = '';
   let slashMatches = [];
+  let slashKind;
   let slashIndex = 0;
   let slashNavigated = false;
   let slashDismissed;
@@ -4414,16 +4430,48 @@ function renderHtml() {
   }
 
   function slashCompletion() {
-    if (composer.value.includes('\\n')) return;
-    const theme = /^\\/theme\\s/i.exec(composer.value);
+    const text = composer.value;
+    const cursor = composer.selectionEnd;
+    if (text.includes('\\n')) return;
+    const open = offersCwdSuggestions && /^\\/open\\s+/i.exec(text);
+    if (open) {
+      const [prefix, name, flag] = openArgsPrefix.exec(text.slice(open[0].length));
+      if (flag && /\\s$/.test(prefix) && validOpenCwdName(name)) {
+        const start = open[0].length + prefix.length;
+        const operand = /^(?:"([^"]*)$|([^\\s"]*)(?=\\s|$))/.exec(text.slice(start));
+        const end = start + (operand?.[0].length ?? 0);
+        if (operand && cursor >= start && cursor <= end) {
+          const channel = sanitizeTarget(name);
+          if (channel !== 'lobby' && ![...channels, ...closedRooms].some(c => c.name === channel)) {
+            return { kind: 'cwd', token: operand[1] ?? operand[2], name: channel, start, end };
+          }
+        }
+      }
+    }
+    const theme = /^\\/theme\\s/i.exec(text);
     if (theme) {
-      const arg = composer.value.slice(theme[0].length).trim();
+      const arg = text.slice(theme[0].length).trim();
       const query = arg.toLowerCase();
       if (query === 'list' || themes.includes(query)) return;
-      if (composer.selectionEnd >= theme[0].length && !/\\s/.test(arg)) return { token: arg, themeArgument: true };
+      if (cursor >= theme[0].length && !/\\s/.test(arg)) return { kind: 'theme', token: arg };
     }
-    const token = composer.value.split(/\\s/, 1)[0];
-    if (token.startsWith('/') && composer.selectionEnd <= token.length) return { token, themeArgument: false };
+    const token = text.split(/\\s/, 1)[0];
+    if (token.startsWith('/') && cursor <= token.length) return { kind: 'command', token };
+  }
+
+  function cwdMatches(name, query) {
+    if (cwdLookup?.name !== name) {
+      const lookup = cwdLookup = { name };
+      fetch('/api/open-cwds?name=' + name)
+        .then(res => res.ok ? res.json() : [])
+        .catch(() => [])
+        .then(paths => {
+          if (cwdLookup !== lookup) return;
+          lookup.paths = paths;
+          renderSlash();
+        });
+    }
+    return cwdLookup.paths?.filter(cwd => cwd.toLowerCase().includes(query)) ?? [];
   }
 
   function closeSlash() {
@@ -4477,25 +4525,28 @@ function renderHtml() {
       closeSlash();
       return;
     }
-    const { token, themeArgument } = target;
+    const { token, kind } = target;
     const query = token.toLowerCase();
-    const matches = (themeArgument ? themes : slashCommandNames())
-      .map(name => ({ name, rank: slashRank(name, query) }))
-      .filter(match => match.rank >= 0)
-      .sort((a, b) => a.rank - b.rank || Number(b.name === token) - Number(a.name === token))
-      .map(match => match.name);
+    const matches = kind === 'cwd' ? cwdMatches(target.name, query) :
+      (kind === 'theme' ? themes : slashCommandNames())
+        .map(name => ({ name, rank: slashRank(name, query) }))
+        .filter(match => match.rank >= 0)
+        .sort((a, b) => a.rank - b.rank || Number(b.name === token) - Number(a.name === token))
+        .map(match => match.name);
     if (!matches.length) { closeSlash(); return; }
-    if (matches.length === slashMatches.length && matches.every((name, i) => name === slashMatches[i])) return;
-    const selected = matches.indexOf(slashMatches[slashIndex]);
+    const sameKind = kind === slashKind;
+    if (sameKind && matches.length === slashMatches.length && matches.every((name, i) => name === slashMatches[i])) return;
+    const selected = sameKind ? matches.indexOf(slashMatches[slashIndex]) : -1;
     if (selected < 0) slashNavigated = false;
+    slashKind = kind;
     slashMatches = matches;
     const list = el('slashList');
-    list.setAttribute('aria-label', themeArgument ? 'Themes' : 'Slash commands');
+    list.setAttribute('aria-label', kind === 'cwd' ? 'Host directories' : kind === 'theme' ? 'Themes' : 'Slash commands');
     list.replaceChildren(...matches.map((name, i) => {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
-      option.textContent = commandUsage[name] ?? name;
+      option.textContent = kind === 'command' ? commandUsage[name] ?? name : name;
       option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
       return option;
     }));
@@ -4518,10 +4569,18 @@ function renderHtml() {
 
   function insertSlash(name) {
     const target = slashCompletion();
-    if (composing || !target || !slashMatches.includes(name)) return;
-    const { token, themeArgument } = target;
-    const prefix = themeArgument ? '/theme ' + name : name;
-    const suffix = themeArgument ? '' : composer.value.slice(token.length) ||
+    if (composing || !target || target.kind !== slashKind || !slashMatches.includes(name)) return;
+    const { token, kind } = target;
+    if (kind === 'cwd') {
+      const prefix = composer.value.slice(0, target.start) + '"' + name + '"';
+      composer.value = prefix + composer.value.slice(target.end);
+      composer.focus();
+      composer.setSelectionRange(prefix.length, prefix.length);
+      updateDraft();
+      return;
+    }
+    const prefix = kind === 'theme' ? '/theme ' + name : name;
+    const suffix = kind === 'theme' ? '' : composer.value.slice(token.length) ||
       (Object.hasOwn(sessionAliases, name) && !sessionAliases[name].args ? '' : ' ');
     composer.value = prefix + suffix;
     composer.focus();
@@ -4555,19 +4614,23 @@ function renderHtml() {
   function slashKey(event) {
     if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/theme', '/new'].includes(composer.value.trim().toLowerCase())) return;
     renderSlash();
+    if (event.key === 'Escape' && (slashMatches.length ||
+        (cwdLookup && !cwdLookup.paths && slashCompletion()?.name === cwdLookup.name))) {
+      event.preventDefault();
+      slashDismissed = composer.value;
+      closeSlash();
+      return;
+    }
     if (!slashMatches.length) return;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       slashNavigated = true;
       const step = event.key === 'ArrowDown' ? 1 : -1;
       selectSlash((slashIndex + step + slashMatches.length) % slashMatches.length);
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      slashDismissed = composer.value;
-      closeSlash();
     } else if (event.key === 'Enter' || event.key === 'Tab') {
       const selected = slashMatches[slashIndex];
       if (event.key === 'Enter') {
+        if (slashKind === 'cwd') return; // A typed path never requires selecting a suggestion.
         const text = composer.value.trim();
         const exact = text === '/compact' ? '/compact'
           : text.split(/\\s/, 1)[0].toLowerCase() === slapCommand ? slapCommand : null;
@@ -5362,6 +5425,19 @@ async function routeRequest(req, res, url, base, local) {
     return;
   }
 
+  if (req.method === 'GET' && url.pathname === '/api/open-cwds') {
+    const name = url.searchParams.get('name');
+    if (openCwdSuggestions.length && name && validOpenCwdName(name)) {
+      try {
+        if (!rpcChannelTaken(sanitizeChannel(name)))
+          return controlResponse(res, openCwdSuggestions);
+      } catch {
+        // If we can't check whether the name is new, don't offer a directory.
+      }
+    }
+    return controlResponse(res, []);
+  }
+
   if (req.method === 'GET' && url.pathname === '/api/channels') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(getChannelList()));
@@ -5597,7 +5673,7 @@ async function routeRequest(req, res, url, base, local) {
       return controlResponse(res, rejected('pending'));
     if (cmd === '/open') {
       const args = text.slice(token.length).trimStart();
-      const [prefix, name, cwdFlag] = /^(?:(\S+)(?:\s+(--cwd)(?=\s|$))?)?\s*/.exec(args);
+      const [prefix, name, cwdFlag] = OPEN_ARGS_PREFIX.exec(args);
       if (cwdFlag) {
         if (res.destroyed) return;
         if (req.headers.origin !== undefined && req.headers.origin !== new URL(base).origin)
