@@ -3400,6 +3400,8 @@ function renderHtml() {
       <div class="bitchx-telemetry" id="bitchxTelemetry">
         <span id="bitchxWindow"></span>
         <span id="bitchxModel"></span>
+        <span id="bitchxProvider" hidden></span>
+        <span id="bitchxContext" hidden></span>
         <span id="bitchxState"></span>
       </div>
       <div class="extension-status" id="extensionStatus" hidden></div>
@@ -3599,12 +3601,14 @@ function renderHtml() {
     return Math.round(count / 1000000) + 'M';
   }
 
-  function formatReadout(readout) {
-    const model = \`[M:\${readout.modelId}(+\${readout.level})] [P:\${readout.provider}]\`;
-    if (!readout.contextUsage) return model;
-    const { percent, contextWindow } = readout.contextUsage;
-    const fullness = percent === null ? '?' : percent.toFixed(1) + '%';
-    return \`\${model} [Ctx:\${fullness}/\${formatTokens(contextWindow)}]\`;
+  function formatReadoutFields(readout) {
+    const fields = [\`[M:\${readout.modelId}(+\${readout.level})]\`, \`[P:\${readout.provider}]\`];
+    if (readout.contextUsage) {
+      const { percent, contextWindow } = readout.contextUsage;
+      const fullness = percent === null ? '?' : percent.toFixed(1) + '%';
+      fields.push(\`[Ctx:\${fullness}/\${formatTokens(contextWindow)}]\`);
+    }
+    return fields;
   }
 
   function renderBitchx(cur) {
@@ -3646,9 +3650,14 @@ function renderHtml() {
 
     el('bitchxWindow').textContent = \`[W:\${number || '—'}/\${target}]\`;
     const readout = controlsConnected && cur?.readout;
-    const model = el('bitchxModel');
-    model.textContent = readout ? formatReadout(readout) : '[M:—]';
-    model.title = readout ? \`\${readout.provider}/\${readout.modelId} • Thinking: \${readout.level}\` : '';
+    const fields = readout ? formatReadoutFields(readout) : ['[M:—]'];
+    const title = readout ? \`\${readout.provider}/\${readout.modelId} • Thinking: \${readout.level}\` : '';
+    ['bitchxModel', 'bitchxProvider', 'bitchxContext'].forEach((id, i) => {
+      const field = el(id);
+      field.textContent = fields[i] || '';
+      field.hidden = i >= fields.length;
+      field.title = title;
+    });
     el('bitchxState').textContent = \`[State: \${controlsConnected ? cur?.status || 'idle' : 'disconnected'}]\`;
   }
 
@@ -4016,7 +4025,7 @@ function renderHtml() {
     }
     const readout = hasSession && view && channel.readout;
     const indicator = el('sessionReadout');
-    indicator.textContent = readout ? formatReadout(readout) : '';
+    indicator.textContent = readout ? formatReadoutFields(readout).join(' ') : '';
     indicator.hidden = !readout;
     const available = !!view && channel?.controls === true;
     el('clearQueue').hidden = channel?.type !== 'rpc';

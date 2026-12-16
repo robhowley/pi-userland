@@ -7624,7 +7624,18 @@ test('the selected ready worker pushes effective settings and clears the readout
     const label = `${modelLabel} [Ctx:25.4%/500k]`;
     await browser.wait(label);
     expect(browser.node('bitchxWindow').textContent).toBe('[W:2/#work]');
-    expect(browser.node('bitchxModel').textContent).toBe(label);
+    expect(browser.node('bitchxModel')).toMatchObject({
+      hidden: false,
+      textContent: '[M:hidden-model(+off)]',
+    });
+    expect(browser.node('bitchxProvider')).toMatchObject({
+      hidden: false,
+      textContent: '[P:hidden-provider]',
+    });
+    expect(browser.node('bitchxContext')).toMatchObject({
+      hidden: false,
+      textContent: '[Ctx:25.4%/500k]',
+    });
     browser.run("applyTheme('erc')");
     expect(browser.readout).toMatchObject({ hidden: false, textContent: label });
     expect(browser.node('bitchxState').textContent).toBe('[State: idle]');
@@ -7642,7 +7653,7 @@ test('the selected ready worker pushes effective settings and clears the readout
     await send('work', 'update context without changing settings');
     await browser.wait(`${modelLabel} [Ctx:28.0%/500k]`);
     browser.run("applyTheme('bitchx')");
-    expect(browser.node('bitchxModel').textContent).toBe(`${modelLabel} [Ctx:28.0%/500k]`);
+    expect(browser.node('bitchxContext').textContent).toBe('[Ctx:28.0%/500k]');
     await worker.configureCommands({ contextUsage: { ...contextUsage, percent: null } });
     expect(await control('work', 'compact')).toEqual({ ok: true });
     await browser.wait(`${modelLabel} [Ctx:?/500k]`);
@@ -7658,7 +7669,9 @@ test('the selected ready worker pushes effective settings and clears the readout
       await control('work', 'model', { provider: 'custom', modelId: 'vendor/model:tag' }),
     ).toEqual({ ok: true });
     await browser.wait('[M:vendor/model:tag(+off)] [P:custom]');
-    expect(browser.node('bitchxModel').textContent).toBe('[M:vendor/model:tag(+off)] [P:custom]');
+    expect(browser.node('bitchxModel').textContent).toBe('[M:vendor/model:tag(+off)]');
+    expect(browser.node('bitchxProvider').textContent).toBe('[P:custom]');
+    expect(browser.node('bitchxContext')).toMatchObject({ hidden: true, textContent: '' });
     await worker.configureCommands({
       commands,
       modelOnCommand: { provider: 'extension', id: 'same-thinking' },
@@ -7866,7 +7879,7 @@ test('the attached terminal pushes live settings without accepting updates from 
     const modelLabel = '[M:reasoning/model(+medium)] [P:terminal]';
     const label = `${modelLabel} [Ctx:25.4%/500k]`;
     await browser.wait(label);
-    expect(browser.node('bitchxModel').textContent).toBe(label);
+    expect(browser.node('bitchxModel').textContent).toBe('[M:reasoning/model(+medium)]');
     browser.run("applyTheme('erc')");
     expect(browser.readout).toMatchObject({ hidden: false, textContent: label });
     expect(first.readout).toEqual({
@@ -7971,12 +7984,16 @@ test('browser renders readout text literally and only while its event stream is 
     textContent: '[M:<img onerror=alert(1)>(+off)] [P:literal&] [Ctx:25.4%/500k]',
   });
   expect(browser.node('sessionReadout')).not.toHaveProperty('innerHTML');
-  expect(browser.node('bitchxModel').textContent).toBe(
-    '[M:<img onerror=alert(1)>(+off)] [P:literal&] [Ctx:25.4%/500k]',
-  );
+  expect(browser.node('bitchxModel').textContent).toBe('[M:<img onerror=alert(1)>(+off)]');
+  expect(browser.node('bitchxModel')).not.toHaveProperty('innerHTML');
+  expect(browser.node('bitchxProvider').textContent).toBe('[P:literal&]');
+  expect(browser.node('bitchxContext').textContent).toBe('[Ctx:25.4%/500k]');
   browser.event('error');
   expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
-  expect(browser.node('bitchxModel').textContent).toBe('[M:—]');
+  expect(browser.node('bitchxModel')).toMatchObject({ hidden: false, textContent: '[M:—]' });
+  for (const id of ['bitchxProvider', 'bitchxContext']) {
+    expect(browser.node(id)).toMatchObject({ hidden: true, textContent: '', title: '' });
+  }
   expect(browser.node('bitchxState').textContent).toBe('[State: disconnected]');
   browser.event('channels', [{ ...work, controlView: 'replacement', readout: null }]);
   expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
