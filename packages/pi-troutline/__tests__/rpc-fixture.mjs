@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { Socket } from 'node:net';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -41,6 +42,9 @@ const session = process.argv[process.argv.indexOf('--session') + 1];
 const dir = process.argv[process.argv.indexOf('--session-dir') + 1];
 let sessionFile = session;
 let sessionId = randomUUID();
+try {
+  sessionId = JSON.parse(fs.readFileSync(sessionFile, 'utf8').split('\n', 1)[0]).id;
+} catch {}
 const starts = process.env.TEST_RPC_STARTS;
 if (starts) {
   fs.appendFileSync(
@@ -119,6 +123,22 @@ let model = {
 };
 const queue = { steering: [], followUp: [] };
 const configFile = `${gate}.commands`;
+const config = () =>
+  fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')) : {};
+const helper = process.argv[process.argv.indexOf('--extension') + 1];
+const token = process.env.PI_TROUTLINE_RELOAD_TOKEN;
+if (token && config().reload) {
+  const socket = new Socket({ fd: 4, readable: true, writable: true });
+  socket.unref();
+  socket.on('error', () => socket.destroy());
+  const reply = (data) => socket.write(JSON.stringify({ token, ...data }) + '\n');
+  readline.createInterface({ input: socket }).on('line', (id) => {
+    fs.appendFileSync(wire, JSON.stringify({ type: 'fixture-reload', id }) + '\n');
+    const outcome = config().reload;
+    if (outcome !== 'timeout') reply({ id, outcome });
+  });
+  if (fs.existsSync(helper)) reply({ ready: true });
+}
 if (process.env.TEST_RPC_UI) {
   // These records are independent of incoming RPCs (timers, background extensions, run events).
   setInterval(() => {
@@ -141,9 +161,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   fs.appendFileSync(wire, `${line}\n`);
   const response = { type: 'response', command: request.type, id: request.id, success: true };
   const reply = (data) => send({ ...response, data });
-  const commandConfig = fs.existsSync(configFile)
-    ? JSON.parse(fs.readFileSync(configFile, 'utf8'))
-    : {};
+  const commandConfig = config();
   if (request.type === 'get_state') {
     const partialAfterReply = nextState && commandConfig.partialAfterReply;
     const eventsAfterState = nextState && commandConfig.eventsAfterState;
@@ -215,6 +233,48 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       }
       reply({ cancelled: false });
     }
+  } else if (['switch_session', 'fork', 'clone'].includes(request.type)) {
+    if (commandConfig.cancelSwitch) {
+      reply({ cancelled: true });
+    } else if (commandConfig.failSwitch) {
+      send({ ...response, success: false, error: 'private error' });
+    } else {
+      if (request.type === 'switch_session') {
+        sessionFile = request.sessionPath;
+        sessionId = JSON.parse(fs.readFileSync(sessionFile, 'utf8').split('\n', 1)[0]).id;
+      } else {
+        sessionId = randomUUID();
+        sessionFile = path.join(dir, `${sessionId}.jsonl`);
+        fs.writeFileSync(
+          sessionFile,
+          JSON.stringify({ type: 'session', cwd: process.cwd(), id: sessionId }) + '\n',
+        );
+      }
+      nextState = commandConfig.afterState;
+      reply({
+        cancelled: false,
+        ...(request.type === 'fork' && { text: 'private prompt was not restored to composer' }),
+      });
+    }
+  } else if (request.type === 'get_entries') {
+    reply({
+      entries: request.since ? [] : (commandConfig.entries ?? []),
+      leafId: commandConfig.leaf ?? null,
+    });
+  } else if (request.type === 'get_last_assistant_text') {
+    if (commandConfig.copyFailure) send({ ...response, success: false, error: 'private error' });
+    else reply({ text: commandConfig.copyText ?? null });
+  } else if (request.type === 'export_html') {
+    if (commandConfig.exportSymlink) {
+      fs.rmSync(request.outputPath);
+      fs.symlinkSync(commandConfig.exportSymlink, request.outputPath);
+    } else {
+      fs.writeFileSync(
+        request.outputPath,
+        '<!DOCTYPE html><script>globalThis.notExecuted = 1</script>',
+      );
+    }
+    reply({ path: commandConfig.exportPath ?? request.outputPath });
   } else if (request.type === 'get_commands') {
     const respond = () => {
       if (commandConfig.unsupported) {

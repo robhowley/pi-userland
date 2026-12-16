@@ -1,9 +1,24 @@
 /* global setTimeout, clearTimeout, AbortController */
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { accessSync, constants, statSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  accessSync,
+  constants,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import fs from 'node:fs/promises';
+import { Buffer } from 'node:buffer';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { createInterface } from 'node:readline';
+import { URL } from 'node:url';
 import { UI_WAIT_LIMIT } from './worker-ui.mjs';
 import {
   failed,
@@ -17,11 +32,13 @@ import {
 
 /** @typedef {import('./control-protocol.mjs').Control} Control */
 /** @typedef {import('./control-protocol.mjs').ControlResult} ControlResult */
-/** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'new_session'|'abort'|'prompt'|'get_commands'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
+/** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'new_session'|'switch_session'|'fork'|'clone'|'get_entries'|'get_last_assistant_text'|'export_html'|'abort'|'prompt'|'get_commands'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
 
+const switches = new Set(['new_session', 'switch_session', 'fork', 'clone']);
 const interactiveCommands = new Set([
   'prompt',
-  'new_session',
+  'reload',
+  ...switches,
   'compact',
   'set_model',
   'set_thinking_level',
@@ -363,14 +380,190 @@ export async function runWorkerControl(worker, control, signal) {
   };
 }
 
+// Pi's get_fork_messages includes abandoned branches. Walk only the parent
+// chain of its reported active leaf and show the original user text.
+export async function readForkPoints(worker, signal, since) {
+  const reply = await rpc(worker, { type: 'get_entries', ...(since && { since }) }, signal);
+  if (!reply.ok) return reply;
+  const { entries, leafId } = reply.data ?? {};
+  if (!Array.isArray(entries) || !(leafId === null || typeof leafId === 'string'))
+    return failed('failed');
+  if (since) return { ok: true, leafId };
+  const byId = new Map();
+  for (const entry of entries) {
+    if (typeof entry?.id !== 'string' || byId.has(entry.id)) return failed('failed');
+    byId.set(entry.id, entry);
+  }
+  const points = [];
+  for (let id = leafId; id !== null; ) {
+    const entry = byId.get(id);
+    if (!entry) return failed('failed');
+    byId.delete(id);
+    if (entry.type === 'message' && entry.message?.role === 'user' && points.length < 64) {
+      const { content } = entry.message;
+      const text =
+        typeof content === 'string'
+          ? content
+          : Array.isArray(content)
+            ? content
+                .filter((part) => part?.type === 'text' && typeof part.text === 'string')
+                .map((part) => part.text)
+                .join('')
+            : '';
+      points.push({
+        entryId: id,
+        label: text.trim().slice(0, 180) || '(No text in this user message)',
+      });
+    }
+    id = entry.parentId;
+  }
+  return { ok: true, leafId, points };
+}
+
+// Pin the exact bundled code before passing anything to Pi's loader. Pi
+// reopens the staged file on reload and on session replacement, not the repo.
+export function stageWorkerReloader() {
+  const sha256 = 'cc9cfb091d37392d47e6e45f0cfce18742aed8dc99c414bfeb822f5ceb0a34e2';
+  let dir;
+  const cleanup = () => {
+    if (!dir) return;
+    try {
+      rmSync(dir, { force: true, recursive: true });
+    } catch {
+      // A private temporary directory that cannot be removed does not stop the board.
+    }
+  };
+  try {
+    const source = readFileSync(new URL('./reload-worker.mjs', import.meta.url));
+    if (createHash('sha256').update(source).digest('hex') !== sha256) return;
+    dir = mkdtempSync(join(realpathSync(tmpdir()), 'troutline-reload-'));
+    const extension = join(dir, 'worker.mjs');
+    writeFileSync(extension, source, { mode: 0o600, flag: 'wx' });
+    return {
+      extension,
+      token: randomUUID(),
+      matches: () => {
+        try {
+          const stat = lstatSync(extension);
+          return (
+            realpathSync(dir) === dir &&
+            stat.isFile() &&
+            stat.nlink === 1 &&
+            stat.size === source.length &&
+            readFileSync(extension).equals(source)
+          );
+        } catch {
+          return false;
+        }
+      },
+      cleanup,
+    };
+  } catch {
+    cleanup();
+  }
+}
+
+export function bindWorkerReloader(worker, token, changed) {
+  const pipe = worker.proc.stdio[4];
+  const ready = (next) => {
+    if (worker.reloadReady === next) return;
+    worker.reloadReady = next;
+    changed();
+  };
+  pipe.on('error', () => pipe.destroy());
+  pipe.on('close', () => ready(false));
+  createInterface({ input: pipe }).on('line', (line) => {
+    let record;
+    try {
+      if (line.length > 256) return;
+      record = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (record?.token !== token) return;
+    if (typeof record.ready === 'boolean') ready(record.ready);
+    const pending = worker.replies.get(record.id);
+    if (pending?.expected !== 'reload') return;
+    switch (record.outcome) {
+      case 'done':
+        pending.finish({ ok: true });
+        break;
+      case 'busy':
+      case 'unavailable':
+      case 'failed':
+        pending.finish(failed(record.outcome));
+        break;
+    }
+  });
+}
+
+export async function runWorkerReload(worker, signal) {
+  if (!worker.reloadReady || !worker.reloader?.matches() || !worker.proc.stdio[4]?.writable)
+    return failed('unavailable');
+  return waitForReply(worker, 'reload', signal, (id) => worker.proc.stdio[4].write(id + '\n'));
+}
+
+export async function readAssistantText(worker, signal) {
+  const reply = await rpc(worker, { type: 'get_last_assistant_text' }, signal);
+  if (!reply.ok) return reply;
+  const { text } = reply.data ?? {};
+  if (text === null || (typeof text === 'string' && !text.trim()))
+    return failed('No assistant text in this Pi conversation.');
+  if (typeof text !== 'string') return failed('failed');
+  if (Buffer.byteLength(text) > 512 * 1024)
+    return failed('The assistant text is too large to copy here.');
+  return { ok: true, copyText: text };
+}
+
+export async function readHtmlExport(worker, signal) {
+  const large = 32 * 1024 * 1024;
+  const dir = await fs.mkdtemp(join(await fs.realpath(tmpdir()), 'troutline-export-'));
+  const outputPath = join(dir, 'session.html');
+  try {
+    const initial = await fs.open(outputPath, 'wx', 0o600);
+    const identity = await initial.stat().finally(() => initial.close());
+    const reply = await rpc(worker, { type: 'export_html', outputPath }, signal);
+    if (!reply.ok) return reply;
+    if (reply.data?.path !== outputPath || (await fs.realpath(dir)) !== dir)
+      return failed('failed');
+    const file = await fs.open(
+      outputPath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = await file.stat();
+      if (
+        !stat.isFile() ||
+        stat.nlink !== 1 ||
+        stat.dev !== identity.dev ||
+        stat.ino !== identity.ino ||
+        !stat.size
+      )
+        return failed('failed');
+      if (stat.size > large) return failed('The HTML export is larger than 32 MiB.');
+      const download = Buffer.alloc(stat.size);
+      const { bytesRead } = await file.read(download, 0, download.length, 0);
+      if (bytesRead !== download.length || (await file.stat()).size !== stat.size)
+        return failed('failed');
+      return { ok: true, download };
+    } finally {
+      await file.close();
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+
 export function acceptWorkerReply(worker, record, heldEventCount) {
   const pending = worker.replies.get(record.id);
   if (!pending || pending.expected !== record.command) return;
   if (
-    record.command === 'new_session' &&
+    switches.has(record.command) &&
     (record.success !== true ||
       !isRecord(record.data) ||
-      Object.keys(record.data).length !== 1 ||
+      (record.command === 'fork' && record.data.cancelled === false
+        ? Object.keys(record.data).length !== 2 || typeof record.data.text !== 'string'
+        : Object.keys(record.data).length !== 1) ||
       typeof record.data.cancelled !== 'boolean' ||
       Object.keys(record).length !== 5)
   ) {

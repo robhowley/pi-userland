@@ -1,0 +1,233 @@
+// node __tests__/smoke-session-commands.mjs /absolute/path/to/pi/dist/cli.js
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { setup, waitFor } from './harness.mjs';
+
+const entry = process.argv[2];
+assert(entry && path.isAbsolute(entry));
+const h = await setup();
+let board;
+async function stopBoard() {
+  if (!board) return;
+  const current = board;
+  board = undefined;
+  if (current.child.exitCode === null && current.child.signalCode === null) {
+    const { troutlineHostStop } = await h.request('/api/health');
+    assert(troutlineHostStop, 'Missing test board stop token');
+    const response = await h.fetchBoard(`${h.url}/api/host/stop`, {
+      method: 'POST',
+      headers: { 'X-Troutline-Host-Stop': troutlineHostStop },
+      signal: AbortSignal.timeout(8000),
+    });
+    const result = await response.json();
+    assert(response.ok && result.stopped === troutlineHostStop, 'Test board did not confirm drain');
+  }
+  assert.equal(await current.closed, 0, current.stderr());
+}
+
+let failed = false;
+try {
+  const extras = { PI_TROUTLINE_HOST_CLI: entry, TEST_SESSION_TRACE: '2' };
+  const channels = path.join(h.env.PI_TROUTLINE_DIR, 'channels');
+  await fs.mkdir(channels, { recursive: true });
+  await fs.writeFile(
+    path.join(h.env.PI_TROUTLINE_DIR, 'meta.json'),
+    JSON.stringify({
+      version: 1,
+      channels: { work: { name: 'work', type: 'rpc', cwd: h.cwd } },
+      rpcCwds: { work: h.cwd },
+    }),
+  );
+  const original = path.join(channels, 'work.pi.jsonl');
+  const timestamp = new Date().toISOString();
+  const id = randomUUID();
+  const user = (id, parentId, content) => ({
+    type: 'message',
+    id,
+    parentId,
+    timestamp,
+    message: { role: 'user', content, timestamp: 1 },
+  });
+  const usage = {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  await fs.writeFile(
+    original,
+    [
+      { type: 'session', version: 3, id, timestamp, cwd: h.cwd },
+      user('root', null, 'First active question'),
+      user('off-branch', 'root', 'Abandoned question'),
+      user('current', 'root', 'Second active question'),
+      {
+        type: 'message',
+        id: 'assistant',
+        parentId: 'current',
+        timestamp,
+        message: {
+          role: 'assistant',
+          content: [{ type: 'text', text: 'Native assistant text' }],
+          timestamp: 2,
+          usage,
+          api: 'openai-responses',
+          provider: 'openai',
+          model: 'gpt-5',
+          stopReason: 'stop',
+        },
+      },
+    ]
+      .map((record) => JSON.stringify(record))
+      .join('\n') + '\n',
+  );
+  const prompts = path.join(h.env.PI_CODING_AGENT_DIR, 'prompts');
+  const resource = path.join(prompts, 'native-reload-proof.md');
+  await fs.mkdir(prompts);
+  const lifecycle = path.join(h.root, 'lifecycle');
+  const exts = path.join(h.env.PI_CODING_AGENT_DIR, 'extensions');
+  await fs.mkdir(exts);
+  await fs.writeFile(
+    path.join(exts, 'observe.ts'),
+    `import fs from 'node:fs'; export default pi => {
+    const log = event => fs.appendFileSync(${JSON.stringify(lifecycle)}, event + '\\n');
+    pi.on('session_start', event => log(event.reason));
+    pi.on('before_agent_start', () => { log('TURN'); throw new Error('Unexpected turn'); });
+  }`,
+  );
+  board = await h.startBoard(extras);
+  const state = async () => (await h.request('/api/channels')).find((c) => c.name === 'work');
+  const start = async () => {
+    assert((await h.request('/api/send', { channel: 'lobby', text: '/open work' })).ok);
+    return waitFor(async () => {
+      const c = await state();
+      if (c?.status === 'startup failed')
+        throw new Error(JSON.stringify(await h.request('/api/messages?channel=work')));
+      return c?.reloadReady && c;
+    }, 'ready native helper').catch(async (error) => {
+      throw new Error(`${error.message}: ${JSON.stringify(await state())}, ${board.stderr()}`);
+    });
+  };
+  const request = (c, text, choice) =>
+    h.fetchBoard(`${h.url}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        channel: c.name,
+        view: c.controlView,
+        generation: c.generation,
+        text,
+        choice,
+      }),
+    });
+  const send = async (...args) => (await request(...args)).json();
+  const wire = async () =>
+    (await fs.readFile(h.env.TEST_PI_WIRE, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  let c = await start();
+  await fs.writeFile(resource, 'Offline test resource');
+  assert.deepEqual(await send(c, '/reload'), { ok: true, reloaded: true });
+  await waitFor(
+    async () => (await state()).slashNames.includes('native-reload-proof'),
+    'template after reload',
+  );
+  assert.equal((await state()).controlView, c.controlView);
+  await fs.rm(resource);
+  assert((await send(c, '/reload')).reloaded);
+  await waitFor(
+    async () => !(await state()).slashNames.includes('native-reload-proof'),
+    'template removed',
+  );
+  assert.equal((await send(c, '/copy')).copyText, 'Native assistant text');
+  const exported = await request(c, '/export');
+  assert.equal(
+    exported.headers.get('content-disposition'),
+    'attachment; filename="pi-session.html"',
+  );
+  assert.equal(exported.headers.get('content-type'), 'application/octet-stream');
+  const html = await exported.text();
+  const encoded = /<script id="session-data"[^>]*>([A-Za-z0-9+/=]+)<\/script>/.exec(html)?.[1];
+  assert(encoded, 'Native Pi session data was present');
+  const exportData = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+  assert.equal(exportData.header.id, id);
+  assert(
+    exportData.entries.some(
+      (entry) => entry.message?.content?.[0]?.text === 'Native assistant text',
+    ),
+  );
+  const fork = await send(c, '/fork');
+  assert.deepEqual(
+    fork.choices.map(({ label }) => label),
+    ['Second active question', 'First active question'],
+  );
+  assert((await send(c, '/clone')).generation);
+  assert(!(await send(c, '/fork', fork.choices[0].value)).ok);
+  c = await state();
+  assert.equal((await send(c, '/copy')).copyText, 'Native assistant text');
+  assert((await send(c, '/reload')).reloaded, 'helper rebound after native clone');
+  const resume = await send(c, '/resume');
+  assert.equal(resume.choices.length, 1);
+  assert((await send(c, '/resume', resume.choices[0].value)).generation);
+  c = await state();
+  assert.equal((await send(c, '/copy')).copyText, 'Native assistant text');
+  assert.equal(
+    new Set((await wire()).filter(({ record }) => record).map(({ pid }) => pid)).size,
+    1,
+  );
+  await send(c, '/kill');
+  await waitFor(async () => !(await state())?.online, 'kill');
+  await stopBoard();
+  board = await h.startBoard(extras);
+  c = await start();
+  assert.equal((await send(c, '/copy')).copyText, 'Native assistant text');
+  const points = await send(c, '/fork');
+  assert((await send(c, '/fork', points.choices[0].value)).generation);
+  c = await state();
+  assert(!(await send(c, '/copy')).ok);
+  const helpers = (await fs.readdir(h.root)).filter((name) => name.startsWith('troutline-reload-'));
+  assert.equal(helpers.length, 1);
+  await fs.writeFile(
+    path.join(h.root, helpers[0], 'worker.mjs'),
+    `throw new Error('replacement helper should not run')`,
+  );
+  assert.match((await send(c, '/reload')).error, /helper is unavailable/);
+  assert.equal((await state()).controlView, c.controlView);
+  const logs = await wire();
+  assert(
+    !logs.some(
+      ({ record, type }) =>
+        record?.type === 'prompt' || type === 'agent_start' || type === 'turn_start',
+    ),
+  );
+  const events = (await fs.readFile(lifecycle, 'utf8')).trim().split('\n');
+  assert(!events.includes('TURN'));
+  assert.equal(events.filter((event) => event === 'reload').length, 3);
+} catch (error) {
+  failed = true;
+  throw error;
+} finally {
+  // Drain Pi workers before the harness removes their temp directory, even on assertion failure.
+  const errors = [];
+  for (const cleanup of [stopBoard, h.cleanup]) {
+    try {
+      await cleanup();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) {
+    const teardown = new AggregateError(errors, 'Could not clean up session command smoke');
+    if (!failed) throw teardown;
+    console.error(teardown);
+  }
+}
+console.log(
+  'Real Pi: three in-process reloads, replaced helper rejected, active-branch clone/fork, resume across restart, HTML export, copy, zero turns.',
+);

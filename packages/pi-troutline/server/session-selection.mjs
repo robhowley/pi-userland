@@ -3,8 +3,8 @@ import { Buffer } from 'node:buffer';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-// No scan: an absent record selects the original file. An absent selected leaf
-// is valid because Pi need not write a fresh session until the first message.
+// Startup never scans for a session. An absent record selects the original file.
+// Pi may not write a fresh session until the first message.
 function physicalDirectory(dir) {
   if (fs.realpathSync(dir) !== dir || !fs.statSync(dir).isDirectory())
     throw new Error('Invalid session directory');
@@ -54,6 +54,7 @@ export function readSelection(channelsDir, ch, createDir = false) {
   physicalDirectory(channelsDir);
   if (path.basename(ch) !== ch) throw new Error('Invalid channel name');
   const dir = path.join(channelsDir, `${ch}.sessions`);
+  const original = selectedFile(channelsDir, path.join(channelsDir, `${ch}.pi.jsonl`));
   if (createDir && !statIfPresent(dir)) createSessionDirectory(dir);
   if (statIfPresent(dir)) {
     physicalDirectory(dir);
@@ -72,23 +73,33 @@ export function readSelection(channelsDir, ch, createDir = false) {
         !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(generation)
       )
         throw new Error('Invalid active session');
-      return { dir, file: selectedFile(dir, path.join(dir, basename)), cwd, generation };
+      return {
+        dir,
+        original,
+        file:
+          basename === path.basename(original)
+            ? original
+            : selectedFile(dir, path.join(dir, basename)),
+        cwd,
+        generation,
+      };
     }
   }
-  return {
-    dir,
-    file: selectedFile(channelsDir, path.join(channelsDir, `${ch}.pi.jsonl`)),
-    generation: null,
-  };
+  return { dir, original, file: original, generation: null };
 }
 
 // An opened legacy file can override the process cwd. Don't promise a blank
 // reopen in the launch directory unless it matches the current Pi session.
 export function checkSessionHeader(file, cwd, sessionId) {
-  const stat = regularFile(file);
-  if (!stat || (!stat.size && sessionId === undefined)) return;
-  const fd = fs.openSync(file, 'r');
+  if (!regularFile(file)) return;
+  const fd = fs.openSync(
+    file,
+    fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+  );
   try {
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!stat.isFile() || stat.nlink !== 1n) throw new Error('Invalid session file');
+    if (!stat.size && sessionId === undefined) return;
     const buffer = Buffer.alloc(64 * 1024);
     const length = fs.readSync(fd, buffer, 0, buffer.length, 0);
     const start = buffer.toString('utf8', 0, length);
@@ -97,19 +108,72 @@ export function checkSessionHeader(file, cwd, sessionId) {
     const header = JSON.parse(line);
     if (
       header.type !== 'session' ||
+      typeof header.id !== 'string' ||
+      !header.id.trim() ||
       (sessionId !== undefined && header.id !== sessionId) ||
       !path.isAbsolute(header.cwd) ||
       fs.realpathSync(header.cwd) !== fs.realpathSync(cwd)
     )
       throw new Error('Session header does not match the worker');
+    return {
+      sessionId: header.id,
+      updated: Number(stat.mtimeMs),
+      identity: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
+    };
   } finally {
     fs.closeSync(fd);
   }
 }
 
-export function commitSelection(dir, file, sessionId, cwd, generation, fence) {
+export function inspectSavedSession(selection, file, cwd) {
+  if (file === selection.original) selectedFile(path.dirname(file), file);
+  else {
+    selectedFile(selection.dir, file);
+    if (path.basename(file) === path.basename(selection.original))
+      throw new Error('Reserved session file');
+  }
+  return checkSessionHeader(file, cwd);
+}
+
+export function listSavedSessions(selection, cwd) {
+  physicalDirectory(selection.dir);
+  const files = [
+    selection.original,
+    ...fs
+      .readdirSync(selection.dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.jsonl'))
+      .map((entry) => path.join(selection.dir, entry.name)),
+  ];
+  return files
+    .flatMap((file) => {
+      if (file === selection.file) return [];
+      try {
+        const saved = inspectSavedSession(selection, file, cwd);
+        return saved ? [{ file, ...saved }] : [];
+      } catch {
+        return [];
+      }
+    })
+    .sort((a, b) => b.updated - a.updated)
+    .slice(0, 64);
+}
+
+export function commitSelection(
+  { dir, original },
+  file,
+  sessionId,
+  cwd,
+  generation,
+  fence,
+  resumed,
+) {
   if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('Missing session ID');
-  selectedFile(dir, file);
+  if (file === original && !resumed) throw new Error('Unexpected original session');
+  if (file === original) selectedFile(path.dirname(original), original);
+  else {
+    selectedFile(dir, file);
+    if (path.basename(file) === path.basename(original)) throw new Error('Reserved session file');
+  }
   const record = path.join(dir, 'active.json');
   regularFile(record);
   durableJson(record, { basename: path.basename(file), cwd, generation }, fence, () =>

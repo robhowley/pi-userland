@@ -2396,6 +2396,7 @@ type SharedMember = {
   generation: string | null;
   busy: boolean;
   controlView: string | null;
+  sessionSettings: boolean;
   uiRevision: number;
 };
 type SharedRoom = {
@@ -4737,6 +4738,293 @@ test('native /new vetoes or commits on the exact idle worker; stale targets neve
   );
 });
 
+type ChoiceReply = {
+  ok: boolean;
+  choices: { value: string; label: string }[];
+  error?: string;
+  generation?: string;
+};
+const privateCommand = (
+  channel: Pick<
+    NonNullable<Awaited<ReturnType<typeof state>>>,
+    'name' | 'controlView' | 'generation'
+  >,
+  text: string,
+  choice?: string,
+) =>
+  harness.request('/api/send', {
+    channel: channel.name,
+    view: channel.controlView,
+    generation: channel.generation,
+    text,
+    choice,
+  });
+
+test('resume only accepts a current opaque choice for the same worker and cwd', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'native support');
+  const current = (await state('work'))!;
+  const original = (await worker.workerStarts())[0].session;
+  const directory = path.join(path.dirname(original), 'work.sessions');
+  const saved = path.join(directory, 'only-owned.jsonl');
+  const outside = path.join(harness.root, 'foreign.jsonl');
+  const write = (file: string, cwd: string, id: string) =>
+    fs.writeFile(file, JSON.stringify({ type: 'session', cwd, id }) + '\n');
+  await write(saved, harness.cwd, 'only-owned');
+  await write(outside, harness.cwd, 'foreign');
+  await write(path.join(directory, 'other-cwd.jsonl'), harness.root, 'other-cwd');
+  await fs.symlink(outside, path.join(directory, 'symlink.jsonl'));
+  await fs.link(outside, path.join(directory, 'hardlink.jsonl'));
+  const choices = async () => ((await privateCommand(current, '/resume')) as ChoiceReply).choices;
+  const offered = await choices();
+  expect(offered).toHaveLength(1);
+  expect(JSON.stringify(offered)).not.toMatch(/only-owned|jsonl|foreign|private\/tmp/);
+  expect(await privateCommand(current, '/resume /tmp/anything')).toMatchObject({ ok: false });
+  expect(await privateCommand(current, '/resume', saved)).toMatchObject({
+    ok: false,
+    error: 'stale',
+  });
+  await fs.rename(saved, saved + '.displaced');
+  await fs.symlink(outside, saved);
+  expect(await privateCommand(current, '/resume', offered[0]!.value)).toMatchObject({
+    ok: false,
+    error: 'stale',
+  });
+  expect((await worker.commands()).filter((c) => c.type === 'switch_session')).toEqual([]);
+  await fs.rm(saved);
+  await fs.rename(saved + '.displaced', saved);
+  await worker.configureCommands({ cancelSwitch: true });
+  const { value } = (await choices())[0]!;
+  expect(await privateCommand(current, '/resume', value)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining('declined'),
+  });
+  expect(await state('work')).toEqual(current);
+  expect(await privateCommand(current, '/resume', value)).toMatchObject({
+    ok: false,
+    error: 'stale',
+  });
+  await worker.configureCommands({});
+  expect(await privateCommand(current, '/resume', (await choices())[0]!.value)).toMatchObject({
+    ok: true,
+    generation: expect.any(String),
+  });
+  expect(await privateCommand(current, '/copy')).toMatchObject({ ok: false });
+  expect(JSON.parse(await fs.readFile(path.join(directory, 'active.json'), 'utf8')).basename).toBe(
+    'only-owned.jsonl',
+  );
+  expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+});
+
+test('fork filters the active branch and uses shared /new fencing; native failure retires only the target', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  const target = room.members.find((m) => m.nick === 'review')!;
+  const primary = room.members.find((m) => m.nick === 'work')!;
+  const input = (id: string, parentId: string | null) => ({
+    id,
+    parentId,
+    type: 'message',
+    message: { role: 'user', content: 'question ' + id },
+  });
+  const entries = [input('root', null), input('abandoned', 'root'), input('active', 'root')];
+  await worker.configureCommands({ entries, leaf: 'active' });
+  const run = (text: string, choice?: string) =>
+    roomSend(room, text + ' review', 'review', {
+      view: target.controlView,
+      generation: target.generation,
+      choice,
+    });
+  const { choices } = (await run('/fork')) as ChoiceReply;
+  expect(choices.map(({ label }) => label)).toEqual(['question active', 'question root']);
+  expect(await run('/fork', 'abandoned')).toMatchObject({ ok: false, error: 'stale' });
+  await worker.configureCommands({ entries, leaf: 'abandoned' });
+  expect(await run('/fork', choices[0]!.value)).toMatchObject({ ok: false, error: 'stale' });
+  expect((await worker.commands()).filter((c) => c.type === 'fork')).toEqual([]);
+  await worker.configureCommands({ entries, leaf: 'active', failSwitch: true });
+  const next = ((await run('/fork')) as ChoiceReply).choices[0]!;
+  expect(await run('/fork', next.value)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining('/open --nick review'),
+  });
+  expect((await sharedRoom('work')).members.find((m) => m.nick === 'work')).toEqual(primary);
+  expect((await worker.commands()).filter((c) => ['fork', 'prompt'].includes(c.type))).toEqual([
+    expect.objectContaining({ type: 'fork', entryId: 'active' }),
+  ]);
+});
+
+test('shared resume survives guest kill/open without altering primary selection or the roster', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.configureCommands({ reload: 'done' });
+  let room = await enroll(worker, 'work');
+  const primary = room.members.find((m) => m.nick === 'work')!;
+  const review = room.members.find((m) => m.nick === 'review')!;
+  const starts = await worker.workerStarts();
+  const rdir = path.join(path.dirname(starts[1].session), 'member.sessions');
+  const pdir = path.join(path.dirname(starts[0].session), 'work.sessions');
+  const file = path.join(rdir, 'review-saved.jsonl');
+  await fs.writeFile(
+    file,
+    JSON.stringify({ type: 'session', id: 'review-saved', cwd: harness.cwd }) + '\n',
+  );
+  await fs.writeFile(
+    path.join(pdir, 'primary-only.jsonl'),
+    JSON.stringify({ type: 'session', id: 'primary-only', cwd: harness.cwd }) + '\n',
+  );
+  const targetFields = { view: review.controlView, generation: review.generation };
+  expect(await roomSend(room, '/reload review', 'review', targetFields)).toMatchObject({
+    ok: true,
+    reloaded: true,
+  });
+  const listed = (await roomSend(room, '/resume review', 'review', targetFields)) as ChoiceReply;
+  expect(listed.choices).toHaveLength(1);
+  const choice = listed.choices[0]!.value;
+  expect(
+    await roomSend(room, '/resume', 'work', {
+      view: primary.controlView,
+      generation: primary.generation,
+      choice,
+    }),
+  ).toMatchObject({ ok: false, error: 'stale' });
+  expect(
+    await roomSend(room, '/resume review', 'review', { ...targetFields, choice }),
+  ).toMatchObject({ ok: true, generation: expect.any(String) });
+  room = await sharedRoom('work');
+  expect(room.members.find((m) => m.nick === 'work')).toEqual(primary);
+  expect(room.members.find((m) => m.nick === 'review')?.id).toBe(review.id);
+  expect(JSON.parse(await fs.readFile(path.join(rdir, 'active.json'), 'utf8')).basename).toBe(
+    'review-saved.jsonl',
+  );
+  await expect(fs.readFile(path.join(pdir, 'active.json'), 'utf8')).rejects.toThrow('ENOENT');
+  expect(await roomSend(room, '/kill --nick review', 'review')).toMatchObject({ ok: true });
+  await waitFor(
+    async () =>
+      (await sharedRoom('work')).members.find((m) => m.nick === 'review')?.status === 'offline',
+    'guest closed',
+  );
+  room = await sharedRoom('work');
+  expect(await roomSend(room, '/open --nick review', 'review')).toMatchObject({ ok: true });
+  await waitFor(
+    async () => (await sharedRoom('work')).members.find((m) => m.nick === 'review')?.online,
+    'guest reopened',
+  );
+  expect((await worker.workerStarts()).at(-1)).toMatchObject({ session: file, cwd: harness.cwd });
+  expect((await worker.commands()).some((c) => c.type === 'prompt')).toBe(false);
+});
+
+test('export and copy return only a private active Pi result and never use browser paths or board chat', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'native support');
+  const current = (await state('work'))!;
+  const privateFile = path.join(harness.root, 'unrelated');
+  await fs.writeFile(privateFile, 'Not a session export');
+  expect(await privateCommand(current, '/copy')).toMatchObject({
+    ok: false,
+    error: expect.stringContaining('No assistant text'),
+  });
+  await worker.configureCommands({ copyFailure: true });
+  expect(await privateCommand(current, '/copy')).toEqual({
+    ok: false,
+    error: 'Pi could not read the assistant text.',
+  });
+  await worker.configureCommands({ copyText: 'line 1\n<line 2>' });
+  expect(await privateCommand(current, '/copy')).toEqual({
+    ok: true,
+    copyText: 'line 1\n<line 2>',
+  });
+  expect(JSON.stringify(await messages('work'))).not.toContain('line 1');
+  expect(await privateCommand(current, '/export /tmp/no', undefined)).toMatchObject({ ok: false });
+  const exportRequest = (origin?: string) =>
+    harness.fetchBoard(`${harness.url}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(origin && { origin }) },
+      body: JSON.stringify({
+        channel: 'work',
+        view: current.controlView,
+        generation: current.generation,
+        text: '/export',
+        outputPath: privateFile,
+      }),
+    });
+  expect((await exportRequest('https://other.example')).status).toBe(403);
+  const download = await exportRequest();
+  expect(download.headers.get('content-disposition')).toBe(
+    'attachment; filename="pi-session.html"',
+  );
+  expect(download.headers.get('content-type')).toBe('application/octet-stream');
+  expect(download.headers.get('cache-control')).toBe('no-store');
+  expect(await download.text()).toContain('<!DOCTYPE html>');
+  for (const config of [{ exportPath: privateFile }, { exportSymlink: privateFile }]) {
+    await worker.configureCommands(config);
+    expect(await (await exportRequest()).json()).toMatchObject({ ok: false });
+  }
+  expect(await fs.readFile(privateFile, 'utf8')).toBe('Not a session export');
+  const wire = (await worker.commands()).filter((c) => c.type === 'export_html');
+  expect(wire).toHaveLength(3);
+  for (const { outputPath } of wire) {
+    expect(outputPath).not.toBe(privateFile);
+    await expect(fs.stat(path.dirname(outputPath))).rejects.toThrow('ENOENT');
+  }
+});
+
+test.each(['done', 'timeout'])(
+  'reload uses the private pipe (%s), never slash dispatch',
+  async (reload) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    await worker.configureCommands({ commands: [registered('troutline-worker-reload')] });
+    await worker.start('work');
+    await waitFor(async () => (await state('work'))?.sessionSettings, 'native support');
+    let c = (await state('work'))!;
+    expect(await privateCommand(c, '/reload')).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('helper is unavailable'),
+    });
+    expect(await privateCommand(c, '/troutline-worker-reload')).toMatchObject({ ok: false });
+    await privateCommand(c, '/kill');
+    await worker.reap();
+    await worker.configureCommands({ reload });
+    await worker.start('work');
+    c = await waitFor(async () => {
+      const current = await state('work');
+      return (current as { reloadReady?: boolean })?.reloadReady && current;
+    }, 'private reload capability');
+    const response = await harness.fetchBoard(`${harness.url}/api/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({
+        channel: 'work',
+        view: c!.controlView,
+        generation: c!.generation,
+        text: '/reload',
+      }),
+    });
+    if (reload === 'done') {
+      expect(await response.json()).toEqual({ ok: true, reloaded: true });
+      expect((await state('work'))?.controlView).toBe(c!.controlView);
+    } else {
+      expect(await response.json()).toMatchObject({
+        ok: false,
+        error: expect.stringContaining('Nothing will be replayed'),
+      });
+      expect((await state('work'))?.online).toBe(false);
+    }
+    expect(
+      (await worker.commands()).filter((record) =>
+        ['fixture-reload', 'prompt'].includes(record.type),
+      ),
+    ).toEqual([expect.objectContaining({ type: 'fixture-reload' })]);
+  },
+  10_000,
+);
+
 const switchMessage = {
   type: 'message_end',
   message: { role: 'assistant', content: [{ type: 'text', text: 'activity during switch' }] },
@@ -5728,11 +6016,11 @@ test('slash send invokes only the exact worker name, preserves args and never qu
       '/mirc:2',
       '/troutline stop',
       '/troutline:2',
-      '/ReLoAd',
       '/skill:test',
     ]) {
       expect(await send('work', text, view)).toEqual(unknown);
     }
+    expect(await send('work', '/ReLoAd', view)).toEqual({ ok: false, error: 'unsupported' });
     for (const text of ['!printf nope', '   !!printf nope', '/Inspect !{printf nope}']) {
       expect(await send('work', text, view)).toEqual({ ok: false, error: 'shell-command' });
     }
@@ -6711,6 +6999,15 @@ async function loadBrowser(
       this.selectionEnd = end;
     };
     scrollIntoView = vi.fn();
+    open = false;
+    returnValue = '';
+    showModal = () => {
+      this.open = true;
+    };
+    close = () => {
+      this.open = false;
+      this.dispatchEvent(new Event('close'));
+    };
   }
   const elements = new Map<string, Element>();
   function node(id: string) {
@@ -6970,6 +7267,96 @@ test('the startup clock follows the selected launch without rolling back on late
   browser.event('channels', [lobby, other]);
   expect(line()).toBeUndefined();
   expect(tick).toBeUndefined();
+});
+
+test('browser session commands keep pickers, clipboard data and downloads private to the initiating tab', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.configureCommands({ copyText: 'private assistant only' });
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'native support');
+  const c = (await state('work'))!;
+  const directory = path.join(
+    path.dirname((await worker.workerStarts())[0].session),
+    'work.sessions',
+  );
+  await fs.writeFile(
+    path.join(directory, 'saved.jsonl'),
+    JSON.stringify({ type: 'session', id: 'previous', cwd: harness.cwd }) + '\n',
+  );
+  const browser = await loadBrowser(
+    (route, init) =>
+      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
+    'work',
+  );
+  const { node, event, run, document } = browser;
+  event('channels', await harness.request('/api/channels'));
+  const submit = (text: string) => {
+    node('input').value = text;
+    run('updateDraft()');
+    return run('handleSubmit({preventDefault(){}})');
+  };
+  const staged = node('sessionDialog');
+  let pending = submit('/resume');
+  await waitFor(() => staged.open, 'resume picker');
+  expect(staged.textContent).toContain('Resume a conversation');
+  expect(staged.textContent).not.toContain('saved.jsonl');
+  staged.close();
+  await pending;
+  expect(node('input').value).toBe('/resume');
+  expect((await worker.commands()).some((record) => record.type === 'switch_session')).toBe(false);
+
+  pending = submit('/resume');
+  await waitFor(() => staged.open, 'second picker');
+  event('channels', [{ ...c, controlView: 'replacement', type: 'rpc' }]);
+  await pending;
+  expect(staged.open).toBe(false);
+  expect((await worker.commands()).some((record) => record.type === 'switch_session')).toBe(false);
+  event('channels', await harness.request('/api/channels'));
+
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  run('window.isSecureContext = true', { navigator: { clipboard: { writeText } } });
+  await submit('/copy');
+  expect(writeText).toHaveBeenCalledExactlyOnceWith('private assistant only');
+  expect(node('input').value).toBe('');
+  for (const secure of [true, false]) {
+    writeText.mockRejectedValueOnce(new Error('Clipboard denied'));
+    run('window.isSecureContext = allowed', { allowed: secure });
+    pending = submit('/copy');
+    await waitFor(() => staged.open, 'private clipboard fallback');
+    expect(staged.children[1]?.children[1]).toMatchObject({
+      tagName: 'textarea',
+      value: 'private assistant only',
+      readOnly: true,
+    });
+    expect(node('log').textContent).not.toContain('private assistant only');
+    staged.close();
+    await pending;
+    expect(staged.children).toEqual([]);
+  }
+  expect(writeText).toHaveBeenCalledTimes(2);
+
+  const anchor = document.createElement('a');
+  const click = vi.fn();
+  Object.assign(anchor, { click });
+  const originalCreate = document.createElement;
+  document.createElement = (tag) => (tag === 'a' ? anchor : originalCreate(tag));
+  const createObjectURL = vi.fn(() => 'blob:private-download');
+  const revokeObjectURL = vi.fn();
+  run('void 0', {
+    URL: { createObjectURL, revokeObjectURL },
+    setTimeout: (fn: () => void) => fn(),
+  });
+  await submit('/export');
+  expect(createObjectURL).toHaveBeenCalledOnce();
+  expect(createObjectURL.mock.calls[0]).toEqual([
+    expect.objectContaining({ type: 'application/octet-stream' }),
+  ]);
+  expect(anchor).toMatchObject({ href: 'blob:private-download', download: 'pi-session.html' });
+  expect(click).toHaveBeenCalledOnce();
+  expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:private-download');
+  expect(node('input').value).toBe('');
+  expect((await worker.commands()).some((record) => record.type === 'prompt')).toBe(false);
 });
 
 test('only flagged assistant chat renders Markdown on history and live; the log keeps its source', async () => {
@@ -8152,12 +8539,13 @@ test('typed /help posts a stored reference to the selected channel on the first 
     ['/theme [name]', expect.stringContaining('/theme list')],
     ['/kill [channel]', expect.stringMatching(/not #lobby.*detach.*Keep logs and saved sessions/)],
     ['/session', expect.stringContaining('worker or attached terminal')],
-    [
-      '/new',
-      expect.stringMatching(
-        /ready, idle browser worker \(Pi 1\.9\.x\).*unanswered dialogs.*not for attached terminals/,
-      ),
-    ],
+    ['/new', expect.stringContaining('fresh Pi conversation')],
+    ['/reload', expect.stringContaining('without sending a prompt')],
+    ['/resume', expect.stringContaining('saved Pi conversation from this worker')],
+    ['/fork', expect.stringContaining('user message on the active branch')],
+    ['/clone', expect.stringContaining('current active branch')],
+    ['/export', expect.stringContaining('HTML export')],
+    ['/copy', expect.stringContaining('assistant text')],
     [
       '/stop',
       expect.stringMatching(/queued during worker startup.*Cancel pending browser dialogs/),
@@ -8182,6 +8570,7 @@ test('typed /help posts a stored reference to the selected channel on the first 
   expect(help.text).toMatch(
     /extensions, prompt templates and skills.*not sent to attached terminals/,
   );
+  expect(help.text).toMatch(/ready, idle worker on verified Pi 1\.9\.x.*unanswered dialogs/);
   expect(help.text).toContain('A ! by a channel means Pi needs a reply.');
   expect(help.text).not.toMatch(/\/wn\b|Ctrl\+X|\/mirc\b/);
   const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl');
@@ -10381,6 +10770,147 @@ async function emitMemberEvents(pid: number, ...events: object[]) {
   await fs.writeFile(file + '.tmp', JSON.stringify(events));
   await fs.rename(file + '.tmp', file);
 }
+
+test.each([false, true])('session commands wait for held Return (shared: %s)', async (shared) => {
+  harness = await setup();
+  const worker = await startUiWorker();
+  const config = {
+    reload: 'done',
+    leaf: 'active',
+    entries: [
+      {
+        id: 'active',
+        parentId: null,
+        type: 'message',
+        message: { role: 'user', content: 'fork point' },
+      },
+    ],
+    copyText: 'previous answer',
+  };
+  await worker.configureCommands(config);
+  const room = shared ? await enroll(worker, 'work') : undefined;
+  if (!room) await worker.start('work');
+  const current = async () => (room ? (await sharedRoom('work')).members[1] : await state('work'));
+  const target = await waitFor(async () => {
+    const candidate = await current();
+    return candidate?.sessionSettings && candidate;
+  }, 'native session commands available');
+  const { pid, session } = (await worker.workerStarts()).at(-1)!;
+  const saved = path.join(path.dirname(session), shared ? 'member.sessions' : 'work.sessions');
+  await fs.writeFile(
+    path.join(saved, 'prior.jsonl'),
+    JSON.stringify({ type: 'session', id: 'prior', cwd: harness.cwd }) + '\n',
+  );
+  const command = (text: string, choice?: string) =>
+    room
+      ? roomSend(room, `${text} review`, 'review', {
+          view: target.controlView,
+          generation: target.generation,
+          choice,
+        })
+      : privateCommand({ name: 'work', ...target }, text, choice);
+  const reads = async () => (await worker.commands()).filter((r) => r.type === 'get_state').length;
+  const actions = async () =>
+    (await worker.commands()).filter(({ type }) =>
+      [
+        'new_session',
+        'switch_session',
+        'get_entries',
+        'fork',
+        'clone',
+        'fixture-reload',
+        'get_last_assistant_text',
+        'export_html',
+        'prompt',
+      ].includes(type),
+    );
+  const resume = ((await command('/resume')) as ChoiceReply).choices[0]!.value;
+  const fork = ((await command('/fork')) as ChoiceReply).choices[0]!.value;
+  const before = await actions();
+  const blocked = async () => {
+    for (const name of ['/new', '/resume', '/fork', '/clone', '/reload', '/copy', '/export'])
+      expect(await command(name), name).toEqual({ ok: false, error: 'pending' });
+    expect(await command('/resume', resume)).toEqual({ ok: false, error: 'pending' });
+    expect(await command('/fork', fork)).toEqual({ ok: false, error: 'pending' });
+    expect((await current())?.controlView).toBe(target.controlView);
+  };
+
+  await worker.configureCommands({ ...config, holdState: true, holdStartedAck: 'held text' });
+  await emitMemberEvents(pid, { type: 'compaction_start', reason: 'manual' });
+  await waitFor(async () => (await current())?.status === 'compacting', 'compaction observed');
+  expect(
+    await (room ? roomSend(room, 'review: held text', 'review') : send('work', 'held text')),
+  ).toEqual({ ok: true, disposition: 'queued' });
+  const checks = await reads();
+  await emitMemberEvents(pid, { type: 'compaction_end', aborted: false, willRetry: false });
+  await waitFor(async () => (await reads()) > checks, 'queue checking idle before flush');
+  expect((await current())?.status).toBe('idle');
+  await blocked();
+  expect(await actions()).toEqual(before);
+
+  await worker.configureCommands({ ...config, holdStartedAck: 'held text' });
+  await worker.releaseReply('state-reply');
+  await waitFor(
+    async () =>
+      (await chatEchoes('work', 'fixture received: held text', shared ? 'review' : 'work'))
+        .length && (await current())?.status === 'idle',
+    'held text settled before its receipt',
+  );
+  await blocked();
+  const sent = [...before, expect.objectContaining({ type: 'prompt', message: 'held text' })];
+  expect(await actions()).toEqual(sent);
+
+  await worker.releaseReply('ack');
+  await waitFor(
+    async () => ((await command('/copy')) as { ok: boolean }).ok,
+    'session command allowed after drain',
+  );
+  expect(await command('/resume', resume)).toMatchObject({
+    ok: true,
+    generation: expect.any(String),
+  });
+  expect(await actions()).toEqual([
+    ...sent,
+    expect.objectContaining({ type: 'get_last_assistant_text' }),
+    expect.objectContaining({
+      type: 'switch_session',
+      sessionPath: path.join(saved, 'prior.jsonl'),
+    }),
+  ]);
+});
+
+test('an in-flight session command prevents shared Return from joining a compaction queue', async () => {
+  harness = await setup();
+  const worker = await startUiWorker();
+  await worker.configureCommands({ reload: 'done' });
+  const room = await enroll(worker, 'work');
+  const review = room.members[1]!;
+  const { pid } = (await worker.workerStarts())[1];
+  const status = async () => (await sharedRoom('work')).members[1]?.status;
+  const reads = async () => (await worker.commands()).filter((r) => r.type === 'get_state').length;
+  await worker.configureCommands({ reload: 'done', holdState: true });
+  const before = await reads();
+  const reload = roomSend(room, '/reload review', 'review', {
+    view: review.controlView,
+    generation: review.generation,
+  });
+  await waitFor(async () => (await reads()) > before, 'reload checking idle');
+  await emitMemberEvents(pid, { type: 'compaction_start', reason: 'manual' });
+  await waitFor(async () => (await status()) === 'compacting', 'member compacts');
+  expect(await roomSend(room, 'review: keep this draft', 'review')).toEqual({
+    ok: false,
+    error: 'busy',
+  });
+  await emitMemberEvents(pid, { type: 'compaction_end', aborted: false, willRetry: false });
+  await waitFor(async () => (await status()) === 'idle', 'member no longer compacts');
+  await worker.configureCommands({ reload: 'done' });
+  await worker.releaseReply('state-reply');
+  expect(await reload).toEqual({ ok: true, reloaded: true });
+  expect(
+    (await worker.commands()).filter((r) => ['prompt', 'fixture-reload'].includes(r.type)),
+  ).toEqual([expect.objectContaining({ type: 'fixture-reload' })]);
+  expect(JSON.stringify(await messages('work'))).not.toContain('keep this draft');
+});
 
 test.each([false, true])(
   'shared Return reserves FIFO position through preflight (reply lost: %s)',
