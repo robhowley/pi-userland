@@ -7828,6 +7828,12 @@ test('typed /help posts a stored reference to the selected channel on the first 
   const rendered = browser.node('log').children.at(-1)?.innerHTML;
   expect(rendered).toContain('<span class="bitchx-system-marker">***</span>');
   expect(rendered).toContain('<h2>Troutline Command Reference</h2>');
+  expect(rendered).toContain(
+    'To wake a single worker without a prompt, type /open &lt;channel&gt; with nothing after the name.',
+  );
+  expect(rendered).toContain(
+    'In a shared room, type /open --nick &lt;nick&gt; to wake only that member without a prompt.',
+  );
   expect(rendered).toContain('<h3>Worker &amp; Session</h3>');
   expect(rendered).toContain('<dt><code>/model &lt;provider/model-id&gt;</code></dt>');
   await browser.run("switchChannel('lobby')");

@@ -75,7 +75,7 @@ const BOARD_COMMANDS = {
   '/open': {
     args: '<channel> [--cwd "/absolute/path"] [prompt]',
     description:
-      'Start or reopen a browser worker. For a new channel only, --cwd sets the host directory. Use plain prompt text.',
+      'Start or reopen a browser worker. For a new channel only, --cwd sets the host directory. Use plain prompt text. To wake a single worker without a prompt, type /open <channel> with nothing after the name. In a shared room, type /open --nick <nick> to wake only that member without a prompt.',
   },
   '/new': {
     description:
