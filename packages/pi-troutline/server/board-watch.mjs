@@ -26,6 +26,7 @@ const sources = [
   'control-protocol.mjs',
   'session-selection.mjs',
   'room-members.mjs',
+  'screenshots.mjs',
   'worker-controls.mjs',
   'worker-ui.mjs',
 ];

@@ -149,7 +149,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       sessionName: 'private prior name',
       sessionFile,
       messageCount: 0,
-      model: commandConfig.noModel ? undefined : model,
+      model: commandConfig.noModel
+        ? undefined
+        : { ...model, input: commandConfig.modelInput ?? model.input },
       isStreaming: busy || commandConfig.stateBusy === true,
       isCompacting: commandConfig.compacting === true,
       thinkingLevel: level,
@@ -225,6 +227,64 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (request.type === 'prompt') {
     if (!ready) throw new Error('Received a prompt before get_state succeeded');
     if (commandConfig.holdPrompt) await holdReply('prompt');
+    if (request.images) {
+      if (commandConfig.imageOutcome === 'reject') {
+        send({
+          ...response,
+          success: false,
+          error: `private image rejection ${request.images[0].data}`,
+        });
+        continue;
+      }
+      if (commandConfig.imageOutcome === 'disconnect') process.exit(32);
+      if (commandConfig.imageOutcome === 'handled') {
+        reply({ disposition: 'handled' });
+        continue;
+      }
+      const { imageOutcome } = commandConfig;
+      // Match the installed Pi order, including the normalized user event.
+      const events = [
+        { ...response, data: { disposition: 'started' } },
+        { type: 'agent_start' },
+        ...(imageOutcome === 'missing-event'
+          ? []
+          : [
+              {
+                type: 'message_start',
+                message: {
+                  role: 'user',
+                  content: [
+                    { type: 'text', text: request.message },
+                    ...(imageOutcome === 'drop' ? [] : request.images),
+                  ],
+                },
+              },
+            ]),
+        {
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            stopReason: imageOutcome === 'provider-error' ? 'error' : 'stop',
+            content: [
+              {
+                type: 'text',
+                text:
+                  imageOutcome === 'provider-error'
+                    ? `private provider error ${request.images[0].data}`
+                    : 'fixture screenshot turn',
+              },
+            ],
+          },
+        },
+        { type: 'agent_settled' },
+      ];
+      if (imageOutcome === 'late-user-event') {
+        for (const event of events.splice(0, 2)) send(event);
+        await new Promise((resolve) => setTimeout(resolve, 4250));
+      }
+      process.stdout.write(events.map((event) => JSON.stringify(event)).join('\n') + '\n');
+      continue;
+    }
     if (request.message === 'held follow-up' && request.streamingBehavior === 'followUp') {
       await holdReply('reply');
     }

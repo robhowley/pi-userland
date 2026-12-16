@@ -49,7 +49,14 @@ import {
   workerReadout,
 } from './worker-controls.mjs';
 import { createWorkerUi, isDialogMethod, UI_TEXT_LIMIT } from './worker-ui.mjs';
+import {
+  CAPTION_BYTES,
+  SCREENSHOT_BYTES,
+  parseScreenshot,
+  readScreenshotBody,
+} from './screenshots.mjs';
 
+const screenshotsEnabled = process.env.PI_TROUTLINE_SCREENSHOTS === '1';
 const PORT = Number(process.env.PI_TROUTLINE_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
@@ -620,6 +627,7 @@ function releaseWorker(ch, worker) {
   worker.startupCancels.clear();
   clearStartupTimers(worker);
   disconnectControls(worker);
+  worker.screenshot?.observe('unknown');
   worker.lifetime.abort();
   return true;
 }
@@ -1148,6 +1156,35 @@ function dialogScope(worker) {
 }
 
 function handleRpcEvent(ch, worker, ev) {
+  const screenshot = worker.screenshot;
+  if (screenshot) {
+    if (
+      ev.type === 'response' &&
+      ev.command === 'prompt' &&
+      worker.replies.get(ev.id)?.expected === 'prompt'
+    ) {
+      screenshot.started = ev.success === true && ev.data?.disposition === 'started';
+    } else if (ev.type === 'agent_start') {
+      worker.screenshotRun = true;
+      // Session events have no RPC ID. Only look at the first run after the
+      // matching started reply, with no other board prompt or control admitted.
+      if (!screenshot.started || screenshot.run) screenshot.observe('unknown');
+      else screenshot.run = true;
+    } else if (ev.type === 'message_start' && screenshot.run && ev.message?.role === 'user') {
+      const blocks = ev.message.content;
+      const hasImage =
+        Array.isArray(blocks) &&
+        blocks.some(
+          (block) =>
+            block?.type === 'image' &&
+            typeof block.data === 'string' &&
+            !!block.data &&
+            typeof block.mimeType === 'string' &&
+            block.mimeType.startsWith('image/'),
+        );
+      screenshot.observe(hasImage ? 'present' : 'image-dropped');
+    } else if (ev.type === 'agent_settled') screenshot.observe('unknown');
+  }
   if (ev.type === 'agent_start' && worker.reservation) {
     worker.reservation.settled = false;
     worker.reservation.check = undefined;
@@ -1210,12 +1247,14 @@ function handleRpcEvent(ch, worker, ev) {
     setChannelStatus(ch, 'writing response...', true);
   } else if (ev.type === 'message_end' && ev.message?.role === 'assistant') {
     const blocks = Array.isArray(ev.message.content) ? ev.message.content : [];
-    const finalText =
-      blocks
-        .filter((b) => b.type === 'text')
-        .map((b) => b.text)
-        .join('\n')
-        .trim() || worker.textAccum.trim();
+    const imageError = worker.screenshotRun && ['error', 'aborted'].includes(ev.message.stopReason);
+    const finalText = imageError
+      ? 'Pi reported an error or interruption during the screenshot turn. Check the Pi session.'
+      : blocks
+          .filter((b) => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n')
+          .trim() || worker.textAccum.trim();
 
     if (finalText) {
       try {
@@ -1239,6 +1278,7 @@ function handleRpcEvent(ch, worker, ev) {
   } else if (ev.type === 'agent_settled') {
     worker.ui.settle(worker.run);
     worker.run = undefined;
+    worker.screenshotRun = false;
     setChannelStatus(ch, 'idle', false);
     // There is no RPC model-change event for switches that leave thinking alone.
     void refreshWorkerReadout(worker);
@@ -1248,7 +1288,7 @@ function handleRpcEvent(ch, worker, ev) {
 }
 
 function blocksPrompt(target) {
-  return ['model', 'compact', 'new'].includes(target?.controlAction);
+  return target?.delivering || ['model', 'compact', 'new'].includes(target?.controlAction);
 }
 
 function sendPromptToChannel(ch, text, author = 'rob') {
@@ -1897,6 +1937,7 @@ async function invite(channel, body, raw) {
       channel.busy ||
       worker.run ||
       worker.control ||
+      worker.delivering ||
       worker.ui.waiting ||
       worker.pending.length ||
       worker.prompting ||
@@ -1963,6 +2004,110 @@ async function invite(channel, body, raw) {
         inviteCommitted: true,
         error: `${nick} is a member and is offline. Check the startup notice, then retry with /open --nick ${nick}.`,
       };
+}
+
+// The receipt may expire before Pi emits the user event. Keep only the caption
+// and run state here, outside the request that holds the image.
+function trackScreenshot(ch, worker, text) {
+  let finishReceipt;
+  const receipt = new Promise((resolve) => {
+    finishReceipt = resolve;
+  });
+  const shot = (worker.screenshot = {
+    observe,
+    receipt,
+    finishReceipt,
+    started: false,
+    run: false,
+  });
+
+  function observe(outcome) {
+    if (worker.screenshot !== shot) return;
+    worker.screenshot = undefined;
+    if (outcome === 'present') {
+      // Write before the next assistant event, even when Pi sends both in one chunk.
+      try {
+        appendMessage(ch, {
+          kind: 'chat',
+          author: 'rob',
+          assistant: false,
+          text: text ? `${text}\n[image attached]` : '[image attached]',
+        });
+      } catch {
+        outcome = 'unknown';
+      }
+    }
+    finishReceipt(outcome);
+  }
+  return shot;
+}
+
+async function deliverScreenshot({ channel: ch, generation, view, text }, image, res) {
+  const worker = rpcWorkers.get(ch);
+  const current = () =>
+    listening &&
+    meta.channels[ch]?.type === 'rpc' &&
+    !meta.channels[ch].shared &&
+    !slots.has(ch) &&
+    worker?.ready &&
+    rpcWorkers.get(ch) === worker &&
+    worker.view === view &&
+    (generations.get(ch) ?? null) === generation &&
+    worker.proc.stdin.writable &&
+    worker.proc.exitCode === null &&
+    worker.proc.signalCode === null;
+  if (!current()) return stale();
+  const occupied = () =>
+    meta.channels[ch].busy ||
+    worker.run ||
+    worker.control ||
+    worker.registryPending ||
+    worker.enrolling ||
+    worker.reservation ||
+    worker.pending.length ||
+    worker.prompting ||
+    worker.unsettled.size ||
+    worker.ui.waiting ||
+    [...worker.replies.values()].some(({ expected }) => expected === 'abort');
+  if (worker.unconfirmedMutation) return rejected('unverified');
+  if (worker.delivering || occupied()) return rejected('busy');
+  worker.delivering = true;
+  let shot;
+  try {
+    const preflight = await rpc(worker, { type: 'get_state' });
+    if (!current() || res.destroyed) return stale();
+    const state = sameSession(worker, preflight.data);
+    if (!state || worker.unconfirmedMutation) return rejected('unverified');
+    const selection = selectionFor(ch);
+    if (selection.file !== worker.sessionFile || selection.generation !== generation)
+      return stale();
+    if (occupied() || state.busy || state.compacting || state.pending) return rejected('busy');
+    const input = preflight.data.model?.input;
+    if (!Array.isArray(input) || !input.includes('image')) return rejected('image-unsupported');
+
+    shot = trackScreenshot(ch, worker, text);
+    const reply = await rpc(worker, { type: 'prompt', message: text, images: [image] });
+    if (!current()) return rejected('unknown');
+    if (!reply.ok && reply.error === 'failed') return rejected('image-rejected');
+    if (!reply.ok || !shot.started) {
+      if (reply.ok && reply.data?.disposition === 'handled') return rejected('image-handled');
+      worker.stopWorker('screenshot receipt unknown');
+      return rejected('unknown');
+    }
+    const timeout = setTimeout(() => shot.finishReceipt('unknown'), 4000);
+    const outcome = await shot.receipt;
+    clearTimeout(timeout);
+    if (!current()) return rejected('unknown');
+    if (outcome !== 'present') {
+      if (!shot.run) worker.stopWorker('screenshot start could not be verified');
+      return rejected(outcome);
+    }
+    return { ok: true, disposition: 'started' };
+  } finally {
+    // Once matched, observe the first user event or settlement even after HTTP expiry.
+    if (!shot?.run || !current()) shot?.observe('unknown');
+    worker.delivering = false;
+  }
 }
 
 async function verifyReservation(key, worker, hold) {
@@ -3153,6 +3298,15 @@ function renderHtml() {
 
     .composer-entry { position: relative; display: flex; flex: 1; min-width: 0; }
     .composer #input:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    .screenshot-draft { flex: 0 0 100%; padding: 2px 0; font: 12px var(--font-mono); }
+    .screenshot-draft p { margin: 2px 0; color: var(--muted); }
+    .screenshot-draft p:empty { display: none; }
+    .composer .screenshot-button {
+      color: var(--status); background: var(--bg); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 4px 6px; font: 12px var(--font-mono); cursor: pointer;
+    }
+    .composer .screenshot-button:focus-visible { outline: 2px solid var(--status); }
+    .composer .screenshot-button:disabled { opacity: .55; cursor: default; }
     .slash-list {
       position: absolute;
       inset: auto auto calc(100% + 4px) 0;
@@ -3460,6 +3614,19 @@ function renderHtml() {
       <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
     </div>
+    ${
+      screenshotsEnabled
+        ? `
+      <input id="screenshotFile" type="file" accept="image/png,image/jpeg" hidden>
+      <button class="screenshot-button" id="screenshotPick" type="button" aria-label="Attach screenshot" hidden>[+ image]</button>
+      <div class="screenshot-draft" id="screenshotDraft" hidden>
+        <span id="screenshotLabel" role="status"></span>
+        <button class="screenshot-button" id="screenshotRemove" type="button" aria-label="Remove screenshot">[remove]</button>
+        <p id="screenshotWarning">Trusted LAN only: plain HTTP, no login. Turn off Pi’s Block images setting. Pi and your provider may keep the screenshot. A Pi receipt is not provider delivery.</p>
+        <p id="screenshotNotice" role="status"></p>
+      </div>`
+        : ''
+    }
   </form>
 
 <script src="/chat-markdown.js"></script>
@@ -3510,6 +3677,8 @@ function renderHtml() {
   let composing = false;
   let draftRevision = 0;
   let draftFor;
+  const screenshotsEnabled = ${screenshotsEnabled};
+  let screenshot, screenshotNotice = '';
   let slashMatches = [];
   let slashIndex = 0;
   let slashNavigated = false;
@@ -3544,6 +3713,40 @@ function renderHtml() {
   const el = (id) => document.getElementById(id);
   const composer = el('input');
   const log = el('log');
+  if (screenshotsEnabled) {
+    const picker = el('screenshotFile');
+    let pickTarget;
+    el('screenshotPick').onclick = () => {
+      pickTarget = screenshotTarget();
+      if (pickTarget) picker.click();
+    };
+    picker.onchange = () => {
+      if (picker.files.length) stageScreenshot(picker.files, pickTarget);
+      picker.value = '';
+    };
+    el('screenshotRemove').onclick = () => {
+      if (screenshot?.sending) return;
+      screenshot = undefined;
+      screenshotNotice = '';
+      renderScreenshot();
+      composer.focus();
+    };
+    composer.addEventListener('paste', (event) => {
+      const files = event.clipboardData?.files;
+      if (!files?.length || (!screenshot && !screenshotTarget() && event.clipboardData.types.includes('text/plain'))) return;
+      event.preventDefault();
+      stageScreenshot(files, screenshotTarget());
+    });
+    const form = composer.form;
+    form.addEventListener('dragover', (event) => {
+      if (event.dataTransfer.types.includes('Files')) event.preventDefault();
+    });
+    form.addEventListener('drop', (event) => {
+      if (!event.dataTransfer.files.length) return;
+      event.preventDefault();
+      stageScreenshot(event.dataTransfer.files, screenshotTarget());
+    });
+  }
   composer.addEventListener('compositionstart', () => {
     composing = true;
     updateComposer();
@@ -3700,8 +3903,128 @@ function renderHtml() {
     el('bitchxState').textContent = \`[State: \${controlsConnected ? cur?.status || 'idle' : 'disconnected'}]\`;
   }
 
+  function screenshotTarget() {
+    const channel = currentRoom();
+    if (!controlsConnected || reconciling || loadingHistory || logChannel !== currentChannel ||
+        channel?.type !== 'rpc' || channel.members || !channel.online || !channel.controlView) return;
+    return { channel: channel.name, generation: channel.generation ?? null, view: channel.controlView };
+  }
+
+  function sameScreenshotTarget(fence) {
+    const actual = screenshotTarget();
+    return actual && fence?.channel === actual.channel && fence.generation === actual.generation && fence.view === actual.view;
+  }
+
+  function renderScreenshot() {
+    if (!screenshotsEnabled) return;
+    const pinned = logPinned();
+    const target = screenshotTarget();
+    const picker = el('screenshotPick');
+    picker.hidden = !target || !!screenshot;
+    const stale = screenshot && !sameScreenshotTarget(screenshot.fence);
+    el('screenshotDraft').hidden = !screenshot && !screenshotNotice;
+    el('screenshotRemove').hidden = el('screenshotWarning').hidden = !screenshot;
+    el('screenshotRemove').disabled = !!screenshot?.sending;
+    if (screenshot) composer.setAttribute('aria-describedby', 'screenshotLabel screenshotWarning');
+    else composer.removeAttribute('aria-describedby');
+    const label = screenshot ? '[' + (screenshot.file.type === 'image/png' ? 'PNG' : 'JPEG') + ' · ' +
+      Math.ceil(screenshot.file.size / 1024) + ' KiB → #' + screenshot.fence.channel + ']' : '';
+    if (el('screenshotLabel').textContent !== label) el('screenshotLabel').textContent = label;
+    const notice = screenshot?.sending ? 'Sending screenshot…' :
+      [screenshot?.notice || screenshotNotice, stale ? 'Worker or conversation unavailable. To change recipients, remove the screenshot and attach it again.' : ''].filter(Boolean).join(' ');
+    if (el('screenshotNotice').textContent !== notice) el('screenshotNotice').textContent = notice;
+    if (pinned) log.scrollTop = log.scrollHeight;
+  }
+
+  function stageScreenshot(files, fence) {
+    if (screenshot) screenshot.notice = 'Remove the staged screenshot before attaching another.';
+    else if (!sameScreenshotTarget(fence)) screenshotNotice = 'Select a ready solo browser worker to attach an image.';
+    else if (files.length !== 1 || !['image/png', 'image/jpeg'].includes(files[0].type)) screenshotNotice = 'Choose one PNG or JPEG screenshot.';
+    else if (!files[0].size || files[0].size > ${SCREENSHOT_BYTES}) screenshotNotice = 'Choose a screenshot no larger than 4 MiB.';
+    else {
+      screenshot = { file: files[0], fence };
+      screenshotNotice = '';
+      // A pending text receipt must not clear this newly staged caption.
+      draftRevision++;
+      composer.focus();
+    }
+    renderScreenshot();
+  }
+
+  async function sendScreenshot(text) {
+    const staged = screenshot;
+    if (staged.sending) return;
+    if (!sameScreenshotTarget(staged.fence)) return renderScreenshot();
+    if (currentRoom().busy || currentRoom().waiting) {
+      staged.notice = 'Wait for the worker to be idle and answer any dialogs first.';
+      return renderScreenshot();
+    }
+    if (staged.retryNotice && !confirm(staged.retryNotice + ' Send this screenshot again?')) return;
+    const nav = navigation, revision = draftRevision;
+    staged.sending = true;
+    closeSlash();
+    renderScreenshot();
+    let data, uploading = false;
+    try {
+      const url = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reader.onabort = reject;
+        reader.readAsDataURL(staged.file);
+      });
+      if (nav !== navigation || !sameScreenshotTarget(staged.fence)) {
+        data = { ok: false, error: 'stale' };
+        return;
+      }
+      uploading = true;
+      const res = await fetch('/api/screenshot', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...staged.fence, text, image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) } }),
+      });
+      data = await res.json();
+      if (!(res.ok && data?.ok === true && data.disposition === 'started') && data?.ok !== false) data = undefined;
+    } catch {
+      // A lost HTTP receipt can still mean Pi received the whole prompt.
+      data = uploading ? undefined : { ok: false, error: 'image-read' };
+    } finally {
+      staged.sending = false;
+      const success = data?.ok === true;
+      if (success && screenshot === staged && nav === navigation && revision === draftRevision && !composing && composer.value === text) {
+        screenshot = undefined;
+        screenshotNotice = 'Pi accepted the screenshot. This is not provider delivery.';
+        composer.value = '';
+        updateDraft();
+      } else {
+        const error = data?.error;
+        const failures = {
+          'image-rejected': 'Pi rejected the screenshot prompt.',
+          'image-read': 'Could not read the screenshot file.',
+          'image-disabled': 'The board has screenshots disabled.',
+          'image-invalid': 'Use a supported PNG or JPEG within the image limits, and a caption up to 32 KiB.',
+          'image-size': 'Screenshot upload is too large.',
+          'image-command': 'Use a plain caption, not a command.',
+          'image-upload-timeout': 'Screenshot upload took too long.',
+          'image-unsupported': 'The current Pi model does not advertise image input.',
+          stale: 'The worker or conversation changed. The screenshot was not sent.',
+          busy: 'Worker busy, or another upload is in progress. Try again when idle.',
+          unverified: 'Could not verify the Pi session or idle state. The screenshot was not sent.',
+          origin: 'Send screenshots from the board page.',
+        };
+        if (Object.hasOwn(failures, error)) staged.notice = failures[error];
+        else {
+          staged.notice = staged.retryNotice = success ? 'Pi acknowledged this send. Check the session before sending it again.' :
+            error === 'image-dropped' ? 'Pi started a turn without the screenshot. Check the session before retrying.' :
+            error === 'image-handled' ? 'A Pi extension handled the prompt. Screenshot delivery was not confirmed. Check the session before retrying.' :
+            'Screenshot delivery is unknown. Check the Pi session before retrying.';
+        }
+      }
+      renderScreenshot();
+    }
+  }
+
   function renderTabs() {
     const cur = channels.find(c => c.name === currentChannel);
+    renderScreenshot();
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
     el('lobbyHint').hidden = currentChannel !== 'lobby';
     renderRoster(cur);
@@ -4486,10 +4809,13 @@ function renderHtml() {
     if (currentChannel !== name) {
       // Dismiss old typing focus, not a deliberate composer interaction while navigation was pending.
       if (narrow && activityAtStart === composerActivity && document.activeElement === composer) composer.blur();
-      if (currentRoom()?.members || roomId || draftFor?.roomId || drafts.has(name)) {
-        drafts.set(currentChannel,{text:composer.value,fence:draftFor});
+      if (screenshot || currentRoom()?.members || roomId || draftFor?.roomId || drafts.has(name)) {
+        drafts.set(currentChannel,{text:composer.value,fence:draftFor,screenshot});
         const saved=drafts.get(name);composer.value=saved?.text || ''; draftFor=saved?.fence;draftRevision++;
+        screenshot = saved?.screenshot;
+        if (screenshot) saved.screenshot = undefined;
       }
+      screenshotNotice = '';
       navigation++; panelMemberId=undefined; resetControls();
     }
     logRoomId=roomId; logGeneration = generation;
@@ -4559,6 +4885,7 @@ function renderHtml() {
       renderTabs();
     }
     renderRecipient();
+    renderScreenshot();
     log.scrollTop = log.scrollHeight;
   }
 
@@ -4718,6 +5045,7 @@ function renderHtml() {
     const text = composer.value;
     const trimmed = text.trimStart();
     const token = trimmed.split(/\\s/, 1)[0];
+    if (screenshot && !token.startsWith('/') && !token.startsWith('!')) return sendScreenshot(text);
     if (!token) return;
     if (token.toLowerCase()==='/scan') {
       const pinned=logPinned();
@@ -4844,6 +5172,7 @@ const hostStop = `troutline-stop-v1:${randomUUID()}`;
 let listening = false;
 let activityRevision = 0;
 let activeRequests = 0;
+let screenshotRequests = 0;
 
 async function handleRequest(req, res) {
   const base = `http://${req.headers.host || 'localhost'}`;
@@ -4860,6 +5189,7 @@ async function handleRequest(req, res) {
     req.method === 'POST' &&
     [
       '/api/send',
+      '/api/screenshot',
       '/api/control',
       '/api/worker-ui',
       '/api/attach',
@@ -5069,6 +5399,61 @@ async function routeRequest(req, res, url, base, local) {
       res.write(eventFrame('channels', getChannelList()));
     }
     return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/screenshot') {
+    const rejectBody = (error, status) => {
+      res.setHeader('Connection', 'close');
+      return controlResponse(res, rejected(error), status);
+    };
+    if (!screenshotsEnabled) return rejectBody('image-disabled', 404);
+    if (req.headers.origin !== new URL(base).origin) return rejectBody('origin', 403);
+    if (
+      req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json' ||
+      req.headers['content-encoding'] !== undefined
+    )
+      return rejectBody('image-invalid', 415);
+    if (screenshotRequests >= 2) return rejectBody('busy', 429);
+    screenshotRequests++;
+    try {
+      const request = await readScreenshotBody(req);
+      if (res.destroyed) return;
+      if (typeof request === 'number')
+        return rejectBody(
+          request === 413
+            ? 'image-size'
+            : request === 408
+              ? 'image-upload-timeout'
+              : 'image-invalid',
+          request,
+        );
+      const { body } = request;
+      if (
+        !isRecord(body) ||
+        Object.keys(body).length !== 5 ||
+        typeof body.channel !== 'string' ||
+        sanitizeChannel(body.channel) !== body.channel ||
+        typeof body.view !== 'string' ||
+        !(body.generation === null || typeof body.generation === 'string') ||
+        typeof body.text !== 'string' ||
+        Buffer.byteLength(body.text) > CAPTION_BYTES ||
+        !isRecord(body.image) ||
+        Object.keys(body.image).length !== 2
+      ) {
+        return controlResponse(res, rejected('image-invalid'), 400);
+      }
+      const text = body.text.trim();
+      if (text && !isPlainPrompt(text)) return controlResponse(res, rejected('image-command'), 400);
+      const image = parseScreenshot(body.image);
+      if (!image) return controlResponse(res, rejected('image-invalid'), 400);
+      const { channel, generation, view } = body;
+      return controlResponse(
+        res,
+        await deliverScreenshot({ channel, generation, view, text }, image, res),
+      );
+    } finally {
+      screenshotRequests--;
+    }
   }
 
   if (req.method === 'POST' && url.pathname === '/api/send') {
