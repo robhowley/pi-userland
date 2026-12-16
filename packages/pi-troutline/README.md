@@ -68,9 +68,9 @@ After a successful `/new`, `/open` resumes the new conversation even after `/kil
 
 ### Board state and locking
 
-Projects share one default store for board logs and RPC sessions: `$XDG_STATE_HOME/troutline` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/troutline`. The port only selects the address. The launching project still supplies the working directory for new RPC channels unless you pass `--cwd`. Terminal attachments use their current project's directory.
+Projects share one default store for board logs and RPC sessions: `$XDG_STATE_HOME/troutline` when `XDG_STATE_HOME` is absolute, otherwise `~/.local/state/troutline`. The port only selects the address. Browser `/open` uses the board's launch directory by default for new channels. Shell `troutline open` and terminal attachments use the caller's directory.
 
-Set `PI_TROUTLINE_DIR` to the same absolute directory for Pi and any standalone board you want to attach to. `/troutline` and `/troutline stop` refuse a board on the selected port if it cannot confirm the selected store.
+Set `PI_TROUTLINE_DIR` to the same absolute directory for Pi and any standalone board you want to attach to. `/troutline`, `/troutline stop`, and `troutline open` refuse to act on a board on the selected port if it cannot confirm the selected store.
 
 Only one board can write a store, even through a symlink or from another port. The board requires `/usr/bin/lockf` with descriptor support on macOS or util-linux `/usr/bin/flock` on Linux. Other platforms and missing helpers cannot start the board. Do not remove `board.lock` or move an active store. If the board is killed, surviving RPC workers keep the store locked until they exit.
 
@@ -165,13 +165,22 @@ A `!` by a channel means Pi needs a reply, even if the worker is idle. Select th
 
 ## Run the board from a shell
 
-With Node.js 20+, install the command from the root of a local `pi-userland` clone, then run it from the project you want workers to use:
+With Node.js 20+, install the command from the root of a local `pi-userland` clone:
 
 ```sh
 npm install -g ./packages/pi-troutline
-cd /path/to/project
-troutline
 ```
+
+Run `troutline` to serve the board in the foreground, or create a channel from any directory:
+
+```sh
+cd '/path/to/my project'
+troutline open
+```
+
+`troutline open` takes no additional arguments. It uses the caller's absolute directory as-is, including spaces or quotes, and creates a fresh RPC channel named from the folder, with a numeric suffix if needed. It never reuses a saved conversation or sends a prompt. It starts a background board only when needed and prints the board URL and channel name without opening a browser.
+
+Channel creation confirms the directory was saved, not that Pi is ready. If worker startup fails, check the named channel in the browser and retry with `/open <channel>` (no `--cwd` or prompt). That retry uses the saved directory, even after `/kill` or a board restart. Running `troutline open` again creates another channel. If the command cannot confirm creation, check the board before retrying.
 
 npm includes the extension files but does not register them with Pi. To use the same install inside Pi, run:
 
@@ -179,9 +188,9 @@ npm includes the extension files but does not register them with Pi. To use the 
 pi install "$(npm root -g)/@robhowley/pi-troutline"
 ```
 
-Open `http://127.0.0.1:8787` on the host (or use your configured port). The board runs in the foreground; press Ctrl+C to stop it. Run `troutline --help` to see usage without starting a server. The board can start without Pi installed, but starting browser workers requires a Pi executable.
+Open the printed URL on the host. Press Ctrl+C to stop a foreground board. The background board stays up after the command exits. If the Pi extension is installed, `/troutline stop` works for either board using the same store and port. Run `troutline --help` to see usage without starting a server. The board can start without Pi installed, but its workers require a Pi executable.
 
-Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` from your project. Shell launches use environment variables, not Pi settings. If the Pi extension is also installed, `/troutline stop` works for both shell and background launches using the same store and port.
+Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` (add `open` for a fresh channel). Shell launches use environment variables, not Pi settings; a reused board keeps its own launch environment. `PI_TROUTLINE_HOT_RELOAD=1` only starts a watcher with bare `troutline`. `troutline open` can reuse a watched board but won't start a watcher or take over while the selected watcher is offline. If an older board does not support `troutline open`, update the package, stop that board, then retry. The command never stops it for you.
 
 | Setting               | Default or purpose                                                     |
 | --------------------- | ---------------------------------------------------------------------- |

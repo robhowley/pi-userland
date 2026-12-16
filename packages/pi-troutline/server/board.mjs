@@ -641,6 +641,12 @@ function canUseDirectory(cwd) {
   }
 }
 
+function rpcCwdError(cwd) {
+  if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.length > 4096 || cwd.includes('\0'))
+    return 'Enter an absolute host directory path of at most 4,096 characters.';
+  if (!canUseDirectory(cwd)) return `Cannot use host directory ${cwd}.`;
+}
+
 function boundRpcCwd(ch) {
   const cwd = meta.rpcCwds?.[ch];
   return typeof cwd === 'string' ? cwd : undefined;
@@ -1351,7 +1357,7 @@ const VALID_THEMES = [
   'glowingbear',
 ];
 
-function createRpcChannel(ch, topic, cwd) {
+function saveRpcChannel(ch, topic, cwd) {
   saveChannel(
     ch,
     {
@@ -1364,7 +1370,26 @@ function createRpcChannel(ch, topic, cwd) {
     },
     cwd,
   );
-  broadcast('channels', getChannelList());
+}
+
+function allocateRpcChannel(cwd) {
+  const base = sanitizeChannel(path.basename(cwd)).replace(/^[^a-z0-9]+/, '') || 'project';
+  for (let i = 1; ; i++) {
+    const suffix = i === 1 ? '' : `-${i}`;
+    const name = base.slice(0, 64 - suffix.length).replace(/-$/, '') + suffix;
+    if (
+      name === 'lobby' ||
+      Object.hasOwn(Object.prototype, name) ||
+      Object.hasOwn(meta.channels, name) ||
+      Object.hasOwn(meta.rpcCwds ?? {}, name) ||
+      rpcChildren.has(name) ||
+      ['.jsonl', '.pi.jsonl', '.sessions'].some((ext) =>
+        fs.lstatSync(path.join(channelsDir, name + ext), { throwIfNoEntry: false }),
+      )
+    )
+      continue;
+    return name;
+  }
 }
 
 function mutationConflict(ch, body, generation = generations.get(ch), interrupt = false) {
@@ -1428,9 +1453,8 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
     if (!match)
       return reject('Use --cwd with an absolute host directory path. Quote paths with spaces.');
     cwd = match[1] ?? match[2];
-    if (!path.isAbsolute(cwd) || cwd.length > 4096 || cwd.includes('\0'))
-      return reject('Enter an absolute host directory path of at most 4,096 characters.');
-    if (!canUseDirectory(cwd)) return reject(`Cannot use host directory ${cwd}.`);
+    const error = rpcCwdError(cwd);
+    if (error) return reject(error);
     initialPrompt = args.slice(match[0].length).trim();
   } else {
     initialPrompt = args.trimEnd().replace(/\s+/g, ' ');
@@ -1458,7 +1482,8 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
   }
   if (!meta.channels[target]) {
     generations.set(target, selection.generation);
-    createRpcChannel(target, cwd ? undefined : initialPrompt, cwd);
+    saveRpcChannel(target, cwd ? undefined : initialPrompt, cwd);
+    broadcast('channels', getChannelList());
     appendNotice('lobby', '', `#${target}`, ` opened by ${author}`);
   }
   if (initialPrompt) {
@@ -5166,8 +5191,8 @@ let screenshotRequests = 0;
 async function handleRequest(req, res) {
   const base = `http://${req.headers.host || 'localhost'}`;
   const url = new URL(req.url, base);
-  // Host and proxy headers cannot authorize a stop. Browser POSTs cannot omit Origin
-  // and set this custom header, and there is no CORS authorization for the route.
+  // Host and proxy headers cannot authorize host operations, and the host routes
+  // do not authorize cross-origin requests.
   const local =
     req.socket.localAddress === '127.0.0.1' &&
     req.socket.remoteAddress === '127.0.0.1' &&
@@ -5184,6 +5209,7 @@ async function handleRequest(req, res) {
       '/api/attach',
       '/api/detach',
       '/api/bridge',
+      '/api/host/open',
     ].includes(url.pathname);
   if (req.method !== 'POST') return routeRequest(req, res, url, base, local);
   if (tracked) {
@@ -5206,6 +5232,47 @@ async function handleRequest(req, res) {
   }
 }
 
+async function openHostChannel(req, res, local) {
+  if (!local) return controlResponse(res, rejected('Host open forbidden.'), 403);
+  if (req.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json')
+    return controlResponse(res, rejected('Host open requires application/json.'), 415);
+  const limit = 32 * 1024;
+  const tooLarge = () => controlResponse(res, rejected('Host open body is too large.'), 413);
+  if (Number(req.headers['content-length']) > limit) return tooLarge();
+  const body = await readJsonBody(req, limit);
+  if (!req.complete || res.destroyed || res.writableEnded || res.socket?.destroyed) return;
+  if (!listening) return controlResponse(res, rejected('Board is not ready.'), 503);
+  if (req.bodyBytes > limit) return tooLarge();
+  if (!isRecord(body) || !Object.hasOwn(body, 'troutlineStoreId'))
+    return controlResponse(res, rejected('Host open requires cwd and troutlineStoreId.'), 400);
+  if (body.troutlineStoreId !== storeId)
+    return controlResponse(res, rejected('The board is using a different troutline store.'), 409);
+  const error = rpcCwdError(body.cwd);
+  if (error) return controlResponse(res, rejected(error), 400);
+
+  // Allocate and commit without yielding. Everything after this save is best effort.
+  const channel = allocateRpcChannel(body.cwd);
+  saveRpcChannel(channel, undefined, body.cwd);
+  try {
+    broadcast('channels', getChannelList());
+    appendNotice('lobby', '', `#${channel}`, ' opened by troutline');
+  } catch {
+    // A failed notice must not hide the committed channel or prevent its worker starting.
+  }
+  let workerStartRequested = false;
+  try {
+    workerStartRequested = !!ensureRpcWorker(channel);
+  } catch {
+    try {
+      setChannelStatus(channel, 'startup failed', false);
+      appendNotice(channel, '', channel, ` failed to start. Retry with /open ${channel}.`);
+    } catch {
+      // Still return the name if the follow-up could not be recorded.
+    }
+  }
+  controlResponse(res, { channel, workerStartRequested }, 201);
+}
+
 async function routeRequest(req, res, url, base, local) {
   if (req.method === 'GET' && url.pathname === '/api/health') {
     return controlResponse(
@@ -5219,6 +5286,9 @@ async function routeRequest(req, res, url, base, local) {
     );
   }
   if (!listening) return controlResponse(res, { ok: false, error: 'Board is not ready.' }, 503);
+
+  if (req.method === 'POST' && url.pathname === '/api/host/open')
+    return openHostChannel(req, res, local);
 
   if (req.method === 'POST' && url.pathname === '/api/host/stop') {
     if (!local || req.headers['x-troutline-host-stop'] !== hostStop)

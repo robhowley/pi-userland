@@ -3088,6 +3088,7 @@ test.each([
   { args: ['-h'], code: 0 },
   { args: ['--unknown'], code: 2 },
   { args: ['--help', 'project'], code: 2 },
+  { args: ['open', 'project'], code: 2 },
 ])('troutline $args prints usage without starting the board', async ({ args, code }) => {
   harness = await setup(cliScript);
   const { child, closed, stderr } = harness.launch(process.execPath, [cliScript, ...args], {
@@ -3124,6 +3125,307 @@ test.each([false, true])(
     expect(await watchOwner()).toBe(false);
   },
 );
+
+function openFrom(cwd: string, env: NodeJS.ProcessEnv = {}) {
+  const cli = harness.launch(process.execPath, [cliScript, 'open'], env, cwd);
+  let stdout = '';
+  cli.child.stdout!.setEncoding('utf8').on('data', (chunk) => {
+    stdout += chunk;
+  });
+  return { ...cli, stdout: () => stdout };
+}
+
+async function openFixture(mode = 'ready') {
+  const gate = path.join(harness.root, 'open-gate');
+  await fs.writeFile(gate, mode);
+  return {
+    PI_TROUTLINE_HOST_CLI: fixture,
+    TEST_RPC_GATE: gate,
+    TEST_RPC_STARTS: path.join(harness.root, 'open-starts'),
+    TEST_RPC_WIRE: path.join(harness.root, 'open-wire'),
+  };
+}
+
+function waitForOnline(channel: string) {
+  return waitFor(async () => (await state(channel))?.online, `#${channel} worker ready`);
+}
+
+function stopThroughHost(health: Awaited<ReturnType<typeof watchHealth>>) {
+  return harness.fetchBoard(`${harness.url}/api/host/stop`, {
+    method: 'POST',
+    headers: { 'X-Troutline-Host-Stop': health.troutlineHostStop },
+    signal: AbortSignal.timeout(8000),
+  });
+}
+
+test('troutline open binds fresh cold and warm channels to literal caller directories', async () => {
+  harness = await setup();
+  const launch = await openFixture();
+  const cold = path.join(harness.root, 'Road "trip"');
+  const warm = path.join(harness.root, "Road 'trip'");
+  await fs.mkdir(cold);
+  await fs.mkdir(warm);
+  await harness.releasePort();
+
+  const first = openFrom(cold, { ...launch, PI_TROUTLINE_HOT_RELOAD: '1' });
+  expect(await first.closed, first.stderr()).toBe(0);
+  expect(first.stdout()).toContain(`Created #road-trip at ${harness.url}`);
+  await waitForOnline('road-trip');
+  expect(await watchOwner()).toBe(false);
+  const health = await watchHealth();
+  const channels = path.join(watchDir(), 'channels');
+  await fs.writeFile(path.join(channels, 'road-trip-2.jsonl'), 'past transcript\n');
+  await fs.writeFile(path.join(channels, 'road-trip-3.pi.jsonl'), 'past Pi context\n');
+  await fs.mkdir(path.join(channels, 'road-trip-4.sessions'));
+  await fs.writeFile(path.join(channels, 'road-trip-4.sessions', 'active.json'), 'past selection');
+
+  const second = openFrom(warm, { PI_TROUTLINE_PI: path.join(harness.root, 'not-the-warm-pi') });
+  expect(await second.closed, second.stderr()).toBe(0);
+  expect(second.stdout()).toContain(`Created #road-trip-5 at ${harness.url}`);
+  await waitForOnline('road-trip-5');
+  expect(await watchHealth()).toEqual(health);
+  expect(await workerStarts(launch.TEST_RPC_STARTS)).toMatchObject([
+    { cwd: cold, session: path.join(channels, 'road-trip.pi.jsonl') },
+    { cwd: warm, session: path.join(channels, 'road-trip-5.pi.jsonl') },
+  ]);
+
+  expect((await stopThroughHost(health)).ok).toBe(true);
+  await harness.startBoard(launch);
+  await reopenWorker('road-trip-5');
+  await waitForOnline('road-trip-5');
+  await send('road-trip-5', '/kill');
+  await reopenWorker('road-trip-5');
+  await waitForOnline('road-trip-5');
+  expect((await workerStarts(launch.TEST_RPC_STARTS)).map(({ cwd }) => cwd)).toEqual([
+    cold,
+    warm,
+    warm,
+    warm,
+  ]);
+  expect(await fs.readFile(launch.TEST_RPC_WIRE, 'utf8')).not.toContain('"type":"prompt"');
+});
+
+test('overlapping cold troutline open calls survive the losing candidate exiting before bind', async () => {
+  harness = await setup();
+  const launch = await openFixture();
+  const bindGate = path.join(harness.root, 'bind-gate');
+  const losingPid = path.join(harness.root, 'losing-board.pid');
+  const longName = 'p'.repeat(80);
+  const cwd = path.join(harness.root, longName);
+  await fs.mkdir(cwd);
+  await harness.releasePort();
+
+  const first = openFrom(cwd, { ...launch, TEST_LAN_IP: lan, TEST_BIND_GATE: bindGate });
+  try {
+    await waitFor(() => fs.stat(`${bindGate}.bound`).catch(() => undefined), 'first bind held');
+    await expect(watchHealth()).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+    const second = openFrom(cwd, { ...launch, TEST_BOARD_PID: losingPid });
+    const pid = await waitFor(
+      async () => Number(await fs.readFile(losingPid, 'utf8').catch(() => '')),
+      'second launch attempted',
+    );
+    await waitFor(() => !alive(pid), 'second candidate exited before releasing the winning bind');
+    expect(second.child.exitCode).toBeNull();
+    await fs.writeFile(bindGate, 'go');
+    expect(await first.closed, first.stderr()).toBe(0);
+    expect(await second.closed, second.stderr()).toBe(0);
+    const names = ['p'.repeat(64), `${'p'.repeat(62)}-2`];
+    expect(first.stdout() + second.stdout()).toContain(`Created #${names[0]} at ${harness.url}`);
+    expect(first.stdout() + second.stdout()).toContain(`Created #${names[1]} at ${harness.url}`);
+    await Promise.all(names.map(waitForOnline));
+    expect((await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).trim().split('\n')).toEqual([
+      `${lan}:${harness.port}`,
+      `127.0.0.1:${harness.port}`,
+    ]);
+  } finally {
+    await fs.writeFile(bindGate, 'go');
+  }
+}, 10000);
+
+test('troutline open refuses a board on the selected port with a different store', async () => {
+  harness = await setup();
+  await harness.startBoard({ PI_TROUTLINE_DIR: path.join(harness.root, 'other-store') });
+  await fs.mkdir(watchDir());
+  const health = await watchHealth();
+  const cli = openFrom(harness.cwd);
+  expect(await cli.closed).toBe(1);
+  expect(cli.stderr()).toContain('different troutline store');
+  expect(await watchHealth()).toEqual(health);
+  expect(await fs.readdir(watchDir())).toEqual([]);
+  expect(await harness.request('/api/channels')).toMatchObject([{ name: 'lobby' }]);
+});
+
+test('troutline open only sends one POST, and distinguishes an old board from an uncertain receipt', async () => {
+  harness = await setup();
+  await harness.releasePort();
+  await fs.mkdir(watchDir());
+  const storeId = boardStoreId(watchDir());
+  let mode = 'foreign';
+  const gets: string[] = [];
+  const posts: unknown[] = [];
+  const listener = http.createServer(async (req, res) => {
+    res.setHeader(identityHeader, harness.env.TEST_BOARD_TOKEN);
+    if (req.method === 'GET') {
+      gets.push(req.url ?? '');
+      if (mode === 'redirect') {
+        res.writeHead(302, { Location: `${harness.url}/never-follow` }).end();
+        return;
+      }
+      res.end(
+        JSON.stringify({ ok: true, troutlineStoreId: mode === 'foreign' ? undefined : storeId }),
+      );
+      return;
+    }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    posts.push({ route: req.url, body: JSON.parse(body) });
+    if (mode === 'old') res.writeHead(404).end('Not found');
+    else res.destroy();
+  });
+  listener.listen(harness.port, '127.0.0.1');
+  await once(listener, 'listening');
+  try {
+    for (const [scenario, message, count] of [
+      ['foreign', 'listener did not identify its troutline board', 0],
+      ['redirect', 'HTTP 302', 0],
+      ['old', 'Upgrade and stop the existing board manually', 1],
+      ['lost', 'Check the board', 2],
+    ] as const) {
+      mode = scenario;
+      const cli = openFrom(harness.cwd);
+      expect(await cli.closed).toBe(1);
+      expect(cli.stderr()).toContain(message);
+      expect(posts).toEqual(
+        Array(count).fill({
+          route: '/api/host/open',
+          body: { cwd: harness.cwd, troutlineStoreId: storeId },
+        }),
+      );
+      expect(gets.every((route) => route === '/api/health')).toBe(true);
+      expect(await fs.readdir(watchDir())).toEqual([]);
+    }
+  } finally {
+    await new Promise<void>((resolve) => listener.close(() => resolve()));
+  }
+});
+
+test('troutline open reuses a watched board and never replaces its offline owner', async () => {
+  harness = await setup();
+  const launch = await openFixture();
+  const source = await watchSourceCopy();
+  const watch = await source.start(launch);
+  try {
+    const health = await watchHealth();
+    const warm = openFrom(harness.cwd);
+    expect(await warm.closed, warm.stderr()).toBe(0);
+    await waitForOnline('project');
+    expect(await watchHealth()).toEqual(health);
+    const original = await fs.readFile(path.join(source.dir, 'board.mjs'), 'utf8');
+    await source.replace(
+      'board.mjs',
+      original.replace(
+        'async function startBoard(expectedStoreId) {',
+        'async function startBoard(expectedStoreId) {\n  throw new Error("fixture offline watcher");',
+      ),
+    );
+    await waitFor(() => watch.stderr().includes('board did not start'), 'watcher offline');
+    expect(await watchOwner()).toBe(true);
+    const pid = await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8');
+    const offline = openFrom(harness.cwd, launch);
+    expect(await offline.closed).toBe(1);
+    expect(offline.stderr()).toContain('The hot reload owner is running, but the board is offline');
+    expect(await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8')).toBe(pid);
+    expect(await watchOwner()).toBe(true);
+    await expect(watchHealth()).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+  } finally {
+    await watchOwner(true).catch(() => false);
+  }
+}, 12000);
+
+test('host open rejects unsafe requests before allocating a channel', async () => {
+  harness = await setup();
+  const lanPortFile = path.join(harness.root, 'lan-port');
+  await harness.startBoard({ TEST_LAN_IP: lan, TEST_BOARD_LAN_PORT: lanPortFile });
+  const { troutlineStoreId } = await watchHealth();
+  const valid = { cwd: harness.cwd, troutlineStoreId };
+  const lanOrigin = `http://127.0.0.1:${await fs.readFile(lanPortFile, 'utf8')}`;
+  const lanFetch = guardBoardFetch(lanOrigin, harness.env.TEST_BOARD_TOKEN);
+  for (const [status, body, headers, onLan] of [
+    [403, valid, { Origin: harness.url }, false],
+    [403, valid, { Host: `127.0.0.1:${harness.port}` }, true],
+    [415, valid, { 'Content-Type': 'text/plain' }, false],
+    [409, { ...valid, troutlineStoreId: 'wrong' }, {}, false],
+    [400, { ...valid, cwd: 'relative' }, {}, false],
+    [400, { ...valid, cwd: path.join(harness.root, 'missing') }, {}, false],
+    [413, { ...valid, cwd: 'x'.repeat(32768) }, { 'Transfer-Encoding': 'chunked' }, false],
+  ] as const) {
+    const fetchBoard = onLan ? lanFetch : harness.fetchBoard;
+    const res = await fetchBoard(`${onLan ? lanOrigin : harness.url}/api/host/open`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(1000),
+    });
+    expect(res.status).toBe(status);
+    expect(await res.json()).toMatchObject({ ok: false });
+  }
+  expect(await harness.request('/api/channels')).toMatchObject([{ name: 'lobby' }]);
+  await expect(fs.stat(path.join(watchDir(), 'meta.json'))).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+});
+
+test('troutline open confirms a commit despite notice and worker startup failures', async () => {
+  harness = await setup();
+  const launch = await openFixture('reject');
+  const preload = path.join(harness.root, 'throw-spawn.cjs');
+  const cwd = path.join(harness.root, 'Constructor');
+  await fs.mkdir(cwd);
+  await fs.writeFile(
+    preload,
+    `const cp = require('node:child_process');
+const spawn = cp.spawn;
+cp.spawn = (command, args, options) => {
+  if (args.includes('rpc') && options.cwd === ${JSON.stringify(cwd)}) throw new Error('fixture spawn failure');
+  return spawn(command, args, options);
+};
+require('node:module').syncBuiltinESMExports();
+`,
+  );
+  await harness.startBoard({
+    ...launch,
+    NODE_OPTIONS: `${harness.env.NODE_OPTIONS} --require ${JSON.stringify(preload)}`,
+  });
+  await fs.mkdir(path.join(watchDir(), 'channels', 'lobby.jsonl'));
+
+  const immediate = openFrom(cwd);
+  expect(await immediate.closed).toBe(1);
+  expect(immediate.stderr()).toContain(`Created #constructor-2 at ${harness.url}`);
+  expect(immediate.stderr()).toContain('retry with /open constructor-2');
+  expect(await state('constructor-2')).toMatchObject({ status: 'startup failed' });
+
+  const asyncFailure = openFrom(harness.cwd);
+  expect(await asyncFailure.closed, asyncFailure.stderr()).toBe(0);
+  expect(asyncFailure.stdout()).toContain('Pi worker start requested');
+  await waitFor(
+    async () => (await state('project'))?.status === 'startup failed',
+    'worker fails later',
+  );
+  expect(await startupFailures('project')).toHaveLength(1);
+  await fs.writeFile(launch.TEST_RPC_GATE, 'ready');
+  await reopenWorker('project');
+  await waitForOnline('project');
+  expect((await workerStarts(launch.TEST_RPC_STARTS)).map((start) => start.cwd)).toEqual([
+    harness.cwd,
+    harness.cwd,
+  ]);
+  expect(JSON.parse(await fs.readFile(path.join(watchDir(), 'meta.json'), 'utf8')).rpcCwds).toEqual(
+    {
+      'constructor-2': cwd,
+      project: harness.cwd,
+    },
+  );
+});
 
 test.each([
   ['missing', undefined, false, undefined],

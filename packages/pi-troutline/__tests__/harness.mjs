@@ -79,9 +79,9 @@ export async function setup(script = boardScript) {
     return res.json();
   }
 
-  function launch(command, args, changes = {}) {
+  function launch(command, args, changes = {}, workingDir = cwd) {
     const child = spawn(command, args, {
-      cwd,
+      cwd: workingDir,
       env: { ...env, ...changes },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
