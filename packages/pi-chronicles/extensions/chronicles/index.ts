@@ -13,6 +13,7 @@ import {
 } from './memory/config.js';
 import { searchParameters, writeParameters } from './memory/parameters.js';
 import { readKnowledge } from './memory/read.js';
+import { renderReadCall, renderReadResult } from './read-render.js';
 import type { MemorySearch } from './memory/search.js';
 import { RemoteMemorySearch } from './memory/remote.js';
 import { orderedBranches, readHistoricalContext } from './memory/history-navigation.js';
@@ -683,6 +684,8 @@ export default function chronicles(pi: ExtensionAPI): void {
     promptSnippet:
       'Read original curated documents or surrounding historical conversation records with before/after and branch references.',
     parameters: ReadParameters,
+    renderCall: renderReadCall,
+    renderResult: renderReadResult,
     async execute(_id, args: ReadInput, signal, _update, ctx) {
       if (args.page !== undefined) {
         signal?.throwIfAborted();

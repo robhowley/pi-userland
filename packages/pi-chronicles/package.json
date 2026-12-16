@@ -77,7 +77,8 @@
     "yaml": "^2.8.1"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": ">=1.6.1"
+    "@earendil-works/pi-coding-agent": ">=1.6.1",
+    "@earendil-works/pi-tui": "*"
   },
   "devDependencies": {
     "@types/node": "^22.15.17"
