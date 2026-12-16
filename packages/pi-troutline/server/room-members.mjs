@@ -29,9 +29,9 @@ export function cwdIdentity(dir) {
 }
 
 export function checkRoomDirectory(shared) {
-  const pin = cwdIdentity(shared.cwd);
-  if (pin.cwd !== shared.cwd || pin.cwdId !== shared.cwdId)
-    throw new Error('The shared working directory changed');
+  const directory = cwdIdentity(shared.cwd);
+  if (directory.cwd !== shared.cwd) throw new Error('The shared working directory changed');
+  return directory;
 }
 
 export function validateMeta(meta) {

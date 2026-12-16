@@ -354,12 +354,20 @@ function openStore(expectedStoreId) {
     if (channel.type === 'rpc' || channel.type === 'attached') {
       const status = channel.type === 'rpc' ? 'offline' : 'detached';
       if (channel.shared) {
+        let directory;
+        try {
+          directory = checkRoomDirectory(channel.shared);
+        } catch {
+          // Defer checks that need the shared working directory until a member is opened.
+        }
         for (const member of channel.shared.members) {
           const slot = addSlot(channel.name, member);
           const selection = selectionFor(slot.name);
-          if (selection.cwd && fs.realpathSync(selection.cwd) !== channel.shared.cwd)
-            throw new Error('Invalid shared selection cwd');
-          if (selection.file) checkSessionHeader(selection.file, channel.shared.cwd);
+          if (directory) {
+            if (selection.cwd && fs.realpathSync(selection.cwd) !== directory.cwd)
+              throw new Error('Invalid shared selection cwd');
+            if (selection.file) checkSessionHeader(selection.file, directory.cwd);
+          }
           generations.set(slot.name, selection.generation);
         }
       } else if (channel.type === 'rpc') {
@@ -405,13 +413,13 @@ function rotateToken(key) {
 }
 const generations = new Map();
 const rpcWorkers = new Map();
-const rpcChildren = new Set();
+const rpcChildren = new Map(); // Retain launch directories until the child closes.
 const attachments = new Map();
 const sseClients = new Set();
 const ownedChildren = new Map();
 
-function ownChild(child, channel) {
-  if (channel) rpcChildren.add(channel);
+function ownChild(child, channel, launchDirectory) {
+  if (channel) rpcChildren.set(channel, launchDirectory);
   const owner = {};
   owner.closed = new Promise((resolve) => {
     child.once('close', () => {
@@ -738,9 +746,28 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     return null;
   }
 
+  let launchDirectory;
+  if (shared) {
+    let directoryError;
+    try {
+      launchDirectory = checkRoomDirectory(shared);
+    } catch {
+      directoryError = 'Restore the directory at the saved path.';
+    }
+    if (launchDirectory) directoryError = roomDirectoryConflict(room, shared, launchDirectory);
+    if (directoryError) {
+      setChannelStatus(ch, 'startup failed', false);
+      appendNotice(
+        ch,
+        '',
+        nick,
+        ` failed to start: cannot use saved working directory ${shared.cwd}. No worker was started. ${directoryError} Retry with ${reopen}.`,
+      );
+      return null;
+    }
+  }
   let selection;
   try {
-    if (shared) checkRoomDirectory(shared);
     selection = selectionFor(ch, true);
     if (selection.generation !== (generations.get(ch) ?? null))
       throw new Error('Selection changed');
@@ -758,7 +785,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     return null;
   }
   const boundCwd = shared?.cwd ?? selection.cwd ?? boundRpcCwd(ch);
-  if (boundCwd && !canUseDirectory(boundCwd)) {
+  if (!shared && boundCwd && !canUseDirectory(boundCwd)) {
     setChannelStatus(ch, 'startup failed', false);
     appendNotice(
       ch,
@@ -789,7 +816,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
   const elapsed = () => Math.round(performance.now() - started);
   const stages = {};
   const launchIdentity = workerLaunchIdentity(executable, cwd, hostEntry);
-  const launchDirectory = canUseDirectory(cwd) ? cwdIdentity(cwd) : undefined;
+  launchDirectory ??= canUseDirectory(cwd) ? cwdIdentity(cwd) : undefined;
   const launchStartedAt = performance.now();
   const proc = ownChild(
     spawn(executable, rpcArgs, {
@@ -798,6 +825,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
       ...(reload && { env: { ...process.env, PI_TROUTLINE_RELOAD_TOKEN: reload.token } }),
     }),
     ch,
+    launchDirectory,
   );
   const lifetime = new AbortController();
   const worker = {
@@ -1074,7 +1102,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         if (slot) {
           try {
             if (!snapshot) throw new Error();
-            checkRoomDirectory(shared);
+            if (checkRoomDirectory(shared).cwdId !== launchDirectory?.cwdId) throw new Error();
             if (fs.statSync(sessionFile, { throwIfNoEntry: false })?.size)
               checkSessionHeader(sessionFile, cwd, event.data.sessionId);
           } catch {
@@ -2280,7 +2308,7 @@ function fencedSlot(channel, body, nick) {
   if (slot && slot.targetToken === body.targetToken) return slot;
 }
 function availableSlots(enrolling) {
-  const cohort = [...rpcChildren].filter((key) => slots.has(key));
+  const cohort = [...rpcChildren.keys()].filter((key) => slots.has(key));
   return (
     cohort.length + (enrolling ? 2 : 1) <= 8 &&
     Number(!!enrolling && !enrolling.probed) +
@@ -2290,6 +2318,18 @@ function availableSlots(enrolling) {
       }).length <
       2
   );
+}
+function roomDirectoryConflict(room, shared, directory) {
+  for (const member of shared.members) {
+    const key = memberKey(room, member);
+    if (!rpcChildren.has(key)) continue;
+    const launch = rpcChildren.get(key);
+    if (launch?.cwd === directory.cwd && launch.cwdId === directory.cwdId) continue;
+    const retry = workerClosing(key)
+      ? `Wait for ${member.nick} to finish closing.`
+      : `Stop ${member.nick} with /kill --nick ${member.nick} and wait for it to close.`;
+    return `The working directory changed after ${member.nick} started. ${retry}`;
+  }
 }
 function saveRoster(channel, changes) {
   const shared = { ...channel.shared, ...changes, revision: (channel.shared?.revision ?? 0) + 1 };
@@ -2314,7 +2354,9 @@ async function invite(channel, body, raw) {
     if (!fencedRoom(channel, body, true) || channel.shared.closed) return stale();
     if (channel.shared.members.some((m) => m.nick === nick)) return rejected('Already a member.');
     if (channel.shared.members.length === 4 || !availableSlots()) return rejected('capacity');
-    checkRoomDirectory(channel.shared);
+    const directory = checkRoomDirectory(channel.shared);
+    const conflict = roomDirectoryConflict(room, channel.shared, directory);
+    if (conflict) return rejected(conflict);
     saveRoster(channel, { members: [...channel.shared.members, member] });
   } else {
     const worker = rpcWorkers.get(room);
@@ -2372,7 +2414,7 @@ async function invite(channel, body, raw) {
         roomId: randomUUID(),
         defaultMemberId: primary.id,
         closed: false,
-        ...pin,
+        ...pin, // Keep recording cwdId for older boards that require it.
         members: [primary, member],
       });
       addSlot(room, primary).status = 'idle';
@@ -3052,7 +3094,10 @@ async function workerSessionCommand(ch, worker, { action, choice }, signal) {
         after.sessionFile === worker.sessionFile
       )
         throw new Error();
-      if (slots.has(ch)) checkRoomDirectory(meta.channels[slots.get(ch).room].shared);
+      if (slots.has(ch)) {
+        const directory = checkRoomDirectory(meta.channels[slots.get(ch).room].shared);
+        if (directory.cwdId !== worker.launchDirectory?.cwdId) throw new Error();
+      }
       const active = selectionFor(ch);
       if (active.file !== selection.file || active.generation !== selection.generation)
         throw new Error();

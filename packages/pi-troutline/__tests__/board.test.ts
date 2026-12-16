@@ -3003,7 +3003,7 @@ test('shared dialog forms use the panel member while untagged chat keeps its def
   ]);
 });
 
-test('shared enrollment checks the headed primary, failed guests retry manually, and restart resumes one pinned selection', async () => {
+test('shared enrollment checks the headed primary and restart resumes only the requested guest in a replacement directory', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0');
   const cwd = path.join(harness.root, 'bound');
@@ -3047,6 +3047,7 @@ test('shared enrollment checks the headed primary, failed guests retry manually,
     return member.online && member.sessionSettings;
   }, 'guest retry ready');
   room = await sharedRoom('patch');
+  await worker.configureCommands({ freshHeader: {} });
   const switched = (await roomSend(room, '/new review', 'review')) as {
     ok: boolean;
     generation: string;
@@ -3055,6 +3056,7 @@ test('shared enrollment checks the headed primary, failed guests retry manually,
   worker.board.child.kill('SIGTERM');
   await worker.board.closed;
   await worker.reap();
+  await fs.rename(cwd, cwd + '.saved');
   await harness.startBoard(worker.options);
   room = await sharedRoom('patch');
   expect(room.members[1]).toMatchObject({
@@ -3063,12 +3065,25 @@ test('shared enrollment checks the headed primary, failed guests retry manually,
     status: 'offline',
   });
   const starts = await worker.workerStarts();
-  await fs.rename(cwd, cwd + '.saved');
+  const probes = await worker.probeStarts();
+  for (const redirected of [false, true]) {
+    if (redirected) await fs.symlink(cwd + '.saved', cwd);
+    expect(await roomSend(room, '/open --nick review', 'review')).toMatchObject({ ok: false });
+    expect((await sharedRoom('patch')).members[1]!.status).toBe('startup failed');
+    const log = (await messages('patch')) as { text: string }[];
+    expect(log.at(-1)).toMatchObject({
+      text: expect.stringContaining(
+        `cannot use saved working directory ${cwd}. No worker was started.`,
+      ),
+    });
+    expect(await worker.workerStarts()).toEqual(starts);
+    expect(await worker.probeStarts()).toEqual(probes);
+  }
+  await fs.unlink(cwd);
   await fs.mkdir(cwd);
-  expect(await roomSend(room, '/open --nick review', 'review')).toMatchObject({ ok: false });
-  expect(await worker.workerStarts()).toEqual(starts);
-  await fs.rmdir(cwd);
-  await fs.rename(cwd + '.saved', cwd);
+  expect((await fs.stat(cwd, { bigint: true })).ino).not.toBe(
+    (await fs.stat(cwd + '.saved', { bigint: true })).ino,
+  );
   room = await sharedRoom('patch');
   expect(await roomSend(room, '/open --nick review', 'review')).toEqual({ ok: true });
   await waitFor(async () => (await sharedRoom('patch')).members[1]!.online, 'only guest reopened');
@@ -3081,8 +3096,115 @@ test('shared enrollment checks the headed primary, failed guests retry manually,
   );
   expect(active.generation).toBe(switched.generation);
   expect(active.basename).toBe(path.basename(reopened.session));
+  room = await sharedRoom('patch');
+  expect(room.members[0]!.online).toBe(false);
+  expect(room.members[1]!.generation).toBe(switched.generation);
+  expect((await worker.commands()).some((c) => c.type === 'prompt')).toBe(false);
+
+  // A live worker must still use the same directory it launched in for session actions.
+  const newSessions = async () => (await worker.commands()).filter((c) => c.type === 'new_session');
+  const before = await newSessions();
+  await fs.rename(cwd, cwd + '.reopened');
+  await fs.mkdir(cwd);
+  expect(await roomSend(room, '/new review', 'review')).toEqual({
+    ok: false,
+    error: 'Cannot verify the saved conversation or its working directory. Nothing was switched.',
+  });
+  expect(await newSessions()).toEqual(before);
+  expect((await sharedRoom('patch')).members[1]!.generation).toBe(switched.generation);
+});
+
+test('shared restart ignores a stale saved device number without rewriting metadata', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const original = await enroll(worker, 'patch');
+  worker.board.child.kill('SIGTERM');
+  await worker.board.closed;
+  await worker.reap();
+
+  const metaFile = path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json');
+  const meta = JSON.parse(await fs.readFile(metaFile, 'utf8'));
+  const shared = meta.channels.patch.shared;
+  const { dev, ino } = await fs.stat(harness.cwd, { bigint: true });
+  expect(shared.cwd).toBe(harness.cwd);
+  expect(shared.cwdId).toBe(`${dev}:${ino}`);
+  shared.cwdId = `${dev + 1n}:${ino}`;
+  const metadata = JSON.stringify(meta, null, 2) + '\n';
+  await fs.writeFile(metaFile, metadata);
+
+  const starts = await worker.workerStarts();
+  await harness.startBoard(worker.options);
+  const room = await sharedRoom('patch');
+  expect(room.members[1]).toMatchObject({ id: original.members[1]!.id, status: 'offline' });
+  expect(await worker.workerStarts()).toEqual(starts);
+  expect(await roomSend(room, '/open --nick review', 'review')).toEqual({ ok: true });
+  await waitFor(async () => (await sharedRoom('patch')).members[1]!.online, 'guest reopened');
+  const reopened = await worker.workerStarts();
+  expect(reopened).toHaveLength(starts.length + 1);
+  expect(reopened.at(-1)).toMatchObject({ cwd: harness.cwd, session: starts[1].session });
   expect((await sharedRoom('patch')).members[0]!.online).toBe(false);
   expect((await worker.commands()).some((c) => c.type === 'prompt')).toBe(false);
+  expect(await fs.readFile(metaFile, 'utf8')).toBe(metadata);
+});
+
+test('shared invites and reopens reject a replacement directory until the old primary closes', async () => {
+  harness = await setup();
+  const closeGate = path.join(harness.root, 'close-gate');
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_RPC_HOLD_STDOUT: closeGate }),
+  );
+  try {
+    let room = await enroll(worker, 'patch');
+    expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+    await waitFor(
+      async () => (await sharedRoom('patch')).members[1]!.status === 'offline',
+      'guest closed',
+    );
+    const starts = await worker.workerStarts();
+    const probes = await worker.probeStarts();
+    const metaFile = path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json');
+    const metadata = await fs.readFile(metaFile, 'utf8');
+    await fs.rename(harness.cwd, harness.cwd + '.old');
+    await fs.mkdir(harness.cwd);
+
+    const expectBlocked = async (hint: string) => {
+      const room = await sharedRoom('patch');
+      expect(await roomSend(room, '/invite audit')).toMatchObject({
+        ok: false,
+        error: expect.stringContaining(hint),
+      });
+      expect((await sharedRoom('patch')).members.map((m) => m.nick)).toEqual(['patch', 'review']);
+      expect(await roomSend(room, '/open --nick review', 'review')).toMatchObject({ ok: false });
+      const log = (await messages('patch')) as { text: string }[];
+      expect(log.at(-1)?.text).toContain(hint);
+      expect(await worker.workerStarts()).toEqual(starts);
+      expect(await worker.probeStarts()).toEqual(probes);
+      expect(await fs.readFile(metaFile, 'utf8')).toBe(metadata);
+    };
+    await expectBlocked('Stop patch with /kill --nick patch');
+
+    room = await sharedRoom('patch');
+    expect(room.members[0]!.online).toBe(true);
+    expect(await roomSend(room, '/kill --nick patch', 'patch')).toEqual({ ok: true });
+    await waitFor(() => !alive(starts[0].pid), 'primary exited with inherited stdout still open');
+    expect((await sharedRoom('patch')).members[0]!.status).toBe('closing');
+    await expectBlocked('Wait for patch to finish closing.');
+
+    await fs.writeFile(closeGate, '');
+    await waitFor(
+      async () => (await sharedRoom('patch')).members[0]!.status === 'offline',
+      'primary closed',
+    );
+    room = await sharedRoom('patch');
+    expect(await roomSend(room, '/open --nick review', 'review')).toEqual({ ok: true });
+    await waitFor(async () => (await sharedRoom('patch')).members[1]!.online, 'guest reopened');
+    const reopened = await worker.workerStarts();
+    expect(reopened).toHaveLength(starts.length + 1);
+    expect(reopened.at(-1)).toMatchObject({ cwd: harness.cwd, session: starts[1].session });
+    expect(await fs.readFile(metaFile, 'utf8')).toBe(metadata);
+  } finally {
+    await fs.writeFile(closeGate, '');
+  }
 });
 
 test.each(['notice append', 'worker start'])(
