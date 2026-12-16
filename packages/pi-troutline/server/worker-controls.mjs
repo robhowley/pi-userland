@@ -1,4 +1,4 @@
-/* global setTimeout, clearTimeout */
+/* global setTimeout, clearTimeout, AbortController */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { accessSync, constants, statSync } from 'node:fs';
@@ -233,11 +233,19 @@ export function workerState(data) {
 
 export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChild) {
   return new Promise((resolve) => {
-    ownChild(
+    if (signal.aborted) return resolve('failed');
+    const cancellation = new AbortController();
+    const probe = ownChild(
       execFile(
         executable,
         [...entryArgs, '--version'],
-        { cwd, signal, timeout: 2_500, killSignal: 'SIGKILL', maxBuffer: 4096 },
+        {
+          cwd,
+          signal: cancellation.signal,
+          timeout: 2_500,
+          killSignal: 'SIGKILL',
+          maxBuffer: 4096,
+        },
         (err, stdout) => {
           // This version floor also covers prompt replies with a disposition.
           if (!err) {
@@ -252,6 +260,12 @@ export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChi
         },
       ),
     );
+    // Aborting a failed spawn before its error event can signal the entire process group.
+    if (probe.pid !== undefined) {
+      const abort = () => cancellation.abort();
+      signal.addEventListener('abort', abort, { once: true });
+      probe.once('close', () => signal.removeEventListener('abort', abort));
+    }
   });
 }
 
