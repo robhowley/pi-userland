@@ -4040,8 +4040,14 @@ function renderHtml() {
       background: transparent;
       cursor: pointer;
     }
-    .bitchx-windows button[aria-current="true"] { color: #061529; background: var(--ansi-cyan); }
+    .bitchx-windows button[aria-current="true"] {
+      color: #061529;
+      background: linear-gradient(var(--ansi-cyan), var(--ansi-cyan)) center / 100% 1lh no-repeat;
+    }
     .bitchx-windows button:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    @media (forced-colors: active) {
+      .bitchx-windows button[aria-current="true"] { text-decoration: underline; }
+    }
     @media ${narrowChat} {
       .bitchx-windows { flex-basis: 100%; }
       [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) {
