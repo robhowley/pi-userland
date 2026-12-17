@@ -4296,7 +4296,6 @@ function renderHtml() {
       <button class="pill" type="button" data-control="status" onclick="runControl('status')">Refresh status</button>
       <button class="pill" type="button" id="clearQueue" data-control="clearQueue" onclick="runControl('clearQueue')">Clear queues</button>
       <button class="pill" type="button" data-control="compact" onclick="compactSession()">Compact</button>
-      <span class="control-result">Compaction uses the current model.</span>
     </div>
     <form class="session-group" onsubmit="submitControl(event, 'rename')">
       <label class="group-label" for="sessionName">[name]</label>

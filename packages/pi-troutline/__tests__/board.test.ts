@@ -9619,7 +9619,7 @@ test('typed /help posts a stored reference to the selected channel on the first 
     ],
     ['/model <provider/model-id>', expect.stringContaining('idle with no queued work')],
     ['/thinking <level>', expect.stringContaining('thinking level')],
-    ['/compact', expect.stringContaining('idle with no queued work')],
+    ['/compact', 'Compact with the current model. Requires idle with no queued work.'],
     ['/name <name>', expect.stringContaining('without changing its channel')],
     ['Alt/Option+Shift+1–9', expect.stringMatching(/top row.*display order.*lobby and offline/)],
     ['Channel buttons', expect.stringContaining('beyond the first nine')],
@@ -11625,7 +11625,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
 
   const confirm = vi.fn(() => false);
   run('compactSession()', { confirm });
-  expect(confirm).toHaveBeenCalledOnce();
+  expect(confirm).toHaveBeenCalledExactlyOnceWith('Compact this session using its current model?');
   expect(requests).toEqual([]);
 
   type('/comp');
@@ -12996,6 +12996,13 @@ test.each(['command', 'panel'] as const)(
         'compaction starts',
       );
       expect(node('controlNotice').hidden).toBe(true);
+      if (entry === 'panel') {
+        const panel = browser.html.match(
+          /<section[^>]*id="sessionPanel"[^>]*>[\s\S]*?<\/section>/,
+        )![0];
+        expect(panel).toContain('onclick="compactSession()">Compact</button>');
+        expect(panel).not.toContain('Compaction uses the current model.');
+      }
       const name = 'Keep this rename';
       if (entry === 'command') node('sessionName').value = name;
       else type('/name ' + name);
