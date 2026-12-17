@@ -49,13 +49,13 @@ To roll back, quiesce the new board, retain its complete store offline, and rest
 
 ### Rename existing Troutline settings
 
-In Pi's `settings.json` and any project `.pi/settings.json` where you configured Troutline, rename the top-level `troutline` key to `pi-troutline`. Keep `enableLocalHostname`, `hotReload`, and `cwdSuggestions` unchanged. Neither `troutline` nor `mirc` is read.
+In Pi's `settings.json` and any project `.pi/settings.json` where you configured Troutline, rename the top-level `troutline` key to `pi-troutline`. Keep `hotReload` and `cwdSuggestions` unchanged. Remove `enableLocalHostname`; it is no longer read. Neither `troutline` nor `mirc` is read.
 
 ### Switch from pi-mirc
 
 1. Stop the old board with `/mirc stop` while the old extension is still loaded, or use Ctrl+C in its launch terminal. Wait for its workers to exit. `/troutline stop` cannot stop an old board.
 2. Remove the old `pi-mirc` package source from Pi and install `./packages/pi-troutline` in its place. Use `pi list` and `pi remove <source>` for an installed package, with `--local` for project settings. Update any direct extension paths to `packages/pi-troutline/extensions/troutline`.
-3. Rename the `mirc` settings key to `pi-troutline` (keep `enableLocalHostname`) and change launch overrides from `PI_MIRC_*` to `PI_TROUTLINE_*`. The old command, settings, and overrides have no aliases. If you use Bonjour, update bookmarks to `troutline.local`. Reopen the board page and choose your theme and channel again; old browser preferences are not carried over.
+3. Rename the `mirc` settings key to `pi-troutline` and change launch overrides from `PI_MIRC_*` to `PI_TROUTLINE_*`. The old command, settings, and overrides have no aliases. If you use Bonjour, update bookmarks to `troutline.local`. Reopen the board page and choose your theme and channel again; old browser preferences are not carried over.
 4. For a fresh start, leave `PI_TROUTLINE_DIR` unset. To keep existing board and worker history, explicitly set it to the old store's absolute path before starting Pi or the standalone board. The old default was `$XDG_STATE_HOME/mpirc` (when absolute) or `~/.local/state/mpirc`. Nothing is copied, moved, or read from the old store by default.
 5. Start Pi with the updated settings and environment, then run `/troutline` to start the new board.
 
@@ -105,19 +105,11 @@ Set `PI_TROUTLINE_DIR` to the same absolute directory for Pi and any standalone 
 
 Only one board can write a store, even through a symlink or from another port. The board requires `/usr/bin/lockf` with descriptor support on macOS or util-linux `/usr/bin/flock` on Linux. Other platforms and missing helpers cannot start the board. Do not remove `board.lock` or move an active store. If the board is killed, surviving RPC workers keep the store locked until they exit.
 
-### Optional Bonjour hostname on macOS
+### Bonjour hostname on macOS
 
-Add this to Pi's `settings.json` (or a trusted project's `.pi/settings.json`):
+Troutline automatically tries to register `troutline.local` for this Mac only. The launcher prints `http://troutline.local:8787` (or your configured port) if the name resolves to the board's address at startup. If it doesn't, or on other platforms, it prints the loopback IP URL. You can always use `http://127.0.0.1:8787` with the default port. The old `enableLocalHostname` setting is ignored.
 
-```json
-{ "pi-troutline": { "enableLocalHostname": true } }
-```
-
-Reload Pi's settings (`/reload`), run `/troutline stop`, then run `/troutline` to start the board again. Reusing a board does not change its advertisement. `/troutline detach` or quitting Pi leaves the board and its advertisement running.
-
-Open `http://troutline.local:8787`. With `PI_TROUTLINE_PORT=9000`, use `http://troutline.local:9000` instead. In the default mode the name resolves only on this Mac. If you set `PI_TROUTLINE_LAN_BIND`, Bonjour advertises the same name on the selected interface so other devices on that network can use it. If the name doesn't resolve, use the printed numeric URL.
-
-This is off by default and ignored by Pi versions without `pi.getSettings()`. For a shell launch, set `PI_TROUTLINE_ADVERTISE_LOCAL=1` to enable the local hostname.
+Bonjour does not open the board to the network. [LAN access and discovery](#run-the-board-from-a-shell) are separate opt-ins. `/troutline detach` or quitting Pi leaves the board and its advertisement running.
 
 ### Optional server hot reload for development
 
@@ -247,7 +239,7 @@ Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` 
 | `PI_TROUTLINE_PI`       | Override the worker executable if the default Pi is missing or a shim.      |
 | `PI_TROUTLINE_SCRIPT`   | Override the extension's bundled server script.                             |
 
-To start on a trusted LAN, stop any existing board and run `PI_TROUTLINE_LAN_BIND=<host-ip> PI_TROUTLINE_ADVERTISE_LOCAL=1 troutline`, replacing `<host-ip>` with the host's LAN IPv4 address. The `127.0.0.1` listener remains available for host-only commands. On macOS, the Bonjour hostname is also available to peers on the selected network.
+To start on a trusted LAN, stop any existing board and run `PI_TROUTLINE_LAN_BIND=<host-ip> troutline`, replacing `<host-ip>` with the host's LAN IPv4 address. The `127.0.0.1` listener remains available for host-only commands. To also advertise the hostname to peers on that network on macOS, add `PI_TROUTLINE_ADVERTISE_LOCAL=1`.
 
 ### Optional portless URL (this machine only)
 

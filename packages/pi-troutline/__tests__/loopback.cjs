@@ -1,5 +1,6 @@
 // Record board bind attempts. Simulate the fixture LAN address on a separate loopback socket.
 const childProcess = require('node:child_process');
+const dns = require('node:dns/promises');
 const fs = require('node:fs');
 const http = require('node:http');
 const { syncBuiltinESMExports } = require('node:module');
@@ -79,6 +80,13 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
       afterSync = stage === 'after-sync';
     };
   }
+  const lookup = dns.lookup;
+  dns.lookup = (host, options) => {
+    if (host !== 'troutline.local') return lookup(host, options);
+    const address = process.env.TEST_BONJOUR_ADDRESS || '127.0.0.1';
+    return Promise.resolve(bonjour === 'running' ? [{ address, family: 4 }] : []);
+  };
+
   const spawn = childProcess.spawn;
   childProcess.spawn = function (command, args, options) {
     if (afterSync && args.includes('rpc')) process.exit(87);

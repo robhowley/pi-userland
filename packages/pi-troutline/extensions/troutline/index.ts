@@ -175,7 +175,6 @@ export default function (pi: ExtensionAPI) {
     const settings = pi.getSettings?.() as
       | {
           'pi-troutline'?: {
-            enableLocalHostname?: unknown;
             hotReload?: unknown;
             cwdSuggestions?: unknown;
           };
@@ -192,7 +191,6 @@ export default function (pi: ExtensionAPI) {
       env: {
         ...process.env,
         PI_TROUTLINE_HOST_CLI: hostCli(),
-        PI_TROUTLINE_ADVERTISE_LOCAL: troutlineSettings?.enableLocalHostname === true ? '1' : '0',
         PI_TROUTLINE_CWD_SUGGESTIONS:
           settings === undefined
             ? undefined
@@ -577,6 +575,7 @@ export default function (pi: ExtensionAPI) {
             channel?: string;
             attachmentId?: string;
             lanUrl?: string;
+            bonjourUrl?: string;
           };
           if (!info.channel || !info.attachmentId) {
             throw new Error(
@@ -598,7 +597,10 @@ export default function (pi: ExtensionAPI) {
             await bridgeStatus('busy');
           if (attachment !== current) return;
           ctx.ui.setStatus('troutline', `IRC #${info.channel}`);
-          ctx.ui.notify(`Attached to #${info.channel} → ${info.lanUrl || lanUrl}`, 'info');
+          ctx.ui.notify(
+            `Attached to #${info.channel} → ${info.bonjourUrl || info.lanUrl || lanUrl}`,
+            'info',
+          );
         } catch (err) {
           if (attachment !== previous) await detach();
           if (!attachment) ctx.ui.setStatus('troutline', undefined);

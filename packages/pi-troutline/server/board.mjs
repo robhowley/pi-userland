@@ -1,5 +1,6 @@
 /* global process, console, setTimeout, clearTimeout, setInterval, clearInterval, URL, AbortController */
 import { Buffer } from 'node:buffer';
+import { lookup } from 'node:dns/promises';
 import http from 'node:http';
 import fs from 'node:fs';
 import { createConnection } from 'node:net';
@@ -7607,6 +7608,7 @@ const hostUrl = `http://${HOST}:${PORT}`;
 const lanUrl = lan ? `http://${lan.address}:${PORT}` : hostUrl;
 const hostStop = `troutline-stop-v1:${randomUUID()}`;
 let listening = false;
+let bonjourUrl;
 let activityRevision = 0;
 let activeRequests = 0;
 let screenshotRequests = 0;
@@ -7727,7 +7729,9 @@ async function routeRequest(req, res, url, base, local) {
       {
         ok: listening,
         lanUrl,
-        ...(local && listening ? { troutlineHostStop: hostStop, troutlineStoreId: storeId } : {}),
+        ...(local && listening
+          ? { troutlineHostStop: hostStop, troutlineStoreId: storeId, bonjourUrl }
+          : {}),
       },
       listening ? 200 : 503,
     );
@@ -8212,7 +8216,7 @@ async function routeRequest(req, res, url, base, local) {
     broadcast('channels', getChannelList());
     if (created) appendNotice('lobby', '', `#${ch}`, ' opened by rob');
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, channel: ch, attachmentId, lanUrl }));
+    res.end(JSON.stringify({ ok: true, channel: ch, attachmentId, lanUrl, bonjourUrl }));
     return;
   }
 
@@ -8417,8 +8421,12 @@ async function listenPortless(dir) {
   return socketPath;
 }
 
-function advertiseBonjour(port) {
-  const scope = lan ? ['-i', lan.name] : ['-lo'];
+function advertiseBonjour() {
+  if (process.platform !== 'darwin') return;
+  const name = 'troutline.local';
+  const advertisedLan = process.env.PI_TROUTLINE_ADVERTISE_LOCAL === '1' ? lan : undefined;
+  const scope = advertisedLan ? ['-i', advertisedLan.name] : ['-lo'];
+  const address = advertisedLan?.address ?? HOST;
   let registrar;
   try {
     registrar = spawn(
@@ -8429,18 +8437,44 @@ function advertiseBonjour(port) {
         'troutline',
         '_http._tcp',
         'local',
-        String(port),
-        'troutline.local.',
-        lan?.address ?? HOST,
+        String(portless ? 80 : PORT),
+        `${name}.`,
+        address,
       ],
       { stdio: 'ignore' },
     );
   } catch {
     return;
   }
-  // Bonjour is optional. Neither starting nor keeping this process proves the name resolves.
-  registrar.on('error', () => {});
   ownChild(registrar);
+
+  // A running registrar alone does not prove the hostname points to this board.
+  return new Promise((resolve) => {
+    let pending = true;
+    const timer = setTimeout(finish, 1000);
+    function finish() {
+      pending = false;
+      clearTimeout(timer);
+      resolve();
+    }
+    registrar.on('error', finish);
+    registrar.once('exit', () => {
+      bonjourUrl = undefined;
+      finish();
+    });
+    registrar.once('spawn', async () => {
+      while (pending && !stopping) {
+        const results = await lookup(name, { all: true }).catch(() => []);
+        if (!pending || stopping) break;
+        if (results.length && results.every((result) => result.address === address)) {
+          bonjourUrl = `http://${name}:${PORT}`;
+          break;
+        }
+        await delay(50);
+      }
+      finish();
+    });
+  });
 }
 
 async function startBoard(expectedStoreId) {
@@ -8454,19 +8488,14 @@ async function startBoard(expectedStoreId) {
   if (managed) physicalDir = openStore(expectedStoreId);
   const socketPath = portless ? await listenPortless(physicalDir) : undefined;
   if (stopping) return;
+  await advertiseBonjour();
+  if (stopping) return;
   listening = true;
-  console.log(`troutline host URL:  ${hostUrl}`);
+  console.log(`troutline host URL:  ${bonjourUrl ?? hostUrl}`);
   if (lan) console.log(`troutline LAN URL:   ${lanUrl}`);
   if (socketPath) {
     console.log(`troutline portless socket: ${socketPath}`);
     console.log('http://troutline.local requires separately configured Caddy (server/Caddyfile).');
-  }
-  if (
-    process.platform === 'darwin' &&
-    (portless || process.env.PI_TROUTLINE_ADVERTISE_LOCAL === '1')
-  ) {
-    advertiseBonjour(portless ? 80 : PORT);
-    if (lan) console.log(`troutline Bonjour URL: http://troutline.local:${PORT}`);
   }
 }
 

@@ -632,7 +632,7 @@ async function expectNoBonjour() {
 
 test('local-only Bonjour starts after loopback binds and outlives an attachment, not the board', async () => {
   harness = await setup();
-  const getSettings = vi.fn(() => ({ 'pi-troutline': { enableLocalHostname: true } }));
+  const getSettings = vi.fn(() => ({ 'pi-troutline': { enableLocalHostname: false } }));
   const { command, ui, emit } = extension(getSettings);
   vi.stubEnv('TEST_LAN_IP', lan);
   vi.stubEnv('TEST_BONJOUR', 'running');
@@ -643,7 +643,10 @@ test('local-only Bonjour starts after loopback binds and outlives an attachment,
   await expectNoBonjour();
   await harness.releasePort();
   await command('desk');
-  expect(ui.notify).toHaveBeenLastCalledWith(`Attached to #desk → ${harness.url}`, 'info');
+  expect(ui.notify).toHaveBeenLastCalledWith(
+    `Attached to #desk → http://troutline.local:${harness.port}`,
+    'info',
+  );
   const records = await registrations();
   const registrarPid = records[0]!.pid!;
   const boardPid = await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8');
@@ -666,7 +669,6 @@ test('local-only Bonjour starts after loopback binds and outlives an attachment,
   await command('detach');
   expect(await state('desk')).toMatchObject({ online: false });
   expect(alive(registrarPid)).toBe(true);
-  getSettings.mockReturnValue({ 'pi-troutline': { enableLocalHostname: false } });
   getSettings.mockClear();
   await command('another');
   expect(await state('another')).toMatchObject({ online: true });
@@ -682,30 +684,30 @@ test('local-only Bonjour starts after loopback binds and outlives an attachment,
   expect(alive(registrarPid)).toBe(false);
 });
 
-test('explicit LAN bind advertises troutline.local there and keeps host operations on loopback', async () => {
+test.each([false, true])('LAN host commands stay local (discovery: %s)', async (discover) => {
   harness = await setup();
   const lanPortFile = path.join(harness.root, 'lan-port');
   const board = await harness.startBoard({
     TEST_LAN_IP: lan,
     TEST_BOARD_LAN_PORT: lanPortFile,
     TEST_BONJOUR: 'running',
+    TEST_BONJOUR_ADDRESS: discover ? lan : '127.0.0.1',
     PI_TROUTLINE_LAN_BIND: lan,
-    PI_TROUTLINE_ADVERTISE_LOCAL: '1',
+    PI_TROUTLINE_ADVERTISE_LOCAL: discover ? '1' : undefined,
   });
   expect(await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).toBe(
     `127.0.0.1:${harness.port}\n${lan}:${harness.port}\n`,
   );
   const [registration] = await registrations();
   expect(registration?.args).toEqual([
-    '-i',
-    'testLan',
+    ...(discover ? ['-i', 'testLan'] : ['-lo']),
     '-P',
     'troutline',
     '_http._tcp',
     'local',
     String(harness.port),
     'troutline.local.',
-    lan,
+    discover ? lan : '127.0.0.1',
   ]);
   const local = await watchHealth();
   const peer = `http://127.0.0.1:${await fs.readFile(lanPortFile, 'utf8')}`;
@@ -739,36 +741,27 @@ test.each(['', '0.0.0.0', '127.0.0.1', '192.0.2.99'])(
 );
 
 test.each([
-  ['no settings API', undefined],
-  ['no setting', () => ({})],
-  ['false', () => ({ 'pi-troutline': { enableLocalHostname: false } })],
-  ['a non-boolean', () => ({ 'pi-troutline': { enableLocalHostname: 'true' } })],
-  ['the previous setting name', () => ({ 'pi-troutline': { advertiseLocal: true } })],
-  ['the old troutline key', () => ({ troutline: { enableLocalHostname: true } })],
-  ['the old mirc key', () => ({ mirc: { enableLocalHostname: true } })],
-] as const)('/troutline ignores an inherited Bonjour flag with %s', async (_label, getSettings) => {
-  harness = await setup();
+  ['verified', { TEST_BONJOUR: 'running' }],
+  ['missing', { TEST_BONJOUR: 'missing' }],
+  ['early exit', { TEST_BONJOUR: 'exit' }],
+  ['wrong address', { TEST_BONJOUR: 'running', TEST_BONJOUR_ADDRESS: lan }],
+  ['unsupported', { TEST_BONJOUR: 'unsupported' }],
+] as const)('the startup script prints the usable URL with Bonjour %s', async (status, env) => {
+  harness = await setup(cliScript);
   await harness.releasePort();
-  const { command, ui, emit } = extension(getSettings);
-  vi.stubEnv('TEST_BONJOUR', 'missing');
-  vi.stubEnv('PI_TROUTLINE_ADVERTISE_LOCAL', '1');
-  await command('desk');
-  expect(ui.notify).toHaveBeenLastCalledWith(`Attached to #desk → ${harness.url}`, 'info');
-  await expectNoBonjour();
-  await emit('session_shutdown');
-});
-
-test.each([
-  ['direct launch by default', { TEST_BONJOUR: 'missing' }],
-  [
-    'direct launch with the old Bonjour flag',
-    { TEST_BONJOUR: 'missing', PI_MIRC_ADVERTISE_LOCAL: '1' },
-  ],
-  ['unsupported platform', { TEST_BONJOUR: 'unsupported', PI_TROUTLINE_ADVERTISE_LOCAL: '1' }],
-] as const)('Bonjour does not start on %s', async (_label, env) => {
-  harness = await setup();
-  await harness.startBoard(env);
-  await expectNoBonjour();
+  const board = harness.launch(process.execPath, [cliScript], env);
+  let stdout = '';
+  board.child.stdout.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
+  try {
+    await waitFor(() => stdout.includes('troutline host URL:'), 'printed startup URL');
+    const url = status === 'verified' ? `http://troutline.local:${harness.port}` : harness.url;
+    expect(stdout).toContain(`troutline host URL:  ${url}\n`);
+    if (status === 'unsupported') await expectNoBonjour();
+    else expect(await registrations()).toHaveLength(1);
+  } finally {
+    board.child.kill('SIGTERM');
+    await board.closed;
+  }
 });
 
 test.each(['missing', 'exit'])(
@@ -776,9 +769,7 @@ test.each(['missing', 'exit'])(
   async (bonjour) => {
     harness = await setup();
     await harness.releasePort();
-    const { command, ui, emit } = extension(() => ({
-      'pi-troutline': { enableLocalHostname: true },
-    }));
+    const { command, ui, emit } = extension();
     vi.stubEnv('TEST_BONJOUR', bonjour);
     await command('desk');
     const { pid } = (await registrations())[0]!;
@@ -822,7 +813,6 @@ test.each(['SIGINT', 'SIGHUP'] as const)('the board reaps Bonjour on %s', async 
   harness = await setup();
   const board = await harness.startBoard({
     TEST_BONJOUR: 'running',
-    PI_TROUTLINE_ADVERTISE_LOCAL: '1',
   });
   const { pid } = (await registrations())[0]!;
   board.child.kill(signal);
@@ -904,7 +894,6 @@ test('/troutline stop reaps a busy worker and Bonjour, ends streams and allows r
   await fs.writeFile(gate, 'ready');
   const board = await harness.startBoard({
     TEST_BONJOUR: 'running',
-    PI_TROUTLINE_ADVERTISE_LOCAL: '1',
     PI_TROUTLINE_PI: exe,
     TEST_RPC_WIRE: wire,
     TEST_RPC_GATE: gate,
@@ -4411,12 +4400,12 @@ test('portless serves the physical store socket without granting host controls o
   );
   await expect(fs.lstat(portlessSocket())).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await flagged.closed).toBe(0);
-  const normal = await harness.startBoard();
+  const normal = await harness.startBoard({ TEST_BONJOUR: 'missing' });
   expect(await watchHealth()).toMatchObject({ troutlineStoreId: health.troutlineStoreId });
   await expect(portlessRequest('/')).rejects.toMatchObject({ code: 'ENOENT' });
   normal.child.kill('SIGINT');
   await normal.closed;
-  expect(await registrations()).toHaveLength(1);
+  expect((await registrations()).map(({ args }) => args[5])).toEqual(['80', String(harness.port)]);
 });
 
 test('portless removes its crashed socket only on the next flagged launch', async () => {
@@ -4737,11 +4726,11 @@ test('troutline open reuses a watched board and never replaces its offline owner
   }
 }, 12000);
 
-test('troutline open reports first worker startup for named and unnamed channels', async () => {
+test('troutline open reports first worker startup and the verified Bonjour URL', async () => {
   harness = await setup();
   const launch = await openFixture();
   await fs.rm(launch.TEST_RPC_GATE);
-  await harness.startBoard(launch);
+  await harness.startBoard({ ...launch, TEST_BONJOUR: 'running' });
 
   for (const [name, channel] of [
     [undefined, 'project'],
@@ -4750,7 +4739,7 @@ test('troutline open reports first worker startup for named and unnamed channels
     const cli = openFrom(harness.cwd, {}, name);
     expect(await cli.closed, cli.stderr()).toBe(0);
     expect(cli.stdout()).toContain(
-      `Created #${channel} at ${harness.url}. Pi worker start requested.`,
+      `Created #${channel} at http://troutline.local:${harness.port}. Pi worker start requested.`,
     );
     expect(await state(channel)).toMatchObject({
       online: false,

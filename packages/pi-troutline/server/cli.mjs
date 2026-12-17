@@ -75,7 +75,7 @@ async function findOrStartBoard(baseUrl, dir, port, cwd) {
         storeId ??= boardStoreId(dir);
         if (health.troutlineStoreId !== storeId)
           throw new Error(`The board at ${baseUrl} is using a different troutline store.`);
-        return storeId;
+        return health;
       } else if (!child && !waitingForWatch && !sawBoardStarting) {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         storeId ??= boardStoreId(dir);
@@ -122,7 +122,13 @@ async function openProject(name) {
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
   const baseUrl = `http://127.0.0.1:${port}`;
-  const troutlineStoreId = await findOrStartBoard(baseUrl, resolveBoardDir(), port, cwd);
+  const { troutlineStoreId, bonjourUrl } = await findOrStartBoard(
+    baseUrl,
+    resolveBoardDir(),
+    port,
+    cwd,
+  );
+  const boardUrl = typeof bonjourUrl === 'string' ? bonjourUrl : baseUrl;
 
   const uncertain = `Could not confirm channel creation. Check the board at ${baseUrl} before retrying.`;
   // Older boards ignore unknown fields on /api/host/open and would create an unnamed channel.
@@ -158,7 +164,7 @@ async function openProject(name) {
     throw new Error(
       `Created #${receipt.channel} at ${baseUrl}, but could not start its Pi worker. In the browser, retry with /open ${receipt.channel}.`,
     );
-  console.log(`Created #${receipt.channel} at ${baseUrl}. Pi worker start requested.`);
+  console.log(`Created #${receipt.channel} at ${boardUrl}. Pi worker start requested.`);
 }
 
 if (foreground) {
