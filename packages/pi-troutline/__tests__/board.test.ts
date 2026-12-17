@@ -49,6 +49,7 @@ const boardCommandHints = [
   newChannelHint,
   '/new',
   '/scan',
+  '/whois <nick>',
   '/invite <nick>',
   '/part <nick>',
   '/theme [name]',
@@ -10698,6 +10699,7 @@ test('typed /help posts a stored reference to the selected channel on the first 
     ['/invite <nick>', expect.stringContaining('independent Pi')],
     ['/part <nick>', expect.stringContaining('offline guest')],
     ['/scan', expect.stringContaining('browser only')],
+    ['/whois <nick>', expect.stringContaining('browser only')],
     ['/topic <text>', expect.stringContaining('channel topic')],
     ['/theme [name]', expect.stringContaining('/theme list')],
     ['/kill [channel]', expect.stringMatching(/not #lobby.*detach.*Keep logs and saved sessions/)],
@@ -11176,6 +11178,529 @@ async function connectBrowserFeed(
     await pump;
   };
 }
+
+test('WHOIS renders a private BitchX notice for an exact shared nick', async () => {
+  harness = await setup();
+  const worker = await startUiWorker();
+  await worker.configureCommands({
+    commands: [registered('whois'), registered('Inspect')],
+    contextUsage: { percent: 42.04, contextWindow: 128_000 },
+    holdStartedAck: 'reserved turn',
+    holdStreamingStart: 'reserved turn',
+  });
+  const room = await enroll(worker, 'work');
+  const primary = room.members[0]!;
+  const guest = room.members[1]!;
+  const pid = (await worker.workerStarts()).at(-1)!.pid;
+  await waitFor(async () => {
+    const current = (await sharedRoom('work')).members[1] as SharedMember & {
+      readout: SessionReadout | null;
+      slashNames: string[];
+    };
+    return (
+      current.readout?.contextUsage?.percent === 42.04 && current.slashNames.includes('Inspect')
+    );
+  }, 'guest readout and slash registry');
+  const posts: unknown[] = [];
+  const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  }, 'work');
+  const { node, run, event, html } = browser;
+  const log = node('log');
+  const notices = () => log.children.filter((row) => row.className === 'msg system whois');
+  const input = node('input');
+  const submit = (text: string) => submitBrowserCommand(browser, text);
+  event('channels', await harness.request('/api/channels'));
+  const selected = () =>
+    run(
+      'JSON.stringify([statusMemberId, controlView, uiSelection, sendTarget("prompt").target.memberId])',
+    );
+  const before = selected();
+  expect(JSON.parse(before)).toMatchObject([
+    null,
+    primary.controlView,
+    expect.anything(),
+    primary.id,
+  ]);
+  expect(run('currentRoom().members[1].slashNames')).toEqual(['Inspect']);
+  input.focus();
+  input.value = '/who';
+  input.setSelectionRange(4, 4);
+  run('updateDraft()');
+  expect(node('slashList').children.map((entry) => entry.textContent)).toEqual(['/whois <nick>']);
+  run('composerKey(key)', { key: draftKey('Tab') });
+  expect(input.value).toBe('/whois ');
+  expect(posts).toEqual([]);
+  for (const command of [
+    '/whois',
+    '/whois @review',
+    '/whois #review',
+    '/whois review work',
+    '/whois réview',
+    '/whois\nreview',
+  ]) {
+    await submit(command);
+    expect(notices().at(-1)?.innerHTML).toContain(
+      'Usage: /whois &lt;nick&gt; (current channel only).',
+    );
+  }
+  for (const nick of ['rev', 'other-channel']) {
+    await submit(`/whois ${nick}`);
+    expect(notices().at(-1)?.innerHTML).toContain(`No such nick in #work: ${nick}.`);
+  }
+  expect(posts).toEqual([]);
+
+  const hold = roomSend(room, 'review: reserved turn', 'review');
+  try {
+    await waitFor(async () => {
+      const current = (await sharedRoom('work')).members[1]!;
+      return (
+        current.busy &&
+        current.status === 'idle' &&
+        (await worker.commands()).some((record) => record.type === 'prompt')
+      );
+    }, 'reservation before agent_start');
+    const channelSnapshot = await harness.request('/api/channels');
+    const history = await messages('work');
+    const journal = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl');
+    const saved = await fs.readFile(journal, 'utf8');
+    const rpc = await worker.commands();
+    const count = notices().length;
+    Object.assign(log, { scrollHeight: 200, clientHeight: 100, scrollTop: 10 });
+    const command = '/WhOiS ReViEw';
+    await submit(command);
+    expect(input.value).toBe('');
+    expect(log.scrollTop).toBe(10);
+    expect(notices()).toHaveLength(count + 1);
+    const rendered = notices().at(-1)!.innerHTML;
+    const marker = '<span class="ts"></span><span class="bitchx-system-marker">***</span> ';
+    const session = /^[\s\S]*?\n\| Session : ([0-9a-f-]{36})\n/.exec(rendered)?.[1];
+    expect(session).toBeDefined();
+    expect(rendered).toBe(
+      marker +
+        [
+          'WHOIS review (guest in #work)',
+          `| Session : ${session}`,
+          `| Cwd     : ${harness.cwd}`,
+          '| State   : busy',
+          '| Model   : hidden-provider/hidden-model (thinking: off)',
+          '| Context : 42.0% / 128k token window (last reported)',
+        ].join('\n'),
+    );
+    if (process.env['TROUTLINE_PRINT_WHOIS'] === '1') console.log(rendered.replace(marker, '*** '));
+    expect(html).toMatch(/\.msg\.system, \.worker-startup \{[^}]*white-space: pre-wrap/);
+    expect(html).toContain('.msg.system.whois { overflow-wrap: anywhere; }');
+    expect(posts).toEqual([
+      {
+        channel: 'work',
+        view: guest.controlView,
+        generation: guest.generation,
+        roomId: room.roomId,
+        memberId: guest.id,
+        targetToken: guest.targetToken,
+        text: command,
+      },
+    ]);
+    expect(selected()).toBe(before);
+    expect(await worker.commands()).toEqual(rpc);
+    expect(await harness.request('/api/channels')).toEqual(channelSnapshot);
+    expect(JSON.stringify(channelSnapshot)).not.toContain(session);
+    expect(await messages('work')).toEqual(history);
+    expect(await fs.readFile(journal, 'utf8')).toBe(saved);
+  } finally {
+    await worker.releaseReply('start');
+    await worker.releaseReply('ack');
+    await hold;
+  }
+  run("applyTheme('irssi')");
+  log.scrollTop = 100;
+  await submit('/whois work');
+  expect(log.scrollTop).toBe(log.scrollHeight);
+  expect(notices().at(-1)?.innerHTML).toMatch(
+    /^<span class="ts"><\/span>--> WHOIS work \(primary in #work\)\n/,
+  );
+  await emitMemberEvents(
+    pid,
+    uiRecord('whois-dialog', 'confirm', { title: 'private dialog', message: '?' }),
+  );
+  await waitFor(
+    async () => (await sharedRoom('work')).members[1]!.uiRevision !== guest.uiRevision,
+    'dialog published',
+  );
+  await submit('/whois review');
+  expect(notices().at(-1)?.innerHTML).toContain('| State   : waiting for reply');
+  await emitMemberEvents(pid, { type: 'compaction_start', reason: 'manual' });
+  await waitFor(
+    async () => (await sharedRoom('work')).members[1]!.status === 'compacting',
+    'compacting',
+  );
+  await submit('/whois review');
+  expect(notices().at(-1)?.innerHTML).toContain('| State   : compacting');
+  const text = '/whois review';
+  const view = { view: guest.controlView, generation: guest.generation };
+  const stale = { ok: false, error: 'stale' };
+  for (const wrong of [
+    { roomId: 'wrong' },
+    { targetToken: 'wrong' },
+    { view: null },
+    { generation: 'wrong' },
+  ])
+    expect(await roomSend(room, text, 'review', { ...view, ...wrong })).toEqual(stale);
+  expect(await roomSend(room, text, 'work', view)).toEqual(stale);
+  expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+  await waitFor(
+    async () => (await sharedRoom('work')).members[1]!.status === 'offline',
+    'guest reaped',
+  );
+  expect(await roomSend(room, text, 'review', view)).toEqual(stale);
+  event('channels', await harness.request('/api/channels'));
+  await submit(text);
+  expect(notices().at(-1)?.innerHTML?.split('\n').slice(1)).toEqual([
+    '| Session : unavailable',
+    '| Cwd     : unavailable',
+    '| State   : offline',
+    '| Model   : unavailable',
+    '| Context : unavailable',
+  ]);
+  await run("switchChannel('lobby')");
+  await submit('/whois work');
+  expect(notices().at(-1)?.innerHTML).toContain('No such nick in #lobby: work.');
+});
+
+test('WHOIS rejects an attachment request captured detached once its replacement is writable', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const channel = 'desk';
+  const connect = (owner: { channel: string; attachmentId: string }) =>
+    harness.fetchBoard(`${harness.url}/api/events?${new URLSearchParams(owner)}`);
+  const attach = async (cwd: string) => {
+    const { attachmentId } = (await harness.request('/api/attach', { channel, cwd })) as {
+      attachmentId: string;
+    };
+    return { channel, attachmentId };
+  };
+  const previous = await attach('/srv/fixtures/old');
+  const original = await connect(previous);
+  expect(original.ok).toBe(true);
+  const oldView = (await state(channel))!.controlView;
+  expect(oldView).toBeTruthy();
+  await harness.request('/api/detach', previous);
+  await original.body!.cancel();
+  expect(await state(channel)).toMatchObject({ online: false, controlView: null });
+
+  const gate = submitGate();
+  const post = (
+    body: string,
+    headers: Record<string, string> = { 'Content-Type': 'application/json' },
+  ) =>
+    harness.fetchBoard(`${harness.url}/api/send`, {
+      method: 'POST',
+      headers,
+      body,
+      signal: AbortSignal.timeout(1000),
+    });
+  let captured = '';
+  let delayedReply: unknown;
+  const browser = await loadBrowser(async (route, init) => {
+    if (route !== '/api/send' || captured)
+      return harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+    captured = String(init!.body);
+    await gate.promise;
+    const response = await post(captured, Object.fromEntries(new Headers(init?.headers)));
+    delayedReply = await response.clone().json();
+    return response;
+  }, channel);
+  browser.event('channels', await harness.request('/api/channels'));
+  const text = '/whois desk';
+  const pending = submitBrowserCommand(browser, text);
+  const rawPath = '/srv/fixtures/<img src=x>\n| fake row\u202e\x1b\u2028\u0085' + 'x'.repeat(256);
+  let stream: Response | undefined;
+  try {
+    expect(JSON.parse(captured)).toEqual({ channel, text, view: null, generation: null });
+    const replacement = await attach(rawPath);
+    expect(replacement.attachmentId).toEqual(expect.any(String));
+    expect(await state(channel)).toMatchObject({
+      online: false,
+      status: 'idle',
+      controlView: null,
+    });
+    const detached = await post(captured);
+    expect(detached.headers.get('cache-control')).toBe('no-store');
+    expect(await detached.json()).toEqual({
+      ok: true,
+      whois: [
+        'WHOIS desk (terminal in #desk)',
+        '| Session : unavailable',
+        '| Cwd     : unavailable',
+        '| State   : detached',
+        '| Model   : unavailable',
+        '| Context : unavailable',
+      ].join('\n'),
+    });
+    stream = await connect(replacement);
+    expect(stream.ok).toBe(true);
+    await harness.request('/api/bridge', {
+      ...replacement,
+      status: 'private tool name',
+      busy: true,
+      readoutRevision: 1,
+      readout: {
+        provider: 'fixture',
+        modelId: 'demo-terminal',
+        level: 'medium',
+        contextUsage: { percent: null, contextWindow: 128_000 },
+      },
+    });
+    const live = (await state(channel))!;
+    expect(live).toMatchObject({ online: true, controlView: expect.any(String) });
+    expect(live.controlView).not.toBe(oldView);
+    const history = await messages(channel);
+    gate.resolve();
+    await pending;
+    expect(delayedReply).toEqual({ ok: false, error: 'stale' });
+    const notice = () => browser.node('log').children.at(-1)?.innerHTML;
+    expect(notice()).toContain('***</span> WHOIS target changed. Edit the command and try again.');
+    expect(browser.node('input').value).toBe(text);
+    browser.event('channels', await harness.request('/api/channels'));
+    await submitBrowserCommand(browser, text);
+    expect(notice()?.split('\n')).toEqual([
+      '<span class="ts"></span><span class="bitchx-system-marker">***</span> WHOIS desk (terminal in #desk)',
+      '| Session : unavailable',
+      '| Cwd     : /srv/fixtures/&lt;img src=x&gt;�| fake row����' + 'x'.repeat(256),
+      '| State   : busy',
+      '| Model   : fixture/demo-terminal (thinking: medium)',
+      '| Context : unknown / 128k token window (last reported)',
+    ]);
+    expect(browser.node('input').value).toBe('');
+    expect(await messages(channel)).toEqual(history);
+
+    const current = JSON.stringify({ channel, view: live.controlView, text });
+    for (const [headers, status] of [
+      [{ 'Content-Type': 'application/json', Origin: 'http://other.invalid' }, 403],
+      [{ 'Content-Type': 'text/plain' }, 415],
+    ] as const) {
+      const response = await post(current, headers);
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({ ok: false, error: 'invalid' });
+    }
+    for (const large of [
+      JSON.stringify({ ...JSON.parse(current), extra: 'x'.repeat(65536) }),
+      JSON.stringify({ ...JSON.parse(current), text: text + ' '.repeat(32768) }),
+    ]) {
+      const response = await post(large);
+      expect(response.status).toBe(413);
+      expect(await response.json()).toEqual({ ok: false, error: 'invalid' });
+    }
+  } finally {
+    gate.resolve();
+    await pending;
+    await stream?.body?.cancel();
+  }
+});
+
+test('WHOIS reads only verified solo worker sessions through startup, queueing, switch, and close', async () => {
+  harness = await setup();
+  const closeGate = path.join(harness.root, 'close-gate');
+  const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
+    harness.startBoard({ ...env, TEST_RPC_UI: '1', TEST_RPC_HOLD_STDOUT: closeGate }),
+  );
+  const gate = worker.options.TEST_RPC_GATE;
+  const channel = 'work';
+  const text = '/whois work';
+  const query = (view: string | null, generation: string | null) =>
+    harness.request('/api/send', { channel, text, view, generation }) as Promise<{
+      whois?: string;
+    }>;
+  const offline = (state: string) => ({
+    ok: true,
+    whois: [
+      'WHOIS work (worker in #work)',
+      '| Session : unavailable',
+      '| Cwd     : unavailable',
+      `| State   : ${state}`,
+      '| Model   : unavailable',
+      '| Context : unavailable',
+    ].join('\n'),
+  });
+  await fs.unlink(gate);
+  await reopenWorker(channel);
+  expect(await query(null, null)).toEqual(offline('starting'));
+  try {
+    await fs.writeFile(gate, 'reject');
+    await waitFor(
+      async () => (await state(channel))?.status === 'startup failed',
+      'handshake refused',
+    );
+    expect(await query(null, null)).toEqual(offline('closing'));
+  } finally {
+    await fs.writeFile(closeGate, '');
+  }
+  await waitFor(
+    async () => (await query(null, null)).whois?.includes(': startup failed'),
+    'failed worker closed',
+  );
+  expect(await query(null, null)).toEqual(offline('startup failed'));
+  await fs.writeFile(gate, 'ready');
+  await worker.configureCommands({ pending: 1, noModel: true });
+  await worker.start(channel);
+  const old = (await state(channel))!;
+  const queued = (await query(old.controlView, null)).whois!;
+  expect(queued.split('\n')).toEqual([
+    'WHOIS work (worker in #work)',
+    expect.stringMatching(/^\| Session : [0-9a-f-]{36}$/),
+    `| Cwd     : ${harness.cwd}`,
+    '| State   : queued',
+    '| Model   : unavailable',
+    '| Context : unavailable',
+  ]);
+  const oldSession = queued.split('\n')[1];
+  await worker.configureCommands({ holdNew: true, freshHeader: {} });
+  const { pid } = (await worker.workerStarts()).at(-1)!;
+  await emitMemberEvents(pid, { type: 'agent_settled' });
+  await waitFor(async () => (await state(channel))?.status === 'idle', 'ready idle worker');
+  expect((await query(old.controlView, null)).whois).toContain('| State   : idle');
+  const switching = submitFresh(old.controlView);
+  const stale = { ok: false, error: 'stale' };
+  try {
+    await waitFor(
+      async () => (await worker.commands()).some((record) => record.type === 'new_session'),
+      'native switch dispatched',
+    );
+    expect(await query(old.controlView, null)).toEqual(stale);
+  } finally {
+    await worker.releaseReply('new');
+    await switching;
+  }
+  const current = (await state(channel))!;
+  const generation = current.generation!;
+  expect(generation).toBeTruthy();
+  expect(await query(old.controlView, generation)).toEqual(stale);
+  expect(await query(current.controlView, null)).toEqual(stale);
+  const dir = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.sessions');
+  const { basename } = JSON.parse(await fs.readFile(path.join(dir, 'active.json'), 'utf8'));
+  const { id } = JSON.parse(await fs.readFile(path.join(dir, basename), 'utf8'));
+  const committed = (await query(current.controlView, generation)).whois!.split('\n')[1];
+  expect(committed).toBe(`| Session : ${id}`);
+  expect(committed).not.toBe(oldSession);
+  process.kill(pid, 'SIGTERM');
+  await waitFor(
+    async () => (await query(null, generation)).whois?.includes(': offline'),
+    'worker closed',
+  );
+  expect(await query(null, generation)).toEqual(offline('offline'));
+  expect(await query(null, null)).toEqual(stale);
+});
+
+test.each(['navigation', 'draft edit', 'reconnect', 'member replaced', 'board failure'])(
+  'WHOIS protects local output and the draft on %s',
+  async (scenario) => {
+    harness = await setup();
+    await harness.startBoard();
+    const lobby = { name: 'lobby', type: 'lobby' };
+    const member = {
+      id: 'member',
+      nick: 'review',
+      controlView: 'view',
+      generation: null,
+      targetToken: 'token',
+    };
+    const room = {
+      name: 'work',
+      type: 'rpc',
+      roomId: 'room',
+      members: [member],
+      defaultMemberId: member.id,
+    };
+    let channels: (typeof lobby | typeof room)[] = [lobby, room];
+    const reply = submitGate();
+    const tail = submitGate();
+    let posts = 0;
+    let holdHistory = false;
+    const browser = await loadBrowser(async (route) => {
+      if (route === '/api/send') {
+        posts++;
+        await reply.promise;
+        if (scenario === 'board failure' || scenario === 'draft edit')
+          throw new Error('lost response');
+        return Response.json({ ok: true, whois: 'WHOIS delayed fixture response' });
+      }
+      if (route === '/api/channels') return Response.json(channels);
+      if (holdHistory) await tail.promise;
+      return Response.json([], {
+        headers: route.endsWith('work') ? { 'X-Troutline-Room': 'room' } : {},
+      });
+    }, 'work');
+    const { node, run, event } = browser;
+    event('channels', channels);
+    const notices = () =>
+      node('log').children.filter((row) => row.className === 'msg system whois');
+    const text = '/whois review';
+    const pending = submitBrowserCommand(browser, text);
+    expect(posts).toBe(1);
+    let expected = text;
+    try {
+      if (scenario === 'navigation') {
+        await run("switchChannel('lobby')");
+        node('input').value = expected = 'new room draft';
+        run('updateDraft()');
+      } else if (scenario === 'draft edit') {
+        node('input').value = expected = 'edited while pending';
+        run('updateDraft()');
+      } else if (scenario === 'reconnect') {
+        event('error');
+        await submitBrowserCommand(browser, text);
+        expect(notices().at(-1)?.innerHTML).toContain(
+          'WHOIS unavailable while the board is disconnected.',
+        );
+        holdHistory = true;
+        event('channels', channels);
+        expect(run('reconciling')).toBe(true);
+        await submitBrowserCommand(browser, text);
+        expect(notices().at(-1)?.innerHTML).toContain(
+          'WHOIS unavailable while the board is disconnected.',
+        );
+        expect(posts).toBe(1);
+        tail.resolve();
+        await waitFor(() => !run('reconciling'), 'browser reconciled');
+      } else if (scenario === 'member replaced') {
+        channels = [
+          lobby,
+          { ...room, members: [{ ...member, id: 'new member', targetToken: 'new token' }] },
+        ];
+        event('channels', channels);
+      }
+    } finally {
+      tail.resolve();
+      reply.resolve();
+      await pending;
+    }
+    expect(node('input').value).toBe(expected);
+    if (scenario === 'board failure') {
+      expect(notices()).toHaveLength(1);
+      expect(notices()[0]?.innerHTML).toContain('WHOIS could not reach the board.');
+    } else if (scenario === 'reconnect') {
+      expect(notices()).toHaveLength(1); // Only the immediate, reconciling notice remains.
+      expect(notices()[0]?.innerHTML).toContain(
+        'WHOIS unavailable while the board is disconnected.',
+      );
+    } else expect(notices()).toEqual([]);
+    if (scenario === 'member replaced') {
+      await run('composerKey(key)', { key: draftKey('Enter') });
+      expect(posts).toBe(1);
+      expect(notices()[0]?.innerHTML).toContain(
+        'WHOIS target changed. Edit the command and try again.',
+      );
+    }
+    expect(node('localPrompts').children).toEqual([]);
+  },
+);
 
 async function watchReadout(initialChannel: string) {
   const browser = await loadBrowser(

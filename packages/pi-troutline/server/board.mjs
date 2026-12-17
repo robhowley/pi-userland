@@ -112,6 +112,10 @@ const BOARD_COMMANDS = {
   },
   ...WORKER_SESSION_COMMANDS,
   '/scan': { description: 'Print this channel’s roster in this browser only.' },
+  '/whois': {
+    args: '<nick>',
+    description: 'Inspect one exact nick in this channel, in this browser only.',
+  },
   '/invite': {
     args: '<nick>',
     description:
@@ -200,7 +204,17 @@ const HELP_TITLE = 'Troutline Command Reference';
 const HELP_SECTIONS = [
   {
     title: 'Board & Channel',
-    commands: ['/help', '/open', '/invite', '/part', '/scan', '/topic', '/theme', '/kill'],
+    commands: [
+      '/help',
+      '/open',
+      '/invite',
+      '/part',
+      '/scan',
+      '/whois',
+      '/topic',
+      '/theme',
+      '/kill',
+    ],
   },
   {
     title: 'Worker & Session',
@@ -294,6 +308,21 @@ function resolveSlap(text, channels) {
   if (matches.length > 1) return { error: 'Ambiguous slap target. Use #channel.' };
   if (!matches.length) return { error: 'Unknown slap target. Use @nick or #channel.' };
   return { target: matches[0] };
+}
+
+function whoisNick(text) {
+  if (/[\r\n\u2028\u2029]/.test(text)) return;
+  const [, nick, extra] = text.trim().split(/\s+/);
+  if (!extra && /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(nick ?? '')) return nick;
+}
+
+// Match Pi's footer token count abbreviations.
+function formatTokens(count) {
+  if (count < 1000) return String(count);
+  if (count < 10000) return (count / 1000).toFixed(1) + 'k';
+  if (count < 1000000) return Math.round(count / 1000) + 'k';
+  if (count < 10000000) return (count / 1000000).toFixed(1) + 'M';
+  return Math.round(count / 1000000) + 'M';
 }
 
 function sanitizeChannel(name) {
@@ -2344,6 +2373,66 @@ function fencedSlot(channel, body, nick) {
   const slot = slots.get(memberKey(channel.name, member));
   if (slot && slot.targetToken === body.targetToken) return slot;
 }
+function inspectNick(channel, body) {
+  const nick = whoisNick(body.text)?.toLowerCase();
+  if (!nick) return rejected('usage');
+  if (!channel || body.channel !== channel.name) return stale();
+  const shared = channel.shared;
+  const target = shared ? fencedSlot(channel, body, nick) : channel;
+  if (!target || (!shared && ['roomId', 'memberId', 'targetToken'].some((key) => key in body)))
+    return stale();
+  const { name, type, status } = target;
+  if (type === 'lobby' || (!shared && nick !== name)) return rejected('no-such-nick');
+  const terminal = type === 'attached';
+  const worker = rpcWorkers.get(name);
+  const online = isOnline(target);
+  const owner = terminal ? attachments.get(name) : worker;
+  if (
+    body.view !== (online ? owner.view : null) ||
+    (!terminal && body.generation !== (generations.get(name) ?? null)) ||
+    worker?.switchEvents
+  )
+    return stale();
+
+  let state;
+  if (online) {
+    // RPC's activity flag also marks its reported 'queued' state as busy.
+    if (worker?.compacting || status === 'compacting') state = 'compacting';
+    else if (worker?.ui.waiting) state = 'waiting for reply';
+    else if (worker?.reservation || (target.busy && (terminal || status !== 'queued')))
+      state = 'busy';
+    else if (status === 'queued' || queuedPromptIds(worker).length) state = 'queued';
+    else state = 'idle';
+  } else if (terminal) state = 'detached';
+  else if (workerClosing(name)) state = 'closing';
+  else if (worker) state = 'starting';
+  else state = status === 'startup failed' ? status : 'offline';
+
+  const role = shared
+    ? target.id === shared.defaultMemberId
+      ? 'primary'
+      : 'guest'
+    : terminal
+      ? 'terminal'
+      : 'worker';
+  const readout = online ? owner.readout : null;
+  const context = readout?.contextUsage;
+  const field = (value) =>
+    typeof value === 'string' && value
+      ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '�')
+      : 'unavailable';
+  return {
+    ok: true,
+    whois: [
+      `WHOIS ${field(nick)} (${role} in #${field(channel.name)})`,
+      `| Session : ${field(online ? worker?.sessionId : undefined)}`,
+      `| Cwd     : ${field(online ? (terminal ? channel.cwd : worker.cwd) : undefined)}`,
+      `| State   : ${state}`,
+      `| Model   : ${field(readout && `${readout.provider}/${readout.modelId} (thinking: ${readout.level})`)}`,
+      `| Context : ${context ? `${context.percent === null ? 'unknown' : context.percent.toFixed(1) + '%'} / ${formatTokens(context.contextWindow)} token window (last reported)` : 'unavailable'}`,
+    ].join('\n'),
+  };
+}
 function sharedCapacity(enrolling) {
   const cohort = [...rpcChildren.keys()].filter((key) => slots.has(key));
   if (cohort.length + (enrolling ? 2 : 1) > 8) return 'workers';
@@ -3843,6 +3932,7 @@ function renderHtml() {
     .nick.human { color: var(--human); }
     .nick.agent { color: var(--agent); }
     .msg.system, .worker-startup { color: var(--muted); font-size: 12px; font-family: var(--font-mono); white-space: pre-wrap; }
+    .msg.system.whois { overflow-wrap: anywhere; }
     .lobby-hint { margin: 0; padding: 4px 12px; }
     .worker-startup:has(#workerStartupPhase:not(:empty)) { padding: 4px 12px; }
     .msg .chat-body {
@@ -4675,14 +4765,7 @@ function renderHtml() {
 
   const escapeHtml = ${escapeHtml.toString()};
 
-  // Match Pi's footer token count abbreviations.
-  function formatTokens(count) {
-    if (count < 1000) return String(count);
-    if (count < 10000) return (count / 1000).toFixed(1) + 'k';
-    if (count < 1000000) return Math.round(count / 1000) + 'k';
-    if (count < 10000000) return (count / 1000000).toFixed(1) + 'M';
-    return Math.round(count / 1000000) + 'M';
-  }
+  const formatTokens = ${formatTokens.toString()};
 
   function formatReadoutFields(readout) {
     const fields = [\`[M:\${readout.modelId}(+\${readout.level})]\`, \`[P:\${readout.provider}]\`];
@@ -5552,6 +5635,7 @@ function renderHtml() {
   }
 
   function slashKey(event) {
+    if (event.key === 'Enter' && composer.value.trimStart().split(/\\s/, 1)[0].toLowerCase() === '/whois') return;
     if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/clearqueue', '/theme', ...workerSessionNames].includes(composer.value.trim().toLowerCase())) return;
     renderSlash();
     if (event.key === 'Escape' && (slashMatches.length ||
@@ -5815,7 +5899,7 @@ function renderHtml() {
       for (const part of [stamp, workerUiText('span', bitchxNoticeBanner), nick, open, host, close,
         workerUiText('span', ' has joined #' + m.channel + joinDuration(presentation.startupMs))]) div.appendChild(part);
     } else if (m.kind === "system") {
-      div.className = "msg system";
+      div.className = presentation === 'whois' ? 'msg system whois' : 'msg system';
       let prefix = "* ";
       if (currentTheme === "bitchx") prefix = '<span class="bitchx-system-marker">' + bitchxNoticeBanner.trimEnd() + '</span> ';
       else if (currentTheme === "mirc") prefix = "*** ";
@@ -5995,11 +6079,24 @@ function renderHtml() {
     return target.online && !!draft?.conversationId && draft.conversationId === target.conversationId &&
       draft.roomId === target.roomId && draft.memberId === target.memberId;
   }
+  const whoisNick = ${whoisNick.toString()};
+  const whoisUsage = 'Usage: /whois <nick> (current channel only).';
+  const whoisStale = 'WHOIS target changed. Edit the command and try again.';
+  const whoisUnreachable = 'WHOIS could not reach the board.';
 
   function sendTarget(text) {
     const [token, named] = text.trimStart().split(/\\s+/, 2);
     const cmd = token.toLowerCase();
     const room=currentRoom();
+    if (cmd === '/whois') {
+      const nick = whoisNick(text);
+      if (!nick) return {error: whoisUsage};
+      const local = nick.toLowerCase();
+      const member = room?.members?.find(m => m.nick === local);
+      if (member) return {target: memberTarget(room, member)};
+      if (!room?.members && room?.name === local && ['rpc', 'attached'].includes(room.type)) return {target: room};
+      return {error: 'No such nick in #' + currentChannel + ': ' + nick + '.'};
+    }
     if (text===openAllCommand) return room?.members ? {target:room} : {error:'Not a current shared room.'};
     const words=text.trim().split(/\\s+/);
     if (cmd==='/open' && named && !named.startsWith('--')) {
@@ -6018,6 +6115,48 @@ function renderHtml() {
     if (cmd === slapCommand) return resolveSlap(text, channels);
     const name = named && ['/open', '/kill'].includes(cmd) ? sanitizeTarget(named) : currentChannel;
     return { target: channels.find(c => c.name === name) || { name } };
+  }
+
+  async function showWhois(text, request) {
+    const notice = body => {
+      const pinned = logPinned();
+      appendMsgDom({ channel: currentChannel, kind: 'system', presentation: 'whois', text: body });
+      if (pinned) log.scrollTop = log.scrollHeight;
+    };
+    const {target, error} = sendTarget(text);
+    if (error === whoisUsage) return notice(error);
+    if (!controlsConnected || reconciling) return notice('WHOIS unavailable while the board is disconnected.');
+
+    const draft = draftFor;
+    const matches = now => now && draft?.text === text && now.name === draft.name &&
+      now.controlView === draft.view && now.generation === draft.generation &&
+      now.roomId === draft.roomId && now.memberId === draft.memberId && now.targetToken === draft.targetToken;
+    if ((target || draft?.name) && !matches(target)) return notice(whoisStale);
+    if (error) return notice(error);
+
+    const connection = connectionEpoch;
+    let data;
+    try {
+      const response = await fetch('/api/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Troutline-Room-Request': '1' },
+        signal: AbortSignal.timeout(${PROMPT_BROWSER_TIMEOUT}),
+        body: JSON.stringify({ channel: target.name, view: draft.view ?? null, generation: draft.generation ?? null, ...targetFence(target), text }),
+      });
+      if (response.ok) data = await response.json();
+    } catch {
+      // A read-only lookup needs no delivery receipt or recovery draft.
+    }
+    if (connection !== connectionEpoch || !controlsConnected || reconciling || request.navigation !== navigation ||
+        request !== pendingDraft || request.revision !== draftRevision || composing || composer.value !== text ||
+        !matches(sendTarget(text).target)) return;
+    if (data?.ok === true && typeof data.whois === 'string') {
+      composer.value = '';
+      updateDraft();
+      notice(data.whois);
+    } else {
+      notice(data?.error === 'stale' ? whoisStale : whoisUnreachable);
+    }
   }
 
   async function postPrompt(prompt, body) {
@@ -6303,7 +6442,8 @@ function renderHtml() {
       appendMsgDom({channel:currentChannel,kind:'system',text:trimmed.trimEnd()===token ? scanRoster(currentRoom()):'Usage: /scan (current channel only).'});
       composer.value='';updateDraft();if (pinned) log.scrollTop=log.scrollHeight;return;
     }
-    if (text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
+    const whois = token.toLowerCase() === '/whois';
+    if (!whois && text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
       showControlResult(multilineCommandNotice, true);
       return;
     }
@@ -6329,8 +6469,9 @@ function renderHtml() {
     slashDismissed = text;
     closeSlash();
     const clearQueue = token.toLowerCase() === '/clearqueue';
-    if (clearQueue || picker || slap || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
     try {
+      if (whois) return await showWhois(text, request);
+      if (clearQueue || picker || slap || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
       const noticeRevision = controlNoticeRevision;
       const data = await sendRaw(text, request);
       if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
@@ -6841,6 +6982,12 @@ async function routeRequest(req, res, url, base, local) {
     const destination =
       cmd === '/open' && !memberFlag && parts[1] && meta.channels[sanitizeChannel(parts[1])];
     if (cmd === '/scan') return controlResponse(res, rejected('browser-only'));
+    if (cmd === '/whois') {
+      const invalid = sharedTransport(req);
+      if (invalid || Buffer.byteLength(body.text) > 32768)
+        return controlResponse(res, rejected('invalid'), invalid || 413);
+      return controlResponse(res, inspectNick(channel, body));
+    }
     const picker = settingsPickerAction(text);
     if (picker) {
       const invalid = sharedTransport(req);
