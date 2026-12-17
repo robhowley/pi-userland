@@ -5209,13 +5209,12 @@ test.each(['stop', 'foreign listener', 'replaced store'] as const)(
         await expectNewWatchBoard(old, 'recovered');
         // Fail a later candidate during startup rather than import and stop with no HTTP board.
         const original = await fs.readFile(path.join(source.dir, 'board.mjs'), 'utf8');
-        await source.replace(
-          'board.mjs',
-          original.replace(
-            'if (managed) openStore(expectedStoreId);',
-            "if (managed) throw new Error('fixture startup failure');",
-          ),
+        const failing = original.replace(
+          '  if (managed) physicalDir = openStore(expectedStoreId);',
+          "  if (managed) throw new Error('fixture startup failure');\n$&",
         );
+        expect(failing !== original, 'managed startup injection did not match').toBe(true);
+        await source.replace('board.mjs', failing);
         await waitFor(
           () => worker.board.stderr().includes('fixture startup failure'),
           'failed replacement startup',
