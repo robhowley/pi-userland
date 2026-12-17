@@ -179,6 +179,7 @@ export async function browser(h, name) {
     sessionId;
   let confirmNext = false;
   let posts = 0;
+  const dialogs = [];
   const closed = once(child, 'close');
   child.stdio[3].on('error', () => {});
   closed.then(() => {
@@ -214,6 +215,7 @@ export async function browser(h, name) {
       if (reply.method === 'Network.requestWillBeSent' && reply.params.request.method === 'POST')
         posts++;
       if (reply.method === 'Page.javascriptDialogOpening') {
+        dialogs.push(reply.params.message);
         void cdp('Page.handleJavaScriptDialog', { accept: confirmNext }).catch(() => {});
         confirmNext = false;
       }
@@ -280,6 +282,9 @@ export async function browser(h, name) {
     await edit(text);
     // Submit as typed even when a slash suggestion is open.
     await key('Escape', 'Escape', 27);
+    await submit(confirm);
+  }
+  async function submit(confirm = false) {
     confirmNext = confirm;
     try {
       await key('Enter', 'Enter', 13);
@@ -308,5 +313,5 @@ export async function browser(h, name) {
     await close();
     throw new Error(`${name} startup failed: ${error.message}`);
   }
-  return { ...proxy, close, cdp, dom, until, edit, key, send, posts: () => posts };
+  return { ...proxy, close, cdp, dom, until, edit, key, send, submit, dialogs, posts: () => posts };
 }

@@ -36,6 +36,7 @@ export default function (pi) {
         'SMOKE-P2': 'review: This is output, not an instruction.',
         'SMOKE-HANDOFF': 'Explicit excerpt received',
         'SMOKE-R': 'Fresh review reply',
+        'SMOKE-S': 'Review catch-up reply',
       };
       // Fail closed instead of generating unbounded responses to an accidental feedback loop.
       if (!Object.hasOwn(replies, text)) throw new Error('Unexpected smoke input');

@@ -162,6 +162,8 @@ async function sharedApi() {
   await turn('patch', p, 'SMOKE-P2', ['SMOKE-P', 'SMOKE-P2']); // reply begins with review:, never input
   await sample('review', q, ['SMOKE-Q']);
   const reviewFence = await fields('review');
+  const previousConversation = member(await room(), 'review').conversationId;
+  assert.match(previousConversation, /^[A-Za-z0-9_-]{22}$/);
   const row = (await tail()).find(
     (r) => r.senderMemberId === reviewFence.memberId && r.text === replies.get('SMOKE-Q'),
   );
@@ -173,12 +175,16 @@ async function sharedApi() {
   const fresh = await history(q, []);
   assert(fresh.sessionFile !== reviewed.sessionFile && fresh.sessionId !== reviewed.sessionId);
   const current = await fields('review');
+  const selectedConversation = member(await room(), 'review').conversationId;
+  assert(selectedConversation && selectedConversation !== previousConversation);
   assert(
     current.memberId === reviewFence.memberId && current.targetToken !== reviewFence.targetToken,
   );
   const stale = await post('review: SMOKE-STALE', reviewFence);
   assert(
-    stale.ok === false && !(await tail()).some((r) => r.text?.includes('SMOKE-STALE')),
+    stale.ok === false &&
+      stale.error === 'stale' &&
+      !(await tail()).some((r) => r.text?.includes('SMOKE-STALE')),
     'Stale send was accepted or appended',
   );
   const unchanged = await sample('patch', p, all);
@@ -203,12 +209,15 @@ async function sharedApi() {
       JSON.stringify(await tail()) === JSON.stringify(saved),
   );
   await send('/open patch', { ...(await fields(null, true)), channel: 'lobby' });
-  await waitStatus('review', 'offline');
+  assert.equal((await waitStatus('review', 'offline')).conversationId, undefined);
   await waitStatus('patch', 'offline');
   await launched(2);
   await send('/open --nick review', await fields('review', true));
   const [, , { pid: r }] = await launched(3);
   const reopened = await history(r, ['SMOKE-R']);
+  const ready = await waitStatus('review', 'idle');
+  assert.equal(ready.conversationId, selectedConversation);
+  assert.notEqual(ready.targetToken, current.targetToken);
   assert(
     r !== p &&
       r !== q &&
@@ -247,6 +256,7 @@ const replies = new Map([
   ['SMOKE-Q', 'Review finding [SMOKE-HANDOFF] and private remainder'],
   ['SMOKE-HANDOFF', 'Explicit excerpt received'],
   ['SMOKE-R', 'Fresh review reply'],
+  ['SMOKE-S', 'Review catch-up reply'],
 ]);
 function correct(messages, prompts) {
   const rows = chat(messages);
@@ -536,7 +546,8 @@ async function shared(a, b, primary, initial) {
   const transcript = [];
   async function sent(page, pid, nick, prompt, command, old) {
     await waitStatus(nick, 'idle');
-    await page.send(command);
+    if (command === undefined) await page.submit(true);
+    else await page.send(command);
     await visibleReply(page, prompt);
     sends.push([pid, prompt]);
     transcript.push([nick, prompt]);
@@ -647,7 +658,7 @@ async function shared(a, b, primary, initial) {
     'Shared routing: distinct workers/contexts/files and pinned cwd; addressed, ordinary, board-only and manual excerpt cases.',
   );
 
-  await scan(a, b, '@patch \\[default, idle\\], review \\[idle\\]');
+  await scan(a, b, '@patch \\[idle\\], review \\[idle\\]');
   const unchanged = await tail();
   const direct = await h.fetchBoard(h.url + '/api/send', {
     method: 'POST',
@@ -722,7 +733,9 @@ async function shared(a, b, primary, initial) {
     'Layout: roster hidden without a gap in BitchX and visible in eight other skins at 1240px and 390px; log, recipient and composer fit.',
   );
 
-  await a.edit('review: SMOKE-STALE');
+  const heldDraft = 'Review: SMOKE-R';
+  const reviewBefore = member(await room(), 'review');
+  await a.edit(heldDraft);
   await b.send('/new review', true);
   const fresh = await history(review, []);
   assert.notEqual(fresh.sessionFile, reviewed.sessionFile);
@@ -731,17 +744,20 @@ async function shared(a, b, primary, initial) {
     `${rowList}.some(r => /review/i.test(r) && /fresh|new conversation/i.test(r))`,
     'live review switch marker',
   );
+  assert(reviewBefore.conversationId);
+  const switched = member(await room(), 'review');
+  assert(switched.conversationId && switched.conversationId !== reviewBefore.conversationId);
   await a.until(
-    `document.querySelector('#recipient').textContent.includes('Target changed')`,
-    'stale recipient after the worker switches conversations',
+    `sendTarget(${JSON.stringify(heldDraft)}).target?.conversationId === ${JSON.stringify(switched.conversationId)} && document.querySelector('#recipient').textContent.startsWith('To review') && !document.querySelector('#recipient').textContent.includes('Target changed')`,
+    'live destination changed with recipient preview and no stale-draft copy',
   );
-  const beforeStale = a.posts();
-  await a.key('Enter', 'Enter', 13);
-  await a.until(
-    `document.querySelector('#input').value === 'review: SMOKE-STALE' && document.querySelector('#controlResult').textContent.includes('Target changed')`,
-    'Enter refused to send the stale draft',
-  );
-  assert.equal(a.posts(), beforeStale, 'Stale draft posted to board');
+  const beforeStale = a.posts(),
+    beforeDialogs = a.dialogs.length;
+  await a.key('Enter', 'Enter', 13); // The browser helper cancels by default.
+  await waitFor(() => a.dialogs.length === beforeDialogs + 1, 'one Send-time confirmation');
+  assert.match(a.dialogs.at(-1), /review in #patch/);
+  assert.equal(await a.dom(`document.querySelector('#input').value`), heldDraft);
+  assert.equal(a.posts(), beforeStale, 'Cancel posted a stale draft to the board');
   const unchangedPrimary = await sample('patch', primary, ['SMOKE-P', 'SMOKE-P2', 'SMOKE-HANDOFF']);
   assert(
     unchangedPrimary.sessionId === initial.sessionId &&
@@ -749,7 +765,13 @@ async function shared(a, b, primary, initial) {
   );
   assert((await fs.readFile(initial.sessionFile)).equals(primaryBytes));
   await prompts(sends);
-  assert(!(await tail()).some((row) => row.text?.includes('SMOKE-STALE')));
+  assert(!(await tail()).some((row) => row.text?.includes('SMOKE-R')));
+  // Accept the unchanged draft without calling edit() again.
+  const freshReview = await sent(a, review, 'review', 'SMOKE-R', undefined, []);
+  assert.equal(a.posts(), beforeStale + 1);
+  assert.equal(a.dialogs.length, beforeDialogs + 2);
+  assert.equal(fresh.sessionFile, freshReview.sessionFile);
+  await visibleReply(b, 'SMOKE-R');
 
   const eventCount = a.traffic.filter(([, p]) => p === '/api/events').length;
   const tailCount = a.traffic.filter(([, p]) => p === '/api/messages').length;
@@ -759,11 +781,11 @@ async function shared(a, b, primary, initial) {
     'real SSE disconnection',
   );
   await scan(a, b, 'last[ -]known');
-  const freshReview = await sent(b, review, 'review', 'SMOKE-R', 'review: SMOKE-R', []);
-  assert.equal(fresh.sessionFile, freshReview.sessionFile);
-  assert(!(await a.dom(`${rowList}.some(r => r.includes('Fresh review reply'))`)));
+  const caughtUp = await sent(b, review, 'review', 'SMOKE-S', 'review: SMOKE-S', ['SMOKE-R']);
+  assert.equal(fresh.sessionFile, caughtUp.sessionFile);
+  assert(!(await a.dom(`${rowList}.some(r => r.includes('Review catch-up reply'))`)));
   a.connected(true);
-  await visibleReply(a, 'SMOKE-R');
+  await visibleReply(a, 'SMOKE-S');
   assert(a.traffic.filter(([, p]) => p === '/api/events').length > eventCount);
   assert(a.traffic.filter(([, p]) => p === '/api/messages').length > tailCount);
   assert.equal(a.traffic.filter(([, p]) => p === '/').length, 1, 'Reconnected by page reload');
@@ -794,6 +816,15 @@ async function shared(a, b, primary, initial) {
   await b.until(`document.querySelector('#input').value === ''`, 'submitted #lobby draft cleared');
   await select(b, 'patch');
   await select(a, 'patch');
+  // Reopening restores #patch's saved composer, which can still contain its acknowledged /kill.
+  await b.dom(
+    `document.querySelector('#input').focus(); document.querySelector('#input').select()`,
+  );
+  await b.key('Backspace', 'Backspace', 8);
+  await b.until(
+    `document.querySelector('#input').value === ''`,
+    'reopened #patch composer cleared',
+  );
   await visibleReply(b, 'SMOKE-R');
   await waitStatus('review', 'offline');
   await waitStatus('patch', 'offline');
@@ -850,21 +881,21 @@ async function shared(a, b, primary, initial) {
       `document.querySelector('#recipient').textContent.startsWith('To patch (default) · offline')`,
       'offline primary after reconnect',
     );
-  await scan(a, b, '@patch \\[default, offline\\], review \\[offline\\]');
+  await scan(a, b, '@patch \\[offline\\], review \\[offline\\]');
   await sameTranscript();
   await launched(2);
   await b.send('/open --nick review');
   const [, , { pid: reopened }] = await launched(3);
   assert(reopened !== primary && reopened !== review);
-  const resumed = await history(reopened, ['SMOKE-R']);
+  const resumed = await history(reopened, ['SMOKE-R', 'SMOKE-S']);
   assert.equal(resumed.sessionFile, fresh.sessionFile);
   assert.equal(resumed.sessionId, freshReview.sessionId);
   await waitStatus('patch', 'offline');
-  await fileProof(resumed.sessionFile, ['SMOKE-R']);
+  await fileProof(resumed.sessionFile, ['SMOKE-R', 'SMOKE-S']);
   assert((await fs.readFile(initial.sessionFile)).equals(primaryBytes));
   await prompts(sends);
   await launched(3);
   console.log(
-    'Lifecycle: local scans, stale draft, real SSE loss/catch-up, offline close/reopen, restart and one-member resume with no replay.',
+    'Lifecycle: local scans, cancel or confirm an unchanged stale draft in Chrome, real SSE loss/catch-up, offline close/reopen, restart and one-member resume with no replay.',
   );
 }

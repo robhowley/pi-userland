@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolveBoardDir, boardStoreId } from './board-location.mjs';
@@ -2231,8 +2231,16 @@ function getChannelList() {
         const key = memberKey(c.name, m);
         const slot = slots.get(key);
         const w = rpcWorkers.get(key);
+        // UI continuity only. Admission still uses the live member token and Pi state.
+        const conversationId =
+          w?.ready &&
+          createHash('sha256')
+            .update(JSON.stringify([roomId, m.id, w.sessionId, w.sessionFile]))
+            .digest('base64url')
+            .slice(0, 22);
         return {
           ...m,
+          ...(conversationId && { conversationId }),
           status: workerClosing(key) ? 'closing' : slot.status,
           busy: slot.busy || !!w?.reservation,
           ...(canDeferPrompt(w, true) && { deferText: true }),
@@ -2817,7 +2825,8 @@ async function sharedSend(channel, token, text, body, author, res) {
   if (!addressed && !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(rawNick))
     return rejected('Use an exact local nick.');
   const nick = addressed ? addressed.nick : rawNick.toLowerCase();
-  if (!shared.members.some((m) => m.nick === nick)) return rejected(`Unknown member: ${nick}.`);
+  if (!shared.members.some((m) => m.nick === nick))
+    return addressed && !followUp && body.memberId ? stale() : rejected(`Unknown member: ${nick}.`);
   const slot = fencedSlot(channel, body, nick);
   if (!slot || ((memberFlag || cmd === '/part') && !fencedRoom(channel, body, true)))
     return stale();
@@ -4469,6 +4478,7 @@ function renderHtml() {
     for (const ch of list) ch.startup = startupClock(ch.startup, previous.get(ch.name));
     closedRooms = list.filter(c => c.closed);
     channels = list.filter(c => !c.closed);
+    rosterNeedsRefresh = false;
     renderQueuedPrompts();
     renderDetachedPrompts();
   }
@@ -4490,6 +4500,7 @@ function renderHtml() {
   let clockHandle;
   let startupTimer;
   let channelUpdates = 0;
+  let rosterNeedsRefresh = false;
   let logChannel;
   let logGeneration;
   let tailSequence=0, connectionEpoch=0;
@@ -4953,10 +4964,8 @@ function renderHtml() {
     const {nick}=addressPrompt(text,room.name);
     const m=room.members.find(m=>m.nick===nick);
     const command=text.startsWith('/') && sendTarget(text);
-    const stale=!command && composer.value && (draftFor?.roomId!==room.roomId || draftFor.memberId!==m?.id || draftFor.targetToken!==m?.targetToken);
     line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) : 'To '+nick+(m?.id===room.defaultMemberId?' (default)':'')+' · '+(!controlsConnected || reconciling?'disconnected; last known':!m?'unknown member':m.busy?'busy':m.status)+(m?.readout?' · '+m.readout.modelId:'');
     if (composer.value===openAllCommand) line.textContent=(draftFor?.sending?'Opening offline members in #':'Offline members in #')+room.name;
-    if (stale) line.textContent+=' · Target changed; edit the draft.';
     const notice=draftFor?.retryNotice || draftFor?.inviteNotice;
     if (notice) line.textContent+=' · '+notice;
     if (/^[A-Za-z0-9_][A-Za-z0-9_-]*:(?:\\s|$)/.test(text)) {
@@ -5472,7 +5481,24 @@ function renderHtml() {
     closeStaleSessionDialog();
     const text = composer.value;
     const { target } = sendTarget(text);
-    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision };
+    const room = currentRoom();
+    const plain = /^[^/!]/.test(text.trimStart());
+    let chatTarget = text.trim() ? draftFor?.chatTarget : undefined;
+    // null records that a plain draft started before it had a shared destination.
+    if (plain && !room?.members) chatTarget ??= null;
+    if (plain && room?.members && chatTarget !== null) {
+      const { nick, payload } = addressPrompt(text, room.name);
+      const fresh = !disconnected && !rosterNeedsRefresh;
+      const previous = room.members.find(m => m.nick === chatTarget?.nick);
+      // Completing a nick before writing the body can select a member even if the default is offline.
+      const completingAddress = !payload && !chatTarget?.conversationId && nick.startsWith(draftFor?.text?.trim().toLowerCase() ?? '');
+      if (!chatTarget || (target && nick !== chatTarget.nick && fresh &&
+          (completingAddress || sameChatConversation(chatTarget, memberTarget(room, previous))))) {
+        chatTarget = { nick, roomId: room.roomId, memberId: target?.memberId,
+          conversationId: fresh && target?.online ? target.conversationId : undefined };
+      }
+    }
+    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatTarget };
     renderRecipient();
     slashDismissed = undefined;
     if (el('controlResult').textContent === multilineCommandNotice) showControlResult('');
@@ -5713,6 +5739,23 @@ function renderHtml() {
     recovery.append(workerUiText('summary', label));
     if (prompt.error) recovery.append(workerUiText('p', prompt.error));
     recovery.append(field);
+    const canRestore = () => currentChannel === prompt.channel && currentRoom()?.roomId;
+    if (prompt.stale && canRestore()) {
+      const restore = workerUiText('button', 'Restore unsent draft');
+      restore.type = 'button';
+      restore.onclick = () => {
+        if (!canRestore() || localPrompts.get(prompt.submissionId) !== prompt) return;
+        if (composer.value || composing || screenshot) return showControlResult('Clear the composer before restoring this draft.');
+        composer.value = prompt.draft;
+        updateDraft();
+        draftFor.chatTarget = prompt.chatTarget;
+        localPrompts.delete(prompt.submissionId);
+        renderLocalPrompts();
+        renderDetachedPrompts();
+        composer.focus();
+      };
+      recovery.append(restore);
+    }
     return recovery;
   }
 
@@ -5928,11 +5971,29 @@ function renderHtml() {
     log.scrollTop = log.scrollHeight;
   }
 
-  async function loadChannels() {
-    const updates = channelUpdates;
-    const res = await fetch("/api/channels");
+  async function loadChannels(signal) {
+    const updates = ++channelUpdates;
+    const res = await fetch('/api/channels', { signal });
+    if (!res.ok) throw new Error('Unable to load channels');
     const list = await res.json();
     if (updates === channelUpdates) setChannels(list);
+  }
+
+  async function refreshChatRoster() {
+    const previous = channels;
+    try {
+      await loadChannels(AbortSignal.timeout(5000));
+    } catch {
+      // Keep the old roster for preview only when refresh fails.
+    }
+    if (channels === previous) return false;
+    renderTabs();
+    return true;
+  }
+
+  function sameChatConversation(draft, target) {
+    return target.online && !!draft?.conversationId && draft.conversationId === target.conversationId &&
+      draft.roomId === target.roomId && draft.memberId === target.memberId;
   }
 
   function sendTarget(text) {
@@ -5960,7 +6021,7 @@ function renderHtml() {
   }
 
   async function postPrompt(prompt, body) {
-    let status = 'delivery unknown', error = controlErrors.unknown;
+    let status = 'delivery unknown', error = controlErrors.unknown, stale = false;
     try {
       const response = await fetch('/api/send', {
         method: 'POST',
@@ -5976,17 +6037,21 @@ function renderHtml() {
         prompt.receipt = row;
       } else if (response.status < 500 && result?.ok === false && typeof result.error === 'string' && result.error !== 'unknown') {
         status = 'not sent';
-        error = result.error === 'pending' ? undefined : controlErrors[result.error] || result.error;
+        stale = !!prompt.roomId && result.error === 'stale';
+        error = stale ? 'The destination changed before sending.' :
+          result.error === 'pending' ? undefined : controlErrors[result.error] || result.error;
       }
     } catch {
       // The request may already have run. Keep the original text for explicit recovery, never replay it.
     }
     if (!localPrompts.has(prompt.submissionId)) return; // SSE or history already proved acceptance.
-    if (!prompt.receipt) Object.assign(prompt, { status, error });
+    if (!prompt.receipt) Object.assign(prompt, { status, error, stale });
+    if (stale) rosterNeedsRefresh = true;
     const pinned = logPinned();
     renderLocalPrompts();
     renderDetachedPrompts();
     if (pinned) log.scrollTop = log.scrollHeight;
+    if (stale) await refreshChatRoster();
   }
 
   async function sendRaw(text, request) {
@@ -5996,12 +6061,20 @@ function renderHtml() {
     const [token] = text.trimStart().split(/\\s+/, 1);
     const cmd = token.toLowerCase();
     const slap = cmd === slapCommand;
+    const plain = /^[^/!]/.test(token) && currentChannel !== 'lobby';
+    const connection=connectionEpoch;
+    const ownsDraft = value => request && request === pendingDraft && request.revision === draftRevision && !composing && composer.value === value;
+    const sharedChat = plain && !!(currentRoom()?.roomId || draftFor?.roomId || draftFor?.chatTarget);
+    if (sharedChat && (disconnected || rosterNeedsRefresh)) {
+      const refreshed = await refreshChatRoster();
+      if (!ownsDraft(text) || nav !== navigation || connection !== connectionEpoch) return;
+      if (!refreshed) return {ok:false,error:'Could not refresh the room roster. Try again.'};
+    }
     const { target, error } = sendTarget(text);
     if (error) return { ok: false, error };
-    const connection=connectionEpoch;
+    if (sharedChat && !target.roomId) return {ok:false,error:'Not a current shared room.'};
     const shared=!!(target.roomId || draftFor?.roomId);
     if (shared && token.startsWith('!')) return {ok:false,error:'invalid'};
-    const plain = !token.startsWith('/') && !token.startsWith('!') && target.name !== 'lobby';
     const picker = settingsPickerAction(text);
     const workerSession = workerSessionNames.includes(cmd);
     const privateSession = workerSession && cmd !== '/new';
@@ -6009,7 +6082,7 @@ function renderHtml() {
     const lifecycle=['/invite','/part','/kill','/open','/topic'].includes(cmd);
     if (!shared && cmd==='/invite' && (draftFor?.view!==target.controlView || draftFor?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
     if (shared && !plain && (!controlsConnected || reconciling || loadingHistory || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
-    if (shared && (!draftFor || draftFor.roomId!==target.roomId || draftFor.memberId!==target.memberId || draftFor.targetToken!==target.targetToken || (lifecycle && draftFor.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
+    if (shared && !plain && (!draftFor || draftFor.roomId!==target.roomId || draftFor.memberId!==target.memberId || draftFor.targetToken!==target.targetToken || (lifecycle && draftFor.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
     if (picker && target.type !== 'rpc') return {ok:false,error:'settings-worker'};
     if (picker && (!controlsConnected || !target.controlView)) return {ok:false,error:'offline'};
     if ((scopedSessionCommand || picker) && (draftFor?.view !== target.controlView || draftFor?.generation !== target.generation || (picker && draftFor?.name !== target.name))) return {ok:false,error:'stale'};
@@ -6031,7 +6104,7 @@ function renderHtml() {
     if (slap && !shared) {
       if (draftFor?.text !== text || draftFor.name !== target.name || staleDraft || draftFor.view !== target.controlView)
         return { ok: false, error: 'Slap target changed. Check the session and edit the command before retrying.' };
-    } else if (request && staleDraft) {
+    } else if (request && staleDraft && !sharedChat) {
       if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
       draftFor = { name: target.name, generation: target.generation };
     }
@@ -6042,7 +6115,6 @@ function renderHtml() {
     const targetView = target.controlView ?? null;
     const view = shared || picker ? targetView : slap ? draftFor.view ?? null : needsLiveView ? controlView : targetView;
     const generation = slap ? draftFor.generation ?? null : target.generation;
-    const ownsDraft = value => request && request === pendingDraft && request.revision === draftRevision && !composing && composer.value === value;
     const clearDraft = () => {
       composer.value = '';
       draftFor = undefined;
@@ -6058,7 +6130,17 @@ function renderHtml() {
       const body = JSON.stringify({ channel, view, generation, ...targetFence(target), text, author: localNick, submissionId });
       if (utf8.encode(body).length > (shared ? 65536 : 8 * 1024 * 1024)) return {ok:false,error:'invalid'};
       const blocked = shared && (target.waiting ? controlErrors['needs-reply'] : !target.online ? controlErrors.offline : undefined);
-      const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId,
+      const chatTarget = draftFor?.chatTarget;
+      if (sharedChat && !blocked) {
+        if (!sameChatConversation(chatTarget, target) &&
+            !confirm('This draft was written for a different or unverified conversation. Send it to ' + target.nick + ' in #' + channel + '?')) return;
+        const now = sendTarget(text).target;
+        if (!ownsDraft(text) || nav !== navigation || connection !== connectionEpoch || rosterNeedsRefresh ||
+            !now?.online || now.waiting || now.roomId !== target.roomId || now.memberId !== target.memberId ||
+            now.targetToken !== target.targetToken || now.controlView !== target.controlView ||
+            now.generation !== target.generation || now.conversationId !== target.conversationId) return;
+      }
+      const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId, chatTarget,
         generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
         ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
       clearDraft();
@@ -6795,7 +6877,12 @@ async function routeRequest(req, res, url, base, local) {
       if (channel?.shared && (channel.shared.closed || !fencedRoom(channel, body, true)))
         return controlResponse(res, stale());
     } else if (memberFlag || cmd === '/part' || body.roomId !== undefined)
-      return controlResponse(res, rejected('Not a current shared room.'));
+      return controlResponse(
+        res,
+        body.roomId !== undefined && /^[^/!]/.test(token)
+          ? stale()
+          : rejected('Not a current shared room.'),
+      );
     if (
       rpcWorkers.get(ch)?.enrolling ||
       (destination && rpcWorkers.get(destination.name)?.enrolling)
