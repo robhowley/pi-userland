@@ -571,22 +571,27 @@ export async function runWorkerControl(worker, control, signal, admitCompact) {
     }
     return admitCompact && reply.error !== 'failed' ? failed('unknown') : reply;
   }
-  const stats = await rpc(worker, { type: 'get_session_stats' }, signal);
-  if (!stats.ok) return stats;
-  const { totalMessages: messages, toolCalls, tokens } = stats.data ?? {};
-  if (!isCount(messages) || !isCount(toolCalls) || !isCount(tokens?.total)) return failed('failed');
+  const counts = await readWorkerCounts(worker, { signal });
+  if (!counts.ok) return counts;
   const available = await rpc(worker, { type: 'get_available_thinking_levels' }, signal);
   if (!available.ok && available.error !== 'failed') return available;
   const levels = thinkingLevels(available.data?.levels);
   if (available.ok && !levels?.length) return failed('failed');
   return {
-    ok: true,
     ...snapshot,
-    messages,
-    toolCalls,
-    tokens: tokens.total,
+    ...counts,
     levels: available.ok ? levels : null,
   };
+}
+
+export async function readWorkerCounts(worker, { signal, expectedSession } = {}) {
+  const stats = await rpc(worker, { type: 'get_session_stats' }, signal);
+  if (!stats.ok) return stats;
+  if (expectedSession && !matchesWorkerSession(expectedSession, stats.data))
+    return failed('failed');
+  const { totalMessages: messages, toolCalls, tokens } = stats.data ?? {};
+  if (!isCount(messages) || !isCount(toolCalls) || !isCount(tokens?.total)) return failed('failed');
+  return { ok: true, messages, toolCalls, tokens: tokens.total };
 }
 
 // Pi's get_fork_messages includes abandoned branches. Walk only the parent

@@ -47,6 +47,7 @@ import {
   readAssistantText,
   readForkPoints,
   readHtmlExport,
+  readWorkerCounts,
   refreshWorkerReadout,
   runWorkerControl,
   runWorkerReload,
@@ -148,7 +149,7 @@ const BOARD_COMMANDS = {
   '/session': {
     args: '[nick]',
     description:
-      'Show session status. In a shared room, also select whose status and dialogs to show.',
+      'Show session status privately (primary by default). An exact waiting nick opens its reply.',
   },
   '/followup': {
     args: '[nick:] <text>',
@@ -2699,6 +2700,38 @@ function sameSession(worker, data) {
     workerState(data)
   );
 }
+
+async function inspectSharedSession(slot, worker, body) {
+  const { name, nick, room } = slot;
+  const current = () =>
+    fencedSlot(meta.channels[room], body, nick) === slot &&
+    rpcWorkers.get(name) === worker &&
+    body.generation === (generations.get(name) ?? null) &&
+    !worker?.switchEvents;
+  const notice = (state, result) => ({ sessionStatus: { ...result, state, nick } });
+  if (!current()) return stale();
+  if (!worker?.ready)
+    return notice(workerClosing(name) ? 'closing' : slot.status, rejected('offline'));
+  if (body.view !== worker.view) return rejected('disconnected');
+
+  // These reads neither take the control lock (e.g. from a held compact) nor
+  // publish a readout. Both replies must describe the conversation being inspected.
+  const expectedSession = { sessionId: worker.sessionId, sessionFile: worker.sessionFile };
+  const reply = await rpc(worker, { type: 'get_state' });
+  if (!current()) return stale();
+  const snapshot = reply.ok && sameSession(expectedSession, reply.data);
+  const state =
+    snapshot?.compacting || worker.compacting
+      ? 'compacting'
+      : snapshot?.busy && slot.status === 'idle'
+        ? 'busy'
+        : slot.status;
+  if (!snapshot) return notice(state, reply.ok ? rejected('failed') : reply);
+  const counts = await readWorkerCounts(worker, { expectedSession });
+  if (!current()) return stale();
+  return notice(state, { ...snapshot, ...counts });
+}
+
 async function invite(channel, body, raw) {
   const nick = inviteNick(raw);
   if (!nick || !channel || channel.type !== 'rpc')
@@ -3256,10 +3289,7 @@ async function sharedSend(channel, token, text, body, author, res) {
       )
     ).result;
   } else if (cmd === '/session') {
-    const { result } = await dispatchSessionControl(slot, body.view, { action: 'status' });
-    if (result.error === 'unknown') return result;
-    if (!fencedSlot(meta.channels[room], body, nick)) return stale();
-    return result.error === 'disconnected' ? result : { sessionStatus: result, memberId: slot.id };
+    return inspectSharedSession(slot, worker, body);
   } else if (addressed) {
     if (followUp) {
       const control = parseControl({ action: 'followUp', text: addressed.payload });
@@ -3339,7 +3369,7 @@ async function settingsPicker(channel, action, body, res) {
   if (channel?.type !== 'rpc') return rejected('settings-worker');
   const ch = channel.name;
   const shared = !!channel.shared;
-  // The primary keeps the room's name and worker key. /session only selects status.
+  // The primary keeps the room's name and worker key.
   const target = shared ? fencedSlot(channel, body, ch) : channel;
   if (!target || (!shared && body.roomId !== undefined)) return stale();
   const worker = rpcWorkers.get(ch);
@@ -4980,7 +5010,7 @@ function renderHtml() {
   const offersCwdSuggestions = ${openCwdSuggestions.length > 0};
   const openArgsPrefix = ${OPEN_ARGS_PREFIX};
   const validOpenCwdName = ${validOpenCwdName.toString()};
-  let statusMemberId, statusToken, logRoomId;
+  let controlToken, logRoomId;
   let disconnected = false, reconciling = false;
   const drafts = new Map();
   const localPrompts = new Map();
@@ -5013,10 +5043,9 @@ function renderHtml() {
   function memberTarget(room, member) {
     return {...member, type:'rpc',name:room.name, nick:member?.nick,memberId:member?.id,roomId:room.roomId,revision:room.revision};
   }
-  function statusTarget(room=currentRoom()) {
+  function primaryTarget(room=currentRoom()) {
     if (!room?.members) return room;
-    const member=room.members.find(m=>m.id===statusMemberId) ?? room.members.find(m=>m.id===room.defaultMemberId);
-    return memberTarget(room, member);
+    return memberTarget(room, room.members.find(m=>m.id===room.defaultMemberId));
   }
   function targetFence(target) {
     return target?.roomId ? {roomId:target.roomId,memberId:target.memberId,targetToken:target.targetToken} : {};
@@ -5054,6 +5083,7 @@ function renderHtml() {
   let slashDismissed;
   let slashRequest;
   let pendingDraft;
+  let primaryUiSelection, primaryUiFetch;
   let uiSelection;
   let replyJump;
   let pasteState;
@@ -5215,13 +5245,15 @@ function renderHtml() {
     return fields;
   }
 
-  function waitingTarget(room) {
-    if (!controlsConnected || reconciling) return;
-    const live = target => target?.type === 'rpc' && target.online && target.waiting &&
+  function canOpenReply(target) {
+    return controlsConnected && !reconciling && target?.type === 'rpc' && target.online && target.waiting &&
       target.controlView && Number.isInteger(target.uiRevision);
-    if (!room?.members) return live(room) ? room : undefined;
+  }
+
+  function waitingTarget(room) {
+    if (!room?.members) return canOpenReply(room) ? room : undefined;
     // Roster order is stable; select one request before leaving the source room.
-    return room.members.map(member => memberTarget(room, member)).find(live);
+    return room.members.map(member => memberTarget(room, member)).find(canOpenReply);
   }
 
   function destinationLabel(target) {
@@ -5235,10 +5267,14 @@ function renderHtml() {
   function jumpToReply(name, key) {
     const target = waitingTarget(channels.find(room => room.name === name));
     if (!target || replyTargetKey(target) !== key) return showControlResult('That Pi request is no longer available.');
-    void switchChannel(name, { jump: { target, focus: composerFocusIfUnchanged() } });
+    openReply(target);
   }
 
-  function renderBitchx(cur, status) {
+  function openReply(target) {
+    void switchChannel(target.name, { jump: { target, focus: composerFocusIfUnchanged() } });
+  }
+
+  function renderBitchx(cur, primary, status) {
     const number = channels.indexOf(cur) + 1;
     const target = '#' + currentChannel;
     const top = el('bitchxTop');
@@ -5288,7 +5324,7 @@ function renderHtml() {
     }
 
     el('bitchxWindow').textContent = \`[W:\${number || '—'}/\${target}]\`;
-    const readout = controlsConnected && cur?.readout;
+    const readout = controlsConnected && primary?.readout;
     const fields = readout ? formatReadoutFields(readout) : ['[M:—]'];
     const title = readout ? \`\${readout.provider}/\${readout.modelId} • Thinking: \${readout.level}\` : '';
     ['bitchxModel', 'bitchxProvider', 'bitchxContext'].forEach((id, i) => {
@@ -5441,12 +5477,12 @@ function renderHtml() {
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
     el('lobbyHint').hidden = currentChannel !== 'lobby';
     renderRoster(cur);
-    const target = statusTarget(cur);
+    const target = primaryTarget(cur);
     syncWorkerUi(target);
-    const status = target?.status || cur?.status || 'idle';
+    const status = target?.status || 'idle';
     const pinned = logPinned();
     if (currentTheme === 'bitchx') {
-      renderBitchx(cur, controlsConnected ? status : 'disconnected');
+      renderBitchx(cur, target, controlsConnected ? status : 'disconnected');
       renderControls();
       if (pinned) log.scrollTop = log.scrollHeight;
       return;
@@ -5803,6 +5839,7 @@ function renderHtml() {
 
   function endReplyJump() {
     clearReplyJump();
+    primaryUiFetch = undefined;
     renderTabs();
     document.querySelector(currentTheme === 'bitchx' ? '#bitchxWindows [aria-current="true"]' : '#tabs .active')?.focus();
   }
@@ -5833,20 +5870,37 @@ function renderHtml() {
     if (uiFetch?.revision !== current.uiRevision) void loadWorkerUi(uiSelection, current.uiRevision, jump);
   }
 
+  function syncPrimaryUi(channel) {
+    // Even a guest reply jump uses the primary's fenced snapshot for the bar.
+    const selection = controlsConnected && !reconciling && channel?.controlView && Number.isInteger(channel.uiRevision)
+      ? workerUiSelection(channel) : undefined;
+    const old = primaryUiSelection;
+    if (selection?.channel !== old?.channel || selection?.view !== old?.view || selection?.generation !== old?.generation ||
+        selection?.roomId !== old?.roomId || selection?.memberId !== old?.memberId || selection?.targetToken !== old?.targetToken) {
+      primaryUiSelection = selection;
+      primaryUiFetch = undefined;
+      renderExtensionStatuses([]);
+    }
+    if (primaryUiSelection && primaryUiFetch?.revision !== channel.uiRevision) {
+      const request = primaryUiFetch = { revision: channel.uiRevision };
+      request.result = readWorkerUi(primaryUiSelection, request.revision).then(data => {
+        if (primaryUiFetch === request && data.ok) renderExtensionStatuses(data.statuses ?? []);
+        return data;
+      }, () => null);
+    }
+  }
+
   function syncWorkerUi(channel) {
+    syncPrimaryUi(channel);
     if (replyJump) return syncReplyJump();
-    const view = controlsConnected && channel?.controlView;
-    const generation = channel?.generation ?? null;
-    const selected = view && Number.isInteger(channel.uiRevision);
-    if (!selected || uiSelection?.view !== view || uiSelection?.channel !== channel.name || uiSelection?.generation !== generation || uiSelection?.targetToken !== channel?.targetToken) {
-      if (!selected && !uiSelection) return;
-      const lostReply = !view && uiSubmission && uiSelection?.channel === channel?.name && uiSelection?.generation === generation;
-      uiSelection = selected ? workerUiSelection(channel) : undefined;
+    if (uiSelection !== primaryUiSelection) {
+      const lostReply = !(controlsConnected && channel?.controlView) && uiSubmission &&
+        uiSelection?.channel === channel?.name && uiSelection?.generation === (channel?.generation ?? null);
+      uiSelection = primaryUiSelection;
       uiFetch = uiSubmission = undefined;
       renderWorkerDialog(null);
       el('workerUiHeading').hidden = true;
       el('workerUiFeedback').replaceChildren();
-      renderExtensionStatuses([]);
       showWorkerUiResult(lostReply ? uiDeliveryUnknown : '');
     }
     if (!uiSelection) return;
@@ -5859,29 +5913,33 @@ function renderHtml() {
     if (uiFetch?.revision !== channel.uiRevision) void loadWorkerUi(uiSelection, channel.uiRevision);
   }
 
-  async function loadWorkerUi(selection, revision, jump) {
-    const request = uiFetch = { revision };
+  async function readWorkerUi(selection, revision, signal) {
     const { channel, view, generation } = selection;
     const query = 'channel=' + encodeURIComponent(channel) + '&view=' + encodeURIComponent(view) +
       '&generation=' + encodeURIComponent(generation ?? '') + '&revision=' + revision;
+    const res = await fetch('/api/worker-ui?' + query + Object.entries(targetFence(selection)).map(([k,v])=>'&'+k+'='+encodeURIComponent(v)).join(''), {
+      cache: 'no-store', signal,
+    });
+    return res.json();
+  }
+
+  async function loadWorkerUi(selection, revision, jump) {
+    const request = uiFetch = { revision };
     try {
-      const res = await fetch('/api/worker-ui?' + query + Object.entries(targetFence(selection)).map(([k,v])=>'&'+k+'='+encodeURIComponent(v)).join(''), {
-        cache: 'no-store', ...(jump && { signal: AbortSignal.timeout(5000) }),
-      });
-      const data = await res.json();
+      const data = await (jump ? readWorkerUi(selection, revision, AbortSignal.timeout(5000)) : primaryUiFetch.result);
       if (uiFetch !== request || uiSelection !== selection) return;
       if (jump) {
         if (!data.ok || !data.dialog || (jump.token && jump.token !== data.dialog.token)) return unavailableReplyJump();
         if (!jump.token) showWorkerUiResult('');
         jump.token = data.dialog.token;
       }
-      if (!data.ok) {
-        if (data.error !== 'stale') showWorkerUiResult('Could not load extension UI. Switch away and back to check.');
+      if (!data?.ok) {
+        if (data?.error !== 'stale') showWorkerUiResult('Could not load extension UI. Switch away and back to check.');
         return;
       }
       renderWorkerDialog(data.dialog);
       const heading = el('workerUiHeading');
-      const title = '[#' + channel + (selection.nick?' / '+selection.nick:'') + '] Pi needs a reply' + (data.pending > 1 ? ' (' + data.pending + ' pending)' : '');
+      const title = '[' + destinationLabel({ name: selection.channel, nick: selection.nick }) + '] Pi needs a reply' + (data.pending > 1 ? ' (' + data.pending + ' pending)' : '');
       if (data.dialog && heading.textContent !== title) heading.textContent = title;
       if (jump) {
         heading.hidden = false;
@@ -5890,8 +5948,7 @@ function renderHtml() {
         jump.focus = undefined;
         return;
       }
-      renderExtensionStatuses(data.statuses);
-      const feedback = data.widgets.map(lines => workerUiText('pre', lines.join('\\n')));
+      const feedback = (data.widgets ?? []).map(lines => workerUiText('pre', lines.join('\\n')));
       if (data.notice) {
         const notice = workerUiText('p', '[' + data.notice.severity + '] ' + data.notice.text);
         notice.className = 'worker-ui-notice';
@@ -5939,7 +5996,10 @@ function renderHtml() {
     if (!result) return;
     try {
       await loadChannels();
-      if (uiSelection === selection) uiFetch = undefined;
+      if (uiSelection === selection) {
+        uiFetch = undefined;
+        if (selection === primaryUiSelection) primaryUiFetch = undefined;
+      }
       renderTabs();
     } catch { /* The event stream can refresh later. */ }
     if (uiForm === form) {
@@ -5964,12 +6024,12 @@ function renderHtml() {
   }
 
   function renderControls() {
-    const channel = statusTarget();
+    const channel = primaryTarget();
     const view = controlsConnected && !(channel?.roomId && reconciling) ? channel?.controlView || null : null;
     const hasSession = channel?.type === 'rpc' || channel?.type === 'attached';
-    if (view !== controlView || statusToken !== channel?.targetToken) {
+    if (view !== controlView || controlToken !== channel?.targetToken) {
       controlView = view;
-      statusToken = channel?.targetToken;
+      controlToken = channel?.targetToken;
       resetControls();
     }
     const room = currentRoom();
@@ -6271,21 +6331,19 @@ function renderHtml() {
     else if (action === 'model') showControlResult('Model changed for this session.');
   }
 
-  function showSessionStatus(status, memberId) {
-    if (memberId) {
-      statusMemberId = memberId;
-      renderTabs();
-    }
+  function showSessionStatus(status) {
+    const nick = status.nick ? status.nick + ': ' : '';
+    const state = status.state ? ' · State: ' + status.state : '';
     if (!status.ok) {
-      showControlResult(controlErrors[status.error] ||
-        (status.error === 'pending' ? 'Wait for the current session action to finish.' : 'Could not read session status.'));
+      const message = controlErrors[status.error] ||
+        (status.error === 'pending' ? 'Wait for the current session action to finish.' : 'Could not read session status.');
+      showControlResult(nick + message + state);
       return;
     }
-    const target = statusTarget();
-    const counts = target?.type === 'rpc'
+    const counts = status.messages !== undefined
       ? ' · ' + status.pending + ' queued · ' + status.messages + ' messages · ' + status.toolCalls + ' tool calls · ' + status.tokens + ' tokens'
       : '';
-    showControlResult((target?.nick ? target.nick + ': ' : '') + 'Thinking: ' + status.level + counts);
+    showControlResult(nick + 'Thinking: ' + status.level + counts + state);
   }
 
   function updateStatus(ch, status, busy, turnStart) {
@@ -6800,13 +6858,10 @@ function renderHtml() {
     if (currentChannel !== name) {
       if (replyJump) clearReplyJump();
       const parked = drafts.get(name);
-      const priorStatus = statusMemberId;
-      statusMemberId = parked?.jumpStatus;
-      if (parked) delete parked.jumpStatus;
       // Dismiss old typing focus, not a deliberate composer interaction while navigation was pending.
       if (narrow && activityAtStart === composerActivity && document.activeElement === composer) composer.blur();
       if (jump || screenshot || currentRoom()?.members || roomId || draftFor?.roomId || parked) {
-        drafts.set(currentChannel,{text:composer.value,fence:draftFor,screenshot, jumpStatus: jump ? priorStatus : undefined,
+        drafts.set(currentChannel,{text:composer.value,fence:draftFor,screenshot,
           ...(jump && {selection:[composer.selectionStart, composer.selectionEnd]})});
         composer.value=parked?.text || ''; draftFor=parked?.fence;draftRevision++;
         if (parked?.selection) composer.setSelectionRange(...parked.selection);
@@ -6821,7 +6876,6 @@ function renderHtml() {
       replyJump = jump;
       uiSelection = workerUiSelection(jump.target);
       el('workerUiFeedback').replaceChildren();
-      renderExtensionStatuses([]);
       el('replyJumpDone').hidden = false;
       showWorkerUiResult('Opening reply in ' + destinationLabel(jump.target) + '…');
       if (sameLog && !historyFailed) {
@@ -6967,6 +7021,8 @@ function renderHtml() {
     }
     if (room?.members) {
       if (browserChatCommands.includes(cmd)) return {target:room};
+      if (cmd === '/session' && named && (words.length !== 2 || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(named)))
+        return {error:'Use an exact local nick.'};
       if (cmd === '/compact') {
         const nick = compactNick(text);
         if (nick === undefined) return {error:'Usage: /compact [--nick <nick>].'};
@@ -7174,6 +7230,9 @@ function renderHtml() {
     }
     if (clearedAlias) clearDraft();
     if (request?.alias?.action === 'compact') showControlResult('');
+    // The reply has its own fences and must not wait for (or follow a newer
+    // request after) the status RPC. Never pick another member for a named read.
+    if (shared && cmd === '/session' && text.trim() !== token && canOpenReply(target)) openReply(target);
     let data, submittedChoice = false;
     try {
       const post = choice => fetch('/api/send', {
@@ -7423,7 +7482,7 @@ function renderHtml() {
           const pinned=logPinned();
           appendMsgDom({channel:currentChannel,kind:'system',text:summary});
           if (pinned) log.scrollTop=log.scrollHeight;
-        } else if (data.sessionStatus) showSessionStatus(data.sessionStatus, data.memberId);
+        } else if (data.sessionStatus) showSessionStatus(data.sessionStatus);
         else if (clearQueue) showControlResult('Cleared ' + data.steering + ' steering and ' + data.followUp + ' follow-up messages.');
         else if (token.toLowerCase() === '/followup') showControlResult(data.disposition === 'queued' ? 'Pi queued the follow-up.' : data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the follow-up.');
         else if (data.generation) showControlResult({ '/resume':'Resumed a saved conversation.', '/fork':'Forked the conversation.', '/clone':'Cloned the active branch.' }[token.toLowerCase()] || 'Started a fresh conversation.');

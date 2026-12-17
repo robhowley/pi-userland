@@ -2602,9 +2602,11 @@ type SharedMember = {
   conversationId?: string;
   generation: string | null;
   busy: boolean;
+  waiting: boolean;
   controlView: string | null;
   sessionSettings: boolean;
   uiRevision: number;
+  readout: SessionReadout | null;
 };
 type SharedRoom = {
   name: string;
@@ -2860,11 +2862,13 @@ test('/followup and /clearqueue use the exact shared member and view without abo
         error: 'disconnected',
       });
   }
-  for (const generation of ['old generation', undefined])
-    expect(await roomSend(room, clear, 'review', { ...target, generation })).toEqual({
-      ok: false,
-      error: 'stale',
-    });
+  for (const generation of ['old generation', undefined]) {
+    for (const command of ['/session review', clear])
+      expect(await roomSend(room, command, 'review', { ...target, generation })).toEqual({
+        ok: false,
+        error: 'stale',
+      });
+  }
   expect(await roomSend(room, '/followup review:', 'review', target)).toEqual({
     ok: false,
     error: 'Usage: /followup [nick:] <text>',
@@ -3643,63 +3647,164 @@ test('shared prompt preflight can lose its member, but a lost HTTP receipt does 
   expect(await dispatched).toEqual({ ok: false, error: 'unknown' });
 });
 
-test('/session selects a shared extension dialog while untagged chat keeps its default', async () => {
+test('exact /session opens only that waiting member and keeps the primary bar in BitchX and irssi', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0', undefined, false, (opts) =>
-    harness.startBoard({ ...opts, TEST_RPC_UI: '1' }),
+    harness.startBoard({ ...opts, TEST_RPC_UI: '1', TEST_SESSION_TRACE: '2' }),
   );
-  await enroll(worker, 'work');
-  const starts = await worker.workerStarts();
-  const browser = await loadBrowser(
-    (route, init) =>
-      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
-    'work',
-  );
-  async function sync() {
-    browser.event('channels', await harness.request('/api/channels'));
-  }
-  await sync();
-  const publish = async (pid: number, title: string) => {
-    const file = path.join(harness.root, 'gate.ui-' + pid);
-    await fs.writeFile(
-      file + '.tmp',
-      JSON.stringify([uiRecord('same-native-id', 'confirm', { title, message: 'Confirm?' })]),
-    );
-    await fs.rename(file + '.tmp', file);
-  };
-  await publish(starts[0].pid, 'Primary dialog');
-  await publish(starts[1].pid, 'Review dialog');
+  await worker.configureCommands({ contextUsage: { percent: 25.4, contextWindow: 500_000 } });
+  const room = await enroll(worker, 'work');
+  const [primary, guest] = await worker.workerStarts();
   await waitFor(
-    async () =>
-      (await sharedRoom('work')).members.every(
-        (m) => (m as SharedMember & { waiting: boolean }).waiting,
-      ),
+    async () => (await sharedRoom('work')).members[0]?.readout?.contextUsage?.percent === 25.4,
+    'primary context reported',
+  );
+  await worker.configureCommands({ contextUsage: { percent: 92, contextWindow: 10_000 } });
+  expect(
+    await control('work', 'model', {
+      ...fenced(room, 'review'),
+      provider: 'review-provider',
+      modelId: 'review-model',
+    }),
+  ).toEqual({ ok: true });
+  await waitFor(
+    async () => (await sharedRoom('work')).members[1]?.readout?.contextUsage?.percent === 92,
+    'distinct guest readout',
+  );
+  const status = (statusText: string) =>
+    uiRecord('feedback', 'setStatus', { statusKey: 'status', statusText });
+  const dialog = (title: string) =>
+    uiRecord('same-native-id', 'confirm', { title, message: 'Confirm?' });
+  await emitMemberEvents(primary.pid, status('Primary status'), dialog('Primary dialog'));
+  await emitMemberEvents(guest.pid, status('Review status'), dialog('Review dialog'));
+  await waitFor(
+    async () => (await sharedRoom('work')).members.every((m) => m.waiting),
     'both dialogs',
   );
+  const receipt = submitGate();
+  const inspect = '/SeSsIoN ReViEw';
+  const browser = await loadBrowser(async (route, init) => {
+    const res = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (route === '/api/send' && JSON.parse(String(init?.body)).text === inspect)
+      await receipt.promise;
+    return res;
+  }, 'work');
+  const { event, node, run } = browser;
+  const sync = async () => event('channels', await harness.request('/api/channels'));
+  const trace = async () =>
+    (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+      .trim()
+      .split('\n')
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            pid: number;
+            entry?: string;
+            record: { type: string; message?: string; id?: string; confirmed?: boolean };
+          },
+      );
+  const writes = async () =>
+    (await trace()).filter(({ entry, record }) => !entry && !record.type.startsWith('get_'));
+  const primaryBar = ['[M:hidden-model(+off)]', '[P:hidden-provider]', '[Ctx:25.4%/500k]'];
+  const expectBitchxPrimary = () => {
+    expect(
+      ['bitchxModel', 'bitchxProvider', 'bitchxContext'].map((id) => node(id).textContent),
+    ).toEqual(primaryBar);
+    expect(node('bitchxState').textContent).toBe('[State: idle]');
+  };
+  const marker = () => node('bitchxWindows').children.find((button) => button.value === '!work');
+  await sync();
+  const slot = node('workerUiDialog');
+  await waitFor(() => slot.textContent.includes('Primary dialog'), 'default primary dialog');
+  expect(marker()?.getAttribute('aria-label')).toBe('Open Pi reply in #work / work');
+  expect(node('extensionStatus').textContent).toBe('[Primary status]');
+  expectBitchxPrimary();
+
+  const before = await writes();
+  const history = await messages('work');
+  await submitBrowserCommand(browser, '/session rev');
+  expect(node('controlResult').textContent).toBe('Unknown member: rev.');
+  await submitBrowserCommand(browser, '/session review work');
+  expect(node('controlResult').textContent).toBe('Use an exact local nick.');
+  expect(slot.textContent).toContain('Primary dialog');
+  const primaryForm = run('uiForm');
+  const pending = submitBrowserCommand(browser, inspect);
+  try {
+    await waitFor(
+      () => slot.textContent.includes('Review dialog'),
+      'exact guest dialog before status receipt',
+    );
+    expect(node('controlResult').textContent).not.toContain('review: Thinking:');
+  } finally {
+    receipt.resolve();
+    await pending;
+  }
+  expect(node('controlResult').textContent).toMatch(/^review: Thinking: off · /);
+  expect(slot.textContent).not.toContain('Primary dialog');
+  expect(node('workerUiHeading').textContent).toContain('#work / review');
+  expectBitchxPrimary();
+  expect(node('extensionStatus').textContent).toBe('[Primary status]');
+
+  run("applyTheme('irssi')");
+  expect(node('statusLine').textContent).toContain('[idle]');
+  expect(node('sessionReadout').textContent).toBe(primaryBar.join(' '));
+  expect(node('extensionStatus').textContent).toBe('[Primary status]');
+  const guestForm = slot.children[0];
+  const revision = (await sharedRoom('work')).members[0]!.uiRevision;
+  await emitMemberEvents(primary.pid, status('Primary status updated'));
+  await waitFor(
+    async () => (await sharedRoom('work')).members[0]!.uiRevision > revision,
+    'primary update',
+  );
   await sync();
   await waitFor(
-    () => browser.node('workerUiDialog').textContent.includes('Primary dialog'),
-    'default dialog',
+    () => node('extensionStatus').textContent === '[Primary status updated]',
+    'passive status while answering guest',
   );
-  const primaryForm = browser.run('uiForm');
+  expect(slot.children[0]).toBe(guestForm);
+  run("applyTheme('bitchx')");
+  expectBitchxPrimary();
+  expect(node('extensionStatus').textContent).toBe('[Primary status updated]');
+
+  await run('submitWorkerUi(old,{confirmed:true})', { old: primaryForm });
+  expect(await writes()).toEqual(before);
+  await run('submitWorkerUi(uiForm,{confirmed:true})');
+  await sync();
+  expect(slot.children).toEqual([]);
+  expect(node('workerUiResult').textContent).toBe('Reply sent.');
+  expect(marker()?.getAttribute('aria-label')).toBe('Open Pi reply in #work / work');
+  expect((await sharedRoom('work')).members.map((m) => m.waiting)).toEqual([true, false]);
+  const reply = (pid: number, confirmed: boolean) => ({
+    pid,
+    record: { type: 'extension_ui_response', id: 'same-native-id', confirmed },
+  });
+  expect((await writes()).slice(before.length)).toEqual([reply(guest.pid, true)]);
   await submitBrowserCommand(browser, '/session review');
-  expect(browser.node('controlResult').textContent).toMatch(/^review: Thinking: off · /);
-  await waitFor(
-    () => browser.node('workerUiDialog').textContent.includes('Review dialog'),
-    'named dialog',
-  );
-  expect(browser.node('workerUiHeading').textContent).toContain('review');
-  expect(browser.run("sendTarget('untagged').target.nick")).toBe('work');
-  await browser.run('submitWorkerUi(old,{confirmed:true})', { old: primaryForm });
-  expect((await worker.commands()).filter((c) => c.type === 'extension_ui_response')).toEqual([]);
-  await browser.run('submitWorkerUi(uiForm,{confirmed:true})');
-  await waitFor(async () => {
-    const r = await sharedRoom('work');
-    return !(r.members[1] as SharedMember & { waiting: boolean }).waiting;
-  }, 'review answered');
-  expect((await sharedRoom('work')).members[0]).toMatchObject({ waiting: true });
-  expect((await worker.commands()).filter((c) => c.type === 'extension_ui_response')).toEqual([
-    { type: 'extension_ui_response', id: 'same-native-id', confirmed: true },
+  expect(node('controlResult').textContent).toMatch(/^review: Thinking:/);
+  expect(slot.children).toEqual([]); // An idle guest inspection never falls through to the waiting primary.
+  expect(await messages('work')).toEqual(history);
+
+  await marker()?.onclick?.();
+  await waitFor(() => slot.textContent.includes('Primary dialog'), 'remaining primary request');
+  await run('submitWorkerUi(uiForm,{confirmed:false})');
+  await sync();
+  expect(marker()).toBeUndefined();
+  expect((await writes()).slice(before.length)).toEqual([
+    reply(guest.pid, true),
+    reply(primary.pid, false),
+  ]);
+  await submitBrowserCommand(browser, 'default chat');
+  await submitBrowserCommand(browser, 'REVIEW: explicit chat');
+  expect(
+    (await writes())
+      .filter(({ record }) => record.type === 'prompt')
+      .map(({ pid, record }) => [pid, record.message]),
+  ).toEqual([
+    [primary.pid, 'default chat'],
+    [guest.pid, 'explicit chat'],
   ]);
 });
 
@@ -9241,7 +9346,7 @@ test.each([false, true])(
     const dialog = node('sessionDialog');
     if (shared) {
       await submitBrowserCommand(browser, '/session review');
-      expect(run('statusTarget().nick')).toBe('review');
+      expect(node('controlResult').textContent).toMatch(/^review: Thinking:/);
     }
     const history = await messages('work');
     const trace = async () =>
@@ -9718,7 +9823,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
 test.each([
   { nick: 'review', selected: 'work', key: 'Enter' },
   { nick: 'work', selected: 'review', key: 'Send' },
-])('shared $key sends to busy $nick with status for $selected', async ({ nick, selected, key }) => {
+])('shared $key sends to busy $nick after /session $selected', async ({ nick, selected, key }) => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
     harness.startBoard({ ...env, TEST_SESSION_TRACE: '2' }),
@@ -9818,7 +9923,9 @@ test.each([
     node('log').children.filter((row) => row.innerHTML?.includes('while working')),
   ).toHaveLength(1);
   expect(await humanPromptIds('while working')).toEqual([recorded.id]);
-  expect(run('statusTarget().nick')).toBe(selected);
+  expect(node('bitchxState').textContent).toBe(
+    nick === 'work' ? '[State: thinking...]' : '[State: idle]',
+  );
   expect((await state('work'))?.queuedPromptIds).toBeUndefined();
   const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
     .trim()
@@ -11255,7 +11362,7 @@ test('reply marker opens only the waiting guest, preserves the source draft and 
   expect(node('workerUiDialog').children[0]?.textContent).toContain('Review this patch?');
   expect(node('workerUiDialog').textContent).not.toContain('Unrelated second question');
   expect(run('document.activeElement')).toBe(node('workerUiHeading'));
-  expect(run('statusMemberId')).toBeUndefined();
+  expect(node('bitchxState').textContent).toBe('[State: idle]');
   expect(run('sendTarget("normal chat").target.nick')).toBe('patch');
   expect(
     (await worker.commands()).filter(
@@ -11304,7 +11411,7 @@ test.each([false, true])(
     });
     const { node, run, event, document } = await loadBrowser(
       async (route) => {
-        if (route.startsWith('/api/worker-ui?')) return pending;
+        if (route.startsWith('/api/worker-ui?')) return (await pending).clone();
         return Response.json(route === '/api/channels' ? [build, patch] : []);
       },
       'build',
@@ -12970,16 +13077,9 @@ test('WHOIS renders a private BitchX notice for an exact shared nick', async () 
   const strip = node('extensionStatus');
   await waitFor(() => strip.textContent === '[primary strip]', 'selected primary status strip');
   const selected = () =>
-    run(
-      'JSON.stringify([statusMemberId, controlView, uiSelection, sendTarget("prompt").target.memberId])',
-    );
+    run('JSON.stringify([controlView, uiSelection, sendTarget("prompt").target.memberId])');
   const before = selected();
-  expect(JSON.parse(before)).toMatchObject([
-    null,
-    primary.controlView,
-    expect.anything(),
-    primary.id,
-  ]);
+  expect(JSON.parse(before)).toMatchObject([primary.controlView, expect.anything(), primary.id]);
   expect(run('currentRoom().members[1].slashNames')).toEqual(['Inspect']);
   input.focus();
   input.value = '/who';
@@ -16792,15 +16892,14 @@ test('shared compact composer previews the recipient and keeps /session separate
   try {
     await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
     await submitBrowserCommand(browser, '/session review');
-    expect(run('statusTarget().nick')).toBe('review');
+    expect(notice.textContent).toMatch(/^review: Thinking:/);
     await submitBrowserCommand(browser, '/compact');
     expect(notice.textContent).toBe('Compacted work in #work.');
-    expect(run('statusTarget().nick')).toBe('review');
+    expect(node('bitchxState').textContent).toBe('[State: idle]');
 
     expect(await roomSend(room, '/kill --nick work', 'work')).toEqual({ ok: true });
     await waitFor(() => run("currentRoom().members[0].status === 'offline'"), 'primary offline');
-    run('statusMemberId = id; renderTabs()', { id: primary.id });
-    expect(run('statusTarget()')).toMatchObject({ nick: 'work', online: false });
+    expect(node('bitchxState').textContent).toBe('[State: offline]');
     const history = await messages('work');
     const before = await compactWire();
     type('/comp');
@@ -16813,7 +16912,7 @@ test('shared compact composer previews the recipient and keeps /session separate
       'work in #work is offline. Use /open --nick work to reopen it. To compact review instead, enter /compact --nick review.',
     );
     expect(input.value).toBe('/compact');
-    const offline = run('statusTarget()') as SharedMember;
+    const offline = (await sharedRoom('work')).members[0]!;
     expect(posts[2]).toEqual({
       channel: 'work',
       text: '/compact',
@@ -16850,7 +16949,7 @@ test('shared compact composer previews the recipient and keeps /session separate
     await pending;
     expect(input.value).toBe('');
     expect(notice.textContent).toBe('Compacted review in #work.');
-    expect(run('statusTarget()')).toMatchObject({ nick: 'work', online: false });
+    expect(node('bitchxState').textContent).toBe('[State: offline]');
     const writes = await compactWire();
     expect(writes).toEqual(
       [primaryStart, guestStart].map(({ pid }) => ({
@@ -17012,11 +17111,62 @@ test.each(['new conversation', 'new draft', 'navigation'] as const)(
   },
 );
 
-test('shared State follows the selected guest through compaction in BitchX and irssi', async () => {
+test.each([{ sessionId: 'different-id' }, { sessionFile: '/different.jsonl' }])(
+  'shared /session rejects counters from a different conversation (%j)',
+  async (statsIdentity) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    await enroll(worker, 'work');
+    await worker.configureCommands({
+      statsIdentity: {
+        ...statsIdentity,
+        totalMessages: 555,
+        toolCalls: 99,
+        tokens: { total: 12345 },
+      },
+    });
+    let receipt: { sessionStatus?: unknown } | undefined;
+    const browser = await loadBrowser(async (route, init) => {
+      const response = await harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+      if (route === '/api/send') receipt = (await response.clone().json()) as typeof receipt;
+      return response;
+    }, 'work');
+    browser.event('channels', await harness.request('/api/channels'));
+    await submitBrowserCommand(browser, '/session REVIEW');
+    expect(browser.node('controlResult').textContent).toBe(
+      'review: Could not read session status. · State: idle',
+    );
+    expect(receipt?.sessionStatus).toMatchObject({ ok: false, error: 'failed', state: 'idle' });
+    for (const field of ['messages', 'toolCalls', 'tokens']) {
+      expect(receipt?.sessionStatus).not.toHaveProperty(field);
+    }
+  },
+);
+
+test('shared bar stays primary during held guest compaction and /session inspects the exact worker', async () => {
   harness = await setup();
-  const worker = await startControlWorker('1.9.0');
+  const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
+    harness.startBoard({ ...env, TEST_SESSION_TRACE: '2' }),
+  );
+  await worker.configureCommands({ contextUsage: { percent: 10, contextWindow: 500_000 } });
   const room = await enroll(worker, 'work');
   const guest = room.members[1]!;
+  const starts = await worker.workerStarts();
+  await waitFor(
+    async () => (await sharedRoom('work')).members.every((m) => m.readout?.contextUsage),
+    'both startup stats complete',
+  );
+  await worker.configureCommands({ contextUsage: { percent: 11, contextWindow: 500_000 } });
+  expect(await control('work', 'thinking', { ...fenced(room, guest.nick), level: 'high' })).toEqual(
+    { ok: true, level: 'high' },
+  );
+  await waitFor(
+    async () => (await sharedRoom('work')).members[1]?.readout?.contextUsage?.percent === 11,
+    'guest readout refreshed',
+  );
   await worker.configureCommands({ holdControls: true });
   const browser = await loadBrowser(
     (route, init) =>
@@ -17034,19 +17184,50 @@ test('shared State follows the selected guest through compaction in BitchX and i
       'guest compaction starts',
     );
     expect(node('bitchxState').textContent).toBe('[State: idle]');
-    await submitBrowserCommand(browser, '/session ' + guest.nick);
-    expect(node('bitchxState').textContent).toBe('[State: compacting]');
+    expect(
+      node('bitchxWindows').children.find((button) => button.value === 'work')?.textContent,
+    ).toContain('*:#work');
+    const history = await messages('work');
+    const statsReaders = async () =>
+      (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+        .filter(({ record, entry }) => !entry && record.type === 'get_session_stats')
+        .map(({ pid }) => pid);
+    const before = (await statsReaders()).length;
+    const counts = ' · 0 queued · 9 messages · 3 tool calls · 42 tokens';
+    await submitBrowserCommand(browser, '/session REVIEW');
+    expect(node('controlResult').textContent).toBe(
+      'review: Thinking: high' + counts + ' · State: compacting',
+    );
+    expect(node('bitchxState').textContent).toBe('[State: idle]');
     expect(node('roster').textContent).toContain('review [busy]');
     expect(node('roster').textContent).not.toContain('compacting');
     run("applyTheme('irssi')");
-    expect(node('statusLine').textContent).toContain('[compacting]');
+    expect(node('statusLine').textContent).toContain('[idle]');
+    expect(node('tabs').innerHTML).toContain('#work*');
+    await submitBrowserCommand(browser, '/session');
+    expect(node('controlResult').textContent).toBe(
+      'work: Thinking: off' + counts + ' · State: idle',
+    );
+    expect((await statsReaders()).slice(before)).toEqual([starts[1].pid, starts[0].pid]);
+    expect(await messages('work')).toEqual(history);
+
     await worker.releaseReply('compact');
     expect(await compact).toEqual({ ok: true });
-    await waitFor(() => node('statusLine').textContent.includes('[idle]'), 'guest compaction ends');
+    await waitFor(() => !node('tabs').innerHTML.includes('#work*'), 'aggregate busy clears');
     expect(await roomSend(room, '/kill --nick ' + guest.nick, guest.nick)).toMatchObject({
       ok: true,
     });
-    await waitFor(() => node('statusLine').textContent.includes('[offline]'), 'guest goes offline');
+    await waitFor(
+      () => node('roster').textContent.includes('review [offline]'),
+      'guest goes offline',
+    );
+    await submitBrowserCommand(browser, '/session review');
+    expect(node('controlResult').textContent).toContain('State: offline');
+    expect(node('statusLine').textContent).toContain('[idle]');
+    expect(await worker.workerStarts()).toEqual(starts);
   } finally {
     await worker.releaseReply('compact');
     await compact;
