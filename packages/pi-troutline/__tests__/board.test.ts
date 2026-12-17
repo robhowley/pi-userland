@@ -14716,6 +14716,450 @@ test.each([false, true])(
   },
 );
 
+async function compactWire() {
+  return (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .filter(({ record }) => /^(compact|abort|prompt)$/.test(record.type));
+}
+
+function compactScope(member: SharedMember) {
+  return { view: member.controlView, generation: member.generation };
+}
+
+function typedRoomCompact(room: SharedRoom, fields: Record<string, unknown> = {}) {
+  return control(room.name, 'compact', { ...fenced(room, 'review'), ...fields });
+}
+
+test('shared compact ingresses require the intended member and verify supplied scope', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.1.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
+  );
+  const room = await enroll(worker, 'work');
+  const [primary, guest] = room.members as [SharedMember, SharedMember];
+  const [, { pid }] = await worker.workerStarts();
+  const scope = compactScope(guest);
+  const text = '/compact --nick ReViEw';
+  const named = (fields = {}, command = text) =>
+    roomSend(room, command, 'review', { ...scope, ...fields });
+  const typed = (fields = {}) => typedRoomCompact(room, { ...scope, ...fields });
+  for (const submission of [named, typed]) {
+    for (const fields of [
+      { roomId: 'wrong room' },
+      { memberId: primary.id },
+      { targetToken: undefined },
+      { targetToken: 'other token' },
+      { generation: undefined },
+      { generation: 'other-generation' },
+      { view: undefined },
+      { view: primary.controlView },
+    ])
+      expect(await submission(fields)).toEqual({ ok: false, error: 'stale' });
+  }
+  expect(await roomSend(room, text, 'review')).toEqual({ ok: false, error: 'stale' });
+  expect(await roomSend(room, text, 'work', compactScope(primary))).toEqual({
+    ok: false,
+    error: 'stale',
+  });
+  for (const command of [
+    '/compact review',
+    '/compact --nick',
+    '/compact --nick=review',
+    '/compact --nick review extra',
+    '/compact --nick "review"',
+    '/compact --nick @review',
+    '/compact --nick #review',
+    '/compact --nick review:',
+    '/compact --nick *',
+    '/compact --nick all',
+    '/compact --nick rev',
+    '/compact --nick review\n',
+    '/compact --nick\nreview',
+    '/compact --NICK review',
+    '/COMPACT --nick review',
+  ])
+    expect(await named({}, command)).toMatchObject({ ok: false });
+  expect(await compactWire()).toEqual([]);
+
+  for (const [config, error] of [
+    [{ pending: 1 }, 'busy'],
+    [{ preState: { sessionId: 'wrong conversation' } }, 'unverified'],
+    [{ preState: { isStreaming: 'false' } }, 'unverified'],
+  ] as const) {
+    await worker.configureCommands(config);
+    for (const submission of [named, typed])
+      expect(await submission()).toEqual({ ok: false, error });
+  }
+  expect(await compactWire()).toEqual([]);
+  await worker.configureCommands({});
+  const history = await messages('work');
+  expect(await named()).toEqual({ ok: true });
+  expect(await typed()).toEqual({ ok: true });
+  expect(await typedRoomCompact(room)).toEqual({ ok: true });
+  expect(await compactWire()).toEqual(
+    Array.from({ length: 3 }, () => ({
+      pid,
+      record: { type: 'compact', id: expect.stringMatching(/^troutline-control-/) },
+    })),
+  );
+  expect(await messages('work')).toEqual(history);
+});
+
+test('shared compact writes before text queued behind its held preflight', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
+  );
+  const room = await enroll(worker, 'work');
+  const guest = room.members[1]!;
+  const [, { pid }] = await worker.workerStarts();
+  await worker.configureCommands({ holdState: true });
+  const reads = async () =>
+    (await worker.commands()).filter(({ type }) => type === 'get_state').length;
+  const before = await reads();
+  const request = roomSend(room, '/compact --nick review', 'review', compactScope(guest));
+  try {
+    await waitFor(async () => (await reads()) > before, 'compact preflight');
+    expect(await roomSend(room, 'review: queued text', 'review', compactScope(guest))).toEqual({
+      ok: true,
+      disposition: 'queued',
+    });
+    expect(await compactWire()).toEqual([]);
+  } finally {
+    await worker.configureCommands({});
+    await worker.releaseReply('state-reply');
+  }
+  expect(await request).toEqual({ ok: true });
+  await waitFor(async () => (await compactWire()).length === 2, 'queued prompt flushed');
+  expect(await compactWire()).toEqual([
+    { pid, record: { type: 'compact', id: expect.any(String) } },
+    { pid, record: { type: 'prompt', id: expect.any(String), message: 'queued text' } },
+  ]);
+});
+
+test.each([
+  'tool',
+  'dialog',
+  'replacement',
+  'lost-after-write',
+  'timeout',
+  'malformed',
+  'declined',
+] as const)('shared compact does not retry or retarget on %s', async (outcome) => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({
+      ...options,
+      TEST_SESSION_TRACE: '2',
+      TEST_RPC_UI: '1',
+      TEST_RPC_DEADLINE_CLOCK: '1',
+    }),
+  );
+  const room = await enroll(worker, 'work');
+  const guest = room.members[1]!;
+  const [, { pid }] = await worker.workerStarts();
+  const preflight = ['tool', 'dialog', 'replacement'].includes(outcome);
+  const named = () => roomSend(room, '/compact --nick review', 'review', compactScope(guest));
+  await worker.configureCommands({
+    holdState: preflight,
+    holdControls: outcome === 'lost-after-write' || outcome === 'timeout',
+    rejectCompact: outcome === 'declined',
+    badCompactReceipt: outcome === 'malformed',
+  });
+  const reads = async () =>
+    (await worker.commands()).filter(({ type }) => type === 'get_state').length;
+  const before = await reads();
+  const request = outcome === 'replacement' ? typedRoomCompact(room) : named();
+  if (preflight) {
+    await waitFor(async () => (await reads()) > before, 'compact preflight');
+    expect(await typedRoomCompact(room)).toEqual({ ok: false, error: 'pending' });
+    expect(await compactWire()).toEqual([]);
+  }
+  if (outcome === 'tool') {
+    await emitMemberEvents(pid, {
+      type: 'tool_execution_start',
+      toolName: 'busy-with-idle-snapshot',
+    });
+    await waitFor(async () => (await sharedRoom('work')).members[1]?.busy, 'board sees tool work');
+    await worker.releaseReply('state-reply');
+  }
+  if (outcome === 'dialog') {
+    await emitMemberEvents(
+      pid,
+      uiRecord('compact-preflight-dialog', 'confirm', {
+        title: 'Reply before compacting',
+        message: 'Continue?',
+      }),
+    );
+    await waitFor(() => state('work').then((s) => s?.waiting), 'Pi needs a reply');
+    await worker.releaseReply('state-reply');
+  }
+  if (outcome === 'lost-after-write' || outcome === 'timeout') {
+    await waitFor(
+      async () => (await sharedRoom('work')).members[1]?.status === 'compacting',
+      'compact written',
+    );
+    expect(await typedRoomCompact(room)).toMatchObject({ ok: false });
+  }
+  if (outcome === 'timeout') await harness.request('/__test/tick/180000');
+  if (outcome === 'replacement' || outcome === 'lost-after-write') {
+    expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+    const offline = await waitFor(async () => {
+      const current = await sharedRoom('work');
+      return current.members[1]?.status === 'offline' && current;
+    }, 'guest exits');
+    expect(await roomSend(offline, '/part review', 'review')).toEqual({ ok: true });
+    expect(await roomSend(await sharedRoom('work'), '/invite review')).toEqual({ ok: true });
+    await waitFor(async () => (await sharedRoom('work')).members[1]?.online, 'new review ready');
+    expect((await sharedRoom('work')).members[1]?.id).not.toBe(guest.id);
+    expect(await named()).toEqual({ ok: false, error: 'stale' });
+  }
+  expect(await request).toMatchObject({
+    ok: false,
+    error:
+      outcome === 'replacement'
+        ? 'stale'
+        : outcome === 'tool'
+          ? 'busy'
+          : outcome === 'dialog'
+            ? 'needs-reply'
+            : outcome === 'declined'
+              ? 'failed'
+              : 'unknown',
+    ...((outcome === 'timeout' || outcome === 'malformed') && {
+      quarantineTokens: [expect.any(String), expect.any(String)],
+    }),
+  });
+  expect(await compactWire()).toEqual(
+    preflight ? [] : [{ pid, record: { type: 'compact', id: expect.any(String) } }],
+  );
+});
+
+test('shared compact composer previews the recipient and keeps /session separate', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.2.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
+  );
+  const room = await enroll(worker, 'work');
+  const [primary, guest] = room.members as [SharedMember, SharedMember];
+  const [primaryStart, guestStart] = await worker.workerStarts();
+  const receipt = submitGate();
+  const posts: Record<string, unknown>[] = [];
+  const browser = await loadBrowser(async (route, init) => {
+    const body = route === '/api/send' && JSON.parse(String(init?.body));
+    if (body) posts.push(body);
+    const response = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (body && /ReViEw/.test(body.text)) await receipt.promise;
+    return response;
+  }, 'work');
+  const close = await connectBrowserFeed(browser);
+  const { node, run } = browser;
+  const input = node('input');
+  const notice = node('controlResult');
+  const type = (text: string) => {
+    input.focus();
+    input.value = text;
+    input.setSelectionRange(text.length, text.length);
+    run('updateDraft()');
+  };
+  const key = (name: string, args = {}) =>
+    run('composerKey(event)', { event: draftKey(name, args) });
+  let pending: Promise<void> | undefined;
+  try {
+    await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+    await submitBrowserCommand(browser, '/session review');
+    expect(run('statusTarget().nick')).toBe('review');
+    await submitBrowserCommand(browser, '/compact');
+    expect(notice.textContent).toBe('Compacted work in #work.');
+    expect(run('statusTarget().nick')).toBe('review');
+
+    expect(await roomSend(room, '/kill --nick work', 'work')).toEqual({ ok: true });
+    await waitFor(() => run('!currentRoom().members[0].online'), 'primary offline');
+    type('/comp');
+    expect(node('slashList').children[0]?.textContent).toContain('/compact [--nick <nick>]');
+    key('Tab');
+    expect(input.value).toBe('/compact');
+    expect(posts).toHaveLength(2);
+    type('/compact --nick ReViEw');
+    expect(node('recipient').textContent).toBe('For review');
+    expect(node('slashList').hidden).toBe(true);
+    key('Enter', { repeat: true });
+    key('Enter', { isComposing: true });
+    expect(posts).toHaveLength(2);
+    pending = key('Enter');
+    await waitFor(async () => (await compactWire()).length === 2, 'named compact dispatched once');
+    expect(posts[2]).toEqual({
+      channel: 'work',
+      text: '/compact --nick ReViEw',
+      author: 'rob',
+      roomId: room.roomId,
+      memberId: guest.id,
+      targetToken: guest.targetToken,
+      ...compactScope(guest),
+    });
+    run('statusMemberId = id; renderTabs()', { id: primary.id });
+    receipt.resolve();
+    await pending;
+    expect(input.value).toBe('');
+    expect(notice.textContent).toBe('Compacted review in #work.');
+    expect(run('statusTarget().nick')).toBe('work');
+    expect(await compactWire()).toEqual(
+      [primaryStart, guestStart].map(({ pid }) => ({
+        pid,
+        record: { type: 'compact', id: expect.any(String) },
+      })),
+    );
+    expect(JSON.stringify(await messages('work'))).not.toMatch(
+      /\/compact|private compaction|Compacted /,
+    );
+  } finally {
+    receipt.resolve();
+    await pending;
+    await close();
+  }
+});
+
+test('shared compact shows a quarantined unknown receipt only for the original worker', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  let room = await enroll(worker, 'work');
+  await worker.configureCommands({ badCompactReceipt: true });
+  const command = '/compact --nick review';
+  for (const replace of [false, true]) {
+    const receipt = submitGate();
+    const guest = room.members[1]!;
+    const browser = await loadBrowser(async (route, init) => {
+      const response = await harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+      if (route === '/api/send') await receipt.promise;
+      return response;
+    }, 'work');
+    const close = await connectBrowserFeed(browser);
+    const { run, node } = browser;
+    const offline = () =>
+      waitFor(
+        () => run("currentRoom().members[1].status === 'offline'"),
+        'offline roster delivered before HTTP receipt',
+      );
+    let pending: Promise<void> | undefined;
+    try {
+      await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+      pending = submitBrowserCommand(browser, command);
+      await offline();
+      expect(node('controlResult').textContent).toBe('');
+      room = await sharedRoom('work');
+      expect(room.members[1]).toMatchObject({
+        id: guest.id,
+        generation: guest.generation,
+        controlView: null,
+      });
+      if (replace) {
+        expect(await roomSend(room, '/open --nick review', 'review')).toEqual({ ok: true });
+        await waitFor(() => run('currentRoom().members[1].online'), 'replacement worker shown');
+        room = await sharedRoom('work');
+        expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+        await offline();
+      }
+      receipt.resolve();
+      await pending;
+      expect(node('input').value).toBe(command);
+      expect(node('controlResult').textContent).toBe(
+        replace
+          ? ''
+          : 'Compaction outcome unknown for review in #work. Check that Pi before retrying.',
+      );
+      expect(JSON.stringify(await messages('work'))).not.toContain('Compaction outcome unknown');
+    } finally {
+      receipt.resolve();
+      await pending;
+      await close();
+    }
+    if (!replace) {
+      expect(await roomSend(room, '/open --nick review', 'review')).toEqual({ ok: true });
+      room = await waitFor(async () => {
+        const current = await sharedRoom('work');
+        return current.members[1]?.online && current;
+      }, 'guest ready for second compact');
+    }
+  }
+});
+
+test.each(['new conversation', 'new draft', 'navigation'] as const)(
+  'shared compact cannot clear or apply a late receipt over %s',
+  async (change) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    const room = await enroll(worker, 'work');
+    const receipt = submitGate();
+    const acknowledged = submitGate();
+    const posts: string[] = [];
+    const browser = await loadBrowser(async (route, init) => {
+      const response = await harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+      if (route === '/api/send') {
+        posts.push(JSON.parse(String(init?.body)).text);
+        acknowledged.resolve();
+        await receipt.promise;
+      }
+      return response;
+    }, 'work');
+    const close = await connectBrowserFeed(browser);
+    const { run, node } = browser;
+    const input = node('input');
+    const notice = node('controlResult');
+    const confirm = vi.fn(() => true);
+    const command = '/compact --nick review';
+    let pending: Promise<void> | undefined;
+    try {
+      await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+      run('void 0', { confirm });
+      pending = submitBrowserCommand(browser, command);
+      await acknowledged.promise;
+      if (change === 'new conversation') {
+        await worker.configureCommands({ freshHeader: {} });
+        expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
+        await waitFor(
+          () => run('currentRoom().members[1].generation'),
+          'replacement conversation shown',
+        );
+      } else if (change === 'new draft') {
+        input.value = 'a newer chat draft';
+        run('updateDraft()');
+      } else {
+        await run("switchChannel('lobby')");
+      }
+      receipt.resolve();
+      await pending;
+      expect(notice.textContent).toBe('');
+      if (change === 'navigation') await run("switchChannel('work')");
+      expect(input.value).toBe(change === 'new draft' ? 'a newer chat draft' : command);
+      if (change === 'new conversation') {
+        await run('composerKey(event)', { event: draftKey('Enter') });
+        expect(notice.textContent).toMatch(/Target changed/);
+        expect(input.value).toBe(command);
+      }
+      expect(confirm).not.toHaveBeenCalled();
+      expect(posts).toEqual([command]);
+      expect(
+        (await worker.commands()).filter(({ type }) => /^(compact|abort|prompt)$/.test(type)),
+      ).toEqual([{ type: 'compact', id: expect.any(String) }]);
+    } finally {
+      receipt.resolve();
+      await pending;
+      await close();
+    }
+  },
+);
+
 test('shared State follows the selected guest through compaction in BitchX and irssi', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0');

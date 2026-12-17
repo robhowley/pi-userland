@@ -45,6 +45,8 @@ const interactiveCommands = new Set([
   'set_thinking_level',
 ]);
 
+export const COMPACT_RPC_TIMEOUT = 180_000;
+
 // Kept on the exact worker or attachment object, never on a reusable channel name.
 /**
  * @param {number} [timeout]
@@ -138,7 +140,7 @@ export async function rpc(
   { onSuccess, timeout } = {},
 ) {
   // Compact replies follow completion. Image prompts can take longer to acknowledge.
-  if (command.type === 'compact') timeout ??= 180_000;
+  if (command.type === 'compact') timeout ??= COMPACT_RPC_TIMEOUT;
   if (command.type === 'prompt' && command.images?.length) timeout ??= 20_000;
   const reply = await waitForReply(
     worker,
@@ -510,7 +512,7 @@ function thinkingLevels(levels) {
 }
 
 /** @param {Control} control @returns {Promise<ControlResult>} */
-export async function runWorkerControl(worker, control, signal) {
+export async function runWorkerControl(worker, control, signal, admitCompact) {
   const { action } = control;
   if (action === 'steer' || action === 'followUp') {
     // Dedicated RPC steer/follow_up can leave an idle queue stranded. Prompt
@@ -541,19 +543,32 @@ export async function runWorkerControl(worker, control, signal) {
   if ((action === 'model' || action === 'thinking') && !worker.sessionSettings)
     return failed('unsupported');
   if (action === 'thinking') return setWorkerThinking(worker, control.level, signal);
-  const current = await readWorkerState(worker, signal);
-  if (!current.ok) return current;
+  const current = admitCompact
+    ? await rpc(worker, { type: 'get_state' }, signal)
+    : await readWorkerState(worker, signal);
   const snapshot = workerState(current.data);
-  if (!snapshot) return failed('failed');
-  if (action === 'model' || action === 'compact') {
-    // Pi's manual compact starts by aborting. Don't dispatch it during a run,
-    // maintenance, queued work, or while a normal prompt is awaiting preflight.
-    const blocked = idleControlConflict(worker, snapshot);
-    if (blocked) return blocked;
-    if (action === 'model') return setWorkerModel(worker, control, signal);
+  if (admitCompact) {
+    // The shared owner rechecks its reservation and exact session after the live read.
+    const blocked = admitCompact(current, snapshot);
+    if (blocked) return failed(blocked);
+  } else {
+    if (!current.ok) return current;
+    if (!snapshot) return failed('failed');
+    if (action === 'model' || action === 'compact') {
+      const blocked = idleControlConflict(worker, snapshot);
+      if (blocked) return blocked;
+    }
+  }
+  if (action === 'model') return setWorkerModel(worker, control, signal);
+  if (action === 'compact') {
+    // Pi starts manual compact by aborting. There is no atomic idle-only RPC.
     const reply = await rpc(worker, { type: 'compact' }, signal);
-    if (!reply.ok) return reply;
-    return isCount(reply.data?.tokensBefore) ? { ok: true } : unconfirmedReply(worker);
+    if (reply.ok) {
+      if (isCount(reply.data?.tokensBefore)) return { ok: true };
+      const malformed = unconfirmedReply(worker);
+      return admitCompact ? failed('unknown') : malformed;
+    }
+    return admitCompact && reply.error !== 'failed' ? failed('unknown') : reply;
   }
   const stats = await rpc(worker, { type: 'get_session_stats' }, signal);
   if (!stats.ok) return stats;

@@ -39,6 +39,7 @@ import {
   acceptWorkerReply,
   bindWorkerReloader,
   checkWorkerSlashIdle,
+  COMPACT_RPC_TIMEOUT,
   disconnectControls,
   discoverWorkerCommands,
   probeWorkerRpcSupport,
@@ -80,6 +81,7 @@ const WORKER_START_TIMEOUT = 30_000;
 const SHARED_PROMPT_RPC_TIMEOUT = 30_000;
 // Allow the dialog lifetime, up to three 4 s state probes, and response overhead.
 const PROMPT_BROWSER_TIMEOUT = UI_WAIT_LIMIT + SHARED_PROMPT_RPC_TIMEOUT + 16_000;
+const COMPACT_BROWSER_TIMEOUT = UI_WAIT_LIMIT + COMPACT_RPC_TIMEOUT + 8_000;
 const MAX_STARTUP_CANCELS = 16;
 const HANDSHAKE_ID = 'troutline-ready';
 const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
@@ -175,7 +177,8 @@ const SESSION_ALIASES = {
   },
   '/compact': {
     action: 'compact',
-    description: 'Compact with the current model. Requires idle with no queued work.',
+    description:
+      'Compact with the current model. In a shared room, /compact [--nick <nick>] defaults to the primary; for example, /compact --nick review. Requires idle with no queued work.',
     requiresIdle: true,
   },
   '/name': {
@@ -184,6 +187,12 @@ const SESSION_ALIASES = {
     description: 'Rename the current session without changing its channel.',
   },
 };
+// undefined is invalid; an empty nick means the default target.
+function compactNick(text) {
+  if (/[\r\n\u2028\u2029]/.test(text)) return;
+  const match = /^\/compact(?:\s+--nick\s+([A-Za-z0-9_][A-Za-z0-9_-]*))?$/.exec(text.trim());
+  if (match) return match[1]?.toLowerCase() ?? '';
+}
 function settingsPickerAction(text) {
   const command = text.trim();
   if (command === '/model' || command === '/thinking') return command.slice(1);
@@ -483,7 +492,7 @@ function ownChild(child, channel, launchDirectory) {
       if (channel) {
         rpcChildren.delete(channel);
         if (slots.has(channel) && !rpcWorkers.has(channel) && listening) {
-          rotateToken(channel);
+          slots.get(channel).targetToken = owner.quarantineCloseToken ?? randomUUID();
           broadcast('channels', getChannelList());
         }
       }
@@ -2100,6 +2109,7 @@ async function handleSlash(ch, token, text, body, author) {
     return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/), author);
   }
   if (text.length > 8192) return { ok: false, error: 'slash-length' };
+  if (cmd === '/compact' && compactNick(body.text) !== '') return rejected('slash-usage');
   const alias = Object.hasOwn(SESSION_ALIASES, token) ? SESSION_ALIASES[token] : null;
   const args = alias ? text.slice(token.length).trim() : '';
   if (alias && !alias.args && args) return { ok: false, error: 'slash-usage' };
@@ -2876,6 +2886,16 @@ async function sharedSend(channel, token, text, body, author, res) {
   const parts = text.trim().split(/\s+/);
   const named = parts[1];
   if (!fencedRoom(channel, body) || shared.closed) return stale();
+  if (cmd === '/compact') {
+    if (body.text.length > 8192) return rejected('slash-length');
+    const nick = compactNick(body.text);
+    if (nick === undefined) return rejected('Usage: /compact [--nick <nick>].');
+    const recipient = nick || room;
+    if (!shared.members.some((m) => m.nick === recipient))
+      return rejected(`Unknown member: ${recipient}.`);
+    const { result, quarantineTokens } = await sharedCompact(channel, body, res, recipient, !!nick);
+    return quarantineTokens ? { ...result, quarantineTokens } : result;
+  }
   const memberFlag = ['/kill', '/open'].includes(cmd) && named?.startsWith('--');
   if (memberFlag && (named !== '--nick' || parts.length !== 3))
     return rejected('Use --nick <nick>.');
@@ -3050,6 +3070,27 @@ async function settingsPicker(channel, action, body, res) {
   ).result;
 }
 
+async function sharedCompact(channel, body, res, nick, named = false) {
+  const slot = fencedSlot(channel, body, nick);
+  if (!slot) return controlConflict('stale');
+  const key = slot.name;
+  const worker = rpcWorkers.get(key);
+  const scoped = named || Object.hasOwn(body, 'view') || Object.hasOwn(body, 'generation');
+  const view = worker?.view;
+  const generation = generations.get(key) ?? null;
+  if (scoped && (!Object.hasOwn(body, 'view') || body.generation !== generation))
+    return controlConflict('stale');
+  if (!worker?.ready) return controlConflict('offline');
+  if (scoped && body.view !== view) return controlConflict('stale');
+  const current = () =>
+    !res.destroyed &&
+    fencedSlot(meta.channels[channel.name], body, nick) === slot &&
+    rpcWorkers.get(key) === worker &&
+    worker.view === view &&
+    (generations.get(key) ?? null) === generation;
+  return dispatchSessionControl(slot, view, { action: 'compact' }, current);
+}
+
 async function handleBrowserControl(req, res) {
   const body = await readJsonBody(req, 64 * 1024);
   if (!listening || res.destroyed) return;
@@ -3059,6 +3100,10 @@ async function handleBrowserControl(req, res) {
   if (channel?.shared) {
     const invalid = sharedTransport(req);
     if (invalid) return controlResponse(res, rejected('invalid'), invalid);
+    if (control.action === 'compact') {
+      const { result, status } = await sharedCompact(channel, body, res);
+      return controlResponse(res, result, status);
+    }
     const slot = fencedSlot(channel, body);
     if (!slot) return controlResponse(res, stale(), 409);
     const worker = rpcWorkers.get(slot.name);
@@ -3108,6 +3153,57 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
 
   // Once dispatched, the wait belongs to this Pi target, not the HTTP client.
   const controller = new AbortController();
+  let admitCompact;
+  if (slots.has(ch) && control.action === 'compact') {
+    const { sessionId, sessionFile } = worker;
+    const conflict = () => {
+      if (
+        !stillCurrent?.() ||
+        controller.signal.aborted ||
+        !worker.ready ||
+        worker.lifetime.signal.aborted ||
+        worker.proc.exitCode !== null ||
+        worker.proc.signalCode !== null ||
+        !worker.proc.stdin.writable ||
+        worker.sessionId !== sessionId ||
+        worker.sessionFile !== sessionFile
+      )
+        return 'stale';
+      if (worker.ui.waiting) return 'needs-reply';
+      if (worker.unconfirmedMutation) return 'unverified';
+      if (
+        channel.busy ||
+        worker.run ||
+        worker.activity !== 'idle' ||
+        worker.compacting ||
+        worker.compactionRetry ||
+        worker.enrolling ||
+        worker.delivering ||
+        worker.pending.length ||
+        worker.reservation ||
+        worker.prompting ||
+        worker.registryPending ||
+        worker.unsettled.size ||
+        [...worker.replies.values()].some(({ expected }) => !expected.startsWith('get_'))
+      )
+        return 'busy';
+    };
+    const blocked = conflict();
+    if (blocked) return controlConflict(blocked);
+    admitCompact = (reply, state) => {
+      if (worker.control !== controller) return 'stale';
+      const blocked = conflict();
+      if (blocked) return blocked;
+      if (
+        !reply.ok ||
+        !state ||
+        reply.data.sessionId !== sessionId ||
+        reply.data.sessionFile !== sessionFile
+      )
+        return 'unverified';
+      if (state.busy || state.compacting || state.pending) return 'busy';
+    };
+  }
   target.control = controller;
   target.controlAction = control.action;
   const publishDeferral = slots.has(ch) && ['model', 'compact'].includes(control.action);
@@ -3132,10 +3228,23 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
       return { result };
     }
     const result = worker
-      ? await runWorkerControl(worker, control, controller.signal)
+      ? await runWorkerControl(worker, control, controller.signal, admitCompact)
       : await waitForReply(owner, control.action, controller.signal, (id) => {
           owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
         });
+    if (admitCompact) {
+      if (result.error === 'unknown' && rpcWorkers.get(ch) === worker) {
+        // Match only this quarantine, including the next token when this child closes.
+        const child = ownedChildren.get(worker.proc);
+        if (child) child.quarantineCloseToken = randomUUID();
+        worker.stopWorker('control outcome unknown');
+        return {
+          result,
+          quarantineTokens: [channel.targetToken, child?.quarantineCloseToken].filter(Boolean),
+        };
+      }
+      return { result };
+    }
     if (controller.signal.aborted || (stillCurrent && !stillCurrent()))
       return controlConflict(control.action === 'clearQueue' ? 'unknown' : 'disconnected');
     if (slots.has(ch) && worker.unconfirmedMutation) {
@@ -4554,6 +4663,7 @@ function renderHtml() {
   const drafts = new Map();
   const localPrompts = new Map();
   const addressPrompt = ${addressPrompt.toString()};
+  const compactNick = ${compactNick.toString()};
   const isPlainPrompt = ${isPlainPrompt.toString()};
   function startupClock(startup, previous) {
     if (!startup) return;
@@ -5451,6 +5561,7 @@ function renderHtml() {
       if (cursor >= theme[0].length && !/\\s/.test(arg)) return { kind: 'theme', token: arg };
     }
     const token = text.split(/\\s/, 1)[0];
+    if (token.toLowerCase() === '/compact' && text.trimEnd() !== token) return;
     if (token.startsWith('/') && cursor <= token.length) return { kind: 'command', token };
   }
 
@@ -5507,6 +5618,7 @@ function renderHtml() {
       ? channel.slashNames || [] : [];
     const aliases = (room?.members ? controlsConnected && channel.controlView : controlView) && channel?.controls
       ? Object.keys(sessionAliases).filter(name => {
+          if (room?.members && name === '/compact') return false;
           const { requiresSettings, requiresIdle } = sessionAliases[name];
           return (!requiresSettings || channel.sessionSettings) && (!requiresIdle || !channel.busy);
         }) : [];
@@ -5519,6 +5631,7 @@ function renderHtml() {
       if (name === '/reload') return reloadAvailable;
       return sessionAvailable || name === '/new' || !workerSessionNames.includes(name);
     });
+    if (controlsConnected && room?.members?.some(m => m.controls)) aliases.push('/compact');
     return [...visibleBoardNames, slapCommand, ...aliases, ...workerCommands];
   }
 
@@ -5550,6 +5663,8 @@ function renderHtml() {
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
       option.textContent = kind === 'command' ? commandUsage[name] ?? name : name;
+      if (kind === 'command' && name === '/compact' && currentRoom()?.members)
+        option.textContent += ' [--nick <nick>] · primary by default';
       if (kind === 'command' && settingsPickerAction(name) && currentRoom()?.type === 'rpc')
         option.textContent += ' · bare opens picker';
       option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
@@ -6104,6 +6219,12 @@ function renderHtml() {
       if (dest?.roomId) return {target:dest};
     }
     if (room?.members) {
+      if (cmd === '/compact') {
+        const nick = compactNick(text);
+        if (nick === undefined) return {error:'Usage: /compact [--nick <nick>].'};
+        const member = nick ? room.members.find(m => m.nick === nick) : room.members.find(m => m.id === room.defaultMemberId);
+        return member ? {target:memberTarget(room,member)} : {error:'Unknown member: '+nick+'.'};
+      }
       if (['/invite','/topic','/help','/theme'].includes(cmd) || (cmd==='/kill' && named!=='--nick') || (cmd==='/open' && named!=='--nick')) return {target:room};
       const nick = cmd==='/followup' ? addressPrompt(text.trimStart().slice(token.length).trimStart(), room.name).nick
         : ['/open','/kill'].includes(cmd) && named==='--nick' ? words[2]?.toLowerCase()
@@ -6217,7 +6338,8 @@ function renderHtml() {
     const picker = settingsPickerAction(text);
     const workerSession = workerSessionNames.includes(cmd);
     const privateSession = workerSession && cmd !== '/new';
-    const scopedSessionCommand = ['/session','/clearqueue','/followup'].includes(cmd);
+    const sharedCompact = shared && cmd === '/compact';
+    const scopedSessionCommand = sharedCompact || ['/session','/clearqueue','/followup'].includes(cmd);
     const lifecycle=['/invite','/part','/kill','/open','/topic'].includes(cmd);
     if (!shared && cmd==='/invite' && (draftFor?.view!==target.controlView || draftFor?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
     if (shared && !plain && (!controlsConnected || reconciling || loadingHistory || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
@@ -6237,13 +6359,15 @@ function renderHtml() {
         (!picker || epoch === controlEpoch) && now?.name === target.name && now.controlView === target.controlView && now.generation === target.generation &&
         now.roomId === target.roomId && now.memberId === target.memberId && now.targetToken === target.targetToken;
     };
+    if (sharedCompact && (!stillTarget() || !ownsDraft(text) || draftFor.text !== text || draftFor.name !== target.name))
+      return {ok:false,error:'stale'};
     const staleDraft = draftFor && (draftFor.name === target.name
       ? (draftFor.generation ?? null) !== (target.generation ?? null)
       : target.generation != null);
     if (slap && !shared) {
       if (draftFor?.text !== text || draftFor.name !== target.name || staleDraft || draftFor.view !== target.controlView)
         return { ok: false, error: 'Slap target changed. Check the session and edit the command before retrying.' };
-    } else if (request && staleDraft && !sharedChat) {
+    } else if (request && staleDraft && !sharedChat && !sharedCompact) {
       if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
       draftFor = { name: target.name, generation: target.generation };
     }
@@ -6293,7 +6417,7 @@ function renderHtml() {
     const clearedAlias = !shared && !picker && request?.alias && ownsDraft(text);
     const submittedDraft = draftFor;
     if (shared && submittedDraft.sending) return;
-    if ((shared || picker) && submittedDraft.retryNotice && !confirm(submittedDraft.retryNotice+' Send this draft again?')) return;
+    if ((shared || picker) && !sharedCompact && submittedDraft.retryNotice && !confirm(submittedDraft.retryNotice+' Send this draft again?')) return;
     if (shared) {
       submittedDraft.sending=true;
       renderRecipient();
@@ -6305,7 +6429,8 @@ function renderHtml() {
       const post = choice => fetch('/api/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...((shared || privateSession || picker || cmd==='/invite') ? {'X-Troutline-Room-Request':'1'}:{}) },
-        body: JSON.stringify({ channel: currentChannel, view, generation:cmd==='/invite' ? generation ?? null : generation, ...targetFence(target), ...(shared && lifecycle ? {revision:target.revision}:{}), ...(roomClose?{confirm:true}:{}), text, author: localNick, choice })
+        ...(sharedCompact && { signal: AbortSignal.timeout(${COMPACT_BROWSER_TIMEOUT}) }),
+        body: JSON.stringify({ channel: currentChannel, view, generation:sharedCompact || cmd==='/invite' ? generation ?? null : generation, ...targetFence(target), ...(shared && lifecycle ? {revision:target.revision}:{}), ...(roomClose?{confirm:true}:{}), text, author: localNick, choice })
       });
       const res = await post();
       if (cmd === '/export' && res.ok && res.headers.get('Content-Disposition') === 'attachment; filename="pi-session.html"') {
@@ -6321,7 +6446,10 @@ function renderHtml() {
       } else {
         data = await res.json();
       }
-      if (data.choices) {
+      if (sharedCompact && (res.status >= 500 || (!res.ok && data?.ok !== false) ||
+          (data?.ok === false && typeof data.error !== 'string')))
+        throw new Error('Invalid compact acknowledgement');
+      if (!sharedCompact && data.choices) {
         const current = () => stillTarget() && ownsDraft(text);
         if (!current()) return;
         const label = target.nick || '#' + target.name;
@@ -6334,7 +6462,7 @@ function renderHtml() {
         if (picker && reply.status >= 500) throw new Error('Could not confirm selection');
         data = await reply.json();
       }
-      if (typeof data.copyText === 'string') {
+      if (!sharedCompact && typeof data.copyText === 'string') {
         if (!stillTarget() || !ownsDraft(text)) return;
         const { copyText } = data;
         try {
@@ -6381,6 +6509,32 @@ function renderHtml() {
       if (!stillTarget() || !ownsDraft(text)) return;
       if (data.ok) clearDraft();
       return data;
+    }
+    if (sharedCompact) {
+      submittedDraft.sending = false;
+      if (!ownsDraft(text)) return;
+      if (!stillTarget()) {
+        const now = sendTarget(text).target;
+        if (data.ok || data.error !== 'unknown' || !Array.isArray(data.quarantineTokens) ||
+            connection !== connectionEpoch || nav !== navigation || !controlsConnected || reconciling ||
+            !now || now.roomId !== target.roomId || now.memberId !== target.memberId || now.generation !== target.generation ||
+            now.online || now.controlView || !['offline','closing'].includes(now.status) ||
+            !data.quarantineTokens.includes(now.targetToken)) return;
+      }
+      const recipient = target.nick + ' in #' + target.name;
+      if (data.ok) {
+        clearDraft();
+        showControlResult('Compacted ' + recipient + '.');
+      } else {
+        renderRecipient();
+        showControlResult(data.error === 'unknown'
+          ? 'Compaction outcome unknown for ' + recipient + '. Check that Pi before retrying.'
+          : data.error === 'failed'
+            ? recipient + ' did not compact. It may need more conversation history.'
+            : data.error === 'pending' ? 'Another session action is still running.'
+              : controlErrors[data.error] || 'Compaction was not sent.', true);
+      }
+      return;
     }
     // The durable roster event can replace the old primary before the invite receipt.
     if (data.inviteCommitted && submittedDraft) {
@@ -6459,7 +6613,8 @@ function renderHtml() {
     }
     const alias = Object.hasOwn(sessionAliases, token) ? sessionAliases[token] : null;
     const picker = settingsPickerAction(text);
-    const slash = !slap && (token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase())));
+    const sharedCompact = token.toLowerCase() === '/compact' && !!(currentRoom()?.members || draftFor?.roomId);
+    const slash = !slap && !sharedCompact && (token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase())));
     const epoch = controlEpoch;
     const revision = draftRevision;
     if ((slash && slashRequest?.epoch === epoch) || (pendingDraft?.revision === revision && pendingDraft.text === text && pendingDraft.navigation === navigation)) return;
@@ -6471,7 +6626,7 @@ function renderHtml() {
     const clearQueue = token.toLowerCase() === '/clearqueue';
     try {
       if (whois) return await showWhois(text, request);
-      if (clearQueue || picker || slap || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
+      if (clearQueue || picker || slap || sharedCompact || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
       const noticeRevision = controlNoticeRevision;
       const data = await sendRaw(text, request);
       if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
