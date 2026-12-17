@@ -630,7 +630,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('agent_start', () => bridgeStatus('thinking...'));
 
-  pi.on('tool_execution_start', (event) => bridgeStatus(`running ${event.toolName}`));
+  pi.on('tool_execution_start', (event) => bridgeStatus(`tool ${event.toolName}`));
 
   pi.on('message_update', (event) => {
     if (

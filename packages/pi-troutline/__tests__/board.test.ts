@@ -1462,7 +1462,7 @@ test('attached assistant text reports writing once per phase and bridges only fi
 
     await finish('Checking the files.');
     await terminal.emit('tool_execution_start', { toolName: 'read' });
-    expect(await state('desk')).toMatchObject({ status: 'running read', busy: true });
+    expect(await state('desk')).toMatchObject({ status: 'tool read', busy: true });
     await update('text_delta');
     await update('text_delta');
     await finish('The files are checked.');
@@ -1471,7 +1471,7 @@ test('attached assistant text reports writing once per phase and bridges only fi
       status('thinking...'),
       status('writing response...'),
       chat('Checking the files.'),
-      status('running read'),
+      status('tool read'),
       status('writing response...'),
       chat('The files are checked.'),
       status('idle', false),
@@ -6088,11 +6088,11 @@ test.each(['stop before reply', 'crash after rename'])(
 );
 
 const toolStarts = [
-  { toolName: 'read', args: { path: '/private/fake-notes.txt' }, status: 'running read' },
-  { toolName: 'bash', args: { command: 'printf fixture-only' }, status: 'running bash' },
+  { toolName: 'read', args: { path: '/private/fake-notes.txt' }, status: 'tool read' },
+  { toolName: 'bash', args: { command: 'printf fixture-only' }, status: 'tool bash' },
 ];
 
-test.each([...toolStarts, { toolName: undefined, args: {}, status: 'running tool' }])(
+test.each([...toolStarts, { toolName: undefined, args: {}, status: 'tool' }])(
   'RPC worker tool status is exactly "$status"',
   async ({ toolName, args, status }) => {
     harness = await setup();
@@ -6103,7 +6103,9 @@ test.each([...toolStarts, { toolName: undefined, args: {}, status: 'running tool
       await send('work', 'hold run');
       const channel = await waitFor(async () => {
         const current = await state('work');
-        return current?.status.startsWith('running ') ? current : undefined;
+        return current?.status === 'tool' || current?.status.startsWith('tool ')
+          ? current
+          : undefined;
       }, 'worker tool start');
       expect(channel).toMatchObject({ status, busy: true });
     } finally {
@@ -9318,8 +9320,8 @@ test('all skins keep literal history and distinguish human rob from the assistan
     if (skin === 'mirc') {
       expect(node('nicklist').innerHTML).toContain('>@rob<');
       expect(node('nicklist').innerHTML).toContain('>+rob<');
-      event('status', { channel: 'rob', status: 'running pi-tool@local', busy: true });
-      expect(node('statusLine').textContent).toBe('* rob running pi-tool@local');
+      event('status', { channel: 'rob', status: 'tool pi-tool@local', busy: true });
+      expect(node('statusLine').textContent).toBe('* rob tool pi-tool@local');
     }
   }
   expect((await fs.readFile(logFile, 'utf8')).startsWith(saved)).toBe(true);

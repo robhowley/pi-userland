@@ -1353,7 +1353,7 @@ function handleRpcEvent(ch, worker, ev) {
     worker.activity = 'thinking...';
     showWorkerActivity(ch, worker, Date.now());
   } else if (ev.type === 'tool_execution_start') {
-    worker.activity = `running ${ev.toolName || 'tool'}`;
+    worker.activity = ev.toolName ? `tool ${ev.toolName}` : 'tool';
     showWorkerActivity(ch, worker);
   } else if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'text_delta') {
     worker.textAccum += ev.assistantMessageEvent.delta || '';
