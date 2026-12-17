@@ -12,10 +12,14 @@ import { requestWatch } from './watch-control.mjs';
 delete process.env.PI_TROUTLINE_CWD_SUGGESTIONS;
 
 const args = process.argv.slice(2);
-const usage = `Usage: troutline [--help|-h]
+const portless = args.length === 1 && args[0] === '--portless';
+const usage = `Usage: troutline [--portless|--help|-h]
        troutline open [name]
 Start the board in the foreground, or create a fresh channel in the current directory.
-Omit the name to use the directory name with a numeric suffix if needed.`;
+Omit the name to use the directory name with a numeric suffix if needed.
+--portless adds http://troutline.local for this run only, with Caddy set up
+separately (see server/Caddyfile and README). No automatic sudo or port changes.
+Caddy cannot reach a board started without --portless.`;
 const STARTUP_TIMEOUT_MS = 5000;
 
 async function probeBoard(baseUrl, timeout) {
@@ -152,7 +156,10 @@ async function openProject(name) {
   console.log(`Created #${receipt.channel} at ${baseUrl}. Pi worker start requested.`);
 }
 
-if (args.length === 0) {
+if (portless && process.env.PI_TROUTLINE_LAN_BIND) {
+  console.error('troutline: --portless cannot be used with PI_TROUTLINE_LAN_BIND.');
+  process.exitCode = 2;
+} else if (args.length === 0 || portless) {
   await import(process.env.PI_TROUTLINE_HOT_RELOAD === '1' ? './board-watch.mjs' : './board.mjs');
 } else if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
   console.log(usage);

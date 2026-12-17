@@ -2,6 +2,7 @@ import { once } from 'node:events';
 import { closeSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -4090,9 +4091,12 @@ async function watchSourceCopy() {
     replace,
     title: (title: string) =>
       replace('board.mjs', original.replace('<title>troutline', `<title>${title}`)),
-    async start(options: NodeJS.ProcessEnv = {}) {
+    async start(options: NodeJS.ProcessEnv = {}, portless = false) {
       await harness.releasePort();
-      const proc = harness.launch(process.execPath, [path.join(dir, 'board-watch.mjs')], {
+      const args = portless
+        ? [path.join(dir, 'cli.mjs'), '--portless']
+        : [path.join(dir, 'board-watch.mjs')];
+      const proc = harness.launch(process.execPath, args, {
         ...options,
         PI_TROUTLINE_HOT_RELOAD: '1',
         TEST_BOARD_SCRIPT: copiedBoard,
@@ -4129,6 +4133,9 @@ test.each([
   { args: ['-h'], code: 0 },
   { args: ['--unknown'], code: 2 },
   { args: ['--help', 'project'], code: 2 },
+  { args: ['--portless', '--portless'], code: 2 },
+  { args: ['--portless', 'open'], code: 2 },
+  { args: ['open', '--portless'], code: 2 },
   { args: ['open', 'project', 'extra'], code: 2 },
   { args: ['open', '--name'], code: 2 },
 ])('troutline $args prints usage without starting the board', async ({ args, code }) => {
@@ -4201,6 +4208,202 @@ function stopThroughHost(health: Awaited<ReturnType<typeof watchHealth>>) {
     signal: AbortSignal.timeout(8000),
   });
 }
+
+const portlessSocket = () => path.join(watchDir(), 'portless.sock');
+
+function portlessRequest(route: string, headers: http.OutgoingHttpHeaders = {}, method = 'GET') {
+  return new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+    const req = http.request(
+      {
+        socketPath: portlessSocket(),
+        path: route,
+        method,
+        headers: { Host: 'troutline.local', ...headers },
+        signal: AbortSignal.timeout(1000),
+      },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8').on('data', (chunk) => (body += chunk));
+        res.on('error', reject);
+        res.on('end', () => resolve({ status: res.statusCode, body }));
+      },
+    );
+    req.on('error', reject).end();
+  });
+}
+
+async function startPortless(changes: NodeJS.ProcessEnv = {}) {
+  await harness.releasePort();
+  const board = harness.launch(process.execPath, [cliScript, '--portless'], {
+    TEST_BONJOUR: 'missing',
+    ...changes,
+  });
+  let stdout = '';
+  board.child.stdout!.setEncoding('utf8').on('data', (chunk) => (stdout += chunk));
+  await waitFor(() => {
+    if (board.child.exitCode !== null) throw new Error(`Board exited: ${board.stderr()}`);
+    return watchHealth().catch(() => undefined);
+  }, 'portless board health');
+  return { ...board, stdout: () => stdout };
+}
+
+test('troutline --portless rejects LAN before touching the store or binding', async () => {
+  harness = await setup(cliScript);
+  const board = harness.launch(process.execPath, [cliScript, '--portless'], {
+    PI_TROUTLINE_LAN_BIND: lan,
+    PI_TROUTLINE_HOT_RELOAD: '1',
+  });
+  expect(await board.closed).toBe(2);
+  expect(board.stderr()).toContain('--portless cannot be used with PI_TROUTLINE_LAN_BIND');
+  await expect(fs.stat(watchDir())).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(fs.stat(harness.env.TEST_BOARD_BINDS)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expectNoBonjour();
+});
+
+test('portless serves the physical store socket without granting host controls or changing Pi TCP', async () => {
+  harness = await setup(cliScript);
+  const alias = path.join(harness.root, 'alias');
+  await fs.mkdir(watchDir());
+  await fs.symlink(watchDir(), alias);
+  const flagged = await startPortless({ PI_TROUTLINE_DIR: alias, PI_TROUTLINE_LAN_BIND: '' });
+  expect(flagged.stdout()).toContain(`troutline portless socket: ${portlessSocket()}`);
+  expect(flagged.stdout()).toContain('http://troutline.local requires separately configured Caddy');
+  const socket = await fs.lstat(portlessSocket());
+  expect(socket.isSocket()).toBe(true);
+  expect(socket.mode & 0o777).toBe(0o600);
+  expect((await registrations())[0]?.args).toEqual([
+    '-lo',
+    '-P',
+    'troutline',
+    '_http._tcp',
+    'local',
+    '80',
+    'troutline.local.',
+    '127.0.0.1',
+  ]);
+  expect(await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).toBe(
+    `127.0.0.1:${harness.port}\n`,
+  );
+  const html = await portlessRequest('/');
+  expect(html.status).toBe(200);
+  expect(html.body).toContain('<title>troutline</title>');
+  const health = await watchHealth();
+  const forged = {
+    Host: `127.0.0.1:${harness.port}`,
+    'X-Forwarded-For': '127.0.0.1',
+    'X-Troutline-Host-Stop': health.troutlineHostStop,
+  };
+  const denied = await portlessRequest('/api/health', forged);
+  expect(denied.status).toBe(403);
+  expect(denied.body).not.toContain(health.troutlineStoreId);
+  expect(denied.body).not.toContain(health.troutlineHostStop);
+  for (const route of ['/api/host/open', '/api/host/open-named', '/api/host/stop']) {
+    expect((await portlessRequest(route, forged, 'POST')).status).toBe(403);
+  }
+
+  const terminal = extension();
+  await terminal.command('portless-pi');
+  expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+    `Attached to #portless-pi → ${harness.url}`,
+    'info',
+  );
+  await terminal.command('stop');
+  expect(terminal.ui.notify).toHaveBeenLastCalledWith(
+    expect.stringContaining('Stopped the troutline board'),
+    'info',
+  );
+  await expect(fs.lstat(portlessSocket())).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await flagged.closed).toBe(0);
+  const normal = await harness.startBoard();
+  expect(await watchHealth()).toMatchObject({ troutlineStoreId: health.troutlineStoreId });
+  await expect(portlessRequest('/')).rejects.toMatchObject({ code: 'ENOENT' });
+  normal.child.kill('SIGINT');
+  await normal.closed;
+  expect(await registrations()).toHaveLength(1);
+});
+
+test('portless removes its crashed socket only on the next flagged launch', async () => {
+  harness = await setup(cliScript);
+  const flagged = await startPortless();
+  flagged.child.kill('SIGKILL');
+  await flagged.closed;
+  const stale = await fs.lstat(portlessSocket());
+  expect(stale.isSocket()).toBe(true);
+  const normal = await harness.startBoard();
+  expect((await fs.lstat(portlessSocket())).ino).toBe(stale.ino);
+  await expect(portlessRequest('/')).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+  normal.child.kill('SIGINT');
+  await normal.closed;
+  const restarted = await startPortless();
+  expect((await portlessRequest('/')).status).toBe(200);
+  restarted.child.kill('SIGINT');
+  await restarted.closed;
+  await expect(fs.lstat(portlessSocket())).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test.each(['file', 'symlink', 'live socket', 'long path'] as const)(
+  'portless fails closed for a %s without replacing it',
+  async (kind) => {
+    harness = await setup(cliScript);
+    await harness.releasePort();
+    const dir = kind === 'long path' ? path.join(watchDir(), 'é'.repeat(65)) : watchDir();
+    await fs.mkdir(dir, { recursive: true });
+    const socket = portlessSocket();
+    const target = path.join(watchDir(), 'target');
+    let live: net.Server | undefined;
+    if (kind === 'file') await fs.writeFile(socket, 'preserve');
+    if (kind === 'symlink') {
+      await fs.writeFile(target, 'preserve');
+      await fs.symlink(target, socket);
+    }
+    if (kind === 'live socket') {
+      live = net.createServer((peer) => peer.destroy()).listen(socket);
+      await once(live, 'listening');
+    }
+    try {
+      const board = harness.launch(process.execPath, [cliScript, '--portless'], {
+        PI_TROUTLINE_DIR: dir,
+      });
+      expect(await board.closed).toBe(1);
+      await expect(watchHealth()).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+      await expectNoBonjour();
+      if (kind === 'long path') {
+        expect(board.stderr()).toContain('Portless socket path exceeds');
+        expect((await fs.readdir(dir)).sort()).toEqual(['board.lock', 'channels']);
+      } else if (kind === 'live socket') {
+        expect(board.stderr()).toContain('Portless socket is already listening');
+        expect((await fs.lstat(socket)).isSocket()).toBe(true);
+      } else {
+        expect(board.stderr()).toContain('not a socket owned by this user');
+        expect(await fs.readFile(socket, 'utf8')).toBe('preserve');
+        expect((await fs.lstat(socket)).isSymbolicLink()).toBe(kind === 'symlink');
+      }
+    } finally {
+      if (live) await new Promise<void>((resolve) => live.close(() => resolve()));
+    }
+  },
+);
+
+test('portless hot reload replaces the socket listener and removes it on stop', async () => {
+  harness = await setup();
+  const source = await watchSourceCopy();
+  const watch = await source.start({ TEST_BONJOUR: 'missing' }, true);
+  const old = await watchHealth();
+  try {
+    expect((await portlessRequest('/')).status).toBe(200);
+    await source.title('portless replacement');
+    await expectNewWatchBoard(old, 'portless replacement');
+    expect((await portlessRequest('/')).body).toContain('<title>portless replacement</title>');
+    expect((await registrations()).map(({ args }) => args[5])).toEqual(['80', '80']);
+    expect(await (await stopThroughHost(await watchHealth())).json()).toMatchObject({
+      stopped: expect.any(String),
+    });
+    expect(await watch.closed).toBe(0);
+    await expect(fs.lstat(portlessSocket())).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await watchOwner(true).catch(() => false);
+  }
+});
 
 test('troutline open binds fresh cold and warm channels to literal caller directories', async () => {
   harness = await setup();

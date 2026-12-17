@@ -2,6 +2,7 @@
 import { Buffer } from 'node:buffer';
 import http from 'node:http';
 import fs from 'node:fs';
+import { createConnection } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -73,6 +74,7 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
 }
 const managed = !!process.send && process.argv[2] === '--hot-reload-child';
+const portless = process.argv[managed ? 3 : 2] === '--portless';
 let channelsDir, metaFile, storeId, storeFd, meta;
 const WORKER_CLI = process.env.PI_TROUTLINE_PI;
 const HOST_CLI = process.env.PI_TROUTLINE_HOST_CLI;
@@ -446,6 +448,7 @@ function openStore(expectedStoreId) {
       if (!channel.shared) Object.assign(channel, { status, busy: false, turnStart: null });
     }
   }
+  return physicalDir;
 }
 
 // The primary keeps its room key and original storage. Extra slots use keys which
@@ -7530,7 +7533,9 @@ function lanBinding(address) {
   );
 }
 
-const lan = lanBinding(process.env.PI_TROUTLINE_LAN_BIND);
+const lanBind = process.env.PI_TROUTLINE_LAN_BIND;
+if (portless && lanBind) throw new Error('--portless cannot be used with PI_TROUTLINE_LAN_BIND.');
+const lan = portless ? undefined : lanBinding(lanBind);
 const hostUrl = `http://${HOST}:${PORT}`;
 const lanUrl = lan ? `http://${lan.address}:${PORT}` : hostUrl;
 const hostStop = `troutline-stop-v1:${randomUUID()}`;
@@ -7648,6 +7653,8 @@ async function openHostChannel(req, res, local, named) {
 
 async function routeRequest(req, res, url, base, local) {
   if (req.method === 'GET' && url.pathname === '/api/health') {
+    if (req.socket.localAddress === undefined)
+      return controlResponse(res, rejected('Host health forbidden.'), 403);
     return controlResponse(
       res,
       {
@@ -8285,17 +8292,65 @@ async function drainBoard(response) {
   if (stopSignal) process.kill(process.pid, stopSignal);
 }
 
-function listen(server, host) {
+function listen(server, ...address) {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(PORT, host, () => {
+    server.listen(...address, () => {
       server.off('error', reject);
       resolve();
     });
   });
 }
 
-function advertiseBonjour() {
+async function listenPortless(dir) {
+  const socketPath = path.join(dir, 'portless.sock');
+  // Leave room for the NUL in sockaddr_un.sun_path; older Node versions can truncate it.
+  const limit = process.platform === 'darwin' ? 103 : 107;
+  if (Buffer.byteLength(socketPath) > limit)
+    throw new Error(
+      `Portless socket path exceeds ${limit} bytes: ${socketPath}. Use a shorter store path.`,
+    );
+
+  // The store lock excludes other Troutline boards. Only remove a dead socket we own.
+  const statOptions = { bigint: true, throwIfNoEntry: false };
+  const stale = fs.lstatSync(socketPath, statOptions);
+  if (stale) {
+    if (!stale.isSocket() || stale.uid !== BigInt(process.geteuid()))
+      throw new Error(`Refusing to replace ${socketPath}: not a socket owned by this user.`);
+    await new Promise((resolve, reject) => {
+      const probe = createConnection(socketPath);
+      probe.once('error', (err) => (err.code === 'ECONNREFUSED' ? resolve() : reject(err)));
+      probe.once('connect', () => {
+        probe.destroy();
+        reject(new Error(`Portless socket is already listening: ${socketPath}`));
+      });
+      probe.setTimeout(500, () => {
+        probe.destroy();
+        reject(new Error(`Timed out checking portless socket: ${socketPath}`));
+      });
+    });
+    const current = fs.lstatSync(socketPath, statOptions);
+    if (current) {
+      if (
+        current.dev !== stale.dev ||
+        current.ino !== stale.ino ||
+        current.uid !== stale.uid ||
+        !current.isSocket()
+      )
+        throw new Error(`Portless socket changed during startup: ${socketPath}`);
+      fs.unlinkSync(socketPath);
+    }
+  }
+  if (stopping) return;
+  const server = http.createServer(handleRequest);
+  // Node removes the bound Unix socket when the drain closes this server.
+  listeners.push({ server });
+  await listen(server, socketPath);
+  fs.chmodSync(socketPath, 0o600);
+  return socketPath;
+}
+
+function advertiseBonjour(port) {
   const scope = lan ? ['-i', lan.name] : ['-lo'];
   let registrar;
   try {
@@ -8307,7 +8362,7 @@ function advertiseBonjour() {
         'troutline',
         '_http._tcp',
         'local',
-        String(PORT),
+        String(port),
         'troutline.local.',
         lan?.address ?? HOST,
       ],
@@ -8322,18 +8377,28 @@ function advertiseBonjour() {
 }
 
 async function startBoard(expectedStoreId) {
-  if (!managed) openStore();
+  let physicalDir;
+  if (!managed) physicalDir = openStore();
   for (const { server, host } of listeners) {
-    await listen(server, host);
+    await listen(server, PORT, host);
     if (stopping) return;
   }
-  // A replacement must own every requested address before opening the store.
-  if (managed) openStore(expectedStoreId);
+  // A replacement must own every requested TCP address before opening the store.
+  if (managed) physicalDir = openStore(expectedStoreId);
+  const socketPath = portless ? await listenPortless(physicalDir) : undefined;
+  if (stopping) return;
   listening = true;
   console.log(`troutline host URL:  ${hostUrl}`);
   if (lan) console.log(`troutline LAN URL:   ${lanUrl}`);
-  if (process.platform === 'darwin' && process.env.PI_TROUTLINE_ADVERTISE_LOCAL === '1') {
-    advertiseBonjour();
+  if (socketPath) {
+    console.log(`troutline portless socket: ${socketPath}`);
+    console.log('http://troutline.local requires separately configured Caddy (server/Caddyfile).');
+  }
+  if (
+    process.platform === 'darwin' &&
+    (portless || process.env.PI_TROUTLINE_ADVERTISE_LOCAL === '1')
+  ) {
+    advertiseBonjour(portless ? 80 : PORT);
     if (lan) console.log(`troutline Bonjour URL: http://troutline.local:${PORT}`);
   }
 }

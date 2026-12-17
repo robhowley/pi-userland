@@ -19,6 +19,8 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
 }
 const source = path.dirname(fileURLToPath(import.meta.url));
+const boardArgs = [path.join(source, 'board.mjs'), '--hot-reload-child'];
+if (process.argv[2] === '--portless') boardArgs.push('--portless');
 const sources = [
   'board.mjs',
   'board-location.mjs',
@@ -60,7 +62,7 @@ let unconfirmedDrain = false;
 process.stderr.on('error', () => {});
 
 function preload(key) {
-  const proc = spawn(process.execPath, [path.join(source, 'board.mjs'), '--hot-reload-child'], {
+  const proc = spawn(process.execPath, boardArgs, {
     env: { ...process.env, PI_TROUTLINE_DIR: dir },
     stdio: ['ignore', 'inherit', 'pipe', 'ipc'],
   });

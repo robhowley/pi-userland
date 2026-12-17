@@ -5,6 +5,7 @@ const http = require('node:http');
 const { syncBuiltinESMExports } = require('node:module');
 const net = require('node:net');
 const os = require('node:os');
+const path = require('node:path');
 const { guardBoardFetch, identityHeader } = require('./board-fetch.cjs');
 const lanIp = process.env.TEST_LAN_IP;
 os.networkInterfaces = () =>
@@ -163,6 +164,11 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
   }
   const listen = net.Server.prototype.listen;
   net.Server.prototype.listen = function (port, host, ...args) {
+    if (
+      typeof port === 'string' &&
+      port === path.join(fs.realpathSync(process.env.PI_TROUTLINE_DIR), 'portless.sock')
+    )
+      return listen.call(this, port, host, ...args);
     fs.appendFileSync(process.env.TEST_BOARD_BINDS, `${host}:${port}\n`);
     if (
       host === lanIp &&
