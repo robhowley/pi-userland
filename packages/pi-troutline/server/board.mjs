@@ -1587,13 +1587,10 @@ async function flushDeferredPrompts(ch, worker) {
         (steer ? shared && state.pending >= 4 : state.busy || state.pending)
       ) {
         // Some maintenance has no terminal RPC event (e.g. a branch summary).
-        // Recheck only after a positive blocked snapshot, never after sending a prompt.
-        queue.waitUntil ??= Date.now() + 120_000;
-        if (Date.now() >= queue.waitUntil) return discardDeferredPrompts(ch, worker);
+        // Recheck a verified blocked state without expiring unsent text.
         queue.timer = setTimeout(() => void flushDeferredPrompts(ch, worker), 250);
         return;
       }
-      queue.waitUntil = undefined;
       const prompt = queue.messages.shift();
       queue.inFlight = worker.deferredWait = prompt;
       const previous = worker.reservation;
@@ -1656,13 +1653,7 @@ function sendPromptToChannel(ch, text, author = 'rob', { position, newChannel } 
   if (currentWorker?.ready && currentWorker.compacting) return rejected('unverified');
   if (currentWorker?.deferred?.messages[0] && currentWorker.deferred.messages[0] !== position)
     return rejected('pending');
-  if (blocksPrompt(owner || currentWorker)) {
-    appendMessage(ch, {
-      kind: 'system',
-      text: 'Prompt not sent: wait for the session control to finish, then resend.',
-    });
-    return { ok: false, error: 'pending' };
-  }
+  if (blocksPrompt(owner || currentWorker)) return rejected('pending');
 
   if (info.type === 'attached') {
     const stream = owner?.stream;
@@ -1752,7 +1743,7 @@ function allocateRpcChannel(cwd) {
 
 function mutationConflict(ch, body, generation = generations.get(ch), interrupt = false) {
   const worker = rpcWorkers.get(ch);
-  if (worker?.enrolling) return rejected('pending');
+  if (worker?.enrolling) return rejected('enrolling');
   const waiting = worker?.ready && worker.ui.waiting;
   if (!(interrupt && waiting)) {
     if (isWorkerSessionAction(worker?.controlAction)) return { ok: false, error: 'pending' };
@@ -4633,7 +4624,7 @@ function renderHtml() {
     return fields;
   }
 
-  function renderBitchx(cur) {
+  function renderBitchx(cur, status) {
     const number = channels.indexOf(cur) + 1;
     const target = '#' + currentChannel;
     const top = el('bitchxTop');
@@ -4680,7 +4671,7 @@ function renderHtml() {
       field.hidden = i >= fields.length;
       field.title = title;
     });
-    el('bitchxState').textContent = \`[State: \${controlsConnected ? cur?.status || 'idle' : 'disconnected'}]\`;
+    el('bitchxState').textContent = \`[State: \${status}]\`;
   }
 
   function screenshotTarget() {
@@ -4808,10 +4799,12 @@ function renderHtml() {
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
     el('lobbyHint').hidden = currentChannel !== 'lobby';
     renderRoster(cur);
-    syncWorkerUi(panelTarget(cur));
+    const target = panelTarget(cur);
+    syncWorkerUi(target);
+    const status = target?.status || cur?.status || 'idle';
     const pinned = logPinned();
     if (currentTheme === 'bitchx') {
-      renderBitchx(cur);
+      renderBitchx(cur, controlsConnected ? status : 'disconnected');
       renderControls();
       if (pinned) log.scrollTop = log.scrollHeight;
       return;
@@ -4848,7 +4841,7 @@ function renderHtml() {
         <div style="color:var(--human);">+rob</div>
       \`;
 
-      updateStatus(cur.name, cur.status, cur.busy, cur.turnStart);
+      updateStatus(cur.name, status, status !== 'compacting' && target?.busy, target?.turnStart);
     }
     renderControls();
     if (pinned) log.scrollTop = log.scrollHeight;
@@ -4878,7 +4871,8 @@ function renderHtml() {
       roster.signature=signature;
       roster.replaceChildren(...room.members.map(m=>{
         const primary=m.id===room.defaultMemberId;
-        const status=!controlsConnected || reconciling?'last known':m.busy && m.status==='idle'?'busy':m.status;
+        const status = !controlsConnected || reconciling ? 'last known'
+          : m.status === 'compacting' || (m.busy && m.status === 'idle') ? 'busy' : m.status;
         const b=workerUiText('button',(primary?'@':'')+m.nick+' ['+(primary?'default, ':'')+status+(m.waiting?', needs reply':'')+']');
         b.type='button';b.setAttribute('data-member-nick',m.nick);b.onclick=()=>insertNick(m.nick);return b;
       }));
@@ -5465,8 +5459,8 @@ function renderHtml() {
     disconnected: 'Session connection changed. Check it before retrying.',
     legacy: 'Update the terminal extension and run /troutline again.',
     mode: 'Queue clearing is only available for browser workers.',
-    pending: 'A session control is already in progress.',
     'needs-reply': 'Answer or cancel the Pi dialog before sending more work.',
+    enrolling: 'A member is being added. Wait for the invite to finish, then try again.',
     busy: 'Wait for the session and any queued work to finish.',
     unsupported: 'This Pi version or mode does not support this session control safely.',
     unverified: 'The terminal could not verify its board connection. Check /troutline before retrying.',
@@ -5476,8 +5470,6 @@ function renderHtml() {
     compact: 'Compaction failed or was declined. It can require more conversation history.',
     model: 'Model not changed. Check the provider and model ID in Pi.',
   };
-
-  const compactProgress = 'Compacting with the current model…';
 
   function showSessionActionResult(action, data) {
     if (action === 'rename') showControlResult('Session renamed.');
@@ -5510,7 +5502,7 @@ function renderHtml() {
     const request = new AbortController();
     controlRequest = request;
     renderControls();
-    showControlResult(action === 'compact' ? compactProgress : 'Waiting for Pi…');
+    showControlResult('');
     try {
       const res = await fetch('/api/control', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -5518,18 +5510,17 @@ function renderHtml() {
         signal: request.signal,
       });
       const data = await res.json();
-      if (epoch !== controlEpoch) return;
+      if (epoch !== controlEpoch || data.error === 'pending') return;
       if (!data.ok) {
         showControlResult(controlErrors[data.error] || controlFailures[action] || 'Pi did not complete that action. Check the session before retrying.');
         return;
       }
       if (action === 'status') {
         setThinkingOptions(data.levels || thinkingLevels, data.level);
-        const state = data.compacting ? 'Compacting' : data.busy ? 'Busy' : 'Idle';
         const counts = channel.type === 'rpc'
           ? \` · \${data.pending} queued · \${data.messages} messages · \${data.toolCalls} tool calls · \${data.tokens} tokens\`
           : '';
-        showControlResult(\`[\${state}] Thinking: \${data.level}\${counts}\`);
+        showControlResult(\`Thinking: \${data.level}\${counts}\`);
       } else if (action==='steer' || action==='followUp') {
         if (el('queueText').value===args.text) el('queueText').value='';
         showControlResult(channel.nick+': '+data.disposition+'.');
@@ -5649,13 +5640,15 @@ function renderHtml() {
     field.rows = 3;
     field.setAttribute('aria-label', 'Submitted draft');
     field.value = prompt.draft;
-    recovery.append(workerUiText('summary', label), workerUiText('p', prompt.error), field);
+    recovery.append(workerUiText('summary', label));
+    if (prompt.error) recovery.append(workerUiText('p', prompt.error));
+    recovery.append(field);
     return recovery;
   }
 
   function renderDetachedPrompts() {
     const recovery = el('detachedPrompts');
-    const rows = [...localPrompts.values()].filter(p => p.error && !channels.some(c => c.roomId === p.roomId));
+    const rows = [...localPrompts.values()].filter(p => p.status !== 'sending' && !channels.some(c => c.roomId === p.roomId));
     recovery.hidden = !rows.length;
     recovery.replaceChildren(...rows.map(p => promptRecovery(p, 'Copy draft for #' + p.channel + ' → ' + p.nickAtWrite + ' [' + p.status + ']')));
   }
@@ -5679,7 +5672,7 @@ function renderHtml() {
         const label = workerUiText('span', ' [' + prompt.status + ']');
         label.className = 'prompt-suffix';
         node.querySelector('.chat-body').appendChild(label);
-        if (prompt.error) node.appendChild(promptRecovery(prompt, 'Copy draft'));
+        if (prompt.status !== 'sending') node.appendChild(promptRecovery(prompt, 'Copy draft'));
       }
     }
     if (localRows.childElementCount && !log.contains(localRows)) log.appendChild(localRows);
@@ -5907,7 +5900,7 @@ function renderHtml() {
         prompt.receipt = row;
       } else if (response.status < 500 && result?.ok === false && typeof result.error === 'string' && result.error !== 'unknown') {
         status = 'not sent';
-        error = controlErrors[result.error] || result.error;
+        error = result.error === 'pending' ? undefined : controlErrors[result.error] || result.error;
       }
     } catch {
       // The request may already have run. Keep the original text for explicit recovery, never replay it.
@@ -6001,7 +5994,7 @@ function renderHtml() {
       renderRecipient();
     }
     if (clearedAlias) clearDraft();
-    if (text.trim() === '/compact') showControlResult(compactProgress);
+    if (request?.alias?.action === 'compact') showControlResult('');
     let data;
     try {
       const post = choice => fetch('/api/send', {
@@ -6154,6 +6147,7 @@ function renderHtml() {
       const data = await sendRaw(text, request);
       if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
       if (!data.ok) {
+        if (data.error === 'pending') return;
         if (!slash) { showControlResult(controlErrors[data.error] || data.error, token.startsWith('/')); return; }
         showControlResult({
           'slash-unavailable': 'Command unavailable. Type / for suggestions.',
@@ -6682,7 +6676,7 @@ async function routeRequest(req, res, url, base, local) {
       rpcWorkers.get(ch)?.enrolling ||
       (destination && rpcWorkers.get(destination.name)?.enrolling)
     )
-      return controlResponse(res, rejected('pending'));
+      return controlResponse(res, rejected('enrolling'));
     if (cmd === '/open') {
       const args = text.slice(token.length).trimStart();
       const [prefix, name, cwdFlag] = OPEN_ARGS_PREFIX.exec(args);

@@ -3305,6 +3305,52 @@ test('shared dialog forms use the panel member while untagged chat keeps its def
   ]);
 });
 
+test('an enrollment fence explains a rejected browser /open and keeps the draft', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  const { controlView: view, generation } = (await state('work'))!;
+  const { node, run, event } = await loadBrowser((route, init) =>
+    harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
+  );
+  event('channels', await harness.request('/api/channels'));
+  await waitFor(() => run('controlsConnected && !loadingHistory'), 'lobby loaded');
+  const before = (await worker.commands()).length;
+  await worker.configureCommands({ holdState: true });
+  const invite = harness.request('/api/send', {
+    channel: 'work',
+    text: '/invite review',
+    view,
+    generation,
+  });
+  try {
+    await waitFor(
+      async () => (await worker.commands()).slice(before).some(({ type }) => type === 'get_state'),
+      'enrollment preflight reached Pi',
+    );
+    const draft = '/open work';
+    node('input').value = draft;
+    run('updateDraft()');
+    await run('handleSubmit(event)', { event: { preventDefault() {} } });
+    expect(node('controlResult').textContent).toBe(
+      'A member is being added. Wait for the invite to finish, then try again.',
+    );
+    expect(node('input').value).toBe(draft);
+    expect(run('currentChannel')).toBe('lobby');
+    expect(await send('work', 'Do not deliver during enrollment', view)).toEqual({
+      ok: false,
+      error: 'enrolling',
+    });
+    expect(await send('lobby', '/kill work')).toEqual({ ok: false, error: 'enrolling' });
+    expect((await worker.commands()).slice(before).some(({ type }) => type === 'prompt')).toBe(
+      false,
+    );
+  } finally {
+    await worker.releaseReply('state-reply');
+    expect(await invite).toEqual({ ok: true });
+  }
+});
+
 test('shared enrollment checks the headed primary and restart resumes only the requested guest in a replacement directory', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0');
@@ -7370,6 +7416,11 @@ test('attached controls recheck the selected stream and use the extension API, w
       'compaction requested',
     );
     expect(options.customInstructions).toBeUndefined();
+    await terminal.emit('session_before_compact', { reason: 'manual' });
+    await waitFor(
+      async () => (await state('desk'))?.status === 'compacting',
+      'manual compaction starts',
+    );
     const blocked = 'browser send during compaction';
     await send('desk', blocked);
     await send('desk', '/stop');
@@ -7377,8 +7428,10 @@ test('attached controls recheck the selected stream and use the extension API, w
     expect(terminal.sendUserMessage.mock.calls.some(([text]) => text === blocked)).toBe(false);
     expect(await chatEchoes('desk', blocked)).toHaveLength(0);
     expect((await state('desk'))?.queuedPromptIds).toBeUndefined();
+    await terminal.emit('session_compact_failed', { reason: 'manual', aborted: false });
     options.onError(new Error('private provider error'));
     expect(await compact).toEqual({ ok: false, error: 'failed' });
+    await waitFor(async () => (await state('desk'))?.status === 'idle', 'manual compaction fails');
     const success = control('desk', 'compact');
     const finished = await waitFor(
       () => terminal.compact.mock.calls[1]?.[0],
@@ -7417,9 +7470,43 @@ test('attached compact and name aliases use the selected terminal controls, not 
     const compact = send('desk', '/compact', view);
     const options = await waitFor(() => terminal.compact.mock.calls[0]?.[0], 'terminal compacts');
     expect(options.customInstructions).toBeUndefined();
+    await terminal.emit('session_before_compact', { reason: 'manual' });
+    await waitFor(
+      async () => (await state('desk'))?.status === 'compacting',
+      'terminal compaction state',
+    );
     expect(await send('desk', '/name Not applied', view)).toEqual({ ok: false, error: 'pending' });
+    expect(await send('desk', 'Draft stays in the browser', view)).toEqual({
+      ok: false,
+      error: 'pending',
+    });
+    expect(JSON.stringify(await messages('desk'))).not.toContain('Prompt not sent');
+    await terminal.emit('session_compact', { reason: 'manual' });
     options.onComplete({ summary: 'private summary', firstKeptEntryId: 'entry', tokensBefore: 5 });
     expect(await compact).toEqual({ ok: true });
+    await waitFor(async () => (await state('desk'))?.status === 'idle', 'manual compaction ends');
+
+    await terminal.emit('agent_start');
+    await terminal.emit('message_update', {
+      message: { role: 'assistant' },
+      assistantMessageEvent: { type: 'text_delta', delta: 'Finishing the turn.' },
+    });
+    expect((await state('desk'))?.status).toBe('writing response...');
+    const answer = { role: 'assistant', content: [{ type: 'text', text: 'Finishing the turn.' }] };
+    await terminal.emit('message_end', { message: answer });
+    await terminal.emit('agent_end', { messages: [answer] });
+    await terminal.emit('session_before_compact', { reason: 'threshold' });
+    await waitFor(
+      async () => (await state('desk'))?.status === 'compacting',
+      'automatic compaction state after agent_end',
+    );
+    await terminal.emit('session_compact', { reason: 'threshold' });
+    await waitFor(
+      async () => (await state('desk'))?.status === 'busy',
+      'ended writing phase does not return before settlement',
+    );
+    await terminal.emit('agent_settled');
+    expect((await state('desk'))?.status).toBe('idle');
     expect(terminal.sendUserMessage).not.toHaveBeenCalled();
     expect(JSON.stringify(await messages('desk'))).not.toMatch(/\/name|\/compact|private/i);
   } finally {
@@ -8458,6 +8545,48 @@ test.each([
     await sent;
     await closeFeed?.();
   }
+});
+
+test('an optimistic shared prompt rejected as pending keeps copyable text without an error notice', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await enroll(worker, 'work');
+  const channels = (await harness.request('/api/channels')) as { name: string }[];
+  const receipt = submitGate();
+  const posts = vi.fn(async () => {
+    await receipt.promise;
+    return Response.json({ ok: false, error: 'pending' }, { status: 409 });
+  });
+  const { event, node, run } = await loadBrowser(
+    (route) => (route === '/api/send' ? posts() : harness.fetchBoard(harness.url + route)),
+    'work',
+  );
+  event('channels', channels);
+  await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+  const text = '  review: my first draft\n';
+  const input = node('input');
+  input.value = text;
+  run('updateDraft()');
+  const sent = run('composerKey(key)', { key: draftKey('Enter') });
+  expect(input.value).toBe('');
+  expect(node('localPrompts').textContent).toContain('[sending]');
+  input.value = 'my next draft';
+  run('updateDraft()');
+  receipt.resolve();
+  await sent;
+  const row = node('localPrompts').children[0]!;
+  expect(row.textContent).toContain('[not sent]');
+  const recovery = row.children.find((el) => el.tagName === 'details');
+  expect(recovery?.children.map((el) => el.tagName)).toEqual(['summary', 'textarea']);
+  expect(recovery?.children[1]?.value).toBe(text);
+  expect(node('controlNotice').hidden).toBe(true);
+  expect(input.value).toBe('my next draft');
+  event(
+    'channels',
+    channels.filter((ch) => ch.name !== 'work'),
+  );
+  expect(node('detachedPrompts').children[0]?.children[1]?.value).toBe(text);
+  expect(posts).toHaveBeenCalledOnce();
 });
 
 test('two shared drafts in flight keep their own recipients and reconcile in receipt order', async () => {
@@ -11537,8 +11666,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
       author: 'rob',
     },
   ]);
-  expect(node('controlNotice').hidden).toBe(false);
-  expect(notice.textContent).toBe('Compacting with the current model…');
+  expect(node('controlNotice').hidden).toBe(true);
   reply(Response.json({ ok: false, error: 'failed' }));
   await failed;
   expect(notice.textContent).toBe(
@@ -11583,7 +11711,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
       input: retry,
       notice: transportLost
         ? 'Lost contact with the board. Check the session before retrying.'
-        : 'A session control is already in progress.',
+        : '',
     });
     event('channels', [work]);
   }
@@ -11600,6 +11728,13 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(input.value).toBe('');
   expect(notice.textContent).toBe('');
   event('channels', [work]);
+
+  type('ordinary draft remains in the composer');
+  const prompt = submit();
+  reply(Response.json({ ok: false, error: 'pending' }));
+  await prompt;
+  expect(input.value).toBe('ordinary draft remains in the composer');
+  expect(node('controlNotice').hidden).toBe(true);
 
   type('/name Before leaving');
   const leaving = submit();
@@ -12420,12 +12555,94 @@ test.each([
   },
 );
 
-test('a lost queued receipt is reported and neither it nor the remaining text follows a replacement', async () => {
+test('board-held text does not expire while same-session state still reports compaction', async () => {
   harness = await setup();
-  const worker = await startControlWorker('1.9.0');
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_RPC_UI: '1', TEST_RPC_DEADLINE_CLOCK: '1' }),
+  );
+  const room = await enroll(worker, 'work');
+  const { pid } = (await worker.workerStarts())[1];
+  const post = (text: string) => roomSend(room, 'review: ' + text, 'review');
+  const status = async () => (await sharedRoom('work')).members[1]?.status;
+  const held = async () => (await state('work'))?.queuedPromptIds;
+  const reads = async () => (await worker.commands()).filter((r) => r.type === 'get_state').length;
+  const prompts = async () =>
+    (await worker.commands()).filter((r) => r.type === 'prompt').map((r) => r.message);
+  const tick = (ms: number) => harness.request(`/__test/tick/${ms}`);
+  const start = { type: 'compaction_start', reason: 'overflow' };
+  const end = { type: 'compaction_end', reason: 'overflow', willRetry: true };
+  expect(await post('hold run')).toEqual({ ok: true, disposition: 'started' });
+  await waitFor(async () => (await status()) === 'thinking...', 'review runs');
+  await worker.configureCommands({ compacting: true });
+  await emitMemberEvents(pid, start);
+  await waitFor(async () => (await status()) === 'compacting', 'review compacts');
+  expect(await post('held first')).toEqual({ ok: true, disposition: 'queued' });
+  expect(await post('held second')).toEqual({ ok: true, disposition: 'queued' });
+  const ids = [...(await humanPromptIds('held first')), ...(await humanPromptIds('held second'))];
+  expect(ids).toHaveLength(2);
+  expect(await held()).toEqual(ids);
+  expect(await prompts()).toEqual(['hold run']);
+
+  // An end event can precede the worker being ready. Exercise the blocked-state poll.
+  const initialReads = await reads();
+  await emitMemberEvents(pid, end);
+  await waitFor(async () => {
+    if ((await reads()) >= initialReads + 2) return true;
+    await tick(250);
+    return false;
+  }, 'same-session blocked state is checked again');
+
+  // Hold the board on an event, with no outstanding probe deadline, while time advances.
+  await emitMemberEvents(pid, start);
+  await waitFor(async () => (await status()) === 'compacting', 'review compacts again');
+  await tick(350_000); // Longer than both the former queue cutoff and the browser POST deadline.
+  expect(await held()).toEqual(ids);
+  expect(await prompts()).toEqual(['hold run']);
+  const laterReads = await reads();
+  await emitMemberEvents(pid, end);
+  await waitFor(async () => {
+    if ((await reads()) >= laterReads + 2 || !(await held())) return true;
+    await tick(250);
+    return false;
+  }, 'old held rows get another state check or are dropped');
+  const lossNotices = async () =>
+    ((await messages('work')) as { text: string }[])
+      .map(({ text }) => text)
+      .filter((text) => /delivery unknown|were not sent/.test(text));
+  expect({ ids: await held(), notices: await lossNotices() }).toEqual({ ids, notices: [] });
+  expect(await prompts()).toEqual(['hold run']);
+
+  await worker.configureCommands({});
+  await waitFor(async () => {
+    if (!(await held())) return true;
+    await tick(250);
+    return false;
+  }, 'held prompts acknowledged in order');
+  expect(
+    await control('work', 'followUp', { ...fenced(room, 'review'), text: 'native follow-up' }),
+  ).toEqual({ ok: true, disposition: 'queued' });
+  await tick(350_000);
+  expect(await held()).toBeUndefined(); // Pi's native queues, not the board's hold.
+  expect(await lossNotices()).toEqual([]);
+  expect(await prompts()).toEqual(['hold run', 'held first', 'held second', 'native follow-up']);
+  expect(await control('work', 'clearQueue', fenced(room, 'review'))).toEqual({
+    ok: true,
+    steering: 2,
+    followUp: 1,
+  });
+});
+
+test.each([false, true])('reports a lost receipt without replay (timeout: %s)', async (timeout) => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_RPC_DEADLINE_CLOCK: '1' }),
+  );
   await worker.start('work');
   const before = await state('work');
-  await worker.configureCommands({ holdControls: true, breakAfterDispatch: 'possibly sent' });
+  await worker.configureCommands({
+    holdControls: true,
+    ...(timeout ? { holdStartedAck: 'possibly sent' } : { breakAfterDispatch: 'possibly sent' }),
+  });
   const model = control('work', 'model', { provider: 'hidden-provider', modelId: 'next' });
   await waitFor(
     async () => (await worker.commands()).some((r) => r.type === 'set_model'),
@@ -12448,6 +12665,13 @@ test('a lost queued receipt is reported and neither it nor the remaining text fo
     );
     await worker.releaseReply('model');
     expect(await model).toEqual({ ok: true });
+    if (timeout) {
+      await waitFor(async () => (await prompts()).length === 1, 'first queued prompt dispatched');
+      await harness.request('/__test/tick/10999');
+      expect(new Set((await state('work'))?.queuedPromptIds)).toEqual(new Set([unknown, unsent]));
+      expect(JSON.stringify(await messages('work'))).not.toContain('delivery unknown');
+      await harness.request('/__test/tick/1');
+    }
     await waitFor(
       () => [unknown, unsent].every((id) => promptSuffix(browser, id!) === undefined),
       'both queued suffixes cleared after worker loss',
@@ -12725,6 +12949,134 @@ test('browser acknowledges typed compact and rename through the RPC worker witho
     ]);
   } finally {
     await send('work', '/kill');
+  }
+});
+
+test.each(['command', 'panel'] as const)(
+  'browser %s compaction uses live State and keeps a late rejected rename silent',
+  async (entry) => {
+    harness = await setup();
+    const worker = await startControlWorker();
+    await worker.start('work');
+    await worker.configureCommands({
+      holdControls: true,
+      holdCompactReceipt: true,
+      rejectCompact: entry === 'panel',
+    });
+    const release = submitGate();
+    const posts: unknown[] = [];
+    const browser = await loadBrowser(async (route, init) => {
+      const response = await harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+      if (init?.method !== 'POST') return response;
+      const result = (await response.clone().json()) as { ok: boolean; error?: string };
+      posts.push(result);
+      if (result.error === 'pending') await release.promise;
+      return response;
+    }, 'work');
+    const close = await connectBrowserFeed(browser);
+    const { node, run } = browser;
+    const input = node('input');
+    const notice = node('controlResult');
+    const type = (value: string) => {
+      input.value = value;
+      run('updateDraft()');
+    };
+    const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
+    let compact: Promise<void> | undefined;
+    let competing: Promise<void> | undefined;
+    try {
+      await waitFor(() => run('controlsConnected && !loadingHistory'), 'worker loaded');
+      if (entry === 'command') type('/compact');
+      compact = entry === 'command' ? submit() : run("runControl('compact')");
+      await waitFor(
+        () => node('bitchxState').textContent === '[State: compacting]',
+        'compaction starts',
+      );
+      expect(node('controlNotice').hidden).toBe(true);
+      const name = 'Keep this rename';
+      if (entry === 'command') node('sessionName').value = name;
+      else type('/name ' + name);
+      competing = entry === 'command' ? run("runControl('rename')") : submit();
+      await waitFor(() => posts.length === 1, 'competing control received a rejection');
+      await worker.releaseReply('compact');
+      await waitFor(
+        () => node('bitchxState').textContent === '[State: idle]',
+        'compaction ends before its receipt',
+      );
+      expect(node('controlNotice').hidden).toBe(true);
+      expect(posts).toEqual([{ ok: false, error: 'pending' }]);
+      await worker.releaseReply('compact-reply');
+      await compact;
+      const outcome =
+        entry === 'command'
+          ? 'Compaction complete.'
+          : 'Compaction failed or was declined. It can require more conversation history.';
+      expect(notice.textContent).toBe(outcome);
+      release.resolve();
+      await competing;
+      expect(notice.textContent).toBe(outcome);
+      expect(node('bitchxState').textContent).toBe('[State: idle]');
+      expect(entry === 'command' ? node('sessionName').value : input.value).toBe(
+        entry === 'command' ? name : '/name ' + name,
+      );
+      expect(posts).toEqual([
+        { ok: false, error: 'pending' },
+        entry === 'command' ? { ok: true } : { ok: false, error: 'failed' },
+      ]);
+      expect(
+        (await worker.commands()).filter((r) => /compact|set_session_name/.test(r.type)),
+      ).toEqual([{ type: 'compact', id: expect.any(String) }]);
+    } finally {
+      release.resolve();
+      await worker.releaseReply('compact');
+      await worker.releaseReply('compact-reply');
+      await Promise.all([compact, competing, close()]);
+    }
+  },
+);
+
+test('shared State follows the selected guest through compaction in BitchX and irssi', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  const guest = room.members[1]!;
+  await worker.configureCommands({ holdControls: true });
+  const browser = await loadBrowser(
+    (route, init) =>
+      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
+    'work',
+  );
+  const close = await connectBrowserFeed(browser);
+  const { node, run } = browser;
+  let compact: Promise<{ ok: boolean; error?: string }> | undefined;
+  try {
+    await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+    compact = control('work', 'compact', fenced(room, guest.nick));
+    await waitFor(
+      () => run('currentRoom().members[1].status') === 'compacting',
+      'guest compaction starts',
+    );
+    expect(node('bitchxState').textContent).toBe('[State: idle]');
+    run('choosePanel(id)', { id: guest.id });
+    expect(node('bitchxState').textContent).toBe('[State: compacting]');
+    expect(node('roster').textContent).toContain('review [busy]');
+    expect(node('roster').textContent).not.toContain('compacting');
+    run("applyTheme('irssi')");
+    expect(node('statusLine').textContent).toContain('[compacting]');
+    await worker.releaseReply('compact');
+    expect(await compact).toEqual({ ok: true });
+    await waitFor(() => node('statusLine').textContent.includes('[idle]'), 'guest compaction ends');
+    expect(await roomSend(room, '/kill --nick ' + guest.nick, guest.nick)).toMatchObject({
+      ok: true,
+    });
+    await waitFor(() => node('statusLine').textContent.includes('[offline]'), 'guest goes offline');
+  } finally {
+    await worker.releaseReply('compact');
+    await compact;
+    await close();
   }
 });
 

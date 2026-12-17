@@ -35,6 +35,8 @@ type Attachment = {
   attachmentId: string;
   controller: AbortController;
   readoutRevision: number;
+  activity: string;
+  compacting?: boolean;
   writing: boolean;
   lastStatusPost?: Promise<void>;
 };
@@ -286,17 +288,30 @@ export default function (pi: ExtensionAPI) {
     return postUpdate('/api/bridge', { ...update, channel, attachmentId });
   }
 
-  function bridgeStatus(status: string, busy: boolean) {
+  function publishActivity(current: Attachment) {
+    const status = current.compacting ? 'compacting' : current.activity;
+    // Serialize updates, including those that don't block Pi's lifecycle hooks.
+    current.lastStatusPost = Promise.resolve(current.lastStatusPost).then(() =>
+      attachment === current ? bridge({ status, busy: status !== 'idle' }) : undefined,
+    );
+    return current.lastStatusPost;
+  }
+
+  function bridgeStatus(status: string) {
     const current = attachment;
     if (!current) return;
     const writing = status === WRITING_STATUS;
     if (writing && current.writing) return;
     current.writing = writing;
-    // The attach command's initial busy update can overlap Pi's serial lifecycle events.
-    current.lastStatusPost = Promise.resolve(current.lastStatusPost).then(() =>
-      attachment === current ? bridge({ status, busy }) : undefined,
-    );
-    return current.lastStatusPost;
+    current.activity = status;
+    return publishActivity(current);
+  }
+
+  function finishCompaction() {
+    const current = attachment;
+    if (!current?.compacting) return;
+    current.compacting = false;
+    void publishActivity(current);
   }
 
   function publishReadout(ctx: ExtensionContext) {
@@ -574,13 +589,14 @@ export default function (pi: ExtensionAPI) {
             attachmentId: info.attachmentId,
             controller: new AbortController(),
             readoutRevision: 0,
+            activity: 'idle',
             writing: false,
           };
           attachment = current;
           await startEventStream(current, ctx);
           if (attachment === current) await publishReadout(ctx);
           if (attachment === current && !current.lastStatusPost && !ctx.isIdle())
-            await bridgeStatus('busy', true);
+            await bridgeStatus('busy');
           if (attachment !== current) return;
           ctx.ui.setStatus('troutline', `IRC #${info.channel}`);
           ctx.ui.notify(`Attached to #${info.channel} → ${info.lanUrl || lanUrl}`, 'info');
@@ -612,9 +628,9 @@ export default function (pi: ExtensionAPI) {
     return { action: 'continue' };
   });
 
-  pi.on('agent_start', () => bridgeStatus('thinking...', true));
+  pi.on('agent_start', () => bridgeStatus('thinking...'));
 
-  pi.on('tool_execution_start', (event) => bridgeStatus(`running ${event.toolName}`, true));
+  pi.on('tool_execution_start', (event) => bridgeStatus(`running ${event.toolName}`));
 
   pi.on('message_update', (event) => {
     if (
@@ -623,7 +639,7 @@ export default function (pi: ExtensionAPI) {
       !event.assistantMessageEvent.delta
     )
       return;
-    return bridgeStatus(WRITING_STATUS, true);
+    return bridgeStatus(WRITING_STATUS);
   });
 
   pi.on('message_end', async (event) => {
@@ -644,13 +660,30 @@ export default function (pi: ExtensionAPI) {
     }
   });
 
+  pi.on('agent_end', () => {
+    // The writing or tool phase ended, but Pi may compact or continue before settling.
+    if (attachment) attachment.activity = 'busy';
+  });
+
   pi.on('agent_settled', async (_event, ctx) => {
     // Pi has persisted the turn by this event, unlike message_end.
     void publishReadout(ctx);
-    await bridgeStatus('idle', false);
+    await bridgeStatus('idle');
   });
 
+  // Older 0.x hosts may start compaction without an event to clear it on failure.
+  if (/^[1-9]\d*\./.test(VERSION)) {
+    pi.on('session_before_compact', () => {
+      const current = attachment;
+      if (!current) return;
+      current.compacting = true;
+      void publishActivity(current);
+    });
+    pi.on('session_compact_failed', finishCompaction);
+  }
+
   pi.on('session_compact', (_event, ctx) => {
+    finishCompaction();
     void publishReadout(ctx);
   });
 
