@@ -3131,6 +3131,11 @@ test('the shared browser composer opens all four saved workers in one request wi
       ok: false,
       error: 'capacity',
     });
+    expect(
+      await roomSend(starting, 'left: no waitlist', 'left', {
+        generation: starting.members[2]!.generation,
+      }),
+    ).toEqual({ ok: false, error: 'capacity' });
     expect(await worker.workerStarts()).toHaveLength(initialStarts + 2);
     await fs.writeFile(gate, 'ready');
     await submitting;
@@ -3296,6 +3301,14 @@ test('shared open-all reports partial starts and counts closing workers against 
   expect(await roomSend(ready, '/kill --nick target', 'target')).toEqual({ ok: true });
   const closing = await sharedRoom('target');
   expect(closing.members[0]?.status).toBe('closing');
+  expect(await roomSend(closing, 'wait for close', 'target')).toEqual({
+    ok: false,
+    error: 'closing',
+  });
+  expect(await roomSend(closing, 'review: count the closing child', 'review')).toEqual({
+    ok: false,
+    error: 'capacity',
+  });
   expect(await roomSend(closing, openAll)).toEqual({
     ok: true,
     openAll: {
@@ -3597,7 +3610,10 @@ test('shared enrollment checks the headed primary and restart resumes only the r
   );
   let room = await sharedRoom('patch');
   const originalId = room.members[1]!.id;
-  expect(await roomSend(room, 'review: no start', 'review')).toMatchObject({ ok: false });
+  expect(await roomSend(room, '/followup review: no start', 'review')).toEqual({
+    ok: false,
+    error: 'offline',
+  });
   expect(await worker.workerStarts()).toHaveLength(2);
   await fs.writeFile(gate, 'ready');
   expect(await roomSend(room, '/open --nick review', 'review')).toEqual({ ok: true });
@@ -3640,6 +3656,11 @@ test('shared enrollment checks the headed primary and restart resumes only the r
       },
     });
     expect(await roomSend(room, '/open --nick review', 'review')).toMatchObject({ ok: false });
+    expect(
+      await roomSend(room, 'review: no directory fallback', 'review', {
+        generation: switched.generation,
+      }),
+    ).toEqual({ ok: false, error: 'Could not open the saved worker.' });
     expect((await sharedRoom('patch')).members[1]!.status).toBe('startup failed');
     const log = (await messages('patch')) as { text: string }[];
     expect(log.at(-1)).toMatchObject({
@@ -9459,6 +9480,340 @@ test('editing a held solo draft after enrollment and /new still needs confirmati
   ]);
 });
 
+test('browser plain text wakes the exact saved shared member and stays queued until its receipt', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
+  );
+  const room = await enroll(worker, 'work');
+  await worker.configureCommands({ freshHeader: {} });
+  expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
+  const offline = await stopRoomMembers(await sharedRoom('work'));
+  const guest = offline.members[1]!;
+  const original = (await worker.workerStarts())[1]!;
+  const dir = path.join(path.dirname(original.session), 'member.sessions');
+  const selection = JSON.parse(await fs.readFile(path.join(dir, 'active.json'), 'utf8'));
+  const first = 'literal <tag>\n  queued text';
+  await worker.configureCommands({ holdStartedAck: first });
+  const gate = worker.options.TEST_RPC_GATE;
+  await fs.unlink(gate);
+  const posts: Record<string, unknown>[] = [];
+  const browser = await loadBrowser((route, init) => {
+    if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  }, 'work');
+  const close = await connectBrowserFeed(browser);
+  const confirm = vi.fn(() => false);
+  const submit = async (text: string) => {
+    browser.node('input').value = `review: ${text}`;
+    browser.run('updateDraft()');
+    await browser.run('handleSubmit({preventDefault(){}})', { confirm });
+  };
+  const ids = () => state('work').then((room) => room?.queuedPromptIds);
+  try {
+    await waitFor(() => browser.run('controlsConnected && !loadingHistory'), 'room connected');
+    expect(
+      await roomSend(offline, 'review: wrong generation', 'review', { generation: null }),
+    ).toEqual({ ok: false, error: 'stale' });
+    expect(await worker.workerStarts()).toHaveLength(2);
+    await submit(first);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(posts).toEqual([
+      expect.objectContaining({
+        roomId: offline.roomId,
+        memberId: guest.id,
+        targetToken: guest.targetToken,
+        generation: guest.generation,
+        view: null,
+        text: `review: ${first}`,
+      }),
+    ]);
+    const [id] = await humanPromptIds(first);
+    expect(await ids()).toEqual([id]);
+    await waitFor(() => promptSuffix(browser, id!) === ' [queued]', 'visible before handshake');
+    expect(browser.node('input').value).toBe('');
+    expect(browser.node('localPrompts').children).toHaveLength(0);
+    expect(await roomSend(offline, '/open --nick review', 'review')).toEqual({
+      ok: false,
+      error: 'stale',
+    });
+    expect(
+      await roomSend(offline, 'review: raced launch', 'review', { generation: guest.generation }),
+    ).toEqual({ ok: false, error: 'stale' });
+    const starting = await sharedRoom('work');
+    expect(await roomSend(starting, '/open --nick review', 'review')).toEqual({ ok: true });
+    await waitFor(
+      () =>
+        browser.run('currentRoom().members[1].targetToken') === starting.members[1]!.targetToken,
+      'browser sees starting fence',
+    );
+    await submit('second');
+    for (const text of ['third', 'fourth'])
+      expect(
+        await roomSend(starting, `review: ${text}`, 'review', { generation: guest.generation }),
+      ).toEqual({ ok: true, disposition: 'queued' });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(
+      await roomSend(starting, 'review: overflow', 'review', { generation: guest.generation }),
+    ).toEqual({ ok: false, error: 'capacity' });
+    const queued = await ids();
+    expect(queued).toHaveLength(4);
+    expect((await worker.commands()).filter(({ type }) => type === 'prompt')).toEqual([]);
+    await fs.writeFile(gate, 'ready');
+    const wire = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+    await waitFor(async () => (await wire()).length === 1, 'first prompt written after readiness');
+    const ready = await sharedRoom('work');
+    expect(ready.members[0]!.online).toBe(false);
+    expect(ready.members[1]).toMatchObject({
+      id: guest.id,
+      online: true,
+      generation: guest.generation,
+    });
+    expect(ready.members[1]!.targetToken).not.toBe(starting.members[1]!.targetToken);
+    expect(
+      await roomSend(starting, 'review: raced readiness', 'review', {
+        generation: guest.generation,
+      }),
+    ).toEqual({ ok: false, error: 'stale' });
+    expect(new Set(await ids())).toEqual(new Set(queued));
+    expect(promptSuffix(browser, id!)).toBe(' [queued]');
+    await worker.releaseReply('ack');
+    await waitFor(async () => !(await ids()), 'all four receipts received');
+    await waitFor(() => promptSuffix(browser, id!) === undefined, 'receipt clears queued suffix');
+    const starts = await worker.workerStarts();
+    expect(starts).toHaveLength(3);
+    expect(starts[2]!.session).toBe(path.join(dir, selection.basename));
+    expect((await wire()).map(({ message }) => message)).toEqual([
+      first,
+      'second',
+      'third',
+      'fourth',
+    ]);
+    for (const text of [first, 'second', 'third', 'fourth'])
+      expect(await humanPromptIds(text)).toHaveLength(1);
+  } finally {
+    await fs.writeFile(gate, 'ready');
+    await worker.releaseReply('ack');
+    await close();
+  }
+}, 15000);
+
+test.each(['startup rejection', 'prompt rejection', 'lost receipt', 'kill'])(
+  'shared startup queue distinguishes %s and does not replay after manual reopen',
+  async (failure) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    const room = await stopRoomMembers(await enroll(worker, 'work'));
+    const gate = worker.options.TEST_RPC_GATE;
+    const first = 'first literal <draft>';
+    const next = 'second literal draft';
+    await worker.configureCommands({
+      ...(failure === 'prompt rejection' && { rejectPrompt: first }),
+      ...(failure === 'lost receipt' && { breakAfterDispatch: first }),
+    });
+    await fs.unlink(gate);
+    expect(await roomSend(room, first, 'work')).toEqual({ ok: true, disposition: 'queued' });
+    const starting = await sharedRoom('work');
+    expect(await roomSend(starting, next, 'work')).toEqual({ ok: true, disposition: 'queued' });
+    if (failure === 'kill') {
+      expect(await roomSend(starting, '/kill --nick work', 'work')).toEqual({ ok: true });
+    } else {
+      await fs.writeFile(gate, failure === 'startup rejection' ? 'reject' : 'ready');
+    }
+    const expected =
+      failure === 'prompt rejection'
+        ? ['Pi rejected a queued prompt.']
+        : failure === 'lost receipt'
+          ? ['Queued prompt delivery unknown.', '1 queued prompt was not sent.']
+          : ['2 queued prompts were not sent.'];
+    const history: { text: string }[] = await waitFor(async () => {
+      const log = (await messages('work')) as { text: string }[];
+      return (
+        expected.every((notice) => log.some(({ text }) => text.startsWith(`@work: ${notice}`))) &&
+        log
+      );
+    }, 'queue outcome reported');
+    const prompts = async () =>
+      (await worker.commands())
+        .filter(({ type }) => type === 'prompt')
+        .map(({ message }) => message);
+    await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'queue cleared');
+    expect(
+      history.filter(({ text }) => text === first || text === next).map(({ text }) => text),
+    ).toEqual([first, next]);
+    expect(history.some(({ text }) => text.includes('delivery unknown'))).toBe(
+      failure === 'lost receipt',
+    );
+    const dispatched =
+      failure === 'prompt rejection' ? [first, next] : failure === 'lost receipt' ? [first] : [];
+    expect(await prompts()).toEqual(dispatched);
+    if (failure !== 'prompt rejection') {
+      const retired = await waitFor(async () => {
+        const current = await sharedRoom('work');
+        return ['offline', 'startup failed'].includes(current.members[0]!.status) && current;
+      }, 'old child closed');
+      await fs.writeFile(gate, 'ready');
+      expect(await roomSend(retired, '/open --nick work', 'work')).toEqual({ ok: true });
+      await waitFor(
+        async () => (await sharedRoom('work')).members[0]?.online,
+        'explicit replacement ready',
+      );
+      expect(await prompts()).toEqual(dispatched);
+    }
+  },
+);
+
+test('shared send does not wake for commands, invalid transport or a lost member fence', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const room = await stopRoomMembers(await enroll(worker, 'work'));
+  const request = (route: string, body: object, headers = {}) =>
+    harness.fetchBoard(harness.url + route, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify({ channel: 'work', ...fenced(room, 'review'), ...body }),
+    });
+  const text = 'review: do not wake';
+  for (const [headers, status] of [
+    [{ Origin: 'http://elsewhere.invalid' }, 403],
+    [{ 'Content-Type': 'text/plain' }, 415],
+  ] as const)
+    expect((await request('/api/send', { text }, headers)).status).toBe(status);
+  const inspect = await request('/api/send', {
+    text: '/whois review',
+    view: null,
+    generation: null,
+  });
+  expect(await inspect.json()).toMatchObject({
+    ok: true,
+    whois: expect.stringContaining('offline'),
+  });
+  for (const command of [
+    '/followup review: text',
+    '/stop review',
+    '/new review',
+    '/compact',
+    '/not-a-command',
+    'review: !ls',
+    'review: /extension',
+    'review: look !{ls}',
+    'nobody: text',
+  ])
+    expect(await roomSend(room, command, 'review')).toMatchObject({ ok: false });
+  for (const action of ['steer', 'followUp'])
+    expect(await (await request('/api/control', { action, text: 'text' })).json()).toEqual({
+      ok: false,
+      error: 'offline',
+    });
+  expect(await roomSend(room, text, 'review', { view: 'stale online view' })).toEqual({
+    ok: false,
+    error: 'stale',
+  });
+  expect(await roomSend(room, '/part review', 'review')).toEqual({ ok: true });
+  expect(await roomSend(room, text, 'review')).toEqual({ ok: false, error: 'stale' });
+  expect(await worker.workerStarts()).toHaveLength(2);
+  const parted = await sharedRoom('work');
+  expect(await roomSend(parted, '/invite review')).toEqual({ ok: true });
+  await waitFor(
+    async () => (await sharedRoom('work')).members[1]?.online,
+    'replacement guest ready',
+  );
+  const replacement = await stopRoomMembers(await sharedRoom('work'));
+  expect(replacement.members[1]!.id).not.toBe(room.members[1]!.id);
+  expect(await roomSend(room, text, 'review')).toEqual({ ok: false, error: 'stale' });
+  expect(await roomSend(replacement, '/kill', undefined, { confirm: true })).toMatchObject({
+    ok: true,
+  });
+  const closed = await sharedRoom('work');
+  expect(await roomSend(closed, text, 'review')).toEqual({ ok: false, error: 'stale' });
+  expect(await worker.workerStarts()).toHaveLength(3);
+  expect((await worker.commands()).filter(({ type }) => type === 'prompt')).toEqual([]);
+});
+
+test.each(['before launch', 'while starting', 'after readiness'])(
+  'shared send fails closed if the saved selection changes %s',
+  async (when) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0');
+    const room = await enroll(worker, 'work');
+    await worker.configureCommands({ freshHeader: {} });
+    expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
+    const offline = await stopRoomMembers(await sharedRoom('work'));
+    const { generation } = offline.members[1]!;
+    const original = (await worker.workerStarts())[1]!;
+    const active = path.join(path.dirname(original.session), 'member.sessions', 'active.json');
+    const selection = JSON.parse(await fs.readFile(active, 'utf8'));
+    const replaceSelection = async () => {
+      await fs.writeFile(
+        active + '.test',
+        JSON.stringify({ ...selection, basename: 'changed.jsonl' }),
+      );
+      await fs.rename(active + '.test', active);
+    };
+    const gate = worker.options.TEST_RPC_GATE;
+    const text = 'review: bound to saved selection';
+    if (when === 'before launch') {
+      // A newer on-disk generation must not be silently adopted by the board.
+      await fs.writeFile(
+        active,
+        JSON.stringify({ ...selection, generation: '00000000-0000-0000-0000-000000000000' }),
+      );
+      expect(await roomSend(offline, text, 'review', { generation })).toEqual({
+        ok: false,
+        error: 'Could not open the saved worker.',
+      });
+      expect(await worker.workerStarts()).toHaveLength(2);
+      expect(await humanPromptIds('bound to saved selection')).toEqual([]);
+    } else {
+      await fs.unlink(gate);
+      await worker.configureCommands({ holdState: true });
+      expect(await roomSend(offline, '/open --nick review', 'review')).toEqual({ ok: true });
+      expect(await roomSend(offline, text, 'review', { generation })).toEqual({
+        ok: false,
+        error: 'stale',
+      });
+      const starting = await sharedRoom('work');
+      expect(await roomSend(starting, text, 'review', { generation })).toEqual({
+        ok: true,
+        disposition: 'queued',
+      });
+      if (when === 'while starting') {
+        await replaceSelection();
+        expect(
+          await roomSend(starting, 'review: not this selection', 'review', { generation }),
+        ).toEqual({ ok: false, error: 'stale' });
+        await fs.writeFile(gate, 'ready');
+      } else {
+        await fs.writeFile(gate, 'ready');
+        await waitFor(async () => (await sharedRoom('work')).members[1]?.online, 'worker ready');
+        await waitFor(
+          async () =>
+            (await worker.commands()).some(
+              ({ type, id }) => type === 'get_state' && id.startsWith('troutline-control-'),
+            ),
+          'held read before dispatch',
+        );
+        await replaceSelection();
+        await worker.releaseReply('state-reply');
+      }
+      await waitFor(
+        async () => !(await state('work'))?.queuedPromptIds,
+        'unverified queued text dropped',
+      );
+      expect(await messages('work')).toContainEqual(
+        expect.objectContaining({
+          text: '@review: 1 queued prompt was not sent. Nothing will be replayed.',
+        }),
+      );
+      expect(await humanPromptIds('bound to saved selection')).toHaveLength(1);
+    }
+    expect((await worker.commands()).filter(({ type }) => type === 'prompt')).toEqual([]);
+  },
+);
+
 test('a held shared draft uses the new fence after the same saved Pi conversation reopens', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0');
@@ -9581,6 +9936,7 @@ test.each([
   'same nick replacement',
   'missing draft identity',
   'missing live identity',
+  'previously verified conversation is offline',
 ])('shared plain chat confirms %s once per Send without rebinding on edits', async (change) => {
   harness = await setup();
   await harness.startBoard();
@@ -9607,11 +9963,12 @@ test.each([
   const next = {
     ...member,
     targetToken: 'new token',
-    controlView: 'new view',
-    generation: 'next',
+    online: change !== 'previously verified conversation is offline',
+    controlView: change === 'previously verified conversation is offline' ? null : 'new view',
+    generation: change === 'previously verified conversation is offline' ? null : 'next',
     id: change === 'same nick replacement' ? 'replacement' : member.id,
     conversationId:
-      change === 'missing live identity'
+      change === 'missing live identity' || change === 'previously verified conversation is offline'
         ? undefined
         : change === 'new conversation'
           ? 'new'
@@ -9857,20 +10214,21 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   await press('Enter');
   expect(posts).toEqual([]);
   expect(input.value).toBe('Review: retained');
-  for (const unavailable of [{ online: false }, { waiting: true }]) {
+  const publishGuest = (changes: { online?: boolean; waiting?: boolean }) =>
     event('channels', [
       lobby,
-      {
-        ...room,
-        members: [room.members[0]!, { ...room.members[1]!, ...unavailable }],
-      },
+      { ...room, members: [room.members[0]!, { ...room.members[1]!, ...changes }] },
     ]);
-    type('Review: edited');
-    await press('Enter');
-    expect(posts).toEqual([]);
-    expect(input.value).toBe('');
-    expect(node('localPrompts').children.at(-1)?.textContent).toContain('[not sent]');
-  }
+  publishGuest({ online: false });
+  type('Review: edited');
+  await press('Enter');
+  expect(posts).toEqual([]);
+  expect(input.value).toBe('Review: edited'); // Old verified draft, confirmation declined.
+  publishGuest({ waiting: true });
+  await press('Enter');
+  expect(posts).toEqual([]);
+  expect(input.value).toBe('');
+  expect(node('localPrompts').children.at(-1)?.textContent).toContain('[not sent]');
   type('Review: edited');
   room = {
     ...room,

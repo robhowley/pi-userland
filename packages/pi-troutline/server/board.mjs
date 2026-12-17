@@ -798,6 +798,33 @@ function workerLaunchIdentity(executable, cwd, hostEntry) {
   return JSON.stringify(files);
 }
 
+function checkedRpcSelection(ch, cwd, create = false) {
+  const selection = selectionFor(ch, create);
+  if (selection.generation !== (generations.get(ch) ?? null)) throw new Error('Selection changed');
+  if (cwd && selection.cwd && fs.realpathSync(selection.cwd) !== cwd)
+    throw new Error('Working directory changed');
+  const header = (cwd || selection.cwd) && checkSessionHeader(selection.file, cwd ?? selection.cwd);
+  return { selection, header };
+}
+
+function verifySharedStartup(ch, worker, sessionId = worker.sessionId) {
+  const shared = meta.channels[slots.get(ch).room].shared;
+  const { selection, header } = checkedRpcSelection(ch, shared.cwd);
+  if (
+    checkRoomDirectory(shared).cwdId !== worker.launchDirectory?.cwdId ||
+    selection.generation !== worker.launchGeneration ||
+    selection.file !== worker.sessionFile ||
+    (worker.savedSessionId && header?.sessionId !== worker.savedSessionId) ||
+    (sessionId && header && header.sessionId !== sessionId)
+  )
+    throw new Error('Saved conversation or directory changed');
+}
+
+function workerPipeOpen(worker) {
+  const { proc } = worker;
+  return proc.stdin.writable && proc.exitCode === null && proc.signalCode === null;
+}
+
 function ensureRpcWorker(ch, { newChannel = false } = {}) {
   if (!listening || storeFenced) return null;
   const slot = slots.get(ch);
@@ -834,14 +861,9 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
       return null;
     }
   }
-  let selection;
+  let selection, header;
   try {
-    selection = selectionFor(ch, true);
-    if (selection.generation !== (generations.get(ch) ?? null))
-      throw new Error('Selection changed');
-    if (shared && selection.cwd && fs.realpathSync(selection.cwd) !== shared.cwd)
-      throw new Error('Working directory changed');
-    if (shared || selection.cwd) checkSessionHeader(selection.file, shared?.cwd ?? selection.cwd);
+    ({ selection, header } = checkedRpcSelection(ch, shared?.cwd, true));
   } catch {
     setChannelStatus(ch, 'startup failed', false);
     appendNotice(
@@ -903,6 +925,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     sessionFile,
     cwd,
     launchDirectory,
+    ...(shared && { launchGeneration: selection.generation, savedSessionId: header?.sessionId }),
     stopWorker,
     ui: createWorkerUi(uiChanged, writeUiReply),
     updateDialogScope: () => worker.ui.retainScope(dialogScope(worker)),
@@ -1170,9 +1193,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         if (slot) {
           try {
             if (!snapshot) throw new Error();
-            if (checkRoomDirectory(shared).cwdId !== launchDirectory?.cwdId) throw new Error();
-            if (fs.statSync(sessionFile, { throwIfNoEntry: false })?.size)
-              checkSessionHeader(sessionFile, cwd, event.data.sessionId);
+            verifySharedStartup(ch, worker, event.data.sessionId);
           } catch {
             stopWorker('could not verify shared worker state or directory');
             continue;
@@ -1185,7 +1206,15 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
           ? performance.now() - worker.channelStartup.startedAt
           : undefined;
         worker.channelStartup = undefined;
+        const startupQueue = worker.deferred;
+        const carryQueue =
+          slot &&
+          startupQueue?.startup &&
+          startupQueue.token === slot.targetToken &&
+          startupQueue.view === worker.view;
         rotateToken(ch);
+        // Only this verified launch can carry its held drafts across the ready token rotation.
+        if (carryQueue) startupQueue.token = slot.targetToken;
         worker.ready = true;
         worker.sessionId = event.data.sessionId;
         for (const id of worker.startupCancels)
@@ -1502,7 +1531,14 @@ function canDeferPrompt(worker, shared = false) {
 }
 
 function deferredQueue(ch, worker) {
-  return worker.deferred ?? { view: worker.view, token: slots.get(ch)?.targetToken, messages: [] };
+  return (
+    worker.deferred ?? {
+      view: worker.view,
+      token: slots.get(ch)?.targetToken,
+      startup: !worker.ready,
+      messages: [],
+    }
+  );
 }
 
 function queueFull(queue) {
@@ -1603,7 +1639,7 @@ function discardDeferredPrompts(ch, worker, { targetLost = false } = {}) {
 
 async function flushDeferredPrompts(ch, worker) {
   const queue = worker.deferred;
-  if (!queue || queue.flushing) return;
+  if (!worker.ready || !queue || queue.flushing) return;
   const shared = slots.has(ch);
   const canSteer = () =>
     worker.compactionRetry || (!shared && queue.startedPhase === worker.promptPhase);
@@ -1649,6 +1685,14 @@ async function flushDeferredPrompts(ch, worker) {
         // Recheck a verified blocked state without expiring unsent text.
         queue.timer = setTimeout(() => void flushDeferredPrompts(ch, worker), 250);
         return;
+      }
+      if (queue.startup) {
+        if (!workerPipeOpen(worker)) return discardDeferredPrompts(ch, worker);
+        try {
+          verifySharedStartup(ch, worker);
+        } catch {
+          return worker.stopWorker('could not verify the saved conversation for queued prompts');
+        }
       }
       const prompt = queue.messages.shift();
       queue.inFlight = worker.deferredWait = prompt;
@@ -2454,6 +2498,11 @@ function sharedCapacity(enrolling) {
   }).length;
   if (starting + Number(!!enrolling && !enrolling.probed) >= 2) return 'starts';
 }
+function sharedStartConflict(key) {
+  if (workerClosing(key)) return rejected('closing');
+  if (sharedCapacity()) return rejected('capacity');
+}
+
 function roomDirectoryConflict(room, shared, directory) {
   for (const member of shared.members) {
     const key = memberKey(room, member);
@@ -2713,6 +2762,26 @@ function promptSubmissionId(body) {
     : undefined;
 }
 
+function queueSharedStartupPrompt(slot, body, worker, prompt) {
+  const key = slot.name;
+  if (body.view != null || (body.generation ?? null) !== (generations.get(key) ?? null))
+    return stale();
+  if (!isPlainPrompt(prompt.text)) return rejected('invalid');
+  if (worker) {
+    try {
+      verifySharedStartup(key, worker);
+    } catch {
+      return stale();
+    }
+  } else {
+    const conflict = sharedStartConflict(key);
+    if (conflict) return conflict;
+    worker = ensureRpcWorker(key);
+    if (!worker) return rejected('Could not open the saved worker.');
+  }
+  return deferPrompt(key, worker, prompt);
+}
+
 async function deliverShared(channel, slot, body, payload, author, { mode, submissionId } = {}) {
   const key = slot.name;
   const worker = rpcWorkers.get(key);
@@ -2951,8 +3020,8 @@ async function sharedSend(channel, token, text, body, author, res) {
     appendNotice(room, '', nick, ' left the channel.');
   } else if (memberFlag && cmd === '/open') {
     if (worker) return { ok: true };
-    if (workerClosing(key)) return rejected('closing');
-    if (sharedCapacity()) return rejected('capacity');
+    const conflict = sharedStartConflict(key);
+    if (conflict) return conflict;
     if (!ensureRpcWorker(key)) return rejected('Could not open the saved worker.');
   } else if (memberFlag && cmd === '/kill') {
     const pending = pendingRoomOpens.get(room)?.get(key);
@@ -2988,8 +3057,24 @@ async function sharedSend(channel, token, text, body, author, res) {
         ? rejected('unknown')
         : result;
     }
+    if (res.destroyed) return rejected('disconnected');
+    if (worker && !workerPipeOpen(worker)) return rejected('closing');
+    const submissionId = promptSubmissionId(body);
+    if (!worker?.ready) {
+      // The request fence was checked above. Admit and bind to the selected
+      // launch synchronously; its new token is not a new fence for this request.
+      return queueSharedStartupPrompt(slot, body, worker, {
+        kind: 'chat',
+        author,
+        assistant: false,
+        text: addressed.payload,
+        submissionId,
+      });
+    }
+    if (body.generation !== undefined && body.generation !== (generations.get(key) ?? null))
+      return stale();
     const result = await deliverShared(channel, slot, body, addressed.payload, author, {
-      submissionId: promptSubmissionId(body),
+      submissionId,
     });
     return result.ok && !fencedSlot(meta.channels[room], body, nick) ? rejected('unknown') : result;
   } else {
@@ -5695,7 +5780,9 @@ function renderHtml() {
       if (!chatTarget || (target && nick !== chatTarget.nick && fresh &&
           (completingAddress || sameChatConversation(chatTarget, memberTarget(room, previous))))) {
         chatTarget = { nick, roomId: room.roomId, memberId: target?.memberId,
-          conversationId: fresh && target?.online ? target.conversationId : undefined };
+          conversationId: fresh && target?.online ? target.conversationId : undefined,
+          targetToken: fresh && target?.online === false ? target.targetToken : undefined,
+          generation: target?.generation };
       }
     }
     draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatTarget };
@@ -5789,6 +5876,7 @@ function renderHtml() {
     invalid: 'Enter a valid name, prompt, thinking level, or provider/model ID.',
     channel: 'Select a worker or attached terminal.',
     offline: 'Session offline. Reconnect and try again.',
+    closing: 'The worker is still closing. Wait for it to exit, then retry.',
     disconnected: 'Session connection changed. Check it before retrying.',
     legacy: 'Update the terminal extension and run /troutline again.',
     mode: 'Queue clearing is only available for browser workers.',
@@ -6193,8 +6281,10 @@ function renderHtml() {
   }
 
   function sameChatConversation(draft, target) {
-    return target.online && !!draft?.conversationId && draft.conversationId === target.conversationId &&
-      draft.roomId === target.roomId && draft.memberId === target.memberId;
+    if (!draft?.memberId || draft.roomId !== target.roomId || draft.memberId !== target.memberId) return false;
+    return target.online
+      ? !!draft.conversationId && draft.conversationId === target.conversationId
+      : !!draft.targetToken && draft.targetToken === target.targetToken && draft.generation === target.generation;
   }
   const whoisNick = ${whoisNick.toString()};
   const whoisUsage = 'Usage: /whois <nick> (current channel only).';
@@ -6394,14 +6484,14 @@ function renderHtml() {
       const channel = target.name;
       const body = JSON.stringify({ channel, view, generation, ...targetFence(target), text, author: localNick, submissionId });
       if (utf8.encode(body).length > (shared ? 65536 : 8 * 1024 * 1024)) return {ok:false,error:'invalid'};
-      const blocked = shared && (target.waiting ? controlErrors['needs-reply'] : !target.online ? controlErrors.offline : undefined);
+      const blocked = shared && target.waiting ? controlErrors['needs-reply'] : undefined;
       const chatTarget = draftFor?.chatTarget;
       if (sharedChat && !blocked) {
         if (!sameChatConversation(chatTarget, target) &&
             !confirm('This draft was written for a different or unverified conversation. Send it to ' + target.nick + ' in #' + channel + '?')) return;
         const now = sendTarget(text).target;
         if (!ownsDraft(text) || nav !== navigation || connection !== connectionEpoch || rosterNeedsRefresh ||
-            !now?.online || now.waiting || now.roomId !== target.roomId || now.memberId !== target.memberId ||
+            !now || now.online !== target.online || now.waiting || now.roomId !== target.roomId || now.memberId !== target.memberId ||
             now.targetToken !== target.targetToken || now.controlView !== target.controlView ||
             now.generation !== target.generation || now.conversationId !== target.conversationId) return;
       }
