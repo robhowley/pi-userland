@@ -58,7 +58,12 @@ async function imageRequest(body: unknown, headers = {}) {
 const submit = async (fence: object, text = '', image = png) =>
   (await imageRequest({ ...fence, text, image })).result;
 const history = async (channel = 'work') =>
-  (await h.request('/api/messages?channel=' + channel)) as { kind: string; text: string }[];
+  (await h.request('/api/messages?channel=' + channel)) as {
+    id: string;
+    kind: string;
+    text: string;
+    presentation?: string;
+  }[];
 
 // The real test board connection must survive from its identity check to the
 // streaming POST. An occupied port must not receive even partial fixture data.
@@ -103,12 +108,9 @@ test('sends screenshots to a solo worker without configuration; caption, image-o
   const stream = await h.fetchBoard(h.url + '/api/events', { signal: AbortSignal.timeout(4000) });
   const reader = stream.body!.getReader();
   let frames = '';
+  const receipts = [];
   try {
-    expect(await submit(fence, '  check\n caption  ')).toEqual({
-      ok: true,
-      disposition: 'started',
-    });
-    expect(await submit(fence, '', jpeg)).toEqual({ ok: true, disposition: 'started' });
+    receipts.push(await submit(fence, '  check\n caption  '), await submit(fence, '', jpeg));
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -143,15 +145,36 @@ test('sends screenshots to a solo worker without configuration; caption, image-o
     'utf8',
   );
   const messages = await history();
-  const chat = messages.filter((m) => m.kind === 'chat').map((m) => m.text);
-  expect(chat.slice(0, 4)).toEqual([
+  const chat = messages.filter((m) => m.kind === 'chat');
+  expect(chat.slice(0, 4).map((m) => m.text)).toEqual([
     'check\n caption\n[image attached]',
     'fixture screenshot turn',
     '[image attached]',
     'fixture screenshot turn',
   ]);
-  for (const surface of [saved, JSON.stringify(messages), frames, board.stderr()]) {
-    for (const payload of [png.data, jpeg.data, 'mimeType', 'hidden.invalid'])
+  const markers = chat.filter((m) => m.presentation === 'screenshot');
+  expect(markers).toHaveLength(2);
+  expect(markers[0]!.id).not.toBe(markers[1]!.id);
+  expect(receipts).toEqual(
+    markers.map(({ id }) => ({ ok: true, disposition: 'started', messageId: id })),
+  );
+  for (const marker of markers) {
+    expect(
+      saved
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+    ).toContainEqual(marker);
+    expect(frames).toContain(`"id":"${marker.id}"`);
+  }
+  for (const surface of [
+    saved,
+    JSON.stringify(messages),
+    JSON.stringify(receipts),
+    frames,
+    board.stderr(),
+  ]) {
+    for (const payload of [png.data, jpeg.data, 'mimeType', 'filename'])
       expect(surface).not.toContain(payload);
   }
 });
@@ -299,11 +322,16 @@ test.each([
     const board = await h.startBoard(fixture.options);
     const fence = await open();
     await fixture.configure({ imageOutcome });
-    expect(await submit(fence, 'private test caption')).toEqual(
-      error === 'started' ? { ok: true, disposition: 'started' } : { ok: false, error },
+    const receipt = await submit(fence, 'private test caption');
+    const messages = await history();
+    const marker = messages.find((row) => row.presentation === 'screenshot');
+    expect(receipt).toEqual(
+      error === 'started'
+        ? { ok: true, disposition: 'started', messageId: marker!.id }
+        : { ok: false, error },
     );
     expect(await prompts()).toHaveLength(1);
-    const log = JSON.stringify(await history());
+    const log = JSON.stringify(messages);
     expect(log.includes('[image attached]')).toBe(error === 'started');
     for (const surface of [log, board.stderr()]) {
       expect(surface).not.toContain(png.data);
@@ -334,9 +362,11 @@ test.each(['started', 'drop', 'missing'] as const)(
       await fs.writeFile(fixture.gate + '.prompt', '');
     }
 
-    expect(await pending).toEqual(
+    const receipt = await pending;
+    const markers = (await history()).filter((row) => row.text.includes('[image attached]'));
+    expect(receipt).toEqual(
       outcome === 'started'
-        ? { ok: true, disposition: 'started' }
+        ? { ok: true, disposition: 'started', messageId: markers[0]!.id }
         : { ok: false, error: outcome === 'drop' ? 'image-dropped' : 'unknown' },
     );
     expect(await prompts()).toEqual([
@@ -347,22 +377,34 @@ test.each(['started', 'drop', 'missing'] as const)(
         images: [{ type: 'image', ...png }],
       },
     ]);
-    const markers = (await history()).filter((row) => row.text.includes('[image attached]'));
     expect(markers.map((row) => row.text)).toEqual(
       outcome === 'started' ? [`${caption}\n[image attached]`] : [],
     );
   },
 );
 
-test('late user event with an image posts the marker before its assistant response', async () => {
+test('a late marker precedes its assistant response and is not the receipt for a repeated caption', async () => {
   await h.startBoard(fixture.options);
   const fence = await open();
+  const caption = 'same caption';
   await fixture.configure({ imageOutcome: 'late-user-event' });
-  expect(await submit(fence, 'late caption')).toEqual({ ok: false, error: 'unknown' });
+  const late = submit(fence, caption);
+  await waitFor(async () => (await prompts()).length === 1, 'first screenshot dispatched');
+  expect(await submit(fence, caption, jpeg)).toEqual({ ok: false, error: 'busy' });
+  expect(await late).toEqual({ ok: false, error: 'unknown' });
   const chat = await waitFor(async () => {
-    const chat = (await history()).filter((m) => m.kind === 'chat').map((m) => m.text);
-    return chat.includes('fixture screenshot turn') && chat;
+    const chat = (await history()).filter((m) => m.kind === 'chat');
+    return chat.some((m) => m.text === 'fixture screenshot turn') && chat;
   }, 'late assistant response');
-  expect(chat).toEqual(['late caption\n[image attached]', 'fixture screenshot turn']);
-  expect(await prompts()).toHaveLength(1);
+  const markerText = `${caption}\n[image attached]`;
+  expect(chat).toMatchObject([{ text: markerText }, { text: 'fixture screenshot turn' }]);
+
+  await fixture.configure();
+  const receipt = await submit(fence, caption, jpeg);
+  const markers = (await history()).filter((m) => m.presentation === 'screenshot');
+  expect(markers.map((m) => m.text)).toEqual([markerText, markerText]);
+  expect(markers[0]!.id).toBe(chat[0]!.id);
+  expect(markers[1]!.id).not.toBe(markers[0]!.id);
+  expect(receipt).toEqual({ ok: true, disposition: 'started', messageId: markers[1]!.id });
+  expect((await prompts()).map((prompt) => prompt.images[0].data)).toEqual([png.data, jpeg.data]);
 }, 10000);

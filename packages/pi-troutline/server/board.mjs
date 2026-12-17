@@ -69,6 +69,8 @@ import {
 } from './screenshots.mjs';
 import { loadCwdSuggestions } from './cwd-suggestions.mjs';
 
+const SCREENSHOT_MARKER = '[image attached]';
+const LOCAL_SCREENSHOT_LIMIT = 16;
 const openCwdSuggestions = loadCwdSuggestions();
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.PI_TROUTLINE_PORT || 8787);
@@ -561,7 +563,11 @@ function appendMessage(key, msg) {
   if (storeFenced) throw new Error('Store stopped');
   const slot = slots.get(key);
   const ch = slot?.room ?? key;
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  // Screenshot IDs are also browser storage keys and must not collide across boards.
+  const id =
+    msg.presentation === 'screenshot'
+      ? randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const requestId = msg.browserRequest ? id : msg.requestId;
   const entry = {
     id,
@@ -2849,21 +2855,20 @@ function trackScreenshot(ch, worker, text) {
   function observe(outcome) {
     if (worker.screenshot !== shot) return;
     worker.screenshot = undefined;
-    if (outcome === 'present') {
-      // Write before the next assistant event, even when Pi sends both in one chunk.
-      try {
-        appendMessage(ch, {
-          kind: 'chat',
-          author: 'rob',
-          assistant: false,
-          text: text ? `${text}\n[image attached]` : '[image attached]',
-          presentation: 'screenshot',
-        });
-      } catch {
-        outcome = 'unknown';
-      }
+    if (outcome !== 'present') return finishReceipt(rejected(outcome));
+    // Write before the next assistant event, even when Pi sends both in one chunk.
+    try {
+      const { id: messageId } = appendMessage(ch, {
+        kind: 'chat',
+        author: 'rob',
+        assistant: false,
+        text: text ? `${text}\n${SCREENSHOT_MARKER}` : SCREENSHOT_MARKER,
+        presentation: 'screenshot',
+      });
+      finishReceipt({ ok: true, disposition: 'started', messageId });
+    } catch {
+      finishReceipt(rejected('unknown'));
     }
-    finishReceipt(outcome);
   }
   return shot;
 }
@@ -2921,15 +2926,12 @@ async function deliverScreenshot({ channel: ch, generation, view, text }, image,
       worker.stopWorker('screenshot receipt unknown');
       return rejected('unknown');
     }
-    const timeout = setTimeout(() => shot.finishReceipt('unknown'), 4000);
-    const outcome = await shot.receipt;
+    const timeout = setTimeout(() => shot.finishReceipt(rejected('unknown')), 4000);
+    const receipt = await shot.receipt;
     clearTimeout(timeout);
     if (!current()) return rejected('unknown');
-    if (outcome !== 'present') {
-      if (!shot.run) worker.stopWorker('screenshot start could not be verified');
-      return rejected(outcome);
-    }
-    return { ok: true, disposition: 'started' };
+    if (!receipt.ok && !shot.run) worker.stopWorker('screenshot start could not be verified');
+    return receipt;
   } finally {
     // Once matched, observe the first user event or settlement even after HTTP expiry.
     if (!shot?.run || !current()) shot?.observe('unknown');
@@ -4697,12 +4699,26 @@ function renderHtml() {
     .screenshot-draft { flex: 0 0 100%; padding: 2px 0; font: 12px var(--font-mono); }
     .screenshot-draft p { margin: 2px 0; color: var(--muted); }
     .screenshot-draft p:empty { display: none; }
-    .composer .screenshot-button {
+    .screenshot-button {
       color: var(--text); background: var(--bg); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 4px 6px; font: 12px var(--font-mono); cursor: pointer;
     }
-    .composer .screenshot-button:focus-visible { outline: 2px solid var(--status); }
-    .composer .screenshot-button:disabled { opacity: .55; cursor: default; }
+    .screenshot-button:focus-visible { outline: 2px solid var(--status); }
+    .screenshot-button:disabled { opacity: .55; cursor: default; }
+    #screenshotViewer {
+      box-sizing: border-box; max-width: calc(100vw - 1rem); max-height: calc(100dvh - 1rem);
+      padding: 12px; border: 1px solid var(--border); border-radius: var(--radius);
+      color: var(--text); background: var(--panel);
+    }
+    #screenshotViewer::backdrop { background: rgba(0, 0, 0, .75); }
+    #screenshotViewer header { display: flex; align-items: center; justify-content: space-between; gap: 1em; }
+    #screenshotViewer img { display: block; max-width: 100%; max-height: 65dvh; margin: 8px auto; }
+    #screenshotCaption { margin: 0; max-height: min(18dvh, 6rem); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #screenshotCaption:empty { display: none; }
+    #screenshotCaption:focus-visible { outline: 2px solid var(--status); }
+    @media (pointer: coarse) {
+      .chat-body .screenshot-button, #screenshotClose { min-height: 44px; }
+    }
     .slash-list {
       position: absolute;
       inset: auto auto calc(100% + 4px) 0;
@@ -4978,6 +4994,14 @@ function renderHtml() {
   <div id="recipient" hidden></div>
   <dialog class="worker-ui" id="sessionDialog" aria-labelledby="sessionDialogTitle"></dialog>
   <dialog class="worker-ui" id="pasteDialog" aria-labelledby="pasteDialogTitle"></dialog>
+  <dialog id="screenshotViewer" aria-labelledby="screenshotTitle">
+    <header>
+      <strong id="screenshotTitle">Screenshot</strong>
+      <button class="screenshot-button" id="screenshotClose" type="button" autofocus>Close</button>
+    </header>
+    <img id="screenshotImage" alt="Screenshot">
+    <p id="screenshotCaption" tabindex="0"></p>
+  </dialog>
   <form class="composer" onsubmit="handleSubmit(event)">
     <span class="erc-prompt">ERC&gt;</span>
     <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
@@ -5126,6 +5150,16 @@ function renderHtml() {
   const workerStartupPhase = el('workerStartupPhase');
   const workerStartupTime = el('workerStartupTime');
   const screenshotFile = el('screenshotFile');
+  const screenshotViewer = el('screenshotViewer');
+  const screenshotMarkerText = ${JSON.stringify(SCREENSHOT_MARKER)};
+  let screenshotView;
+  el('screenshotClose').onclick = () => screenshotViewer.close();
+  screenshotViewer.addEventListener('close', () => {
+    if (screenshotView?.url && !screenshotViewer.open) clearScreenshotViewer();
+  });
+  window.addEventListener('pagehide', clearScreenshotViewer);
+  window.addEventListener('pageshow', refreshScreenshotMarkers);
+  window.addEventListener('focus', refreshScreenshotMarkers);
   let pickTarget;
   el('screenshotPick').onclick = () => {
     pickTarget = screenshotTarget();
@@ -5402,6 +5436,99 @@ function renderHtml() {
     renderScreenshot();
   }
 
+  // Close each connection after its transaction so other tabs can clear the store.
+  async function screenshotStorage(mode, run) {
+    try {
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open('pi-troutline-screenshots', 1);
+        let blocked = false;
+        request.onupgradeneeded = () => request.result.createObjectStore('screenshots', { autoIncrement: true })
+          .createIndex('messageId', 'messageId', { unique: true });
+        request.onblocked = () => { blocked = true; reject(); };
+        request.onerror = reject;
+        request.onsuccess = () => blocked ? request.result.close() : resolve(request.result);
+      });
+      try {
+        return await new Promise((resolve, reject) => {
+          const transaction = db.transaction('screenshots', mode);
+          transaction.onabort = reject;
+          const request = run(transaction.objectStore('screenshots'));
+          transaction.oncomplete = () => resolve(request?.result);
+        });
+      } finally {
+        db.close();
+      }
+    } catch {
+      // The transcript stays usable if storage is denied, full, or unavailable.
+    }
+  }
+
+  async function saveLocalScreenshot(messageId, file) {
+    await screenshotStorage('readwrite', store => {
+      store.add({ messageId, blob: file.slice(0, file.size, file.type) });
+      const keys = store.getAllKeys();
+      keys.onsuccess = () => {
+        // Auto-increment keys order committed writes across tabs without a clock.
+        for (const key of keys.result.slice(0, -${LOCAL_SCREENSHOT_LIMIT})) store.delete(key);
+      };
+    });
+    refreshScreenshotMarkers();
+  }
+
+  function refreshScreenshotMarkers() {
+    for (const { refreshScreenshotMarker } of displayed.values()) void refreshScreenshotMarker?.();
+  }
+
+  function localScreenshotMarker(row, body) {
+    const caption = row.text.slice(0, -screenshotMarkerText.length);
+    const marker = workerUiText('span', screenshotMarkerText);
+    body.replaceChildren(caption, marker);
+    const button = workerUiText('button', '[View screenshot]');
+    button.type = 'button';
+    button.className = 'screenshot-button';
+    button.setAttribute('aria-haspopup', 'dialog');
+    const showMarker = () => {
+      if (document.activeElement === button) log.focus({ preventScroll: true });
+      marker.textContent = screenshotMarkerText;
+    };
+    button.onclick = async () => {
+      if (screenshotView) return;
+      const view = screenshotView = { button };
+      const entry = await screenshotStorage('readonly', store => store.index('messageId').get(row.id));
+      if (screenshotView !== view) return;
+      const blob = entry?.blob instanceof Blob ? entry.blob : undefined;
+      if (!button.isConnected || !button.getClientRects().length || !blob) {
+        screenshotView = undefined;
+        if (button.isConnected && !blob) showMarker();
+        return;
+      }
+      view.url = URL.createObjectURL(blob);
+      el('screenshotCaption').textContent = caption.slice(0, -1);
+      el('screenshotImage').src = view.url;
+      screenshotViewer.showModal();
+    };
+    let check;
+    return async () => {
+      const pending = check = screenshotStorage('readonly', store => store.index('messageId').getKey(row.id));
+      const found = await pending;
+      if (pending !== check || !log.contains(marker)) return;
+      if (found === undefined) showMarker();
+      else if (!marker.contains(button)) marker.replaceChildren(button);
+    };
+  }
+
+  function clearScreenshotViewer() {
+    const view = screenshotView;
+    screenshotView = undefined;
+    if (!view?.url) return;
+    screenshotViewer.close();
+    el('screenshotImage').removeAttribute('src');
+    el('screenshotCaption').textContent = '';
+    URL.revokeObjectURL(view.url);
+    const { button } = view;
+    (button.isConnected && button.getClientRects().length ? button : log).focus({ preventScroll: true });
+  }
+
   async function sendScreenshot(text) {
     const staged = screenshot;
     if (staged.sending) return;
@@ -5440,6 +5567,10 @@ function renderHtml() {
     } finally {
       staged.sending = false;
       const success = data?.ok === true;
+      // This HTTP response belongs to this File, even if the user left its channel.
+      if (success && typeof data.messageId === 'string' && data.messageId) {
+        void saveLocalScreenshot(data.messageId, staged.file);
+      }
       if (success && screenshot === staged && nav === navigation && revision === draftRevision && !composing && composer.value === text) {
         screenshot = undefined;
         screenshotNotice = screenshotStarted;
@@ -6714,6 +6845,7 @@ function renderHtml() {
     const hhmm = typeof m.ts === 'string' ? formatLocalTime(new Date(m.ts)) : '';
     const time = hhmm ? "[" + hhmm + "]" : "";
     const presentation = m.presentation;
+    let refreshScreenshotMarker;
     if (m.kind === 'system' && currentTheme === 'bitchx' && presentation?.type === 'worker-join') {
       div.className = 'msg system bitchx-join';
       const stamp = workerUiText('span', time);
@@ -6761,11 +6893,17 @@ function renderHtml() {
         nickDisplay = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
       }
       const formatted = chatMarkdown(m);
+      const savedScreenshot = m.id && m.kind === 'chat' && m.assistant === false && presentation === 'screenshot' &&
+        (m.text === screenshotMarkerText || m.text.endsWith('\\n' + screenshotMarkerText));
       // The HTML parser normalizes CRs and NULs even in escaped text.
-      const useDom = formatted || plainView || /[\\r\\0]/.test(m.text);
+      const useDom = savedScreenshot || formatted || plainView || /[\\r\\0]/.test(m.text);
       const literal = useDom ? '' : \`<span class="chat-body">\${escapeHtml(m.text)}</span>\`;
       div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span> \${literal}\`;
-      if (useDom) div.append(chatBody(m, formatted));
+      if (useDom) {
+        const body = chatBody(m, formatted);
+        if (savedScreenshot) refreshScreenshotMarker = localScreenshotMarker(m, body);
+        div.append(body);
+      }
     }
     if (m.requestId) {
       const reference = document.createElement("span");
@@ -6775,7 +6913,8 @@ function renderHtml() {
     }
     if (parent === log) appendLog(div);
     else parent.appendChild(div);
-    if (parent !== localRows && (m.id || m.kind === 'chat')) displayed.set(m.id || div, { row: m, node: div });
+    if (parent !== localRows && (m.id || m.kind === 'chat')) displayed.set(m.id || div, { row: m, node: div, refreshScreenshotMarker });
+    void refreshScreenshotMarker?.();
     if (m.id && queuedPromptIds.has(m.id)) setQueuedSuffix(div, true);
     return div;
   }
@@ -6912,6 +7051,7 @@ function renderHtml() {
       displayed = new Map();
       previewIds = new Set();
       log.replaceChildren();
+      clearScreenshotViewer();
       renderQueuedPrompts();
       if (preview) {
         appendHistory(cached.rows, generation);
@@ -6949,6 +7089,7 @@ function renderHtml() {
       if (pasteState?.rows) el('pasteDialog').close();
       if (connection === connectionEpoch) tailSequence = snapshot.through;
       for (const node of historyNodes) log.removeChild(node);
+      clearScreenshotViewer();
       displayed = new Map();
       previewIds = new Set();
       for (const msg of snapshot.msgs) acceptPromptEcho(msg);

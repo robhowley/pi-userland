@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { URL } from 'node:url';
 import { setup, waitFor } from './harness.mjs';
-import { png, screenshotFixture } from './screenshot-fixtures.mjs';
+import { jpeg, png, screenshotFixture } from './screenshot-fixtures.mjs';
 
 assert.equal(process.platform, 'linux', 'Use the offline Chromium test container');
 assert.deepEqual(await fs.readdir('/sys/class/net'), ['lo'], 'Use --network none');
@@ -57,7 +57,7 @@ try {
     dialog,
     acceptDialog = false;
   chrome.stdio[3].on('error', () => {});
-  function cdp(method, params = {}) {
+  function cdp(method, params = {}, session = sessionId) {
     const id = ++serial;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -69,7 +69,9 @@ try {
         if (reply.error) reject(new Error(`CDP failed: ${method}`));
         else resolve(reply.result);
       });
-      chrome.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
+      chrome.stdio[3].write(
+        JSON.stringify({ id, method, params, sessionId: session ?? undefined }) + '\0',
+      );
     });
   }
   chrome.stdio[4].setEncoding('utf8').on('data', (chunk) => {
@@ -92,12 +94,24 @@ try {
   const dom = async (expression) => {
     const { exceptionDetails, result } = await cdp('Runtime.evaluate', {
       expression,
+      awaitPromise: true,
       returnByValue: true,
     });
     assert(!exceptionDetails, `Browser evaluation failed: ${expression}`);
     return result.value;
   };
   const until = (condition, description) => waitFor(() => dom(condition), description);
+  const reload = async () => {
+    const previous = await dom('performance.timeOrigin');
+    await cdp('Page.reload');
+    await waitFor(
+      () =>
+        dom(`performance.timeOrigin !== ${previous} && document.readyState === 'complete'`).catch(
+          () => false,
+        ),
+      'new document after reload',
+    );
+  };
   const field = `document.getElementById('input')`;
   const notice = `document.getElementById('screenshotNotice').textContent`;
   const label = `document.getElementById('screenshotLabel').textContent`;
@@ -132,11 +146,11 @@ try {
     await cdp('Input.insertText', { text });
   };
   const prompts = async () => (await fixture.records()).filter((r) => r.type === 'prompt');
-  const stage = (kind, text) =>
+  const stage = (kind, text, image = png) =>
     dom(`(() => {
     const transfer = new DataTransfer();
-    const bytes = Uint8Array.from(atob(${JSON.stringify(png.data)}), char => char.charCodeAt(0));
-    transfer.items.add(new File([bytes], 'fixture-only.png', {type: 'image/png'}));
+    const bytes = Uint8Array.from(atob(${JSON.stringify(image.data)}), char => char.charCodeAt(0));
+    transfer.items.add(new File([bytes], 'fixture-only.png', {type: ${JSON.stringify(image.mimeType)}}));
     ${text === undefined ? '' : `transfer.setData('text/plain', ${JSON.stringify(text)});`}
     return ${kind === 'paste' ? `${field}.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));` : `${field}.form.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: transfer}));`}
   })()`);
@@ -149,8 +163,10 @@ try {
   await cdp('Page.enable');
   await cdp('Network.enable');
   await cdp('Page.setInterceptFileChooserDialog', { enabled: true });
-  await cdp('Page.navigate', { url: h.url.replace('127.0.0.1', 'troutline.test') });
-  await until(`!!document.querySelector('#bitchxWindows button[value="work"]')`, 'fixture tab');
+  const url = h.url.replace('127.0.0.1', 'troutline.test');
+  const tab = (name) => `document.querySelector('#bitchxWindows button[value="${name}"]')`;
+  await cdp('Page.navigate', { url });
+  await until(`!!${tab('work')}`, 'fixture tab');
   assert.equal(await dom('window.isSecureContext'), false);
   assert(await dom(`document.getElementById('screenshotPick').hidden`), 'no picker in lobby');
   await dom(`document.querySelector('#bitchxWindows button[value="work"]').click()`);
@@ -216,16 +232,16 @@ try {
   assert(await dom(`${label}.includes('PNG') && ${notice}.includes('Sending screenshot')`));
   await fs.writeFile(fixture.gate + '.prompt', '');
   await until(shows(started), 'image-only receipt');
+  await fs.rm(fixture.gate + '.prompt');
   assert.equal((await prompts())[1].message, '');
   for (const prompt of await prompts()) {
     assert.deepEqual(prompt.images, [{ type: 'image', ...png }]);
     assert(!Object.hasOwn(prompt, 'streamingBehavior'));
   }
-  assert(
-    await dom(
-      `document.getElementById('log').textContent.includes('[image attached]') && !document.getElementById('log').textContent.includes('fixture-only.png')`,
-    ),
-  );
+  const log = `document.getElementById('log')`;
+  const buttons = `${log}.querySelectorAll('.screenshot-button')`;
+  await until(`${buttons}.length === 2`, 'both saved sends have previews');
+  assert.equal(await dom(`${log}.textContent.includes('fixture-only.png')`), false);
 
   await stage('drop');
   await until(`${label}.includes('PNG')`, 'dropped attachment');
@@ -391,6 +407,180 @@ try {
   assert(await dom(`!document.getElementById('screenshotDraft').hidden`));
   assert.deepEqual(posts, ['/api/screenshot', '/api/screenshot'], 'no implicit text or image POST');
   assert.equal((await prompts()).length, 8, 'removal never resends the prompt');
+
+  const repeated = 'same caption';
+  const sameRows = `Array.from(${log}.querySelectorAll('.chat-body')).filter(row => row.textContent.startsWith('${repeated}\\n'))`;
+  const receiptText = `${repeated}\n[image attached]`;
+  const markers = `${sameRows}.filter(row => row.textContent === ${JSON.stringify(receiptText)})`;
+  const previews = `${sameRows}.flatMap(row => [...row.querySelectorAll('.screenshot-button')])`;
+  await fixture.configure({ imageOutcome: 'late-user-event' });
+  await edit(repeated);
+  await stage('paste', undefined, jpeg);
+  await key();
+  await until(shows(warning), 'late send has no success receipt');
+  await until(`${markers}.length === 1`, 'late screenshot leaves a literal marker');
+  assert.equal(await dom(`${previews}.length`), 0);
+  await dom(`document.getElementById('screenshotRemove').click()`);
+
+  await fixture.configure({ holdPrompt: true });
+  await stage('paste');
+  await key();
+  await waitFor(
+    async () => (await prompts()).length === 10,
+    'second same-caption screenshot in flight',
+  );
+  await dom(`${tab('lobby')}.click()`);
+  await until(`currentChannel === 'lobby'`, 'navigated away with the send in flight');
+  await fs.writeFile(fixture.gate + '.prompt', '');
+  await waitFor(
+    async () =>
+      (await h.request('/api/messages?channel=work')).filter((row) => row.text === receiptText)
+        .length === 2,
+    'receipt saved while in lobby',
+  );
+  await dom(`${tab('work')}.click()`);
+  await until(`${previews}.length === 1`, 'confirmed row has its preview after navigation');
+  await until(
+    `${label}.includes('PNG') && ${shows(started)}`,
+    'parked draft keeps its receipt notice',
+  );
+  assert.equal(await dom(`${field}.value`), repeated);
+  await dom(`document.getElementById('screenshotRemove').click()`);
+
+  await fixture.configure();
+  await stage('paste', undefined, jpeg);
+  await key();
+  await until(`${previews}.length === 2`, 'third same-caption screenshot has a separate preview');
+  assert.equal(await dom(`${markers}.length`), 1, 'late row never gains a preview');
+  const stored = await dom(`new Promise((resolve, reject) => {
+    const request = indexedDB.open('pi-troutline-screenshots');
+    request.onerror = reject;
+    request.onsuccess = () => {
+      const db = request.result;
+      const all = db.transaction('screenshots').objectStore('screenshots').getAll();
+      all.onsuccess = () => {
+        db.close();
+        resolve(all.result.map(entry => [Object.keys(entry).sort(), entry.blob instanceof Blob, entry.blob instanceof File]));
+      };
+      all.onerror = reject;
+    };
+  })`);
+  assert.deepEqual(
+    stored,
+    Array.from({ length: 4 }, () => [['blob', 'messageId'], true, false]),
+  );
+
+  await cdp('Emulation.setDeviceMetricsOverride', {
+    width: 390,
+    height: 600,
+    deviceScaleFactor: 2,
+    mobile: true,
+  });
+  await cdp('Emulation.setTouchEmulationEnabled', { enabled: true });
+  await dom(`setChatView('plain')`);
+  await reload();
+  await until(
+    `plainView && ${previews}.length === 2 && ${markers}.length === 1`,
+    'same rows restored in plain view after reload',
+  );
+  const viewer = `document.getElementById('screenshotViewer')`;
+  const image = `document.getElementById('screenshotImage')`;
+  const close = `document.getElementById('screenshotClose')`;
+  for (const [index, fixtureImage] of [png, jpeg].entries()) {
+    const opener = `${previews}[${index}]`;
+    assert(await dom(`${opener}.getBoundingClientRect().height >= 44`), 'mobile touch target');
+    await dom(`${opener}.focus()`);
+    assert(await dom(`document.activeElement === ${opener}`), 'preview button takes focus');
+    const scroll = await dom(`${log}.scrollTop`);
+    await press({ key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' });
+    await until(`${viewer}.open`, 'keyboard opened screenshot viewer');
+    await until(`${image}.naturalWidth > 0`, 'original screenshot decoded');
+    assert.equal(await dom('document.activeElement.id'), 'screenshotClose');
+    assert.equal(await dom(`document.getElementById('screenshotCaption').textContent`), repeated);
+    assert.equal(await dom(`${viewer}.textContent.includes('[image attached]')`), false);
+    const source = await dom(`${image}.src`);
+    assert.match(source, /^blob:/);
+    const encoded = await dom(
+      `fetch(${JSON.stringify(source)}).then(async res => btoa(String.fromCharCode(...new Uint8Array(await res.arrayBuffer()))))`,
+    );
+    assert.equal(encoded, fixtureImage.data, 'exact original bytes despite identical captions');
+    if (index === 0) await press({ key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    else await dom(`${close}.click()`);
+    await until(
+      `!${viewer}.open && document.activeElement === ${opener} && !${image}.hasAttribute('src')`,
+      'dismissed, restored focus, and cleared image',
+    );
+    assert.equal(await dom(`${log}.scrollTop`), scroll, 'closing does not scroll the log');
+    assert.equal(
+      await dom(`fetch(${JSON.stringify(source)}).then(() => false, () => true)`),
+      true,
+      'object URL revoked',
+    );
+  }
+
+  // Changing the view can discard the opener while the native dialog is up.
+  await dom(`${previews}[0].click()`);
+  await until(`${viewer}.open`, 'preview open for navigation');
+  await dom(`switchChannel('lobby')`);
+  assert(
+    await dom(
+      `!${viewer}.open && document.activeElement === ${log} && !${image}.hasAttribute('src')`,
+    ),
+  );
+  await dom(`${tab('work')}.click()`);
+  await until(`${previews}.length === 2`, 'previews still available on return');
+
+  const originalSession = sessionId;
+  const { browserContextId } = await cdp('Target.createBrowserContext', {}, null);
+  const { targetId } = await cdp(
+    'Target.createTarget',
+    { url: 'about:blank', browserContextId },
+    null,
+  );
+  ({ sessionId } = await cdp('Target.attachToTarget', { targetId, flatten: true }, null));
+  await cdp('Page.navigate', { url });
+  await until(`!!${tab('work')}`, 'fresh browser context');
+  await dom(`${tab('work')}.click()`);
+  await until(`${markers}.length === 3`, 'fresh context shows only literal markers');
+  assert.equal(await dom(`${buttons}.length`), 0);
+  await cdp('Target.disposeBrowserContext', { browserContextId }, null);
+  sessionId = originalSession;
+
+  await dom(`(async () => {
+    const bytes = Uint8Array.from(atob(${JSON.stringify(png.data)}), char => char.charCodeAt(0));
+    const file = new File([bytes], 'fixture-only.png', { type: 'image/png' });
+    for (let i = 0; i < 15; i++) await saveLocalScreenshot('fixture-cap-' + i, file);
+  })()`);
+  await until(
+    `${buttons}.length === 1 && ${markers}.length === 2`,
+    'cap evicted the three oldest local copies',
+  );
+  assert.equal(
+    await dom(`${sameRows}[2].querySelector('button').textContent`),
+    '[View screenshot]',
+  );
+
+  const { identifier } = await cdp('Page.addScriptToEvaluateOnNewDocument', {
+    source: `Object.defineProperty(window, 'indexedDB', { get() { throw new DOMException('Fixture blocks IndexedDB', 'SecurityError'); } });`,
+  });
+  await reload();
+  await until(
+    `${markers}.length === 3`,
+    'denied storage shows literal markers despite a local copy',
+  );
+  assert.equal(await dom(`${buttons}.length`), 0);
+  await cdp('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+  await reload();
+  await until(`${buttons}.length === 1`, 'surviving preview is accessible again');
+
+  await dom(`new Promise((resolve, reject) => {
+    const request = indexedDB.deleteDatabase('pi-troutline-screenshots');
+    request.onsuccess = resolve;
+    request.onerror = reject;
+  })`);
+  await reload();
+  await until(`${markers}.length === 3`, 'cleared storage restores literal markers');
+  assert.equal(await dom(`${buttons}.length`), 0);
   console.log('Offline Chromium screenshot smoke passed');
 } finally {
   if (chrome?.pid && chrome.exitCode === null && chrome.signalCode === null) {
