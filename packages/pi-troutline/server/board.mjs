@@ -3666,7 +3666,6 @@ function renderHtml() {
       text-overflow: ellipsis;
     }
     .bitchx-delimiter { color: var(--ansi-cyan); }
-    .bitchx-delimiter-alt { color: var(--ansi-blue); }
     [data-theme="bitchx"] :is(.bitchx-system-marker, .bitchx-notice-highlight),
     [data-theme="bitchx"] .command-rejection::before,
     .bitchx-join-nick { color: var(--ansi-cyan); font-weight: bold; }
@@ -4250,7 +4249,7 @@ function renderHtml() {
   </style>
 </head>
 <body data-theme="${DEFAULT_THEME}">
-  <h1 class="bitchx-top" id="bitchxTop"><span class="bitchx-delimiter-alt">(</span><span id="bitchxTopChannel">#lobby</span><span class="bitchx-delimiter-alt">)</span> <span class="bitchx-delimiter">::</span> <span id="bitchxTopTopic">Local Pi Agent Board</span></h1>
+  <h1 class="bitchx-top" id="bitchxTop"><span id="bitchxTopChannel">#lobby</span> <span class="bitchx-delimiter">(+imn)</span><span id="bitchxTopTopic"></span></h1>
   <!-- mIRC Windows 95 MDI Chrome -->
   <div class="mirc-chrome">
     <div class="mirc-titlebar">
@@ -4614,7 +4613,11 @@ function renderHtml() {
     const target = '#' + currentChannel;
     const top = el('bitchxTop');
     el('bitchxTopChannel').textContent = target;
-    el('bitchxTopTopic').textContent = cur?.topic || 'Local Pi Agent Board';
+    const topic = cur?.topic;
+    const generatedTopic = (cur?.type === 'rpc' && topic === 'RPC worker ' + target) ||
+      (cur?.type === 'attached' && (topic === 'Terminal session in ' + cur.cwd ||
+        topic === 'Attached terminal session (' + cur.cwd + ')' || topic === 'Attached terminal session ()'));
+    el('bitchxTopTopic').textContent = topic && !generatedTopic ? ' ' + topic : '';
     top.title = top.textContent;
     el('bitchxPrompt').textContent = '[' + target + '] >';
     const identity = el('bitchxIdentity');

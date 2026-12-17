@@ -9958,11 +9958,36 @@ test.each([
     Response.json(await harness.request(route)),
   );
   expect(node('bitchxTopChannel').textContent).toBe('#lobby');
-  expect(node('bitchxTopTopic').textContent).toBe(shown ? topic : 'Local Pi Agent Board');
+  expect(node('bitchxTopTopic').textContent).toBe(shown ? ' ' + topic : '');
   expect(node('bitchxTopTopic')).not.toHaveProperty('innerHTML');
   run("applyTheme('mirc')");
   expect(node('topicBar').hidden).toBe(!shown);
   expect(node('topicText').textContent).toBe(shown ? topic : '');
+});
+
+test.each([
+  { type: 'rpc', template: 'RPC worker #work' },
+  { type: 'attached', template: 'Terminal session in $cwd' },
+  { type: 'attached', template: 'Attached terminal session ($cwd)' },
+  { type: 'attached', template: 'Attached terminal session ()' },
+])('BitchX omits the generated $template topic from the top bar', async ({ type, template }) => {
+  harness = await setup();
+  const topic = template.replace('$cwd', harness.cwd);
+  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
+  await fs.writeFile(
+    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
+    JSON.stringify({ channels: { work: { name: 'work', type, cwd: harness.cwd, topic } } }),
+  );
+  await harness.startBoard();
+  const { node, run } = await loadBrowser(
+    async (route) => Response.json(await harness.request(route)),
+    'work',
+  );
+  expect(node('bitchxTopChannel').textContent).toBe('#work');
+  expect(node('bitchxTopTopic').textContent).toBe('');
+  run("applyTheme('mirc')");
+  expect(node('topicBar').hidden).toBe(false);
+  expect(node('topicText').textContent).toBe(topic);
 });
 
 test('typed /session shows a local status without opening a form, starting Pi, or writing to history', async () => {
@@ -13613,10 +13638,10 @@ test('BitchX prepends startup once, preserves a scrolled-up reader, and switches
   expect(log.children.map((child) => child.className)).toEqual(['startup-splash', 'msg system']);
   const splash = log.children[0];
   const top = node('bitchxTop');
-  top.append('(', node('bitchxTopChannel'), ') :: ', node('bitchxTopTopic'));
+  top.append(node('bitchxTopChannel'), ' (+imn)', node('bitchxTopTopic'));
   const channels = await harness.request('/api/channels');
   event('channels', channels);
-  expect(top.textContent).toBe('(#lobby) :: Local Pi Agent Board');
+  expect(top.textContent).toBe('#lobby (+imn)');
   expect(run("el('bitchxTop').title")).toBe(top.textContent);
   expect(node('bitchxClock').textContent).toMatch(/^\[\d{2}:\d{2}\]$/);
   expect(node('bitchxIdentity').textContent).toBe('[rob] [#lobby]');
@@ -13627,7 +13652,7 @@ test('BitchX prepends startup once, preserves a scrolled-up reader, and switches
   await send('lobby', '/topic New lobby topic');
   event('channels', await harness.request('/api/channels'));
   event('message', await latest('lobby'));
-  expect(node('bitchxTopTopic').textContent).toBe('New lobby topic');
+  expect(top.textContent).toBe('#lobby (+imn) New lobby topic');
   expect(log.scrollTop).toBe(200);
   expect(log.children[0]).toBe(splash);
   expect(log.children).toHaveLength(3);
@@ -13666,7 +13691,7 @@ test('BitchX prepends startup once, preserves a scrolled-up reader, and switches
   expect(offline.attributes.get('aria-current')).toBe('true');
   expect(node('bitchxPrompt').textContent).toBe('[#work] >');
   expect(node('input').attributes.get('aria-label')).toBe('Message #work');
-  expect(top.textContent).toBe('(#work) :: Old worker');
+  expect(top.textContent).toBe('#work (+imn) Old worker');
   expect(run("el('bitchxTop').title")).toBe(top.textContent);
   expect(node('lobbyHint').hidden).toBe(true);
   expect(log.children.map((child) => child.innerHTML)).toEqual([
@@ -13676,7 +13701,7 @@ test('BitchX prepends startup once, preserves a scrolled-up reader, and switches
   await windows.children.find((button) => button.value === 'lobby')!.onclick!();
   expect(storage.get('pi_troutline_channel')).toBe('lobby');
   expect(node('bitchxPrompt').textContent).toBe('[#lobby] >');
-  expect(top.textContent).toBe('(#lobby) :: New lobby topic');
+  expect(top.textContent).toBe('#lobby (+imn) New lobby topic');
   expect(run("el('bitchxTop').title")).toBe(top.textContent);
   expect(node('lobbyHint').hidden).toBe(false);
   expect(log.children).not.toContain(splash);
@@ -13865,7 +13890,7 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
   );
   expect(html).not.toMatch(/<header class="startup"|Commands: \/new|data-theme="default"/);
   const top = html.match(/<h1 class="bitchx-top" id="bitchxTop">(.*?)<\/h1>/)?.[1];
-  expect(top?.replace(/<[^>]+>/g, '')).toBe('(#lobby) :: Local Pi Agent Board');
+  expect(top?.replace(/<[^>]+>/g, '')).toBe('#lobby (+imn)');
   expect(top).not.toContain('bitchxTopHelp');
   const startup = html.match(/<template id="bitchxSplash">([\s\S]*?)<\/template>/)?.[1];
   expect(startup).toContain('class="startup-splash" aria-label="troutline startup"');
