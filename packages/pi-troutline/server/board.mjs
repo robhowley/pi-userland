@@ -7323,11 +7323,11 @@ function renderHtml() {
       return {ok:false,error:'stale'};
     const staleDraft = draftFor && (draftFor.name === target.name
       ? (draftFor.generation ?? null) !== (target.generation ?? null)
-      : target.generation != null);
+      : plain || target.generation != null);
     if (slap && !shared) {
       if (draftFor?.text !== text || draftFor.name !== target.name || staleDraft || draftFor.view !== target.controlView)
         return { ok: false, error: 'Slap target changed. Check the session and edit the command before retrying.' };
-    } else if (request && staleDraft && !sharedChat && !sharedCompact) {
+    } else if (request && staleDraft && !plain && !sharedCompact) {
       if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
       draftFor = { name: target.name, generation: target.generation };
     }
@@ -7362,6 +7362,13 @@ function renderHtml() {
             !now || now.online !== target.online || now.waiting || now.roomId !== target.roomId || now.memberId !== target.memberId ||
             now.targetToken !== target.targetToken || now.controlView !== target.controlView ||
             now.generation !== target.generation || now.conversationId !== target.conversationId) return;
+      } else if (!sharedChat && staleDraft) {
+        if (draftFor.name !== channel && target.type === 'attached' && !view) return {ok:false,error:'offline'};
+        const destination = generation != null || draftFor.name === channel ? 'the new conversation in #' : '#';
+        if (!confirm('This draft was written for a different conversation. Send it to ' + destination + channel + '?')) return;
+        const now = sendTarget(text).target;
+        if (!ownsDraft(text) || nav !== navigation || connection !== connectionEpoch ||
+            now?.name !== channel || now.roomId || (now.controlView ?? null) !== view || now.generation !== generation) return;
       }
       const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId, chatTarget,
         generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,

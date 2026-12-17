@@ -14343,7 +14343,190 @@ test('same-channel generation change requires confirmation or an edit before sen
   });
 });
 
-test('browser confirms a retained draft on navigation to another fresh native conversation, not an attachment or an explicit destination', async () => {
+test('attached drafts confirm the named recipient before sending and stay one-step in the original room', async () => {
+  harness = await setup();
+  await harness.startBoard({ PI_TROUTLINE_PI: path.join(harness.root, 'no-real-pi') });
+  const alpha = extension();
+  const beta = extension();
+  await alpha.command('alpha');
+  await beta.command('beta');
+  try {
+    const alphaView = (await state('alpha'))?.controlView;
+    const betaView = (await state('beta'))?.controlView;
+    expect(alphaView).toEqual(expect.any(String));
+    expect(betaView).toEqual(expect.any(String));
+    const posts = vi.fn();
+    const { node, run } = await loadBrowser(async (route, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (route === '/api/send') posts(body);
+      return Response.json(await harness.request(route, body));
+    }, 'alpha');
+    const input = node('input');
+    const confirm = vi.fn((_message: string) => false);
+    const enter = () => run('composerKey(key)', { key: draftKey('Enter'), confirm });
+    const type = (text: string) => {
+      input.value = text;
+      run('updateDraft()');
+    };
+    const text = '  draft for alpha\n\n  still here  ';
+    type(text);
+    await run("switchChannel('beta')");
+    await enter();
+    expect.soft(confirm).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('#beta'));
+    expect.soft(posts).not.toHaveBeenCalled();
+    expect.soft(input.value).toBe(text);
+    for (const room of ['alpha', 'beta']) {
+      expect.soft(await chatEchoes(room, text.trim())).toHaveLength(0);
+    }
+    expect(alpha.sendUserMessage).not.toHaveBeenCalled();
+    expect(beta.sendUserMessage).not.toHaveBeenCalled();
+
+    // Returning after cancellation does not require another confirmation or an edit.
+    await run("switchChannel('alpha')");
+    await enter();
+    type('same room');
+    await enter();
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(input.value).toBe('');
+    expect(posts.mock.calls).toEqual([
+      [expect.objectContaining({ channel: 'alpha', text, view: alphaView })],
+      [expect.objectContaining({ channel: 'alpha', text: 'same room', view: alphaView })],
+    ]);
+    await waitFor(() => alpha.sendUserMessage.mock.calls.length === 2, 'both alpha prompts');
+    expect(alpha.sendUserMessage.mock.calls).toEqual([
+      [text.trim(), undefined],
+      ['same room', undefined],
+    ]);
+    expect(beta.sendUserMessage).not.toHaveBeenCalled();
+
+    type('move this draft');
+    await run("switchChannel('beta')");
+    confirm.mockImplementationOnce(() => {
+      expect(posts).toHaveBeenCalledTimes(2);
+      expect(beta.sendUserMessage).not.toHaveBeenCalled();
+      return true;
+    });
+    await Promise.all([enter(), enter()]);
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('#beta'));
+    expect(posts).toHaveBeenCalledTimes(3);
+    expect(posts).toHaveBeenLastCalledWith(
+      expect.objectContaining({ channel: 'beta', text: 'move this draft', view: betaView }),
+    );
+    await waitFor(() => beta.sendUserMessage.mock.calls.length, 'confirmed beta prompt');
+    expect(beta.sendUserMessage).toHaveBeenCalledExactlyOnceWith('move this draft', undefined);
+    expect(alpha.sendUserMessage).toHaveBeenCalledTimes(2);
+    expect(input.value).toBe('');
+  } finally {
+    await beta.command('detach');
+    await alpha.command('detach');
+  }
+});
+
+test('a carried draft cannot be sent to a terminal that attaches after submission', async () => {
+  harness = await setup();
+  await harness.startBoard({ PI_TROUTLINE_PI: path.join(harness.root, 'no-real-pi') });
+  const alpha = extension();
+  const beta = extension();
+  await alpha.command('alpha');
+  await beta.command('beta');
+  try {
+    await beta.command('detach');
+    expect(await state('beta')).toMatchObject({
+      type: 'attached',
+      online: false,
+      controlView: null,
+    });
+    const posts = vi.fn();
+    const { node, run, event } = await loadBrowser(async (route, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (route === '/api/send') {
+        posts(body);
+        // Make the late recipient live before the board handles an unfenced POST.
+        if (body.view === null) await beta.command('beta');
+      }
+      return Response.json(await harness.request(route, body));
+    }, 'alpha');
+    const input = node('input');
+    const text = '  draft for alpha\n\n  keep the spaces  ';
+    input.value = text;
+    run('updateDraft()');
+    await run("switchChannel('beta')");
+    const confirm = vi.fn(() => true);
+    const enter = () => run('composerKey(key)', { key: draftKey('Enter'), confirm });
+    await enter();
+    expect.soft(posts).not.toHaveBeenCalled();
+    expect.soft(confirm).not.toHaveBeenCalled();
+    expect.soft(input.value).toBe(text);
+    expect
+      .soft(node('controlResult').textContent)
+      .toBe('Session offline. Reconnect and try again.');
+    expect.soft(await chatEchoes('beta', text.trim())).toHaveLength(0);
+    if (posts.mock.calls.length) {
+      await waitFor(() => beta.sendUserMessage.mock.calls.length, 'late beta prompt');
+    }
+    expect(beta.sendUserMessage).not.toHaveBeenCalled();
+
+    await beta.command('beta');
+    const view = (await state('beta'))?.controlView;
+    expect(view).toEqual(expect.any(String));
+    event('channels', await harness.request('/api/channels'));
+    await enter();
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('#beta'));
+    expect(posts).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ channel: 'beta', text, view }),
+    );
+    await waitFor(() => beta.sendUserMessage.mock.calls.length, 'confirmed beta prompt');
+    expect(beta.sendUserMessage).toHaveBeenCalledExactlyOnceWith(text.trim(), undefined);
+    expect(alpha.sendUserMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe('');
+  } finally {
+    await beta.command('detach');
+    await alpha.command('detach');
+  }
+});
+
+test.each(['navigation', 'view', 'draft'])(
+  'attached draft confirmation cannot authorize a send after %s changes',
+  async (change) => {
+    harness = await setup();
+    await harness.startBoard();
+    const channels = ['alpha', 'beta'].map((name) => ({
+      name,
+      type: 'attached',
+      controlView: `${name}-view`,
+      online: true,
+    }));
+    const posts = vi.fn();
+    const { node, run, event } = await loadBrowser(async (route, init) => {
+      if (init?.method === 'POST') posts(route);
+      return Response.json(route === '/api/channels' ? channels : []);
+    }, 'alpha');
+    const input = node('input');
+    const text = 'draft for alpha';
+    input.value = text;
+    run('updateDraft()');
+    await run("switchChannel('beta')");
+    const confirm = vi.fn(() => {
+      if (change === 'navigation') {
+        // Arrive back in beta before the response, but not in the same navigation.
+        run("void switchChannel('alpha'); void switchChannel('beta')");
+      } else if (change === 'view') {
+        event('status', { channel: 'beta', controlView: 'next-view' });
+      } else {
+        // A new edit can have the same text.
+        run('updateDraft()');
+      }
+      return true;
+    });
+    await run('composerKey(key)', { key: draftKey('Enter'), confirm });
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('#beta'));
+    expect(posts).not.toHaveBeenCalled();
+    expect(input.value).toBe(text);
+  },
+);
+
+test('browser confirms a retained draft on navigation to another fresh native conversation, not an explicit destination', async () => {
   harness = await setup();
   await harness.startBoard();
   const channels = [
@@ -14374,9 +14557,7 @@ test('browser confirms a retained draft on navigation to another fresh native co
   confirm.mockReturnValueOnce(true);
   await submit();
   expect(input.value).toBe('');
-  type('ordinary draft');
   await run("switchChannel('desk')");
-  await submit();
   type('/open second intentional prompt');
   await submit();
   expect(confirm).toHaveBeenCalledTimes(2);
@@ -14387,7 +14568,6 @@ test('browser confirms a retained draft on navigation to another fresh native co
       generation: 'fresh',
       view: 'b',
     }),
-    expect.objectContaining({ text: 'ordinary draft', channel: 'desk', view: 'c' }),
     expect.objectContaining({
       text: '/open second intentional prompt',
       channel: 'desk',
