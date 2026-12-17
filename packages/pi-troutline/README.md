@@ -2,7 +2,7 @@
 
 Connect to Pi terminal sessions and run Pi workers from an IRC-style board with classic client skins.
 
-**Trusted LAN only.** There is no login or TLS. Anyone who can reach the board can read logs, prompt Pi with your tool permissions, run exposed extension commands, or stop sessions. Don't expose it to the internet or an untrusted network.
+**Local by default.** The board listens on `127.0.0.1` unless you explicitly enable [LAN access](#run-the-board-from-a-shell). There is no login or TLS. Anyone who can reach it can read logs, prompt Pi with your tool permissions, run exposed extension commands, or stop sessions. Enable LAN access only on a trusted network.
 
 ## Install and connect
 
@@ -115,9 +115,9 @@ Add this to Pi's `settings.json` (or a trusted project's `.pi/settings.json`):
 
 Reload Pi's settings (`/reload`), run `/troutline stop`, then run `/troutline` to start the board again. Reusing a board does not change its advertisement. `/troutline detach` or quitting Pi leaves the board and its advertisement running.
 
-Try `http://troutline.local:8787` from a device on the same trusted LAN. With `PI_TROUTLINE_PORT=9000`, use `http://troutline.local:9000` instead. The hostname needs macOS Bonjour (`dns-sd`), a LAN interface the device can reach, and a network and client that support `.local` resolution. If the name does not reach this board, for example because another device owns it, use the IP URL that Pi shows.
+Open `http://troutline.local:8787`. With `PI_TROUTLINE_PORT=9000`, use `http://troutline.local:9000` instead. In the default mode the name resolves only on this Mac. If you set `PI_TROUTLINE_LAN_BIND`, Bonjour advertises the same name on the selected interface so other devices on that network can use it. If the name doesn't resolve, use the printed numeric URL.
 
-This is off by default and ignored by Pi versions without `pi.getSettings()`. A directly launched board does not read this setting or advertise by default.
+This is off by default and ignored by Pi versions without `pi.getSettings()`. For a shell launch, set `PI_TROUTLINE_ADVERTISE_LOCAL=1` to enable the local hostname.
 
 ### Optional server hot reload for development
 
@@ -153,7 +153,7 @@ If the first non-whitespace character is `/` or `!`, the browser requires a sing
 
 ### Send a screenshot
 
-**Before sending:** Use a trusted LAN only. The board has no login and uses plain HTTP, so the screenshot is not encrypted in transit to the board. Turn off **Block images** (`images.blockImages`) in the Pi settings that apply to the worker. Check who can read the Pi session and what the selected provider and extensions can see or retain. Pi may save the screenshot in its normal session history even if it never reaches the provider.
+**Before sending:** Keep the board local. It has no login and accepts screenshots over plain HTTP. Turn off **Block images** (`images.blockImages`) in the Pi settings that apply to the worker. Check who can read the Pi session and what the selected provider and extensions can see or retain. Pi may save the screenshot in its normal session history even if it never reaches the provider.
 
 1. Open a solo browser worker and wait until it is ready and idle. Its model must advertise image input. The lobby, attached terminals, and all shared room members are excluded.
 2. Paste a screenshot, drop it onto the composer, or tap **[+img]** to choose a file. If the clipboard also has nonempty plain text, paste inserts the text without staging an image. Stage one PNG or JPEG, up to 4 MiB, 4,096 pixels per side, and 12 million pixels total. The board accepts non-interlaced PNGs up to 8 bits per sample and 8-bit grayscale or color baseline/progressive JPEGs. Very slow uploads time out after five seconds.
@@ -239,11 +239,12 @@ Open the printed URL on the host. Press Ctrl+C to stop a foreground board. The b
 
 Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` (add `open` for a fresh channel). Shell launches use environment variables except for the optional [directory suggestions](#start-a-worker-in-another-directory). A reused board keeps the settings and environment from its own launch. `PI_TROUTLINE_HOT_RELOAD=1` only starts a watcher with bare `troutline`. `troutline open` can reuse a watched board but won't start a watcher or take over while the selected watcher is offline. If an older board does not support the requested form of `troutline open`, update the package, stop that board, then retry. The command never stops it for you or falls back to opening an unnamed channel.
 
-| Setting               | Default or purpose                                                     |
-| --------------------- | ---------------------------------------------------------------------- |
-| `PI_TROUTLINE_PORT`   | `8787`. Selects the board address, not the state directory.            |
-| `PI_TROUTLINE_DIR`    | Absolute override for the shared state directory. See above.           |
-| `PI_TROUTLINE_PI`     | Override the worker executable if the default Pi is missing or a shim. |
-| `PI_TROUTLINE_SCRIPT` | Override the extension's bundled server script.                        |
+| Setting                 | Default or purpose                                                          |
+| ----------------------- | --------------------------------------------------------------------------- |
+| `PI_TROUTLINE_PORT`     | `8787`. Selects the board address, not the state directory.                 |
+| `PI_TROUTLINE_DIR`      | Absolute override for the shared state directory. See above.                |
+| `PI_TROUTLINE_LAN_BIND` | Unset by default. Add a listener on one assigned non-loopback IPv4 address. |
+| `PI_TROUTLINE_PI`       | Override the worker executable if the default Pi is missing or a shim.      |
+| `PI_TROUTLINE_SCRIPT`   | Override the extension's bundled server script.                             |
 
-The board listens on localhost and the first non-internal IPv4 address it finds. On hosts with multiple interfaces, the printed LAN URL may point at a VPN or an unreachable interface.
+To start on a trusted LAN, stop any existing board and run `PI_TROUTLINE_LAN_BIND=<host-ip> PI_TROUTLINE_ADVERTISE_LOCAL=1 troutline`, replacing `<host-ip>` with the host's LAN IPv4 address. The `127.0.0.1` listener remains available for host-only commands. On macOS, the Bonjour hostname is also available to peers on the selected network.

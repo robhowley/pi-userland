@@ -2,7 +2,7 @@
 import { Buffer } from 'node:buffer';
 import http from 'node:http';
 import fs from 'node:fs';
-import os from 'node:os';
+import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -67,6 +67,7 @@ import {
 import { loadCwdSuggestions } from './cwd-suggestions.mjs';
 
 const openCwdSuggestions = loadCwdSuggestions();
+const HOST = '127.0.0.1';
 const PORT = Number(process.env.PI_TROUTLINE_PORT || 8787);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
   throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
@@ -306,14 +307,6 @@ const RESERVED_WORKER_NAMES = new Set([
   'troutline-worker-reload',
   'quit',
 ]);
-
-function getLanAddress() {
-  for (const [name, ifaces] of Object.entries(os.networkInterfaces())) {
-    for (const iface of ifaces || []) {
-      if (iface.family === 'IPv4' && !iface.internal) return { name, address: iface.address };
-    }
-  }
-}
 
 function resolveSlap(text, channels) {
   const name = text.trim().slice('/slap'.length).trim().toLowerCase();
@@ -7521,8 +7514,25 @@ function renderHtml() {
 </html>`;
 }
 
-const lan = getLanAddress();
-const LAN_IP = lan?.address ?? '127.0.0.1';
+function lanBinding(address) {
+  if (address === undefined) return;
+  for (const [name, interfaces] of Object.entries(networkInterfaces())) {
+    if (
+      interfaces?.some(
+        (iface) => iface.family === 'IPv4' && !iface.internal && iface.address === address,
+      )
+    ) {
+      return { name, address };
+    }
+  }
+  throw new Error(
+    'PI_TROUTLINE_LAN_BIND must be an IPv4 address on a non-loopback interface on this host.',
+  );
+}
+
+const lan = lanBinding(process.env.PI_TROUTLINE_LAN_BIND);
+const hostUrl = `http://${HOST}:${PORT}`;
+const lanUrl = lan ? `http://${lan.address}:${PORT}` : hostUrl;
 const hostStop = `troutline-stop-v1:${randomUUID()}`;
 let listening = false;
 let activityRevision = 0;
@@ -7535,8 +7545,8 @@ async function handleRequest(req, res) {
   // Host and proxy headers cannot authorize host operations, and the host routes
   // do not authorize cross-origin requests.
   const local =
-    req.socket.localAddress === '127.0.0.1' &&
-    req.socket.remoteAddress === '127.0.0.1' &&
+    req.socket.localAddress === HOST &&
+    req.socket.remoteAddress === HOST &&
     req.headers.origin === undefined;
 
   const tracked =
@@ -7642,7 +7652,7 @@ async function routeRequest(req, res, url, base, local) {
       res,
       {
         ok: listening,
-        lanUrl: `http://${LAN_IP}:${PORT}`,
+        lanUrl,
         ...(local && listening ? { troutlineHostStop: hostStop, troutlineStoreId: storeId } : {}),
       },
       listening ? 200 : 503,
@@ -8128,9 +8138,7 @@ async function routeRequest(req, res, url, base, local) {
     broadcast('channels', getChannelList());
     if (created) appendNotice('lobby', '', `#${ch}`, ' opened by rob');
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(
-      JSON.stringify({ ok: true, channel: ch, attachmentId, lanUrl: `http://${LAN_IP}:${PORT}` }),
-    );
+    res.end(JSON.stringify({ ok: true, channel: ch, attachmentId, lanUrl }));
     return;
   }
 
@@ -8189,9 +8197,10 @@ async function routeRequest(req, res, url, base, local) {
   res.end('Not found');
 }
 
-const server = http.createServer(handleRequest);
-const localServer = LAN_IP !== '127.0.0.1' ? http.createServer(handleRequest) : undefined;
-const listeners = localServer ? [server, localServer] : [server];
+const listeners = (lan ? [HOST, lan.address] : [HOST]).map((host) => ({
+  host,
+  server: http.createServer(handleRequest),
+}));
 const stopSignals = ['SIGHUP', 'SIGINT', 'SIGTERM'];
 
 let startup;
@@ -8232,7 +8241,7 @@ function stopBoard(response) {
 async function drainBoard(response) {
   // A pending bind can open a socket after close() on a not-yet-listening server.
   await startup?.catch(() => {});
-  for (const listener of listeners) listener.close();
+  for (const { server } of listeners) server.close();
   for (const [ch, owner] of attachments) releaseAttachment(ch, owner);
   for (const res of sseClients) res.end();
   for (const [ch, worker] of rpcWorkers) releaseWorker(ch, worker);
@@ -8267,7 +8276,7 @@ async function drainBoard(response) {
     }
   }
   // Drop any remaining requests (e.g. clients still uploading a body).
-  for (const listener of listeners) listener.closeAllConnections();
+  for (const { server } of listeners) server.closeAllConnections();
   for (const signal of stopSignals) process.off(signal, stopOnSignal);
   if (managed && process.connected) {
     await new Promise((resolve) => process.send('drained', () => resolve()));
@@ -8276,31 +8285,31 @@ async function drainBoard(response) {
   if (stopSignal) process.kill(process.pid, stopSignal);
 }
 
-function listen(listener, host) {
+function listen(server, host) {
   return new Promise((resolve, reject) => {
-    listener.once('error', reject);
-    listener.listen(PORT, host, () => {
-      listener.off('error', reject);
+    server.once('error', reject);
+    server.listen(PORT, host, () => {
+      server.off('error', reject);
       resolve();
     });
   });
 }
 
-function advertiseLocal({ name, address }) {
+function advertiseBonjour() {
+  const scope = lan ? ['-i', lan.name] : ['-lo'];
   let registrar;
   try {
     registrar = spawn(
       '/usr/bin/dns-sd',
       [
-        '-i',
-        name,
+        ...scope,
         '-P',
         'troutline',
         '_http._tcp',
         'local',
         String(PORT),
         'troutline.local.',
-        address,
+        lan?.address ?? HOST,
       ],
       { stdio: 'ignore' },
     );
@@ -8314,22 +8323,18 @@ function advertiseLocal({ name, address }) {
 
 async function startBoard(expectedStoreId) {
   if (!managed) openStore();
-  await listen(server, LAN_IP);
-  if (stopping) return;
-  if (localServer) await listen(localServer, '127.0.0.1');
-  if (stopping) return;
-  // A replacement must own both addresses before opening or changing board state.
+  for (const { server, host } of listeners) {
+    await listen(server, host);
+    if (stopping) return;
+  }
+  // A replacement must own every requested address before opening the store.
   if (managed) openStore(expectedStoreId);
   listening = true;
-  console.log(`troutline LAN URL:   http://${LAN_IP}:${PORT}`);
-  console.log(`troutline host URL:  http://127.0.0.1:${PORT}`);
-  if (
-    process.platform === 'darwin' &&
-    process.env.PI_TROUTLINE_ADVERTISE_LOCAL === '1' &&
-    lan &&
-    !lan.address.startsWith('127.')
-  ) {
-    advertiseLocal(lan);
+  console.log(`troutline host URL:  ${hostUrl}`);
+  if (lan) console.log(`troutline LAN URL:   ${lanUrl}`);
+  if (process.platform === 'darwin' && process.env.PI_TROUTLINE_ADVERTISE_LOCAL === '1') {
+    advertiseBonjour();
+    if (lan) console.log(`troutline Bonjour URL: http://troutline.local:${PORT}`);
   }
 }
 

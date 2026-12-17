@@ -349,7 +349,6 @@ try {
 
   const viaExtension = await setup(board);
   try {
-    const lanIp = '192.0.2.25';
     const obsolete = path.join(viaExtension.root, 'obsolete');
     await fs.writeFile(
       path.join(viaExtension.env.PI_CODING_AGENT_DIR, 'settings.json'),
@@ -357,7 +356,6 @@ try {
     );
     await viaExtension.releasePort();
     const parent = launchRpc(viaExtension, ['--no-session', '--no-extensions', '-e', packed], {
-      TEST_LAN_IP: lanIp,
       TEST_BONJOUR: 'missing',
       // Legacy overrides must not affect the server, state directory or worker.
       PI_MIRC_PORT: 'obsolete',
@@ -398,19 +396,19 @@ try {
     } finally {
       await new Promise((resolve) => foreign.close(resolve));
     }
-    await troutline(
-      'attach',
-      '/troutline Desk',
-      `Attached to #desk → http://${lanIp}:${viaExtension.port}`,
-    );
+    await troutline('attach', '/troutline Desk', `Attached to #desk → ${viaExtension.url}`);
     await assert.rejects(fs.stat(obsolete), { code: 'ENOENT' });
     const registration = JSON.parse(await fs.readFile(viaExtension.env.TEST_BONJOUR_LOG, 'utf8'));
-    assert.deepEqual(registration.args.slice(-3), [
+    assert.deepEqual(registration.args, [
+      '-lo',
+      '-P',
+      'troutline',
+      '_http._tcp',
+      'local',
       String(viaExtension.port),
       'troutline.local.',
-      lanIp,
+      '127.0.0.1',
     ]);
-    assert.deepEqual(registration.args.slice(2, 5), ['-P', 'troutline', '_http._tcp']);
     assert.deepEqual(await control(viaExtension, 'desk', 'status'), {
       ok: true,
       busy: false,

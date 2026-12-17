@@ -629,7 +629,7 @@ async function expectNoBonjour() {
   await expect(fs.stat(harness.env.TEST_BONJOUR_LOG)).rejects.toMatchObject({ code: 'ENOENT' });
 }
 
-test('Bonjour starts after both listeners bind and outlives an attachment, not the board', async () => {
+test('local-only Bonjour starts after loopback binds and outlives an attachment, not the board', async () => {
   harness = await setup();
   const getSettings = vi.fn(() => ({ 'pi-troutline': { enableLocalHostname: true } }));
   const { command, ui, emit } = extension(getSettings);
@@ -637,30 +637,26 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
   vi.stubEnv('TEST_BONJOUR', 'running');
   vi.stubEnv('PI_BOARD_PORT', 'obsolete'); // Only the configured PI_TROUTLINE_PORT should affect startup.
 
-  await command('desk'); // The harness still holds the loopback port, so only the LAN bind succeeds.
+  await command('desk'); // The harness still holds the loopback port.
   expect(ui.notify).toHaveBeenLastCalledWith(expect.stringContaining('EADDRINUSE'), 'error');
   await expectNoBonjour();
   await harness.releasePort();
   await command('desk');
-  expect(ui.notify).toHaveBeenLastCalledWith(
-    `Attached to #desk → http://${lan}:${harness.port}`,
-    'info',
-  );
+  expect(ui.notify).toHaveBeenLastCalledWith(`Attached to #desk → ${harness.url}`, 'info');
   const records = await registrations();
   const registrarPid = records[0]!.pid!;
   const boardPid = await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8');
   expect(records).toEqual([
     {
       args: [
-        '-i',
-        'testLan',
+        '-lo',
         '-P',
         'troutline',
         '_http._tcp',
         'local',
         String(harness.port),
         'troutline.local.',
-        lan,
+        '127.0.0.1',
       ],
       pid: expect.any(Number),
     },
@@ -685,6 +681,62 @@ test('Bonjour starts after both listeners bind and outlives an attachment, not t
   expect(alive(registrarPid)).toBe(false);
 });
 
+test('explicit LAN bind advertises troutline.local there and keeps host operations on loopback', async () => {
+  harness = await setup();
+  const lanPortFile = path.join(harness.root, 'lan-port');
+  const board = await harness.startBoard({
+    TEST_LAN_IP: lan,
+    TEST_BOARD_LAN_PORT: lanPortFile,
+    TEST_BONJOUR: 'running',
+    PI_TROUTLINE_LAN_BIND: lan,
+    PI_TROUTLINE_ADVERTISE_LOCAL: '1',
+  });
+  expect(await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).toBe(
+    `127.0.0.1:${harness.port}\n${lan}:${harness.port}\n`,
+  );
+  const [registration] = await registrations();
+  expect(registration?.args).toEqual([
+    '-i',
+    'testLan',
+    '-P',
+    'troutline',
+    '_http._tcp',
+    'local',
+    String(harness.port),
+    'troutline.local.',
+    lan,
+  ]);
+  const local = await watchHealth();
+  const peer = `http://127.0.0.1:${await fs.readFile(lanPortFile, 'utf8')}`;
+  const fetchPeer = guardBoardFetch(peer, harness.env.TEST_BOARD_TOKEN);
+  const response = await fetchPeer(`${peer}/api/health`);
+  expect(await response.json()).toEqual({ ok: true, lanUrl: `http://${lan}:${harness.port}` });
+  const denied = await fetchPeer(`${peer}/api/host/stop`, {
+    method: 'POST',
+    headers: { 'X-Troutline-Host-Stop': local.troutlineHostStop },
+  });
+  expect(denied.status).toBe(403);
+  await denied.body?.cancel();
+  expect(await watchHealth()).toEqual(local);
+  board.child.kill('SIGTERM');
+  await board.closed;
+  expect(alive(registration!.pid!)).toBe(false);
+});
+
+test.each(['', '0.0.0.0', '127.0.0.1', '192.0.2.99'])(
+  'invalid LAN bind %j fails before listening',
+  async (address) => {
+    harness = await setup();
+    const board = harness.launch(process.execPath, [boardScript], {
+      TEST_LAN_IP: lan,
+      PI_TROUTLINE_LAN_BIND: address,
+    });
+    expect(await board.closed).toBe(1);
+    expect(board.stderr()).toContain('PI_TROUTLINE_LAN_BIND must be an IPv4 address');
+    await expect(fs.stat(harness.env.TEST_BOARD_BINDS)).rejects.toMatchObject({ code: 'ENOENT' });
+  },
+);
+
 test.each([
   ['no settings API', undefined],
   ['no setting', () => ({})],
@@ -697,29 +749,21 @@ test.each([
   harness = await setup();
   await harness.releasePort();
   const { command, ui, emit } = extension(getSettings);
-  vi.stubEnv('TEST_LAN_IP', lan);
   vi.stubEnv('TEST_BONJOUR', 'missing');
   vi.stubEnv('PI_TROUTLINE_ADVERTISE_LOCAL', '1');
   await command('desk');
-  expect(ui.notify).toHaveBeenLastCalledWith(
-    `Attached to #desk → http://${lan}:${harness.port}`,
-    'info',
-  );
+  expect(ui.notify).toHaveBeenLastCalledWith(`Attached to #desk → ${harness.url}`, 'info');
   await expectNoBonjour();
   await emit('session_shutdown');
 });
 
 test.each([
-  ['direct launch by default', { TEST_LAN_IP: lan, TEST_BONJOUR: 'missing' }],
+  ['direct launch by default', { TEST_BONJOUR: 'missing' }],
   [
     'direct launch with the old Bonjour flag',
-    { TEST_LAN_IP: lan, TEST_BONJOUR: 'missing', PI_MIRC_ADVERTISE_LOCAL: '1' },
+    { TEST_BONJOUR: 'missing', PI_MIRC_ADVERTISE_LOCAL: '1' },
   ],
-  [
-    'unsupported platform',
-    { TEST_LAN_IP: lan, TEST_BONJOUR: 'unsupported', PI_TROUTLINE_ADVERTISE_LOCAL: '1' },
-  ],
-  ['loopback only', { TEST_BONJOUR: 'missing', PI_TROUTLINE_ADVERTISE_LOCAL: '1' }],
+  ['unsupported platform', { TEST_BONJOUR: 'unsupported', PI_TROUTLINE_ADVERTISE_LOCAL: '1' }],
 ] as const)('Bonjour does not start on %s', async (_label, env) => {
   harness = await setup();
   await harness.startBoard(env);
@@ -734,7 +778,6 @@ test.each(['missing', 'exit'])(
     const { command, ui, emit } = extension(() => ({
       'pi-troutline': { enableLocalHostname: true },
     }));
-    vi.stubEnv('TEST_LAN_IP', lan);
     vi.stubEnv('TEST_BONJOUR', bonjour);
     await command('desk');
     const { pid } = (await registrations())[0]!;
@@ -742,36 +785,22 @@ test.each(['missing', 'exit'])(
     else expect(pid).toBeUndefined();
     expect(await harness.request('/api/health')).toMatchObject({
       ok: true,
-      lanUrl: `http://${lan}:${harness.port}`,
+      lanUrl: harness.url,
     });
-    expect(ui.notify).toHaveBeenLastCalledWith(
-      `Attached to #desk → http://${lan}:${harness.port}`,
-      'info',
-    );
+    expect(ui.notify).toHaveBeenLastCalledWith(`Attached to #desk → ${harness.url}`, 'info');
     expect(await state('desk')).toMatchObject({ online: true });
     await emit('session_shutdown');
   },
 );
 
-test('SIGTERM during the first bind releases the store without opening the second listener', async () => {
+test('SIGTERM during a pending loopback bind closes the listener and releases the store', async () => {
   harness = await setup();
+  await harness.releasePort();
   const gate = path.join(harness.root, 'bind-gate');
-  const board = harness.launch(process.execPath, [boardScript], {
-    TEST_LAN_IP: lan,
-    TEST_BIND_GATE: gate,
-  });
+  const board = harness.launch(process.execPath, [boardScript], { TEST_BIND_GATE: gate });
   try {
-    const port = await waitFor(
-      () => fs.readFile(`${gate}.bound`, 'utf8').catch(() => undefined),
-      'first bind',
-    );
-    const origin = `http://127.0.0.1:${port}`;
-    const health = await guardBoardFetch(
-      origin,
-      harness.env.TEST_BOARD_TOKEN,
-    )(`${origin}/api/health`);
-    expect(health.status).toBe(503);
-    await health.body?.cancel();
+    await waitFor(() => fs.stat(`${gate}.waiting`).catch(() => undefined), 'bind waiting');
+    await expect(watchHealth()).rejects.toMatchObject({ code: 'ECONNREFUSED' });
     board.child.kill('SIGTERM');
     const contender = harness.launch(process.execPath, [boardScript]);
     expect(await contender.closed).toBe(1);
@@ -780,7 +809,7 @@ test('SIGTERM during the first bind releases the store without opening the secon
     await board.closed;
     expect(board.child.signalCode).toBe('SIGTERM');
     expect(await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).toBe(
-      `${lan}:${harness.port}\n`,
+      `127.0.0.1:${harness.port}\n`,
     );
     await harness.startBoard();
   } finally {
@@ -791,7 +820,6 @@ test('SIGTERM during the first bind releases the store without opening the secon
 test.each(['SIGINT', 'SIGHUP'] as const)('the board reaps Bonjour on %s', async (signal) => {
   harness = await setup();
   const board = await harness.startBoard({
-    TEST_LAN_IP: lan,
     TEST_BONJOUR: 'running',
     PI_TROUTLINE_ADVERTISE_LOCAL: '1',
   });
@@ -802,21 +830,21 @@ test.each(['SIGINT', 'SIGHUP'] as const)('the board reaps Bonjour on %s', async 
   expect(alive(pid!)).toBe(false);
 });
 
-test('host stop refuses browser and LAN requests without disconnecting Pi', async () => {
+test('host stop refuses browser and nonlocal requests without disconnecting Pi', async () => {
   harness = await setup();
-  const lanPortFile = path.join(harness.root, 'lan-port');
-  await harness.startBoard({ TEST_LAN_IP: lan, TEST_BOARD_LAN_PORT: lanPortFile });
-  const lanOrigin = `http://127.0.0.1:${await fs.readFile(lanPortFile, 'utf8')}`;
-  const lanFetch = guardBoardFetch(lanOrigin, harness.env.TEST_BOARD_TOKEN);
-  const lanHealth = await (
-    await lanFetch(`${lanOrigin}/api/health`, {
-      headers: { Host: `127.0.0.1:${harness.port}`, 'X-Forwarded-For': '127.0.0.1' },
-    })
+  await harness.startBoard({ TEST_LAN_IP: lan });
+  const remoteHeaders = {
+    'X-Test-Remote': '1',
+    Host: `127.0.0.1:${harness.port}`,
+    'X-Forwarded-For': '127.0.0.1',
+  };
+  const remoteHealth = await (
+    await harness.fetchBoard(`${harness.url}/api/health`, { headers: remoteHeaders })
   ).json();
   const originHealth = await (
     await harness.fetchBoard(`${harness.url}/api/health`, { headers: { Origin: harness.url } })
   ).json();
-  for (const health of [lanHealth, originHealth]) {
+  for (const health of [remoteHealth, originHealth]) {
     expect(health).not.toHaveProperty('troutlineHostStop');
     expect(health).not.toHaveProperty('troutlineStoreId');
   }
@@ -838,10 +866,7 @@ test('host stop refuses browser and LAN requests without disconnecting Pi', asyn
       ...post,
       headers: { 'X-Troutline-Host-Stop': 'old-instance' },
     }),
-    lanFetch(`${lanOrigin}/api/host/stop`, {
-      ...post,
-      headers: { ...header, Host: `127.0.0.1:${harness.port}`, 'X-Forwarded-For': '127.0.0.1' },
-    }),
+    harness.fetchBoard(localStop, { ...post, headers: { ...header, ...remoteHeaders } }),
   ]);
   for (const response of responses) {
     expect(response.status).toBe(403);
@@ -877,7 +902,6 @@ test('/troutline stop reaps a busy worker and Bonjour, ends streams and allows r
   });
   await fs.writeFile(gate, 'ready');
   const board = await harness.startBoard({
-    TEST_LAN_IP: lan,
     TEST_BONJOUR: 'running',
     PI_TROUTLINE_ADVERTISE_LOCAL: '1',
     PI_TROUTLINE_PI: exe,
@@ -4279,9 +4303,9 @@ test('overlapping cold troutline open calls survive the losing candidate exiting
   await fs.mkdir(cwd);
   await harness.releasePort();
 
-  const first = openFrom(cwd, { ...launch, TEST_LAN_IP: lan, TEST_BIND_GATE: bindGate });
+  const first = openFrom(cwd, { ...launch, TEST_BIND_GATE: bindGate });
   try {
-    await waitFor(() => fs.stat(`${bindGate}.bound`).catch(() => undefined), 'first bind held');
+    await waitFor(() => fs.stat(`${bindGate}.waiting`).catch(() => undefined), 'first bind held');
     await expect(watchHealth()).rejects.toMatchObject({ code: 'ECONNREFUSED' });
     const second = openFrom(cwd, { ...launch, TEST_BOARD_PID: losingPid });
     const pid = await waitFor(
@@ -4297,10 +4321,9 @@ test('overlapping cold troutline open calls survive the losing candidate exiting
     expect(first.stdout() + second.stdout()).toContain(`Created #${names[0]} at ${harness.url}`);
     expect(first.stdout() + second.stdout()).toContain(`Created #${names[1]} at ${harness.url}`);
     await Promise.all(names.map(waitForOnline));
-    expect((await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).trim().split('\n')).toEqual([
-      `${lan}:${harness.port}`,
-      `127.0.0.1:${harness.port}`,
-    ]);
+    expect(await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).toBe(
+      `127.0.0.1:${harness.port}\n`,
+    );
   } finally {
     await fs.writeFile(bindGate, 'go');
   }
@@ -4434,27 +4457,23 @@ test('troutline open reports first worker startup for named and unnamed channels
 
 test('host open rejects unsafe requests before allocating a channel', async () => {
   harness = await setup();
-  const lanPortFile = path.join(harness.root, 'lan-port');
-  await harness.startBoard({ TEST_LAN_IP: lan, TEST_BOARD_LAN_PORT: lanPortFile });
+  await harness.startBoard({ TEST_LAN_IP: lan });
   const { troutlineStoreId } = await watchHealth();
   const valid = { cwd: harness.cwd, troutlineStoreId };
-  const lanOrigin = `http://127.0.0.1:${await fs.readFile(lanPortFile, 'utf8')}`;
-  const lanFetch = guardBoardFetch(lanOrigin, harness.env.TEST_BOARD_TOKEN);
-  for (const [status, body, headers, onLan] of [
-    [403, valid, { Origin: harness.url }, false],
-    [403, valid, { Host: `127.0.0.1:${harness.port}` }, true],
-    [415, valid, { 'Content-Type': 'text/plain' }, false],
-    [409, { ...valid, troutlineStoreId: 'wrong' }, {}, false],
-    [400, { ...valid, cwd: 'relative' }, {}, false],
-    [400, { ...valid, cwd: path.join(harness.root, 'missing') }, {}, false],
-    [413, { ...valid, cwd: 'x'.repeat(32768) }, { 'Transfer-Encoding': 'chunked' }, false],
+  for (const [status, body, headers] of [
+    [403, valid, { Origin: harness.url }],
+    [403, valid, { Host: `127.0.0.1:${harness.port}`, 'X-Test-Remote': '1' }],
+    [415, valid, { 'Content-Type': 'text/plain' }],
+    [409, { ...valid, troutlineStoreId: 'wrong' }, {}],
+    [400, { ...valid, cwd: 'relative' }, {}],
+    [400, { ...valid, cwd: path.join(harness.root, 'missing') }, {}],
+    [413, { ...valid, cwd: 'x'.repeat(32768) }, { 'Transfer-Encoding': 'chunked' }],
   ] as const) {
     for (const [action, name] of [
       ['open', undefined],
       ['open-named', 'custom'],
     ]) {
-      const fetchBoard = onLan ? lanFetch : harness.fetchBoard;
-      const res = await fetchBoard(`${onLan ? lanOrigin : harness.url}/api/host/${action}`, {
+      const res = await harness.fetchBoard(`${harness.url}/api/host/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=utf-8', ...headers },
         body: JSON.stringify({ ...body, name }),
@@ -4562,7 +4581,7 @@ test.each([
 test('watch reloads atomic source saves once, ignores assets, and keeps serving on a bad import', async () => {
   harness = await setup();
   const source = await watchSourceCopy();
-  const watch = await source.start({ TEST_LAN_IP: lan });
+  const watch = await source.start();
   const old = await watchHealth();
   try {
     const recordPath = path.join(watchDir(), 'hot-reload.json');
@@ -4618,9 +4637,9 @@ test('watch reloads atomic source saves once, ignores assets, and keeps serving 
         text: 'rob has changed the topic on channel #lobby to: preserve this history',
       }),
     );
-    expect(
-      (await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).trim().split('\n'),
-    ).toHaveLength(4);
+    expect(await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).toBe(
+      `127.0.0.1:${harness.port}\n`.repeat(2),
+    );
 
     expect(await watchOwner(true)).toBe(true);
     expect(await watch.closed).toBe(0);
@@ -17341,16 +17360,13 @@ test('identical irssi statuses refresh elapsed time before the 500 ms timer fire
   expect(node('statusLine').textContent).toContain('[writing response... 0.1s]');
 });
 
-test('BitchX terminal chrome is shipped with the original LAN plus loopback listener requests', async () => {
+test('BitchX terminal chrome is served only on loopback, even with a LAN interface', async () => {
   harness = await setup();
-  const lan = '192.0.2.10';
   await harness.startBoard({ TEST_LAN_IP: lan });
   expect(await fs.readFile(harness.env.TEST_BOARD_BINDS, 'utf8')).toBe(
-    `${lan}:${harness.port}\n127.0.0.1:${harness.port}\n`,
+    `127.0.0.1:${harness.port}\n`,
   );
-  expect(await harness.request('/api/health')).toMatchObject({
-    lanUrl: `http://${lan}:${harness.port}`,
-  });
+  expect(await harness.request('/api/health')).toMatchObject({ lanUrl: harness.url });
   const page = await harness.fetchBoard(`${harness.url}/`, { signal: AbortSignal.timeout(1000) });
   const warmPage = await harness.fetchBoard(`${harness.url}/`, {
     signal: AbortSignal.timeout(1000),

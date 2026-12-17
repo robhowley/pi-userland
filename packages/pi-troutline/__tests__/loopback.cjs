@@ -1,5 +1,4 @@
-// Never open a test listener on the LAN. With TEST_LAN_IP set, record the
-// requested LAN bind and substitute a second, ephemeral loopback socket.
+// Record board bind attempts. Simulate the fixture LAN address on a separate loopback socket.
 const childProcess = require('node:child_process');
 const fs = require('node:fs');
 const http = require('node:http');
@@ -144,6 +143,11 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
       const server = createServer.apply(this, args);
       server.prependListener('request', (req, res) => {
         res.setHeader(identityHeader, token);
+        if (lanIp && req.headers['x-test-remote'] === '1') {
+          const socket = req.socket;
+          Object.defineProperty(socket, 'remoteAddress', { value: lanIp, configurable: true });
+          res.once('finish', () => delete socket.remoteAddress);
+        }
         if (!fault || !req.headers['x-test-delay']) return;
         const on = req.on;
         req.on = function (name, fn) {
@@ -157,35 +161,33 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
       return server;
     };
   }
-  if (lanIp) {
-    const listen = net.Server.prototype.listen;
-    net.Server.prototype.listen = function (port, host, ...args) {
-      fs.appendFileSync(process.env.TEST_BOARD_BINDS, `${host}:${port}\n`);
-      if (host !== lanIp) return listen.call(this, port, host, ...args);
-      if (process.env.TEST_BOARD_LAN_PORT) {
-        this.once('listening', () => {
-          fs.writeFileSync(process.env.TEST_BOARD_LAN_PORT, String(this.address().port));
-        });
-        // Simulate a LAN peer on the substituted socket, without a real LAN connection.
-        this.prependListener('request', (req) => {
-          Object.defineProperty(req.socket, 'remoteAddress', { value: lanIp });
-        });
-      }
-      const gate = process.env.TEST_BIND_GATE;
-      if (gate) {
-        const ready = args.pop();
-        args.push(() => {
-          fs.writeFileSync(`${gate}.bound`, String(this.address().port));
-          const interval = setInterval(() => {
-            if (!fs.existsSync(gate)) return;
-            clearInterval(interval);
-            ready();
-          }, 10);
-        });
-      }
+  const listen = net.Server.prototype.listen;
+  net.Server.prototype.listen = function (port, host, ...args) {
+    fs.appendFileSync(process.env.TEST_BOARD_BINDS, `${host}:${port}\n`);
+    if (
+      host === lanIp &&
+      host === process.env.PI_TROUTLINE_LAN_BIND &&
+      process.env.TEST_BOARD_LAN_PORT
+    ) {
+      this.prependListener('request', (req) => {
+        Object.defineProperty(req.socket, 'localAddress', { value: lanIp });
+      });
+      this.once('listening', () => {
+        fs.writeFileSync(process.env.TEST_BOARD_LAN_PORT, String(this.address().port));
+      });
       return listen.call(this, 0, '127.0.0.1', ...args);
-    };
-  }
+    }
+    if (host !== '127.0.0.1') throw new Error(`Unexpected non-loopback test bind: ${host}`);
+    const gate = process.env.TEST_BIND_GATE;
+    if (!gate) return listen.call(this, port, host, ...args);
+    fs.writeFileSync(`${gate}.waiting`, '');
+    const interval = setInterval(() => {
+      if (!fs.existsSync(gate)) return;
+      clearInterval(interval);
+      listen.call(this, port, host, ...args);
+    }, 10);
+    return this;
+  };
 } else if (token) {
   const fetchBoard = guardBoardFetch(`http://127.0.0.1:${process.env.PI_TROUTLINE_PORT}`, token);
   // Pi installs Undici's globals during startup. That assignment must not remove the guard.
