@@ -53,13 +53,16 @@ const boardCommandHints = [
   '/part <nick>',
   '/theme [name]',
   '/topic <text>',
-  '/session',
+  '/session [nick]',
   '/stop',
   '/abort',
   '/kill [channel]',
   '/help',
   '/slap [target]',
 ];
+const workerBoardCommandHints = boardCommandHints.flatMap((hint) =>
+  hint === '/session [nick]' ? [hint, '/clearqueue [nick]'] : [hint],
+);
 const messages = (channel: string) => harness.request(`/api/messages?channel=${channel}`);
 async function state(name: string) {
   const list = (await harness.request('/api/channels')) as {
@@ -2612,6 +2615,177 @@ test('shared reservations cover settled before ack, explicit queues, and unknown
   ).toEqual([]);
 });
 
+test('/followup and /clearqueue use the exact shared member and view without aborting the turn', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
+  );
+  const room = await enroll(worker, 'work');
+  const [primary, guest] = room.members;
+  const [primaryStart, guestStart] = await worker.workerStarts();
+  const member = async () => (await sharedRoom('work')).members[1]!;
+  let rejectClearAsPending = false;
+  const browser = await loadBrowser((route, init) => {
+    if (route === '/api/send' && rejectClearAsPending)
+      return Promise.resolve(Response.json({ ok: false, error: 'pending' }));
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  }, 'work');
+  browser.event('channels', await harness.request('/api/channels'));
+  const submit = (text: string) => submitBrowserCommand(browser, text);
+  const notice = browser.node('controlResult');
+  const target = { view: guest!.controlView, generation: guest!.generation };
+  const clear = '/clearqueue review';
+  await submit('/followup review: idle attempt');
+  expect(notice.textContent).toBe('The member must be busy to queue a follow-up.');
+  expect(browser.node('input').value).toBe('/followup review: idle attempt');
+  expect(await roomSend(room, 'hold run', 'work')).toMatchObject({ ok: true });
+  expect(await roomSend(room, 'review: hold run', 'review')).toMatchObject({ ok: true });
+  await waitFor(
+    async () => (await sharedRoom('work')).members.every((m) => m.status === 'thinking...'),
+    'both members busy',
+  );
+  for (const command of ['/session review', '/followup review: wrong', clear]) {
+    expect(
+      await roomSend(room, command, 'work', {
+        view: primary!.controlView,
+        generation: primary!.generation,
+      }),
+    ).toEqual({ ok: false, error: 'stale' });
+    for (const view of ['old view', undefined])
+      expect(await roomSend(room, command, 'review', { ...target, view })).toEqual({
+        ok: false,
+        error: 'disconnected',
+      });
+  }
+  for (const generation of ['old generation', undefined])
+    expect(await roomSend(room, clear, 'review', { ...target, generation })).toEqual({
+      ok: false,
+      error: 'stale',
+    });
+  expect(await roomSend(room, '/followup review:', 'review', target)).toEqual({
+    ok: false,
+    error: 'Usage: /followup [nick:] <text>',
+  });
+  await submit('/session review');
+  await submit('/followup default follow-up');
+  expect(notice.textContent).toBe('Pi queued the follow-up.');
+  await submit('/followup ReViEw: after the turn');
+  expect(notice.textContent).toBe('Pi queued the follow-up.');
+  await submit(clear);
+  expect(notice.textContent).toBe('Cleared 0 steering and 1 follow-up messages.');
+  expect(browser.node('input').value).toBe('');
+  rejectClearAsPending = true;
+  const pending = submit(clear);
+  expect(notice.textContent).toBe('');
+  await pending;
+  expect(notice.textContent).toBe('Another session action is still running.');
+  expect(browser.node('input').value).toBe(clear);
+  expect((await member()).status).toBe('thinking...');
+  expect((await sharedRoom('work')).members[0]?.status).toBe('thinking...');
+  expect(await humanPromptIds('after the turn')).toHaveLength(1);
+  const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  expect(
+    wire
+      .filter(({ record }) => ['prompt', 'clear_queue', 'abort'].includes(record.type))
+      .map(({ pid, record }) => [pid, record.type, record.streamingBehavior, record.message]),
+  ).toEqual([
+    [primaryStart.pid, 'prompt', 'steer', 'hold run'],
+    [guestStart.pid, 'prompt', 'steer', 'hold run'],
+    [primaryStart.pid, 'prompt', 'followUp', 'default follow-up'],
+    [guestStart.pid, 'prompt', 'followUp', 'after the turn'],
+    [guestStart.pid, 'clear_queue', undefined, undefined],
+  ]);
+});
+
+test.each(['accepted', 'rejected', 'timed out'] as const)(
+  '/followup writes history only on acceptance and keeps an unconfirmed draft (%s)',
+  async (outcome) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+      harness.startBoard({ ...options, TEST_RPC_UI: '1', TEST_RPC_DEADLINE_CLOCK: '1' }),
+    );
+    const room = await enroll(worker, 'work');
+    const { pid } = (await worker.workerStarts())[1]!;
+    const member = async () => (await sharedRoom('work')).members[1]!;
+    expect(await roomSend(room, 'review: hold run', 'review')).toMatchObject({ ok: true });
+    await waitFor(async () => (await member()).status === 'thinking...', 'guest busy');
+    const text = 'follow-up draft';
+    const command = `/followup review: ${text}`;
+    await worker.configureCommands({ holdPrompt: true, rejectPrompt: text });
+    const browser = await queueBrowser();
+    browser.event('channels', await harness.request('/api/channels'));
+    const submitted = submitBrowserCommand(browser, command);
+    const attempts = async () => (await worker.commands()).filter((r) => r.message === text);
+    await waitFor(async () => (await attempts()).length === 1, 'follow-up dispatched');
+    expect(await humanPromptIds(text)).toEqual([]);
+    if (outcome === 'rejected') {
+      // The fixture rejects this text if the current turn ends before admission.
+      await emitMemberEvents(pid, { type: 'agent_settled' });
+      await waitFor(async () => (await member()).status === 'idle', 'turn ends before admission');
+    }
+    if (outcome === 'timed out') await harness.request('/__test/tick/11000');
+    else await worker.releaseReply('prompt');
+    await submitted;
+    const accepted = outcome === 'accepted';
+    expect(browser.node('input').value).toBe(accepted ? '' : command);
+    expect(browser.node('controlResult').textContent).toBe(
+      accepted
+        ? 'Pi queued the follow-up.'
+        : outcome === 'rejected'
+          ? 'Pi rejected the prompt.'
+          : 'Delivery unknown. Check this Pi session before resending.',
+    );
+    expect(await humanPromptIds(text)).toHaveLength(accepted ? 1 : 0);
+    if (outcome === 'timed out') {
+      await waitFor(async () => (await member()).status === 'offline', 'unconfirmed worker closes');
+      const offline = await sharedRoom('work');
+      expect(await roomSend(offline, '/open --nick review', 'review')).toEqual({ ok: true });
+      await waitFor(async () => (await member()).online, 'replacement ready');
+      expect(await humanPromptIds(text)).toEqual([]);
+    }
+    expect(await attempts()).toHaveLength(1);
+  },
+);
+
+test('/clearqueue reports unknown after dispatch to a worker that closes', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
+  );
+  const room = await enroll(worker, 'work');
+  const guest = room.members[1]!;
+  await worker.configureCommands({ holdStart: 'held turn' });
+  // Pi acknowledges the prompt, then pauses before it reads the next RPC.
+  expect(await roomSend(room, 'review: held turn', 'review')).toMatchObject({ ok: true });
+  const clear = () =>
+    roomSend(room, '/clearqueue review', 'review', {
+      view: guest.controlView,
+      generation: guest.generation,
+    });
+  const dispatched = clear();
+  await waitFor(async () => {
+    const wire = await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8');
+    return wire.includes('"type":"clear_queue"');
+  }, 'queue clear written before worker closes');
+  expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+  expect(await dispatched).toEqual({ ok: false, error: 'unknown' });
+  const offline = await waitFor(async () => {
+    const current = await sharedRoom('work');
+    return current.members[1]?.status === 'offline' && current;
+  }, 'guest closes');
+  expect(await roomSend(offline, '/open --nick review', 'review')).toEqual({ ok: true });
+  await waitFor(async () => (await sharedRoom('work')).members[1]?.online, 'replacement ready');
+  expect(await clear()).toEqual({ ok: false, error: 'stale' });
+  const wire = await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8');
+  expect(wire.match(/"type":"clear_queue"/g)).toHaveLength(1);
+});
+
 test.each([false, true])(
   'shared plain text lets Pi choose admission when a busy snapshot (%s) reverses',
   async (startedBusy) => {
@@ -3246,12 +3420,12 @@ test('shared prompt preflight can lose its member, but a lost HTTP receipt does 
   ).toEqual(['one turn']);
 });
 
-test('shared dialog forms use the panel member while untagged chat keeps its default', async () => {
+test('/session selects a shared extension dialog while untagged chat keeps its default', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0', undefined, false, (opts) =>
     harness.startBoard({ ...opts, TEST_RPC_UI: '1' }),
   );
-  const room = await enroll(worker, 'work');
+  await enroll(worker, 'work');
   const starts = await worker.workerStarts();
   const browser = await loadBrowser(
     (route, init) =>
@@ -3285,7 +3459,8 @@ test('shared dialog forms use the panel member while untagged chat keeps its def
     'default dialog',
   );
   const primaryForm = browser.run('uiForm');
-  browser.run('choosePanel(id)', { id: room.members[1]!.id });
+  await submitBrowserCommand(browser, '/session review');
+  expect(browser.node('controlResult').textContent).toMatch(/^review: Thinking: off · /);
   await waitFor(
     () => browser.node('workerUiDialog').textContent.includes('Review dialog'),
     'named dialog',
@@ -7220,7 +7395,24 @@ test('worker controls route prompt modes, project counts, and never echo raw mod
       levels: ['off', 'high'],
     });
     expect(await control('work', 'compact')).toEqual({ ok: false, error: 'busy' });
-    expect(await control('work', 'clearQueue')).toEqual({ ok: true, steering: 2, followUp: 1 });
+    const { controlView: view, generation } = (await state('work'))!;
+    const clear = (overrides = {}) =>
+      harness.request('/api/send', {
+        channel: 'work',
+        text: '/clearqueue',
+        view,
+        generation,
+        ...overrides,
+      });
+    for (const overrides of [
+      { view: 'old view' },
+      { view: undefined },
+      { generation: 'old generation' },
+      { generation: undefined },
+    ])
+      expect(await clear(overrides)).toEqual({ ok: false, error: 'disconnected' });
+    expect(await clear()).toEqual({ ok: true, steering: 2, followUp: 1 });
+    expect((await state('work'))?.status).toBe('thinking...');
     await send('work', '/stop');
     await waitFor(async () => (await state('work'))?.status === 'idle', 'abort settles');
     expect(await control('work', 'rename', { name: '  New name  ' })).toEqual({ ok: true });
@@ -7267,6 +7459,7 @@ test('worker controls route prompt modes, project counts, and never echo raw mod
       ['explicit steer', 'steer'],
       ['explicit follow-up', 'followUp'],
     ]);
+    expect(wire.filter(({ type }) => type === 'clear_queue')).toHaveLength(1);
     expect(wire).toContainEqual({
       type: 'compact',
       id: expect.stringMatching(/^troutline-control-/),
@@ -7827,6 +8020,15 @@ async function loadBrowser(
   };
 }
 
+function submitBrowserCommand(browser: Awaited<ReturnType<typeof loadBrowser>>, text: string) {
+  const input = browser.node('input');
+  input.focus();
+  input.value = text;
+  input.setSelectionRange(text.length, text.length);
+  browser.run('updateDraft()');
+  return browser.run('composerKey(event)', { event: draftKey('Enter') });
+}
+
 type JoinLogRow = { text: string; presentation?: { type: string; startupMs?: number } };
 
 function browserStartupLine(browser: Awaited<ReturnType<typeof loadBrowser>>) {
@@ -8296,9 +8498,9 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
 });
 
 test.each([
-  { nick: 'review', panel: 'work', key: 'Enter' },
-  { nick: 'work', panel: 'review', key: 'Send' },
-])('shared $key sends to busy $nick with the $panel panel open', async ({ nick, panel, key }) => {
+  { nick: 'review', selected: 'work', key: 'Enter' },
+  { nick: 'work', selected: 'review', key: 'Send' },
+])('shared $key sends to busy $nick with status for $selected', async ({ nick, selected, key }) => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
     harness.startBoard({ ...env, TEST_SESSION_TRACE: '2' }),
@@ -8310,12 +8512,13 @@ test.each([
   const receipt = submitGate();
   let posts = 0;
   const browser = await loadBrowser(async (route, init) => {
-    if (route === '/api/send' && ++posts === 2) await post.promise;
+    const prompt = route === '/api/send' && !JSON.parse(init!.body as string).text.startsWith('/');
+    if (prompt && ++posts === 2) await post.promise;
     const response = await harness.fetchBoard(
       harness.url + route,
       init as Parameters<typeof harness.fetchBoard>[1],
     );
-    if (route === '/api/send') {
+    if (prompt) {
       receipts.push(await response.clone().json());
       if (receipts.length === 2) await receipt.promise;
     }
@@ -8323,9 +8526,8 @@ test.each([
   }, 'work');
   const { node, run, event } = browser;
   event('channels', await harness.request('/api/channels'));
-  run('choosePanel(id)', { id: room.members.find((m) => m.nick === panel)!.id });
-  expect(node('sessionPanel').hidden).toBe(false);
-  expect(run('panelTarget().nick')).toBe(panel);
+  await submitBrowserCommand(browser, '/session ' + selected);
+  expect(node('controlResult').textContent).toMatch(new RegExp('^' + selected + ': Thinking:'));
   const type = (text: string) => {
     node('input').value = nick === 'work' ? text : `${nick}: ${text}`;
     run('updateDraft()');
@@ -8398,7 +8600,7 @@ test.each([
     node('log').children.filter((row) => row.innerHTML?.includes('while working')),
   ).toHaveLength(1);
   expect(await humanPromptIds('while working')).toEqual([recorded.id]);
-  expect(run('panelTarget().nick')).toBe(panel);
+  expect(run('statusTarget().nick')).toBe(selected);
   expect((await state('work'))?.queuedPromptIds).toBeUndefined();
   const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
     .trim()
@@ -8641,8 +8843,7 @@ test('two shared drafts in flight keep their own recipients and reconcile in rec
     await waitFor(() => run('displayed.has(id)', { id: primaryId }), 'default member row');
     expect(node('localPrompts').children).toHaveLength(1);
     expect(node('localPrompts').children[0]?.innerHTML).toContain('→ review');
-    // In-flight routing is already captured even though the panel and current room have changed.
-    run('choosePanel(id)', { id: room.members[0]!.id });
+    // In-flight routing is already captured even if the browser leaves the room.
     await run("switchChannel('lobby')");
     first.resolve();
     await addressed;
@@ -9600,7 +9801,14 @@ test('typed /help posts a stored reference to the selected channel on the first 
     ['/topic <text>', expect.stringContaining('channel topic')],
     ['/theme [name]', expect.stringContaining('/theme list')],
     ['/kill [channel]', expect.stringMatching(/not #lobby.*detach.*Keep logs and saved sessions/)],
-    ['/session', expect.stringContaining('worker or attached terminal')],
+    ['/session [nick]', expect.stringContaining('Show session status')],
+    [
+      '/followup [nick:] <text>',
+      expect.stringMatching(
+        /queue text after a busy member.*start a new turn.*before Pi receives it/,
+      ),
+    ],
+    ['/clearqueue [nick]', expect.stringContaining('without stopping its turn')],
     ['/new', expect.stringContaining('fresh Pi conversation')],
     ['/reload', expect.stringContaining('without sending a prompt')],
     ['/resume', expect.stringContaining('saved Pi conversation from this worker')],
@@ -9757,7 +9965,7 @@ test.each([
   expect(node('topicText').textContent).toBe(shown ? topic : '');
 });
 
-test('typed /session toggles the selected session panel without starting Pi', async () => {
+test('typed /session shows a local status without opening a form, starting Pi, or writing to history', async () => {
   harness = await setup();
   const starts = path.join(harness.root, 'starts');
   await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
@@ -9771,42 +9979,33 @@ test('typed /session toggles the selected session panel without starting Pi', as
     }),
   );
   await harness.startBoard({ PI_TROUTLINE_HOST_CLI: fixture, TEST_RPC_STARTS: starts });
-  const { node, run } = await loadBrowser(async (route, init) => {
+  const { node, run, event } = await loadBrowser(async (route, init) => {
     const body = init?.body ? JSON.parse(init.body as string) : undefined;
     return Response.json(await harness.request(route, body));
   }, 'work');
+  event('channels', await harness.request('/api/channels'));
   const submit = async () => {
     const input = node('input');
     input.focus();
     input.value = '/SeSsIoN';
     input.setSelectionRange(input.value.length, input.value.length);
     run('updateDraft()');
-    expect(node('slashList').children.map((item) => item.textContent)).toEqual(['/session']);
+    expect(node('slashList').children.map((item) => item.textContent)).toEqual(['/session [nick]']);
     await run('composerKey(event)', { event: draftKey('Enter') });
     expect(input.value).toBe('');
   };
   await submit();
-  expect(node('sessionPanel').hidden).toBe(false);
   expect(node('controlResult').textContent).toContain('Session offline');
   await submit();
-  expect(node('sessionPanel').hidden).toBe(true);
-  await submit();
-  node('sessionName').value = 'Work draft';
+  expect(node('controlResult').textContent).toContain('Session offline');
   await run("switchChannel('desk')");
-  expect(node('sessionPanel').hidden).toBe(true);
-  expect(node('sessionName').value).toBe('');
   expect(node('controlNotice').hidden).toBe(true);
   await submit();
-  expect(node('sessionPanel').hidden).toBe(false);
+  expect(node('controlResult').textContent).toContain('Session offline');
   await run("switchChannel('lobby')");
   await submit();
-  expect(node('sessionPanel').hidden).toBe(true);
-  expect(await messages('lobby')).toEqual([
-    expect.objectContaining({
-      kind: 'system',
-      text: 'Select a worker or attached terminal to use /session.',
-    }),
-  ]);
+  expect(node('controlResult').textContent).toBe('Select a worker or attached terminal.');
+  expect(await messages('lobby')).toEqual([]);
   expect(await messages('work')).toEqual([]);
   expect(await messages('desk')).toEqual([]);
   expect(await workerStarts(starts)).toEqual([]);
@@ -11040,7 +11239,7 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   expect(input.value).toBe('rejected draft');
 });
 
-test('browser controls discard a delayed result after switching or reopening the same channel name', async () => {
+test('/session ignores late status and preserves the draft after navigation or a replacement view', async () => {
   harness = await setup();
   await harness.startBoard();
   const lobby = { name: 'lobby', type: 'lobby' };
@@ -11061,7 +11260,7 @@ test('browser controls discard a delayed result after switching or reopening the
   let requestInit: RequestInit | undefined;
   const { node, run, event } = await loadBrowser(async (route, init) => {
     if (route === '/api/channels') return Response.json([lobby, work, desk]);
-    if (route === '/api/control') {
+    if (route === '/api/send') {
       requestInit = init;
       return new Promise<Response>((resolve) => {
         complete = resolve;
@@ -11071,30 +11270,38 @@ test('browser controls discard a delayed result after switching or reopening the
   });
   event('channels', [lobby, work, desk]);
   await run("switchChannel('work')");
-  node('sessionName').value = 'New name';
-  const rename = run("runControl('rename')");
-  expect(JSON.parse(requestInit!.body as string)).toEqual({
+  const input = node('input');
+  const submit = () => run('handleSubmit({preventDefault(){}})');
+  const readStatus = () => {
+    input.value = '/session';
+    run('updateDraft()');
+    return submit();
+  };
+  const status = { ok: true, sessionStatus: { ok: true, level: 'high', pending: 999 } };
+  const first = readStatus();
+  expect(JSON.parse(requestInit!.body as string)).toMatchObject({
     channel: 'work',
     view: 'first generation',
-    action: 'rename',
-    name: 'New name',
+    text: '/session',
   });
   await run("switchChannel('desk')");
-  expect(requestInit!.signal!.aborted).toBe(true);
-  expect(node('clearQueue').hidden).toBe(true);
-  node('sessionName').value = 'New name';
-  complete(Response.json({ ok: true }));
-  await rename;
+  input.value = 'A newer draft';
+  run('updateDraft()');
+  complete(Response.json(status));
+  await first;
   expect(node('controlResult').textContent).toBe('');
-  expect(node('sessionName').value).toBe('New name');
+  expect(input.value).toBe('A newer draft');
   await run("switchChannel('work')");
-  const status = run("runControl('status')");
-  event('channels', [lobby, desk]);
+  const second = readStatus();
   event('channels', [lobby, { ...work, controlView: 'replacement generation' }, desk]);
-  expect(requestInit!.signal!.aborted).toBe(true);
-  complete(Response.json({ ok: true, level: 'high', pending: 999 }));
-  await status;
+  complete(Response.json(status));
+  await second;
   expect(node('controlResult').textContent).toBe('');
+  expect(input.value).toBe('/session');
+  requestInit = undefined;
+  await submit();
+  expect(requestInit).toBeUndefined();
+  expect(node('controlResult').textContent).toContain('Target changed');
 });
 
 test('published cwd suggestions fill a literal draft and only Enter launches its worker', async () => {
@@ -11446,7 +11653,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
   expect(suggestions()).toEqual(['/TaskOne', '/TaskTwo']);
   type('/');
   event('channels', [lobby, { ...work, slashNames: [] }]);
-  expect(suggestions()).toEqual([...boardCommandHints, '/compact', '/name <name>']);
+  expect(suggestions()).toEqual([...workerBoardCommandHints, '/compact', '/name <name>']);
   event('channels', [lobby, work]);
   expect(fetches).toBe(fetchesBeforeTyping);
   expect(requests).toEqual([]);
@@ -11461,7 +11668,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
   expect(input.value).toBe('/TaskTwo');
   expect(list.hidden).toBe(true);
   type('/');
-  expect(suggestions()).toEqual(boardCommandHints);
+  expect(suggestions()).toEqual(workerBoardCommandHints);
   type('/ta draft', 3);
   event('channels', [lobby, { ...work, controlView: 'replacement', slashNames: ['TaskFresh'] }]);
   expect(suggestions()).toEqual(['/TaskFresh']);
@@ -11534,8 +11741,8 @@ test('browser ranks slash matches, scopes session aliases and distinguishes a st
   type('/sksp');
   expect(suggestions()).toEqual(['/skill:sample']);
   type('/');
-  expect(suggestions().slice(0, boardCommandHints.length + 4)).toEqual([
-    ...boardCommandHints,
+  expect(suggestions().slice(0, workerBoardCommandHints.length + 4)).toEqual([
+    ...workerBoardCommandHints,
     '/model <provider/model-id>',
     '/thinking <level>',
     '/compact',
@@ -11552,9 +11759,7 @@ test('browser ranks slash matches, scopes session aliases and distinguishes a st
   expect(requests).toEqual([]);
   slashResult = { ok: false, error: 'slash-usage' };
   await submit();
-  expect(node('controlResult').textContent).toBe(
-    'Use /model <provider/model-id> or open the controls with /session.',
-  );
+  expect(node('controlResult').textContent).toBe('Use /model <provider/model-id>.');
   expect(input.value).toBe('/model ');
   type('/thnk');
   expect(suggestions()).toEqual(['/thinking <level>']);
@@ -11626,9 +11831,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
       ?.textContent;
 
   const confirm = vi.fn(() => false);
-  run('compactSession()', { confirm });
-  expect(confirm).toHaveBeenCalledExactlyOnceWith('Compact this session using its current model?');
-  expect(requests).toEqual([]);
+  run('globalThis.confirm = confirmAction', { confirmAction: confirm });
 
   type('/comp');
   expect(enter()).toBe(true);
@@ -11659,6 +11862,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(requests).toEqual([]);
 
   const failed = run('composerKey(key)', { key: draftKey('Enter') });
+  expect(confirm).not.toHaveBeenCalled();
   expect(requests).toEqual([
     {
       channel: 'work',
@@ -11680,7 +11884,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   const usage = submit();
   reply(Response.json({ ok: false, error: 'slash-usage' }));
   await usage;
-  expect(notice.textContent).toBe('Use /compact or open the controls with /session.');
+  expect(notice.textContent).toBe('Use /compact.');
   expect(input.value).toBe('/compact instructions');
 
   type(' /compact  ');
@@ -12954,16 +13158,16 @@ test('browser acknowledges typed compact and rename through the RPC worker witho
   }
 });
 
-test.each(['command', 'panel'] as const)(
-  'browser %s compaction uses live State and keeps a late rejected rename silent',
-  async (entry) => {
+test.each([false, true])(
+  '/compact uses live State and keeps a late pending /clearqueue silent (compact rejected: %s)',
+  async (rejectCompact) => {
     harness = await setup();
     const worker = await startControlWorker();
     await worker.start('work');
     await worker.configureCommands({
       holdControls: true,
       holdCompactReceipt: true,
-      rejectCompact: entry === 'panel',
+      rejectCompact,
     });
     const release = submitGate();
     const posts: unknown[] = [];
@@ -12982,33 +13186,17 @@ test.each(['command', 'panel'] as const)(
     const { node, run } = browser;
     const input = node('input');
     const notice = node('controlResult');
-    const type = (value: string) => {
-      input.value = value;
-      run('updateDraft()');
-    };
-    const submit = () => run('handleSubmit(event)', { event: { preventDefault() {} } });
     let compact: Promise<void> | undefined;
     let competing: Promise<void> | undefined;
     try {
       await waitFor(() => run('controlsConnected && !loadingHistory'), 'worker loaded');
-      if (entry === 'command') type('/compact');
-      compact = entry === 'command' ? submit() : run("runControl('compact')");
+      compact = submitBrowserCommand(browser, '/compact');
       await waitFor(
         () => node('bitchxState').textContent === '[State: compacting]',
         'compaction starts',
       );
       expect(node('controlNotice').hidden).toBe(true);
-      if (entry === 'panel') {
-        const panel = browser.html.match(
-          /<section[^>]*id="sessionPanel"[^>]*>[\s\S]*?<\/section>/,
-        )![0];
-        expect(panel).toContain('onclick="compactSession()">Compact</button>');
-        expect(panel).not.toContain('Compaction uses the current model.');
-      }
-      const name = 'Keep this rename';
-      if (entry === 'command') node('sessionName').value = name;
-      else type('/name ' + name);
-      competing = entry === 'command' ? run("runControl('rename')") : submit();
+      competing = submitBrowserCommand(browser, '/clearqueue');
       await waitFor(() => posts.length === 1, 'competing control received a rejection');
       await worker.releaseReply('compact');
       await waitFor(
@@ -13019,25 +13207,22 @@ test.each(['command', 'panel'] as const)(
       expect(posts).toEqual([{ ok: false, error: 'pending' }]);
       await worker.releaseReply('compact-reply');
       await compact;
-      const outcome =
-        entry === 'command'
-          ? 'Compaction complete.'
-          : 'Compaction failed or was declined. It can require more conversation history.';
+      const outcome = rejectCompact
+        ? 'Compaction failed or was declined. It can require more conversation history.'
+        : 'Compaction complete.';
       expect(notice.textContent).toBe(outcome);
       release.resolve();
       await competing;
       expect(notice.textContent).toBe(outcome);
       expect(node('bitchxState').textContent).toBe('[State: idle]');
-      expect(entry === 'command' ? node('sessionName').value : input.value).toBe(
-        entry === 'command' ? name : '/name ' + name,
-      );
+      expect(input.value).toBe('/clearqueue');
       expect(posts).toEqual([
         { ok: false, error: 'pending' },
-        entry === 'command' ? { ok: true } : { ok: false, error: 'failed' },
+        rejectCompact ? { ok: false, error: 'failed' } : { ok: true },
       ]);
-      expect(
-        (await worker.commands()).filter((r) => /compact|set_session_name/.test(r.type)),
-      ).toEqual([{ type: 'compact', id: expect.any(String) }]);
+      expect((await worker.commands()).filter((r) => /compact|clear_queue/.test(r.type))).toEqual([
+        { type: 'compact', id: expect.any(String) },
+      ]);
     } finally {
       release.resolve();
       await worker.releaseReply('compact');
@@ -13069,7 +13254,7 @@ test('shared State follows the selected guest through compaction in BitchX and i
       'guest compaction starts',
     );
     expect(node('bitchxState').textContent).toBe('[State: idle]');
-    run('choosePanel(id)', { id: guest.id });
+    await submitBrowserCommand(browser, '/session ' + guest.nick);
     expect(node('bitchxState').textContent).toBe('[State: compacting]');
     expect(node('roster').textContent).toContain('review [busy]');
     expect(node('roster').textContent).not.toContain('compacting');
@@ -13576,18 +13761,17 @@ test('only skips an identical status already applied to the current channel snap
   ]);
   expect(run('document.activeElement')).toBe(input);
 
-  const sessionPanel = node('sessionPanel');
-  sessionPanel.hidden = false;
+  run("showControlResult('Session status')");
   const model = { ...status, readout: { ...status.readout, modelId: 'new' } };
   event('status', model);
   expect(node('bitchxModel').textContent).toContain('new');
-  expect(sessionPanel.hidden).toBe(false);
+  expect(node('controlResult').textContent).toBe('Session status');
   const nextTurn = { ...model, turnStart: status.turnStart + 1000 };
   event('status', nextTurn);
   expect(run("channels.find(c => c.name === 'work').turnStart")).toBe(nextTurn.turnStart);
   const replacement = { ...nextTurn, controlView: 'view-b' };
   event('status', replacement);
-  expect(sessionPanel.hidden).toBe(true);
+  expect(node('controlNotice').hidden).toBe(true);
   expect(run('controlView')).toBe('view-b');
   expect(run("channels.find(c => c.name === 'work').slashNames")).toEqual([]);
 
@@ -13703,7 +13887,9 @@ test('BitchX terminal chrome is shipped with the original LAN plus loopback list
   );
   expect(html).toContain('<div class="session-readout" id="sessionReadout" hidden></div>');
   expect(html).not.toContain('sendButton');
-  expect(html).toContain('id="sessionPanel"');
+  expect(html).not.toMatch(
+    /session-panel|id="(?:sessionPanel|sessionMember|queueText)"|data-control=/,
+  );
   expect(html).not.toMatch(/themeSelect|typeBadge|sessionToggle|controls-right|theme-select/);
   expect(html).not.toMatch(
     /newChannel(?:Panel|Toggle|Submit)|troutlineNew|promptNew|>\s*(?:New channel|Create channel|New|\+ \/new)\s*</i,

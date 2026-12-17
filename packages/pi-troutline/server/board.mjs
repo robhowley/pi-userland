@@ -34,7 +34,6 @@ import {
   parseAttachedResult,
   parseControl,
   sessionReadout,
-  THINKING_LEVELS,
 } from './control-protocol.mjs';
 import {
   acceptWorkerReply,
@@ -126,7 +125,20 @@ const BOARD_COMMANDS = {
     description: 'Switch skins. Use /theme list or bare /theme to see the choices.',
   },
   '/topic': { args: '<text>', description: 'Set the current channel topic.' },
-  '/session': { description: 'Show or hide controls for this worker or attached terminal.' },
+  '/session': {
+    args: '[nick]',
+    description:
+      'Show session status. In a shared room, also select whose status and dialogs to show.',
+  },
+  '/followup': {
+    args: '[nick:] <text>',
+    description:
+      'In a shared room, queue text after a busy member’s current turn. Can start a new turn if the current one ends before Pi receives it.',
+  },
+  '/clearqueue': {
+    args: '[nick]',
+    description: 'Empty a browser worker’s queues without stopping its turn.',
+  },
   '/stop': {
     description:
       'Stop the current turn in this worker or connected terminal, or clear prompts queued during worker startup. Cancel pending browser dialogs.',
@@ -187,6 +199,8 @@ const HELP_SECTIONS = [
     title: 'Worker & Session',
     commands: [
       '/session',
+      '/followup',
+      '/clearqueue',
       ...workerSessionNames,
       '/stop',
       '/abort',
@@ -1865,16 +1879,6 @@ function handleBoardCommand(ch, cmd, parts, author) {
     return {};
   }
 
-  if (cmd === '/session') {
-    const type = meta.channels[ch]?.type;
-    if (type === 'rpc' || type === 'attached') return { toggleSession: true };
-    appendMessage(ch, {
-      kind: 'system',
-      text: 'Select a worker or attached terminal to use /session.',
-    });
-    return {};
-  }
-
   if (cmd === '/theme') {
     const requested = (parts[1] || '').toLowerCase().replace(/[^a-z0-9]/g, '');
     if (!requested || requested === 'list') {
@@ -2047,6 +2051,20 @@ async function handleSlash(ch, token, text, body, author) {
     const conflict = mutationConflict(target, body, undefined, cmd !== '/topic');
     if (conflict) return conflict;
   }
+  if (cmd === '/session' || cmd === '/clearqueue') {
+    if (text.trimEnd() !== token)
+      return rejected(`Usage: ${cmd} (no arguments outside a shared room).`);
+    const channel = meta.channels[ch];
+    if (cmd === '/session')
+      return {
+        sessionStatus: (await dispatchSessionControl(channel, view, { action: 'status' })).result,
+      };
+    if (channel?.type === 'rpc' && body.generation === undefined) return rejected('disconnected');
+    const conflict = mutationConflict(ch, body);
+    if (conflict) return conflict;
+    return (await dispatchSessionControl(channel, view, { action: 'clearQueue' })).result;
+  }
+  if (cmd === '/followup') return rejected('Use /followup in a shared room.');
   if (Object.hasOwn(BOARD_COMMANDS, cmd)) {
     return handleBoardCommand(ch, cmd, text.trimEnd().split(/\s+/), author);
   }
@@ -2643,7 +2661,6 @@ async function deliverSharedPrompt(channel, slot, body, worker, prompt, { mode, 
     if (state.compacting) return rejected('busy');
     if (state.pending >= 4) return rejected('capacity');
     if (!mode && !state.busy && state.pending) return rejected('busy');
-    if (mode) appendMessage(key, prompt);
     if (position) worker.deferred.messages.shift();
     const hold = (worker.reservation = { settled: false, ack: false, needsSettle: true });
     const current = () =>
@@ -2655,23 +2672,21 @@ async function deliverSharedPrompt(channel, slot, body, worker, prompt, { mode, 
       worker,
       { type: 'prompt', message: prompt.text, streamingBehavior: mode ?? 'steer' },
       worker.lifetime.signal,
-      mode
-        ? undefined
-        : {
-            timeout: SHARED_PROMPT_RPC_TIMEOUT,
-            onSuccess(data) {
-              if (!sharedPromptDispositions.includes(data?.disposition) || !current()) return;
-              // The next RPC line can already contain the assistant's answer.
-              try {
-                row = appendMessage(key, prompt);
-              } catch {
-                broadcast('health-error', {
-                  channel: channel.name,
-                  text: 'Pi accepted the prompt, but its chat row could not be saved.',
-                });
-              }
-            },
-          },
+      {
+        timeout: mode ? undefined : SHARED_PROMPT_RPC_TIMEOUT,
+        onSuccess(data) {
+          if (!sharedPromptDispositions.includes(data?.disposition) || !current()) return;
+          // The next RPC line can already contain the assistant's answer.
+          try {
+            row = appendMessage(key, prompt);
+          } catch {
+            broadcast('health-error', {
+              channel: channel.name,
+              text: 'Pi accepted the prompt, but its chat row could not be saved.',
+            });
+          }
+        },
+      },
     );
     if (!current()) return rejected('unknown');
     const disposition = reply.data?.disposition;
@@ -2686,7 +2701,7 @@ async function deliverSharedPrompt(channel, slot, body, worker, prompt, { mode, 
     hold.needsSettle =
       (reply.ok && disposition !== 'handled') || (previous?.needsSettle && !previous.settled);
     if (!reply.ok) return rejected('Pi rejected the prompt.');
-    if (!mode && !row) return rejected('unknown');
+    if (!row) return rejected('unknown');
     return { ok: true, disposition, ...(row?.submissionId && { row }) };
   } finally {
     worker.delivering = false;
@@ -2780,10 +2795,14 @@ async function sharedSend(channel, token, text, body, author, res) {
     return handleBoardCommand(room, cmd, parts, author);
   }
   if (cmd === '/reset') return rejected('Use /new [nick].');
-  const addressed = !token.startsWith('/') && addressPrompt(text, room);
+  const followUp = cmd === '/followup';
+  const addressed = followUp
+    ? addressPrompt(text.slice(token.length).trimStart(), room)
+    : !token.startsWith('/') && addressPrompt(text, room);
   const sessionCommand = Object.hasOwn(WORKER_SESSION_COMMANDS, cmd);
   const namedCommand =
-    sessionCommand || ['/part', '/stop', '/abort', '/session', '/slap'].includes(cmd);
+    sessionCommand ||
+    ['/part', '/stop', '/abort', '/session', '/clearqueue', '/slap'].includes(cmd);
   if (namedCommand && (parts.length > 2 || (['/part', '/slap'].includes(cmd) && !named)))
     return rejected('Use an exact local nick.');
   const rawNick = memberFlag ? parts[2] : (namedCommand && named) || room;
@@ -2815,8 +2834,32 @@ async function sharedSend(channel, token, text, body, author, res) {
       terminateChild(worker.proc, worker.ready ? 'SIGTERM' : 'SIGKILL');
       setChannelStatus(key, 'offline');
     }
-  } else if (cmd === '/session') return { toggleSession: true, memberId: slot.id };
-  else if (addressed) {
+  } else if (cmd === '/clearqueue') {
+    if (body.generation !== (generations.get(key) ?? null)) return stale();
+    return (
+      await dispatchSessionControl(slot, body.view, { action: 'clearQueue' }, () =>
+        fencedSlot(meta.channels[room], body, nick),
+      )
+    ).result;
+  } else if (cmd === '/session') {
+    const { result } = await dispatchSessionControl(slot, body.view, { action: 'status' });
+    if (result.error === 'unknown') return result;
+    if (!fencedSlot(meta.channels[room], body, nick)) return stale();
+    return result.error === 'disconnected' ? result : { sessionStatus: result, memberId: slot.id };
+  } else if (addressed) {
+    if (followUp) {
+      const control = parseControl({ action: 'followUp', text: addressed.payload });
+      if (!control) return rejected('Usage: /followup [nick:] <text>');
+      if (!worker?.ready) return rejected('offline');
+      if (body.view !== worker.view) return rejected('disconnected');
+      if (!slot.busy) return rejected('The member must be busy to queue a follow-up.');
+      const result = await deliverShared(channel, slot, body, control.text, author, {
+        mode: control.action,
+      });
+      return result.ok && !fencedSlot(meta.channels[room], body, nick)
+        ? rejected('unknown')
+        : result;
+    }
     const submissionId =
       typeof body.submissionId === 'string' && /^[a-f0-9]{32}$/.test(body.submissionId)
         ? body.submissionId
@@ -2901,7 +2944,7 @@ function controlConflict(error) {
   return { status: 409, result: { ok: false, error } };
 }
 
-async function dispatchSessionControl(channel, view, control) {
+async function dispatchSessionControl(channel, view, control, stillCurrent) {
   if (!channel || (channel.type !== 'rpc' && channel.type !== 'attached'))
     return controlConflict('channel');
   const ch = channel.name;
@@ -2936,7 +2979,8 @@ async function dispatchSessionControl(channel, view, control) {
       : await waitForReply(owner, control.action, controller.signal, (id) => {
           owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
         });
-    if (controller.signal.aborted) return controlConflict('disconnected');
+    if (controller.signal.aborted || (stillCurrent && !stillCurrent()))
+      return controlConflict(control.action === 'clearQueue' ? 'unknown' : 'disconnected');
     if (slots.has(ch) && worker.unconfirmedMutation) {
       worker.stopWorker('control outcome unknown');
       return controlConflict('unknown');
@@ -4142,7 +4186,7 @@ function renderHtml() {
       [data-theme="bitchx"] #input:focus + .bitchx-cursor { display: none; }
     }
 
-    .session-panel {
+    .session-notice {
       padding: 6px 10px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
@@ -4150,36 +4194,13 @@ function renderHtml() {
       overflow: auto;
       flex-shrink: 0;
     }
-    .session-group {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px 6px;
-      align-items: center;
-    }
-    .session-group + .session-group { margin-top: 4px; }
-    .session-group label, .group-label, .control-result {
+    .pill:disabled { opacity: .55; cursor: default; }
+    .control-result {
       font: 12px var(--font-mono);
       color: var(--text);
+      margin: 4px 0 0;
+      overflow-wrap: anywhere;
     }
-    .group-label { color: var(--human); font-weight: bold; }
-    .session-group input[type="text"] { flex: 0 1 15em; padding: 3px 6px; }
-    .session-group select {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      padding: 2px 4px;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text);
-    }
-    .session-group .pill { color: var(--text); min-height: 28px; }
-    [data-theme="mirc"] .session-group .pill { color: #000; }
-    .pill:disabled, .session-group select:disabled { opacity: .55; cursor: default; }
-    .session-panel :focus-visible {
-      outline: 2px solid var(--status);
-      outline-offset: 1px;
-    }
-    .control-result { margin: 4px 0 0; overflow-wrap: anywhere; }
     .control-result:empty { display: none; }
     .worker-ui {
       padding: 6px 10px;
@@ -4283,37 +4304,6 @@ function renderHtml() {
     <span class="topic-text" id="topicText"></span>
   </div>
 
-  <section class="session-panel" id="sessionPanel" aria-label="Session controls" hidden>
-    <div class="session-group" id="sharedPanel" hidden>
-      <label>Session controls for <select id="sessionMember" onchange="choosePanel(this.value)"></select></label>
-      <label>Queue text <input id="queueText" maxlength="8192" /></label>
-      <button type="button" class="pill" data-control="steer" onclick="runControl('steer')">Steer</button>
-      <button type="button" class="pill" data-control="followUp" onclick="runControl('followUp')">Follow up</button>
-      <span>If the turn just ended, this starts a turn on this member.</span>
-    </div>
-    <div class="session-group">
-      <span class="group-label">[run]</span>
-      <button class="pill" type="button" data-control="status" onclick="runControl('status')">Refresh status</button>
-      <button class="pill" type="button" id="clearQueue" data-control="clearQueue" onclick="runControl('clearQueue')">Clear queues</button>
-      <button class="pill" type="button" data-control="compact" onclick="compactSession()">Compact</button>
-    </div>
-    <form class="session-group" onsubmit="submitControl(event, 'rename')">
-      <label class="group-label" for="sessionName">[name]</label>
-      <input id="sessionName" type="text" maxlength="120" placeholder="New session name" autocomplete="off" required />
-      <button class="pill" type="submit" data-control="rename">Rename</button>
-    </form>
-    <form class="session-group" onsubmit="submitControl(event, 'thinking')">
-      <label class="group-label" for="thinkingLevel">[thinking]</label>
-      <select id="thinkingLevel"></select>
-      <button class="pill" type="submit" data-control="thinking">Set thinking</button>
-    </form>
-    <form class="session-group" onsubmit="submitControl(event, 'model')">
-      <label class="group-label" for="sessionModel">[model]</label>
-      <input id="sessionModel" type="text" maxlength="257" placeholder="provider/model-id" autocomplete="off" required />
-      <button class="pill" type="submit" data-control="model">Set model</button>
-    </form>
-  </section>
-
   <div class="board-main">
     <div class="worker-startup"><span id="workerStartupPhase" role="status"></span><span id="workerStartupTime" aria-live="off"></span></div>
     <div class="workspace">
@@ -4322,8 +4312,8 @@ function renderHtml() {
       <aside id="roster" aria-label="Channel members" hidden></aside>
     </div>
     <div>
-      <div class="session-panel" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
-      <div class="session-panel" id="newSessionNotice" hidden><p class="control-result" id="newSessionWait" role="status"></p></div>
+      <div class="session-notice" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
+      <div class="session-notice" id="newSessionNotice" hidden><p class="control-result" id="newSessionWait" role="status"></p></div>
       <p class="msg system lobby-hint" id="lobbyHint" hidden>Use <code>/open</code> to start a worker.</p>
       <div class="bitchx-windows-line">
         <time id="bitchxClock"></time>
@@ -4387,7 +4377,7 @@ function renderHtml() {
   const offersCwdSuggestions = ${openCwdSuggestions.length > 0};
   const openArgsPrefix = ${OPEN_ARGS_PREFIX};
   const validOpenCwdName = ${validOpenCwdName.toString()};
-  let panelMemberId, panelToken, logRoomId;
+  let statusMemberId, statusToken, logRoomId;
   let disconnected = false, reconciling = false;
   const drafts = new Map();
   const localPrompts = new Map();
@@ -4413,17 +4403,13 @@ function renderHtml() {
   function memberTarget(room, member) {
     return {...member, type:'rpc',name:room.name, nick:member?.nick,memberId:member?.id,roomId:room.roomId,revision:room.revision};
   }
-  function panelTarget(room=currentRoom()) {
+  function statusTarget(room=currentRoom()) {
     if (!room?.members) return room;
-    const member=room.members.find(m=>m.id===(panelMemberId ?? room.defaultMemberId));
+    const member=room.members.find(m=>m.id===statusMemberId) ?? room.members.find(m=>m.id===room.defaultMemberId);
     return memberTarget(room, member);
   }
   function targetFence(target) {
     return target?.roomId ? {roomId:target.roomId,memberId:target.memberId,targetToken:target.targetToken} : {};
-  }
-  function choosePanel(id) {
-    panelMemberId=id; renderTabs(); el('sessionPanel').hidden=false;
-    if (controlView) void runControl('status');
   }
   // A fresh channel snapshot has new objects, so its first status is always applied.
   const appliedStatus = new WeakMap();
@@ -4442,7 +4428,7 @@ function renderHtml() {
   let controlsConnected = false;
   let controlView = null;
   let controlEpoch = 0;
-  let controlRequest;
+  let controlNoticeRevision = 0;
   let composing = false;
   let draftRevision = 0;
   let draftFor;
@@ -4482,7 +4468,6 @@ function renderHtml() {
       ),
     ),
   )};
-  const thinkingLevels = ${JSON.stringify(THINKING_LEVELS)};
   const el = (id) => document.getElementById(id);
   const composer = el('input');
   const log = el('log');
@@ -4798,7 +4783,7 @@ function renderHtml() {
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
     el('lobbyHint').hidden = currentChannel !== 'lobby';
     renderRoster(cur);
-    const target = panelTarget(cur);
+    const target = statusTarget(cur);
     syncWorkerUi(target);
     const status = target?.status || cur?.status || 'idle';
     const pinned = logPinned();
@@ -4863,7 +4848,6 @@ function renderHtml() {
   }
   function renderRoster(room) {
     const roster=el('roster'); roster.hidden=!room?.members;
-    el('sharedPanel').hidden=roster.hidden;
     if (roster.hidden) {el('recipient').hidden=true;return;}
     const signature=scanRoster(room)+room.members.map(m=>m.id+String(m.waiting)).join();
     if (roster.signature!==signature) {
@@ -4875,9 +4859,7 @@ function renderHtml() {
         const b=workerUiText('button',(primary?'@':'')+m.nick+' ['+(primary?'default, ':'')+status+(m.waiting?', needs reply':'')+']');
         b.type='button';b.setAttribute('data-member-nick',m.nick);b.onclick=()=>insertNick(m.nick);return b;
       }));
-      el('sessionMember').replaceChildren(...room.members.map(m=>new Option(m.nick,m.id)));
     }
-    el('sessionMember').value=panelMemberId ?? room.defaultMemberId;
     renderRecipient(room);
   }
   function renderRecipient(room=currentRoom()) {
@@ -5157,14 +5139,8 @@ function renderHtml() {
     }
   }
 
-  function setThinkingOptions(levels, selected) {
-    const select = el('thinkingLevel');
-    const previous = selected || select.value;
-    select.replaceChildren(...levels.map(level => new Option(level, level)));
-    if (levels.includes(previous)) select.value = previous;
-  }
-
   function showControlResult(text, commandError = false) {
+    controlNoticeRevision++;
     const result = el('controlResult');
     result.textContent = text;
     result.className = commandError ? 'control-result command-rejection' : 'control-result';
@@ -5174,23 +5150,16 @@ function renderHtml() {
   function resetControls() {
     closeSlash();
     controlEpoch++;
-    controlRequest?.abort();
-    controlRequest = undefined;
-    el('sessionPanel').hidden = true;
-    el('sessionName').value = '';
-    el('sessionModel').value = '';
-    setThinkingOptions(thinkingLevels, 'off');
     showControlResult('');
   }
 
   function renderControls() {
-    const channel = panelTarget();
+    const channel = statusTarget();
     const view = controlsConnected && !(channel?.roomId && reconciling) ? channel?.controlView || null : null;
     const hasSession = channel?.type === 'rpc' || channel?.type === 'attached';
-    if (view !== controlView || panelToken !== channel?.targetToken || (!hasSession && !el('sessionPanel').hidden)) {
+    if (view !== controlView || statusToken !== channel?.targetToken) {
       controlView = view;
-      panelToken = channel?.targetToken;
-      el('queueText').value='';
+      statusToken = channel?.targetToken;
       resetControls();
     }
     const room = currentRoom();
@@ -5203,13 +5172,6 @@ function renderHtml() {
     el('newSessionNotice').hidden = !waitText;
     const readout = hasSession && view && channel.readout;
     renderStatusFields(el('sessionReadout'), readout ? formatReadoutFields(readout).map(text => workerUiText('span', text)) : []);
-    const available = !!view && channel?.controls === true;
-    el('clearQueue').hidden = channel?.type !== 'rpc';
-    for (const button of document.querySelectorAll('[data-control]')) {
-      const action = button.dataset.control;
-      button.disabled = !available || !!controlRequest || (['steer','followUp'].includes(action) && !channel?.busy) || (channel?.waiting && action !== 'status') ||
-        ((action === 'compact' || action === 'model') && channel?.busy);
-    }
     renderSlash();
   }
 
@@ -5294,7 +5256,7 @@ function renderHtml() {
     const channel = room?.members ? memberTarget(room,room.members.find(m=>m.id===room.defaultMemberId)):room;
     const workerNames = controlsConnected && channel?.type === 'rpc' && channel.controlView
       ? channel.slashNames || [] : [];
-    const aliases = (room?.members ? controlsConnected && channel.controlView : controlView) && channel?.controls && !controlRequest
+    const aliases = (room?.members ? controlsConnected && channel.controlView : controlView) && channel?.controls
       ? Object.keys(sessionAliases).filter(name => {
           const { requiresSettings, requiresIdle } = sessionAliases[name];
           return (!requiresSettings || channel.sessionSettings) && (!requiresIdle || !channel.busy);
@@ -5302,7 +5264,12 @@ function renderHtml() {
     const workerCommands = workerNames.map(name => '/' + name).filter(name => name.toLowerCase() !== slapCommand);
     const sessionAvailable = controlsConnected && (room?.members?.some(m => m.sessionCommands) || channel?.sessionCommands);
     const reloadAvailable = controlsConnected && (room?.members?.some(m => m.reloadReady) || channel?.reloadReady);
-    const visibleBoardNames = boardNames.filter(name => name === '/reload' ? reloadAvailable : sessionAvailable || name === '/new' || !workerSessionNames.includes(name));
+    const visibleBoardNames = boardNames.filter(name => {
+      if (name === '/followup') return !!room?.members;
+      if (name === '/clearqueue') return channel?.type === 'rpc';
+      if (name === '/reload') return reloadAvailable;
+      return sessionAvailable || name === '/new' || !workerSessionNames.includes(name);
+    });
     return [...visibleBoardNames, slapCommand, ...aliases, ...workerCommands];
   }
 
@@ -5399,7 +5366,7 @@ function renderHtml() {
   }
 
   function slashKey(event) {
-    if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/theme', ...workerSessionNames].includes(composer.value.trim().toLowerCase())) return;
+    if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/clearqueue', '/theme', ...workerSessionNames].includes(composer.value.trim().toLowerCase())) return;
     renderSlash();
     if (event.key === 'Escape' && (slashMatches.length ||
         (cwdLookup && !cwdLookup.paths && slashCompletion()?.name === cwdLookup.name))) {
@@ -5428,26 +5395,6 @@ function renderHtml() {
     }
   }
 
-  function toggleSession() {
-    const channel = panelTarget();
-    if (channel?.type !== 'rpc' && channel?.type !== 'attached') return;
-    const panel = el('sessionPanel');
-    panel.hidden = !panel.hidden;
-    if (panel.hidden) return;
-    if (!controlView) showControlResult('Session offline. Reconnect before using controls.');
-    else if (!channel?.controls) showControlResult('This terminal needs an updated /troutline extension.');
-    else if (!controlRequest) void runControl('status');
-  }
-
-  function submitControl(event, action) {
-    event.preventDefault();
-    void runControl(action);
-  }
-
-  function compactSession() {
-    if (confirm('Compact this session using its current model?')) void runControl('compact');
-  }
-
   const controlErrors = {
     stale:'Target changed. Refresh and edit the draft before retrying.',
     unknown:'Delivery unknown. Check this Pi session before resending.',
@@ -5473,70 +5420,25 @@ function renderHtml() {
   function showSessionActionResult(action, data) {
     if (action === 'rename') showControlResult('Session renamed.');
     else if (action === 'compact') showControlResult('Compaction complete.');
-    else if (action === 'thinking') {
-      el('thinkingLevel').value = data.level;
-      showControlResult('Effective thinking: ' + data.level + '.');
-    } else if (action === 'model') {
-      setThinkingOptions(thinkingLevels, 'off');
-      showControlResult('Model changed for this session. Refresh status for thinking levels.');
-    }
+    else if (action === 'thinking') showControlResult('Effective thinking: ' + data.level + '.');
+    else if (action === 'model') showControlResult('Model changed for this session.');
   }
 
-  async function runControl(action) {
-    const channel = panelTarget();
-    if (!controlView || !channel?.controls || controlRequest) return;
-    if (channel.waiting && action !== 'status') { showControlResult(controlErrors['needs-reply']); return; }
-    const args = {};
-    if (action === 'steer' || action === 'followUp') args.text=el('queueText').value;
-    else if (action === 'rename') args.name = el('sessionName').value;
-    else if (action === 'thinking') args.level = el('thinkingLevel').value;
-    else if (action === 'model') {
-      const model = el('sessionModel').value.trim();
-      const separator = model.indexOf('/');
-      if (separator < 1) { showControlResult('Enter provider/model-id.'); return; }
-      args.provider = model.slice(0, separator);
-      args.modelId = model.slice(separator + 1);
+  function showSessionStatus(status, memberId) {
+    if (memberId) {
+      statusMemberId = memberId;
+      renderTabs();
     }
-    const epoch = controlEpoch;
-    const request = new AbortController();
-    controlRequest = request;
-    renderControls();
-    showControlResult('');
-    try {
-      const res = await fetch('/api/control', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ channel: currentChannel, view: controlView, ...targetFence(channel), action, ...args }),
-        signal: request.signal,
-      });
-      const data = await res.json();
-      if (epoch !== controlEpoch || data.error === 'pending') return;
-      if (!data.ok) {
-        showControlResult(controlErrors[data.error] || controlFailures[action] || 'Pi did not complete that action. Check the session before retrying.');
-        return;
-      }
-      if (action === 'status') {
-        setThinkingOptions(data.levels || thinkingLevels, data.level);
-        const counts = channel.type === 'rpc'
-          ? \` · \${data.pending} queued · \${data.messages} messages · \${data.toolCalls} tool calls · \${data.tokens} tokens\`
-          : '';
-        showControlResult(\`Thinking: \${data.level}\${counts}\`);
-      } else if (action==='steer' || action==='followUp') {
-        if (el('queueText').value===args.text) el('queueText').value='';
-        showControlResult(channel.nick+': '+data.disposition+'.');
-      } else if (action === 'clearQueue') {
-        showControlResult(\`Cleared \${data.steering} steering and \${data.followUp} follow-up messages.\`);
-      } else {
-        if (action === 'rename' && el('sessionName').value === args.name) el('sessionName').value = '';
-        showSessionActionResult(action, data);
-      }
-    } catch {
-      if (epoch === controlEpoch) showControlResult('Lost contact with the board. Check the session before retrying.');
-    } finally {
-      if (controlRequest === request) {
-        controlRequest = undefined;
-        renderControls();
-      }
+    if (!status.ok) {
+      showControlResult(controlErrors[status.error] ||
+        (status.error === 'pending' ? 'Wait for the current session action to finish.' : 'Could not read session status.'));
+      return;
     }
+    const target = statusTarget();
+    const counts = target?.type === 'rpc'
+      ? ' · ' + status.pending + ' queued · ' + status.messages + ' messages · ' + status.toolCalls + ' tool calls · ' + status.tokens + ' tokens'
+      : '';
+    showControlResult((target?.nick ? target.nick + ': ' : '') + 'Thinking: ' + status.level + counts);
   }
 
   function updateStatus(ch, status, busy, turnStart) {
@@ -5776,7 +5678,7 @@ function renderHtml() {
         if (screenshot) saved.screenshot = undefined;
       }
       screenshotNotice = '';
-      navigation++; panelMemberId=undefined; resetControls();
+      navigation++; statusMemberId=undefined; resetControls();
     }
     logRoomId=roomId; logGeneration = generation;
     displayed = new Map();
@@ -5873,7 +5775,10 @@ function renderHtml() {
     }
     if (room?.members) {
       if (['/invite','/topic','/help','/theme'].includes(cmd) || (cmd==='/kill' && named!=='--nick') || (cmd==='/open' && named!=='--nick')) return {target:room};
-      const nick = ['/open','/kill'].includes(cmd) && named==='--nick' ? words[2]?.toLowerCase() : [...workerSessionNames,'/part','/session','/stop','/abort','/slap'].includes(cmd) ? (named || room.name).toLowerCase() : token.startsWith('/') ? room.name : addressPrompt(text,room.name).nick;
+      const nick = cmd==='/followup' ? addressPrompt(text.trimStart().slice(token.length).trimStart(), room.name).nick
+        : ['/open','/kill'].includes(cmd) && named==='--nick' ? words[2]?.toLowerCase()
+        : [...workerSessionNames,'/part','/session','/clearqueue','/stop','/abort','/slap'].includes(cmd) ? (named || room.name).toLowerCase()
+        : token.startsWith('/') ? room.name : addressPrompt(text,room.name).nick;
       const member=room.members.find(m=>m.nick===nick);
       return member ? {target:memberTarget(room,member)} : {error:'Unknown member: '+(nick || '(missing)')+'.'};
     }
@@ -5925,10 +5830,12 @@ function renderHtml() {
     const shared=!!(target.roomId || draftFor?.roomId);
     const workerSession = workerSessionNames.includes(cmd);
     const privateSession = workerSession && cmd !== '/new';
+    const scopedSessionCommand = ['/session','/clearqueue','/followup'].includes(cmd);
     const lifecycle=['/invite','/part','/kill','/open','/topic'].includes(cmd);
     if (!shared && cmd==='/invite' && (draftFor?.view!==target.controlView || draftFor?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
     if (shared && (!controlsConnected || reconciling || loadingHistory || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
     if (shared && (!draftFor || draftFor.roomId!==target.roomId || draftFor.memberId!==target.memberId || draftFor.targetToken!==target.targetToken || (lifecycle && draftFor.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
+    if (scopedSessionCommand && (draftFor?.view !== target.controlView || draftFor?.generation !== target.generation)) return {ok:false,error:'stale'};
     const roomClose=shared && cmd==='/kill' && text.trim().split(/\\s+/)[1]!=='--nick';
     if (shared && cmd==='/new' && !confirm('Start a fresh conversation for '+target.nick+' in #'+target.name+'?')) return;
     if (roomClose && !confirm('Close #'+target.name+'? Its offline roster and history will be kept.')) return;
@@ -6058,7 +5965,7 @@ function renderHtml() {
         }
       }
     }
-    // The durable roster event can replace the old primary panel before the invite receipt.
+    // The durable roster event can replace the old primary before the invite receipt.
     if (data.inviteCommitted && submittedDraft) {
       submittedDraft.inviteNotice=data.error;
       if (draftFor===submittedDraft) renderRecipient();
@@ -6079,9 +5986,10 @@ function renderHtml() {
       if (now?.memberId!==target.memberId || now?.targetToken!==target.targetToken) return;
     }
     if (request?.restoredAliasDraft) return data;
+    if (scopedSessionCommand && (!stillTarget() || !ownsDraft(text))) return;
     // Other sends still clear on acknowledgement even after their own channels event (e.g. /kill).
     if (!clearedAlias && data.ok && ownsDraft(text)) clearDraft();
-    if (nav !== navigation || (text !== openAllCommand && epoch !== controlEpoch)) return;
+    if (nav !== navigation || (!scopedSessionCommand && text !== openAllCommand && epoch !== controlEpoch)) return;
     if (data.setTheme) {
       applyTheme(data.setTheme);
     }
@@ -6141,18 +6049,23 @@ function renderHtml() {
     if (slash) slashRequest = request;
     slashDismissed = text;
     closeSlash();
-    if (slap || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
+    const clearQueue = token.toLowerCase() === '/clearqueue';
+    if (clearQueue || slap || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
     try {
+      const noticeRevision = controlNoticeRevision;
       const data = await sendRaw(text, request);
       if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
       if (!data.ok) {
-        if (data.error === 'pending') return;
+        if (data.error === 'pending') {
+          if (clearQueue && noticeRevision === controlNoticeRevision) showControlResult('Another session action is still running.', true);
+          return;
+        }
         if (!slash) { showControlResult(controlErrors[data.error] || data.error, token.startsWith('/')); return; }
         showControlResult({
           'slash-unavailable': 'Command unavailable. Type / for suggestions.',
           'slash-length': 'Keep slash commands to 8,192 characters or fewer.',
           'slash-skill': 'Pi could not read the skill file. Check the worker before retrying.',
-          'slash-usage': 'Use ' + commandUsage[token] + ' or open the controls with /session.',
+          'slash-usage': 'Use ' + commandUsage[token] + '.',
           'shell-command': 'Shell commands are not accepted by the board.',
         }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.', true);
       } else {
@@ -6166,8 +6079,9 @@ function renderHtml() {
           const pinned=logPinned();
           appendMsgDom({channel:currentChannel,kind:'system',text:summary});
           if (pinned) log.scrollTop=log.scrollHeight;
-        } else if (data.toggleSession && data.memberId) choosePanel(data.memberId);
-        else if (data.toggleSession) toggleSession();
+        } else if (data.sessionStatus) showSessionStatus(data.sessionStatus, data.memberId);
+        else if (clearQueue) showControlResult('Cleared ' + data.steering + ' steering and ' + data.followUp + ' follow-up messages.');
+        else if (token.toLowerCase() === '/followup') showControlResult(data.disposition === 'queued' ? 'Pi queued the follow-up.' : data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the follow-up.');
         else if (data.generation) showControlResult({ '/resume':'Resumed a saved conversation.', '/fork':'Forked the conversation.', '/clone':'Cloned the active branch.' }[token.toLowerCase()] || 'Started a fresh conversation.');
         else if (data.downloaded) showControlResult('Downloaded the Pi session HTML.');
         else if (data.copied) showControlResult('Copied the last assistant text.');
