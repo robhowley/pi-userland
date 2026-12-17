@@ -193,7 +193,6 @@ export default function (pi: ExtensionAPI) {
         ...process.env,
         PI_TROUTLINE_HOST_CLI: hostCli(),
         PI_TROUTLINE_ADVERTISE_LOCAL: troutlineSettings?.enableLocalHostname === true ? '1' : '0',
-        PI_TROUTLINE_HOT_RELOAD: watch ? '1' : '0',
         PI_TROUTLINE_CWD_SUGGESTIONS:
           settings === undefined
             ? undefined

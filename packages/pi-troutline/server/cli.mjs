@@ -12,11 +12,16 @@ import { requestWatch } from './watch-control.mjs';
 delete process.env.PI_TROUTLINE_CWD_SUGGESTIONS;
 
 const args = process.argv.slice(2);
-const portless = args.length === 1 && args[0] === '--portless';
-const usage = `Usage: troutline [--portless|--help|-h]
+const portless = args.includes('--portless');
+const foreground =
+  args.every((arg) => arg === '--hot-reload' || arg === '--portless') &&
+  new Set(args).size === args.length;
+const usage = `Usage: troutline [--hot-reload] [--portless]
        troutline open [name]
+       troutline --help|-h
 Start the board in the foreground, or create a fresh channel in the current directory.
 Omit the name to use the directory name with a numeric suffix if needed.
+--hot-reload watches server source and replaces the board after edits.
 --portless adds http://troutline.local for this run only, with Caddy set up
 separately (see server/Caddyfile and README). No automatic sudo or port changes.
 Caddy cannot reach a board started without --portless.`;
@@ -156,11 +161,13 @@ async function openProject(name) {
   console.log(`Created #${receipt.channel} at ${baseUrl}. Pi worker start requested.`);
 }
 
-if (portless && process.env.PI_TROUTLINE_LAN_BIND) {
-  console.error('troutline: --portless cannot be used with PI_TROUTLINE_LAN_BIND.');
-  process.exitCode = 2;
-} else if (args.length === 0 || portless) {
-  await import(process.env.PI_TROUTLINE_HOT_RELOAD === '1' ? './board-watch.mjs' : './board.mjs');
+if (foreground) {
+  if (portless && process.env.PI_TROUTLINE_LAN_BIND) {
+    console.error('troutline: --portless cannot be used with PI_TROUTLINE_LAN_BIND.');
+    process.exitCode = 2;
+  } else {
+    await import(args.includes('--hot-reload') ? './board-watch.mjs' : './board.mjs');
+  }
 } else if (args.length === 1 && (args[0] === '--help' || args[0] === '-h')) {
   console.log(usage);
 } else if (args[0] === 'open' && args.length <= 2 && !args[1]?.startsWith('-')) {

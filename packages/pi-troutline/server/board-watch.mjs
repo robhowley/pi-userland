@@ -11,16 +11,13 @@ import { acquireBoardLock } from './board-lock.mjs';
 import { boardStoreId, resolveBoardDir } from './board-location.mjs';
 import { watchRecordFile, watchStopFailure } from './watch-control.mjs';
 
-if (process.env.PI_TROUTLINE_HOT_RELOAD !== '1') {
-  throw new Error('Set PI_TROUTLINE_HOT_RELOAD=1 to start the troutline hot reload launcher.');
-}
 const port = Number(process.env.PI_TROUTLINE_PORT || 8787);
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error('PI_TROUTLINE_PORT must be an integer from 1 to 65535');
 }
 const source = path.dirname(fileURLToPath(import.meta.url));
 const boardArgs = [path.join(source, 'board.mjs'), '--hot-reload-child'];
-if (process.argv[2] === '--portless') boardArgs.push('--portless');
+if (process.argv.slice(2).includes('--portless')) boardArgs.push('--portless');
 const sources = [
   'board.mjs',
   'board-location.mjs',

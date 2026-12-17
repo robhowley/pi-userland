@@ -4196,14 +4196,10 @@ async function watchSourceCopy() {
     replace,
     title: (title: string) =>
       replace('board.mjs', original.replace('<title>troutline', `<title>${title}`)),
-    async start(options: NodeJS.ProcessEnv = {}, portless = false) {
+    async start(options: NodeJS.ProcessEnv = {}, args = ['--hot-reload']) {
       await harness.releasePort();
-      const args = portless
-        ? [path.join(dir, 'cli.mjs'), '--portless']
-        : [path.join(dir, 'board-watch.mjs')];
-      const proc = harness.launch(process.execPath, args, {
+      const proc = harness.launch(process.execPath, [path.join(dir, 'cli.mjs'), ...args], {
         ...options,
-        PI_TROUTLINE_HOT_RELOAD: '1',
         TEST_BOARD_SCRIPT: copiedBoard,
       });
       proc.child.stdout.resume();
@@ -4241,13 +4237,15 @@ test.each([
   { args: ['--portless', '--portless'], code: 2 },
   { args: ['--portless', 'open'], code: 2 },
   { args: ['open', '--portless'], code: 2 },
+  { args: ['--hot-reload', '--hot-reload'], code: 2 },
+  { args: ['--hot-reload', 'open'], code: 2 },
+  { args: ['open', '--hot-reload'], code: 2 },
   { args: ['open', 'project', 'extra'], code: 2 },
   { args: ['open', '--name'], code: 2 },
 ])('troutline $args prints usage without starting the board', async ({ args, code }) => {
   harness = await setup(cliScript);
   const { child, closed, stderr } = harness.launch(process.execPath, [cliScript, ...args], {
     PI_TROUTLINE_PORT: 'invalid',
-    PI_TROUTLINE_HOT_RELOAD: '1',
   });
   let stdout = '';
   child.stdout!.setEncoding('utf8').on('data', (chunk) => {
@@ -4259,26 +4257,21 @@ test.each([
   await expect(fs.stat(watchDir())).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
-test.each([false, true])(
-  'troutline starts in the caller directory (watching: %s)',
-  async (watching) => {
-    harness = await setup(cliScript);
-    const board = await harness.startBoard({
-      PI_TROUTLINE_HOT_RELOAD: watching ? '1' : undefined,
-      PI_TROUTLINE_PI: path.join(harness.root, 'missing-pi'),
-      TEST_BOARD_SCRIPT: watching ? boardScript : cliScript,
-    });
-    try {
-      expect(await state('lobby')).toMatchObject({ cwd: await fs.realpath(harness.cwd) });
-      expect(await watchOwner()).toBe(watching);
-    } finally {
-      board.child.kill('SIGINT');
-      await board.closed;
-    }
-    await expect(watchHealth()).rejects.toThrow();
+test('troutline starts in the caller directory without watching despite the old environment variable', async () => {
+  harness = await setup(cliScript);
+  const board = await harness.startBoard({
+    PI_TROUTLINE_HOT_RELOAD: '1',
+    PI_TROUTLINE_PI: path.join(harness.root, 'missing-pi'),
+  });
+  try {
+    expect(await state('lobby')).toMatchObject({ cwd: await fs.realpath(harness.cwd) });
     expect(await watchOwner()).toBe(false);
-  },
-);
+  } finally {
+    board.child.kill('SIGINT');
+    await board.closed;
+  }
+  await expect(watchHealth()).rejects.toThrow();
+});
 
 function openFrom(cwd: string, env: NodeJS.ProcessEnv = {}, name?: string) {
   const args = [cliScript, 'open'];
@@ -4354,9 +4347,8 @@ async function startPortless(changes: NodeJS.ProcessEnv = {}) {
 
 test('troutline --portless rejects LAN before touching the store or binding', async () => {
   harness = await setup(cliScript);
-  const board = harness.launch(process.execPath, [cliScript, '--portless'], {
+  const board = harness.launch(process.execPath, [cliScript, '--hot-reload', '--portless'], {
     PI_TROUTLINE_LAN_BIND: lan,
-    PI_TROUTLINE_HOT_RELOAD: '1',
   });
   expect(await board.closed).toBe(2);
   expect(board.stderr()).toContain('--portless cannot be used with PI_TROUTLINE_LAN_BIND');
@@ -4489,26 +4481,32 @@ test.each(['file', 'symlink', 'live socket', 'long path'] as const)(
   },
 );
 
-test('portless hot reload replaces the socket listener and removes it on stop', async () => {
-  harness = await setup();
-  const source = await watchSourceCopy();
-  const watch = await source.start({ TEST_BONJOUR: 'missing' }, true);
-  const old = await watchHealth();
-  try {
-    expect((await portlessRequest('/')).status).toBe(200);
-    await source.title('portless replacement');
-    await expectNewWatchBoard(old, 'portless replacement');
-    expect((await portlessRequest('/')).body).toContain('<title>portless replacement</title>');
-    expect((await registrations()).map(({ args }) => args[5])).toEqual(['80', '80']);
-    expect(await (await stopThroughHost(await watchHealth())).json()).toMatchObject({
-      stopped: expect.any(String),
-    });
-    expect(await watch.closed).toBe(0);
-    await expect(fs.lstat(portlessSocket())).rejects.toMatchObject({ code: 'ENOENT' });
-  } finally {
-    await watchOwner(true).catch(() => false);
-  }
-});
+test.each([
+  ['--portless', '--hot-reload'],
+  ['--hot-reload', '--portless'],
+])(
+  'troutline %s %s replaces the socket listener on reload and removes it on stop',
+  async (first, second) => {
+    harness = await setup();
+    const source = await watchSourceCopy();
+    const watch = await source.start({ TEST_BONJOUR: 'missing' }, [first, second]);
+    const old = await watchHealth();
+    try {
+      expect((await portlessRequest('/')).status).toBe(200);
+      await source.title('portless replacement');
+      await expectNewWatchBoard(old, 'portless replacement');
+      expect((await portlessRequest('/')).body).toContain('<title>portless replacement</title>');
+      expect((await registrations()).map(({ args }) => args[5])).toEqual(['80', '80']);
+      expect(await (await stopThroughHost(await watchHealth())).json()).toMatchObject({
+        stopped: expect.any(String),
+      });
+      expect(await watch.closed).toBe(0);
+      await expect(fs.lstat(portlessSocket())).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await watchOwner(true).catch(() => false);
+    }
+  },
+);
 
 test('troutline open binds fresh cold and warm channels to literal caller directories', async () => {
   harness = await setup();
@@ -4519,7 +4517,7 @@ test('troutline open binds fresh cold and warm channels to literal caller direct
   await fs.mkdir(warm);
   await harness.releasePort();
 
-  const first = openFrom(cold, { ...launch, PI_TROUTLINE_HOT_RELOAD: '1' });
+  const first = openFrom(cold, launch);
   expect(await first.closed, first.stderr()).toBe(0);
   expect(first.stdout()).toContain(`Created #road-trip at ${harness.url}`);
   await waitForOnline('road-trip');
@@ -4861,10 +4859,7 @@ test.each([
   harness = await setup();
   await harness.releasePort();
   const getSettings = vi.fn(() => settings);
-  const terminal = extension(getSettings, {
-    PI_TROUTLINE_HOT_RELOAD: '1',
-    PI_TROUTLINE_SCRIPT: override,
-  });
+  const terminal = extension(getSettings, { PI_TROUTLINE_SCRIPT: override });
   try {
     await terminal.command('desk');
     expect(terminal.ui.notify).toHaveBeenLastCalledWith(
@@ -14913,10 +14908,13 @@ test.each([false, true])(
       path.join(harness.env.PI_CODING_AGENT_DIR, 'settings.json'),
       '{"pi-troutline":{"cwdSuggestions":["/active-agent"]}}',
     );
-    const cli = harness.launch(process.execPath, [cliScript], {
-      PI_TROUTLINE_HOT_RELOAD: watched ? '1' : '0',
-      PI_TROUTLINE_CWD_SUGGESTIONS: '["/inherited"]',
-    });
+    const cli = harness.launch(
+      process.execPath,
+      watched ? [cliScript, '--hot-reload'] : [cliScript],
+      {
+        PI_TROUTLINE_CWD_SUGGESTIONS: '["/inherited"]',
+      },
+    );
     cli.child.stdout.resume();
     try {
       await waitFor(async () => {
@@ -14926,6 +14924,8 @@ test.each([false, true])(
           () => false,
         );
       }, 'foreground CLI board health');
+      expect(await watchOwner()).toBe(watched);
+      expect(await state('lobby')).toMatchObject({ cwd: await fs.realpath(harness.cwd) });
       expect(await harness.request('/api/open-cwds?name=next')).toEqual(['/active-agent']);
     } finally {
       cli.child.kill('SIGTERM');

@@ -130,7 +130,7 @@ Set the exact boolean in Pi's `settings.json` or a trusted project's `.pi/settin
 Run `/reload`, `/troutline stop`, then `/troutline`. The setting only applies when starting a new board, and only to the bundled server, not `PI_TROUTLINE_SCRIPT`. Missing, `false`, and non-boolean values leave hot reload off. For a standalone development board, pass the flag to the [shell command](#run-the-board-from-a-shell):
 
 ```sh
-PI_TROUTLINE_HOT_RELOAD=1 troutline
+troutline --hot-reload
 ```
 
 The launcher watches the bundled board and its local server modules, including the inline browser UI. It groups nearby saves, checks that the new code loads, then waits for Pi sessions to be idle before replacing the board. Changes to the extension or the launcher itself need a manual restart. The favicon is read from disk and does not trigger a restart.
@@ -237,7 +237,7 @@ pi install "$(npm root -g)/@robhowley/pi-troutline"
 
 Open the printed URL on the host. Press Ctrl+C to stop a foreground board. The background board stays up after the command exits. If the Pi extension is installed, `/troutline stop` works for either board using the same store and port. Run `troutline --help` to see usage without starting a server. The board can start without Pi installed, but its workers require a Pi executable.
 
-Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` (add `open` for a fresh channel). Shell launches use environment variables except for the optional [directory suggestions](#start-a-worker-in-another-directory). A reused board keeps the settings and environment from its own launch. `PI_TROUTLINE_HOT_RELOAD=1` only starts a watcher for a foreground launch (`troutline` or `troutline --portless`). `troutline open` can reuse a watched board but won't start a watcher or take over while the selected watcher is offline. If an older board does not support the requested form of `troutline open`, update the package, stop that board, then retry. The command never stops it for you or falls back to opening an unnamed channel.
+Without installing the command, run `node /path/to/pi-troutline/server/cli.mjs` (add `open` for a fresh channel). A reused board keeps the settings and environment from its own launch. Use `troutline --hot-reload` for a watched foreground launch, optionally with `--portless`. The old `PI_TROUTLINE_HOT_RELOAD` environment variable no longer enables watching. `troutline open` can reuse a watched board but won't start a watcher or take over while the selected watcher is offline. If an older board does not support the requested form of `troutline open`, update the package, stop that board, then retry. The command never stops it for you or falls back to opening an unnamed channel.
 
 | Setting                 | Default or purpose                                                          |
 | ----------------------- | --------------------------------------------------------------------------- |
