@@ -5551,9 +5551,6 @@ function renderHtml() {
     if (composer.value===openAllCommand) line.textContent=(draftFor?.sending?'Opening offline members in #':'Offline members in #')+room.name;
     const notice=draftFor?.retryNotice || draftFor?.inviteNotice;
     if (notice) line.textContent+=' · '+notice;
-    if (/^[A-Za-z0-9_][A-Za-z0-9_-]*:(?:\\s|$)/.test(text)) {
-      const escape=workerUiText('button','Treat as text');escape.type='button';escape.onclick=()=>{composer.value='\\\\'+text;composer.focus();updateDraft();};line.append(' ',escape);
-    }
   }
   function workerUiText(tag, text) {
     const node = document.createElement(tag);

@@ -10583,6 +10583,7 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   expect(input.value).toBe('review: ');
   expect(posts).toEqual([]);
   expect(node('recipient').textContent).toContain('To review');
+  expect(node('recipient').children).toHaveLength(0);
   expect(node('roster').textContent).toContain('@_ops [default, idle]');
   type('/scan');
   await press('Enter');
