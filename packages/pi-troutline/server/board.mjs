@@ -48,6 +48,7 @@ import {
   refreshWorkerReadout,
   runWorkerControl,
   runWorkerReload,
+  runWorkerSettingsPicker,
   runWorkerSlash,
   stageWorkerReloader,
   rpc,
@@ -156,14 +157,16 @@ const SESSION_ALIASES = {
   '/model': {
     action: 'model',
     args: '<provider/model-id>',
-    description: 'Set the current session model. Requires idle with no queued work.',
+    description:
+      'Set the current session model. Bare /model opens a picker for a browser worker. Requires idle with no queued work.',
     requiresSettings: true,
     requiresIdle: true,
   },
   '/thinking': {
     action: 'thinking',
     args: '<level>',
-    description: 'Set the current session thinking level.',
+    description:
+      'Set the current session thinking level. Bare /thinking opens a picker for a browser worker.',
     requiresSettings: true,
   },
   '/compact': {
@@ -177,6 +180,10 @@ const SESSION_ALIASES = {
     description: 'Rename the current session without changing its channel.',
   },
 };
+function settingsPickerAction(text) {
+  const command = text.trim();
+  if (command === '/model' || command === '/thinking') return command.slice(1);
+}
 const COMMANDS = {
   ...BOARD_COMMANDS,
   '/slap': {
@@ -2909,6 +2916,45 @@ async function sharedSend(channel, token, text, body, author, res) {
   return { ok: true };
 }
 
+async function settingsPicker(channel, action, body, res) {
+  if (channel?.type !== 'rpc') return rejected('settings-worker');
+  const ch = channel.name;
+  const shared = !!channel.shared;
+  // The primary keeps the room's name and worker key. /session only selects status.
+  const target = shared ? fencedSlot(channel, body, ch) : channel;
+  if (!target || (!shared && body.roomId !== undefined)) return stale();
+  const worker = rpcWorkers.get(ch);
+  if (!worker?.ready) return rejected('offline');
+  const current = () => {
+    const room = meta.channels[ch];
+    return (
+      listening &&
+      !res.destroyed &&
+      rpcWorkers.get(ch) === worker &&
+      worker.ready &&
+      !worker.lifetime.signal.aborted &&
+      worker.proc.exitCode === null &&
+      worker.proc.signalCode === null &&
+      body.view === worker.view &&
+      body.generation === (generations.get(ch) ?? null) &&
+      (shared ? fencedSlot(room, body, ch) === target : room?.type === 'rpc' && !room.shared)
+    );
+  };
+  if (!current()) return stale();
+  if (worker.registryPending) return rejected('pending');
+  return (
+    await dispatchSessionControl(
+      target,
+      body.view,
+      {
+        action,
+        picker: { choice: body.choice, generation: body.generation },
+      },
+      current,
+    )
+  ).result;
+}
+
 async function handleBrowserControl(req, res) {
   const body = await readJsonBody(req, 64 * 1024);
   if (!listening || res.destroyed) return;
@@ -2974,6 +3020,22 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
   try {
     if (isWorkerSessionAction(control.action))
       return { result: await workerSessionCommand(ch, worker, control, controller.signal) };
+    if (control.picker) {
+      const result = await runWorkerSettingsPicker(
+        worker,
+        control,
+        controller.signal,
+        stillCurrent,
+      );
+      if (
+        result.error === 'unknown' &&
+        worker.unconfirmedMutation &&
+        rpcWorkers.get(ch) === worker &&
+        slots.has(ch)
+      )
+        worker.stopWorker('control outcome unknown');
+      return { result };
+    }
     const result = worker
       ? await runWorkerControl(worker, control, controller.signal)
       : await waitForReply(owner, control.action, controller.signal, (id) => {
@@ -4238,6 +4300,11 @@ function renderHtml() {
     #sessionDialog { color: var(--text); width: min(38rem, 90vw); }
     #sessionDialog:not([open]) { display: none; }
     #sessionDialog select { width: 100%; color: var(--text); background: var(--bg); font: inherit; }
+    .settings-choices { max-height: min(18rem, 35dvh); overflow: auto; border: 1px solid var(--border); }
+    .settings-choices:empty { display: none; }
+    .settings-choice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; min-height: 32px; box-sizing: border-box; font: 13px var(--font-mono); cursor: pointer; }
+    .settings-choice[aria-selected="true"] { outline: 1px solid var(--status); outline-offset: -1px; }
+    .settings-current { color: var(--status); white-space: nowrap; }
     #sessionDialog::backdrop { background: rgb(0 0 0 / .5); }
     .worker-ui :focus-visible, .worker-ui input[type="text"]:focus-visible {
       outline: 2px solid var(--status);
@@ -4247,7 +4314,7 @@ function renderHtml() {
     .worker-ui-actions button { max-width: 100%; }
     .worker-ui-feedback { font-size: 12px; }
     .worker-ui-notice, .needs-reply { color: var(--status); font-weight: bold; }
-    @media (pointer: coarse) { .worker-ui .pill { min-height: 44px; } }
+    @media (pointer: coarse) { .worker-ui .pill, .settings-choice { min-height: 44px; } }
     [hidden] { display: none !important; }
     @media (max-width: 580px) {
       .session-group input[type="text"] { flex: 1 1 8em; }
@@ -4456,6 +4523,8 @@ function renderHtml() {
   const workerSessionNames = ${JSON.stringify(workerSessionNames)};
   const openAllCommand = ${JSON.stringify(OPEN_ALL_COMMAND)};
   let sessionDialogGuard;
+  const settingsPickerAction = ${settingsPickerAction.toString()};
+  const settingOutcomeUnknown = 'Pi did not confirm the change. Check the session before retrying.';
   const slapCommand = '/slap';
   const multilineCommandNotice = 'Commands starting with / or ! must be on one line. Remove the line breaks, or start a prompt with plain text.';
   const commandUsage = ${JSON.stringify(COMMAND_USAGE)};
@@ -4785,8 +4854,13 @@ function renderHtml() {
     }
   }
 
+  function closeStaleSessionDialog() {
+    const dialog = el('sessionDialog');
+    if (dialog.open && sessionDialogGuard && !sessionDialogGuard()) dialog.close();
+  }
+
   function renderTabs() {
-    if (sessionDialogGuard && !sessionDialogGuard()) el('sessionDialog').close();
+    closeStaleSessionDialog();
     const cur = currentRoom();
     renderWorkerStartup(cur);
     renderScreenshot();
@@ -4981,8 +5055,72 @@ function renderHtml() {
     slot.appendChild(form);
   }
 
-  function showSessionDialog(title, { choices, copyText }, current) {
+  function renderSettingsChoices(form, dialog, choices) {
+    const search = document.createElement('input');
+    search.type = 'text';
+    search.autocomplete = 'off';
+    search.setAttribute('aria-label', 'Search choices');
+    search.setAttribute('role', 'combobox');
+    search.setAttribute('aria-expanded', 'true');
+    search.setAttribute('aria-controls', 'settingsChoices');
+    search.placeholder = 'Search choices';
+    const list = document.createElement('div');
+    list.id = 'settingsChoices';
+    list.className = 'settings-choices';
+    list.setAttribute('role', 'listbox');
+    list.setAttribute('aria-label', 'Available choices');
+    const empty = workerUiText('p', 'No search results.');
+    empty.setAttribute('role', 'status');
+    let matches, index;
+    function highlight(next) {
+      index = next;
+      Array.from(list.children).forEach((option, i) => option.setAttribute('aria-selected', String(i === index)));
+      const active = list.children[index];
+      if (active) {
+        search.setAttribute('aria-activedescendant', active.id);
+        active.scrollIntoView({ block: 'nearest' });
+      } else search.removeAttribute('aria-activedescendant');
+    }
+    function filter() {
+      const query = search.value.trim().toLowerCase();
+      matches = choices.filter(({ label }) => label.toLowerCase().includes(query));
+      list.replaceChildren();
+      for (const [i, choice] of matches.entries()) {
+        const option = document.createElement('div');
+        option.id = 'settings-choice-' + i;
+        option.className = 'settings-choice';
+        option.setAttribute('role', 'option');
+        option.appendChild(workerUiText('span', choice.label));
+        if (choice.current) {
+          const marker = workerUiText('span', 'Current');
+          marker.className = 'settings-current';
+          option.appendChild(marker);
+        }
+        option.onclick = () => { if (list.children[i] === option) dialog.close(choice.value); };
+        list.appendChild(option);
+      }
+      empty.hidden = matches.length > 0;
+      highlight(Math.max(0, matches.findIndex(choice => choice.current)));
+    }
+    search.addEventListener('input', filter);
+    search.addEventListener('keydown', event => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        event.preventDefault();
+        if (matches.length) highlight((index + (event.key === 'ArrowUp' ? -1 : 1) + matches.length) % matches.length);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        if (!event.repeat && matches[index]) dialog.close(matches[index].value);
+      }
+    });
+    form.append(search, list, empty);
+    filter();
+    return search;
+  }
+
+  function showSessionDialog(title, { choices, copyText }, current, settings = false) {
     const dialog = el('sessionDialog');
+    if (sessionDialogGuard) return;
     dialog.replaceChildren();
     const heading = workerUiText('h2', title);
     heading.id = 'sessionDialogTitle';
@@ -4990,9 +5128,11 @@ function renderHtml() {
     form.method = 'dialog';
     const actions = document.createElement('div');
     actions.className = 'worker-ui-actions';
-    let select;
-    if (choices) {
-      select = document.createElement('select');
+    let field;
+    if (settings) {
+      field = renderSettingsChoices(form, dialog, choices);
+    } else if (choices) {
+      const select = field = document.createElement('select');
       select.setAttribute('aria-labelledby', heading.id);
       choices.forEach(({ value, label }, i) => {
         const option = workerUiText('option', (i + 1) + '. ' + label);
@@ -5022,6 +5162,10 @@ function renderHtml() {
     const close = workerUiText('button', choices ? 'Cancel' : 'Close');
     close.className = 'pill';
     close.value = '';
+    if (settings) {
+      close.type = 'button';
+      close.onclick = () => dialog.close();
+    }
     actions.appendChild(close);
     form.appendChild(actions);
     dialog.append(heading, form);
@@ -5035,7 +5179,9 @@ function renderHtml() {
         resolve(value);
       }, { once: true });
       dialog.showModal();
-      if (select) select.focus();
+      field?.focus();
+      if (settings && field.getAttribute('aria-activedescendant'))
+        el(field.getAttribute('aria-activedescendant'))?.scrollIntoView({ block: 'nearest' });
     });
   }
 
@@ -5160,6 +5306,7 @@ function renderHtml() {
   function resetControls() {
     closeSlash();
     controlEpoch++;
+    closeStaleSessionDialog();
     showControlResult('');
   }
 
@@ -5311,6 +5458,8 @@ function renderHtml() {
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
       option.textContent = kind === 'command' ? commandUsage[name] ?? name : name;
+      if (kind === 'command' && settingsPickerAction(name) && currentRoom()?.type === 'rpc')
+        option.textContent += ' · bare opens picker';
       option.onclick = () => { if (list.children[i] === option) insertSlash(name); };
       return option;
     }));
@@ -5320,6 +5469,7 @@ function renderHtml() {
 
   function updateDraft() {
     draftRevision++;
+    closeStaleSessionDialog();
     const text = composer.value;
     const { target } = sendTarget(text);
     draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision };
@@ -5396,7 +5546,7 @@ function renderHtml() {
       if (event.key === 'Enter') {
         if (slashKind === 'cwd') return; // A typed path never requires selecting a suggestion.
         const text = composer.value.trim();
-        const exact = text === '/compact' ? '/compact'
+        const exact = text === '/compact' || settingsPickerAction(text) ? text
           : text.split(/\\s/, 1)[0].toLowerCase() === slapCommand ? slapCommand : null;
         if (exact && (!slashNavigated || selected === exact)) return;
       }
@@ -5421,6 +5571,10 @@ function renderHtml() {
     unsupported: 'This Pi version or mode does not support this session control safely.',
     unverified: 'The terminal could not verify its board connection. Check /troutline before retrying.',
     timeout: 'No confirmation from Pi. Check the session before retrying.',
+    'settings-worker': 'Open the picker in a browser worker. For a terminal, enter the value or use its Pi picker.',
+    'settings-read': 'Could not read choices from Pi. No change was sent.',
+    'settings-empty': 'Pi has no available choices for this setting.',
+    'settings-unconfirmed': 'A previous action is unconfirmed. Close and reopen this worker before changing settings.',
   };
   const controlFailures = {
     compact: 'Compaction failed or was declined. It can require more conversation history.',
@@ -5838,6 +5992,7 @@ function renderHtml() {
     if (error) return { ok: false, error };
     const connection=connectionEpoch;
     const shared=!!(target.roomId || draftFor?.roomId);
+    const picker = settingsPickerAction(text);
     const workerSession = workerSessionNames.includes(cmd);
     const privateSession = workerSession && cmd !== '/new';
     const scopedSessionCommand = ['/session','/clearqueue','/followup'].includes(cmd);
@@ -5845,7 +6000,9 @@ function renderHtml() {
     if (!shared && cmd==='/invite' && (draftFor?.view!==target.controlView || draftFor?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
     if (shared && (!controlsConnected || reconciling || loadingHistory || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
     if (shared && (!draftFor || draftFor.roomId!==target.roomId || draftFor.memberId!==target.memberId || draftFor.targetToken!==target.targetToken || (lifecycle && draftFor.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
-    if (scopedSessionCommand && (draftFor?.view !== target.controlView || draftFor?.generation !== target.generation)) return {ok:false,error:'stale'};
+    if (picker && target.type !== 'rpc') return {ok:false,error:'settings-worker'};
+    if (picker && (!controlsConnected || !target.controlView)) return {ok:false,error:'offline'};
+    if ((scopedSessionCommand || picker) && (draftFor?.view !== target.controlView || draftFor?.generation !== target.generation || (picker && draftFor?.name !== target.name))) return {ok:false,error:'stale'};
     const roomClose=shared && cmd==='/kill' && text.trim().split(/\\s+/)[1]!=='--nick';
     if (shared && cmd==='/new' && !confirm('Start a fresh conversation for '+target.nick+' in #'+target.name+'?')) return;
     if (roomClose && !confirm('Close #'+target.name+'? Its offline roster and history will be kept.')) return;
@@ -5855,8 +6012,8 @@ function renderHtml() {
     const stillTarget = () => {
       const now = sendTarget(text).target;
       return connection === connectionEpoch && nav === navigation && controlsConnected && !reconciling &&
-        now?.name === target.name && now.controlView === target.controlView && now.generation === target.generation &&
-        now.memberId === target.memberId && now.targetToken === target.targetToken;
+        (!picker || epoch === controlEpoch) && now?.name === target.name && now.controlView === target.controlView && now.generation === target.generation &&
+        now.roomId === target.roomId && now.memberId === target.memberId && now.targetToken === target.targetToken;
     };
     const staleDraft = draftFor && (draftFor.name === target.name
       ? (draftFor.generation ?? null) !== (target.generation ?? null)
@@ -5873,7 +6030,7 @@ function renderHtml() {
       document.activeElement === composer && composerFocusIfUnchanged();
     const needsLiveView = workerSession || (token.startsWith('/') && !boardNames.includes(cmd));
     const targetView = target.controlView ?? null;
-    const view = shared ? targetView : slap ? draftFor.view ?? null : needsLiveView ? controlView : targetView;
+    const view = shared || picker ? targetView : slap ? draftFor.view ?? null : needsLiveView ? controlView : targetView;
     const generation = slap ? draftFor.generation ?? null : target.generation;
     const ownsDraft = value => request && request === pendingDraft && request.revision === draftRevision && !composing && composer.value === value;
     const clearDraft = () => {
@@ -5901,21 +6058,21 @@ function renderHtml() {
       await postSharedPrompt(prompt, body);
       return;
     }
-    const clearedAlias = !shared && request?.alias && ownsDraft(text);
+    const clearedAlias = !shared && !picker && request?.alias && ownsDraft(text);
     const submittedDraft = draftFor;
+    if (shared && submittedDraft.sending) return;
+    if ((shared || picker) && submittedDraft.retryNotice && !confirm(submittedDraft.retryNotice+' Send this draft again?')) return;
     if (shared) {
-      if (submittedDraft.sending) return;
-      if (submittedDraft.retryNotice && !confirm(submittedDraft.retryNotice+' Send this draft again?')) return;
       submittedDraft.sending=true;
       renderRecipient();
     }
     if (clearedAlias) clearDraft();
     if (request?.alias?.action === 'compact') showControlResult('');
-    let data;
+    let data, submittedChoice = false;
     try {
       const post = choice => fetch('/api/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...((shared || privateSession || cmd==='/invite') ? {'X-Troutline-Room-Request':'1'}:{}) },
+        headers: { 'Content-Type': 'application/json', ...((shared || privateSession || picker || cmd==='/invite') ? {'X-Troutline-Room-Request':'1'}:{}) },
         body: JSON.stringify({ channel: currentChannel, view, generation:cmd==='/invite' ? generation ?? null : generation, ...targetFence(target), ...(shared && lifecycle ? {revision:target.revision}:{}), ...(roomClose?{confirm:true}:{}), text, author: localNick, choice })
       });
       const res = await post();
@@ -5936,10 +6093,14 @@ function renderHtml() {
         const current = () => stillTarget() && ownsDraft(text);
         if (!current()) return;
         const label = target.nick || '#' + target.name;
-        const title = cmd === '/resume' ? 'Resume a conversation for ' + label : 'Fork ' + label + ' before this message';
-        const choice = await showSessionDialog(title, data, current);
+        const title = picker ? 'Choose ' + (picker === 'model' ? 'a model' : 'a thinking level') + ' for ' + label + (shared ? ' (primary in #' + target.name + ')' : '')
+          : cmd === '/resume' ? 'Resume a conversation for ' + label : 'Fork ' + label + ' before this message';
+        const choice = await showSessionDialog(title, data, current, !!picker);
         if (!choice || !current()) return;
-        data = await (await post(choice)).json();
+        submittedChoice = true;
+        const reply = await post(choice);
+        if (picker && reply.status >= 500) throw new Error('Could not confirm selection');
+        data = await reply.json();
       }
       if (typeof data.copyText === 'string') {
         if (!stillTarget() || !ownsDraft(text)) return;
@@ -5954,14 +6115,15 @@ function renderHtml() {
           data = { ok: true };
         }
       }
-      if ((shared || clearedAlias) && typeof data?.ok !== 'boolean') throw new Error('Invalid command acknowledgement');
+      if ((shared || clearedAlias || picker) && typeof data?.ok !== 'boolean') throw new Error('Invalid command acknowledgement');
     } catch (err) {
-      if (!shared) throw err;
-      data={ok:false,error:'unknown'};
+      if (picker) data = { ok:false, error:submittedChoice ? 'unknown' : 'settings-read' };
+      else if (shared) data = {ok:false,error:'unknown'};
+      else throw err;
     } finally {
       // The event stream can disconnect without changing the POST target.
       // A lost reply can still have run the command. Restore the text, but never resend it.
-      if (shared && submittedDraft.sending && (data?.choices || data?.ok === undefined || (privateSession && !stillTarget() && !data?.generation))) {
+      if (shared && submittedDraft.sending && (picker || data?.choices || data?.ok === undefined || (privateSession && !stillTarget() && !data?.generation))) {
         submittedDraft.sending = false;
         if (draftFor === submittedDraft) renderRecipient();
       }
@@ -5974,6 +6136,19 @@ function renderHtml() {
           updateComposer();
         }
       }
+    }
+    if (picker) {
+      if (submittedChoice && data.error === 'unknown') {
+        submittedDraft.retryNotice = settingOutcomeUnknown;
+        if (draftFor === submittedDraft && nav === navigation) {
+          renderRecipient();
+          showControlResult(settingOutcomeUnknown, true);
+        }
+        return;
+      }
+      if (!stillTarget() || !ownsDraft(text)) return;
+      if (data.ok) clearDraft();
+      return data;
     }
     // The durable roster event can replace the old primary before the invite receipt.
     if (data.inviteCommitted && submittedDraft) {
@@ -6050,6 +6225,7 @@ function renderHtml() {
       return;
     }
     const alias = Object.hasOwn(sessionAliases, token) ? sessionAliases[token] : null;
+    const picker = settingsPickerAction(text);
     const slash = !slap && (token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase())));
     const epoch = controlEpoch;
     const revision = draftRevision;
@@ -6060,14 +6236,14 @@ function renderHtml() {
     slashDismissed = text;
     closeSlash();
     const clearQueue = token.toLowerCase() === '/clearqueue';
-    if (clearQueue || slap || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
+    if (clearQueue || picker || slap || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
     try {
       const noticeRevision = controlNoticeRevision;
       const data = await sendRaw(text, request);
       if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
       if (!data.ok) {
         if (data.error === 'pending') {
-          if (clearQueue && noticeRevision === controlNoticeRevision) showControlResult('Another session action is still running.', true);
+          if ((clearQueue || picker) && noticeRevision === controlNoticeRevision) showControlResult('Another session action is still running.', true);
           return;
         }
         if (!slash) { showControlResult(controlErrors[data.error] || data.error, token.startsWith('/')); return; }
@@ -6565,6 +6741,13 @@ async function routeRequest(req, res, url, base, local) {
     const destination =
       cmd === '/open' && !memberFlag && parts[1] && meta.channels[sanitizeChannel(parts[1])];
     if (cmd === '/scan') return controlResponse(res, rejected('browser-only'));
+    const picker = settingsPickerAction(text);
+    if (picker) {
+      const invalid = sharedTransport(req);
+      if (invalid) return controlResponse(res, rejected('invalid'), invalid);
+      if (res.destroyed) return;
+      return sendCommandResponse(res, await settingsPicker(channel, picker, body, res));
+    }
     if (cmd !== '/new' && Object.hasOwn(WORKER_SESSION_COMMANDS, cmd)) {
       const invalid = sharedTransport(req);
       if (invalid) return controlResponse(res, rejected('invalid'), invalid);

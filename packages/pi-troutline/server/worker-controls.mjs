@@ -25,6 +25,7 @@ import {
   isCount,
   isRecord,
   isThinkingLevel,
+  parseControl,
   sessionReadout,
   supportsSessionSettings,
   THINKING_LEVELS,
@@ -32,7 +33,7 @@ import {
 
 /** @typedef {import('./control-protocol.mjs').Control} Control */
 /** @typedef {import('./control-protocol.mjs').ControlResult} ControlResult */
-/** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'new_session'|'switch_session'|'fork'|'clone'|'get_entries'|'get_last_assistant_text'|'export_html'|'abort'|'prompt'|'get_commands'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
+/** @typedef {Extract<import('@earendil-works/pi-coding-agent').RpcCommand, {type: 'new_session'|'switch_session'|'fork'|'clone'|'get_entries'|'get_last_assistant_text'|'export_html'|'abort'|'prompt'|'get_commands'|'clear_queue'|'get_state'|'set_session_name'|'set_thinking_level'|'get_available_thinking_levels'|'get_available_models'|'set_model'|'compact'|'get_session_stats'}>} WorkerCommand */
 
 const switches = new Set(['new_session', 'switch_session', 'fork', 'clone']);
 const interactiveCommands = new Set([
@@ -344,6 +345,170 @@ export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChi
   });
 }
 
+function idleControlConflict(worker, snapshot) {
+  if (worker.ui.waiting) return failed('needs-reply');
+  if (snapshot.busy || snapshot.compacting || snapshot.pending || worker.prompting)
+    return failed('busy');
+}
+
+async function setWorkerModel(worker, { provider, modelId }, signal) {
+  // Don't let a stats reply for the previous model publish during the switch.
+  worker.readoutRequest++;
+  if (worker.readout?.contextUsage) {
+    const prior = worker.readout;
+    worker.updateReadout(sessionReadout(prior.provider, prior.modelId, prior.level));
+  }
+  const reply = await rpc(worker, { type: 'set_model', provider, modelId }, signal);
+  // set_model returns a model, not the effective thinking level after switching.
+  void refreshWorkerReadout(worker);
+  if (!reply.ok) return reply;
+  if (reply.data?.provider !== provider || reply.data.id !== modelId)
+    return unconfirmedReply(worker);
+  // Returning to the same model must not revive offers from before the switch.
+  worker.sessionChoices?.delete('model');
+  worker.sessionChoices?.delete('thinking');
+  return { ok: true };
+}
+
+async function setWorkerThinking(worker, level, signal, verifySession) {
+  const reply = await rpc(worker, { type: 'set_thinking_level', level }, signal);
+  if (!reply.ok) return reply;
+  const state = await readWorkerState(worker, signal);
+  const snapshot = state.ok && workerState(state.data);
+  if (verifySession && (!snapshot || !matchesWorkerSession(worker, state.data)))
+    return failed('unknown');
+  return snapshot ? { ok: true, level: snapshot.level } : state.ok ? failed('failed') : state;
+}
+
+export async function runWorkerSettingsPicker(worker, { action, picker }, signal, stillCurrent) {
+  const { choice, generation } = picker;
+  const model = action === 'model';
+  if (!worker.sessionSettings) return failed('unsupported');
+  if (!stillCurrent()) return failed('stale');
+  if (worker.unconfirmedMutation) return failed('settings-unconfirmed');
+  if (worker.ui.waiting) return failed('needs-reply');
+
+  worker.sessionChoices ??= new Map();
+  const offer = worker.sessionChoices.get(action);
+  const offeredChoice = offer?.choices.get(choice);
+  const validOffer = () =>
+    offeredChoice &&
+    offer.view === worker.view &&
+    offer.generation === generation &&
+    offer.sessionId === worker.sessionId &&
+    offer.sessionFile === worker.sessionFile &&
+    performance.now() < offer.expires;
+  if (choice !== undefined && !validOffer()) return failed('stale');
+  if (choice === undefined) worker.sessionChoices.delete(action);
+
+  const before = await rpc(worker, { type: 'get_state' }, signal);
+  if (!stillCurrent()) return failed('stale');
+  const snapshot = before.ok && workerState(before.data);
+  const readout = snapshot && workerReadout(before.data);
+  if (!readout) return failed('settings-read');
+  if (!worker.sessionId || !worker.sessionFile || !matchesWorkerSession(worker, before.data))
+    return failed(offeredChoice ? 'stale' : 'settings-read');
+  const modelKey = ({ provider, modelId }) => `${provider}/${modelId}`;
+  const currentModel = modelKey(readout);
+  if (offeredChoice && offer.model !== currentModel) return failed('stale');
+  const conflict = () => {
+    if (worker.unconfirmedMutation) return failed('settings-unconfirmed');
+    if (worker.ui.waiting) return failed('needs-reply');
+    if (model) {
+      if (
+        worker.activity !== 'idle' ||
+        worker.compacting ||
+        worker.reservation ||
+        worker.unsettled.size ||
+        worker.deferred?.inFlight ||
+        worker.deferred?.messages.length
+      )
+        return failed('busy');
+      return idleControlConflict(worker, snapshot);
+    }
+  };
+  const blocked = conflict();
+  if (blocked) return blocked;
+
+  if (offeredChoice) {
+    if (!model) {
+      const allowed = await rpc(worker, { type: 'get_available_thinking_levels' }, signal);
+      if (!stillCurrent()) return failed('stale');
+      const levels = thinkingLevels(allowed.data?.levels);
+      if (!allowed.ok || !levels) return failed('settings-read');
+      if (!levels.includes(offeredChoice.control.level)) return failed('stale');
+      const latest = await rpc(worker, { type: 'get_state' }, signal);
+      if (!stillCurrent()) return failed('stale');
+      const live = latest.ok && workerState(latest.data) && workerReadout(latest.data);
+      if (!live) return failed('settings-read');
+      if (!matchesWorkerSession(worker, latest.data) || modelKey(live) !== currentModel)
+        return failed('stale');
+    }
+    const blocked = conflict();
+    if (blocked) return blocked;
+    if (!validOffer() || !stillCurrent()) return failed('stale');
+    worker.sessionChoices.delete(action);
+    // Pi checks the exact provider/model ID against its available snapshot on set_model.
+    const control = offeredChoice.control;
+    const result = model
+      ? await setWorkerModel(worker, control, signal)
+      : await setWorkerThinking(worker, control.level, signal, true);
+    return !stillCurrent() || worker.unconfirmedMutation ? failed('unknown') : result;
+  }
+
+  const available = await rpc(
+    worker,
+    {
+      type: model ? 'get_available_models' : 'get_available_thinking_levels',
+    },
+    signal,
+  );
+  if (!stillCurrent()) return failed('stale');
+  const blockedAfterRead = conflict();
+  if (blockedAfterRead) return blockedAfterRead;
+  const entries = model ? available.data?.models : thinkingLevels(available.data?.levels);
+  if (!available.ok || !Array.isArray(entries)) return failed('settings-read');
+  const choices = new Map();
+  const labels = new Set();
+  for (const entry of entries) {
+    const control = parseControl(
+      model ? { action, provider: entry?.provider, modelId: entry?.id } : { action, level: entry },
+    );
+    if (!control) continue;
+    const label = model ? modelKey(control) : control.level;
+    if (labels.has(label)) continue;
+    labels.add(label);
+    choices.set(randomUUID(), {
+      control,
+      label,
+      current: label === (model ? currentModel : readout.level),
+    });
+  }
+  if (!choices.size) return failed('settings-empty');
+  worker.sessionChoices.set(action, {
+    choices,
+    view: worker.view,
+    generation,
+    sessionId: worker.sessionId,
+    sessionFile: worker.sessionFile,
+    model: currentModel,
+    expires: performance.now() + 120_000,
+  });
+  return {
+    ok: true,
+    choices: Array.from(choices, ([value, { label, current }]) => ({ value, label, current })),
+  };
+}
+
+function thinkingLevels(levels) {
+  if (
+    Array.isArray(levels) &&
+    levels.length <= THINKING_LEVELS.length &&
+    levels.every(isThinkingLevel)
+  )
+    return [...new Set(levels)];
+}
+
 /** @param {Control} control @returns {Promise<ControlResult>} */
 export async function runWorkerControl(worker, control, signal) {
   const { action } = control;
@@ -375,43 +540,20 @@ export async function runWorkerControl(worker, control, signal) {
   }
   if ((action === 'model' || action === 'thinking') && !worker.sessionSettings)
     return failed('unsupported');
-  if (action === 'thinking') {
-    const reply = await rpc(worker, { type: 'set_thinking_level', level: control.level }, signal);
-    if (!reply.ok) return reply;
-  }
+  if (action === 'thinking') return setWorkerThinking(worker, control.level, signal);
   const current = await readWorkerState(worker, signal);
   if (!current.ok) return current;
   const snapshot = workerState(current.data);
   if (!snapshot) return failed('failed');
-  if (action === 'thinking') return { ok: true, level: snapshot.level };
   if (action === 'model' || action === 'compact') {
     // Pi's manual compact starts by aborting. Don't dispatch it during a run,
     // maintenance, queued work, or while a normal prompt is awaiting preflight.
-    if (worker.ui.waiting) return failed('needs-reply');
-    if (snapshot.busy || snapshot.compacting || snapshot.pending || worker.prompting)
-      return failed('busy');
-    if (action === 'compact') {
-      const reply = await rpc(worker, { type: 'compact' }, signal);
-      if (!reply.ok) return reply;
-      return isCount(reply.data?.tokensBefore) ? { ok: true } : unconfirmedReply(worker);
-    }
-    // Don't let a stats reply for the previous model publish during the switch.
-    worker.readoutRequest++;
-    if (worker.readout?.contextUsage) {
-      const { provider, modelId, level } = worker.readout;
-      worker.updateReadout(sessionReadout(provider, modelId, level));
-    }
-    const reply = await rpc(
-      worker,
-      { type: 'set_model', provider: control.provider, modelId: control.modelId },
-      signal,
-    );
-    // set_model returns a model, not the effective thinking level after switching.
-    void refreshWorkerReadout(worker);
+    const blocked = idleControlConflict(worker, snapshot);
+    if (blocked) return blocked;
+    if (action === 'model') return setWorkerModel(worker, control, signal);
+    const reply = await rpc(worker, { type: 'compact' }, signal);
     if (!reply.ok) return reply;
-    if (reply.data?.provider !== control.provider || reply.data.id !== control.modelId)
-      return unconfirmedReply(worker);
-    return { ok: true };
+    return isCount(reply.data?.tokensBefore) ? { ok: true } : unconfirmedReply(worker);
   }
   const stats = await rpc(worker, { type: 'get_session_stats' }, signal);
   if (!stats.ok) return stats;
@@ -419,22 +561,15 @@ export async function runWorkerControl(worker, control, signal) {
   if (!isCount(messages) || !isCount(toolCalls) || !isCount(tokens?.total)) return failed('failed');
   const available = await rpc(worker, { type: 'get_available_thinking_levels' }, signal);
   if (!available.ok && available.error !== 'failed') return available;
-  const levels = available.data?.levels;
-  if (
-    available.ok &&
-    (!Array.isArray(levels) ||
-      !levels.length ||
-      levels.length > THINKING_LEVELS.length ||
-      !levels.every(isThinkingLevel))
-  )
-    return failed('failed');
+  const levels = thinkingLevels(available.data?.levels);
+  if (available.ok && !levels?.length) return failed('failed');
   return {
     ok: true,
     ...snapshot,
     messages,
     toolCalls,
     tokens: tokens.total,
-    levels: available.ok ? [...new Set(levels)] : null,
+    levels: available.ok ? levels : null,
   };
 }
 

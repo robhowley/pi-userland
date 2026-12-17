@@ -484,8 +484,20 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         fs.writeFileSync(`${gate}.${marker}-sent`, '');
       });
     } else respond();
+  } else if (request.type === 'get_available_models') {
+    if (commandConfig.holdModels) await holdReply(commandConfig.holdModels);
+    if (commandConfig.rejectModels)
+      send({ ...response, success: false, error: 'private catalog error' });
+    else
+      reply({
+        models: commandConfig.availableModels ?? [
+          model,
+          { ...model, provider: 'other', id: 'vendor/model:tag' },
+        ],
+      });
   } else if (request.type === 'get_available_thinking_levels') {
-    reply({ levels: ['off', 'high'] });
+    if (commandConfig.holdLevels) await holdReply(commandConfig.holdLevels);
+    reply({ levels: commandConfig.availableLevels ?? ['off', 'high'] });
   } else if (request.type === 'set_thinking_level') {
     const previous = level;
     level = request.level === 'off' ? 'off' : 'high';
@@ -513,7 +525,14 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     else void respond();
   } else if (request.type === 'set_model') {
     if (commandConfig.holdControls) await holdReply('model');
-    if (request.modelId === 'refused') {
+    if (
+      request.modelId === 'refused' ||
+      (commandConfig.availableModels &&
+        !commandConfig.availableModels.some(
+          (candidate) =>
+            candidate?.provider === request.provider && candidate.id === request.modelId,
+        ))
+    ) {
       send({ ...response, success: false, error: 'private provider error https://hidden.invalid' });
     } else {
       model = { ...model, id: request.modelId, provider: request.provider };
@@ -521,7 +540,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         level = 'off';
         if (!commandConfig.noThinkingEvent) send({ type: 'thinking_level_changed', level });
       }
-      reply(model);
+      reply(commandConfig.badModelReceipt ? {} : model);
     }
   } else if (request.type !== 'extension_ui_response') {
     throw new Error(`Unexpected fixture command: ${request.type}`);

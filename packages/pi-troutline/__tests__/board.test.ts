@@ -7196,7 +7196,10 @@ test('attached terminals receive board stop and plain prompts, but not worker sl
     const model = { provider: 'known', id: 'model' };
     terminal.find.mockReturnValue(model);
     terminal.setModel.mockResolvedValue(true);
-    expect(await send('desk', '/model', view)).toEqual({ ok: false, error: 'slash-usage' });
+    for (const text of ['/model', '/thinking'])
+      expect(await send('desk', text, view)).toEqual({ ok: false, error: 'settings-worker' });
+    expect(terminal.find).not.toHaveBeenCalled();
+    expect(terminal.setThinkingLevel).not.toHaveBeenCalled();
     expect(await send('desk', '/model known/model', (await state('work'))!.controlView)).toEqual({
       ok: false,
       error: 'disconnected',
@@ -7228,7 +7231,7 @@ test('attached terminals receive board stop and plain prompts, but not worker sl
   }
 });
 
-test('worker setting aliases require explicit valid args and share the control lock and view', async () => {
+test('explicit worker setting aliases validate args and share the control lock and view', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.2.0');
   await worker.configureCommands({
@@ -7248,11 +7251,9 @@ test('worker setting aliases require explicit valid args and share the control l
     expect(await waitForNames('work')).toEqual(['Inspect']);
     const view = (await state('work'))!.controlView;
     for (const text of [
-      '/model',
       '/model unqualified',
       '/model known/',
       '/model known/model extra',
-      '/thinking',
       '/thinking HIGH',
       '/thinking unsupported',
     ]) {
@@ -7260,6 +7261,8 @@ test('worker setting aliases require explicit valid args and share the control l
     }
     for (const text of [
       '/model:1',
+      '/MODEL',
+      '/Thinking',
       '/MODEL known/model',
       '/CoMpAcT',
       '/nAmE Old session',
@@ -7312,9 +7315,14 @@ test('worker compact and name aliases use typed RPC even without settings suppor
   await worker.configureCommands({ unsupportedStats: true });
   await worker.start('work');
   try {
-    const { controlView: view, sessionSettings, readout } = (await state('work'))!;
+    const { controlView: view, generation, sessionSettings, readout } = (await state('work'))!;
     expect(readout).toEqual({ provider: 'hidden-provider', modelId: 'hidden-model', level: 'off' });
     expect(sessionSettings).toBe(false);
+    for (const text of ['/model', '/thinking'])
+      expect((await pickSettings({ channel: 'work', text, view, generation })).data).toEqual({
+        ok: false,
+        error: 'unsupported',
+      });
     for (const text of [
       '/compact instructions',
       '/compact !{ignored}',
@@ -7362,6 +7370,254 @@ test('worker compact and name aliases use typed RPC even without settings suppor
   } finally {
     await send('work', '/kill');
   }
+});
+
+type SettingsReply = {
+  ok: boolean;
+  error?: string;
+  choices?: { value: string; label: string; current: boolean }[];
+};
+
+async function pickSettings(
+  body: { channel: string; text: string; [key: string]: unknown },
+  options: Parameters<typeof harness.fetchBoard>[1] = {},
+) {
+  const reply = await harness.fetchBoard(`${harness.url}/api/send`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: harness.url },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(8000),
+    ...options,
+  });
+  return { status: reply.status, data: (await reply.json()) as SettingsReply };
+}
+
+test('settings offers are read-only, projected, and bound to the worker, conversation, action and current model', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  await worker.configureCommands({ commands: [registered('Inspect')] });
+  await worker.start('work');
+  await worker.start('other');
+  await waitForNames('work');
+  await waitForNames('other');
+  const fence = async (channel: string) => {
+    const { controlView: view, generation } = (await state(channel))!;
+    return { channel, view, generation };
+  };
+  const work = await fence('work');
+  const request = async (text: string, extra = {}) =>
+    (await pickSettings({ ...work, text, ...extra })).data;
+  const availableModels = [
+    {
+      provider: 'other',
+      id: 'vendor/model:tag',
+      name: '<raw>',
+      apiKey: 'private-token',
+      baseUrl: 'https://hidden.invalid',
+    },
+    { provider: 'hidden-provider', id: 'hidden-model' },
+    { provider: 'other', id: 'vendor/model:tag' },
+    { provider: 'unsafe', id: '<img>' },
+  ];
+  await worker.configureCommands({ availableModels });
+  const history = await messages('work');
+  const file = (await worker.workerStarts())[0].session;
+  const sessionBefore = await fs.readFile(file, 'utf8').catch((err) => {
+    if (err.code !== 'ENOENT') throw err;
+  });
+  const from = (await worker.commands()).length;
+  const model = await request('/model');
+  expect(model).toEqual({
+    ok: true,
+    choices: [
+      {
+        value: expect.stringMatching(/^[\da-f-]{36}$/),
+        label: 'other/vendor/model:tag',
+        current: false,
+      },
+      {
+        value: expect.stringMatching(/^[\da-f-]{36}$/),
+        label: 'hidden-provider/hidden-model',
+        current: true,
+      },
+    ],
+  });
+  const thinking = await request('/thinking');
+  expect(thinking).toEqual({
+    ok: true,
+    choices: [
+      { value: expect.stringMatching(/^[\da-f-]{36}$/), label: 'off', current: true },
+      { value: expect.stringMatching(/^[\da-f-]{36}$/), label: 'high', current: false },
+    ],
+  });
+  expect(await messages('work')).toEqual(history);
+  expect(
+    await fs.readFile(file, 'utf8').catch((err) => {
+      if (err.code !== 'ENOENT') throw err;
+    }),
+  ).toBe(sessionBefore);
+  expect((await worker.commands()).slice(from).map(({ type }) => type)).toEqual([
+    'get_state',
+    'get_available_models',
+    'get_state',
+    'get_available_thinking_levels',
+  ]);
+  const modelChoice = model.choices![0]!.value;
+  const high = thinking.choices![1]!.value;
+  const foreign = { ...work, text: '/model', choice: modelChoice };
+  for (const options of [
+    { headers: { 'Content-Type': 'application/json', Origin: 'http://not-the-board.invalid' } },
+    { headers: { 'Content-Type': 'text/plain', Origin: harness.url } },
+  ]) {
+    expect((await pickSettings(foreign, options)).status).toBe(
+      options.headers.Origin === harness.url ? 415 : 403,
+    );
+  }
+  for (const override of [
+    { view: undefined },
+    { view: 'stale' },
+    { generation: undefined },
+    { generation: 'stale' },
+    await fence('other'),
+  ])
+    expect(await request('/model', { ...override, choice: modelChoice })).toEqual({
+      ok: false,
+      error: 'stale',
+    });
+  expect(await request('/model', { choice: high })).toEqual({ ok: false, error: 'stale' });
+  const replaced = (await request('/model')).choices![0]!.value;
+  expect(await request('/model', { choice: modelChoice })).toEqual({ ok: false, error: 'stale' });
+  await worker.configureCommands({ availableModels, stateBusy: true });
+  expect(await request('/model', { choice: replaced })).toEqual({ ok: false, error: 'busy' });
+  expect(await request('/thinking', { choice: high })).toEqual({ ok: true, level: 'high' });
+  expect(await request('/thinking', { choice: high })).toEqual({ ok: false, error: 'stale' });
+  await worker.configureCommands({
+    availableModels,
+    availableLevels: ['off'],
+    noThinkingEvent: true,
+  });
+  expect(
+    await request('/model', { choice: replaced, provider: 'injected', modelId: 'wrong' }),
+  ).toEqual({ ok: true });
+  await waitFor(
+    async () => (await state('work'))?.readout?.level === 'off',
+    'effective model clamp',
+  );
+  expect(await state('work')).toMatchObject({
+    readout: { provider: 'other', modelId: 'vendor/model:tag', level: 'off' },
+  });
+  const off = (await request('/thinking')).choices![0]!.value;
+  const removed = (await request('/model')).choices![0]!.value;
+  await worker.configureCommands({ availableModels: [] });
+  expect(await request('/model', { choice: removed })).toEqual({ ok: false, error: 'failed' });
+  expect(await request('/model', { choice: removed })).toEqual({ ok: false, error: 'stale' });
+  await worker.configureCommands({});
+  const recent = (await request('/model')).choices![0]!.value;
+  expect(await send('work', '/model explicit/next', work.view)).toEqual({ ok: true });
+  expect(await send('work', '/model other/vendor/model:tag', work.view)).toEqual({ ok: true });
+  expect([
+    await request('/thinking', { choice: off }),
+    await request('/model', { choice: recent }),
+  ]).toEqual([
+    { ok: false, error: 'stale' },
+    { ok: false, error: 'stale' },
+  ]);
+  const beforeSwitch = (await request('/thinking')).choices![0]!.value;
+  expect(await request('/new')).toMatchObject({ ok: true, generation: expect.any(String) });
+  expect(await request('/thinking', { choice: beforeSwitch })).toEqual({
+    ok: false,
+    error: 'stale',
+  });
+  expect(await request('/thinking', { ...(await fence('work')), choice: beforeSwitch })).toEqual({
+    ok: false,
+    error: 'stale',
+  });
+  expect(
+    (await worker.commands()).filter(({ type }) =>
+      ['prompt', 'set_thinking_level', 'set_model'].includes(type),
+    ),
+  ).toEqual([
+    { id: expect.any(String), type: 'set_thinking_level', level: 'high' },
+    { id: expect.any(String), type: 'set_model', provider: 'other', modelId: 'vendor/model:tag' },
+    { id: expect.any(String), type: 'set_model', provider: 'other', modelId: 'vendor/model:tag' },
+    { id: expect.any(String), type: 'set_model', provider: 'explicit', modelId: 'next' },
+    { id: expect.any(String), type: 'set_model', provider: 'other', modelId: 'vendor/model:tag' },
+  ]);
+});
+
+test('settings pickers reject unavailable, malformed, busy and empty listings without a mutation', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.2.0');
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'settings support');
+  const { controlView: view, generation } = (await state('work'))!;
+  const request = async (text: string, extra = {}) =>
+    (await pickSettings({ channel: 'work', text, view, generation, ...extra })).data;
+  const high = (await request('/thinking')).choices![1]!.value;
+  await worker.configureCommands({ availableLevels: ['off'] });
+  expect(await request('/thinking', { choice: high })).toEqual({ ok: false, error: 'stale' });
+  const reads = (await worker.commands()).filter(
+    ({ type }) => type === 'get_available_thinking_levels',
+  ).length;
+  await worker.configureCommands({ holdLevels: 'check-choice' });
+  const pending = request('/thinking', { choice: high });
+  await waitFor(
+    async () =>
+      (await worker.commands()).filter(({ type }) => type === 'get_available_thinking_levels')
+        .length > reads,
+    'checking levels before selection',
+  );
+  await worker.configureCommands({
+    preState: { model: { provider: 'changed', id: 'while-checking' } },
+  });
+  await worker.releaseReply('check-choice');
+  expect(await pending).toEqual({ ok: false, error: 'stale' });
+  for (const [configuration, text, error] of [
+    [{ availableModels: [] }, '/model', 'settings-empty'],
+    [{ availableLevels: [] }, '/thinking', 'settings-empty'],
+    [{ availableLevels: ['invalid'] }, '/thinking', 'settings-read'],
+    [{ rejectModels: true }, '/model', 'settings-read'],
+    [{ noModel: true }, '/thinking', 'settings-read'],
+    [{ preState: { sessionId: 'different session' } }, '/model', 'settings-read'],
+    [{ pending: 1 }, '/model', 'busy'],
+  ] as const) {
+    await worker.configureCommands(configuration);
+    expect(await request(text)).toEqual({ ok: false, error });
+  }
+  expect((await worker.commands()).every(({ type }) => type.startsWith('get_'))).toBe(true);
+  process.kill((await worker.workerStarts())[0].pid, 'SIGTERM');
+  await waitFor(async () => (await state('work'))?.online === false, 'worker offline');
+  expect(await request('/model')).toEqual({ ok: false, error: 'offline' });
+});
+
+test('a shared settings selection cannot write after losing its primary during preflight', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  await waitFor(
+    async () => (await sharedRoom('work')).members.every((m) => m.sessionSettings),
+    'settings support',
+  );
+  const primary = room.members.find((m) => m.id === room.defaultMemberId)!;
+  const body = {
+    channel: room.name,
+    ...fenced(room, 'work'),
+    view: primary.controlView,
+    generation: primary.generation,
+    text: '/thinking',
+  };
+  const choice = (await pickSettings(body)).data.choices![1]!.value;
+  await worker.configureCommands({ holdLevels: 'held-primary-levels' });
+  const pending = pickSettings({ ...body, choice });
+  await waitFor(
+    async () =>
+      (await worker.commands()).filter(({ type }) => type === 'get_available_thinking_levels')
+        .length === 2,
+    'primary selection waiting for allowed levels',
+  );
+  expect(await roomSend(room, '/kill --nick work', 'work')).toEqual({ ok: true });
+  expect((await pending).data).toEqual({ ok: false, error: 'stale' });
+  expect((await worker.commands()).every(({ type }) => type.startsWith('get_'))).toBe(true);
 });
 
 test('worker controls route prompt modes, project counts, and never echo raw model, history or provider data', async () => {
@@ -7888,6 +8144,7 @@ async function loadBrowser(
     attributes = new Map<string, string>();
     classList = { add: vi.fn(), remove: vi.fn() };
     onclick?: () => void | Promise<void>;
+    getAttribute = (name: string) => this.attributes.get(name) ?? null;
     setAttribute = this.attributes.set.bind(this.attributes);
     removeAttribute = this.attributes.delete.bind(this.attributes);
     append = (...nodes: (Element | string)[]) =>
@@ -7941,12 +8198,20 @@ async function loadBrowser(
     scrollIntoView = vi.fn();
     open = false;
     returnValue = '';
+    previousFocus: Element | undefined;
     showModal = () => {
+      this.previousFocus = focus.current;
       this.open = true;
     };
-    close = () => {
+    close = (value?: string) => {
+      if (!this.open) return;
+      if (value !== undefined) this.returnValue = value;
       this.open = false;
+      if (focus.current && this.contains(focus.current)) this.previousFocus?.focus();
       this.dispatchEvent(new Event('close'));
+    };
+    escape = () => {
+      if (this.open && this.dispatchEvent(new Event('cancel', { cancelable: true }))) this.close();
     };
   }
   const elements = new Map<string, Element>();
@@ -7973,6 +8238,7 @@ async function loadBrowser(
     hasFocus: () => true,
     querySelector: () => null,
     querySelectorAll: () => [],
+    activeElement: node('body'),
   });
   Object.defineProperty(document, 'activeElement', { get: () => focus.current ?? document.body });
   const browser = {
@@ -8218,6 +8484,245 @@ test('the startup clock follows the selected launch without rolling back on late
   browser.event('channels', [lobby, other]);
   expect(line()).toBeUndefined();
   expect(tick).toBeUndefined();
+});
+
+test.each([false, true])(
+  'browser settings use the exact worker, keep drafts on cancel, and warn on unknown outcomes (shared: %s)',
+  async (shared) => {
+    harness = await setup();
+    const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+      harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
+    );
+    if (shared) {
+      await enroll(worker, 'work');
+      const room = await sharedRoom('work');
+      const guest = room.members.find((m) => m.nick === 'review')!;
+      const guestResult = await harness.request('/api/control', {
+        channel: 'work',
+        view: guest.controlView,
+        ...fenced(room, 'review'),
+        action: 'model',
+        provider: 'guest',
+        modelId: 'only-here',
+      });
+      expect(guestResult).toEqual({ ok: true });
+    } else await worker.start('work');
+    await waitFor(
+      async () =>
+        shared
+          ? (await sharedRoom('work')).members.every((member) => member.sessionSettings)
+          : (await state('work'))?.sessionSettings,
+      'settings support',
+    );
+    const posts: Record<string, unknown>[] = [];
+    const browser = await loadBrowser((route, init) => {
+      if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+      return harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+    }, 'work');
+    const { node, run, event, document } = browser;
+    event('channels', await harness.request('/api/channels'));
+    const input = node('input');
+    const dialog = node('sessionDialog');
+    if (shared) {
+      await submitBrowserCommand(browser, '/session review');
+      expect(run('statusTarget().nick')).toBe('review');
+    }
+    const history = await messages('work');
+    const trace = async () =>
+      (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line))
+        .filter(({ entry, record }) => !entry && record) as {
+        pid: number;
+        record: { type: string };
+      }[];
+    const start = (await trace()).length;
+    let pending = submitBrowserCommand(browser, '/model');
+    await waitFor(() => dialog.open, 'model picker');
+    expect(input.value).toBe('/model');
+    expect(dialog.children[0]?.textContent).toBe(
+      shared ? 'Choose a model for work (primary in #work)' : 'Choose a model for #work',
+    );
+    expect(dialog.textContent).not.toMatch(/only-here|apiKey|hidden\.invalid/);
+    const getForm = () => dialog.children[1]!;
+    const search = getForm().children[0]!;
+    const list = getForm().children[1]!;
+    expect(document.activeElement).toBe(search);
+    expect(list.children.map((option) => option.textContent)).toEqual([
+      'hidden-provider/hidden-modelCurrent',
+      'other/vendor/model:tag',
+    ]);
+    expect(search.getAttribute('aria-activedescendant')).toBe(list.children[0]!.id);
+    search.dispatchEvent(draftKey('ArrowDown'));
+    expect(list.children[0]!.textContent).toContain('Current');
+    expect(search.getAttribute('aria-activedescendant')).toBe(list.children[1]!.id);
+    search.dispatchEvent(draftKey('ArrowUp'));
+    expect(search.getAttribute('aria-activedescendant')).toBe(list.children[0]!.id);
+    search.value = 'no such model';
+    search.dispatchEvent(new Event('input'));
+    expect(getForm().children[2]).toMatchObject({
+      hidden: false,
+      textContent: 'No search results.',
+    });
+    search.dispatchEvent(draftKey('Enter'));
+    expect(dialog.open).toBe(true);
+    dialog.escape();
+    await pending;
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('/model');
+    expect(await messages('work')).toEqual(history);
+    const reads = (await trace()).slice(start);
+    const primary = (await worker.workerStarts())[0].pid;
+    expect(reads).toEqual([
+      { pid: primary, record: { id: expect.any(String), type: 'get_state' } },
+      { pid: primary, record: { id: expect.any(String), type: 'get_available_models' } },
+    ]);
+    if (shared) {
+      const room = await sharedRoom('work');
+      const { memberId, targetToken } = fenced(room, 'work');
+      expect(posts.at(-1)).toMatchObject({
+        text: '/model',
+        roomId: room.roomId,
+        memberId,
+        targetToken,
+      });
+      const primary = room.members.find((m) => m.id === room.defaultMemberId)!;
+      const guest = room.members.find((m) => m.nick === 'review')!;
+      for (const fence of [
+        { ...fenced(room, 'review'), view: guest.controlView, generation: guest.generation },
+        { ...fenced(room, 'work'), generation: primary.generation },
+        { ...fenced(room, 'work'), view: primary.controlView },
+        {
+          ...fenced(room, 'work'),
+          targetToken: 'replaced',
+          view: primary.controlView,
+          generation: primary.generation,
+        },
+      ])
+        expect((await pickSettings({ channel: 'work', text: '/thinking', ...fence })).data).toEqual(
+          { ok: false, error: 'stale' },
+        );
+    }
+    pending = submitBrowserCommand(browser, '/thinking');
+    await waitFor(() => dialog.open, 'thinking picker');
+    const field = getForm().children[0]!;
+    field.value = 'HIGH';
+    field.dispatchEvent(new Event('input'));
+    field.dispatchEvent(draftKey('Enter', { repeat: true }));
+    expect(dialog.open).toBe(true);
+    field.dispatchEvent(draftKey('Enter'));
+    await pending;
+    expect(input.value).toBe('');
+    expect(node('controlResult').textContent).toBe('Effective thinking: high.');
+    await worker.configureCommands({ badModelReceipt: true });
+    pending = submitBrowserCommand(browser, '/model');
+    await waitFor(() => dialog.open, 'model picker again');
+    await getForm().children[3]!.children[0]!.onclick!(); // Touch Cancel.
+    await pending;
+    expect(input.value).toBe('/model');
+    pending = submitBrowserCommand(browser, '/model');
+    await waitFor(() => dialog.open, 'model picker for touch selection');
+    await getForm().children[1]!.children[1]!.onclick!();
+    await pending;
+    expect(input.value).toBe('/model');
+    expect(node('controlResult').textContent).toContain('Check the session before retrying');
+    const count = posts.length;
+    const confirm = vi.fn(() => false);
+    run('void 0', { confirm });
+    await run('handleSubmit({preventDefault(){}})');
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(posts).toHaveLength(count);
+    expect(
+      (await trace()).slice(start).filter(({ record }) => !record.type.startsWith('get_')),
+    ).toEqual([
+      {
+        pid: primary,
+        record: { id: expect.any(String), type: 'set_thinking_level', level: 'high' },
+      },
+      {
+        pid: primary,
+        record: {
+          id: expect.any(String),
+          type: 'set_model',
+          provider: 'other',
+          modelId: 'vendor/model:tag',
+        },
+      },
+    ]);
+  },
+);
+
+test('browser closes stale settings pickers and ignores a listing that arrives after the draft changes', async () => {
+  harness = await setup();
+  const worker = await startControlWorker('1.2.0');
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'settings support');
+  const browser = await loadBrowser(
+    (route, init) =>
+      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
+    'work',
+  );
+  const { node, run, event } = browser;
+  const channels = (await harness.request('/api/channels')) as {
+    name: string;
+    generation: string | null;
+  }[];
+  event('channels', channels);
+  const dialog = node('sessionDialog');
+  for (const [config, notice] of [
+    [{ availableModels: [] }, 'Pi has no available choices'],
+    [{ rejectModels: true }, 'Could not read choices from Pi'],
+  ] as const) {
+    await worker.configureCommands(config);
+    await submitBrowserCommand(browser, '/model');
+    expect(dialog.open).toBe(false);
+    expect(node('input').value).toBe('/model');
+    expect(node('controlResult').textContent).toContain(notice);
+  }
+  await worker.configureCommands({});
+  const cases = [
+    () => run("composer.value = '/thinking'; updateDraft()"),
+    () => run("switchChannel('lobby')"),
+    () => event('status', { channel: 'work', controlView: 'different worker' }),
+    () => event('error'),
+    () =>
+      event(
+        'channels',
+        channels.map((ch) =>
+          ch.name === 'work' ? { ...ch, generation: 'different conversation' } : ch,
+        ),
+      ),
+  ];
+  for (const invalidate of cases) {
+    const pending = submitBrowserCommand(browser, '/model');
+    await waitFor(() => dialog.open, 'picker before target or draft changes');
+    await invalidate();
+    await pending;
+    expect(dialog.open).toBe(false);
+    event('channels', channels);
+    await run("switchChannel('work')");
+  }
+  await worker.configureCommands({ holdModels: 'picker-list' });
+  const count = (await worker.commands()).filter(
+    ({ type }) => type === 'get_available_models',
+  ).length;
+  const pending = submitBrowserCommand(browser, '/model');
+  await waitFor(
+    async () =>
+      (await worker.commands()).filter(({ type }) => type === 'get_available_models').length >
+      count,
+    'held listing',
+  );
+  run("composer.value = 'new draft'; updateDraft()");
+  await worker.releaseReply('picker-list');
+  await pending;
+  expect(dialog.open).toBe(false);
+  expect(node('input').value).toBe('new draft');
+  expect((await worker.commands()).every(({ type }) => type.startsWith('get_'))).toBe(true);
 });
 
 test('browser session commands keep pickers, clipboard data and downloads private to the initiating tab', async () => {
@@ -11768,8 +12273,8 @@ test('browser ranks slash matches, scopes session aliases and distinguishes a st
   type('/');
   expect(suggestions().slice(0, workerBoardCommandHints.length + 4)).toEqual([
     ...workerBoardCommandHints,
-    '/model <provider/model-id>',
-    '/thinking <level>',
+    '/model <provider/model-id> · bare opens picker',
+    '/thinking <level> · bare opens picker',
     '/compact',
     '/name <name>',
   ]);
@@ -11782,10 +12287,11 @@ test('browser ranks slash matches, scopes session aliases and distinguishes a st
   list.children[0]!.onclick!();
   expect(input.value).toBe('/model ');
   expect(requests).toEqual([]);
+  type('/model unqualified');
   slashResult = { ok: false, error: 'slash-usage' };
   await submit();
   expect(node('controlResult').textContent).toBe('Use /model <provider/model-id>.');
-  expect(input.value).toBe('/model ');
+  expect(input.value).toBe('/model unqualified');
   type('/thnk');
   expect(suggestions()).toEqual(['/thinking <level>']);
   event('status', { channel: 'desk', controlView: desk.controlView, busy: true });

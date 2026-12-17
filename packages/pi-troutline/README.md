@@ -172,7 +172,8 @@ Type `/` at the start of the composer. Search ignores case and ranks exact match
 - Exact lowercase session aliases act on the current online worker or attached terminal. In a shared room they act on the primary. They never start a worker or send a prompt.
   - `/compact` takes no arguments and uses the current model. The session must be idle with no queued work. It runs without confirmation. Compaction appears in the status bar while Pi is working; in a shared room the bar follows the member selected with `/session`.
   - `/name <name>` renames the session, not its channel. A name is required. The board does not display the old name or repeat the new one outside your typed draft.
-  - `/model <provider/model-id>` and `/thinking <level>` require explicit values and verified version support. Changes apply only to the session, not Pi defaults. `/settings`, `/tree`, and `/scoped-models` stay in the terminal.
+  - In a ready browser worker, bare `/model` and `/thinking` open searchable pickers. Use ↑/↓ and Enter, tap a choice, or press Esc to cancel. Shared rooms target the primary even if `/session <nick>` shows a guest's status. Model changes require the worker to be idle with no queued work.
+  - `/model <provider/model-id>` and `/thinking <level>` still accept explicit values, including in supported attached terminals. Changes apply only to the current session, not Pi defaults. `/settings`, `/tree`, and `/scoped-models` stay in the terminal.
 
 ## Answer a worker extension
 

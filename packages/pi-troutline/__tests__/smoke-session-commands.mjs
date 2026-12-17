@@ -29,7 +29,11 @@ async function stopBoard() {
 
 let failed = false;
 try {
-  const extras = { PI_TROUTLINE_HOST_CLI: entry, TEST_SESSION_TRACE: '2' };
+  const extras = {
+    PI_TROUTLINE_HOST_CLI: entry,
+    TEST_SESSION_TRACE: '2',
+    OPENAI_API_KEY: 'fake-offline-troutline-key',
+  };
   const channels = path.join(h.env.PI_TROUTLINE_DIR, 'channels');
   await fs.mkdir(channels, { recursive: true });
   await fs.writeFile(
@@ -115,7 +119,7 @@ try {
   const request = (c, text, choice) =>
     h.fetchBoard(`${h.url}/api/send`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Origin: h.url },
       signal: AbortSignal.timeout(8000),
       body: JSON.stringify({
         channel: c.name,
@@ -132,6 +136,38 @@ try {
       .split('\n')
       .map((line) => JSON.parse(line));
   let c = await start();
+  const beforeSettings = await fs.readFile(original, 'utf8');
+  const from = (await wire()).length;
+  const models = await send(c, '/model');
+  const reasoning = models.choices.find(({ label }) => label === 'openai/gpt-5');
+  assert(reasoning, 'Fake OpenAI key exposes the real Pi model snapshot');
+  assert(
+    models.choices.every((choice) => Object.keys(choice).sort().join() === 'current,label,value'),
+  );
+  assert.equal(await fs.readFile(original, 'utf8'), beforeSettings);
+  assert(
+    !(await wire())
+      .slice(from)
+      .some(({ record }) => ['prompt', 'set_model', 'set_thinking_level'].includes(record?.type)),
+  );
+  assert((await send(c, '/model', reasoning.value)).ok);
+  const thinking = await send(c, '/thinking');
+  const high = thinking.choices.find(({ label }) => label === 'high');
+  assert(high);
+  assert.deepEqual(await send(c, '/thinking', high.value), { ok: true, level: 'high' });
+  const plain = (await send(c, '/model')).choices.find(({ label }) => label === 'openai/gpt-4.1');
+  assert(plain);
+  assert((await send(c, '/model', plain.value)).ok);
+  await waitFor(async () => {
+    const { controlView, readout } = await state();
+    return (
+      controlView === c.controlView && readout?.modelId === 'gpt-4.1' && readout.level === 'off'
+    );
+  }, 'same conversation with Pi’s effective thinking after model change');
+  assert.deepEqual(
+    (await send(c, '/thinking')).choices.map(({ label, current }) => ({ label, current })),
+    [{ label: 'off', current: true }],
+  );
   await fs.writeFile(resource, 'Offline test resource');
   assert.deepEqual(await send(c, '/reload'), { ok: true, reloaded: true });
   await waitFor(
@@ -229,5 +265,5 @@ try {
   }
 }
 console.log(
-  'Real Pi: three in-process reloads, replaced helper rejected, active-branch clone/fork, resume across restart, HTML export, copy, zero turns.',
+  'Real Pi: read-only model/thinking lists, effective thinking readback, reload, clone/fork, resume, export, copy, zero turns.',
 );

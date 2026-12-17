@@ -14,7 +14,7 @@ export const THINKING_LEVELS = /** @type {const} */ ([
 /** @typedef {{percent: number | null, contextWindow: number}} ContextUsage */
 /** @typedef {{provider: string, modelId: string, level: ThinkingLevel, contextUsage?: ContextUsage}} SessionReadout */
 /** @typedef {{action: 'steer' | 'followUp', text: string} | {action: 'clearQueue' | 'status' | 'compact'} | {action: 'rename', name: string} | {action: 'thinking', level: ThinkingLevel} | {action: 'model', provider: string, modelId: string}} Control */
-/** @typedef {'busy' | 'idle' | 'unsupported' | 'unverified' | 'failed' | 'timeout' | 'disconnected'} ControlError */
+/** @typedef {'busy' | 'idle' | 'unsupported' | 'unverified' | 'failed' | 'timeout' | 'disconnected' | 'needs-reply' | 'stale' | 'unknown' | 'settings-unconfirmed' | 'settings-read' | 'settings-empty'} ControlError */
 /** @typedef {{ok: false, error: ControlError}} Failure */
 /** @typedef {{ok: true} | {ok: true, level: ThinkingLevel} | {ok: true, disposition: 'started' | 'queued' | 'handled' | 'submitted'} | {ok: true, steering: number, followUp: number} | {ok: true, busy: boolean, level: ThinkingLevel, reloadIdle?: boolean} | {ok: true, busy: boolean, compacting: boolean, level: ThinkingLevel, levels: ThinkingLevel[] | null, pending: number, messages: number, toolCalls: number, tokens: number} | Failure} ControlResult */
 
