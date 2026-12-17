@@ -83,8 +83,9 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
   const lookup = dns.lookup;
   dns.lookup = (host, options) => {
     if (host !== 'troutline.local') return lookup(host, options);
+    if (bonjour !== 'running' || options.family !== 4) return Promise.resolve([]);
     const address = process.env.TEST_BONJOUR_ADDRESS || '127.0.0.1';
-    return Promise.resolve(bonjour === 'running' ? [{ address, family: 4 }] : []);
+    return Promise.resolve([{ address, family: 4 }]);
   };
 
   const spawn = childProcess.spawn;

@@ -8464,7 +8464,8 @@ function advertiseBonjour() {
     });
     registrar.once('spawn', async () => {
       while (pending && !stopping) {
-        const results = await lookup(name, { all: true }).catch(() => []);
+        // The board advertises IPv4 only; waiting for an IPv6 answer can outlast startup.
+        const results = await lookup(name, { family: 4, all: true }).catch(() => []);
         if (!pending || stopping) break;
         if (results.length && results.every((result) => result.address === address)) {
           bonjourUrl = `http://${name}:${PORT}`;
