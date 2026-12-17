@@ -4921,7 +4921,7 @@ function renderHtml() {
     const cached=!controlsConnected || reconciling;
     const labels=roster.map(m=> {
       const primary=room.members ? m.id===room.defaultMemberId : room.type==='rpc';
-      return (primary?'@':'')+m.nick+' ['+(primary?'default, ':'')+(cached?'last known':m.busy && m.status==='idle'?'busy':m.status || (m.online?'idle':'offline'))+']';
+      return (primary?'@':'')+m.nick+' ['+(cached?'last known':m.busy && m.status==='idle'?'busy':m.status || (m.online?'idle':'offline'))+']';
     });
     return '#'+room.name+' ('+roster.length+' agent'+(roster.length===1?'':'s')+(cached?', last known':'')+'): '+labels.join(', ');
   }

@@ -9491,7 +9491,9 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   type('/scan');
   await press('Enter');
   expect(input.value).toBe('');
-  expect(node('log').children.at(-1)?.innerHTML).toContain('review [idle]');
+  expect(node('log').children.at(-1)?.innerHTML).toBe(
+    '<span class="ts"></span><span class="bitchx-system-marker">***</span> #_ops (2 agents): @_ops [idle], review [idle]',
+  );
   type('Review: retained');
   await run("switchChannel('lobby')");
   expect(input.value).toBe('');
