@@ -239,8 +239,11 @@ try {
     assert(!Object.hasOwn(prompt, 'streamingBehavior'));
   }
   const log = `document.getElementById('log')`;
-  const buttons = `${log}.querySelectorAll('.screenshot-button')`;
+  const buttons = `${log}.querySelectorAll('.screenshot-link')`;
   await until(`${buttons}.length === 2`, 'both saved sends have previews');
+  const style = `getComputedStyle(${buttons}[0])`;
+  assert.equal(await dom(`${style}.textDecorationLine`), 'underline');
+  assert.equal(await dom(`${style}.borderStyle`), 'none');
   assert.equal(await dom(`${log}.textContent.includes('fixture-only.png')`), false);
 
   await stage('drop');
@@ -412,7 +415,7 @@ try {
   const sameRows = `Array.from(${log}.querySelectorAll('.chat-body')).filter(row => row.textContent.startsWith('${repeated}\\n'))`;
   const receiptText = `${repeated}\n[image attached]`;
   const markers = `${sameRows}.filter(row => row.textContent === ${JSON.stringify(receiptText)})`;
-  const previews = `${sameRows}.flatMap(row => [...row.querySelectorAll('.screenshot-button')])`;
+  const previews = `${sameRows}.flatMap(row => [...row.querySelectorAll('.screenshot-link')])`;
   await fixture.configure({ imageOutcome: 'late-user-event' });
   await edit(repeated);
   await stage('paste', undefined, jpeg);
@@ -555,10 +558,7 @@ try {
     `${buttons}.length === 1 && ${markers}.length === 2`,
     'cap evicted the three oldest local copies',
   );
-  assert.equal(
-    await dom(`${sameRows}[2].querySelector('button').textContent`),
-    '[View screenshot]',
-  );
+  assert.equal(await dom(`${sameRows}[2].querySelector('button').textContent`), 'View screenshot');
 
   const { identifier } = await cdp('Page.addScriptToEvaluateOnNewDocument', {
     source: `Object.defineProperty(window, 'indexedDB', { get() { throw new DOMException('Fixture blocks IndexedDB', 'SecurityError'); } });`,

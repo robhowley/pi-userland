@@ -4703,7 +4703,11 @@ function renderHtml() {
       color: var(--text); background: var(--bg); border: 1px solid var(--border);
       border-radius: var(--radius); padding: 4px 6px; font: 12px var(--font-mono); cursor: pointer;
     }
-    .screenshot-button:focus-visible { outline: 2px solid var(--status); }
+    .screenshot-link {
+      appearance: none; background: none; border: 0; padding: 0;
+      color: inherit; font: inherit; text-decoration: underline; cursor: pointer;
+    }
+    .screenshot-button:focus-visible, .screenshot-link:focus-visible { outline: 2px solid var(--status); }
     .screenshot-button:disabled { opacity: .55; cursor: default; }
     #screenshotViewer {
       box-sizing: border-box; max-width: calc(100vw - 1rem); max-height: calc(100dvh - 1rem);
@@ -4717,7 +4721,7 @@ function renderHtml() {
     #screenshotCaption:empty { display: none; }
     #screenshotCaption:focus-visible { outline: 2px solid var(--status); }
     @media (pointer: coarse) {
-      .chat-body .screenshot-button, #screenshotClose { min-height: 44px; }
+      .screenshot-link, #screenshotClose { min-height: 44px; }
     }
     .slash-list {
       position: absolute;
@@ -5483,9 +5487,9 @@ function renderHtml() {
     const caption = row.text.slice(0, -screenshotMarkerText.length);
     const marker = workerUiText('span', screenshotMarkerText);
     body.replaceChildren(caption, marker);
-    const button = workerUiText('button', '[View screenshot]');
+    const button = workerUiText('button', 'View screenshot');
     button.type = 'button';
-    button.className = 'screenshot-button';
+    button.className = 'screenshot-link';
     button.setAttribute('aria-haspopup', 'dialog');
     const showMarker = () => {
       if (document.activeElement === button) log.focus({ preventScroll: true });
