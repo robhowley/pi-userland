@@ -5086,18 +5086,12 @@ function renderHtml() {
     if (screenshotFile.files.length) stageScreenshot(screenshotFile.files, pickTarget);
     screenshotFile.value = '';
   };
-  el('screenshotRemove').onclick = () => {
-    if (screenshot?.sending) return;
-    screenshot = undefined;
-    screenshotNotice = '';
-    renderScreenshot();
-    composer.focus();
-  };
+  el('screenshotRemove').onclick = removeScreenshot;
   composer.addEventListener('paste', (event) => {
-    const files = event.clipboardData?.files;
-    if (!files?.length || (!screenshot && !screenshotTarget() && event.clipboardData.types.includes('text/plain'))) return;
+    const clipboard = event.clipboardData;
+    if (!clipboard?.files.length || clipboard.getData('text/plain')) return;
     event.preventDefault();
-    stageScreenshot(files, screenshotTarget());
+    stageScreenshot(clipboard.files, screenshotTarget());
   });
   const form = composer.form;
   form.addEventListener('dragover', (event) => {
@@ -5315,9 +5309,18 @@ function renderHtml() {
       Math.ceil(screenshot.file.size / 1024) + ' KiB → #' + screenshot.fence.channel + ']' : '';
     if (el('screenshotLabel').textContent !== label) el('screenshotLabel').textContent = label;
     const notice = screenshot?.sending ? 'Sending screenshot…' :
-      [screenshot?.notice || screenshotNotice, stale ? 'Worker or conversation unavailable. To change recipients, remove the screenshot and attach it again.' : ''].filter(Boolean).join(' ');
+      [screenshot?.retryNotice, screenshot?.notice || screenshotNotice, stale ? 'Worker or conversation unavailable. To change recipients, remove the screenshot and attach it again.' : ''].filter(Boolean).join(' ');
     if (el('screenshotNotice').textContent !== notice) el('screenshotNotice').textContent = notice;
     if (pinned) log.scrollTop = log.scrollHeight;
+  }
+
+  function removeScreenshot() {
+    if (screenshot?.sending) return;
+    screenshotNotice = screenshot?.retryNotice && composer.value.trim()
+      ? screenshot.retryNotice + ' Check Pi before resending the text.' : '';
+    screenshot = undefined;
+    renderScreenshot();
+    composer.focus();
   }
 
   function stageScreenshot(files, fence) {
@@ -5339,8 +5342,9 @@ function renderHtml() {
     const staged = screenshot;
     if (staged.sending) return;
     if (!sameScreenshotTarget(staged.fence)) return renderScreenshot();
+    const removeForText = staged.retryNotice ? '' : ' Use [remove] to keep any text and send it separately.';
     if (currentRoom().busy || currentRoom().waiting) {
-      staged.notice = 'Wait for the worker to be idle and answer any dialogs first.';
+      staged.notice = 'Wait for the worker to be idle and answer any dialogs first.' + removeForText;
       return renderScreenshot();
     }
     if (staged.retryNotice && !confirm(staged.retryNotice + ' Send this screenshot again?')) return;
@@ -5388,14 +5392,15 @@ function renderHtml() {
           'image-command': 'Use a plain caption, not a command.',
           'image-upload-timeout': 'Screenshot upload took too long.',
           'image-unsupported': 'The current Pi model does not advertise image input.',
-          stale: 'The worker or conversation changed. The screenshot was not sent.',
-          busy: 'Worker busy, or another upload is in progress. Try again when idle.',
-          unverified: 'Could not verify the Pi session or idle state. The screenshot was not sent.',
+          stale: 'The worker or conversation changed. This attempt did not send the screenshot.',
+          busy: 'Worker busy, or another upload is in progress. Try again when idle.' + removeForText,
+          unverified: 'Could not verify the Pi session or idle state. This attempt did not send the screenshot.' + removeForText,
           origin: 'Send screenshots from the board page.',
         };
         if (Object.hasOwn(failures, error)) staged.notice = failures[error];
         else {
-          staged.notice = staged.retryNotice = success ? 'Pi acknowledged this send. Check the session before sending it again.' :
+          staged.notice = '';
+          staged.retryNotice = success ? 'Pi acknowledged this send. Check the session before sending it again.' :
             error === 'image-dropped' ? 'Pi started a turn without the screenshot. Check the session before retrying.' :
             error === 'image-handled' ? 'A Pi extension handled the prompt. Screenshot delivery was not confirmed. Check the session before retrying.' :
             'Screenshot delivery is unknown. Check the Pi session before retrying.';
@@ -6164,9 +6169,11 @@ function renderHtml() {
     if (composing || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
     const enter = event.key === 'Enter';
     if (event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && event.key.toLowerCase() === 'c') {
-      if (!composer.value || composer.selectionStart !== composer.selectionEnd) return;
+      if (composer.selectionStart !== composer.selectionEnd ||
+          (!composer.value && (!screenshot || screenshot.sending))) return;
       event.preventDefault();
       composer.value = '';
+      if (screenshot) removeScreenshot();
       updateDraft();
       return;
     }
@@ -7151,6 +7158,12 @@ function renderHtml() {
         showControlResult('Compacted ' + recipient + '.');
       } else {
         renderRecipient();
+        if (data.error === 'offline') {
+          const guest = compactNick(text) === '' && currentRoom().members.find(m => m.id !== target.memberId && m.online);
+          showControlResult(recipient + ' is offline. Use /open --nick ' + target.nick + ' to reopen it.' +
+            (guest ? ' To compact ' + guest.nick + ' instead, enter /compact --nick ' + guest.nick + '.' : ''), true);
+          return;
+        }
         showControlResult(data.error === 'unknown'
           ? 'Compaction outcome unknown for ' + recipient + '. Check that Pi before retrying.'
           : data.error === 'failed'

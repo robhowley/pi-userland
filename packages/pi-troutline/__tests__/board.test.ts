@@ -16107,44 +16107,77 @@ test('shared compact composer previews the recipient and keeps /session separate
     expect(run('statusTarget().nick')).toBe('review');
 
     expect(await roomSend(room, '/kill --nick work', 'work')).toEqual({ ok: true });
-    await waitFor(() => run('!currentRoom().members[0].online'), 'primary offline');
+    await waitFor(() => run("currentRoom().members[0].status === 'offline'"), 'primary offline');
+    run('statusMemberId = id; renderTabs()', { id: primary.id });
+    expect(run('statusTarget()')).toMatchObject({ nick: 'work', online: false });
+    const history = await messages('work');
+    const before = await compactWire();
     type('/comp');
     expect(node('slashList').children[0]?.textContent).toContain('/compact [--nick <nick>]');
     key('Tab');
     expect(input.value).toBe('/compact');
     expect(posts).toHaveLength(2);
+    await key('Enter');
+    expect(notice.textContent).toBe(
+      'work in #work is offline. Use /open --nick work to reopen it. To compact review instead, enter /compact --nick review.',
+    );
+    expect(input.value).toBe('/compact');
+    const offline = run('statusTarget()') as SharedMember;
+    expect(posts[2]).toEqual({
+      channel: 'work',
+      text: '/compact',
+      author: 'rob',
+      roomId: room.roomId,
+      memberId: primary.id,
+      targetToken: offline.targetToken,
+      ...compactScope(offline),
+    });
+    expect(await compactWire()).toEqual(before);
+    expect(await worker.workerStarts()).toEqual([primaryStart, guestStart]);
+    expect(await messages('work')).toEqual(history);
+
     type('/compact --nick ReViEw');
     expect(node('recipient').textContent).toBe('For review');
     expect(node('slashList').hidden).toBe(true);
     key('Enter', { repeat: true });
     key('Enter', { isComposing: true });
-    expect(posts).toHaveLength(2);
+    expect(posts).toHaveLength(3);
     pending = key('Enter');
     await waitFor(async () => (await compactWire()).length === 2, 'named compact dispatched once');
-    expect(posts[2]).toEqual({
-      channel: 'work',
-      text: '/compact --nick ReViEw',
-      author: 'rob',
-      roomId: room.roomId,
-      memberId: guest.id,
-      targetToken: guest.targetToken,
-      ...compactScope(guest),
-    });
-    run('statusMemberId = id; renderTabs()', { id: primary.id });
+    expect(posts.slice(3)).toEqual([
+      {
+        channel: 'work',
+        text: '/compact --nick ReViEw',
+        author: 'rob',
+        roomId: room.roomId,
+        memberId: guest.id,
+        targetToken: guest.targetToken,
+        ...compactScope(guest),
+      },
+    ]);
     receipt.resolve();
     await pending;
     expect(input.value).toBe('');
     expect(notice.textContent).toBe('Compacted review in #work.');
-    expect(run('statusTarget().nick')).toBe('work');
-    expect(await compactWire()).toEqual(
+    expect(run('statusTarget()')).toMatchObject({ nick: 'work', online: false });
+    const writes = await compactWire();
+    expect(writes).toEqual(
       [primaryStart, guestStart].map(({ pid }) => ({
         pid,
         record: { type: 'compact', id: expect.any(String) },
       })),
     );
-    expect(JSON.stringify(await messages('work'))).not.toMatch(
-      /\/compact|private compaction|Compacted /,
+    expect(await messages('work')).toEqual(history);
+
+    expect(await roomSend(await sharedRoom('work'), '/kill --nick review', 'review')).toEqual({
+      ok: true,
+    });
+    await waitFor(() => run("currentRoom().members[1].status === 'offline'"), 'guest offline');
+    await submitBrowserCommand(browser, '/compact --nick review');
+    expect(notice.textContent).toBe(
+      'review in #work is offline. Use /open --nick review to reopen it.',
     );
+    expect(await compactWire()).toEqual(writes);
   } finally {
     receipt.resolve();
     await pending;

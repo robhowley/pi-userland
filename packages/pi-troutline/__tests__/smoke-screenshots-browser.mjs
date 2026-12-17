@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { URL } from 'node:url';
 import { setup, waitFor } from './harness.mjs';
 import { png, screenshotFixture } from './screenshot-fixtures.mjs';
 
@@ -48,11 +49,13 @@ try {
   );
   closed = once(chrome, 'close');
   const pending = new Map();
+  const posts = [];
   let serial = 0,
     sessionId,
     buffer = '',
     chooser,
-    dialog;
+    dialog,
+    acceptDialog = false;
   chrome.stdio[3].on('error', () => {});
   function cdp(method, params = {}) {
     const id = ++serial;
@@ -74,10 +77,13 @@ try {
     for (let end; (end = buffer.indexOf('\0')) >= 0; ) {
       const reply = JSON.parse(buffer.slice(0, end));
       buffer = buffer.slice(end + 1);
+      if (reply.method === 'Network.requestWillBeSent' && reply.params.request.method === 'POST')
+        posts.push(new URL(reply.params.request.url).pathname);
       if (reply.method === 'Page.fileChooserOpened') chooser = reply.params.backendNodeId;
       if (reply.method === 'Page.javascriptDialogOpening') {
         dialog = reply.params.message;
-        void cdp('Page.handleJavaScriptDialog', { accept: false }).catch(() => {});
+        void cdp('Page.handleJavaScriptDialog', { accept: acceptDialog }).catch(() => {});
+        acceptDialog = false;
       }
       pending.get(reply.id)?.(reply);
       pending.delete(reply.id);
@@ -95,28 +101,37 @@ try {
   const field = `document.getElementById('input')`;
   const notice = `document.getElementById('screenshotNotice').textContent`;
   const label = `document.getElementById('screenshotLabel').textContent`;
-  const key = async (modifiers = 0) => {
-    const params = {
+  const warning = 'Screenshot delivery is unknown. Check the Pi session before retrying.';
+  const assertCaution = async () => {
+    const text = await dom(notice);
+    assert.doesNotMatch(text, /send it separately/, 'no replay suggestion after uncertainty');
+    assert(text.includes(warning), 'the prior delivery warning stays visible');
+  };
+  const press = async (params) => {
+    await cdp('Input.dispatchKeyEvent', { ...params, type: 'keyDown' });
+    await cdp('Input.dispatchKeyEvent', { ...params, text: undefined, type: 'keyUp' });
+  };
+  const key = (modifiers = 0) =>
+    press({
       key: 'Enter',
       code: 'Enter',
       windowsVirtualKeyCode: 13,
       modifiers,
       text: modifiers === 8 ? '\r' : undefined,
-    };
-    await cdp('Input.dispatchKeyEvent', { ...params, type: 'keyDown' });
-    await cdp('Input.dispatchKeyEvent', { ...params, text: undefined, type: 'keyUp' });
-  };
+    });
+  const ctrlC = () => press({ key: 'c', code: 'KeyC', windowsVirtualKeyCode: 67, modifiers: 2 });
   const edit = async (text) => {
     await dom(`${field}.focus(); ${field}.select()`);
     await cdp('Input.insertText', { text });
   };
   const prompts = async () => (await fixture.records()).filter((r) => r.type === 'prompt');
-  const stage = (kind) =>
+  const stage = (kind, text) =>
     dom(`(() => {
     const transfer = new DataTransfer();
     const bytes = Uint8Array.from(atob(${JSON.stringify(png.data)}), char => char.charCodeAt(0));
     transfer.items.add(new File([bytes], 'fixture-only.png', {type: 'image/png'}));
-    ${kind === 'paste' ? `${field}.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));` : `${field}.form.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: transfer}));`}
+    ${text === undefined ? '' : `transfer.setData('text/plain', ${JSON.stringify(text)});`}
+    return ${kind === 'paste' ? `${field}.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));` : `${field}.form.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: transfer}));`}
   })()`);
 
   const { targetInfos } = await cdp('Target.getTargets');
@@ -125,6 +140,7 @@ try {
     flatten: true,
   }));
   await cdp('Page.enable');
+  await cdp('Network.enable');
   await cdp('Page.setInterceptFileChooserDialog', { enabled: true });
   await cdp('Page.navigate', { url: h.url.replace('127.0.0.1', 'troutline.test') });
   await until(`!!document.querySelector('#bitchxWindows button[value="work"]')`, 'fixture tab');
@@ -163,7 +179,8 @@ try {
   await until(`${notice}.includes('Pi accepted')`, 'captioned screenshot receipt');
   assert.equal((await prompts()).length, 1);
   assert.equal((await prompts())[0].message, 'first\nsecond');
-  await fixture.configure();
+  assert.deepEqual(posts, ['/api/send', '/api/screenshot'], 'double Enter posts one screenshot');
+  await fs.rm(fixture.gate + '.prompt');
 
   const [x, y] = await dom(`(() => {
     const r = document.getElementById('screenshotPick').getBoundingClientRect();
@@ -187,6 +204,10 @@ try {
   await cdp('DOM.setFileInputFiles', { files: [file], backendNodeId: chooser });
   await until(`${label}.includes('PNG')`, 'picked file staged');
   await key();
+  await waitFor(async () => (await prompts()).length === 2, 'image-only send in flight');
+  await ctrlC();
+  assert(await dom(`${label}.includes('PNG') && ${notice}.includes('Sending screenshot')`));
+  await fs.writeFile(fixture.gate + '.prompt', '');
   await until(`${notice}.includes('Pi accepted')`, 'image-only receipt');
   assert.equal((await prompts())[1].message, '');
   for (const prompt of await prompts()) {
@@ -228,20 +249,139 @@ try {
   assert.match(dialog, /Check the Pi session/);
   assert.equal((await prompts()).length, 4, 'declining retry sends nothing');
 
+  const retryPosts = posts.length;
+  await fixture.configure({ preState: { isStreaming: true } });
+  acceptDialog = true;
+  await key();
+  await until(`${notice}.includes('Worker busy')`, 'retry rejected by server preflight');
+  await assertCaution();
+  assert.deepEqual(posts.slice(retryPosts), ['/api/screenshot']);
+  assert.equal((await prompts()).length, 4, 'server busy retry never reached Pi');
+
   const current = await worker();
-  const switched = await h.request('/api/send', {
-    channel: 'work',
-    text: '/new',
-    view: current.controlView,
-    generation: current.generation,
-  });
-  assert(switched.ok);
+  const target = { channel: 'work', view: current.controlView, generation: current.generation };
+  await fixture.configure();
+  assert((await h.request('/api/send', { ...target, text: 'hold run' })).ok);
+  await until('currentRoom().busy', 'separate held turn makes the browser busy');
+  dialog = undefined;
+  await key();
+  await until(`${notice}.includes('Wait for the worker to be idle')`, 'locally blocked retry');
+  await assertCaution();
+  assert.equal(dialog, undefined, 'local busy does not ask to retry');
+  assert.deepEqual(posts.slice(retryPosts), ['/api/screenshot'], 'local busy adds no POST');
+  assert.equal((await prompts()).length, 5, 'only the separate held turn reached Pi');
+  assert((await h.request('/api/send', { ...target, text: '/stop' })).ok);
+  await until('!currentRoom().busy', 'separate held turn stopped');
+
+  assert((await h.request('/api/send', { ...target, text: '/new' })).ok);
   await until(`${notice}.includes('attach it again')`, 'stale image visibly bound to the old view');
   await edit('editing the caption does not rebind');
   await key();
-  assert.equal((await prompts()).length, 4);
+  assert.equal((await prompts()).length, 5);
   await dom(`document.getElementById('screenshotRemove').click()`);
   assert(await dom(`${label} === '' && ${field}.value === 'editing the caption does not rebind'`));
+
+  await fixture.configure();
+  await until('screenshotTarget() && !currentRoom().busy', 'new solo session idle');
+  posts.length = 0;
+  assert.equal(
+    await stage('paste', 'hold run'),
+    true,
+    'mixed paste leaves native text paste alone',
+  );
+  assert.equal(await dom(label), '', 'mixed paste does not stage an image');
+  // Synthetic paste does not edit the textarea. Insert the text the browser would paste.
+  await edit('hold run');
+  await key();
+  await until('currentRoom().busy', 'ordinary pasted text starts a held turn');
+  assert.deepEqual(posts, ['/api/send']);
+  const plain = (await prompts())[5];
+  assert.equal(plain.message, 'hold run');
+  assert(!Object.hasOwn(plain, 'images'));
+
+  await stage('drop');
+  await edit('cancel this caption');
+  await key();
+  assert.match(await dom(notice), /Wait for the worker to be idle.*\[remove\].*send it separately/);
+  assert(await dom(`${label}.includes('PNG') && ${field}.value === 'cancel this caption'`));
+  await dom(`${field}.select()`);
+  await ctrlC();
+  assert(await dom(`${label}.includes('PNG') && ${field}.value === 'cancel this caption'`));
+  await dom(`${field}.setSelectionRange(0, 0)`);
+  await ctrlC();
+  assert(await dom(`${label} === '' && ${notice} === '' && ${field}.value === ''`));
+  await key();
+  assert.deepEqual(posts, ['/api/send'], 'busy and cancel never POST a screenshot or its caption');
+  assert.equal((await prompts()).length, 6);
+  const { controlView: view, generation } = await worker();
+  assert((await h.request('/api/send', { channel: 'work', text: '/stop', view, generation })).ok);
+  await until('!currentRoom().busy', 'held turn stopped separately');
+
+  await stage('paste');
+  assert(await dom(`${label}.includes('PNG') && ${field}.value === ''`));
+  await ctrlC();
+  assert.equal(await dom(label), '', 'Ctrl+C also cancels an image-only draft');
+  await key();
+  assert.deepEqual(posts, ['/api/send']);
+
+  await stage('paste');
+  await edit('keep my text');
+  const expectedPosts = ['/api/send'];
+  for (const [preState, failure] of [
+    [{ isStreaming: true }, 'Worker busy'],
+    [{ sessionId: 'wrong' }, 'This attempt did not send the screenshot'],
+  ]) {
+    await fixture.configure({ preState });
+    await key();
+    await until(`${notice}.includes(${JSON.stringify(failure)})`, failure);
+    assert.match(await dom(notice), /\[remove\].*send it separately/);
+    assert(await dom(`${label}.includes('PNG') && ${field}.value === 'keep my text'`));
+    expectedPosts.push('/api/screenshot');
+    assert.deepEqual(posts, expectedPosts);
+    assert.equal((await prompts()).length, 6, 'failed screenshot does not fall back to text');
+  }
+  await dom(`document.getElementById('screenshotRemove').click()`);
+  assert(await dom(`${label} === '' && ${field}.value === 'keep my text'`));
+  assert.deepEqual(posts, expectedPosts, 'remove does not send the caption');
+  await fixture.configure();
+  await key();
+  await waitFor(async () => (await prompts()).length === 7, 'explicit text-only send');
+  await until(`${field}.value === '' && !currentRoom().busy`, 'text send completed');
+  assert.deepEqual(posts, [...expectedPosts, '/api/send']);
+  const caption = (await prompts())[6];
+  assert.equal(caption.message, 'keep my text');
+  assert(!Object.hasOwn(caption, 'images'));
+
+  posts.length = 0;
+  await stage('paste');
+  await edit('caption with a lost receipt');
+  await fixture.configure({ imageOutcome: 'missing-event' });
+  await key();
+  await until(`${notice}.includes(${JSON.stringify(warning)})`, 'lost screenshot receipt');
+  const received = (await prompts())[7];
+  assert.equal(received.message, 'caption with a lost receipt');
+  assert.deepEqual(received.images, [{ type: 'image', ...png }]);
+  assert.deepEqual(posts, ['/api/screenshot']);
+
+  await fixture.configure({ preState: { sessionId: 'wrong' } });
+  dialog = undefined;
+  acceptDialog = true;
+  await key();
+  await until(`${notice}.includes('Could not verify the Pi session')`, 'unverified retry');
+  assert.match(dialog, /Check the Pi session.*Send this screenshot again/);
+  assert.deepEqual(posts, ['/api/screenshot', '/api/screenshot']);
+  assert.equal((await prompts()).length, 8, 'the rejected retry never reached Pi');
+  await assertCaution();
+
+  dialog = undefined;
+  await dom(`document.getElementById('screenshotRemove').click()`);
+  assert.equal(dialog, undefined, 'removal does not ask for confirmation');
+  assert(await dom(`${label} === '' && ${field}.value === 'caption with a lost receipt'`));
+  await assertCaution();
+  assert.match(await dom(notice), /Check Pi before resending the text/);
+  assert(await dom(`!document.getElementById('screenshotDraft').hidden`));
+  assert.deepEqual(posts, ['/api/screenshot', '/api/screenshot'], 'no implicit text or image POST');
+  assert.equal((await prompts()).length, 8, 'removal never resends the prompt');
   console.log('Offline Chromium screenshot smoke passed');
 } finally {
   if (chrome?.pid && chrome.exitCode === null && chrome.signalCode === null) {
