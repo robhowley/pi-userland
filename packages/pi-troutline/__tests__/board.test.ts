@@ -292,9 +292,35 @@ test('/troutline reports a board bind failure, then starts, attaches and detache
   await emit('agent_settled');
   expect(await state('project')).toMatchObject({ status: 'idle', busy: false, online: true });
   const prompt = 'from browser\n\n\tindented line\n/ordinary text';
-  await send('project', ` \n${prompt}\n `);
-  await waitFor(() => sendUserMessage.mock.calls.length, 'browser input forwarded');
-  expect(sendUserMessage.mock.calls).toEqual([[prompt, undefined]]);
+  const reply = submitGate();
+  const browser = await loadBrowser(async (route, init) => {
+    const response = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (route === '/api/send') await reply.promise;
+    return response;
+  }, 'project');
+  const closeFeed = await connectBrowserFeed(browser);
+  const input = browser.node('input');
+  input.value = ` \n${prompt}\n `;
+  browser.run('updateDraft()');
+  const sent = browser.run('composerKey(key)', { key: draftKey('Enter') });
+  try {
+    expect(input.value).toBe('');
+    expect(browser.node('localPrompts').textContent).toContain('[sending]');
+    await waitFor(() => sendUserMessage.mock.calls.length, 'browser input forwarded');
+    expect(sendUserMessage.mock.calls).toEqual([[prompt, undefined]]);
+    const rows = (await messages('project')) as { id: string; text: string }[];
+    const id = rows.find((row) => row.text === prompt)?.id;
+    expect(id).toBeDefined();
+    await waitFor(() => browser.run('displayed.has(id)', { id }), 'attached SSE before HTTP');
+    expect(browser.node('localPrompts').children).toHaveLength(0);
+  } finally {
+    reply.resolve();
+    await sent;
+    await closeFeed();
+  }
   await command('detach');
   expect(await state('project')).toMatchObject({ status: 'detached', online: false });
   expect(ui.notify).toHaveBeenLastCalledWith('Detached from #project', 'info');
@@ -9482,7 +9508,6 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   await press('Enter');
   expect(posts).toEqual([]);
   expect(input.value).toBe('Review: retained');
-  type('Review: edited');
   for (const unavailable of [{ online: false }, { waiting: true }]) {
     event('channels', [
       lobby,
@@ -9491,10 +9516,13 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
         members: [room.members[0]!, { ...room.members[1]!, ...unavailable }],
       },
     ]);
+    type('Review: edited');
     await press('Enter');
     expect(posts).toEqual([]);
-    expect(input.value).toBe('Review: edited');
+    expect(input.value).toBe('');
+    expect(node('localPrompts').children.at(-1)?.textContent).toContain('[not sent]');
   }
+  type('Review: edited');
   room = { ...room, revision: 2, members: [...room.members, member('third', 'extra')] };
   event('channels', [lobby, room]);
   await press('Enter');
@@ -9517,19 +9545,29 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   delayTail = true;
   event('channels', [lobby, room]);
   type('Review: held');
-  await press('Enter');
-  expect(posts).toHaveLength(1);
+  const sending = press('Enter');
+  expect(input.value).toBe('');
+  expect(node('localPrompts').textContent).toContain('[sending]');
+  expect(posts).toHaveLength(2);
+  expect(posts.at(-1)).toMatchObject({ text: 'Review: held', targetToken: 'fresh' });
+  event('message', accepted.get('sent-2'));
+  expect(node('localPrompts').children.at(-1)?.innerHTML).toContain('Review: held');
+  expect(node('localPrompts').children.at(-1)?.textContent).not.toContain('[sending]');
   event('message', row('overlap'));
   event('message', row('live'));
   release!(snapshot(['old', 'sent-1', 'overlap']));
   await waitFor(
-    () => node('log').children.at(-1)?.innerHTML?.includes('latest 120 rows'),
+    () => node('log').children.some((child) => child.innerHTML?.includes('latest 120 rows')),
     'history reconciled',
   );
-  expect(run('[...displayed.keys()]')).toEqual(['old', 'sent-1', 'overlap', 'live']);
-  expect(input.value).toBe('Review: held');
+  await sending;
+  expect(run('[...displayed.keys()]')).toEqual(['old', 'sent-1', 'overlap', 'sent-2', 'live']);
+  expect(input.value).toBe('');
+  expect(
+    node('localPrompts').children.some((child) => child.innerHTML.includes('Review: held')),
+  ).toBe(false);
   await press('Enter');
-  expect(posts.at(-1)).toMatchObject({ text: 'Review: held', targetToken: 'fresh' });
+  expect(posts).toHaveLength(2); // Never replay implicitly on reconnect or a blank Enter.
 });
 
 test('browser appends literal extension statuses after built-ins and clears them on session change', async () => {
@@ -11259,7 +11297,16 @@ test('the browser composer leaves line breaks to the textarea and sends on trust
     expect(input.value).toBe('');
     expect(cursor.hidden).toBe(false);
     expect(posts.splice(0)).toEqual([
-      ['/api/send', { channel: 'work', view: 'worker', text: prompt, author: 'rob' }],
+      [
+        '/api/send',
+        {
+          channel: 'work',
+          view: 'worker',
+          text: prompt,
+          author: 'rob',
+          submissionId: expect.stringMatching(/^[a-f0-9]{32}$/),
+        },
+      ],
     ]);
   }
 });
@@ -11293,9 +11340,13 @@ test('one multiline composer submission stays one prompt in history and on the w
   const worker = await startControlWorker();
   const gate = path.join(harness.root, 'gate');
   const posts: { channel: string; text: string }[] = [];
+  let dispatch = submitGate();
   const { node, run, event } = await loadBrowser(async (route, init) => {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (route === '/api/send') posts.push({ channel: body.channel, text: body.text });
+    if (route === '/api/send') {
+      posts.push({ channel: body.channel, text: body.text });
+      await dispatch.promise;
+    }
     return Response.json(await harness.request(route, body));
   });
   const submit = async (channel: string, text: string) => {
@@ -11304,10 +11355,22 @@ test('one multiline composer submission stays one prompt in history and on the w
     const input = node('input');
     input.value = text;
     run('updateDraft()');
-    await run('handleSubmit(event)', { event: { preventDefault() {} } });
-    expect(input.value).toBe('');
-    expect(posts.at(-1)).toEqual({ channel, text });
+    dispatch = submitGate();
+    const pending = run('handleSubmit(event)', { event: { preventDefault() {} } });
+    try {
+      expect(input.value).toBe('');
+      expect(node('log').contains(node('localPrompts'))).toBe(true);
+      expect(node('localPrompts').textContent).toContain('[sending]');
+      expect(posts.at(-1)).toEqual({ channel, text });
+      expect(await messages(channel)).not.toContainEqual(
+        expect.objectContaining({ text: text.trim() }),
+      );
+    } finally {
+      dispatch.resolve();
+      await pending;
+    }
     expect(await messages(channel)).toContainEqual(expect.objectContaining({ text: text.trim() }));
+    expect(node('localPrompts').textContent).not.toContain('[sending]');
   };
   const prompts = ['starting', 'idle', 'busy'].map(
     (mode) => ` \n ${mode} prompt α\n\n  indented\n\t/tabbed\n!text\n `,
@@ -11766,7 +11829,12 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   expect(posts.at(-1)).toMatchObject({ channel: 'work', view: 'next', generation: 'fresh' });
   finish({ ok: false, error: 'disconnected' });
   await rejected;
-  expect(input.value).toBe('rejected draft');
+  expect(input.value).toBe('');
+  expect(browser.node('localPrompts').textContent).toContain('[not sent]');
+  const recovery = browser
+    .node('localPrompts')
+    .children[0]?.children.find((el) => el.tagName === 'details');
+  expect(recovery?.children.find((el) => el.tagName === 'textarea')?.value).toBe('rejected draft');
 });
 
 test('/session ignores late status and preserves the draft after navigation or a replacement view', async () => {
@@ -12466,11 +12534,12 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(notice.textContent).toBe('');
   event('channels', [work]);
 
-  type('ordinary draft remains in the composer');
+  type('ordinary text moves out of the composer');
   const prompt = submit();
+  expect(input.value).toBe('');
   reply(Response.json({ ok: false, error: 'pending' }));
   await prompt;
-  expect(input.value).toBe('ordinary draft remains in the composer');
+  expect(node('localPrompts').textContent).toContain('[not sent]');
   expect(node('controlNotice').hidden).toBe(true);
 
   type('/name Before leaving');
@@ -12552,14 +12621,16 @@ test.each([false, true])(
 
       type('second queued text');
       const delayed = enter();
+      expect(input.value).toBe('');
+      expect(node('localPrompts').textContent).toContain('[sending]');
       await waitFor(() => posts.length === 2, 'second send accepted with compaction still held');
       type('new unsent draft');
       releaseReceipt();
       await delayed;
       expect(input.value).toBe('new unsent draft');
-      expect(posts).toEqual([
-        { ok: true, disposition: 'queued' },
-        { ok: true, disposition: 'queued' },
+      expect(posts).toMatchObject([
+        { ok: true, disposition: 'queued', row: { text: first } },
+        { ok: true, disposition: 'queued', row: { text: 'second queued text' } },
       ]);
       expect(await prompts()).toEqual([]);
     } finally {

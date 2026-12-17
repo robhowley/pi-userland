@@ -79,7 +79,7 @@ const WORKER_START_TIMEOUT = 30_000;
 // Match Pi 1.9.0's RPC client budget for input and before_agent_start hooks.
 const SHARED_PROMPT_RPC_TIMEOUT = 30_000;
 // Allow the dialog lifetime, up to three 4 s state probes, and response overhead.
-const SHARED_PROMPT_BROWSER_TIMEOUT = UI_WAIT_LIMIT + SHARED_PROMPT_RPC_TIMEOUT + 16_000;
+const PROMPT_BROWSER_TIMEOUT = UI_WAIT_LIMIT + SHARED_PROMPT_RPC_TIMEOUT + 16_000;
 const MAX_STARTUP_CANCELS = 16;
 const HANDSHAKE_ID = 'troutline-ready';
 const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
@@ -1655,7 +1655,12 @@ async function flushDeferredPrompts(ch, worker) {
   }
 }
 
-function sendPromptToChannel(ch, text, author = 'rob', { position, newChannel } = {}) {
+function sendPromptToChannel(
+  ch,
+  text,
+  author = 'rob',
+  { position, newChannel, submissionId } = {},
+) {
   const info = meta.channels[ch];
   if (!info) return { ok: false, error: 'disconnected' };
 
@@ -1664,13 +1669,8 @@ function sendPromptToChannel(ch, text, author = 'rob', { position, newChannel } 
   const owner = attachments.get(ch);
   const currentWorker = rpcWorkers.get(ch);
   if (currentWorker?.ready && currentWorker.ui.waiting) return { ok: false, error: 'needs-reply' };
-  if (canDeferPrompt(currentWorker))
-    return deferPrompt(
-      ch,
-      currentWorker,
-      { kind: 'chat', author, assistant: false, text },
-      { position },
-    );
+  const prompt = { kind: 'chat', author, assistant: false, text, submissionId };
+  if (canDeferPrompt(currentWorker)) return deferPrompt(ch, currentWorker, prompt, { position });
   if (currentWorker?.ready && currentWorker.compacting) return rejected('unverified');
   if (currentWorker?.deferred?.messages[0] && currentWorker.deferred.messages[0] !== position)
     return rejected('pending');
@@ -1685,24 +1685,19 @@ function sendPromptToChannel(ch, text, author = 'rob', { position, newChannel } 
       });
       return { ok: false, error: 'offline' };
     }
-    const entry = appendMessage(ch, {
-      kind: 'chat',
-      author,
-      assistant: false,
-      text,
-      browserRequest: true,
-    });
-    stream.write(eventFrame('message', entry));
-    return;
+    const row = appendMessage(ch, { ...prompt, browserRequest: true });
+    stream.write(eventFrame('message', row));
+    if (submissionId) return { ok: true, row };
   }
 
   if (info.type === 'rpc') {
     const worker = ensureRpcWorker(ch, { newChannel });
     if (!worker)
       return { ok: false, error: 'Worker unavailable. Check the channel before resending.' };
-    const entry = appendMessage(ch, { kind: 'chat', author, assistant: false, text });
+    const row = appendMessage(ch, prompt);
     if (worker.ready) worker.sendPrompt(text);
-    else worker.pending.push({ id: entry.id, text });
+    else worker.pending.push({ id: row.id, text });
+    if (submissionId) return { ok: true, row };
   }
 }
 
@@ -2603,6 +2598,12 @@ async function verifyReservation(key, worker, hold) {
 
 const sharedPromptDispositions = ['handled', 'started', 'queued'];
 
+function promptSubmissionId(body) {
+  return typeof body.submissionId === 'string' && /^[a-f0-9]{32}$/.test(body.submissionId)
+    ? body.submissionId
+    : undefined;
+}
+
 async function deliverShared(channel, slot, body, payload, author, { mode, submissionId } = {}) {
   const key = slot.name;
   const worker = rpcWorkers.get(key);
@@ -2867,12 +2868,8 @@ async function sharedSend(channel, token, text, body, author, res) {
         ? rejected('unknown')
         : result;
     }
-    const submissionId =
-      typeof body.submissionId === 'string' && /^[a-f0-9]{32}$/.test(body.submissionId)
-        ? body.submissionId
-        : undefined;
     const result = await deliverShared(channel, slot, body, addressed.payload, author, {
-      submissionId,
+      submissionId: promptSubmissionId(body),
     });
     return result.ok && !fencedSlot(meta.channels[room], body, nick) ? rejected('unknown') : result;
   } else {
@@ -5690,10 +5687,15 @@ function renderHtml() {
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
+  function samePromptChannel(prompt, name, roomId, generation) {
+    return prompt.channel === name && prompt.roomId === roomId &&
+      (!!roomId || prompt.generation === (generation ?? null));
+  }
+
   function matchesLocalPrompt(row, prompt) {
-    return prompt && row?.submissionId === prompt.submissionId && row.channel === prompt.channel &&
-      row.roomId === prompt.roomId && row.targetMemberId === prompt.targetMemberId &&
-      row.kind === 'chat' && row.assistant === false;
+    return prompt && row?.submissionId === prompt.submissionId &&
+      samePromptChannel(prompt, row.channel, row.roomId, row.generation) &&
+      row.targetMemberId === prompt.targetMemberId && row.kind === 'chat' && row.assistant === false;
   }
 
   function acceptPromptEcho(row) {
@@ -5716,9 +5718,11 @@ function renderHtml() {
 
   function renderDetachedPrompts() {
     const recovery = el('detachedPrompts');
-    const rows = [...localPrompts.values()].filter(p => p.status !== 'sending' && !channels.some(c => c.roomId === p.roomId));
+    const rows = [...localPrompts.values()].filter(p => !p.receipt && p.status !== 'sending' &&
+      !channels.some(c => samePromptChannel(p, c.name, c.roomId, c.generation)));
     recovery.hidden = !rows.length;
-    recovery.replaceChildren(...rows.map(p => promptRecovery(p, 'Copy draft for #' + p.channel + ' → ' + p.nickAtWrite + ' [' + p.status + ']')));
+    recovery.replaceChildren(...rows.map(p => promptRecovery(p, 'Copy draft for #' + p.channel +
+      (p.nickAtWrite ? ' → ' + p.nickAtWrite : '') + ' [' + p.status + ']')));
   }
 
   function appendLog(node) {
@@ -5728,9 +5732,9 @@ function renderHtml() {
   function renderLocalPrompts() {
     localRows.replaceChildren();
     for (const [id, prompt] of localPrompts) {
-      if (prompt.channel !== currentChannel || prompt.roomId !== logRoomId) continue;
+      if (!samePromptChannel(prompt, currentChannel, logRoomId, logGeneration)) continue;
       const { receipt } = prompt;
-      if (receipt && !loadingHistory && receipt.roomSequence <= tailSequence) {
+      if (receipt && (displayed.has(receipt.id) || (!loadingHistory && logRoomId && receipt.roomSequence <= tailSequence))) {
         // The authoritative snapshot already covers this receipt, even if the row is outside the tail.
         localPrompts.delete(id);
         continue;
@@ -5902,6 +5906,7 @@ function renderHtml() {
     });
     prependStartupSplash();
     for (const msg of pending) {
+      acceptPromptEcho(msg);
       if (roomId ? msg.roomId===roomId && !(msg.roomSequence<=through) : (msg.generation ?? null) === (generation ?? null)) appendMsgDom(msg);
     }
     if (failed) {
@@ -5954,19 +5959,19 @@ function renderHtml() {
     return { target: channels.find(c => c.name === name) || { name } };
   }
 
-  async function postSharedPrompt(prompt, body) {
+  async function postPrompt(prompt, body) {
     let status = 'delivery unknown', error = controlErrors.unknown;
     try {
       const response = await fetch('/api/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Troutline-Room-Request': '1' },
-        signal: AbortSignal.timeout(${SHARED_PROMPT_BROWSER_TIMEOUT}),
+        headers: { 'Content-Type': 'application/json', ...(prompt.roomId && {'X-Troutline-Room-Request': '1'}) },
+        signal: AbortSignal.timeout(${PROMPT_BROWSER_TIMEOUT}),
         body,
       });
       const result = await response.json();
       const row = result?.row;
       if (response.ok && result?.ok === true && matchesLocalPrompt(row, prompt) &&
-          typeof row.id === 'string' && row.id && Number.isSafeInteger(row.roomSequence) && row.roomSequence > 0 &&
+          typeof row.id === 'string' && row.id && (!prompt.roomId || (Number.isSafeInteger(row.roomSequence) && row.roomSequence > 0)) &&
           typeof row.text === 'string' && typeof row.author === 'string') {
         prompt.receipt = row;
       } else if (response.status < 500 && result?.ok === false && typeof result.error === 'string' && result.error !== 'unknown') {
@@ -5995,13 +6000,15 @@ function renderHtml() {
     if (error) return { ok: false, error };
     const connection=connectionEpoch;
     const shared=!!(target.roomId || draftFor?.roomId);
+    if (shared && token.startsWith('!')) return {ok:false,error:'invalid'};
+    const plain = !token.startsWith('/') && !token.startsWith('!') && target.name !== 'lobby';
     const picker = settingsPickerAction(text);
     const workerSession = workerSessionNames.includes(cmd);
     const privateSession = workerSession && cmd !== '/new';
     const scopedSessionCommand = ['/session','/clearqueue','/followup'].includes(cmd);
     const lifecycle=['/invite','/part','/kill','/open','/topic'].includes(cmd);
     if (!shared && cmd==='/invite' && (draftFor?.view!==target.controlView || draftFor?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
-    if (shared && (!controlsConnected || reconciling || loadingHistory || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
+    if (shared && !plain && (!controlsConnected || reconciling || loadingHistory || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
     if (shared && (!draftFor || draftFor.roomId!==target.roomId || draftFor.memberId!==target.memberId || draftFor.targetToken!==target.targetToken || (lifecycle && draftFor.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
     if (picker && target.type !== 'rpc') return {ok:false,error:'settings-worker'};
     if (picker && (!controlsConnected || !target.controlView)) return {ok:false,error:'offline'};
@@ -6041,24 +6048,25 @@ function renderHtml() {
       draftFor = undefined;
       updateComposer();renderRecipient();
     };
-    if (shared && !token.startsWith('/')) {
-      if (!target.online || target.waiting) return {ok:false,error:target.waiting?'needs-reply':'offline'};
-      const { payload } = addressPrompt(text, target.name);
+    if (plain) {
+      const payload = shared ? addressPrompt(text, target.name).payload : text.trim();
       const utf8 = new TextEncoder();
-      if (!isPlainPrompt(payload) || utf8.encode(text).length > 32768) return {ok:false,error:'invalid'};
+      if (shared && (!isPlainPrompt(payload) || utf8.encode(text).length > 32768)) return {ok:false,error:'invalid'};
       if (!ownsDraft(text)) return;
       const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
       const channel = target.name;
       const body = JSON.stringify({ channel, view, generation, ...targetFence(target), text, author: localNick, submissionId });
-      if (utf8.encode(body).length > 65536) return {ok:false,error:'invalid'};
+      if (utf8.encode(body).length > (shared ? 65536 : 8 * 1024 * 1024)) return {ok:false,error:'invalid'};
+      const blocked = shared && (target.waiting ? controlErrors['needs-reply'] : !target.online ? controlErrors.offline : undefined);
       const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId,
-        nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
-        ts: new Date().toISOString(), draft: text, status: 'sending' };
+        generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
+        ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
       clearDraft();
       localPrompts.set(submissionId, prompt);
       renderLocalPrompts();
+      renderDetachedPrompts();
       log.scrollTop = log.scrollHeight;
-      await postSharedPrompt(prompt, body);
+      if (!blocked) await postPrompt(prompt, body);
       return;
     }
     const clearedAlias = !shared && !picker && request?.alias && ownsDraft(text);
@@ -6290,15 +6298,22 @@ function renderHtml() {
   es.addEventListener("message", (e) => {
     const msg = JSON.parse(e.data);
     const pinned = logPinned();
+    if (msg.channel === currentChannel && loadingHistory) {
+      loadingHistory.push(msg);
+      const prompt = localPrompts.get(msg.submissionId);
+      if (matchesLocalPrompt(msg, prompt)) {
+        prompt.receipt = msg;
+        renderLocalPrompts();
+        renderDetachedPrompts();
+        if (pinned) log.scrollTop = log.scrollHeight;
+      }
+      return;
+    }
     if (acceptPromptEcho(msg)) {
       renderLocalPrompts();
       renderDetachedPrompts();
     }
     if (msg.channel !== currentChannel) return;
-    if (loadingHistory) {
-      loadingHistory.push(msg);
-      return;
-    }
     if (logRoomId ? msg.roomId!==logRoomId || msg.roomSequence<=tailSequence : (msg.generation ?? null) !== (logGeneration ?? null)) return;
     const appended = appendMsgDom(msg);
     if (!pinned) return;
@@ -6824,6 +6839,7 @@ async function routeRequest(req, res, url, base, local) {
     const conflict = mutationConflict(ch, body);
     if (conflict) return controlResponse(res, conflict);
     const worker = rpcWorkers.get(ch);
+    const submissionId = promptSubmissionId(body);
     if (text && worker?.extensionCommands && !canDeferPrompt(worker)) {
       const result = await withPromptPosition(ch, worker, async (position) => {
         const prompt = text.trimEnd();
@@ -6831,15 +6847,15 @@ async function routeRequest(req, res, url, base, local) {
           (await deferExtensionMaintenance(
             ch,
             worker,
-            { kind: 'chat', author, assistant: false, text: prompt },
+            { kind: 'chat', author, assistant: false, text: prompt, submissionId },
             position,
             () => (res.destroyed ? rejected('disconnected') : mutationConflict(ch, body)),
-          )) ?? sendPromptToChannel(ch, prompt, author, { position })
+          )) ?? sendPromptToChannel(ch, prompt, author, { position, submissionId })
         );
       });
       return controlResponse(res, result ?? { ok: true });
     }
-    const result = text && sendPromptToChannel(ch, text.trimEnd(), author);
+    const result = text && sendPromptToChannel(ch, text.trimEnd(), author, { submissionId });
     controlResponse(res, result || { ok: true });
     return;
   }
