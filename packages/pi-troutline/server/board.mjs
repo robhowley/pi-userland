@@ -1548,7 +1548,7 @@ function handleRpcEvent(ch, worker, ev) {
     const blocks = Array.isArray(ev.message.content) ? ev.message.content : [];
     const imageError = worker.screenshotRun && ['error', 'aborted'].includes(ev.message.stopReason);
     const finalText = imageError
-      ? 'Pi reported an error or interruption during the screenshot turn. Check the Pi session.'
+      ? 'Screenshot turn failed or was stopped. Check the Pi session.'
       : blocks
           .filter((b) => b.type === 'text')
           .map((b) => b.text)
@@ -5348,6 +5348,11 @@ function renderHtml() {
     return actual && fence?.channel === actual.channel && fence.generation === actual.generation && fence.view === actual.view;
   }
 
+  const screenshotStarted = 'Pi started a turn with an image.';
+  const screenshotBusyNotice = 'Answer any open Pi dialogs and try again when idle.';
+  const screenshotStaleNotice = 'Screenshot not sent: target changed.';
+  const screenshotRetryCheck = ' Check the Pi session before resending.';
+
   function renderScreenshot() {
     const pinned = logPinned();
     const target = screenshotTarget();
@@ -5362,26 +5367,30 @@ function renderHtml() {
     const label = screenshot ? '[' + (screenshot.file.type === 'image/png' ? 'PNG' : 'JPEG') + ' · ' +
       Math.ceil(screenshot.file.size / 1024) + ' KiB → #' + screenshot.fence.channel + ']' : '';
     if (el('screenshotLabel').textContent !== label) el('screenshotLabel').textContent = label;
-    const notice = screenshot?.sending ? 'Sending screenshot…' :
-      [screenshot?.retryNotice, screenshot?.notice || screenshotNotice, stale ? 'Worker or conversation unavailable. To change recipients, remove the screenshot and attach it again.' : ''].filter(Boolean).join(' ');
+    const result = screenshot?.notice || screenshotNotice;
+    const notice = screenshot?.sending ? 'Sending screenshot…' : [
+      screenshot?.retryOutcome ? screenshot.retryOutcome + screenshotRetryCheck : '',
+      stale && result === screenshotStaleNotice ? '' : result,
+      stale ? 'Screenshot target unavailable. Remove and reattach to change recipients.' : '',
+    ].filter(Boolean).join(' ');
     if (el('screenshotNotice').textContent !== notice) el('screenshotNotice').textContent = notice;
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
   function removeScreenshot() {
     if (screenshot?.sending) return;
-    screenshotNotice = screenshot?.retryNotice && composer.value.trim()
-      ? screenshot.retryNotice + ' Check Pi before resending the text.' : '';
+    screenshotNotice = screenshot?.retryOutcome && composer.value.trim()
+      ? screenshot.retryOutcome + ' Check Pi before resending the text.' : '';
     screenshot = undefined;
     renderScreenshot();
     composer.focus();
   }
 
   function stageScreenshot(files, fence) {
-    if (screenshot) screenshot.notice = 'Remove the staged screenshot before attaching another.';
-    else if (!sameScreenshotTarget(fence)) screenshotNotice = 'Select a ready solo browser worker to attach an image.';
-    else if (files.length !== 1 || !['image/png', 'image/jpeg'].includes(files[0].type)) screenshotNotice = 'Choose one PNG or JPEG screenshot.';
-    else if (!files[0].size || files[0].size > ${SCREENSHOT_BYTES}) screenshotNotice = 'Choose a screenshot no larger than 4 MiB.';
+    if (screenshot) screenshot.notice = 'Remove the current screenshot first.';
+    else if (!sameScreenshotTarget(fence)) screenshotNotice = 'Open a ready solo browser worker.';
+    else if (files.length !== 1 || !['image/png', 'image/jpeg'].includes(files[0].type) ||
+        !files[0].size || files[0].size > ${SCREENSHOT_BYTES}) screenshotNotice = 'Choose one nonempty PNG or JPEG up to 4 MiB.';
     else {
       screenshot = { file: files[0], fence };
       screenshotNotice = '';
@@ -5396,12 +5405,11 @@ function renderHtml() {
     const staged = screenshot;
     if (staged.sending) return;
     if (!sameScreenshotTarget(staged.fence)) return renderScreenshot();
-    const removeForText = staged.retryNotice ? '' : ' Use [remove] to keep any text and send it separately.';
     if (currentRoom().busy || currentRoom().waiting) {
-      staged.notice = 'Wait for the worker to be idle and answer any dialogs first.' + removeForText;
+      staged.notice = screenshotBusyNotice;
       return renderScreenshot();
     }
-    if (staged.retryNotice && !confirm(staged.retryNotice + ' Send this screenshot again?')) return;
+    if (staged.retryOutcome && !confirm(staged.retryOutcome + ' Send this screenshot again?')) return;
     const nav = navigation, revision = draftRevision;
     staged.sending = true;
     closeSlash();
@@ -5433,31 +5441,31 @@ function renderHtml() {
       const success = data?.ok === true;
       if (success && screenshot === staged && nav === navigation && revision === draftRevision && !composing && composer.value === text) {
         screenshot = undefined;
-        screenshotNotice = 'Pi accepted the screenshot. This is not provider delivery.';
+        screenshotNotice = screenshotStarted;
         composer.value = '';
         updateDraft();
       } else {
         const error = data?.error;
+        const imageLimits = 'Use a supported PNG or JPEG: up to 4 MiB, 4,096 px per side, and 12 MP. Caption: up to 32 KiB.';
         const failures = {
           'image-rejected': 'Pi rejected the screenshot prompt.',
-          'image-read': 'Could not read the screenshot file.',
-          'image-invalid': 'Use a supported PNG or JPEG within the image limits, and a caption up to 32 KiB.',
-          'image-size': 'Screenshot upload is too large.',
+          'image-read': "Couldn't read the screenshot. Reattach it.",
+          'image-invalid': imageLimits,
+          'image-size': imageLimits,
           'image-command': 'Use a plain caption, not a command.',
-          'image-upload-timeout': 'Screenshot upload took too long.',
-          'image-unsupported': 'The current Pi model does not advertise image input.',
-          stale: 'The worker or conversation changed. This attempt did not send the screenshot.',
-          busy: 'Worker busy, or another upload is in progress. Try again when idle.' + removeForText,
-          unverified: 'Could not verify the Pi session or idle state. This attempt did not send the screenshot.' + removeForText,
+          'image-upload-timeout': 'Upload timed out. Try again.',
+          'image-unsupported': "This model doesn't advertise image input. Switch models.",
+          stale: screenshotStaleNotice,
+          busy: screenshotBusyNotice,
+          unverified: "Couldn't verify Pi was ready. Screenshot not sent.",
           origin: 'Send screenshots from the board page.',
         };
         if (Object.hasOwn(failures, error)) staged.notice = failures[error];
         else {
           staged.notice = '';
-          staged.retryNotice = success ? 'Pi acknowledged this send. Check the session before sending it again.' :
-            error === 'image-dropped' ? 'Pi started a turn without the screenshot. Check the session before retrying.' :
-            error === 'image-handled' ? 'A Pi extension handled the prompt. Screenshot delivery was not confirmed. Check the session before retrying.' :
-            'Screenshot delivery is unknown. Check the Pi session before retrying.';
+          staged.retryOutcome = success ? screenshotStarted :
+            error === 'image-dropped' ? 'Pi started a turn without an image.' :
+            "Couldn't confirm Pi started with an image.";
         }
       }
       renderScreenshot();

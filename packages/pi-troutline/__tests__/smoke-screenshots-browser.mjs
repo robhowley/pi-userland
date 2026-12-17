@@ -101,7 +101,14 @@ try {
   const field = `document.getElementById('input')`;
   const notice = `document.getElementById('screenshotNotice').textContent`;
   const label = `document.getElementById('screenshotLabel').textContent`;
-  const warning = 'Screenshot delivery is unknown. Check the Pi session before retrying.';
+  const outcome = "Couldn't confirm Pi started with an image.";
+  const warning = `${outcome} Check the Pi session before resending.`;
+  const retryQuestion = `${outcome} Send this screenshot again?`;
+  const started = 'Pi started a turn with an image.';
+  const busy = 'Answer any open Pi dialogs and try again when idle.';
+  const unavailable = 'Screenshot target unavailable. Remove and reattach to change recipients.';
+  const unverified = "Couldn't verify Pi was ready. Screenshot not sent.";
+  const shows = (text) => `${notice}.includes(${JSON.stringify(text)})`;
   const assertCaution = async () => {
     const text = await dom(notice);
     assert.doesNotMatch(text, /send it separately/, 'no replay suggestion after uncertainty');
@@ -176,7 +183,7 @@ try {
   await waitFor(async () => (await prompts()).length, 'captioned screenshot in flight');
   await key();
   await fs.writeFile(fixture.gate + '.prompt', '');
-  await until(`${notice}.includes('Pi accepted')`, 'captioned screenshot receipt');
+  await until(shows(started), 'captioned screenshot receipt');
   assert.equal((await prompts()).length, 1);
   assert.equal((await prompts())[0].message, 'first\nsecond');
   assert.deepEqual(posts, ['/api/send', '/api/screenshot'], 'double Enter posts one screenshot');
@@ -208,7 +215,7 @@ try {
   await ctrlC();
   assert(await dom(`${label}.includes('PNG') && ${notice}.includes('Sending screenshot')`));
   await fs.writeFile(fixture.gate + '.prompt', '');
-  await until(`${notice}.includes('Pi accepted')`, 'image-only receipt');
+  await until(shows(started), 'image-only receipt');
   assert.equal((await prompts())[1].message, '');
   for (const prompt of await prompts()) {
     assert.deepEqual(prompt.images, [{ type: 'image', ...png }]);
@@ -243,17 +250,18 @@ try {
     'restored target ready',
   );
   await key();
-  await until(`${notice}.includes('unknown')`, 'unknown displayed');
+  await until(shows(warning), 'unknown displayed');
   await key();
   await waitFor(() => dialog, 'confirm retry of unknown receipt');
-  assert.match(dialog, /Check the Pi session/);
+  assert.equal(dialog, retryQuestion);
   assert.equal((await prompts()).length, 4, 'declining retry sends nothing');
 
   const retryPosts = posts.length;
   await fixture.configure({ preState: { isStreaming: true } });
   acceptDialog = true;
   await key();
-  await until(`${notice}.includes('Worker busy')`, 'retry rejected by server preflight');
+  await until(shows(busy), 'retry rejected by server preflight');
+  assert.equal(await dom(notice), `${warning} ${busy}`);
   await assertCaution();
   assert.deepEqual(posts.slice(retryPosts), ['/api/screenshot']);
   assert.equal((await prompts()).length, 4, 'server busy retry never reached Pi');
@@ -265,7 +273,8 @@ try {
   await until('currentRoom().busy', 'separate held turn makes the browser busy');
   dialog = undefined;
   await key();
-  await until(`${notice}.includes('Wait for the worker to be idle')`, 'locally blocked retry');
+  await until(shows(busy), 'locally blocked retry');
+  assert.equal(await dom(notice), `${warning} ${busy}`);
   await assertCaution();
   assert.equal(dialog, undefined, 'local busy does not ask to retry');
   assert.deepEqual(posts.slice(retryPosts), ['/api/screenshot'], 'local busy adds no POST');
@@ -274,7 +283,7 @@ try {
   await until('!currentRoom().busy', 'separate held turn stopped');
 
   assert((await h.request('/api/send', { ...target, text: '/new' })).ok);
-  await until(`${notice}.includes('attach it again')`, 'stale image visibly bound to the old view');
+  await until(shows(unavailable), 'stale image visibly bound to the old view');
   await edit('editing the caption does not rebind');
   await key();
   assert.equal((await prompts()).length, 5);
@@ -302,7 +311,7 @@ try {
   await stage('drop');
   await edit('cancel this caption');
   await key();
-  assert.match(await dom(notice), /Wait for the worker to be idle.*\[remove\].*send it separately/);
+  assert.equal(await dom(notice), busy);
   assert(await dom(`${label}.includes('PNG') && ${field}.value === 'cancel this caption'`));
   await dom(`${field}.select()`);
   await ctrlC();
@@ -328,13 +337,13 @@ try {
   await edit('keep my text');
   const expectedPosts = ['/api/send'];
   for (const [preState, failure] of [
-    [{ isStreaming: true }, 'Worker busy'],
-    [{ sessionId: 'wrong' }, 'This attempt did not send the screenshot'],
+    [{ isStreaming: true }, busy],
+    [{ sessionId: 'wrong' }, unverified],
   ]) {
     await fixture.configure({ preState });
     await key();
-    await until(`${notice}.includes(${JSON.stringify(failure)})`, failure);
-    assert.match(await dom(notice), /\[remove\].*send it separately/);
+    await until(shows(failure), failure);
+    assert.equal(await dom(notice), failure);
     assert(await dom(`${label}.includes('PNG') && ${field}.value === 'keep my text'`));
     expectedPosts.push('/api/screenshot');
     assert.deepEqual(posts, expectedPosts);
@@ -367,8 +376,9 @@ try {
   dialog = undefined;
   acceptDialog = true;
   await key();
-  await until(`${notice}.includes('Could not verify the Pi session')`, 'unverified retry');
-  assert.match(dialog, /Check the Pi session.*Send this screenshot again/);
+  await until(shows(unverified), 'unverified retry');
+  assert.equal(await dom(notice), `${warning} ${unverified}`);
+  assert.equal(dialog, retryQuestion);
   assert.deepEqual(posts, ['/api/screenshot', '/api/screenshot']);
   assert.equal((await prompts()).length, 8, 'the rejected retry never reached Pi');
   await assertCaution();
@@ -377,8 +387,7 @@ try {
   await dom(`document.getElementById('screenshotRemove').click()`);
   assert.equal(dialog, undefined, 'removal does not ask for confirmation');
   assert(await dom(`${label} === '' && ${field}.value === 'caption with a lost receipt'`));
-  await assertCaution();
-  assert.match(await dom(notice), /Check Pi before resending the text/);
+  assert.equal(await dom(notice), `${outcome} Check Pi before resending the text.`);
   assert(await dom(`!document.getElementById('screenshotDraft').hidden`));
   assert.deepEqual(posts, ['/api/screenshot', '/api/screenshot'], 'no implicit text or image POST');
   assert.equal((await prompts()).length, 8, 'removal never resends the prompt');
