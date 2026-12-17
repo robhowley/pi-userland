@@ -9651,6 +9651,14 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   await post(source);
   await post(underscoreSource);
   await post(inlineOnlySource);
+  const hashes = Array.from({ length: 124 }, (_, i) => i.toString(16).padStart(7, '0'));
+  const codeUrl = 'https://example.org/notes';
+  const longList =
+    hashes
+      .map((hash) => `- \`${hash}\` Record the synthetic build result in its stable fixture.`)
+      .join('\n') + ` \`${codeUrl}\``;
+  expect(longList.length).toBeGreaterThanOrEqual(8_400);
+  await post(longList);
   const human = '- **Human** `human code` ' + citation;
   const notice = '- **Notice** `notice code`';
   await post(human, false);
@@ -9665,7 +9673,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   };
   await fs.appendFile(file, JSON.stringify(legacy) + '\n');
   const originalLog = await fs.readFile(file, 'utf8');
-  const oversized = '**Too long** ' + 'x'.repeat(8192);
+  const oversized = '**Too long** '.padEnd(16_385, 'x');
   await post(oversized);
 
   const fetch = (route: string) => harness.fetchBoard(harness.url + route);
@@ -9677,7 +9685,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   const formattedBodies = log.children.flatMap((row) =>
     row.children.filter((child) => child.className === 'chat-body formatted'),
   );
-  expect(formattedBodies).toHaveLength(3);
+  expect(formattedBodies).toHaveLength(4);
   const body = formattedBodies[0]!;
   expect(formattedBodies[2]).toMatchObject({
     textContent: 'npm test',
@@ -9696,6 +9704,9 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
       ...descendants(child, tag),
     ]);
   const labels = (tag: string) => descendants(body, tag).map((el) => el.textContent);
+  const longBody = formattedBodies[3]!;
+  expect(descendants(longBody, 'code').map((el) => el.textContent)).toEqual([...hashes, codeUrl]);
+  expect(descendants(longBody, 'a')).toEqual([]);
   const literalRows = log.children.map((row) => row.innerHTML).join('\n');
   expect(literalRows).toContain(human.replaceAll('&', '&amp;'));
   for (const text of [notice, legacy.text, oversized]) expect(literalRows).toContain(text);
@@ -9802,7 +9813,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     const saved = (await messages(channel)) as { text: string; assistant?: boolean }[];
     expect(
       saved.filter((row) => row.assistant && row.text !== oversized).map((row) => row.text),
-    ).toEqual([source, underscoreSource, inlineOnlySource, source]);
+    ).toEqual([source, underscoreSource, inlineOnlySource, longList, source]);
     const persisted = await fs.readFile(file, 'utf8');
     expect(persisted.startsWith(originalLog)).toBe(true);
     expect(JSON.parse(persisted.trimEnd().split('\n').at(-1)!).text).toBe(source);

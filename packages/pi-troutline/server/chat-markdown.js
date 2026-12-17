@@ -222,7 +222,7 @@
   }
 
   globalThis.renderAssistantMarkdown = (text) => {
-    if (text.length > 8192 || !/[*_[|`]/.test(text)) return null;
+    if (text.length > 16_384 || !/[*_[|`]/.test(text)) return null;
     try {
       const source = text.replace(/\r\n?/g, '\n');
       const blocks = Lexer.lex(source, { gfm: true, tokenizer: new TranscriptTokenizer() });
