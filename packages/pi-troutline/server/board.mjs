@@ -4124,6 +4124,9 @@ function renderHtml() {
     @media (pointer: coarse) {
       .bitchx-windows button { min-height: 44px; }
     }
+    @media ${narrowChat} and (pointer: coarse) {
+      [data-theme="bitchx"] .bitchx-windows-line { padding-block: 0; }
+    }
 
     .pill {
       font-family: var(--font-mono);
