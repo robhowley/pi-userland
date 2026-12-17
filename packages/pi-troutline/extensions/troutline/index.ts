@@ -656,6 +656,9 @@ export default function (pi: ExtensionAPI) {
         assistant: true,
         kind: 'chat',
         message: text,
+        ...(['error', 'aborted'].includes(event.message.stopReason) && {
+          presentation: 'interrupted',
+        }),
       });
     }
   });

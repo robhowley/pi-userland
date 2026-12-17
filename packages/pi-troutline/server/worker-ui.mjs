@@ -104,8 +104,10 @@ export function createWorkerUi(changed, write) {
       return revision;
     },
     snapshot() {
+      const entry = first();
       return {
-        dialog: first()?.dialog ?? null,
+        // Reading must not reveal an expired request or run its cancellation.
+        dialog: entry && performance.now() < entry.deadline ? entry.dialog : null,
         pending: dialogs.size,
         notice,
         statuses: [...statuses.values()],

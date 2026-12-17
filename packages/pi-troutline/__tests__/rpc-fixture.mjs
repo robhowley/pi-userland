@@ -111,6 +111,7 @@ if (pidFile) {
 }
 let ready = false;
 let nextState;
+let holdStateAfterBatch = false;
 let busy = false;
 let compacting = false;
 let level = 'off';
@@ -211,7 +212,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
           .map((event) => JSON.stringify(event))
           .join('\n') + '\n',
       );
-    else if (commandConfig.holdState && request.id !== 'troutline-ready')
+    else if ((commandConfig.holdState || holdStateAfterBatch) && request.id !== 'troutline-ready')
       void holdReply('state-reply').then(() => reply(data));
     else reply(data);
   } else if (request.type === 'new_session') {
@@ -420,6 +421,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       },
     };
     if (commandConfig.batchPrompt === request.message) {
+      holdStateAfterBatch = commandConfig.holdStateAfterBatch === true;
       const records = [
         { ...response, data: { disposition: 'started' } },
         { type: 'agent_start' },
