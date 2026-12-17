@@ -3754,6 +3754,7 @@ function renderHtml() {
     .workspace:has(#roster:not([hidden])) { flex-direction:column; }
     .workspace:has(#roster:not([hidden])) .nicklist { display:none; }
     #roster:not([hidden]) { display:flex; flex-wrap:wrap; gap:0.3em; padding:4px; border-top:1px solid var(--border); background:var(--panel); }
+    [data-theme="bitchx"] #roster { display: none; }
     #roster button { text-align:left; font:inherit; color:var(--agent); background:transparent; border:1px solid var(--border); overflow-wrap:anywhere; }
     #recipient:not([hidden]) { font:12px var(--font-mono); padding:2px 8px; overflow-wrap:anywhere; }
     body:has(#roster:not([hidden])) .msg .nick { white-space:normal; overflow-wrap:anywhere; }

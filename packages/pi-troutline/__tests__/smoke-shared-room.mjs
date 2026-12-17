@@ -525,10 +525,10 @@ function waitStatus(nick, status) {
   );
 }
 async function shared(a, b, primary, initial) {
-  const rosterText = `document.querySelector('#roster')?.innerText?.replace(/@\\s+/g,'@') || ''`;
+  const scanRows = `${rowList}.filter(r => r.includes('#patch (2 agents'))`;
   async function roster(page) {
     await page.until(
-      `(() => {const t = ${rosterText}; return /@patch\\b/.test(t) && /\\breview\\b/i.test(t) && !/@review/i.test(t) && /default/i.test(t + ' ' + (document.querySelector('[data-member-nick="patch"]')?.getAttribute('aria-label') || ''));})()`,
+      `(() => {const r = document.querySelector('#roster'); const t = r.innerText.replace(/@\\s+/g,'@'); return r.checkVisibility() && /@patch\\b/.test(t) && /\\breview\\b/i.test(t) && !/@review/i.test(t) && /default/i.test(t + ' ' + (document.querySelector('[data-member-nick="patch"]')?.getAttribute('aria-label') || ''));})()`,
       'visible roster with only @patch as default',
     );
   }
@@ -582,7 +582,6 @@ async function shared(a, b, primary, initial) {
   async function scan(page, peer, pattern) {
     const before = await tail();
     const beforePosts = page.posts();
-    const scanRows = `${rowList}.filter(r => r.includes('@patch') && /\\breview\\b/i.test(r) && /\\b2\\b/.test(r))`;
     const old = await page.dom(`${scanRows}.length`);
     const peerCount = await peer.dom(`${scanRows}.length`);
     await page.edit('/scan');
@@ -601,7 +600,13 @@ async function shared(a, b, primary, initial) {
   }
 
   await a.send('/invite review');
-  for (const page of pages) await roster(page);
+  for (const page of pages) {
+    await page.until(
+      `document.querySelector('#recipient').checkVisibility() && document.querySelector('#recipient').textContent.startsWith('To patch (default)')`,
+      'shared recipient shown on join in BitchX',
+    );
+    assert.equal(await page.dom(`${scanRows}.length`), 0, 'Join printed a scan automatically');
+  }
   const [, { pid: review }] = await launched(2);
   assert.notEqual(review, primary);
   const reviewStart = await history(review, []);
@@ -617,7 +622,7 @@ async function shared(a, b, primary, initial) {
   await b.edit('rev');
   await b.key('Tab', 'Tab', 9);
   await b.until(
-    `document.querySelector('#input').value === 'review: ' && /review/i.test(document.querySelector('#recipient').innerText)`,
+    `document.querySelector('#input').value === 'review: ' && document.querySelector('#recipient').checkVisibility() && document.querySelector('#recipient').textContent.startsWith('To review')`,
     'nick completion previews review without sending',
   );
   await prompts(sends);
@@ -642,7 +647,7 @@ async function shared(a, b, primary, initial) {
     'Shared routing: distinct workers/contexts/files and pinned cwd; addressed, ordinary, board-only and manual excerpt cases.',
   );
 
-  await scan(a, b, 'idle');
+  await scan(a, b, '@patch \\[default, idle\\], review \\[idle\\]');
   const unchanged = await tail();
   const direct = await h.fetchBoard(h.url + '/api/send', {
     method: 'POST',
@@ -685,18 +690,36 @@ async function shared(a, b, primary, initial) {
         deviceScaleFactor: 1,
         mobile: false,
       });
-      await roster(a);
+      const selectors = ['#input', '#log', '#recipient'];
+      if (theme === 'bitchx') {
+        assert(
+          await a.dom(`(() => {
+            const roster = document.querySelector('#roster');
+            const log = document.querySelector('#log').getBoundingClientRect();
+            const workspace = document.querySelector('.workspace').getBoundingClientRect();
+            return !roster.getClientRects().length && Math.abs(log.bottom - workspace.bottom) < 1;
+          })()`),
+          `BitchX roster still takes up space at ${width}px`,
+        );
+      } else {
+        await roster(a);
+        selectors.push('#roster', '[data-member-nick="patch"]', '[data-member-nick="review"]');
+      }
       const fits = await a.dom(
-        `(() => { const visible = n => {const r=n?.getBoundingClientRect();return r && r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= innerWidth+1 && r.top >= -1 && r.bottom <= innerHeight+1}; return document.documentElement.scrollWidth <= innerWidth+1 && ['#input','#log','#roster','[data-member-nick="patch"]','[data-member-nick="review"]'].every(s => Array.from(document.querySelectorAll(s)).some(visible)); })()`,
+        `(() => { const visible = n => {const r=n?.getBoundingClientRect();return r && r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= innerWidth+1 && r.top >= -1 && r.bottom <= innerHeight+1}; return document.documentElement.scrollWidth <= innerWidth+1 && ${JSON.stringify(selectors)}.every(s => Array.from(document.querySelectorAll(s)).some(visible)); })()`,
       );
-      assert(fits, `Roster, history or composer clipped at ${theme} ${width}px`);
+      assert(fits, `Shared room controls or history clipped at ${theme} ${width}px`);
       await labeled(a);
+    }
+    if (theme === 'mirc' || theme === 'irssi') {
+      await a.dom(`document.querySelector('[data-member-nick="review"]').click()`);
+      assert.equal(await a.dom(`document.querySelector('#input').value`), 'review: ');
     }
   }
   await a.cdp('Emulation.clearDeviceMetricsOverride');
   await sameTranscript();
   console.log(
-    'Layout: visible roster, labels, log and composer at 1240px and 390px in nine skins (not a pixel comparison).',
+    'Layout: roster hidden without a gap in BitchX and visible in eight other skins at 1240px and 390px; log, recipient and composer fit.',
   );
 
   await a.edit('review: SMOKE-STALE');
@@ -824,9 +847,10 @@ async function shared(a, b, primary, initial) {
   for (const page of pages) page.connected(true);
   for (const page of pages)
     await page.until(
-      `!document.body.innerText.toLowerCase().includes('[state: disconnected]') && (${rosterText}).toLowerCase().includes('offline')`,
-      'offline members after reconnect',
+      `document.querySelector('#recipient').textContent.startsWith('To patch (default) · offline')`,
+      'offline primary after reconnect',
     );
+  await scan(a, b, '@patch \\[default, offline\\], review \\[offline\\]');
   await sameTranscript();
   await launched(2);
   await b.send('/open --nick review');
