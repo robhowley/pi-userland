@@ -11191,18 +11191,43 @@ test('WHOIS renders a private BitchX notice for an exact shared nick', async () 
   const room = await enroll(worker, 'work');
   const primary = room.members[0]!;
   const guest = room.members[1]!;
-  const pid = (await worker.workerStarts()).at(-1)!.pid;
+  const [primaryStart, guestStart] = await worker.workerStarts();
+  const pid = guestStart!.pid;
+  const tail = 'x'.repeat(256);
+  const guestUi = [
+    uiRecord('first', 'setStatus', { statusKey: 'z', statusText: 'stale status' }),
+    uiRecord('second', 'setStatus', {
+      statusKey: 'a',
+      statusText: 'cache 92%\n| fake row\u202e\u2028  <b>plain & exact</b>  ' + tail,
+    }),
+    uiRecord('updated', 'setStatus', { statusKey: 'z', statusText: 'current guest status' }),
+    uiRecord('widget', 'setWidget', { widgetKey: 'private', widgetLines: ['private widget'] }),
+    uiRecord('notice', 'notify', { message: 'private notice' }),
+  ];
+  await emitMemberEvents(
+    primaryStart!.pid,
+    uiRecord('primary', 'setStatus', { statusKey: 'z', statusText: 'primary strip' }),
+  );
+  await emitMemberEvents(pid, ...guestUi);
   await waitFor(async () => {
     const current = (await sharedRoom('work')).members[1] as SharedMember & {
       readout: SessionReadout | null;
       slashNames: string[];
     };
     return (
-      current.readout?.contextUsage?.percent === 42.04 && current.slashNames.includes('Inspect')
+      current.readout?.contextUsage?.percent === 42.04 &&
+      current.slashNames.includes('Inspect') &&
+      current.uiRevision === guest.uiRevision + guestUi.length
     );
-  }, 'guest readout and slash registry');
+  }, 'guest readout, slash registry and extension UI');
+  await waitFor(
+    async () => (await sharedRoom('work')).members[0]!.uiRevision > primary.uiRevision,
+    'primary extension status',
+  );
   const posts: unknown[] = [];
+  const requests: string[] = [];
   const browser = await loadBrowser(async (route, init) => {
+    requests.push(route);
     if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
     return harness.fetchBoard(
       harness.url + route,
@@ -11215,6 +11240,8 @@ test('WHOIS renders a private BitchX notice for an exact shared nick', async () 
   const input = node('input');
   const submit = (text: string) => submitBrowserCommand(browser, text);
   event('channels', await harness.request('/api/channels'));
+  const strip = node('extensionStatus');
+  await waitFor(() => strip.textContent === '[primary strip]', 'selected primary status strip');
   const selected = () =>
     run(
       'JSON.stringify([statusMemberId, controlView, uiSelection, sendTarget("prompt").target.memberId])',
@@ -11270,6 +11297,7 @@ test('WHOIS renders a private BitchX notice for an exact shared nick', async () 
     const saved = await fs.readFile(journal, 'utf8');
     const rpc = await worker.commands();
     const count = notices().length;
+    const requestCount = requests.length;
     Object.assign(log, { scrollHeight: 200, clientHeight: 100, scrollTop: 10 });
     const command = '/WhOiS ReViEw';
     await submit(command);
@@ -11289,6 +11317,8 @@ test('WHOIS renders a private BitchX notice for an exact shared nick', async () 
           '| State   : busy',
           '| Model   : hidden-provider/hidden-model (thinking: off)',
           '| Context : 42.0% / 128k token window (last reported)',
+          '| Status  : current guest status',
+          '| Status  : cache 92%�| fake row��  &lt;b&gt;plain &amp; exact&lt;/b&gt;  ' + tail,
         ].join('\n'),
     );
     if (process.env['TROUTLINE_PRINT_WHOIS'] === '1') console.log(rendered.replace(marker, '*** '));
@@ -11306,6 +11336,8 @@ test('WHOIS renders a private BitchX notice for an exact shared nick', async () 
       },
     ]);
     expect(selected()).toBe(before);
+    expect(strip.textContent).toBe('[primary strip]');
+    expect(requests.slice(requestCount)).toEqual(['/api/send']);
     expect(await worker.commands()).toEqual(rpc);
     expect(await harness.request('/api/channels')).toEqual(channelSnapshot);
     expect(JSON.stringify(channelSnapshot)).not.toContain(session);
@@ -11323,16 +11355,19 @@ test('WHOIS renders a private BitchX notice for an exact shared nick', async () 
   expect(notices().at(-1)?.innerHTML).toMatch(
     /^<span class="ts"><\/span>--> WHOIS work \(primary in #work\)\n/,
   );
+  expect(notices().at(-1)?.innerHTML.split('\n').slice(6)).toEqual(['| Status  : primary strip']);
+  const { uiRevision } = (await sharedRoom('work')).members[1]!;
   await emitMemberEvents(
     pid,
     uiRecord('whois-dialog', 'confirm', { title: 'private dialog', message: '?' }),
   );
   await waitFor(
-    async () => (await sharedRoom('work')).members[1]!.uiRevision !== guest.uiRevision,
+    async () => (await sharedRoom('work')).members[1]!.uiRevision !== uiRevision,
     'dialog published',
   );
   await submit('/whois review');
   expect(notices().at(-1)?.innerHTML).toContain('| State   : waiting for reply');
+  expect(notices().at(-1)?.innerHTML).not.toContain('private dialog');
   await emitMemberEvents(pid, { type: 'compaction_start', reason: 'manual' });
   await waitFor(
     async () => (await sharedRoom('work')).members[1]!.status === 'compacting',

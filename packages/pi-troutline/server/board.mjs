@@ -2427,6 +2427,7 @@ function inspectNick(channel, body) {
       : 'worker';
   const readout = online ? owner.readout : null;
   const context = readout?.contextUsage;
+  const statuses = online && type === 'rpc' ? worker.ui.snapshot().statuses : [];
   const field = (value) =>
     typeof value === 'string' && value
       ? value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '�')
@@ -2440,6 +2441,7 @@ function inspectNick(channel, body) {
       `| State   : ${state}`,
       `| Model   : ${field(readout && `${readout.provider}/${readout.modelId} (thinking: ${readout.level})`)}`,
       `| Context : ${context ? `${context.percent === null ? 'unknown' : context.percent.toFixed(1) + '%'} / ${formatTokens(context.contextWindow)} token window (last reported)` : 'unavailable'}`,
+      ...statuses.map((text) => `| Status  : ${field(text)}`),
     ].join('\n'),
   };
 }
