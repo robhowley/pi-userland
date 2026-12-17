@@ -8483,6 +8483,8 @@ async function loadBrowser(
     EventSource: class {
       addEventListener = listeners.set.bind(listeners);
     },
+    setTimeout,
+    clearTimeout,
     setInterval: () => 1,
     clearInterval: vi.fn(),
     performance: { now: () => 0 },
@@ -8507,6 +8509,226 @@ async function loadBrowser(
     event: (name: string, data?: unknown) => listeners.get(name)!({ data: JSON.stringify(data) }),
   };
 }
+
+test('channel history shows cold loading, retries stalled bodies, and previews the last known rows on revisit', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const rooms = [
+    { name: 'lobby', type: 'lobby' },
+    { name: 'work', type: 'rpc' },
+  ];
+  const requests: {
+    init: (RequestInit & { cache?: string }) | undefined;
+    reply: (response: Response) => void;
+  }[] = [];
+  const { node, run, event, storage } = await loadBrowser(async (route, init) => {
+    if (route === '/api/channels') return Response.json(rooms);
+    if (route === '/api/messages?channel=work')
+      return new Promise((reply) => requests.push({ init, reply }));
+    expect(route).toBe('/api/messages?channel=lobby');
+    return Response.json([]);
+  });
+  let expire!: () => void;
+  run('0', {
+    setTimeout: (fn: () => void, ms: number) => {
+      expect(ms).toBe(5000);
+      expire = fn;
+      return 1;
+    },
+    clearTimeout: () => {},
+  });
+  const log = node('log');
+  const notice = node('historyNotice');
+  const status = node('historyStatus');
+  const retry = node('historyRetry');
+  const row = (id: string) => ({ id, channel: 'work', kind: 'chat', author: 'rob', text: id });
+  const rows = () => run('[...displayed.keys()]');
+  const switching = run("switchChannel('work')");
+  expect(log.children).toEqual([notice]);
+  expect(notice.hidden).toBe(false);
+  expect(status.textContent).toBe('Loading #work history…');
+  expect(retry.hidden).toBe(true);
+  requests[0]!.reply(new Response(null, { status: 503 }));
+  await switching;
+  expect(status.textContent).toBe('Could not load #work history.');
+  expect(log.contains(notice)).toBe(true);
+  expect(retry.hidden).toBe(false);
+
+  const retrying = retry.onclick!();
+  let finishBody!: (rows: object[]) => void;
+  requests[1]!.reply(
+    Object.assign(Response.json([]), {
+      json: () =>
+        new Promise((resolve) => {
+          finishBody = resolve;
+        }),
+    }),
+  );
+  await waitFor(() => finishBody, 'stalled history body');
+  expire();
+  await retrying;
+  finishBody([row('late body')]);
+  expect(requests[1]!.init?.signal?.aborted).toBe(true);
+  expect(retry.hidden).toBe(false);
+  const loading = retry.onclick!();
+  requests[2]!.reply(Response.json([row('saved')]));
+  await loading;
+  expect(rows()).toEqual(['saved']);
+  expect(log.contains(notice)).toBe(false);
+  event('message', row('known live'));
+
+  await run("switchChannel('lobby')");
+  const revisiting = run("switchChannel('work')");
+  expect(rows()).toEqual(['saved', 'known live']);
+  expect(log.firstElementChild).toBe(notice);
+  expect(status.textContent).toBe('Refreshing #work history…');
+  expect(requests[3]!.init?.cache).toBe('no-store');
+  requests[3]!.reply(Response.json([row('new tail')]));
+  await revisiting;
+  expect(rows()).toEqual(['new tail']);
+  expect(log.contains(notice)).toBe(false);
+  expect([...storage.keys()]).toEqual(['pi_troutline_channel', 'pi_troutline_theme']);
+});
+
+test.each(['headers', 'body', 'error', 'roster'])(
+  'obsolete channel history %s cannot affect an A to B to A switch',
+  async (phase) => {
+    harness = await setup();
+    await harness.startBoard();
+    const rooms = [
+      { name: 'lobby', type: 'lobby' },
+      { name: 'work', type: 'rpc', generation: 'current' },
+    ];
+    const obsolete = {
+      id: 'obsolete',
+      channel: 'work',
+      kind: 'chat',
+      author: 'rob',
+      text: 'obsolete',
+    };
+    const snapshot = (id: string) =>
+      Response.json([{ ...obsolete, id, text: id }], {
+        headers: { 'X-Troutline-Generation': 'current' },
+      });
+    let work = 0,
+      roster = 0;
+    let signal: AbortSignal | null | undefined, rosterSignal: AbortSignal | null | undefined;
+    let finish!: () => void;
+    const { node, run } = await loadBrowser(async (route, init) => {
+      if (route === '/api/channels') {
+        if (++roster === 1) return Response.json(rooms);
+        rosterSignal = init?.signal;
+        return Object.assign(Response.json([]), {
+          json: () =>
+            new Promise((resolve) => {
+              finish = () => resolve([rooms[0]]);
+            }),
+        });
+      }
+      if (route !== '/api/messages?channel=work') return Response.json([]);
+      if (++work > 1) return snapshot('current');
+      signal = init?.signal;
+      if (phase === 'roster')
+        return Response.json([], { headers: { 'X-Troutline-Generation': 'other' } });
+      if (phase === 'body')
+        return Object.assign(snapshot('unused'), {
+          json: () =>
+            new Promise((resolve) => {
+              finish = () => resolve([obsolete]);
+            }),
+        });
+      return new Promise((resolve, reject) => {
+        finish = () =>
+          phase === 'error' ? reject(new Error('late error')) : resolve(snapshot('obsolete'));
+      });
+    });
+    const opening = run("switchChannel('work')");
+    await waitFor(() => finish, 'first history phase');
+    if (phase === 'roster') expect(rosterSignal).toBe(signal);
+    await run("switchChannel('lobby')");
+    await run("switchChannel('work')");
+    expect(signal?.aborted).toBe(true);
+    await opening;
+    finish();
+    await delay(0);
+    expect(run('[...displayed.keys()]')).toEqual(['current']);
+    expect(run('currentRoom().generation')).toBe('current');
+    expect(node('historyNotice').hidden).toBe(true);
+  },
+);
+
+test('shared channel history preserves receipts and reconciles live rows only with a successful current snapshot', async () => {
+  harness = await setup();
+  await harness.startBoard();
+  const lobby = { name: 'lobby', type: 'lobby' };
+  let room = { name: 'work', type: 'rpc', roomId: 'room', queuedPromptIds: ['saved'] };
+  const row = (id: string, roomSequence: number) => ({
+    id,
+    roomId: room.roomId,
+    roomSequence,
+    channel: 'work',
+    kind: 'chat',
+    author: 'rob',
+    assistant: false,
+    text: id,
+  });
+  const requests: ((response: Response) => void)[] = [];
+  const snapshot = (through: number, rows: object[] = [], roomId = room.roomId) =>
+    Response.json(rows, {
+      headers: { 'X-Troutline-Room': roomId, 'X-Troutline-Room-Sequence': String(through) },
+    });
+  const { node, run, event } = await loadBrowser(async (route) => {
+    if (route === '/api/channels') return Response.json([lobby, room]);
+    if (route === '/api/messages?channel=work') return new Promise((reply) => requests.push(reply));
+    return Response.json([]);
+  });
+  const saved = { ...row('saved', 8), submissionId: 'submission' };
+  const rows = () => run('[...displayed.keys()]');
+  const visit = run("switchChannel('work')");
+  requests[0]!(snapshot(8, [saved]));
+  await visit;
+  await run("switchChannel('lobby')");
+  const revisit = run("switchChannel('work')");
+  expect(rows()).toEqual(['saved']);
+  expect(node('log').querySelector('.chat-human')?.querySelector('.chat-body')?.textContent).toBe(
+    'saved [queued]',
+  );
+  run("localPrompts.set('submission', {...saved, receipt: saved}); renderLocalPrompts()", {
+    saved,
+  });
+  expect(run('localPrompts.has("submission")')).toBe(true);
+  event('message', { ...row('wrong room', 9), roomId: 'replaced' });
+  event('message', row('buffered', 9));
+  requests[1]!(new Response('{', { headers: snapshot(100).headers }));
+  await revisit;
+  expect(run('tailSequence')).toBe(0);
+  expect(run('localPrompts.has("submission")')).toBe(true);
+  expect(rows()).toEqual(['saved', 'buffered']);
+
+  const retry = node('historyRetry').onclick!();
+  expect(rows()).toEqual(['saved', 'buffered']);
+  event('message', row('outside tail', 9));
+  event('message', row('overlap', 10));
+  event('message', row('live', 11));
+  requests[2]!(snapshot(10, [saved, row('overlap', 10)]));
+  await retry;
+  event('message', row('live', 11));
+  event('message', row('late old frame', 7));
+  expect(rows()).toEqual(['saved', 'overlap', 'live']);
+  expect(run('localPrompts.has("submission")')).toBe(false);
+
+  await run("switchChannel('lobby')");
+  room = { ...room, roomId: 'new room', queuedPromptIds: [] };
+  event('channels', [lobby, room]);
+  const replacing = run("switchChannel('work')");
+  expect(rows()).toEqual([]);
+  expect(node('historyStatus').textContent).toBe('Loading #work history…');
+  requests[3]!(snapshot(200, [saved], 'room'));
+  await replacing;
+  expect(rows()).toEqual([]);
+  expect(node('historyRetry').hidden).toBe(false);
+  expect(run('tailSequence')).toBe(0);
+});
 
 function submitBrowserCommand(browser: Awaited<ReturnType<typeof loadBrowser>>, text: string) {
   const input = browser.node('input');
@@ -10435,6 +10657,7 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   ).toContain('last known');
   delayTail = true;
   event('channels', [lobby, room]);
+  expect(run('displayed.has("old") && reconciling && !controlsConnected')).toBe(true);
   type('Review: held');
   const sending = press('Enter');
   expect(input.value).toBe('');
@@ -10950,7 +11173,10 @@ test('/view changes only browser rendering for loaded, live and previous chat', 
   const calls: string[] = [];
   const fetch = async (route: string) => {
     calls.push(route);
-    return Response.json(route === '/api/channels' ? [room] : [saved, notice]);
+    if (route === '/api/channels') return Response.json([room]);
+    return Response.json([saved, notice], {
+      headers: { 'X-Troutline-Generation': room.generation },
+    });
   };
   const browser = await loadBrowser(fetch, 'work', 'mirc', {}, true);
   const { node, storage, run, event } = browser;
@@ -11201,6 +11427,55 @@ test('/paste picks exact saved rows and keeps the quote scoped and independent o
   expect(dialog.open).toBe(false);
   expect(node('input').value).toBe('Do not overwrite the patch draft');
 });
+
+test.each(['picker', 'target dialog'] as const)(
+  '/paste %s lifecycle when fresh history replaces cached rows',
+  async (stage) => {
+    harness = await setup();
+    await harness.startBoard();
+    const rooms = [
+      { name: 'lobby', type: 'lobby' },
+      { name: 'work', type: 'rpc' },
+    ];
+    const row = {
+      id: 'saved',
+      channel: 'work',
+      kind: 'chat',
+      assistant: false,
+      author: 'rob',
+      text: 'Cached board row',
+      ts: '2026-01-01T00:00:00.000Z',
+    };
+    let reply!: (response: Response) => void;
+    let workReads = 0;
+    const browser = await loadBrowser(async (route) => {
+      if (route === '/api/channels') return Response.json(rooms);
+      if (route === '/api/messages?channel=lobby') return Response.json([]);
+      expect(route).toBe('/api/messages?channel=work');
+      return ++workReads === 1 ? Response.json([row]) : new Promise((resolve) => (reply = resolve));
+    });
+    const { node, run } = browser;
+    await run("switchChannel('work')");
+    await run("switchChannel('lobby')");
+    const revisiting = run("switchChannel('work')");
+    const dialog = node('pasteDialog');
+    try {
+      await submitBrowserCommand(browser, '/paste');
+      const pick = dialog.children.find((entry) => entry.className === 'paste-rows')!.children[0]!;
+      expect(dialog.open).toBe(true);
+      expect(pick.textContent).toContain(row.text);
+      if (stage === 'target dialog') {
+        await pick.onclick?.();
+        expect(dialog.textContent).toContain('Choose a browser worker');
+      }
+    } finally {
+      reply(Response.json([{ ...row, text: 'Fresh board row' }]));
+      await revisiting;
+    }
+    expect(run("displayed.get('saved').row.text")).toBe('Fresh board row');
+    expect(dialog.open).toBe(stage === 'target dialog');
+  },
+);
 
 test('quoted send rejects an old Pi conversation even with the current member view and never routes through slash handling', async () => {
   harness = await setup();
@@ -13516,9 +13791,10 @@ test('browser number shortcuts follow the channel buttons and preserve history a
     requests.push(`${init?.method ?? 'GET'} ${route}`);
     if (route === '/api/channels') return Response.json([lobby, work, ...rooms]);
     const channel = new URL(route, harness.url).searchParams.get('channel');
-    return Response.json([
-      { channel, kind: 'system', text: `History for #${channel}`, generation: 'fresh' },
-    ]);
+    return Response.json(
+      [{ channel, kind: 'system', text: `History for #${channel}`, generation: 'fresh' }],
+      { headers: channel === 'work' ? { 'X-Troutline-Generation': work.generation } : {} },
+    );
   });
   const input = node('input');
   const log = node('log');
@@ -13861,7 +14137,7 @@ test('same-channel generation replaces an in-flight history fetch and separates 
     queuedPromptIds: ['before'],
   };
   const fresh = { ...old, generation: 'fresh', controlView: 'next', queuedPromptIds: ['after'] };
-  const history: ((rows: object[]) => void)[] = [];
+  const history: ((rows: object[], generation?: string) => void)[] = [];
   const posts: Record<string, unknown>[] = [];
   let finish!: (data: object) => void;
   const browser = await loadBrowser(async (route, init) => {
@@ -13872,8 +14148,17 @@ test('same-channel generation replaces an in-flight history fetch and separates 
         finish = (data) => resolve(Response.json(data));
       });
     }
-    if (route.endsWith('=work'))
-      return new Promise((resolve) => history.push((rows) => resolve(Response.json(rows))));
+    if (route.endsWith('=work')) {
+      return new Promise((resolve) =>
+        history.push((rows, generation) =>
+          resolve(
+            Response.json(rows, {
+              headers: generation ? { 'X-Troutline-Generation': generation } : {},
+            }),
+          ),
+        ),
+      );
+    }
     return Response.json([]);
   });
   const opening = browser.run("switchChannel('work')");
@@ -13887,7 +14172,7 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   expect(browser.run('document.activeElement')).toBe(log);
   const oldRow = { id: 'before', channel: 'work', kind: 'chat', author: 'rob', text: 'old marker' };
   const newRow = { ...oldRow, id: 'after', text: 'new marker', generation: 'fresh' };
-  history[1]!([oldRow]);
+  history[1]!([oldRow], fresh.generation);
   await waitFor(
     () =>
       browser
@@ -13913,7 +14198,7 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   const returning = browser.run("switchChannel('work')");
   browser.event('message', newRow);
   browser.event('channels', [lobby, { ...fresh, queuedPromptIds: [] }]);
-  history[2]!([oldRow, newRow]);
+  history[2]!([oldRow, newRow], fresh.generation);
   await returning;
   expect(log.children.filter((el) => el.innerHTML?.includes('new marker'))).toHaveLength(1);
   expect(promptSuffix(browser, 'before')).toBeUndefined();
@@ -14492,8 +14777,9 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   const requests: unknown[] = [];
   let reply!: (response: Response) => void;
   let loseReply!: (error: Error) => void;
+  let roster = [work];
   const { node, run, event } = await loadBrowser(async (route, init) => {
-    if (route === '/api/channels') return Response.json([work]);
+    if (route === '/api/channels') return Response.json(roster);
     if (route === '/api/send') {
       requests.push(JSON.parse(init!.body as string));
       return new Promise<Response>((resolve, reject) => {
@@ -14501,7 +14787,9 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
         loseReply = reject;
       });
     }
-    return Response.json([]);
+    return Response.json([], {
+      headers: route.endsWith('=work') ? { 'X-Troutline-Generation': roster[0]!.generation } : {},
+    });
   }, 'work');
   event('channels', [work]);
   const input = node('input');
@@ -14648,7 +14936,8 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   type('/name Before the switch');
   const oldRename = submit();
   type('/compact');
-  event('channels', [{ ...work, controlView: 'next-view', generation: 'next-generation' }]);
+  roster = [{ ...work, controlView: 'next-view', generation: 'next-generation' }];
+  event('channels', roster);
   reply(Response.json({ ok: true }));
   await oldRename;
   expect(notice.textContent).toBe('');
@@ -14664,7 +14953,8 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   type('/name Before reconnect');
   const replaced = submit();
   event('error');
-  event('channels', [{ ...work, controlView: 'next-view', generation: 'later-generation' }]);
+  roster = [{ ...work, controlView: 'next-view', generation: 'later-generation' }];
+  event('channels', roster);
   loseReply(new Error('fixture connection lost'));
   await replaced;
   expect(input.value).toBe('');
@@ -16908,10 +17198,13 @@ test('BitchX prepends startup when selected after history and live rows', async 
     async (route) =>
       route === '/api/channels'
         ? Response.json([work])
-        : Response.json([
-            { ...row, text: 'previous' },
-            { ...row, generation: work.generation, text: 'stored' },
-          ]),
+        : Response.json(
+            [
+              { ...row, text: 'previous' },
+              { ...row, generation: work.generation, text: 'stored' },
+            ],
+            { headers: { 'X-Troutline-Generation': work.generation } },
+          ),
     'work',
     'mirc',
   );

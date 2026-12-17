@@ -4778,6 +4778,7 @@ function renderHtml() {
       overflow: auto;
       flex-shrink: 0;
     }
+    #historyNotice { position: sticky; top: 0; z-index: 1; }
     .pill:disabled { opacity: .55; cursor: default; }
     .control-result {
       font: 12px var(--font-mono);
@@ -4904,7 +4905,13 @@ function renderHtml() {
   <div class="board-main">
     <div class="worker-startup"><span id="workerStartupPhase" role="status"></span><span id="workerStartupTime" aria-live="off"></span></div>
     <div class="workspace">
-      <div class="log" id="log" tabindex="0" role="region" aria-label="Channel log"><div id="localPrompts"></div></div>
+      <div class="log" id="log" tabindex="0" role="region" aria-label="Channel log">
+        <div class="session-notice" id="historyNotice" hidden>
+          <span class="control-result" id="historyStatus" role="status"></span>
+          <button class="pill" id="historyRetry" type="button" hidden>Retry</button>
+        </div>
+        <div id="localPrompts"></div>
+      </div>
       <aside class="nicklist" id="nicklist"></aside>
       <aside id="roster" aria-label="Channel members" hidden></aside>
     </div>
@@ -4998,6 +5005,10 @@ function renderHtml() {
     for (const ch of list) ch.startup = startupClock(ch.startup, previous.get(ch.name));
     closedRooms = list.filter(c => c.closed);
     channels = list.filter(c => !c.closed);
+    for (const [name, cached] of historyCache) {
+      const room = channels.find(c => c.name === name);
+      if (!room || !sameHistoryFence(room, cached)) historyCache.delete(name);
+    }
     rosterNeedsRefresh = false;
     renderQueuedPrompts();
     renderDetachedPrompts();
@@ -5027,7 +5038,10 @@ function renderHtml() {
   let navigation = 0;
   let displayed = new Map();
   let queuedPromptIds = new Set();
-  let loadingHistory;
+  let loadingHistory, historyFailed = false;
+  let previewIds = new Set();
+  const historyCache = new Map();
+  const historyCacheRows = 120, historyCacheChannels = 8;
   let showedStartup = false;
   let controlsConnected = false;
   let controlView = null;
@@ -5081,6 +5095,7 @@ function renderHtml() {
   const composer = el('input');
   const log = el('log');
   const localRows = el('localPrompts');
+  const historyNotice = el('historyNotice'), historyStatus = el('historyStatus'), historyRetry = el('historyRetry');
   const workerStartupPhase = el('workerStartupPhase');
   const workerStartupTime = el('workerStartupTime');
   const screenshotFile = el('screenshotFile');
@@ -5291,7 +5306,7 @@ function renderHtml() {
 
   function screenshotTarget() {
     const channel = currentRoom();
-    if (!controlsConnected || reconciling || loadingHistory || logChannel !== currentChannel ||
+    if (!controlsConnected || reconciling || loadingHistory || historyFailed || logChannel !== currentChannel ||
         channel?.type !== 'rpc' || channel.members || !channel.online || !channel.controlView) return;
     return { channel: channel.name, generation: channel.generation ?? null, view: channel.controlView };
   }
@@ -6430,8 +6445,8 @@ function renderHtml() {
       if (!samePromptChannel(prompt, currentChannel, logRoomId, logGeneration)) continue;
       const { receipt } = prompt;
       if (receipt && (displayed.has(receipt.id) || (!loadingHistory && logRoomId && receipt.roomSequence <= tailSequence))) {
-        // The authoritative snapshot already covers this receipt, even if the row is outside the tail.
-        localPrompts.delete(id);
+        // Avoid drawing the receipt twice, but don't retire it based on a cached row.
+        if (!previewIds.has(receipt.id)) localPrompts.delete(id);
         continue;
       }
       const node = appendMsgDom(receipt ?? prompt, localRows);
@@ -6705,13 +6720,85 @@ function renderHtml() {
     return div;
   }
 
+  function sameHistoryFence(room, { roomId, generation }) {
+    return room?.roomId === roomId && (room?.generation ?? null) === (generation ?? null);
+  }
+
+  function matchesLogFence(msg) {
+    // Shared rooms order all members' generations on the same room sequence.
+    return msg.roomId === logRoomId && (!!logRoomId || (msg.generation ?? null) === (logGeneration ?? null));
+  }
+
+  function appendLiveHistory(msg) {
+    const appended = appendMsgDom(msg);
+    const cached = historyCache.get(logChannel);
+    if (appended && cached) {
+      cached.rows.push(msg);
+      if (cached.rows.length > historyCacheRows) cached.rows.shift();
+    }
+    return appended;
+  }
+
+  function showHistoryStatus(text, failed = false) {
+    historyFailed = failed;
+    historyNotice.hidden = !text;
+    if (text && !log.contains(historyNotice)) log.prepend(historyNotice);
+    else if (!text && log.contains(historyNotice)) log.removeChild(historyNotice);
+    historyStatus.textContent = text;
+    historyRetry.hidden = !failed;
+  }
+
+  historyRetry.onclick = () => {
+    if (historyFailed) return switchChannel(currentChannel, { refresh: true });
+  };
+
+  function appendHistory(msgs, generation) {
+    if (generation) {
+      const history = document.createElement('details');
+      const label = document.createElement('summary');
+      label.textContent = 'Previous conversation';
+      history.appendChild(label);
+      appendLog(history);
+      for (const m of msgs) if (m.generation !== generation) appendMsgDom(m, history);
+      msgs = msgs.filter(m => m.generation === generation);
+    }
+    msgs.forEach((m, idx) => {
+      if (idx === Math.max(0, msgs.length - 2) && msgs.length > 2) {
+        const marker = document.createElement('div');
+        marker.className = 'new-marker';
+        marker.textContent = 'New Messages';
+        appendLog(marker);
+      }
+      appendMsgDom(m);
+    });
+  }
+
+  async function readHistory(name, fence, signal) {
+    const res = await fetch(\`/api/messages?channel=\${encodeURIComponent(name)}\`, { signal, cache: 'no-store' });
+    signal.throwIfAborted();
+    if (!res.ok) throw new Error('Unable to load history');
+    if (!sameHistoryFence({ roomId: res.headers.get('X-Troutline-Room') ?? undefined,
+      generation: res.headers.get('X-Troutline-Generation') }, fence)) {
+      historyCache.delete(name);
+      // Apply roster recovery only while this history read still owns its signal.
+      await loadChannels(signal);
+      throw new Error('Channel changed during history load');
+    }
+    const through = Number(res.headers.get('X-Troutline-Room-Sequence'));
+    if (!Number.isSafeInteger(through) || through < 0) throw new Error('Invalid history sequence');
+    const msgs = await res.json();
+    signal.throwIfAborted();
+    if (!Array.isArray(msgs)) throw new Error('Invalid history');
+    return { through, msgs: msgs.filter(msg => msg?.channel === name) };
+  }
+
   async function switchChannel(name, { focusComposer = false, refresh = false, jump, activityAtStart = composerActivity } = {}) {
     const narrow = matchMedia('${narrowChat}').matches;
     const shouldFocus = focusComposer && !narrow;
-    const next=channels.find(c=>c.name===name);
-    const generation = next?.generation;
-    const roomId=next?.roomId;
-    if (!refresh && name === logChannel && generation === logGeneration && logRoomId===roomId && !jump) {
+    const next = channels.find(c => c.name === name);
+    const { roomId, generation } = next ?? {};
+    const sameLog = name === logChannel && sameHistoryFence(next, { roomId: logRoomId, generation: logGeneration });
+    if (!refresh && sameLog && !historyFailed && !jump) {
       if (replyJump && focusComposer) endReplyJump();
       if (shouldFocus) composer.focus({ preventScroll: true });
       return;
@@ -6744,94 +6831,103 @@ function renderHtml() {
       renderExtensionStatuses([]);
       el('replyJumpDone').hidden = false;
       showWorkerUiResult('Opening reply in ' + destinationLabel(jump.target) + '…');
-      if (name === logChannel && generation === logGeneration && logRoomId === roomId) {
+      if (sameLog && !historyFailed) {
         renderTabs();
         return;
       }
     }
-    logRoomId=roomId; logGeneration = generation;
-    displayed = new Map();
+    const fence = { roomId, generation };
+    const controller = new AbortController();
+    const { signal } = controller;
+    const connection = connectionEpoch;
+    const pending = sameLog && loadingHistory?.connection === connection ? loadingHistory.pending : [];
+    loadingHistory?.controller.abort();
+    const request = loadingHistory = { controller, connection, pending };
+    logRoomId = roomId;
+    logGeneration = generation;
     currentChannel = logChannel = name;
     localStorage.setItem('pi_troutline_channel', name);
-    const pending = [];
-    loadingHistory = pending;
-    log.replaceChildren();
-    renderQueuedPrompts();
+    const cached = historyCache.get(name);
+    const preview = cached && sameHistoryFence(next, cached);
+    const showingHistory = preview || (sameLog && displayed.size);
+    const pinnedAtStart = sameLog && logPinned();
+    if (!sameLog) {
+      tailSequence = 0;
+      displayed = new Map();
+      previewIds = new Set();
+      log.replaceChildren();
+      renderQueuedPrompts();
+      if (preview) {
+        appendHistory(cached.rows, generation);
+        previewIds = new Set(displayed.keys());
+      }
+    }
+    showHistoryStatus((showingHistory ? 'Refreshing #' : 'Loading #') + name + ' history…');
+    // Leave local rows, the status, and notices produced during the request in place.
+    const historyNodes = Array.from(log.children).filter(node => node !== localRows && node !== historyNotice);
     renderLocalPrompts();
     renderTabs();
     updateComposer();
+    if (!sameLog || pinnedAtStart) log.scrollTop = log.scrollHeight;
     if (shouldFocus) composer.focus({ preventScroll: true });
-    let msgs = [], through=0;
-    let failed = false;
-    try {
-      const res = await fetch(\`/api/messages?channel=\${encodeURIComponent(name)}\`);
-      if (!res.ok) throw new Error('Unable to load history');
-      if ((res.headers.get('X-Troutline-Room') ?? undefined)!==roomId) throw new Error('Room changed during history load');
-      through=Number(res.headers.get('X-Troutline-Room-Sequence')) || 0;
-      const snapshot = res.headers.get('X-Troutline-Generation');
-      if (snapshot && snapshot !== generation) {
-        if (loadingHistory !== pending) return;
-        await loadChannels();
-        if (loadingHistory !== pending) return;
-        if (channels.find(c => c.name === name)?.generation !== generation) return switchChannel(name);
-        throw new Error('Conversation changed during history load');
-      }
-      msgs = await res.json();
-    } catch {
-      failed = true;
-    }
-    if (loadingHistory !== pending) return;
-    loadingHistory = null;
-    tailSequence=through;
-    for (const msg of msgs) acceptPromptEcho(msg);
-    if (generation) {
-      const history = document.createElement('details');
-      const label = document.createElement('summary');
-      label.textContent = 'Previous conversation';
-      history.appendChild(label);
-      appendLog(history);
-      for (const m of msgs) if (m.generation !== generation) appendMsgDom(m, history);
-      msgs = msgs.filter(m => m.generation === generation);
-    }
-    msgs.forEach((m, idx) => {
-      if (idx === Math.max(0, msgs.length - 2) && msgs.length > 2) {
-        const marker = document.createElement("div");
-        marker.className = "new-marker";
-        marker.textContent = "New Messages";
-        appendLog(marker);
-      }
-      appendMsgDom(m);
+    const aborted = new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
     });
-    prependStartupSplash();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    let snapshot;
+    try {
+      snapshot = await Promise.race([readHistory(name, fence, signal), aborted]);
+    } catch {
+      // Keep the existing view and stop any unread response body.
+      controller.abort();
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (loadingHistory !== request) return;
+    loadingHistory = null;
+    const room = currentRoom();
+    if (next && !room && name !== 'lobby') return switchChannel('lobby');
+    if (!sameHistoryFence(room, fence)) return switchChannel(name);
+    const pinned = logPinned(), scrollTop = log.scrollTop;
+    if (snapshot) {
+      if (pasteState?.rows) el('pasteDialog').close();
+      if (connection === connectionEpoch) tailSequence = snapshot.through;
+      for (const node of historyNodes) log.removeChild(node);
+      displayed = new Map();
+      previewIds = new Set();
+      for (const msg of snapshot.msgs) acceptPromptEcho(msg);
+      appendHistory(snapshot.msgs, generation);
+      historyCache.delete(name);
+      historyCache.set(name, { ...fence, rows: snapshot.msgs.slice(-historyCacheRows) });
+      if (historyCache.size > historyCacheChannels) historyCache.delete(historyCache.keys().next().value);
+      showHistoryStatus('');
+      prependStartupSplash();
+    } else {
+      showHistoryStatus('Could not load #' + name + ' history.', true);
+    }
     for (const msg of pending) {
       acceptPromptEcho(msg);
-      if (roomId ? msg.roomId===roomId && !(msg.roomSequence<=through) : (msg.generation ?? null) === (generation ?? null)) appendMsgDom(msg);
-    }
-    if (failed) {
-      logChannel = undefined;
-      const notice = document.createElement('div');
-      notice.className = 'msg system';
-      notice.textContent = 'Could not load channel history. Select the channel to retry.';
-      appendLog(notice);
+      if (connection === connectionEpoch && (!roomId || !(msg.roomSequence <= (snapshot?.through ?? tailSequence)))) appendLiveHistory(msg);
     }
     renderLocalPrompts();
     renderDetachedPrompts();
-    if (reconciling && !disconnected && !failed) {
+    if (reconciling && !disconnected && snapshot) {
       reconciling=false;controlsConnected=true;
       appendMsgDom({channel:name,kind:'system',text:'Reconnected. Catch-up is limited to the latest 120 rows.'});
       renderTabs();
     }
     renderRecipient();
     renderScreenshot();
-    log.scrollTop = log.scrollHeight;
+    log.scrollTop = pinned ? log.scrollHeight : scrollTop;
   }
 
   async function loadChannels(signal) {
     const updates = ++channelUpdates;
     const res = await fetch('/api/channels', { signal });
+    signal?.throwIfAborted();
     if (!res.ok) throw new Error('Unable to load channels');
     const list = await res.json();
-    if (updates === channelUpdates) setChannels(list);
+    if (updates === channelUpdates && !signal?.aborted) setChannels(list);
   }
 
   async function refreshChatRoster() {
@@ -7003,7 +7099,7 @@ function renderHtml() {
     const scopedSessionCommand = sharedCompact || ['/session','/clearqueue','/followup'].includes(cmd);
     const lifecycle=['/invite','/part','/kill','/open','/topic'].includes(cmd);
     if (!shared && cmd==='/invite' && (draftFor?.view!==target.controlView || draftFor?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
-    if (shared && !plain && (!controlsConnected || reconciling || loadingHistory || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
+    if (shared && !plain && (!controlsConnected || reconciling || loadingHistory || historyFailed || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
     if (shared && !plain && (!draftFor || draftFor.roomId!==target.roomId || draftFor.memberId!==target.memberId || draftFor.targetToken!==target.targetToken || (lifecycle && draftFor.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
     if (picker && target.type !== 'rpc') return {ok:false,error:'settings-worker'};
     if (picker && (!controlsConnected || !target.controlView)) return {ok:false,error:'offline'};
@@ -7356,8 +7452,8 @@ function renderHtml() {
   es.addEventListener("message", (e) => {
     const msg = JSON.parse(e.data);
     const pinned = logPinned();
-    if (msg.channel === currentChannel && loadingHistory) {
-      loadingHistory.push(msg);
+    if (msg.channel === currentChannel && loadingHistory && matchesLogFence(msg)) {
+      loadingHistory.pending.push(msg);
       const prompt = localPrompts.get(msg.submissionId);
       if (matchesLocalPrompt(msg, prompt)) {
         prompt.receipt = msg;
@@ -7372,8 +7468,8 @@ function renderHtml() {
       renderDetachedPrompts();
     }
     if (msg.channel !== currentChannel) return;
-    if (logRoomId ? msg.roomId!==logRoomId || msg.roomSequence<=tailSequence : (msg.generation ?? null) !== (logGeneration ?? null)) return;
-    const appended = appendMsgDom(msg);
+    if (!matchesLogFence(msg) || (logRoomId && msg.roomSequence <= tailSequence)) return;
+    const appended = appendLiveHistory(msg);
     if (!pinned) return;
     const reference = appended?.querySelector('.command-reference')?.getBoundingClientRect();
     if (reference && reference.height > log.clientHeight) {
@@ -7385,6 +7481,7 @@ function renderHtml() {
   es.addEventListener('health-error',e=>{ const notice=JSON.parse(e.data); if (notice.channel===currentChannel) showControlResult(notice.text,true); });
   es.addEventListener("error", () => {
     connectionEpoch++;disconnected=true;controlsConnected = false;
+    tailSequence = 0;
     renderTabs();
   });
   es.addEventListener("channels", (e) => {
@@ -7394,7 +7491,7 @@ function renderHtml() {
     setChannels(JSON.parse(e.data));
     controlsConnected = !reconciling || !currentRoom()?.members;
     if (logChannel && !channels.some(c => c.name === currentChannel)) void switchChannel('lobby');
-    else if (catchUp || (logChannel && (currentRoom()?.generation !== logGeneration || currentRoom()?.roomId !== logRoomId))) void switchChannel(currentChannel, { refresh: catchUp });
+    else if (catchUp || (logChannel && !sameHistoryFence(currentRoom(), { roomId: logRoomId, generation: logGeneration }))) void switchChannel(currentChannel, { refresh: catchUp });
     else renderTabs();
   });
   es.addEventListener("status", (e) => {
@@ -7406,7 +7503,10 @@ function renderHtml() {
     if (ch.controlView !== s.controlView) ch.slashNames = [];
     Object.assign(ch, s, { startup: startupClock(s.startup, ch.startup) });
     appliedStatus.set(ch, e.data);
-    renderTabs();
+    const cached = historyCache.get(ch.name);
+    if (cached && !sameHistoryFence(ch, cached)) historyCache.delete(ch.name);
+    if (ch.name === logChannel && !sameHistoryFence(ch, { roomId: logRoomId, generation: logGeneration })) void switchChannel(ch.name);
+    else renderTabs();
   });
 
   (async () => {
