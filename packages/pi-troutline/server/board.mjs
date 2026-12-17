@@ -106,6 +106,15 @@ const WORKER_SESSION_COMMANDS = {
 };
 const workerSessionNames = Object.keys(WORKER_SESSION_COMMANDS);
 const isWorkerSessionAction = (action) => Object.hasOwn(WORKER_SESSION_COMMANDS, '/' + action);
+const BROWSER_CHAT_COMMANDS = {
+  '/view': {
+    args: 'plain|default',
+    description: 'Show literal chat text or restore Markdown formatting in this browser only.',
+  },
+  '/paste': {
+    description: 'Paste from scrollback. Pick saved chat and draft a quote for a browser worker.',
+  },
+};
 const BOARD_COMMANDS = {
   '/open': {
     args: '<channel> [--cwd "/absolute/path"] [prompt]',
@@ -131,6 +140,7 @@ const BOARD_COMMANDS = {
     args: '[name]',
     description: 'Switch skins. Use /theme list or bare /theme to see the choices.',
   },
+  ...BROWSER_CHAT_COMMANDS,
   '/topic': { args: '<text>', description: 'Set the current channel topic.' },
   '/session': {
     args: '[nick]',
@@ -222,6 +232,7 @@ const HELP_SECTIONS = [
       '/whois',
       '/topic',
       '/theme',
+      ...Object.keys(BROWSER_CHAT_COMMANDS),
       '/kill',
     ],
   },
@@ -4819,19 +4830,13 @@ function renderHtml() {
     .worker-ui-actions button { max-width: 100%; }
     .worker-ui-feedback { font-size: 12px; }
     .worker-ui-notice, button.needs-reply, .bitchx-windows button.needs-reply { color: var(--status); font-weight: bold; }
-    .needs-reply:focus-visible, .row-source:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
-    .row-source { width: max-content; margin-inline-start: .6em; font-size: .85em; }
-    [data-theme="bitchx"] .msg:has(> .row-source:not([hidden])) { grid-template-columns: max-content max-content minmax(0, 1fr) max-content; }
-    [data-theme="bitchx"] .msg > .row-source { align-self: start; grid-area: 1 / 4; }
-    #rowDialog { max-width: min(56em, calc(100% - 24px)); max-height: 85dvh; overflow: auto; }
-    #rowDialog pre { max-height: 40dvh; overflow: auto; overflow-wrap: anywhere; user-select: text; }
-    #rowDialog textarea { max-height: 48dvh; }
-    @media ${narrowChat} {
-      [data-theme="bitchx"] .msg:has(> .row-source:not([hidden])) { grid-template-columns: max-content minmax(0, 1fr) max-content; }
-      [data-theme="bitchx"] .msg > .row-source { grid-area: 1 / 3; }
-    }
+    .needs-reply:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
+    #pasteDialog { box-sizing: border-box; width: min(44rem, calc(100% - 24px)); max-height: 85dvh; overflow: auto; overflow-wrap: anywhere; }
+    #pasteDialog textarea { max-height: 48dvh; }
+    .paste-rows { display: grid; gap: 4px; max-height: 50dvh; overflow: auto; margin-bottom: 4px; }
+    .paste-rows button { min-width: 0; text-align: start; }
     @media (pointer: coarse) {
-      .worker-ui .pill, .settings-choice, button.needs-reply, .row-source { min-height: 44px; }
+      .worker-ui .pill, .settings-choice, button.needs-reply { min-height: 44px; }
       button.needs-reply { min-width: 44px; }
     }
     [hidden] { display: none !important; }
@@ -4938,7 +4943,7 @@ function renderHtml() {
   <div id="detachedPrompts" class="prompt-recovery" hidden></div>
   <div id="recipient" hidden></div>
   <dialog class="worker-ui" id="sessionDialog" aria-labelledby="sessionDialogTitle"></dialog>
-  <dialog class="worker-ui" id="rowDialog" aria-labelledby="rowDialogTitle"></dialog>
+  <dialog class="worker-ui" id="pasteDialog" aria-labelledby="pasteDialogTitle"></dialog>
   <form class="composer" onsubmit="handleSubmit(event)">
     <span class="erc-prompt">ERC&gt;</span>
     <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
@@ -4965,6 +4970,7 @@ function renderHtml() {
   const themes = ${JSON.stringify(VALID_THEMES)};
   let currentChannel = localStorage.getItem("pi_troutline_channel") || "lobby";
   let currentTheme;
+  let plainView = localStorage.getItem('pi_troutline_view') === 'plain';
   let channels = [];
   let closedRooms = [];
   let cwdLookup;
@@ -5040,13 +5046,14 @@ function renderHtml() {
   let pendingDraft;
   let uiSelection;
   let replyJump;
-  let rowDialogState;
+  let pasteState;
   let uiForm;
   let uiFetch;
   let uiSubmission;
   const uiDeliveryUnknown = 'Could not confirm delivery. Check the current request before answering again.';
   let tabMarkup;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
+  const browserChatCommands = ${JSON.stringify(Object.keys(BROWSER_CHAT_COMMANDS))};
   const workerSessionNames = ${JSON.stringify(workerSessionNames)};
   const openAllCommand = ${JSON.stringify(OPEN_ALL_COMMAND)};
   let sessionDialogGuard;
@@ -6058,7 +6065,8 @@ function renderHtml() {
           const { requiresSettings, requiresIdle } = sessionAliases[name];
           return (!requiresSettings || channel.sessionSettings) && (!requiresIdle || !channel.busy);
         }) : [];
-    const workerCommands = workerNames.map(name => '/' + name).filter(name => name.toLowerCase() !== slapCommand);
+    const workerCommands = workerNames.map(name => '/' + name)
+      .filter(name => name.toLowerCase() !== slapCommand && !browserChatCommands.includes(name.toLowerCase()));
     const sessionAvailable = controlsConnected && (room?.members?.some(m => m.sessionCommands) || channel?.sessionCommands);
     const reloadAvailable = controlsConnected && (room?.members?.some(m => m.reloadReady) || channel?.reloadReady);
     const visibleBoardNames = boardNames.filter(name => {
@@ -6099,6 +6107,7 @@ function renderHtml() {
       option.id = 'slash-option-' + i;
       option.setAttribute('role', 'option');
       option.textContent = kind === 'command' ? commandUsage[name] ?? name : name;
+      if (kind === 'command' && name === '/paste') option.textContent += ' · Paste from scrollback';
       if (kind === 'command' && name === '/compact' && currentRoom()?.members)
         option.textContent += ' [--nick <nick>] · primary by default';
       if (kind === 'command' && settingsPickerAction(name) && currentRoom()?.type === 'rpc')
@@ -6190,7 +6199,7 @@ function renderHtml() {
   }
 
   function slashKey(event) {
-    if (event.key === 'Enter' && composer.value.trimStart().split(/\\s/, 1)[0].toLowerCase() === '/whois') return;
+    if (event.key === 'Enter' && ['/whois', ...browserChatCommands].includes(composer.value.trimStart().split(/\\s/, 1)[0].toLowerCase())) return;
     if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/clearqueue', '/theme', ...workerSessionNames].includes(composer.value.trim().toLowerCase())) return;
     renderSlash();
     if (event.key === 'Escape' && (slashMatches.length ||
@@ -6328,8 +6337,6 @@ function renderHtml() {
   }
 
   function setQueuedSuffix(node, queued) {
-    const source = node?.querySelector('.row-source');
-    if (source) source.hidden = queued;
     const body = node?.querySelector('.chat-body');
     if (!body) return;
     const suffix = body.querySelector('.prompt-suffix');
@@ -6348,10 +6355,10 @@ function renderHtml() {
     const added = [...next].filter(id => !queuedPromptIds.has(id));
     if (!removed.length && !added.length) return;
     const pinned = logPinned();
-    for (const id of removed) setQueuedSuffix(displayed.get(id), false);
-    for (const id of added) setQueuedSuffix(displayed.get(id), true);
+    for (const id of removed) setQueuedSuffix(displayed.get(id)?.node, false);
+    for (const id of added) setQueuedSuffix(displayed.get(id)?.node, true);
     queuedPromptIds = next;
-    if (next.has(rowDialogState?.rowId) && el('rowDialog').open) el('rowDialog').close();
+    if (next.has(pasteState?.rowId) || pasteState?.rows?.some(row => next.has(row.id))) el('pasteDialog').close();
     renderLocalPrompts();
     if (pinned) log.scrollTop = log.scrollHeight;
   }
@@ -6452,7 +6459,7 @@ function renderHtml() {
       now.conversationId === target.conversationId);
   }
 
-  function rowAction(label, run) {
+  function pasteButton(label, run) {
     const button = workerUiText('button', label);
     button.type = 'button';
     button.className = 'pill';
@@ -6460,97 +6467,94 @@ function renderHtml() {
     return button;
   }
 
-  function showRowSource(row) {
-    const dialog = el('rowDialog');
-    const origin = 'From #' + row.channel + ' · ' + row.author.replace(/[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]/gu, '�') + ' · ' + row.ts;
-    const state = rowDialogState = { origin, rowId: row.id };
-    const title = workerUiText('h2', 'Saved board chat');
-    title.id = 'rowDialogTitle';
+  function pasteEligible(row) {
+    return row.channel === currentChannel && typeof row.id === 'string' && row.id &&
+      row.kind === 'chat' && typeof row.assistant === 'boolean' && !queuedPromptIds.has(row.id) &&
+      !row.presentation && !row.requestId && typeof row.author === 'string' && typeof row.text === 'string' && row.text.trim() &&
+      typeof row.ts === 'string' && Number.isFinite(Date.parse(row.ts)) && !/(?:^|\\n)\\[image attached\\]$/.test(row.text);
+  }
+
+  function recordedNick(row) {
+    return row.author.replace(/[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}]/gu, '�');
+  }
+
+  function showPastePicker() {
+    const dialog = el('pasteDialog');
+    const rows = [...displayed.values()].map(({ row }) => row).filter(pasteEligible).reverse();
+    const state = pasteState = { rows };
+    const title = workerUiText('h2', 'Paste from scrollback');
+    title.id = 'pasteDialogTitle';
     title.tabIndex = -1;
-    const source = workerUiText('pre', row.text);
-    source.tabIndex = 0;
-    source.setAttribute('aria-label', 'Exact saved message text');
-    const status = workerUiText('p', 'Select text to use an excerpt, or leave it unselected to use the whole message.');
+    const list = document.createElement('div');
+    list.className = 'paste-rows';
+    const cancel = pasteButton('Cancel', () => dialog.close());
+    for (const [index, row] of rows.entries()) {
+      const text = row.text.trimStart();
+      const snippet = text.slice(0, 100).replace(/\\s+/g, ' ').replace(/[\\p{Cc}\\p{Cf}]/gu, '�');
+      const label = (rows.length - index) + ' · ' + recordedNick(row).slice(0, 64) + ' · ' + new Date(row.ts).toISOString() +
+        '\\n' + snippet + (text.length > 100 ? '…' : '');
+      list.append(pasteButton(label, () => {
+        if (pasteState !== state || !dialog.open || displayed.get(row.id)?.row !== row || !pasteEligible(row)) return;
+        choosePasteTarget(dialog, title, row, cancel);
+      }));
+    }
+    const hint = rows.length ? 'Choose a saved message from #' + currentChannel + '.' : 'No eligible saved messages are loaded in #' + currentChannel + '.';
+    dialog.replaceChildren(title, workerUiText('p', hint), list, cancel);
+    if (!dialog.open) dialog.showModal();
+    title.focus();
+  }
+
+  function choosePasteTarget(dialog, title, row, cancel) {
+    const origin = 'From #' + row.channel + ' · ' + recordedNick(row) + ' · ' + row.ts;
+    const state = pasteState = { origin, rowId: row.id };
+    const targets = quoteTargets();
+    title.textContent = 'Choose a browser worker';
+    const status = workerUiText('p', targets.length ? 'Nothing is sent until you press Send.' :
+      'No ready browser worker is available. Close and try again when a worker is ready.');
     status.setAttribute('role', 'status');
     const actions = document.createElement('div');
     actions.className = 'worker-ui-actions';
-    const close = rowAction('Close', () => dialog.close());
-    const selectedText = () => {
-      const selection = document.getSelection();
-      if (selection?.rangeCount && !selection.isCollapsed) {
-        const range = selection.getRangeAt(0);
-        if (source.contains(range.startContainer) && source.contains(range.endContainer)) return range.toString();
+    actions.append(...targets.map(target => pasteButton(destinationLabel(target), () => {
+      if (pasteState !== state || !dialog.open) return;
+      if (!quoteTargetCurrent(target)) {
+        status.textContent = destinationLabel(target) + ' changed or became unavailable. Close and choose again.';
+        return;
       }
-      return row.text;
-    };
-    const copy = rowAction('Copy', async () => {
-      const text = selectedText();
-      try {
-        await navigator.clipboard.writeText(text);
-        if (rowDialogState === state && dialog.open) status.textContent = 'Copied saved text.';
-      } catch {
-        if (rowDialogState !== state || !dialog.open) return;
-        const selection = document.getSelection();
-        if (selection && text === row.text) {
-          const range = document.createRange();
-          range.selectNodeContents(source);
-          selection.removeAllRanges();
-          selection.addRange(range);
-        }
-        status.textContent = 'Clipboard unavailable. Copy the selected text with your browser.';
-      }
-    });
-    const quote = rowAction('Quote to…', () => {
-      if (rowDialogState !== state || !dialog.open) return;
-      const excerpt = selectedText();
-      const targets = quoteTargets();
-      title.textContent = 'Quote to…';
-      status.textContent = targets.length ? 'Choose a browser worker. Nothing is sent until you press Send.' :
-        'No ready browser worker is available. Close and try again when a worker is ready.';
-      title.focus();
-      actions.replaceChildren(...targets.map(target => rowAction(destinationLabel(target), () => {
-        if (rowDialogState !== state || !dialog.open) return;
-        if (!quoteTargetCurrent(target)) {
-          status.textContent = destinationLabel(target) + ' changed or became unavailable. Close and choose again.';
-          return;
-        }
-        showQuoteDraft(dialog, state, target, excerpt);
-      })), close);
-    });
-    // Pointer focus can collapse the native selection before the click handler copies it.
-    for (const action of [copy, quote]) action.addEventListener('mousedown', event => {
-      if (document.getSelection()?.anchorNode && source.contains(document.getSelection().anchorNode)) event.preventDefault();
-    });
-    actions.append(copy, quote, close);
-    dialog.replaceChildren(title, workerUiText('p', origin), source, status, actions);
-    if (!dialog.open) dialog.showModal();
+      showQuoteDraft(dialog, state, target, row.text);
+    })), cancel);
+    dialog.replaceChildren(title, workerUiText('p', origin), status, actions);
     title.focus();
   }
 
   function showQuoteDraft(dialog, state, target, excerpt) {
     const title = workerUiText('h2', 'Quote to ' + destinationLabel(target));
-    title.id = 'rowDialogTitle';
+    title.id = 'pasteDialogTitle';
     title.tabIndex = -1;
-    const label = workerUiText('label', 'Edit the excerpt and add your question');
+    const label = workerUiText('label', 'Edit the quote, keep an excerpt, or add a question');
     const field = document.createElement('textarea');
     field.id = 'quoteDraft';
     label.htmlFor = field.id;
     field.rows = 8;
-    field.value = excerpt + '\\n\\n';
+    const prefill = excerpt + '\\n\\n';
+    field.value = prefill;
     const initial = field.value;
     const status = workerUiText('p', 'This is a separate draft. It won’t replace any room draft.');
     status.setAttribute('role', 'status');
     const actions = document.createElement('div');
     actions.className = 'worker-ui-actions';
-    const cancel = rowAction('Cancel', () => dialog.close());
-    const send = rowAction('Send', async () => {
-      if (rowDialogState !== state || !dialog.open || send.disabled) return;
+    const cancel = pasteButton('Cancel', () => dialog.close());
+    const send = pasteButton('Send', async () => {
+      if (pasteState !== state || !dialog.open || send.disabled) return;
       if (!quoteTargetCurrent(target)) {
         status.textContent = 'Destination changed or became unavailable. Nothing was sent. Close and choose again.';
         return;
       }
-      if (!field.value.trim()) { status.textContent = 'Enter the quote or a question before sending.'; return; }
-      const text = state.origin + '\\n\\n' + (field.value === initial ? excerpt : field.value);
+      const value = field.value;
+      if (!value.trim()) { status.textContent = 'Enter the quote or a question before sending.'; return; }
+      // Textareas normalize line endings. Keep the raw excerpt when the user only appends.
+      const quote = value === initial ? excerpt
+        : value.startsWith(initial) ? prefill + value.slice(initial.length) : value;
+      const text = state.origin + '\\n\\n' + quote;
       const generation = target.generation ?? null;
       const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
       const body = JSON.stringify({ channel: target.name, view: target.controlView, generation, ...targetFence(target),
@@ -6569,7 +6573,7 @@ function renderHtml() {
       localPrompts.set(submissionId, prompt);
       renderLocalPrompts();
       const result = await postPrompt(prompt, body);
-      if (rowDialogState !== state || !dialog.open) return;
+      if (pasteState !== state || !dialog.open) return;
       if (result.status === 'accepted') {
         dialog.close();
         showControlResult('Quote accepted for ' + destinationLabel(target) + '.');
@@ -6584,9 +6588,50 @@ function renderHtml() {
     title.focus();
   }
 
-  el('rowDialog').addEventListener('close', () => {
-    if (!el('rowDialog').open) rowDialogState = undefined;
+  el('pasteDialog').addEventListener('close', () => {
+    if (!el('pasteDialog').open) pasteState = undefined;
   });
+
+  function chatMarkdown(row) {
+    return !plainView && row.kind === 'chat' && row.assistant === true
+      ? globalThis.renderAssistantMarkdown?.(row.text) : null;
+  }
+
+  function chatBody(row, formatted) {
+    const body = document.createElement(formatted ? 'div' : 'span');
+    body.className = formatted ? 'chat-body formatted' : 'chat-body';
+    body.append(formatted ?? row.text);
+    return body;
+  }
+
+  function setChatView(mode) {
+    localStorage.setItem('pi_troutline_view', mode);
+    if (plainView === (mode === 'plain')) return;
+    plainView = mode === 'plain';
+    const pinned = logPinned();
+    const rows = [...displayed.values()];
+    const top = pinned ? 0 : log.getBoundingClientRect().top;
+    const anchor = !pinned && rows.find(({ node }) => node.getBoundingClientRect().bottom > top)?.node;
+    const before = anchor && anchor.getBoundingClientRect().top;
+    for (const { row, node } of rows) {
+      if (row.kind !== 'chat' || row.assistant !== true) continue;
+      const body = node.querySelector('.chat-body');
+      const formatted = chatMarkdown(row);
+      if (!formatted && body.className !== 'chat-body formatted') continue;
+      const replacement = chatBody(row, formatted);
+      for (const child of Array.from(body.children)) {
+        if (child.className === 'ts' || child.className === 'prompt-suffix') replacement.append(child);
+      }
+      if (body.contains(document.activeElement)) log.focus({ preventScroll: true });
+      node.insertBefore(replacement, body);
+      node.removeChild(body);
+    }
+    if (pinned) log.scrollTop = log.scrollHeight;
+    else if (anchor) {
+      const bounds = anchor.getBoundingClientRect();
+      log.scrollTop += Math.min(bounds.top - before, bounds.bottom - top - 1);
+    }
+  }
 
   function appendMsgDom(m, parent = log) {
     if (m.channel !== currentChannel || (m.id && displayed.has(m.id))) return;
@@ -6640,16 +6685,12 @@ function renderHtml() {
         const bracket = isHuman && m.author === localNick ? 'chat-bracket sent' : 'chat-bracket';
         nickDisplay = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
       }
-      const formatted = m.kind === 'chat' && m.assistant === true
-        ? globalThis.renderAssistantMarkdown?.(m.text) : null;
-      const literal = formatted ? '' : \`<span class="chat-body">\${escapeHtml(m.text)}</span>\`;
+      const formatted = chatMarkdown(m);
+      // The HTML parser normalizes CRs and NULs even in escaped text.
+      const useDom = formatted || plainView || /[\\r\\0]/.test(m.text);
+      const literal = useDom ? '' : \`<span class="chat-body">\${escapeHtml(m.text)}</span>\`;
       div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span> \${literal}\`;
-      if (formatted) {
-        const body = document.createElement('div');
-        body.className = 'chat-body formatted';
-        body.append(formatted);
-        div.append(body);
-      }
+      if (useDom) div.append(chatBody(m, formatted));
     }
     if (m.requestId) {
       const reference = document.createElement("span");
@@ -6657,22 +6698,10 @@ function renderHtml() {
       reference.textContent = " [request " + m.requestId + "]";
       (div.querySelector(".chat-body") || div).appendChild(reference);
     }
-    if (parent !== localRows && typeof m.id === 'string' && m.id && m.kind === 'chat' && typeof m.assistant === 'boolean' &&
-        !m.presentation && !m.requestId && typeof m.author === 'string' && typeof m.text === 'string' && m.text.trim() &&
-        typeof m.ts === 'string' && Number.isFinite(Date.parse(m.ts)) && !/(?:^|\\n)\\[image attached\\]$/.test(m.text)) {
-      const source = rowAction('View source', () => {
-        if (log.contains(div) && !queuedPromptIds.has(m.id)) showRowSource(m);
-      });
-      source.className += ' row-source';
-      source.hidden = queuedPromptIds.has(m.id);
-      div.appendChild(source);
-    }
     if (parent === log) appendLog(div);
     else parent.appendChild(div);
-    if (m.id) {
-      if (parent !== localRows) displayed.set(m.id, div);
-      if (queuedPromptIds.has(m.id)) setQueuedSuffix(div, true);
-    }
+    if (parent !== localRows && (m.id || m.kind === 'chat')) displayed.set(m.id || div, { row: m, node: div });
+    if (m.id && queuedPromptIds.has(m.id)) setQueuedSuffix(div, true);
     return div;
   }
 
@@ -6687,9 +6716,9 @@ function renderHtml() {
       if (shouldFocus) composer.focus({ preventScroll: true });
       return;
     }
+    if (currentChannel !== name || pasteState?.rows) el('pasteDialog').close();
     if (currentChannel !== name) {
       if (replyJump) clearReplyJump();
-      if (el('rowDialog').open) el('rowDialog').close();
       const parked = drafts.get(name);
       const priorStatus = statusMemberId;
       statusMemberId = parked?.jumpStatus;
@@ -6848,6 +6877,7 @@ function renderHtml() {
       if (dest?.roomId) return {target:dest};
     }
     if (room?.members) {
+      if (browserChatCommands.includes(cmd)) return {target:room};
       if (cmd === '/compact') {
         const nick = compactNick(text);
         if (nick === undefined) return {error:'Usage: /compact [--nick <nick>].'};
@@ -7233,12 +7263,25 @@ function renderHtml() {
       appendMsgDom({channel:currentChannel,kind:'system',text:trimmed.trimEnd()===token ? scanRoster(currentRoom()):'Usage: /scan (current channel only).'});
       composer.value='';updateDraft();if (pinned) log.scrollTop=log.scrollHeight;return;
     }
-    const whois = token.toLowerCase() === '/whois';
+    const cmd = token.toLowerCase();
+    const whois = cmd === '/whois';
     if (!whois && text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
       showControlResult(multilineCommandNotice, true);
       return;
     }
-    const slap = token.toLowerCase() === slapCommand;
+    if (browserChatCommands.includes(cmd)) {
+      const option = trimmed.slice(token.length).trim().toLowerCase();
+      if (cmd === '/view' ? !['plain', 'default'].includes(option) : option) {
+        showControlResult('Usage: ' + commandUsage[cmd] + (cmd === '/view' ? ' (currently ' + (plainView ? 'plain' : 'default') + ')' : ''), true);
+        return;
+      }
+      composer.value = '';
+      updateDraft();
+      if (cmd === '/view') setChatView(option);
+      else showPastePicker();
+      return;
+    }
+    const slap = cmd === slapCommand;
     if (slap && trimmed.trimEnd() === token) {
       showSlap(currentChannel === 'lobby' ? 'dispatcher' : currentChannel);
       composer.value = '';
@@ -7800,7 +7843,8 @@ async function routeRequest(req, res, url, base, local) {
     const memberFlag = ['/open', '/kill'].includes(cmd) && /^--nick/i.test(parts[1] || '');
     const destination =
       cmd === '/open' && !memberFlag && parts[1] && meta.channels[sanitizeChannel(parts[1])];
-    if (cmd === '/scan') return controlResponse(res, rejected('browser-only'));
+    if (cmd === '/scan' || Object.hasOwn(BROWSER_CHAT_COMMANDS, cmd))
+      return controlResponse(res, rejected('browser-only'));
     if (cmd === '/whois') {
       const invalid = sharedTransport(req);
       if (invalid || Buffer.byteLength(body.text) > 32768)
