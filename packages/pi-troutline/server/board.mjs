@@ -78,9 +78,9 @@ const HOST_CLI = process.env.PI_TROUTLINE_HOST_CLI;
 const WORKER_START_NOTICE = 10_000;
 const WORKER_START_TIMEOUT = 30_000;
 // Match Pi 1.9.0's RPC client budget for input and before_agent_start hooks.
-const SHARED_PROMPT_RPC_TIMEOUT = 30_000;
+const PROMPT_RPC_TIMEOUT = 30_000;
 // Allow the dialog lifetime, up to three 4 s state probes, and response overhead.
-const PROMPT_BROWSER_TIMEOUT = UI_WAIT_LIMIT + SHARED_PROMPT_RPC_TIMEOUT + 16_000;
+const PROMPT_BROWSER_TIMEOUT = UI_WAIT_LIMIT + PROMPT_RPC_TIMEOUT + 16_000;
 const COMPACT_BROWSER_TIMEOUT = UI_WAIT_LIMIT + COMPACT_RPC_TIMEOUT + 8_000;
 const MAX_STARTUP_CANCELS = 16;
 const HANDSHAKE_ID = 'troutline-ready';
@@ -732,7 +732,13 @@ function releaseWorker(ch, worker) {
   worker.ui.clear();
   worker.startupCancels.clear();
   clearStartupTimers(worker);
+  const receipts = worker.startupReceipts.size;
+  for (const id of worker.startupReceipts.keys()) clearStartupReceipt(worker, id);
+  if (receipts)
+    deferredNotice(ch, 'Queued prompt delivery unknown. Check this Pi session before resending.');
   discardDeferredPrompts(ch, worker, { targetLost: true });
+  if (listening && (receipts || worker.pending.some(({ startupSend }) => startupSend)))
+    broadcast('channels', getChannelList());
   disconnectControls(worker);
   worker.screenshot?.observe('unknown');
   worker.lifetime.abort();
@@ -949,6 +955,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
       newChannel && proc.pid ? { id: randomUUID(), nick, startedAt: launchStartedAt } : undefined,
     startupCancels: new Set(),
     pending: [],
+    startupReceipts: new Map(),
     sendPrompt,
     sends: new Set(),
     unsettled: new Set(),
@@ -1048,6 +1055,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
   function uiChanged() {
     if (rpcWorkers.get(ch) !== worker || !worker.ready || !listening) return;
     for (const reply of worker.replies.values()) if (reply.interactive) reply.updateDeadline();
+    for (const receipt of worker.startupReceipts.values()) receipt.updateDeadline();
     activityRevision++;
     broadcast('channels', getChannelList());
     void flushDeferredPrompts(ch, worker);
@@ -1234,12 +1242,15 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         });
         if (!slots.has(ch) && stderr.trim())
           appendMessage(ch, { kind: 'system', author: 'stderr', text: stderr.trim() });
-        for (const { id, text } of worker.pending.splice(0)) {
+        const publishQueue = worker.pending.some(({ startupSend }) => startupSend);
+        while (worker.pending.length && rpcWorkers.get(ch) === worker) {
+          const { id, text, startupSend } = worker.pending.shift();
           if (snapshot?.compacting || worker.compacting) {
-            const result = deferPrompt(ch, worker, { text }, { id });
+            const result = deferPrompt(ch, worker, { text }, { id, startupSend });
             if (!result.ok) deferredNotice(ch, `A startup prompt was not sent (${result.error}).`);
-          } else worker.sendPrompt(text);
+          } else worker.sendPrompt(text, startupSend ? id : undefined);
         }
+        if (publishQueue && rpcWorkers.get(ch) === worker) broadcast('channels', getChannelList());
         refreshCommands(ch, worker);
         void refreshWorkerReadout(worker, 'context');
       }
@@ -1303,27 +1314,72 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     }
   }
 
-  function sendPrompt(message) {
+  function sendPrompt(message, rowId) {
     const id = `troutline-send-${randomUUID()}`;
     worker.unsettled.add(id);
     worker.sends.add(id);
     worker.updateDialogScope();
-    proc.stdin.write(
-      JSON.stringify({
-        type: 'prompt',
-        id,
-        message,
-        streamingBehavior: 'steer',
-      }) + '\n',
-      (err) => {
-        if (err) {
-          stopWorker(`prompt write failed: ${err.code || 'unknown error code'}`, {
-            promptWriteFailed: true,
-          });
-        }
-      },
-    );
+    const writeFailed = (err) => {
+      if (!err) return;
+      const queued = clearStartupReceipt(worker, id)?.current();
+      stopWorker(`prompt write failed: ${err.code || 'unknown error code'}`, {
+        promptWriteFailed: true,
+      });
+      if (queued && listening) broadcast('channels', getChannelList());
+    };
+    if (rowId && rpcWorkers.get(ch) === worker) trackStartupReceipt(ch, worker, id, rowId);
+    try {
+      proc.stdin.write(
+        JSON.stringify({ type: 'prompt', id, message, streamingBehavior: 'steer' }) + '\n',
+        writeFailed,
+      );
+    } catch (err) {
+      writeFailed(err);
+    }
   }
+}
+
+function trackStartupReceipt(ch, worker, id, rowId) {
+  const { view } = worker;
+  const generation = generations.get(ch);
+  const hardDeadline = performance.now() + UI_WAIT_LIMIT + PROMPT_RPC_TIMEOUT;
+  let waiting;
+  const receipt = {
+    rowId,
+    current: () =>
+      rpcWorkers.get(ch) === worker && worker.view === view && generations.get(ch) === generation,
+    updateDeadline() {
+      if (waiting === worker.ui.waiting) return;
+      waiting = worker.ui.waiting;
+      clearTimeout(receipt.timer);
+      const remaining = hardDeadline - performance.now();
+      receipt.timer = setTimeout(
+        () => {
+          clearStartupReceipt(worker, id);
+          if (!receipt.current()) return;
+          worker.sends.delete(id);
+          worker.unconfirmedMutation = true;
+          worker.updateDialogScope();
+          deferredNotice(
+            ch,
+            'Queued prompt delivery unknown. Check this Pi session before resending.',
+          );
+          broadcast('channels', getChannelList());
+          void flushDeferredPrompts(ch, worker);
+        },
+        waiting ? remaining : Math.min(remaining, PROMPT_RPC_TIMEOUT),
+      );
+    },
+  };
+  worker.startupReceipts.set(id, receipt);
+  receipt.updateDeadline();
+}
+
+function clearStartupReceipt(worker, id) {
+  const receipt = worker.startupReceipts.get(id);
+  clearTimeout(receipt?.timer);
+  worker.startupReceipts.delete(id);
+  return receipt;
 }
 
 function refreshCommands(ch, worker) {
@@ -1439,10 +1495,23 @@ function handleRpcEvent(ch, worker, ev) {
       return;
     }
     if (normalPromptReply) {
-      if (ev.success === true || ev.success === false) worker.sends.delete(ev.id);
-      if (ev.success === true && !['handled', 'started', 'queued'].includes(ev.data?.disposition))
+      let queued;
+      if (typeof ev.success === 'boolean') {
+        worker.sends.delete(ev.id);
+        queued = clearStartupReceipt(worker, ev.id)?.current();
+      }
+      const disposition = ev.data?.disposition;
+      if (
+        ev.success === true &&
+        !(queued && disposition === undefined) &&
+        !['handled', 'started', 'queued'].includes(disposition)
+      )
         worker.unconfirmedMutation = true;
       worker.updateDialogScope();
+      if (queued) {
+        if (!ev.success) deferredNotice(ch, 'Pi rejected a queued prompt. It will not be retried.');
+        broadcast('channels', getChannelList());
+      }
     }
   }
   if (
@@ -1591,7 +1660,7 @@ async function withPromptPosition(ch, worker, check) {
   }
 }
 
-function deferPrompt(ch, worker, prompt, { position, id } = {}) {
+function deferPrompt(ch, worker, prompt, { position, id, startupSend } = {}) {
   const { text, quoteFence } = prompt;
   if (!quoteFence && !isPlainPrompt(text)) return rejected('invalid');
   if (worker.unconfirmedMutation) return rejected('unverified');
@@ -1601,7 +1670,12 @@ function deferPrompt(ch, worker, prompt, { position, id } = {}) {
   // Startup prompts already have a held chat row. A board receipt is not Pi delivery.
   const row = id ? undefined : appendMessage(ch, { ...prompt, presentation: 'board-held' });
   id ??= row.id;
-  const held = { id, text, ...(quoteFence && { quoteFence }) };
+  const held = {
+    id,
+    text,
+    ...(quoteFence && { quoteFence }),
+    ...(startupSend && { startupSend }),
+  };
   if (position) Object.assign(position, held);
   else queue.messages.push(held);
   worker.deferred = queue;
@@ -1745,7 +1819,7 @@ async function flushDeferredPrompts(ch, worker) {
         worker,
         { type: 'prompt', message: prompt.text, ...(steer && { streamingBehavior: 'steer' }) },
         worker.lifetime.signal,
-        shared ? { timeout: SHARED_PROMPT_RPC_TIMEOUT } : undefined,
+        shared ? { timeout: PROMPT_RPC_TIMEOUT } : undefined,
       );
       if (worker.deferredWait !== prompt) return;
       if (!currentTarget() || !quoteCurrent())
@@ -1760,7 +1834,9 @@ async function flushDeferredPrompts(ch, worker) {
       }
       const disposition = sent.data?.disposition;
       const accepted =
-        sent.ok && ['started', 'handled', ...(steer ? ['queued'] : [])].includes(disposition);
+        sent.ok &&
+        (prompt.startupSend ||
+          ['started', 'handled', ...(steer ? ['queued'] : [])].includes(disposition));
       if (!accepted && sent.error !== 'failed') {
         worker.stopWorker('queued prompt acknowledgement unknown');
         return;
@@ -1791,7 +1867,7 @@ function sendPromptToChannel(
   ch,
   text,
   author = 'rob',
-  { position, newChannel, submissionId } = {},
+  { position, newChannel, submissionId, explicitOpen = false } = {},
 ) {
   const info = meta.channels[ch];
   if (!info) return { ok: false, error: 'disconnected' };
@@ -1831,7 +1907,10 @@ function sendPromptToChannel(
       worker.ready ? prompt : { ...prompt, presentation: 'board-held' },
     );
     if (worker.ready) worker.sendPrompt(text);
-    else worker.pending.push({ id: row.id, text });
+    else {
+      worker.pending.push({ id: row.id, text, startupSend: !explicitOpen });
+      if (!explicitOpen) broadcast('channels', getChannelList());
+    }
     if (submissionId) return { ok: true, row };
   }
 }
@@ -1993,7 +2072,10 @@ function openRpcChannel(ch, rawName, args, author, explicitCwd, body) {
     appendNotice('lobby', '', `#${target}`, ` opened by ${author}`);
   }
   if (initialPrompt) {
-    const result = sendPromptToChannel(target, initialPrompt, author, { newChannel });
+    const result = sendPromptToChannel(target, initialPrompt, author, {
+      newChannel,
+      explicitOpen: true,
+    });
     if (result) return { switchTo: target, ...result };
   } else if (!ensureRpcWorker(target, { newChannel })) {
     return {
@@ -2055,7 +2137,9 @@ function handleBoardCommand(ch, cmd, parts, author) {
   if (cmd === '/stop' || cmd === '/abort') {
     const worker = rpcWorkers.get(ch);
     if (worker && !worker.ready) {
+      const publish = worker.pending.some(({ startupSend }) => startupSend);
       worker.pending.length = 0;
+      if (publish) broadcast('channels', getChannelList());
       appendMessage(ch, { kind: 'system', text: `Cleared queued prompts for ${ch}` });
     } else if (worker) {
       void abortWorker(ch, worker).then((reply) => {
@@ -2363,8 +2447,11 @@ function channelConnection(channel) {
 }
 
 function queuedPromptIds(worker) {
-  const ids = worker?.deferred?.messages.flatMap(({ id }) => (id ? [id] : [])) ?? [];
-  if (worker?.deferredWait) ids.push(worker.deferredWait.id);
+  if (!worker) return [];
+  const ids = worker.deferred?.messages.flatMap(({ id }) => (id ? [id] : [])) ?? [];
+  if (worker.deferredWait) ids.push(worker.deferredWait.id);
+  for (const { id, startupSend } of worker.pending) if (startupSend) ids.push(id);
+  for (const { rowId } of worker.startupReceipts.values()) ids.push(rowId);
   return ids;
 }
 
@@ -2974,7 +3061,7 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
       { type: 'prompt', message: prompt.text, streamingBehavior: mode ?? 'steer' },
       worker.lifetime.signal,
       {
-        timeout: mode ? undefined : SHARED_PROMPT_RPC_TIMEOUT,
+        timeout: mode ? undefined : PROMPT_RPC_TIMEOUT,
         onSuccess(data) {
           // The next RPC line can already contain the assistant's answer. Keep
           // reading events, but delay their transcript writes for quote verification.

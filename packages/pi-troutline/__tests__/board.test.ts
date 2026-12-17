@@ -1997,6 +1997,144 @@ test.each([
   }
 });
 
+test('solo browser send-to-wake is queued until the matching legacy prompt reply', async () => {
+  harness = await setup();
+  const worker = await startControlWorker();
+  await worker.start('work');
+  const { pid } = (await worker.workerStarts())[0];
+  process.kill(pid, 'SIGTERM');
+  await waitFor(async () => (await state('work'))?.status === 'offline', 'saved worker offline');
+  const text = 'wake a saved worker with <literal text>';
+  const echo = 'fixture saw the startup prompt';
+  await worker.configureCommands({
+    holdStartedAck: text,
+    legacyPromptAck: true,
+    assistantText: echo,
+  });
+  const gate = worker.options.TEST_RPC_GATE;
+  await fs.unlink(gate);
+  const browser = await queueBrowser();
+  const close = await connectBrowserFeed(browser);
+  try {
+    await waitFor(() => browser.run('controlsConnected && !loadingHistory'), 'browser connected');
+    await submitBrowserCommand(browser, text);
+    const [id] = await waitFor(async () => {
+      const ids = await humanPromptIds(text);
+      return ids.length && ids;
+    }, 'saved prompt row');
+    await waitFor(() => promptSuffix(browser, id!) === ' [queued]', 'queued before readiness');
+    expect(await state('work')).toMatchObject({ online: false, queuedPromptIds: [id] });
+    expect(browser.node('input').value).toBe('');
+    const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+    expect(await prompts()).toEqual([]);
+    await fs.writeFile(gate, 'ready');
+    await waitFor(
+      () => browser.node('log').children.some(({ innerHTML }) => innerHTML?.includes(echo)),
+      'browser sees the run after the unrelated replies',
+    );
+    expect(promptSuffix(browser, id!)).toBe(' [queued]');
+    expect(await state('work')).toMatchObject({ online: true, queuedPromptIds: [id] });
+    expect(await prompts()).toEqual([
+      {
+        type: 'prompt',
+        id: expect.stringMatching(/^troutline-send-/),
+        message: text,
+        streamingBehavior: 'steer',
+      },
+    ]);
+    await worker.releaseReply('ack');
+    await waitFor(
+      () => promptSuffix(browser, id!) === undefined,
+      'matching boolean receipt clears suffix',
+    );
+    expect(await humanPromptIds(text)).toEqual([id]);
+  } finally {
+    await fs.writeFile(gate, 'ready');
+    await worker.releaseReply('ack');
+    await close();
+  }
+}, 10000);
+
+test.each(['rejection', 'missing receipt'])(
+  'solo startup reports %s without replay',
+  async (outcome) => {
+    harness = await setup();
+    const worker = await startControlWorker(undefined, undefined, false, (options) =>
+      harness.startBoard({ ...options, TEST_RPC_DEADLINE_CLOCK: '1' }),
+    );
+    const gate = worker.options.TEST_RPC_GATE;
+    await fs.unlink(gate);
+    await reopenWorker('work');
+    const cleared = 'discard before worker ready';
+    await send('work', cleared);
+    expect((await state('work'))?.queuedPromptIds).toEqual(await humanPromptIds(cleared));
+    await send('work', '/stop');
+    expect(await state('work')).not.toHaveProperty('queuedPromptIds');
+    const text = 'dispatch after startup';
+    const missing = outcome === 'missing receipt';
+    await worker.configureCommands(missing ? { holdStartedAck: text } : { rejectPrompt: text });
+    await send('work', text);
+    await harness.request('/__test/tick/29999');
+    expect((await state('work'))?.queuedPromptIds).toEqual(await humanPromptIds(text));
+    await fs.writeFile(gate, 'ready');
+    const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+    await waitFor(async () => (await prompts()).length === 1, 'startup write');
+    if (missing) {
+      expect(await control('work', 'clearQueue')).toMatchObject({ ok: true });
+      await send('work', '/stop');
+      expect((await state('work'))?.queuedPromptIds).toEqual(await humanPromptIds(text));
+      await harness.request('/__test/tick/30000');
+    }
+    const expected = missing ? 'Queued prompt delivery unknown.' : 'Pi rejected a queued prompt.';
+    await waitFor(async () => JSON.stringify(await messages('work')).includes(expected), expected);
+    expect(await state('work')).toMatchObject({ online: true });
+    expect(await state('work')).not.toHaveProperty('queuedPromptIds');
+    expect(JSON.stringify(await messages('work'))).not.toContain(
+      missing ? 'Pi rejected a queued prompt.' : 'Queued prompt delivery unknown.',
+    );
+    await worker.releaseReply('ack');
+    const next = 'ordinary live prompt';
+    await send('work', next);
+    await waitFor(async () => (await prompts()).length === 2, 'same live pipe accepts later text');
+    expect((await prompts()).map(({ message }) => message)).toEqual([text, next]);
+  },
+);
+
+test('solo startup compaction hands off the queued row and accepts a legacy receipt', async () => {
+  harness = await setup();
+  const worker = await startUiWorker();
+  const gate = worker.options.TEST_RPC_GATE;
+  const text = 'held through startup compaction';
+  await fs.unlink(gate);
+  await worker.configureCommands({
+    compacting: true,
+    startupUi: [{ type: 'compaction_start' }],
+    holdStartedAck: text,
+    legacyPromptAck: true,
+  });
+  await reopenWorker('work');
+  await send('work', text);
+  const ids = await humanPromptIds(text);
+  expect(ids).toHaveLength(1);
+  expect((await state('work'))?.queuedPromptIds).toEqual(ids);
+  await fs.writeFile(gate, 'ready');
+  await waitFor(
+    async () => (await state('work'))?.status === 'compacting',
+    'compaction at readiness',
+  );
+  const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+  expect((await state('work'))?.queuedPromptIds).toEqual(ids);
+  expect(await prompts()).toEqual([]);
+  await worker.configureCommands({ holdStartedAck: text, legacyPromptAck: true });
+  await emitMemberEvents((await worker.workerStarts())[0].pid, { type: 'compaction_end' });
+  await waitFor(async () => (await prompts()).length === 1, 'prompt written after compaction');
+  expect((await state('work'))?.queuedPromptIds).toEqual(ids);
+  await worker.releaseReply('ack');
+  await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'legacy receipt clears row');
+  expect(await state('work')).toMatchObject({ online: true });
+  expect(await humanPromptIds(text)).toEqual(ids);
+});
+
 test('startup retries do not resend old prompts and flush only the ready attempt in order', async () => {
   harness = await setup();
   const wire = path.join(harness.root, 'wire');
@@ -2028,11 +2166,16 @@ test('startup retries do not resend old prompts and flush only the ready attempt
 
   try {
     await send('lobby', '/open work fixture-old-first-7ad2');
+    expect(await state('work')).not.toHaveProperty('queuedPromptIds');
     await send('work', 'fixture-old-second-33c5');
+    expect((await state('work'))?.queuedPromptIds).toEqual(
+      await humanPromptIds('fixture-old-second-33c5'),
+    );
     expect((await reject(1)).text).toContain(
       '2 queued prompts were not sent. Resend them explicitly',
     );
     expect(await state('work')).toMatchObject({ online: false, status: 'startup failed' });
+    expect(await state('work')).not.toHaveProperty('queuedPromptIds');
     await fs.rm(gate);
 
     const requests: unknown[] = [];
@@ -2209,6 +2352,7 @@ test('a broken normal-prompt pipe retires its live worker without replaying prom
       1200,
     );
     expect(await status()).toMatchObject({ online: false, controlView: null });
+    expect(await status()).not.toHaveProperty('queuedPromptIds');
     await waitFor(() => !alive(pid), 'broken worker reaped', 1000);
     expect(await messages('work')).toContainEqual(
       expect.objectContaining({

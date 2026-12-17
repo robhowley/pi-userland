@@ -433,7 +433,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     }
     const lateAck = commandConfig.settleBeforeAck === request.message;
     const heldAck = commandConfig.holdStartedAck === request.message;
-    if (heldAck) void holdReply('ack').then(() => reply({ disposition: 'started' }));
+    if (heldAck && commandConfig.legacyPromptAck) {
+      send({ ...response, id: `${request.id}-unrelated` });
+      send({ ...response, command: 'get_state' });
+      send({ ...response, success: 'true' });
+      void holdReply('ack').then(() => reply());
+    } else if (heldAck) void holdReply('ack').then(() => reply({ disposition: 'started' }));
     else if (!lateAck) reply({ disposition: 'started' });
     if (commandConfig.holdStreamingStart === request.message) {
       busy = true;
