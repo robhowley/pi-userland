@@ -252,7 +252,7 @@ const HELP_SECTIONS = [
       ...Object.keys(SESSION_ALIASES),
     ],
     notes: [
-      `Browser session commands (${workerSessionNames.join(', ')}) require a ready, idle worker on verified Pi 1.9.x with no queued work or unanswered dialogs. In a shared room use an optional exact nick; omit it for the primary. For attached Pi, run these commands in its terminal.`,
+      `Browser session commands (${workerSessionNames.join(', ')}) require a ready, idle worker on verified stable Pi >=1.9.0 and <2.0.0 with no queued work or unanswered dialogs. In a shared room use an optional exact nick; omit it for the primary. For attached Pi, run these commands in its terminal.`,
       'Browser /reload requires the bundled worker helper. It reloads Pi resources, not the board.',
       `Use the session aliases (${Object.keys(SESSION_ALIASES).join(', ')}) in lowercase in online sessions with controls. Attached terminals need the current Troutline extension. Model and thinking changes require verified Pi 1.2+ (1.x).`,
       'Type / in a ready browser worker on verified Pi 1.2+ (1.x) to see eligible commands from its extensions, prompt templates and skills. Use their exact spelling. Templates and skills need an idle worker. These are not board commands and are not sent to attached terminals.',

@@ -46,6 +46,12 @@ export function supportsSessionSettings(version) {
   return !!match && Number(match[1]) >= 2;
 }
 
+/** @param {unknown} version */
+export function supportsWorkerSessionCommands(version) {
+  // Keep in sync with the self-contained, digest-checked reload-worker.mjs.
+  return typeof version === 'string' && /^1\.(?:9|[1-9]\d+)\.(?:0|[1-9]\d*)$/.test(version);
+}
+
 /** @param {string} text */
 export function isPlainPrompt(text) {
   const trimmed = text.trimStart();

@@ -28,6 +28,7 @@ import {
   parseControl,
   sessionReadout,
   supportsSessionSettings,
+  supportsWorkerSessionCommands,
   THINKING_LEVELS,
 } from './control-protocol.mjs';
 
@@ -328,7 +329,7 @@ export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChi
           // This version floor also covers prompt replies with a disposition.
           if (!err) {
             const version = stdout.trim();
-            if (/^1\.9\.\d+$/.test(version)) return resolve('native-new');
+            if (supportsWorkerSessionCommands(version)) return resolve('native-new');
             return resolve(supportsSessionSettings(version) ? 'supported' : 'unsupported');
           }
           if (err.killed && err.signal === 'SIGKILL') return resolve('timeout');
@@ -631,7 +632,7 @@ export async function readForkPoints(worker, signal, since) {
 // Pin the exact bundled code before passing anything to Pi's loader. Pi
 // reopens the staged file on reload and on session replacement, not the repo.
 export function stageWorkerReloader() {
-  const sha256 = 'cc9cfb091d37392d47e6e45f0cfce18742aed8dc99c414bfeb822f5ceb0a34e2';
+  const sha256 = 'eba6dc114eb8e0bb22116de167ad131b74eaec29a81a776702e3b1c8ee601018';
   let dir;
   const cleanup = () => {
     if (!dir) return;

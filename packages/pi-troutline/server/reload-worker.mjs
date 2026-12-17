@@ -8,8 +8,10 @@ const stateKey = Symbol.for('pi-troutline.private-reload');
 
 export default function (pi) {
   const proto = ExtensionRunner?.prototype;
+  // This staged file is self-contained. Keep in sync with supportsWorkerSessionCommands.
   if (
-    !/^1\.9\.\d+$/.test(VERSION) ||
+    typeof VERSION !== 'string' ||
+    !/^1\.(?:9|[1-9]\d+)\.(?:0|[1-9]\d*)$/.test(VERSION) ||
     typeof proto?.bindCommandContext !== 'function' ||
     typeof proto.createCommandContext !== 'function' ||
     typeof proto.getRegisteredCommands !== 'function'

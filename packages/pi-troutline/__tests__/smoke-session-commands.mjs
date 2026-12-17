@@ -93,6 +93,7 @@ try {
   const resource = path.join(prompts, 'native-reload-proof.md');
   await fs.mkdir(prompts);
   const lifecycle = path.join(h.root, 'lifecycle');
+  const veto = path.join(h.root, 'veto-new');
   const exts = path.join(h.env.PI_CODING_AGENT_DIR, 'extensions');
   await fs.mkdir(exts);
   await fs.writeFile(
@@ -100,6 +101,9 @@ try {
     `import fs from 'node:fs'; export default pi => {
     const log = event => fs.appendFileSync(${JSON.stringify(lifecycle)}, event + '\\n');
     pi.on('session_start', event => log(event.reason));
+    pi.on('session_before_switch', event => {
+      if (event.reason === 'new' && fs.existsSync(${JSON.stringify(veto)})) return { cancel: true };
+    });
     pi.on('before_agent_start', () => { log('TURN'); throw new Error('Unexpected turn'); });
   }`,
   );
@@ -213,6 +217,56 @@ try {
   assert((await send(c, '/resume', resume.choices[0].value)).generation);
   c = await state();
   assert.equal((await send(c, '/copy')).copyText, 'Native assistant text');
+  const points = await send(c, '/fork');
+  assert((await send(c, '/fork', points.choices[0].value)).generation);
+  c = await state();
+  assert(!(await send(c, '/copy')).ok);
+
+  const beforeNew = (await wire()).length;
+  await fs.writeFile(veto, '');
+  assert.match((await send(c, '/new')).error, /declined/);
+  assert.equal((await state()).controlView, c.controlView);
+  await fs.rm(veto);
+  const fresh = await send(c, '/new');
+  assert.equal(fresh.ok, true, JSON.stringify(fresh));
+  const active = await state();
+  assert.equal(active.generation, fresh.generation);
+  assert.notEqual(active.controlView, c.controlView);
+  assert.notEqual(active.conversationId, c.conversationId);
+  assert(!(await send(active, '/copy')).ok);
+  const exchange = (await wire()).slice(beforeNew).map(({ record }) => record);
+  const switches = exchange.filter(({ type }) => type === 'new_session');
+  assert.equal(switches.length, 2);
+  for (const [index, command] of switches.entries()) {
+    assert.deepEqual(Object.keys(command).sort(), ['id', 'type']);
+    assert.deepEqual(
+      exchange.find((record) => record.command === 'new_session' && record.id === command.id),
+      {
+        type: 'response',
+        id: command.id,
+        command: 'new_session',
+        success: true,
+        data: { cancelled: index === 0 },
+      },
+    );
+  }
+  const snapshots = exchange
+    .filter(({ command }) => command === 'get_state')
+    .map(({ data }) => data);
+  assert.equal(snapshots[0].sessionId, snapshots[1].sessionId);
+  assert.equal(snapshots[0].sessionFile, snapshots[1].sessionFile);
+  const blank = snapshots.at(-1);
+  assert.notEqual(blank.sessionId, snapshots[0].sessionId);
+  assert.notEqual(blank.sessionFile, snapshots[0].sessionFile);
+  assert.equal(blank.messageCount, 0);
+
+  const originalChoice = (await send(active, '/resume')).choices.find(({ label }) =>
+    label.startsWith('Original conversation'),
+  );
+  assert(originalChoice);
+  assert((await send(active, '/resume', originalChoice.value)).generation);
+  c = await state();
+  assert.equal((await send(c, '/copy')).copyText, 'Native assistant text');
   assert.equal(
     new Set((await wire()).filter(({ record }) => record).map(({ pid }) => pid)).size,
     1,
@@ -223,10 +277,6 @@ try {
   board = await h.startBoard(extras);
   c = await start();
   assert.equal((await send(c, '/copy')).copyText, 'Native assistant text');
-  const points = await send(c, '/fork');
-  assert((await send(c, '/fork', points.choices[0].value)).generation);
-  c = await state();
-  assert(!(await send(c, '/copy')).ok);
   const helpers = (await fs.readdir(h.root)).filter((name) => name.startsWith('troutline-reload-'));
   assert.equal(helpers.length, 1);
   await fs.writeFile(
@@ -265,5 +315,5 @@ try {
   }
 }
 console.log(
-  'Real Pi: read-only model/thinking lists, effective thinking readback, reload, clone/fork, resume, export, copy, zero turns.',
+  'Real Pi: model/thinking readback, reload, clone, fork, resume, export, copy, /new veto and commit, one worker before restart, zero turns.',
 );

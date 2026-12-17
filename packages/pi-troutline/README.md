@@ -18,7 +18,7 @@ pi install ./packages/pi-troutline
 - Open the URL Pi shows, or `http://127.0.0.1:8787` on the host. `/troutline detach` disconnects your session but leaves the board running.
 - In Pi on the board's host, run `/troutline stop` to stop the whole board, even if you aren't attached. This stops its RPC workers and disconnects browsers and terminal attachments without quitting those terminals or deleting history. Run `/troutline` to start it again.
 - On the board, type `/open work [prompt]` in the composer to start a separate Pi RPC worker in the board's working directory. The worker needs a configured model and credentials to answer.
-- In a ready browser worker on Pi 1.9.x, type `/new` to start a fresh Pi conversation without changing the worker, channel, topic, or directory. Earlier chat stays under **Previous conversation**; Pi does not receive it as context. `/new` takes no channel name and does not switch an attached terminal.
+- In a ready browser worker on stable Pi `>=1.9.0 <2.0.0`, type `/new` to start a fresh Pi conversation without changing the worker, channel, topic, or directory. Earlier chat stays under **Previous conversation**; Pi does not receive it as context. `/new` takes no channel name and does not switch an attached terminal.
 - `/stop` (or `/abort`) aborts a turn, `/kill` closes a channel without deleting logs, `/topic <text>` sets its topic, and `/theme <name>` switches skins. Use `/theme list` for the choices.
 - `/slap @work` (or `/slap #work`) requests an abort for a busy or waiting Pi from any channel. The old `@pi-work` spelling still works if unambiguous. If both `#work` and `#pi-work` exist, use `#channel` to pick one, even if the other is offline. The trout joke stays in your browser. Bare `/slap` is only a joke.
 
@@ -79,7 +79,7 @@ If Pi hasn't answered the startup check after 10 seconds, the board shows **stil
 
 ### Switch or reload the Pi conversation
 
-These commands require a ready, idle browser worker on verified Pi 1.9.x, with no queued prompts, pending actions, or unanswered dialogs. This includes text the board is holding or delivering after compaction, and applies again when you submit a picker choice. In a solo channel these commands take no arguments. In an attached Pi, use the native commands in its terminal.
+These commands require a ready, idle browser worker on verified stable Pi `>=1.9.0 <2.0.0`, with no queued prompts, pending actions, or unanswered dialogs. This includes text the board is holding or delivering after compaction, and applies again when you submit a picker choice. In a solo channel these commands take no arguments. In an attached Pi, use the native commands in its terminal.
 
 | Command   | What it does in the browser                                                                                                                                                                                                                                            |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

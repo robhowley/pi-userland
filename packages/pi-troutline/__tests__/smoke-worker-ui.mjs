@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { supportsWorkerSessionCommands } from '../server/control-protocol.mjs';
 import { setup, waitFor } from './harness.mjs';
 
 const entries = process.argv.slice(2);
@@ -175,7 +176,8 @@ for (const entry of entries) {
     console.log(
       '  startup: oversized editor cancelled after handshake; timed confirm self-resolved; unawaited confirm answered',
     );
-    if (version.startsWith('1.9.')) {
+    const supportsNew = supportsWorkerSessionCommands(version);
+    if (supportsNew) {
       const veto = send(old, '/new');
       const confirm = await waiting();
       assert.equal(confirm.ui.dialog.method, 'confirm');
@@ -227,7 +229,7 @@ for (const entry of entries) {
     await waitFor(async () => !(await channel()).waiting, 'Pi timeout');
     assert.equal(
       (await records()).filter(({ record }) => record.type === 'extension_ui_response').length,
-      version.startsWith('1.9.') ? 4 : 2,
+      supportsNew ? 4 : 2,
     );
     assert.deepEqual(await send(await channel(), '/background-proof'), { ok: true });
     dialog = await waiting();

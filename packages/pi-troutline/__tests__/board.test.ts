@@ -6018,6 +6018,50 @@ const privateCommand = (
     choice,
   });
 
+test.each([
+  { version: '1.9.0', native: true, settings: true },
+  { version: '1.10.0', native: true, settings: true },
+  { version: '1.99.7', native: true, settings: true },
+  { version: '1.8.9', native: false, settings: true },
+  { version: '2.0.0', native: false, settings: false },
+  { version: '1.10.0-rc.1', native: false, settings: false },
+  { version: '1.09.0', native: false, settings: true },
+  { version: '1.10', native: false, settings: false },
+  { version: 'unknown', native: false, settings: false },
+])(
+  'browser session admission on Pi $version (native: $native)',
+  async ({ version, native, settings }) => {
+    harness = await setup();
+    const worker = await startControlWorker(version, ['ok']);
+    await worker.configureCommands({ copyText: 'native answer' });
+    await worker.start('work');
+    const { pid } = await waitFor(async () => (await worker.probeStarts())[0], 'version probe');
+    await worker.releaseReply('probe-1');
+    await waitFor(() => !alive(pid), 'version probe exit');
+    expect(await control('work', 'status')).toMatchObject({ ok: true });
+    if (settings)
+      await waitFor(async () => (await state('work'))?.sessionSettings, 'settings support');
+    const current = (await state('work'))!;
+    const copy = await privateCommand(current, '/copy');
+    const fresh = await submitFresh(current.controlView);
+    if (native) {
+      expect(copy).toEqual({ ok: true, copyText: 'native answer' });
+      expect(fresh).toMatchObject({ ok: true, generation: expect.any(String) });
+      expect((await state('work'))?.controlView).not.toBe(current.controlView);
+    } else {
+      for (const reply of [copy, fresh]) expect(reply).toEqual({ ok: false, error: 'unsupported' });
+      expect((await state('work'))?.controlView).toBe(current.controlView);
+    }
+    expect(current).toMatchObject({ sessionCommands: native, sessionSettings: settings });
+    expect(await worker.workerStarts()).toHaveLength(1);
+    expect(
+      (await worker.commands())
+        .map(({ type }) => type)
+        .filter((type) => ['get_last_assistant_text', 'new_session', 'prompt'].includes(type)),
+    ).toEqual(native ? ['get_last_assistant_text', 'new_session'] : []);
+  },
+);
+
 test('resume only accepts a current opaque choice for the same worker and cwd', async () => {
   harness = await setup();
   const worker = await startControlWorker('1.9.0');
@@ -7697,15 +7741,15 @@ test('explicit worker setting aliases validate args and share the control lock a
       '/model known/model extra',
       '/thinking HIGH',
       '/thinking unsupported',
+      '/CoMpAcT',
     ]) {
-      expect(await send('work', text, view)).toEqual({ ok: false, error: 'slash-usage' });
+      expect(await send('work', text, view), text).toEqual({ ok: false, error: 'slash-usage' });
     }
     for (const text of [
       '/model:1',
       '/MODEL',
       '/Thinking',
       '/MODEL known/model',
-      '/CoMpAcT',
       '/nAmE Old session',
       '/compact:1',
       '/name:2 Old session',
@@ -7713,7 +7757,10 @@ test('explicit worker setting aliases validate args and share the control lock a
       '/tree',
       '/scoped-models',
     ]) {
-      expect(await send('work', text, view)).toEqual({ ok: false, error: 'slash-unavailable' });
+      expect(await send('work', text, view), text).toEqual({
+        ok: false,
+        error: 'slash-unavailable',
+      });
     }
     expect(await send('work', '/thinking high', 'stale')).toEqual({
       ok: false,
@@ -12406,7 +12453,10 @@ test('typed /help posts a stored reference to the selected channel on the first 
     ],
     ['/model <provider/model-id>', expect.stringContaining('idle with no queued work')],
     ['/thinking <level>', expect.stringContaining('thinking level')],
-    ['/compact', 'Compact with the current model. Requires idle with no queued work.'],
+    [
+      '/compact',
+      'Compact with the current model. In a shared room, /compact [--nick <nick>] defaults to the primary; for example, /compact --nick review. Requires idle with no queued work.',
+    ],
     ['/name <name>', expect.stringContaining('without changing its channel')],
     ['Alt/Option+Shift+1–9', expect.stringMatching(/top row.*display order.*lobby and offline/)],
     ['Channel buttons', expect.stringContaining('beyond the first nine')],
@@ -12417,7 +12467,9 @@ test('typed /help posts a stored reference to the selected channel on the first 
   expect(help.text).toMatch(
     /extensions, prompt templates and skills.*not sent to attached terminals/,
   );
-  expect(help.text).toMatch(/ready, idle worker on verified Pi 1\.9\.x.*unanswered dialogs/);
+  expect(help.text).toMatch(
+    /ready, idle worker on verified stable Pi >=1\.9\.0 and <2\.0\.0.*unanswered dialogs/,
+  );
   expect(help.text).toContain('A ! by a channel means Pi needs a reply.');
   expect(help.text).not.toMatch(/\/wn\b|Ctrl\+X|\/mirc\b/);
   const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl');
