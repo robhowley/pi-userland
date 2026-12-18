@@ -345,7 +345,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       ];
       if (imageOutcome === 'late-user-event') {
         for (const event of events.splice(0, 2)) send(event);
-        await new Promise((resolve) => setTimeout(resolve, 4250));
+        await holdReply('user-event');
       }
       process.stdout.write(events.map((event) => JSON.stringify(event)).join('\n') + '\n');
       continue;

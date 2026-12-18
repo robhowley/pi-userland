@@ -1638,7 +1638,7 @@ test('bridge check notices need a selected stream for the same attachment ID', a
 
 test('an abandoned reservation expires without disturbing a live replacement', async () => {
   harness = await setup();
-  await harness.startBoard();
+  await startClockedBoard();
   await harness.request('/api/attach', { channel: 'other' });
   await send('lobby', '/kill other');
   const live = extension();
@@ -1652,11 +1652,10 @@ test('an abandoned reservation expires without disturbing a live replacement', a
       attachmentId: string;
     };
     expect(await state('desk')).toMatchObject({ online: false });
-    await waitFor(
-      async () => (await state('desk'))?.status === 'detached',
-      'abandoned reservation to be released',
-      5000,
-    );
+    await tickBoard(2999);
+    expect((await state('desk'))?.status).not.toBe('detached');
+    await tickBoard(1);
+    expect((await state('desk'))?.status).toBe('detached');
     expect(await messages('desk')).toEqual([
       expect.objectContaining({ text: 'Terminal attachment to #desk expired before connecting.' }),
     ]);
@@ -2581,6 +2580,10 @@ async function startControlWorker(
     releaseReply: (marker = 'reply') => fs.writeFile(`${gate}.${marker}`, ''),
   };
 }
+
+const startClockedBoard = (options = {}) =>
+  harness.startBoard({ ...options, TEST_RPC_DEADLINE_CLOCK: '1' });
+const tickBoard = (ms: number) => harness.request(`/__test/tick/${ms}`);
 
 type SharedMember = {
   id: string;
@@ -5479,9 +5482,9 @@ test('worker UI expires Pi timeouts silently and sends cancellation at the five-
   }
 });
 
-async function startUiWorker() {
+async function startUiWorker(startBoard = harness.startBoard) {
   return startControlWorker('1.9.0', undefined, false, (env) =>
-    harness.startBoard({ ...env, TEST_RPC_UI: '1' }),
+    startBoard({ ...env, TEST_RPC_UI: '1' }),
   );
 }
 
@@ -6367,7 +6370,12 @@ test.each(['done', 'timeout'])(
   'reload uses the private pipe (%s), never slash dispatch',
   async (reload) => {
     harness = await setup();
-    const worker = await startControlWorker('1.9.0');
+    const worker = await startControlWorker(
+      '1.9.0',
+      undefined,
+      false,
+      reload === 'timeout' ? startClockedBoard : harness.startBoard,
+    );
     await worker.configureCommands({ commands: [registered('troutline-worker-reload')] });
     await worker.start('work');
     await waitFor(async () => (await state('work'))?.sessionSettings, 'native support');
@@ -6385,7 +6393,7 @@ test.each(['done', 'timeout'])(
       const current = await state('work');
       return (current as { reloadReady?: boolean })?.reloadReady && current;
     }, 'private reload capability');
-    const response = await harness.fetchBoard(`${harness.url}/api/send`, {
+    const pending = harness.fetchBoard(`${harness.url}/api/send`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(8000),
@@ -6396,6 +6404,14 @@ test.each(['done', 'timeout'])(
         text: '/reload',
       }),
     });
+    if (reload === 'timeout') {
+      await waitFor(
+        async () => (await worker.commands()).some((c) => c.type === 'fixture-reload'),
+        'reload on the private pipe',
+      );
+      await tickBoard(4000);
+    }
+    const response = await pending;
     if (reload === 'done') {
       expect(await response.json()).toEqual({ ok: true, reloaded: true });
       expect((await state('work'))?.controlView).toBe(c!.controlView);
@@ -6470,7 +6486,7 @@ test('native veto releases held activity only after verifying the old conversati
 
 test('native switch applies activity following the verification reply in the same write to the committed conversation', async () => {
   harness = await setup();
-  const worker = await startControlWorker('1.9.0');
+  const worker = await startControlWorker('1.9.0', undefined, false, startClockedBoard);
   await worker.start('work');
   await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
   const old = (await state('work'))!;
@@ -6505,6 +6521,9 @@ test('native switch applies activity following the verification reply in the sam
   const notice = browser.node('newSessionNotice');
   const waitText = () => browser.node('newSessionWait').textContent;
   try {
+    await tickBoard(4999);
+    expect((await state('work'))?.newSessionWait).toBeUndefined();
+    await tickBoard(1);
     await waitFor(
       () => !notice.hidden && waitText().includes('5 seconds'),
       'slow /new notice',
@@ -6613,7 +6632,12 @@ test.each([
   'after dispatch, %s retires the worker and preserves the committed selection',
   async (fault, config) => {
     harness = await setup();
-    const worker = await startControlWorker('1.9.0');
+    const worker = await startControlWorker(
+      '1.9.0',
+      undefined,
+      false,
+      fault === 'timeout' ? startClockedBoard : harness.startBoard,
+    );
     await worker.start('work');
     await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
     const first = await submitFresh((await state('work'))!.controlView);
@@ -6631,10 +6655,15 @@ test.each([
     const switching = submitFresh((await state('work'))!.controlView, first.generation);
     if (fault === 'timeout') {
       await waitFor(
-        async () => (await state('work'))?.newSessionWait === 5,
-        'pending notice',
-        7000,
+        async () =>
+          (await worker.commands()).slice(beforeFault).some((c) => c.type === 'new_session'),
+        'held native switch',
       );
+      await tickBoard(5000);
+      expect((await state('work'))?.newSessionWait).toBe(5);
+      await tickBoard(14999);
+      expect((await state('work'))?.newSessionWait).toBe(15);
+      await tickBoard(1);
     }
     const result = await switching;
     const exchange = (await worker.commands()).slice(beforeFault);
@@ -6658,17 +6687,29 @@ test.each([
 
 test('preflight timeout leaves the exact worker usable, but an unconfirmed abort forbids native switching', async () => {
   harness = await setup();
-  const worker = await startControlWorker('1.9.0');
+  const worker = await startControlWorker('1.9.0', undefined, false, startClockedBoard);
   await worker.start('work');
   await waitFor(async () => (await state('work'))?.sessionSettings, 'version');
+  await waitFor(
+    async () => (await worker.commands()).some((c) => c.type === 'get_session_stats'),
+    'initial readout',
+  );
   const old = (await state('work'))!;
   await worker.configureCommands({ holdState: true });
-  expect(await submitFresh(old.controlView)).toEqual({ ok: false, error: 'timeout' });
+  const before = (await worker.commands()).length;
+  const pending = submitFresh(old.controlView);
+  await waitFor(
+    async () => (await worker.commands()).slice(before).some((c) => c.type === 'get_state'),
+    'held preflight read',
+  );
+  await tickBoard(4000);
+  expect(await pending).toEqual({ ok: false, error: 'timeout' });
   expect(await state('work')).toEqual(old);
   await worker.releaseReply('state-reply');
   await worker.configureCommands({ holdAbort: true });
   await send('work', '/stop');
   expect(await submitFresh(old.controlView)).toEqual({ ok: false, error: 'busy' });
+  await tickBoard(4000);
   await waitFor(
     async () => JSON.stringify(await messages('work')).includes('did not confirm the abort'),
     'abort timeout',
@@ -8342,9 +8383,9 @@ test('browser close leaves a dispatched worker follow-up pending and echoes it o
   }
 });
 
-test('settings mutations are withheld on older workers; a real deadline releases the lock without echoing a late reply', async () => {
+test('settings mutations are withheld on older workers; the follow-up deadline releases the lock without echoing a late reply', async () => {
   harness = await setup();
-  const worker = await startControlWorker('1.1.0');
+  const worker = await startControlWorker('1.1.0', undefined, false, startClockedBoard);
   await worker.start('one');
   await worker.start('two');
   try {
@@ -8362,9 +8403,15 @@ test('settings mutations are withheld on older workers; a real deadline releases
     const text = 'held follow-up';
     await send('one', 'hold run');
     expect(await control('one', 'status')).toMatchObject({ ok: true, busy: true });
-    // The fixture releases each hold after 8s, so hold both the prompt and the follow-up reply.
-    await worker.configureCommands({ holdPrompt: true });
-    expect(await control('one', 'followUp', { text }, AbortSignal.timeout(15_000))).toEqual({
+    const pending = control('one', 'followUp', { text }, AbortSignal.timeout(15_000));
+    await waitFor(
+      async () => (await worker.commands()).some((c) => c.type === 'prompt' && c.message === text),
+      'held follow-up on the wire',
+    );
+    await tickBoard(10999);
+    expect(await control('one', 'status')).toEqual({ ok: false, error: 'pending' });
+    await tickBoard(1);
+    expect(await pending).toEqual({
       ok: false,
       error: 'timeout',
     });
@@ -16114,7 +16161,7 @@ test.each([false, true])(
   'shared Return reserves FIFO position through preflight (reply lost: %s)',
   async (lost) => {
     harness = await setup();
-    const worker = await startUiWorker();
+    const worker = await startUiWorker(lost ? startClockedBoard : harness.startBoard);
     const room = await enroll(worker, 'work');
     const { pid } = (await worker.workerStarts())[1];
     const wire = (type: string) =>
@@ -16155,7 +16202,8 @@ test.each([false, true])(
     await emitMemberEvents(pid, { type: 'compaction_end', aborted: false, willRetry: false });
     await waitFor(async () => (await status()) === 'idle', 'member no longer compacts');
     expect(await wire('prompt')).toEqual([]);
-    if (!lost) await worker.releaseReply('state-reply');
+    if (lost) await tickBoard(4000);
+    else await worker.releaseReply('state-reply');
     expect(await first).toEqual(
       lost ? { ok: false, error: 'unverified' } : { ok: true, disposition: 'queued' },
     );
