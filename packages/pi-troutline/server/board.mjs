@@ -2873,23 +2873,29 @@ function trackScreenshot(ch, worker, text) {
   return shot;
 }
 
-async function deliverScreenshot({ channel: ch, generation, view, text }, image, res) {
+async function deliverScreenshot(body, { nick, payload: text }, image, res) {
+  const { channel: room, generation, view } = body;
+  const slot = nick === undefined ? undefined : fencedSlot(meta.channels[room], body, nick);
+  if (nick !== undefined && !slot) return stale();
+  const ch = slot?.name ?? room;
   const worker = rpcWorkers.get(ch);
-  const current = () =>
-    listening &&
-    meta.channels[ch]?.type === 'rpc' &&
-    !meta.channels[ch].shared &&
-    !slots.has(ch) &&
-    worker?.ready &&
-    rpcWorkers.get(ch) === worker &&
-    worker.view === view &&
-    (generations.get(ch) ?? null) === generation &&
-    worker.proc.stdin.writable &&
-    worker.proc.exitCode === null &&
-    worker.proc.signalCode === null;
+  const current = () => {
+    const channel = meta.channels[room];
+    return (
+      listening &&
+      (slot
+        ? fencedSlot(channel, body, nick) === slot
+        : channel?.type === 'rpc' && !channel.shared && !slots.has(ch)) &&
+      worker?.ready &&
+      rpcWorkers.get(ch) === worker &&
+      worker.view === view &&
+      (generations.get(ch) ?? null) === generation &&
+      workerPipeOpen(worker)
+    );
+  };
   if (!current()) return stale();
   const occupied = () =>
-    meta.channels[ch].busy ||
+    ownerInfo(ch).busy ||
     worker.run ||
     worker.control ||
     worker.registryPending ||
@@ -5380,13 +5386,16 @@ function renderHtml() {
   function screenshotTarget() {
     const channel = currentRoom();
     if (!controlsConnected || reconciling || loadingHistory || historyFailed || logChannel !== currentChannel ||
-        channel?.type !== 'rpc' || channel.members || !channel.online || !channel.controlView) return;
-    return { channel: channel.name, generation: channel.generation ?? null, view: channel.controlView };
+        channel?.type !== 'rpc' || !channel.online) return;
+    // The caption may pick a member later, but not a replacement for that member.
+    if (channel.members) return { channel: channel.name, roomId: channel.roomId, memberIds: channel.members.map(m => m.id) };
+    if (channel.controlView) return { channel: channel.name, generation: channel.generation ?? null, view: channel.controlView };
   }
 
   function sameScreenshotTarget(fence) {
     const actual = screenshotTarget();
-    return actual && fence?.channel === actual.channel && fence.generation === actual.generation && fence.view === actual.view;
+    return actual && fence?.channel === actual.channel && fence.roomId === actual.roomId &&
+      fence.generation === actual.generation && fence.view === actual.view;
   }
 
   const screenshotStarted = 'Pi started a turn with an image.';
@@ -5429,12 +5438,13 @@ function renderHtml() {
 
   function stageScreenshot(files, fence) {
     if (screenshot) screenshot.notice = 'Remove the current screenshot first.';
-    else if (!sameScreenshotTarget(fence)) screenshotNotice = 'Open a ready solo browser worker.';
+    else if (!sameScreenshotTarget(fence)) screenshotNotice = 'Open a room with a ready browser worker.';
     else if (files.length !== 1 || !['image/png', 'image/jpeg'].includes(files[0].type) ||
         !files[0].size || files[0].size > ${SCREENSHOT_BYTES}) screenshotNotice = 'Choose one nonempty PNG or JPEG up to 4 MiB.';
     else {
       screenshot = { file: files[0], fence };
       screenshotNotice = '';
+      if (fence.roomId) closeSlash();
       // A pending text receipt must not clear this newly staged caption.
       draftRevision++;
       composer.focus();
@@ -5541,12 +5551,21 @@ function renderHtml() {
     if (staged.sending) return;
     if (!sameScreenshotTarget(staged.fence)) return renderScreenshot();
     const imageLimits = 'Use a supported PNG or JPEG: up to 4 MiB, 4,096 px per side, and 12 MP. Caption: up to 32 KiB.';
-    const notReady = () => currentRoom().busy || currentRoom().waiting;
+    const room = currentRoom();
+    const shared = !!room.roomId;
+    const { payload } = shared ? addressPrompt(text, room.name) : { payload: text };
+    const { target, error } = shared ? sendTarget(text) : { target: room };
+    const chatRecipient = request.fence?.chatRecipient;
     if (new TextEncoder().encode(text).length > ${CAPTION_BYTES}) staged.notice = imageLimits;
-    else if (text.trim() && !isPlainPrompt(text)) staged.notice = 'Use a plain caption, not a command.';
-    else if (notReady()) staged.notice = screenshotBusyNotice;
+    else if (text.trim() && !isPlainPrompt(payload)) staged.notice = 'Use a plain caption, not a command.';
+    else if (error) staged.notice = error;
+    else if (shared && (!staged.fence.memberIds.includes(target.memberId) ||
+        (text.trim() && chatRecipient && !sameChatRecipient(chatRecipient, target)))) staged.notice = screenshotStaleNotice;
+    else if (!target.online || !target.controlView) staged.notice = controlErrors.offline;
+    else if (target.busy || target.waiting) staged.notice = screenshotBusyNotice;
     else staged.notice = '';
     if (staged.notice) return renderScreenshot();
+    const fence = { channel: room.name, view: target.controlView, generation: target.generation ?? null, ...targetFence(target) };
     if (staged.retryOutcome && !confirm(staged.retryOutcome + ' Send this screenshot again?')) return;
     staged.sending = 'Preparing screenshot…';
     closeSlash();
@@ -5565,11 +5584,16 @@ function renderHtml() {
         return;
       }
       if (screenshot !== staged || !unchangedDraft(request)) return;
-      if (notReady()) {
+      const now = shared ? sendTarget(text).target : currentRoom();
+      if (shared && !sameCommandTarget(target, now)) {
+        staged.notice = screenshotStaleNotice;
+        return;
+      }
+      if (now.busy || now.waiting) {
         staged.notice = screenshotBusyNotice;
         return;
       }
-      const body = JSON.stringify({ ...staged.fence, text, image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) } });
+      const body = JSON.stringify({ ...fence, text, image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) } });
       if (!consumeDraft(request)) return;
       staged.sending = 'Sending screenshot…';
       renderScreenshot();
@@ -6204,6 +6228,7 @@ function renderHtml() {
   }
 
   function slashCompletion() {
+    if (screenshot?.fence.roomId) return;
     const text = composer.value;
     const cursor = composer.selectionEnd;
     if (text.includes('\\n')) return;
@@ -6391,24 +6416,20 @@ function renderHtml() {
     const { target } = sendTarget(text);
     const room = currentRoom();
     const plain = /^[^/!]/.test(text.trimStart());
-    let chatTarget = text.trim() ? draftFor?.chatTarget : undefined;
+    let chatRecipient = text.trim() ? draftFor?.chatRecipient : undefined;
     // null records that a plain draft started before it had a shared destination.
-    if (plain && !room?.members) chatTarget ??= null;
-    if (plain && room?.members && chatTarget !== null) {
-      const { nick, payload } = addressPrompt(text, room.name);
-      const fresh = !disconnected && !rosterNeedsRefresh;
-      const previous = room.members.find(m => m.nick === chatTarget?.nick);
-      // Completing a nick before writing the body can select a member even if the default is offline.
-      const completingAddress = !payload && !chatTarget?.conversationId && nick.startsWith(draftFor?.text?.trim().toLowerCase() ?? '');
-      if (!chatTarget || (target && nick !== chatTarget.nick && fresh &&
-          (completingAddress || sameChatConversation(chatTarget, memberTarget(room, previous))))) {
-        chatTarget = { nick, roomId: room.roomId, memberId: target?.memberId,
-          conversationId: fresh && target?.online ? target.conversationId : undefined,
-          targetToken: fresh && target?.online === false ? target.targetToken : undefined,
-          generation: target?.generation };
+    if (plain && !room?.members) chatRecipient ??= null;
+    if (plain && room?.members && chatRecipient !== null) {
+      const explicitNick = addressPrompt(text).nick;
+      const nick = explicitNick ?? room.name;
+      // Keep the same-nick pin on body edits. Losing the prefix on a stale
+      // draft must not fall back to the default unless it was named explicitly.
+      if (!chatRecipient || (target && room.roomId === chatRecipient.roomId && nick !== chatRecipient.nick &&
+          (explicitNick || room.members.some(m => m.id === chatRecipient.memberId)))) {
+        chatRecipient = { nick, roomId: room.roomId, memberId: target?.memberId };
       }
     }
-    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatTarget };
+    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatRecipient };
     renderRecipient();
     slashDismissed = undefined;
     if (el('controlResult').textContent === multilineCommandNotice) showControlResult('');
@@ -6654,7 +6675,7 @@ function renderHtml() {
     recovery.append(workerUiText('summary', label));
     if (prompt.error) recovery.append(workerUiText('p', prompt.error));
     recovery.append(field);
-    const canRestore = () => currentChannel === prompt.channel && currentRoom()?.roomId;
+    const canRestore = () => currentChannel === prompt.channel && currentRoom()?.roomId === prompt.roomId;
     if (prompt.stale && canRestore()) {
       const restore = workerUiText('button', 'Restore unsent draft');
       restore.type = 'button';
@@ -6663,7 +6684,7 @@ function renderHtml() {
         if (composer.value || composing || screenshot) return showControlResult('Clear the composer before restoring this draft.');
         composer.value = prompt.draft;
         updateDraft();
-        draftFor.chatTarget = prompt.chatTarget;
+        draftFor.chatRecipient = { nick: prompt.nickAtWrite, roomId: prompt.roomId, memberId: prompt.targetMemberId };
         localPrompts.delete(prompt.submissionId);
         renderLocalPrompts();
         renderDetachedPrompts();
@@ -7196,11 +7217,8 @@ function renderHtml() {
     return true;
   }
 
-  function sameChatConversation(draft, target) {
-    if (!draft?.memberId || draft.roomId !== target.roomId || draft.memberId !== target.memberId) return false;
-    return target.online
-      ? !!draft.conversationId && draft.conversationId === target.conversationId
-      : !!draft.targetToken && draft.targetToken === target.targetToken && draft.generation === target.generation;
+  function sameChatRecipient(draft, target) {
+    return !!draft?.memberId && draft.roomId === target.roomId && draft.memberId === target.memberId;
   }
   const whoisNick = ${whoisNick.toString()};
   const whoisUsage = 'Usage: /whois <nick> (current channel only).';
@@ -7337,7 +7355,7 @@ function renderHtml() {
     const slap = cmd === slapCommand;
     const plain = /^[^/!]/.test(token) && currentChannel !== 'lobby';
     const connection=connectionEpoch;
-    const sharedChat = plain && !!(currentRoom()?.roomId || draft?.roomId || draft?.chatTarget);
+    const sharedChat = plain && !!(currentRoom()?.roomId || draft?.roomId || draft?.chatRecipient);
     if (sharedChat && (disconnected || rosterNeedsRefresh)) {
       const refreshed = await refreshChatRoster();
       if (!unchangedDraft(request) || connection !== connectionEpoch) return;
@@ -7406,16 +7424,16 @@ function renderHtml() {
       const body = JSON.stringify({ channel, view, generation, ...targetFence(target), text, author: localNick, submissionId });
       if (utf8.encode(body).length > (shared ? 65536 : 8 * 1024 * 1024)) return {ok:false,error:'invalid'};
       const blocked = shared && target.waiting ? controlErrors['needs-reply'] : undefined;
-      const chatTarget = draft?.chatTarget;
-      if (sharedChat && !blocked) {
-        if (!sameChatConversation(chatTarget, target) &&
-            !confirm('This draft was written for a different or unverified conversation. Send it to ' + target.nick + ' in #' + channel + '?')) return;
+      if (sharedChat) {
+        if (draft?.chatRecipient === null) {
+          if (!blocked && !confirm('This draft started outside the shared room. Send it to ' + target.nick + ' in #' + channel + '?')) return;
+        } else if (!sameChatRecipient(draft?.chatRecipient, target)) {
+          return {ok:false,error:'The draft recipient changed. Check the roster before sending.'};
+        }
         const now = sendTarget(text).target;
         if (!unchangedDraft(request) || connection !== connectionEpoch || rosterNeedsRefresh ||
-            !now || now.online !== target.online || now.waiting || now.roomId !== target.roomId || now.memberId !== target.memberId ||
-            now.targetToken !== target.targetToken || now.controlView !== target.controlView ||
-            now.generation !== target.generation || now.conversationId !== target.conversationId) return;
-      } else if (!sharedChat && staleDraft) {
+            !sameCommandTarget(target, now) || now.online !== target.online || now.waiting !== target.waiting) return;
+      } else if (staleDraft) {
         if (draft.name !== channel && target.type === 'attached' && !view) return {ok:false,error:'offline'};
         const destination = generation != null || draft.name === channel ? 'the new conversation in #' : '#';
         if (!confirm('This draft was written for a different conversation. Send it to ' + destination + channel + '?')) return;
@@ -7423,7 +7441,7 @@ function renderHtml() {
         if (!unchangedDraft(request) || connection !== connectionEpoch ||
             now?.name !== channel || now.roomId || (now.controlView ?? null) !== view || now.generation !== generation) return;
       }
-      const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId, chatTarget,
+      const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId,
         generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
         ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
       if (!consumeDraft(request)) return;
@@ -7578,7 +7596,7 @@ function renderHtml() {
     const { text } = request;
     const trimmed = text.trimStart();
     const token = trimmed.split(/\\s/, 1)[0];
-    if (screenshot && !token.startsWith('/') && !token.startsWith('!')) return sendScreenshot(request);
+    if (screenshot && (screenshot.fence.roomId || (!token.startsWith('/') && !token.startsWith('!')))) return sendScreenshot(request);
     if (!token) return;
     const cmd = token.toLowerCase();
     if (cmd === '/scan') {
@@ -8122,9 +8140,14 @@ async function routeRequest(req, res, url, base, local) {
           request,
         );
       const { body } = request;
+      const shared = isRecord(body) && Object.hasOwn(body, 'roomId');
       if (
         !isRecord(body) ||
-        Object.keys(body).length !== 5 ||
+        Object.keys(body).length !== (shared ? 8 : 5) ||
+        (shared &&
+          (typeof body.roomId !== 'string' ||
+            typeof body.memberId !== 'string' ||
+            typeof body.targetToken !== 'string')) ||
         typeof body.channel !== 'string' ||
         sanitizeChannel(body.channel) !== body.channel ||
         typeof body.view !== 'string' ||
@@ -8137,14 +8160,12 @@ async function routeRequest(req, res, url, base, local) {
         return controlResponse(res, rejected('image-invalid'), 400);
       }
       const text = body.text.trim();
-      if (text && !isPlainPrompt(text)) return controlResponse(res, rejected('image-command'), 400);
+      const route = shared ? addressPrompt(text, body.channel) : { payload: text };
+      if (text && !isPlainPrompt(route.payload))
+        return controlResponse(res, rejected('image-command'), 400);
       const image = parseScreenshot(body.image);
       if (!image) return controlResponse(res, rejected('image-invalid'), 400);
-      const { channel, generation, view } = body;
-      return controlResponse(
-        res,
-        await deliverScreenshot({ channel, generation, view, text }, image, res),
-      );
+      return controlResponse(res, await deliverScreenshot(body, route, image, res));
     } finally {
       screenshotRequests--;
     }

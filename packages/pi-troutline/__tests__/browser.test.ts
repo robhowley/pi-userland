@@ -1909,103 +1909,119 @@ test.each([
   },
 );
 
-test.each([
-  'new conversation',
-  'same nick replacement',
-  'missing draft identity',
-  'missing live identity',
-  'previously verified conversation is offline',
-])('shared plain chat confirms %s once per Send without rebinding on edits', async (change) => {
-  await setupBoard();
-  await harness.startBoard();
-  const member = {
-    id: 'guest',
-    nick: 'review',
-    targetToken: 'token',
-    conversationId: 'old',
-    controlView: 'view',
-    generation: null,
-    online: true,
-    status: 'idle',
-  };
-  const room = {
-    name: 'work',
-    type: 'rpc',
-    roomId: 'room',
-    revision: 1,
-    defaultMemberId: 'guest',
-    members: [
-      { ...member, conversationId: change === 'missing draft identity' ? undefined : 'old' },
-    ],
-  };
-  const next = {
-    ...member,
-    targetToken: 'new token',
-    online: change !== 'previously verified conversation is offline',
-    controlView: change === 'previously verified conversation is offline' ? null : 'new view',
-    generation: change === 'previously verified conversation is offline' ? null : 'next',
-    id: change === 'same nick replacement' ? 'replacement' : member.id,
-    conversationId:
-      change === 'missing live identity' || change === 'previously verified conversation is offline'
-        ? undefined
-        : change === 'new conversation'
-          ? 'new'
-          : 'old',
-  };
-  const posts = vi.fn(async (_body: unknown) => Response.json({ ok: false, error: 'busy' }));
-  const { node, run, event } = await loadBrowser(async (route, init) => {
-    if (route === '/api/channels') return Response.json([room]);
-    if (route === '/api/send') return posts(JSON.parse(String(init?.body)));
-    return Response.json([], { headers: { 'X-Troutline-Room': 'room' } });
-  }, 'work');
-  const input = node('input');
-  const confirm = vi.fn((_message: string) => false);
-  const type = (text: string) => {
-    input.value = text;
+test.each(['same nick replacement', 'room replacement'])(
+  'a held shared draft refuses a %s, even after a body edit',
+  async (change) => {
+    await setupBoard();
+    await harness.startBoard();
+    const primary = { id: 'primary', nick: 'work', online: true, targetToken: 'primary-token' };
+    const guest = { id: 'guest', nick: 'review', online: true, targetToken: 'guest-token' };
+    let room = {
+      name: 'work',
+      type: 'rpc',
+      roomId: 'room',
+      revision: 1,
+      defaultMemberId: primary.id,
+      members: [primary, guest],
+    };
+    const posts = vi.fn(async () => Response.json({ ok: false, error: 'busy' }));
+    const { node, run, event } = await loadBrowser(async (route) => {
+      if (route === '/api/channels') return Response.json([room]);
+      if (route === '/api/send') return posts();
+      return Response.json([], { headers: { 'X-Troutline-Room': room.roomId } });
+    }, 'work');
+    const input = node('input');
+    const confirm = vi.fn(() => true);
+    input.value = 'review: retained';
     run('updateDraft()');
-  };
-  const submit = () => run('handleSubmit({preventDefault(){}})', { confirm });
-  const publish = (target: typeof next) => event('channels', [{ ...room, members: [target] }]);
-  type('review: retained');
-  publish(next);
-  const exact = '  Review:  edited\n\n  with spaces  ';
-  type(exact);
-  expect(node('recipient').textContent).toMatch(/^To review/);
-  expect(node('recipient').textContent).not.toMatch(/target changed|edit the draft/i);
-  await submit();
-  expect(confirm).toHaveBeenCalledOnce();
-  expect(confirm.mock.lastCall?.[0]).toContain('review in #work');
-  expect(posts).not.toHaveBeenCalled();
-  expect(input.value).toBe(exact);
+    room =
+      change === 'room replacement'
+        ? { ...room, roomId: 'replacement-room' }
+        : {
+            ...room,
+            members: [primary, { ...guest, id: 'replacement-guest', targetToken: 'new-token' }],
+          };
+    event('channels', [room]);
+    for (const text of [
+      'review: retained',
+      'review:edited',
+      '  Review:  edited\n\n  with spaces  ',
+    ]) {
+      if (input.value !== text) {
+        input.value = text;
+        run('updateDraft()');
+      }
+      await run('handleSubmit({preventDefault(){}})', { confirm });
+      expect(node('controlResult').textContent).toContain('The draft recipient changed.');
+      expect(input.value).toBe(text);
+    }
+    expect(confirm).not.toHaveBeenCalled();
+    expect(posts).not.toHaveBeenCalled();
+  },
+);
 
-  confirm.mockImplementationOnce(() => {
-    type(exact + '!');
-    return true;
-  });
-  await submit();
-  expect(posts).not.toHaveBeenCalled();
-  type(exact);
-  const fresh = { ...next, targetToken: 'latest token' };
-  confirm.mockImplementationOnce(() => {
-    publish(fresh);
-    return true;
-  });
-  await submit();
-  expect(posts).not.toHaveBeenCalled();
-  expect(input.value).toBe(exact);
-  confirm.mockReturnValueOnce(true);
-  await submit();
-  expect(confirm).toHaveBeenCalledTimes(4);
-  expect(posts).toHaveBeenCalledExactlyOnceWith(
-    expect.objectContaining({
-      text: exact,
-      memberId: fresh.id,
-      targetToken: fresh.targetToken,
-      view: fresh.controlView,
-      generation: fresh.generation,
-    }),
-  );
-});
+test.each([
+  { case: 'named', nick: 'review', draft: '  Review:  held\n\n  caption  ' },
+  { case: 'default', nick: 'work', draft: '  held\n\n  caption  ' },
+  {
+    case: 'retargeted',
+    nick: 'work',
+    draft: '  Review:  held\n\n  caption  ',
+    retarget: 'work: held\n\n  caption',
+  },
+])(
+  'a held $case shared draft sends without a dialog after /new',
+  async ({ nick, draft, retarget }) => {
+    await setupBoard();
+    const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
+      harness.startBoard({ ...env, TEST_SESSION_TRACE: '2' }),
+    );
+    const room = await enroll(worker, 'work');
+    const { pid } = (await worker.workerStarts())[nick === 'work' ? 0 : 1];
+    const posts: Record<string, unknown>[] = [];
+    const { node, run, event } = await loadBrowser((route, init) => {
+      if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+      return harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+    }, 'work');
+    const type = (text: string) => {
+      node('input').value = text;
+      run('updateDraft()');
+    };
+    type(draft);
+    const reset = retarget ? 'review' : nick;
+    expect(await roomSend(room, `/new ${reset}`, reset)).toMatchObject({ ok: true });
+    const current = await sharedRoom('work');
+    const fresh = current.members.find((m) => m.nick === nick)!;
+    event('channels', await harness.request('/api/channels'));
+    if (retarget) type(retarget);
+    const confirm = vi.fn(() => false);
+    await run('handleSubmit({preventDefault(){}})', { confirm });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(posts).toEqual([
+      expect.objectContaining({
+        text: retarget ?? draft,
+        roomId: current.roomId,
+        memberId: fresh.id,
+        targetToken: fresh.targetToken,
+        generation: fresh.generation,
+        view: fresh.controlView,
+      }),
+    ]);
+    expect(node('input').value).toBe('');
+    const wire = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .filter(({ record }) => record.type === 'prompt');
+    expect(wire).toEqual([
+      { pid, record: expect.objectContaining({ message: 'held\n\n  caption' }) },
+    ]);
+    expect(await humanPromptIds('held\n\n  caption')).toHaveLength(1);
+  },
+);
 
 test('a stale shared send refreshes without replay and restores exact text without replacing a newer draft', async () => {
   await setupBoard();
@@ -2038,13 +2054,21 @@ test('a stale shared send refreshes without replay and restores exact text witho
   const exact = '   review: recover\n  exactly  ';
   type(exact);
   expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
-  const approved = await sharedRoom('work');
+  const submitted = await sharedRoom('work');
   event('channels', await harness.request('/api/channels'));
   const first = submit();
-  expect(confirm).toHaveBeenCalledOnce();
-  expect(posts[0]).toMatchObject({ text: exact, targetToken: approved.members[1]!.targetToken });
-  // Change the real destination after confirmation but before the HTTP request arrives.
-  expect(await roomSend(approved, '/new review', 'review')).toMatchObject({ ok: true });
+  expect(confirm).not.toHaveBeenCalled();
+  const before = submitted.members[1]!;
+  expect(posts[0]).toMatchObject({
+    text: exact,
+    roomId: submitted.roomId,
+    memberId: before.id,
+    targetToken: before.targetToken,
+    generation: before.generation,
+    view: before.controlView,
+  });
+  // Change the real destination after submission but before the HTTP request arrives.
+  expect(await roomSend(submitted, '/new review', 'review')).toMatchObject({ ok: true });
   const fresh = (await sharedRoom('work')).members[1]!;
   type('newer draft');
   dispatch.resolve();
@@ -2065,7 +2089,7 @@ test('a stale shared send refreshes without replay and restores exact text witho
   expect(input.value).toBe(exact);
   expect(posts).toHaveLength(1);
   await submit();
-  expect(confirm).toHaveBeenCalledTimes(2);
+  expect(confirm).not.toHaveBeenCalled();
   expect(posts).toHaveLength(2);
   expect(posts.at(-1)).toMatchObject({ text: exact, targetToken: fresh.targetToken });
   expect(await humanPromptIds('recover\n  exactly')).toHaveLength(1);
@@ -2082,6 +2106,7 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
     online: true,
     status: 'idle',
     busy: false,
+    waiting: false,
     controls: true,
     controlView: 'view-' + id,
     generation: null as string | null,
@@ -2184,26 +2209,13 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
         targetToken: 'fresh',
         controlView: 'new-view',
         conversationId: 'changed',
+        waiting: true,
       },
     ],
   };
   event('channels', [lobby, room]);
   await run("switchChannel('_ops')");
   expect(input.value).toBe('Review: retained');
-  await press('Enter');
-  expect(posts).toEqual([]);
-  expect(input.value).toBe('Review: retained');
-  const publishGuest = (changes: { online?: boolean; waiting?: boolean }) =>
-    event('channels', [
-      lobby,
-      { ...room, members: [room.members[0]!, { ...room.members[1]!, ...changes }] },
-    ]);
-  publishGuest({ online: false });
-  type('Review: edited');
-  await press('Enter');
-  expect(posts).toEqual([]);
-  expect(input.value).toBe('Review: edited'); // Old verified draft, confirmation declined.
-  publishGuest({ waiting: true });
   await press('Enter');
   expect(posts).toEqual([]);
   expect(input.value).toBe('');
@@ -2214,7 +2226,7 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
     revision: 2,
     members: [
       room.members[0]!,
-      { ...room.members[1]!, generation: 'new routing generation' },
+      { ...room.members[1]!, generation: 'new routing generation', waiting: false },
       member('third', 'extra'),
     ],
   };
