@@ -197,6 +197,7 @@ try {
   await fixture.configure({ holdPrompt: true });
   await key();
   await waitFor(async () => (await prompts()).length, 'captioned screenshot in flight');
+  assert.equal(await dom(`${field}.value`), '', 'accepted upload has already consumed the caption');
   await key();
   await fs.writeFile(fixture.gate + '.prompt', '');
   await until(shows(started), 'captioned screenshot receipt');
@@ -443,14 +444,11 @@ try {
   );
   await dom(`${tab('work')}.click()`);
   await until(`${previews}.length === 1`, 'confirmed row has its preview after navigation');
-  await until(
-    `${label}.includes('PNG') && ${shows(started)}`,
-    'parked draft keeps its receipt notice',
-  );
-  assert.equal(await dom(`${field}.value`), repeated);
-  await dom(`document.getElementById('screenshotRemove').click()`);
+  assert.equal(await dom(label), '', 'confirmed image is retired even while parked');
+  assert.equal(await dom(`${field}.value`), '', 'confirmed caption does not return on navigation');
 
   await fixture.configure();
+  await edit(repeated);
   await stage('paste', undefined, jpeg);
   await key();
   await until(`${previews}.length === 2`, 'third same-caption screenshot has a separate preview');

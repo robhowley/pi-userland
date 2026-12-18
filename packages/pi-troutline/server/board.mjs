@@ -5112,6 +5112,7 @@ function renderHtml() {
   let slashDismissed;
   let slashRequest;
   let pendingDraft;
+  const activeCommands = new Map();
   let primaryUiSelection, primaryUiFetch;
   let uiSelection;
   let replyJump;
@@ -5190,6 +5191,7 @@ function renderHtml() {
     stageScreenshot(event.dataTransfer.files, screenshotTarget());
   });
   composer.addEventListener('compositionstart', () => {
+    draftRevision++;
     composing = true;
     updateComposer();
     closeSlash();
@@ -5407,7 +5409,7 @@ function renderHtml() {
       Math.ceil(screenshot.file.size / 1024) + ' KiB → #' + screenshot.fence.channel + ']' : '';
     if (el('screenshotLabel').textContent !== label) el('screenshotLabel').textContent = label;
     const result = screenshot?.notice || screenshotNotice;
-    const notice = screenshot?.sending ? 'Sending screenshot…' : [
+    const notice = screenshot?.sending || [
       screenshot?.retryOutcome ? screenshot.retryOutcome + screenshotRetryCheck : '',
       stale && result === screenshotStaleNotice ? '' : result,
       stale ? 'Screenshot target unavailable. Remove and reattach to change recipients.' : '',
@@ -5533,20 +5535,23 @@ function renderHtml() {
     (button.isConnected && button.getClientRects().length ? button : log).focus({ preventScroll: true });
   }
 
-  async function sendScreenshot(text) {
+  async function sendScreenshot(request) {
+    const { text } = request;
     const staged = screenshot;
     if (staged.sending) return;
     if (!sameScreenshotTarget(staged.fence)) return renderScreenshot();
-    if (currentRoom().busy || currentRoom().waiting) {
-      staged.notice = screenshotBusyNotice;
-      return renderScreenshot();
-    }
+    const imageLimits = 'Use a supported PNG or JPEG: up to 4 MiB, 4,096 px per side, and 12 MP. Caption: up to 32 KiB.';
+    const notReady = () => currentRoom().busy || currentRoom().waiting;
+    if (new TextEncoder().encode(text).length > ${CAPTION_BYTES}) staged.notice = imageLimits;
+    else if (text.trim() && !isPlainPrompt(text)) staged.notice = 'Use a plain caption, not a command.';
+    else if (notReady()) staged.notice = screenshotBusyNotice;
+    else staged.notice = '';
+    if (staged.notice) return renderScreenshot();
     if (staged.retryOutcome && !confirm(staged.retryOutcome + ' Send this screenshot again?')) return;
-    const nav = navigation, revision = draftRevision;
-    staged.sending = true;
+    staged.sending = 'Preparing screenshot…';
     closeSlash();
     renderScreenshot();
-    let data, uploading = false;
+    let data;
     try {
       const url = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -5554,35 +5559,42 @@ function renderHtml() {
         reader.onerror = reader.onabort = reject;
         reader.readAsDataURL(staged.file);
       });
-      if (nav !== navigation || !sameScreenshotTarget(staged.fence)) {
-        data = { ok: false, error: 'stale' };
+      // File reading is preparation, not an accepted send. Don't upload if the draft changed meanwhile.
+      if (request.navigation !== navigation || !sameScreenshotTarget(staged.fence)) {
+        staged.notice = screenshotStaleNotice;
         return;
       }
-      uploading = true;
+      if (screenshot !== staged || !unchangedDraft(request)) return;
+      if (notReady()) {
+        staged.notice = screenshotBusyNotice;
+        return;
+      }
+      const body = JSON.stringify({ ...staged.fence, text, image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) } });
+      if (!consumeDraft(request)) return;
+      staged.sending = 'Sending screenshot…';
+      renderScreenshot();
       const res = await fetch('/api/screenshot', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...staged.fence, text, image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) } }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
       });
       data = await res.json();
-      if (!(res.ok && data?.ok === true && data.disposition === 'started') && data?.ok !== false) data = undefined;
+      if (res.status >= 500 || (!(res.ok && data?.ok === true && data.disposition === 'started') && data?.ok !== false)) data = undefined;
     } catch {
       // A lost HTTP receipt can still mean Pi received the whole prompt.
-      data = uploading ? undefined : { ok: false, error: 'image-read' };
+      data = request.clearedRevision !== undefined ? undefined : { ok: false, error: 'image-read' };
     } finally {
       staged.sending = false;
-      const success = data?.ok === true;
-      // This HTTP response belongs to this File, even if the user left its channel.
-      if (success && typeof data.messageId === 'string' && data.messageId) {
-        void saveLocalScreenshot(data.messageId, staged.file);
-      }
-      if (success && screenshot === staged && nav === navigation && revision === draftRevision && !composing && composer.value === text) {
-        screenshot = undefined;
-        screenshotNotice = screenshotStarted;
-        composer.value = '';
-        updateDraft();
-      } else {
+      if (data?.ok === true) {
+        // Retire the submitted file even if its channel was parked or a new caption was typed.
+        if (typeof data.messageId === 'string' && data.messageId) void saveLocalScreenshot(data.messageId, staged.file);
+        const parked = drafts.get(staged.fence.channel);
+        if (parked?.screenshot === staged) parked.screenshot = undefined;
+        if (screenshot === staged) {
+          screenshot = undefined;
+          screenshotNotice = screenshotStarted;
+        }
+      } else if (data || request.clearedRevision !== undefined) {
+        if (screenshot === staged && sameScreenshotTarget(staged.fence)) restoreDraft(request);
         const error = data?.error;
-        const imageLimits = 'Use a supported PNG or JPEG: up to 4 MiB, 4,096 px per side, and 12 MP. Caption: up to 32 KiB.';
         const failures = {
           'image-rejected': 'Pi rejected the screenshot prompt.',
           'image-read': "Couldn't read the screenshot. Reattach it.",
@@ -5599,8 +5611,7 @@ function renderHtml() {
         if (Object.hasOwn(failures, error)) staged.notice = failures[error];
         else {
           staged.notice = '';
-          staged.retryOutcome = success ? screenshotStarted :
-            error === 'image-dropped' ? 'Pi started a turn without an image.' :
+          staged.retryOutcome = error === 'image-dropped' ? 'Pi started a turn without an image.' :
             "Couldn't confirm Pi started with an image.";
         }
       }
@@ -5724,8 +5735,11 @@ function renderHtml() {
     const m=room.members.find(m=>m.nick===nick);
     const command=text.startsWith('/') && sendTarget(text);
     line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) : 'To '+nick+(m?.id===room.defaultMemberId?' (default)':'')+' · '+(!controlsConnected || reconciling?'disconnected; last known':!m?'unknown member':m.busy?'busy':m.status)+(m?.readout?' · '+m.readout.modelId:'');
-    if (composer.value===openAllCommand) line.textContent=(draftFor?.sending?'Opening offline members in #':'Offline members in #')+room.name;
-    const notice=draftFor?.retryNotice || draftFor?.inviteNotice;
+    const opening = activeCommands.get('/open');
+    if (!text && opening?.text === openAllCommand && opening.navigation === navigation && opening.target.roomId === room.roomId)
+      line.textContent = 'Opening offline members in #' + room.name;
+    else if (composer.value === openAllCommand) line.textContent = 'Offline members in #' + room.name;
+    const notice=draftFor?.retryNotice;
     if (notice) line.textContent+=' · '+notice;
   }
   function workerUiText(tag, text) {
@@ -6329,6 +6343,45 @@ function renderHtml() {
     }));
     list.hidden = false;
     selectSlash(selected < 0 ? 0 : selected);
+  }
+
+  function readDraft() {
+    return { text: composer.value, fence: draftFor, channel: currentChannel, navigation, revision: draftRevision };
+  }
+
+  function unchangedDraft(request) {
+    return request.navigation === navigation && request.revision === draftRevision && !composing && composer.value === request.text;
+  }
+
+  function consumeDraft(request, target) {
+    if (!unchangedDraft(request)) return false;
+    request.clearedRevision = ++draftRevision;
+    if (target) {
+      request.target = target;
+      activeCommands.set(request.commandKey, request);
+    }
+    composer.value = '';
+    draftFor = undefined;
+    slashDismissed = undefined;
+    closeSlash();
+    closeStaleSessionDialog();
+    updateComposer();
+    renderRecipient();
+    return true;
+  }
+
+  function isActiveCommand(request) {
+    return activeCommands.get(request.commandKey) === request;
+  }
+
+  function restoreDraft(request, retryNotice) {
+    if (request.navigation !== navigation || request.clearedRevision !== draftRevision || composing || composer.value) return false;
+    draftRevision++;
+    composer.value = request.text;
+    draftFor = { ...request.fence, retryNotice };
+    updateComposer();
+    renderRecipient();
+    return true;
   }
 
   function updateDraft() {
@@ -7175,7 +7228,8 @@ function renderHtml() {
     }
     if (room?.members) {
       if (browserChatCommands.includes(cmd)) return {target:room};
-      if (cmd === '/session' && named && (words.length !== 2 || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(named)))
+      const namedCommand = [...workerSessionNames,'/part','/session','/clearqueue','/stop','/abort','/slap'].includes(cmd);
+      if (namedCommand && named && (words.length !== 2 || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(named)))
         return {error:'Use an exact local nick.'};
       if (cmd === '/compact') {
         const nick = compactNick(text);
@@ -7186,7 +7240,7 @@ function renderHtml() {
       if (['/invite','/topic','/help','/theme'].includes(cmd) || (cmd==='/kill' && named!=='--nick') || (cmd==='/open' && named!=='--nick')) return {target:room};
       const nick = cmd==='/followup' ? addressPrompt(text.trimStart().slice(token.length).trimStart(), room.name).nick
         : ['/open','/kill'].includes(cmd) && named==='--nick' ? words[2]?.toLowerCase()
-        : [...workerSessionNames,'/part','/session','/clearqueue','/stop','/abort','/slap'].includes(cmd) ? (named || room.name).toLowerCase()
+        : namedCommand ? (named || room.name).toLowerCase()
         : token.startsWith('/') ? room.name : addressPrompt(text,room.name).nick;
       const member=room.members.find(m=>m.nick===nick);
       return member ? {target:memberTarget(room,member)} : {error:'Unknown member: '+(nick || '(missing)')+'.'};
@@ -7196,7 +7250,13 @@ function renderHtml() {
     return { target: channels.find(c => c.name === name) || { name } };
   }
 
-  async function showWhois(text, request) {
+  function sameCommandTarget(target, now) {
+    return now?.name === target.name && now.controlView === target.controlView && now.generation === target.generation &&
+      now.roomId === target.roomId && now.memberId === target.memberId && now.targetToken === target.targetToken;
+  }
+
+  async function showWhois(request) {
+    const { text, fence: draft } = request;
     const notice = body => {
       const pinned = logPinned();
       appendMsgDom({ channel: currentChannel, kind: 'system', presentation: 'whois', text: body });
@@ -7206,36 +7266,31 @@ function renderHtml() {
     if (error === whoisUsage) return notice(error);
     if (!controlsConnected || reconciling) return notice('WHOIS unavailable while the board is disconnected.');
 
-    const draft = draftFor;
-    const matches = now => now && draft?.text === text && now.name === draft.name &&
-      now.controlView === draft.view && now.generation === draft.generation &&
-      now.roomId === draft.roomId && now.memberId === draft.memberId && now.targetToken === draft.targetToken;
-    if ((target || draft?.name) && !matches(target)) return notice(whoisStale);
+    if ((target || draft?.name) && (draft?.text !== text || !sameCommandTarget({ ...draft, controlView: draft?.view }, target)))
+      return notice(whoisStale);
     if (error) return notice(error);
 
     const connection = connectionEpoch;
+    const submittedTarget = { ...target };
+    const body = JSON.stringify({ channel: target.name, view: draft.view ?? null, generation: draft.generation ?? null, ...targetFence(target), text });
+    if (!consumeDraft(request, submittedTarget)) return;
     let data;
     try {
       const response = await fetch('/api/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Troutline-Room-Request': '1' },
         signal: AbortSignal.timeout(${PROMPT_BROWSER_TIMEOUT}),
-        body: JSON.stringify({ channel: target.name, view: draft.view ?? null, generation: draft.generation ?? null, ...targetFence(target), text }),
+        body,
       });
       if (response.ok) data = await response.json();
     } catch {
-      // A read-only lookup needs no delivery receipt or recovery draft.
+      // A read-only lookup has no delivery uncertainty.
     }
-    if (connection !== connectionEpoch || !controlsConnected || reconciling || request.navigation !== navigation ||
-        request !== pendingDraft || request.revision !== draftRevision || composing || composer.value !== text ||
-        !matches(sendTarget(text).target)) return;
-    if (data?.ok === true && typeof data.whois === 'string') {
-      composer.value = '';
-      updateDraft();
-      notice(data.whois);
-    } else {
-      notice(data?.error === 'stale' ? whoisStale : whoisUnreachable);
-    }
+    if (request.navigation !== navigation || !isActiveCommand(request) || !sameCommandTarget(submittedTarget, sendTarget(text).target)) return;
+    const success = data?.ok === true && typeof data.whois === 'string';
+    if (!success) restoreDraft(request);
+    if (connection !== connectionEpoch || !controlsConnected || reconciling) return;
+    notice(success ? data.whois : data?.error === 'stale' ? whoisStale : whoisUnreachable);
   }
 
   async function postPrompt(prompt, body) {
@@ -7274,106 +7329,104 @@ function renderHtml() {
     return { status, error, stale };
   }
 
-  async function sendRaw(text, request) {
-    if (!text.trim()) return;
-    const nav = navigation;
+  async function sendRaw(request) {
+    const { text, navigation: nav, channel: submittedChannel, fence: draft } = request;
     const epoch = controlEpoch;
     const [token] = text.trimStart().split(/\\s+/, 1);
     const cmd = token.toLowerCase();
     const slap = cmd === slapCommand;
     const plain = /^[^/!]/.test(token) && currentChannel !== 'lobby';
     const connection=connectionEpoch;
-    const ownsDraft = value => request && request === pendingDraft && request.revision === draftRevision && !composing && composer.value === value;
-    const sharedChat = plain && !!(currentRoom()?.roomId || draftFor?.roomId || draftFor?.chatTarget);
+    const sharedChat = plain && !!(currentRoom()?.roomId || draft?.roomId || draft?.chatTarget);
     if (sharedChat && (disconnected || rosterNeedsRefresh)) {
       const refreshed = await refreshChatRoster();
-      if (!ownsDraft(text) || nav !== navigation || connection !== connectionEpoch) return;
+      if (!unchangedDraft(request) || connection !== connectionEpoch) return;
       if (!refreshed) return {ok:false,error:'Could not refresh the room roster. Try again.'};
     }
-    const { target, error } = sendTarget(text);
+    const { target: resolved, error } = sendTarget(text);
     if (error) return { ok: false, error };
+    const target = { ...resolved }; // Status events can mutate a channel object in place.
     if (sharedChat && !target.roomId) return {ok:false,error:'Not a current shared room.'};
-    const shared=!!(target.roomId || draftFor?.roomId);
-    if (shared && token.startsWith('!')) return {ok:false,error:'invalid'};
+    const shared=!!(target.roomId || draft?.roomId);
+    if (token.startsWith('!') || (request.slash && text.includes('!{')))
+      return {ok:false,error:shared ? 'invalid' : 'shell-command'};
     const picker = settingsPickerAction(text);
     const workerSession = workerSessionNames.includes(cmd);
     const privateSession = workerSession && cmd !== '/new';
     const sharedCompact = shared && cmd === '/compact';
     const scopedSessionCommand = sharedCompact || ['/session','/clearqueue','/followup'].includes(cmd);
     const lifecycle=['/invite','/part','/kill','/open','/topic'].includes(cmd);
-    if (!shared && cmd==='/invite' && (draftFor?.view!==target.controlView || draftFor?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
+    if (!plain && (request.slash || sharedCompact) && text.trimStart().length > 8192) return {ok:false,error:'slash-length'};
+    if (!shared && cmd === '/compact' && compactNick(text) !== '') return {ok:false,error:'slash-usage'};
+    if (!shared && workerSession && text.trimEnd().trimStart() !== token)
+      return {ok:false,error:cmd === '/new' ? 'Usage: /new (no arguments). To open a channel use /open <channel>.' : 'Usage: ' + cmd + ' (no arguments).'};
+    if (!shared && cmd==='/invite' && (draft?.view!==target.controlView || draft?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
     if (shared && !plain && (!controlsConnected || reconciling || loadingHistory || historyFailed || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
-    if (shared && !plain && (!draftFor || draftFor.roomId!==target.roomId || draftFor.memberId!==target.memberId || draftFor.targetToken!==target.targetToken || (lifecycle && draftFor.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
+    if (shared && !plain && (!draft || draft.roomId!==target.roomId || draft.memberId!==target.memberId || draft.targetToken!==target.targetToken || (lifecycle && draft.revision!==target.revision))) return {ok:false,error:'Target changed. Check the recipient and edit the draft before sending.'};
     if (picker && target.type !== 'rpc') return {ok:false,error:'settings-worker'};
     if (picker && (!controlsConnected || !target.controlView)) return {ok:false,error:'offline'};
-    if ((scopedSessionCommand || picker) && (draftFor?.view !== target.controlView || draftFor?.generation !== target.generation || (picker && draftFor?.name !== target.name))) return {ok:false,error:'stale'};
+    if ((scopedSessionCommand || picker || (shared && workerSession)) && (draft?.view !== target.controlView || draft?.generation !== target.generation || (picker && draft?.name !== target.name))) return {ok:false,error:'stale'};
     const roomClose=shared && cmd==='/kill' && text.trim().split(/\\s+/)[1]!=='--nick';
     if (shared && cmd==='/new' && !confirm('Start a fresh conversation for '+target.nick+' in #'+target.name+'?')) return;
     if (roomClose && !confirm('Close #'+target.name+'? Its offline roster and history will be kept.')) return;
-    if (privateSession && target.type === 'rpc' && (!controlsConnected || !target.controlView || draftFor?.view !== target.controlView || draftFor?.name !== target.name)) {
+    if (privateSession && target.type === 'rpc' && (!controlsConnected || !target.controlView || draft?.view !== target.controlView || draft?.name !== target.name)) {
       return {ok:false,error:target.controlView ? 'The worker changed. Check the recipient and edit the command.' : 'Open the worker and wait for it to be ready.'};
     }
-    const stillTarget = () => {
+    const sameTarget = () => {
       const now = sendTarget(text).target;
-      return connection === connectionEpoch && nav === navigation && controlsConnected && !reconciling &&
-        (!picker || epoch === controlEpoch) && now?.name === target.name && now.controlView === target.controlView && now.generation === target.generation &&
-        now.roomId === target.roomId && now.memberId === target.memberId && now.targetToken === target.targetToken;
+      return sameCommandTarget(target, now) && (!lifecycle || target.revision === now.revision);
     };
-    if (sharedCompact && (!stillTarget() || !ownsDraft(text) || draftFor.text !== text || draftFor.name !== target.name))
+    const current = () => isActiveCommand(request) && nav === navigation;
+    const stillTarget = () => current() && connection === connectionEpoch && controlsConnected && !reconciling &&
+      (!picker || epoch === controlEpoch) && sameTarget();
+    if (sharedCompact && (!unchangedDraft(request) || draft.text !== text || draft.name !== target.name))
       return {ok:false,error:'stale'};
-    const staleDraft = draftFor && (draftFor.name === target.name
-      ? (draftFor.generation ?? null) !== (target.generation ?? null)
+    const staleDraft = draft && (draft.name === target.name
+      ? (draft.generation ?? null) !== (target.generation ?? null)
       : plain || target.generation != null);
     if (slap && !shared) {
-      if (draftFor?.text !== text || draftFor.name !== target.name || staleDraft || draftFor.view !== target.controlView)
+      if (draft?.text !== text || draft.name !== target.name || staleDraft || draft.view !== target.controlView)
         return { ok: false, error: 'Slap target changed. Check the session and edit the command before retrying.' };
-    } else if (request && staleDraft && !plain && !sharedCompact) {
+    } else if (staleDraft && !plain && !sharedCompact) {
       if (!confirm('This draft was written for a different conversation. Send it to the new conversation in #' + target.name + '?')) return;
-      draftFor = { name: target.name, generation: target.generation };
     }
     const activityAtStart = composerActivity;
-    const focusAfterNavigation = request && (cmd === '/open' || cmd === '/kill') &&
+    const focusAfterNavigation = (cmd === '/open' || cmd === '/kill') &&
       document.activeElement === composer && composerFocusIfUnchanged();
     const needsLiveView = workerSession || (token.startsWith('/') && !boardNames.includes(cmd));
     const targetView = target.controlView ?? null;
-    const view = shared || picker ? targetView : slap ? draftFor.view ?? null : needsLiveView ? controlView : targetView;
-    const generation = slap ? draftFor.generation ?? null : target.generation;
-    const clearDraft = () => {
-      composer.value = '';
-      draftFor = undefined;
-      updateComposer();renderRecipient();
-    };
+    const view = shared || picker ? targetView : slap ? draft.view ?? null : needsLiveView ? controlView : targetView;
+    const generation = slap ? draft.generation ?? null : target.generation;
     if (plain) {
       const payload = shared ? addressPrompt(text, target.name).payload : text.trim();
       const utf8 = new TextEncoder();
       if (shared && (!isPlainPrompt(payload) || utf8.encode(text).length > 32768)) return {ok:false,error:'invalid'};
-      if (!ownsDraft(text)) return;
       const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
       const channel = target.name;
       const body = JSON.stringify({ channel, view, generation, ...targetFence(target), text, author: localNick, submissionId });
       if (utf8.encode(body).length > (shared ? 65536 : 8 * 1024 * 1024)) return {ok:false,error:'invalid'};
       const blocked = shared && target.waiting ? controlErrors['needs-reply'] : undefined;
-      const chatTarget = draftFor?.chatTarget;
+      const chatTarget = draft?.chatTarget;
       if (sharedChat && !blocked) {
         if (!sameChatConversation(chatTarget, target) &&
             !confirm('This draft was written for a different or unverified conversation. Send it to ' + target.nick + ' in #' + channel + '?')) return;
         const now = sendTarget(text).target;
-        if (!ownsDraft(text) || nav !== navigation || connection !== connectionEpoch || rosterNeedsRefresh ||
+        if (!unchangedDraft(request) || connection !== connectionEpoch || rosterNeedsRefresh ||
             !now || now.online !== target.online || now.waiting || now.roomId !== target.roomId || now.memberId !== target.memberId ||
             now.targetToken !== target.targetToken || now.controlView !== target.controlView ||
             now.generation !== target.generation || now.conversationId !== target.conversationId) return;
       } else if (!sharedChat && staleDraft) {
-        if (draftFor.name !== channel && target.type === 'attached' && !view) return {ok:false,error:'offline'};
-        const destination = generation != null || draftFor.name === channel ? 'the new conversation in #' : '#';
+        if (draft.name !== channel && target.type === 'attached' && !view) return {ok:false,error:'offline'};
+        const destination = generation != null || draft.name === channel ? 'the new conversation in #' : '#';
         if (!confirm('This draft was written for a different conversation. Send it to ' + destination + channel + '?')) return;
         const now = sendTarget(text).target;
-        if (!ownsDraft(text) || nav !== navigation || connection !== connectionEpoch ||
+        if (!unchangedDraft(request) || connection !== connectionEpoch ||
             now?.name !== channel || now.roomId || (now.controlView ?? null) !== view || now.generation !== generation) return;
       }
       const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId, chatTarget,
         generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
         ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
-      clearDraft();
+      if (!consumeDraft(request)) return;
       localPrompts.set(submissionId, prompt);
       renderLocalPrompts();
       renderDetachedPrompts();
@@ -7381,16 +7434,15 @@ function renderHtml() {
       if (!blocked) await postPrompt(prompt, body);
       return;
     }
-    const clearedAlias = !shared && !picker && request?.alias && ownsDraft(text);
-    const submittedDraft = draftFor;
-    if (shared && submittedDraft.sending) return;
-    if ((shared || picker) && !sharedCompact && submittedDraft.retryNotice && !confirm(submittedDraft.retryNotice+' Send this draft again?')) return;
-    if (shared) {
-      submittedDraft.sending=true;
-      renderRecipient();
-    }
-    if (clearedAlias) clearDraft();
-    if (request?.alias?.action === 'compact') showControlResult('');
+    const payload = { channel: submittedChannel, view, generation:sharedCompact || cmd==='/invite' ? generation ?? null : generation,
+      ...targetFence(target), ...(shared && lifecycle ? {revision:target.revision}:{}), ...(roomClose?{confirm:true}:{}), text, author: localNick };
+    const utf8 = new TextEncoder();
+    const smallRequest = shared || privateSession || picker || cmd === '/invite';
+    if (((shared || cmd === '/invite') && utf8.encode(text).length > 32768) ||
+        utf8.encode(JSON.stringify(payload)).length > (smallRequest ? 65536 : 8 * 1024 * 1024)) return {ok:false,error:'invalid'};
+    if (draft?.retryNotice && !confirm(draft.retryNotice + ' Send this draft again?')) return;
+    if (!sameTarget() || !consumeDraft(request, target)) return;
+    if (request.alias?.action === 'compact') showControlResult('');
     // The reply has its own fences and must not wait for (or follow a newer
     // request after) the status RPC. Never pick another member for a named read.
     if (shared && cmd === '/session' && text.trim() !== token && canOpenReply(target)) openReply(target);
@@ -7398,14 +7450,14 @@ function renderHtml() {
     try {
       const post = choice => fetch('/api/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...((shared || privateSession || picker || cmd==='/invite') ? {'X-Troutline-Room-Request':'1'}:{}) },
+        headers: { 'Content-Type': 'application/json', ...(smallRequest && {'X-Troutline-Room-Request':'1'}) },
         ...(sharedCompact && { signal: AbortSignal.timeout(${COMPACT_BROWSER_TIMEOUT}) }),
-        body: JSON.stringify({ channel: currentChannel, view, generation:sharedCompact || cmd==='/invite' ? generation ?? null : generation, ...targetFence(target), ...(shared && lifecycle ? {revision:target.revision}:{}), ...(roomClose?{confirm:true}:{}), text, author: localNick, choice })
+        body: JSON.stringify({ ...payload, choice })
       });
       const res = await post();
       if (cmd === '/export' && res.ok && res.headers.get('Content-Disposition') === 'attachment; filename="pi-session.html"') {
         const blob = await res.blob();
-        if (!stillTarget() || !ownsDraft(text)) return;
+        if (!stillTarget()) return;
         const url = URL.createObjectURL(blob);
         const download = document.createElement('a');
         download.href = url;
@@ -7416,87 +7468,62 @@ function renderHtml() {
       } else {
         data = await res.json();
       }
-      if (sharedCompact && (res.status >= 500 || (!res.ok && data?.ok !== false) ||
-          (data?.ok === false && typeof data.error !== 'string')))
-        throw new Error('Invalid compact acknowledgement');
-      if (!sharedCompact && data.choices) {
-        const current = () => stillTarget() && ownsDraft(text);
-        if (!current()) return;
+      if (res.status >= 500 || (!res.ok && data?.ok !== false)) throw new Error('Invalid command acknowledgement');
+      if (!sharedCompact && data?.choices) {
+        if (!stillTarget()) return;
         const label = target.nick || '#' + target.name;
         const title = picker ? 'Choose ' + (picker === 'model' ? 'a model' : 'a thinking level') + ' for ' + label + (shared ? ' (primary in #' + target.name + ')' : '')
           : cmd === '/resume' ? 'Resume a conversation for ' + label : 'Fork ' + label + ' before this message';
-        const choice = await showSessionDialog(title, data, current, !!picker);
-        if (!choice || !current()) return;
+        const choice = await showSessionDialog(title, data, stillTarget, !!picker);
+        if (!choice || !stillTarget()) return;
         submittedChoice = true;
         const reply = await post(choice);
-        if (picker && reply.status >= 500) throw new Error('Could not confirm selection');
         data = await reply.json();
+        if (reply.status >= 500 || (!reply.ok && data?.ok !== false)) throw new Error('Could not confirm selection');
       }
-      if (!sharedCompact && typeof data.copyText === 'string') {
-        if (!stillTarget() || !ownsDraft(text)) return;
+      if (!sharedCompact && typeof data?.copyText === 'string') {
+        if (!stillTarget()) return;
         const { copyText } = data;
         try {
           if (!window.isSecureContext || !navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
           await navigator.clipboard.writeText(copyText);
           data = { ok: true, copied: true };
         } catch {
-          if (!stillTarget() || !ownsDraft(text)) return;
-          await showSessionDialog('Copy assistant text from ' + (target.nick || '#' + target.name), {copyText}, () => stillTarget() && ownsDraft(text));
+          if (!stillTarget()) return;
+          await showSessionDialog('Copy assistant text from ' + (target.nick || '#' + target.name), {copyText}, stillTarget);
           data = { ok: true };
         }
       }
-      if ((shared || clearedAlias || picker) && typeof data?.ok !== 'boolean') throw new Error('Invalid command acknowledgement');
-    } catch (err) {
-      if (picker) data = { ok:false, error:submittedChoice ? 'unknown' : 'settings-read' };
-      else if (shared) data = {ok:false,error:'unknown'};
-      else throw err;
-    } finally {
-      // The event stream can disconnect without changing the POST target.
-      // A lost reply can still have run the command. Restore the text, but never resend it.
-      if (shared && submittedDraft.sending && (picker || data?.choices || data?.ok === undefined || (privateSession && !stillTarget() && !data?.generation))) {
-        submittedDraft.sending = false;
-        if (draftFor === submittedDraft) renderRecipient();
-      }
-      if (clearedAlias && data?.ok !== true && nav === navigation && ownsDraft('')) {
-        const current = channels.find(c => c.name === target.name);
-        if ((current?.generation ?? null) === (generation ?? null) && (current?.controlView ?? null) === targetView) {
-          composer.value = text;
-          draftFor = submittedDraft;
-          request.restoredAliasDraft = true;
-          updateComposer();
-        }
-      }
+      if (typeof data?.ok !== 'boolean' || (!data.ok && typeof data.error !== 'string')) throw new Error('Invalid command acknowledgement');
+    } catch {
+      data = {ok:false, error:picker && !submittedChoice ? 'settings-read' : 'unknown'};
     }
+    // A disconnected event stream alone doesn't change the submitted target.
+    // Unknown receipts require confirmation on an explicit retry of a recovered draft.
+    const retryNotice = ['unknown', 'timeout'].includes(data.error)
+      ? picker && submittedChoice ? settingOutcomeUnknown : controlErrors[data.error] : undefined;
+    const restored = request.restored = !data.ok && !data.inviteCommitted && sameTarget() && restoreDraft(request, retryNotice);
+    if (!current()) return;
     if (picker) {
-      if (submittedChoice && data.error === 'unknown') {
-        submittedDraft.retryNotice = settingOutcomeUnknown;
-        if (draftFor === submittedDraft && nav === navigation) {
-          renderRecipient();
-          showControlResult(settingOutcomeUnknown, true);
-        }
+      if (retryNotice && submittedChoice && (restored || stillTarget())) {
+        showControlResult(retryNotice, true);
         return;
       }
-      if (!stillTarget() || !ownsDraft(text)) return;
-      if (data.ok) clearDraft();
-      return data;
+      return stillTarget() || restored ? data : undefined;
     }
     if (sharedCompact) {
-      submittedDraft.sending = false;
-      if (!ownsDraft(text)) return;
       if (!stillTarget()) {
         const now = sendTarget(text).target;
-        if (data.ok || data.error !== 'unknown' || !Array.isArray(data.quarantineTokens) ||
+        if (!restored && (data.ok || data.error !== 'unknown' || !Array.isArray(data.quarantineTokens) ||
             connection !== connectionEpoch || nav !== navigation || !controlsConnected || reconciling ||
             !now || now.roomId !== target.roomId || now.memberId !== target.memberId || now.generation !== target.generation ||
             now.online || now.controlView || !['offline','closing'].includes(now.status) ||
-            !data.quarantineTokens.includes(now.targetToken)) return;
+            !data.quarantineTokens.includes(now.targetToken))) return;
       }
       const recipient = target.nick + ' in #' + target.name;
       if (data.ok) {
-        clearDraft();
         showControlResult('Compacted ' + recipient + '.');
       } else {
-        renderRecipient();
         if (data.error === 'offline') {
           const guest = compactNick(text) === '' && currentRoom().members.find(m => m.id !== target.memberId && m.online);
           showControlResult(recipient + ' is offline. Use /open --nick ' + target.nick + ' to reopen it.' +
@@ -7513,36 +7540,21 @@ function renderHtml() {
       return;
     }
     // The durable roster event can replace the old primary before the invite receipt.
-    if (data.inviteCommitted && submittedDraft) {
-      submittedDraft.inviteNotice=data.error;
-      if (draftFor===submittedDraft) renderRecipient();
-    }
-    if (shared) {
-      const current=connection===connectionEpoch && nav===navigation && controlsConnected && !reconciling && ownsDraft(text);
-      submittedDraft.sending=false;
-      if (data.error==='unknown') submittedDraft.retryNotice=controlErrors.unknown;
-      else if (data.ok && !current) submittedDraft.retryNotice='Board acknowledged this send. Check the session before sending again.';
-      if (draftFor===submittedDraft) {
-        renderRecipient();
-        if (submittedDraft.retryNotice && !currentRoom()?.members) showControlResult(submittedDraft.retryNotice,true);
-      }
-      if (!current) return;
-    }
+    if (data.inviteCommitted || (restored && !data.switchTo)) return data;
+    if (shared && (connection !== connectionEpoch || !controlsConnected || reconciling)) return;
     if (shared && target.memberId && !workerSession && !['/kill','/part','/open'].includes(cmd)) {
       const now=sendTarget(text).target;
       if (now?.memberId!==target.memberId || now?.targetToken!==target.targetToken) return;
     }
-    if (request?.restoredAliasDraft) return data;
-    if (scopedSessionCommand && (!stillTarget() || !ownsDraft(text))) return;
-    // Other sends still clear on acknowledgement even after their own channels event (e.g. /kill).
-    if (!clearedAlias && data.ok && ownsDraft(text)) clearDraft();
-    if (nav !== navigation || (!scopedSessionCommand && text !== openAllCommand && epoch !== controlEpoch)) return;
+    if (scopedSessionCommand && !stillTarget()) return;
+    if (!scopedSessionCommand && text !== openAllCommand && epoch !== controlEpoch) return;
     if (data.setTheme) {
       applyTheme(data.setTheme);
     }
     if (data.switchTo || (!shared && data.generation)) {
       await loadChannels();
-      if (nav !== navigation || epoch !== controlEpoch || (data.generation && data.generation !== channels.find(c => c.name === currentChannel)?.generation)) return;
+      if (!current() || epoch !== controlEpoch || (data.generation && data.generation !== channels.find(c => c.name === submittedChannel)?.generation)) return;
+      if (data.switchTo === target.name && target.roomId && channels.find(c => c.name === data.switchTo)?.roomId !== target.roomId) return;
       const focusComposer = data.switchTo && focusAfterNavigation && focusAfterNavigation();
       const switching = switchChannel(data.switchTo || currentChannel, { focusComposer, activityAtStart });
       const destination = navigation;
@@ -7561,18 +7573,22 @@ function renderHtml() {
 
   async function handleSubmit(e) {
     e.preventDefault();
-    if (composing) return;
-    const text = composer.value;
+    if (composing || e.isComposing || e.keyCode === 229) return;
+    const request = readDraft();
+    const { text } = request;
     const trimmed = text.trimStart();
     const token = trimmed.split(/\\s/, 1)[0];
-    if (screenshot && !token.startsWith('/') && !token.startsWith('!')) return sendScreenshot(text);
+    if (screenshot && !token.startsWith('/') && !token.startsWith('!')) return sendScreenshot(request);
     if (!token) return;
-    if (token.toLowerCase()==='/scan') {
-      const pinned=logPinned();
-      appendMsgDom({channel:currentChannel,kind:'system',text:trimmed.trimEnd()===token ? scanRoster(currentRoom()):'Usage: /scan (current channel only).'});
-      composer.value='';updateDraft();if (pinned) log.scrollTop=log.scrollHeight;return;
-    }
     const cmd = token.toLowerCase();
+    if (cmd === '/scan') {
+      const pinned = logPinned();
+      const valid = trimmed.trimEnd() === token;
+      if (valid && !consumeDraft(request)) return;
+      appendMsgDom({channel:currentChannel,kind:'system',text:valid ? scanRoster(currentRoom()):'Usage: /scan (current channel only).'});
+      if (pinned) log.scrollTop = log.scrollHeight;
+      return;
+    }
     const whois = cmd === '/whois';
     if (!whois && text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
       showControlResult(multilineCommandNotice, true);
@@ -7584,20 +7600,14 @@ function renderHtml() {
         showControlResult('Usage: ' + commandUsage[cmd] + (cmd === '/view' ? ' (currently ' + (plainView ? 'plain' : 'default') + ')' : ''), true);
         return;
       }
-      composer.value = '';
-      updateDraft();
+      if (!consumeDraft(request)) return;
       if (cmd === '/view') setChatView(option);
       else showPastePicker();
       return;
     }
     const slap = cmd === slapCommand;
     if (slap && trimmed.trimEnd() === token) {
-      showSlap(currentChannel === 'lobby' ? 'dispatcher' : currentChannel);
-      composer.value = '';
-      draftFor = undefined;
-      slashDismissed = undefined;
-      updateComposer();
-      closeSlash();
+      if (consumeDraft(request)) showSlap(currentChannel === 'lobby' ? 'dispatcher' : currentChannel);
       return;
     }
     const alias = Object.hasOwn(sessionAliases, token) ? sessionAliases[token] : null;
@@ -7605,20 +7615,21 @@ function renderHtml() {
     const sharedCompact = token.toLowerCase() === '/compact' && !!(currentRoom()?.members || draftFor?.roomId);
     const slash = !slap && !sharedCompact && (token.startsWith('!') || (token.startsWith('/') && !boardNames.includes(token.toLowerCase())));
     const epoch = controlEpoch;
-    const revision = draftRevision;
-    if ((slash && slashRequest?.epoch === epoch) || (pendingDraft?.revision === revision && pendingDraft.text === text && pendingDraft.navigation === navigation)) return;
-    const request = { epoch, text, alias, revision, navigation };
+    if ((slash && slashRequest?.epoch === epoch) || (pendingDraft && unchangedDraft(pendingDraft))) return;
+    const commandKey = picker || ['/resume', '/fork', '/copy'].includes(cmd) ? 'session-dialog' : cmd;
+    Object.assign(request, { epoch, alias, slash, commandKey });
     pendingDraft = request;
     if (slash) slashRequest = request;
     slashDismissed = text;
     closeSlash();
     const clearQueue = token.toLowerCase() === '/clearqueue';
     try {
-      if (whois) return await showWhois(text, request);
+      if (whois) return await showWhois(request);
       if (clearQueue || picker || slap || sharedCompact || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
       const noticeRevision = controlNoticeRevision;
-      const data = await sendRaw(text, request);
-      if (!data || ((slash || slap) && epoch !== controlEpoch && !request.restoredAliasDraft) || (slap && request.navigation !== navigation)) return;
+      const data = await sendRaw(request);
+      if (!data || (request.clearedRevision !== undefined ? !isActiveCommand(request) : !unchangedDraft(request)) ||
+          ((slash || slap) && epoch !== controlEpoch && !request.restored) || (slap && request.navigation !== navigation)) return;
       if (!data.ok) {
         if (data.error === 'pending') {
           if ((clearQueue || picker) && noticeRevision === controlNoticeRevision) showControlResult('Another session action is still running.', true);
@@ -7654,10 +7665,15 @@ function renderHtml() {
         else if (slash) showControlResult(data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the command.');
       }
     } catch {
-      if (epoch === controlEpoch || request.restoredAliasDraft) showControlResult('Lost contact with the board. Check the session before retrying.');
+      if (epoch === controlEpoch && (isActiveCommand(request) || unchangedDraft(request)))
+        showControlResult('Lost contact with the board. Check the session before retrying.', true);
     } finally {
       if (slashRequest === request) slashRequest = undefined;
       if (pendingDraft === request) pendingDraft = undefined;
+      if (isActiveCommand(request)) {
+        activeCommands.delete(commandKey);
+        renderRecipient();
+      }
     }
   }
 

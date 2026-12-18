@@ -331,7 +331,7 @@ test('browser /open shows startup until the first worker verifies ready and save
   );
   const close = await connectBrowserFeed(browser);
   try {
-    await browser.run("sendRaw('/open pi-review queued prompt')");
+    await submitBrowserCommand(browser, '/open pi-review queued prompt');
     const line = await waitFor(() => browserStartupLine(browser), 'visible startup line');
     expect(line).toMatch(/^\*\*\* Connecting to pi-review… \[Startup: \d+\.\ds\]$/);
     expect(logPane.scrollTop).toBe(logPane.scrollHeight);
@@ -491,7 +491,7 @@ test('the startup clock follows the selected launch without rolling back on late
 });
 
 test.each([false, true])(
-  'browser settings use the exact worker, keep drafts on cancel, and warn on unknown outcomes (shared: %s)',
+  'browser settings use the exact worker, cancel without a mutation, and warn on unknown outcomes (shared: %s)',
   async (shared) => {
     await setupBoard();
     const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
@@ -547,7 +547,7 @@ test.each([false, true])(
     const start = (await trace()).length;
     let pending = submitBrowserCommand(browser, '/model');
     await waitFor(() => dialog.open, 'model picker');
-    expect(input.value).toBe('/model');
+    expect(input.value).toBe('');
     expect(dialog.children[0]?.textContent).toBe(
       shared ? 'Choose a model for work (primary in #work)' : 'Choose a model for #work',
     );
@@ -577,7 +577,7 @@ test.each([false, true])(
     dialog.escape();
     await pending;
     expect(document.activeElement).toBe(input);
-    expect(input.value).toBe('/model');
+    expect(input.value).toBe('');
     expect(await messages('work')).toEqual(history);
     const reads = (await trace()).slice(start);
     const primary = (await worker.workerStarts())[0].pid;
@@ -627,7 +627,7 @@ test.each([false, true])(
     await waitFor(() => dialog.open, 'model picker again');
     await getForm().children[3]!.children[0]!.onclick!(); // Touch Cancel.
     await pending;
-    expect(input.value).toBe('/model');
+    expect(input.value).toBe('');
     pending = submitBrowserCommand(browser, '/model');
     await waitFor(() => dialog.open, 'model picker for touch selection');
     await getForm().children[1]!.children[1]!.onclick!();
@@ -660,7 +660,7 @@ test.each([false, true])(
   },
 );
 
-test('browser closes stale settings pickers and ignores a listing that arrives after the draft changes', async () => {
+test('settings picker uses the submitted target, not a later composer edit', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.2.0');
   await worker.start('work');
@@ -689,7 +689,6 @@ test('browser closes stale settings pickers and ignores a listing that arrives a
   }
   await worker.configureCommands({});
   const cases = [
-    () => run("composer.value = '/thinking'; updateDraft()"),
     () => run("switchChannel('lobby')"),
     () => event('status', { channel: 'work', controlView: 'different worker' }),
     () => event('error'),
@@ -721,12 +720,16 @@ test('browser closes stale settings pickers and ignores a listing that arrives a
       count,
     'held listing',
   );
-  run("composer.value = 'new draft'; updateDraft()");
+  expect(node('input').value).toBe('');
+  run("composer.value = '/model'; updateDraft()");
   await worker.releaseReply('picker-list');
+  await waitFor(() => dialog.open, 'submitted picker opens despite an identical new draft');
+  const field = dialog.children[1]!.children[0]!;
+  field.dispatchEvent(draftKey('Enter'));
   await pending;
   expect(dialog.open).toBe(false);
-  expect(node('input').value).toBe('new draft');
-  expect((await worker.commands()).every(({ type }) => type.startsWith('get_'))).toBe(true);
+  expect(node('input').value).toBe('/model');
+  expect((await worker.commands()).filter(({ type }) => type === 'set_model')).toHaveLength(1);
 });
 
 test('browser session commands keep pickers, clipboard data and downloads private to the initiating tab', async () => {
@@ -744,11 +747,15 @@ test('browser session commands keep pickers, clipboard data and downloads privat
     path.join(directory, 'saved.jsonl'),
     JSON.stringify({ type: 'session', id: 'previous', cwd: harness.cwd }) + '\n',
   );
-  const browser = await loadBrowser(
-    (route, init) =>
-      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
-    'work',
-  );
+  const exportReceipt = submitGate();
+  const browser = await loadBrowser(async (route, init) => {
+    const res = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (res.headers.has('Content-Disposition')) await exportReceipt.promise;
+    return res;
+  }, 'work');
   const { node, event, run, document } = browser;
   event('channels', await harness.request('/api/channels'));
   const submit = (text: string) => {
@@ -763,7 +770,7 @@ test('browser session commands keep pickers, clipboard data and downloads privat
   expect(staged.textContent).not.toContain('saved.jsonl');
   staged.close();
   await pending;
-  expect(node('input').value).toBe('/resume');
+  expect(node('input').value).toBe('');
   expect((await worker.commands()).some((record) => record.type === 'switch_session')).toBe(false);
 
   pending = submit('/resume');
@@ -807,7 +814,14 @@ test('browser session commands keep pickers, clipboard data and downloads privat
     URL: { createObjectURL, revokeObjectURL },
     setTimeout: (fn: () => void) => fn(),
   });
-  await submit('/export');
+  pending = submit('/export');
+  try {
+    expect(node('input').value).toBe('');
+    run("composer.value = '/export'; updateDraft()");
+  } finally {
+    exportReceipt.resolve();
+    await pending;
+  }
   expect(createObjectURL).toHaveBeenCalledOnce();
   expect(createObjectURL.mock.calls[0]).toEqual([
     expect.objectContaining({ type: 'application/octet-stream' }),
@@ -815,7 +829,7 @@ test('browser session commands keep pickers, clipboard data and downloads privat
   expect(anchor).toMatchObject({ href: 'blob:private-download', download: 'pi-session.html' });
   expect(click).toHaveBeenCalledOnce();
   expect(revokeObjectURL).toHaveBeenCalledExactlyOnceWith('blob:private-download');
-  expect(node('input').value).toBe('');
+  expect(node('input').value).toBe('/export');
   expect((await worker.commands()).some((record) => record.type === 'prompt')).toBe(false);
 });
 
@@ -4653,7 +4667,8 @@ test.each(['navigation', 'draft edit', 'reconnect', 'member replaced', 'board fa
     const text = '/whois review';
     const pending = submitBrowserCommand(browser, text);
     expect(posts).toBe(1);
-    let expected = text;
+    expect(node('input').value).toBe('');
+    let expected = scenario === 'board failure' || scenario === 'reconnect' ? text : '';
     try {
       if (scenario === 'navigation') {
         await run("switchChannel('lobby')");
@@ -4691,7 +4706,7 @@ test.each(['navigation', 'draft edit', 'reconnect', 'member replaced', 'board fa
       await pending;
     }
     expect(node('input').value).toBe(expected);
-    if (scenario === 'board failure') {
+    if (scenario === 'board failure' || scenario === 'draft edit') {
       expect(notices()).toHaveLength(1);
       expect(notices()[0]?.innerHTML).toContain('WHOIS could not reach the board.');
     } else if (scenario === 'reconnect') {
@@ -4700,13 +4715,7 @@ test.each(['navigation', 'draft edit', 'reconnect', 'member replaced', 'board fa
         'WHOIS unavailable while the board is disconnected.',
       );
     } else expect(notices()).toEqual([]);
-    if (scenario === 'member replaced') {
-      await run('composerKey(key)', { key: draftKey('Enter') });
-      expect(posts).toBe(1);
-      expect(notices()[0]?.innerHTML).toContain(
-        'WHOIS target changed. Edit the command and try again.',
-      );
-    }
+    expect(posts).toBe(1);
     expect(node('localPrompts').children).toEqual([]);
   },
 );
@@ -5772,6 +5781,7 @@ test.each([
     input.setSelectionRange(draft.length, draft.length);
     run('updateDraft()');
     const opening = run('composerKey(key)', { key: draftKey('Enter') });
+    expect(input.value).toBe('');
     await waitFor(() => finishChannels, 'delayed /open channels');
     if (interrupted) run('document.dispatchEvent(e)', { e: new Event('pointerdown') });
     finishChannels!();
@@ -5972,6 +5982,9 @@ test('/session ignores late status and preserves the draft after navigation or a
   expect(input.value).toBe('A newer draft');
   await run("switchChannel('work')");
   const second = readStatus();
+  expect(input.value).toBe('');
+  input.value = '/session'; // Keep an identical but unsubmitted draft fenced to the old worker.
+  run('updateDraft()');
   event('channels', [lobby, { ...work, controlView: 'replacement generation' }, desk]);
   complete(Response.json(status));
   await second;
@@ -6349,7 +6362,7 @@ test('browser completes only the slash token, preserves args and draft, and neve
     { channel: 'work', view: 'worker-view', text: '/TaskTwo', author: 'rob' },
   ]);
   event('error');
-  expect(input.value).toBe('/TaskTwo');
+  expect(input.value).toBe('');
   expect(list.hidden).toBe(true);
   type('/');
   expect(suggestions()).toEqual(workerBoardCommandHints);
@@ -6569,9 +6582,8 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(input.value).toBe('/compact');
 
   type('/compact instructions');
-  const usage = submit();
-  reply(Response.json({ ok: false, error: 'slash-usage' }));
-  await usage;
+  await submit();
+  expect(requests).toHaveLength(1);
   expect(notice.textContent).toBe('Use /compact.');
   expect(input.value).toBe('/compact instructions');
 
@@ -6603,9 +6615,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
     await sent;
     expect({ input: input.value, notice: notice.textContent }).toEqual({
       input: retry,
-      notice: transportLost
-        ? 'Lost contact with the board. Check the session before retrying.'
-        : '',
+      notice: transportLost ? 'Delivery unknown. Check this Pi session before resending.' : '',
     });
     event('channels', [work]);
   }
@@ -6958,7 +6968,8 @@ test('browser ignores old preferences, uses BitchX by default and still supports
     ['default', 'bitchx'],
     ['irssi', 'irssi'],
   ] as const) {
-    const { node, run, storage } = await loadBrowser(fetchBoard, null, stored, legacy);
+    const browser = await loadBrowser(fetchBoard, null, stored, legacy);
+    const { node, storage } = browser;
     expect(storage.get('pi_troutline_theme')).toBe(expected);
     expect(storage.get('pi_troutline_channel')).toBe('lobby');
     expect(node('input').attributes.get('aria-label')).toBe('Message #lobby');
@@ -6966,9 +6977,9 @@ test('browser ignores old preferences, uses BitchX by default and still supports
     expect(node('input').placeholder).toBe(
       expected === 'bitchx' ? '' : 'Message channel, or type / for commands…',
     );
-    await run("sendRaw('/theme mirc')");
+    await submitBrowserCommand(browser, '/theme mirc');
     expect(storage.get('pi_troutline_theme')).toBe('mirc');
-    await run("sendRaw('/theme bitchx')");
+    await submitBrowserCommand(browser, '/theme bitchx');
     expect(storage.get('pi_troutline_theme')).toBe('bitchx');
     expect(storage.get('pi_irc_channel')).toBe(legacy.pi_irc_channel);
     expect(storage.get('pi_irc_theme')).toBe(legacy.pi_irc_theme);

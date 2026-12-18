@@ -13,6 +13,7 @@ import {
   messages,
   privateCommand,
   registered,
+  reopenWorker,
   roomSend,
   send,
   setupBoard,
@@ -37,6 +38,7 @@ import {
   submitGate,
 } from './browser-fixture.ts';
 import { waitFor } from './harness.mjs';
+import { png, screenshotFixture } from './screenshot-fixtures.mjs';
 
 test.each([false, true])(
   'Return queues text during manual compaction (rejected: %s)',
@@ -1527,6 +1529,228 @@ test.each([
   );
 });
 
+test.each([
+  ['shared', '/compact', 'compact'],
+  ['shared', '/compact --nick review', 'compact'],
+  ['shared', '/new review', 'new_session'],
+  ['solo', '/new', 'new_session'],
+  ['solo', '/Inspect args', 'prompt'],
+  ['shared', '/session review', 'get_session_stats'],
+  ['shared', '/whois review', undefined],
+])('accepted composer Enter consumes %s %s before its HTTP receipt', async (mode, text, wire) => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  await worker.configureCommands({ freshHeader: {}, commands: [registered('Inspect')] });
+  const room = mode === 'shared' ? await enroll(worker, 'work') : undefined;
+  if (!room) await worker.start('work');
+  if (wire === 'prompt') {
+    const names = await waitFor(async () => {
+      const names = (await state('work'))?.slashNames;
+      return names?.length ? names : undefined;
+    }, 'work slash names');
+    expect(names).toEqual(['Inspect']);
+  }
+  const hold = submitGate();
+  const received = submitGate();
+  const posts: Record<string, unknown>[] = [];
+  let result: Response | undefined;
+  const browser = await loadBrowser(async (route, init) => {
+    const response = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (route === '/api/send') {
+      posts.push(JSON.parse(String(init?.body)));
+      result = response;
+      received.resolve();
+      await hold.promise;
+    }
+    return response;
+  }, 'work');
+  const close = await connectBrowserFeed(browser);
+  let pending: Promise<void> | undefined;
+  try {
+    await waitFor(() => browser.run('controlsConnected && !loadingHistory'), 'room loaded');
+    if (text === '/new review') {
+      const decline = vi.fn(() => false);
+      browser.run('void 0', { confirm: decline });
+      await submitBrowserCommand(browser, text);
+      expect(decline).toHaveBeenCalledOnce();
+      expect(browser.node('input').value).toBe(text);
+      expect(posts).toEqual([]);
+    }
+    browser.run('void 0', { confirm: () => true });
+    const history = (await messages('work')) as { kind: string }[];
+    pending = submitBrowserCommand(browser, text);
+    const input = browser.node('input');
+    const beforeReceipt = input.value;
+    await received.promise;
+    expect(await result!.clone().json()).toMatchObject({ ok: true });
+    expect(beforeReceipt).toBe('');
+    expect(input.value).toBe('');
+    expect(browser.node('localPrompts').textContent).toBe('');
+    expect(posts).toEqual([
+      expect.objectContaining({
+        channel: 'work',
+        text,
+        ...(room && {
+          roomId: room.roomId,
+          memberId: room.members[text.endsWith('review') ? 1 : 0]!.id,
+        }),
+      }),
+    ]);
+    if (wire) {
+      const commands = (await worker.commands()).filter(({ type }) => type === wire);
+      if (wire !== 'get_session_stats') expect(commands).toHaveLength(1);
+      expect(commands).toContainEqual(
+        expect.objectContaining({ type: wire, ...(wire === 'prompt' && { message: text }) }),
+      );
+    }
+    input.value = text; // An identical new draft is not the accepted submission.
+    browser.run('updateDraft()');
+    hold.resolve();
+    await pending;
+    expect(input.value).toBe(text);
+    expect(posts).toHaveLength(1);
+    const after = (await messages('work')) as typeof history;
+    expect(after.slice(history.length).filter((row) => row.kind === 'chat')).toEqual([]);
+  } finally {
+    hold.resolve();
+    await pending;
+    await close();
+  }
+});
+
+test.each(['unchanged', 'same text', 'back to empty', 'IME'])(
+  'a lost command receipt restores only its own blank composer (%s)',
+  async (edit) => {
+    await setupBoard();
+    const worker = await startControlWorker('1.9.0');
+    await enroll(worker, 'work');
+    const receipt = submitGate();
+    const received = submitGate();
+    let posts = 0;
+    const browser = await loadBrowser(async (route, init) => {
+      const response = await harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+      if (route !== '/api/send') return response;
+      posts++;
+      received.resolve();
+      await receipt.promise;
+      throw new Error('Fixture drops the receipt after the command ran');
+    }, 'work');
+    const { node, run, event } = browser;
+    event('channels', await harness.request('/api/channels'));
+    const text = '/compact --nick review';
+    const pending = submitBrowserCommand(browser, text);
+    try {
+      const input = node('input');
+      expect(input.value).toBe('');
+      await received.promise;
+      if (edit === 'IME') {
+        input.dispatchEvent(new Event('compositionstart'));
+        await run('handleSubmit(event)', { event: { preventDefault() {} } });
+        input.dispatchEvent(new Event('compositionend'));
+      } else if (edit !== 'unchanged') {
+        input.value = text;
+        run('updateDraft()');
+        if (edit === 'back to empty') {
+          input.value = '';
+          run('updateDraft()');
+        }
+      }
+      receipt.resolve();
+      await pending;
+      expect(input.value).toBe(['unchanged', 'same text'].includes(edit) ? text : '');
+      expect(node('controlResult').textContent).toContain('Compaction outcome unknown for review');
+      if (edit === 'unchanged') {
+        const confirm = vi.fn(() => false);
+        await run('composerKey(event)', { event: draftKey('Enter'), confirm });
+        expect(confirm).toHaveBeenCalledOnce();
+        expect(input.value).toBe(text);
+      }
+      expect(posts).toBe(1);
+      expect(node('localPrompts').textContent).toBe('');
+      expect((await worker.commands()).filter(({ type }) => type === 'compact')).toHaveLength(1);
+    } finally {
+      receipt.resolve();
+      await pending;
+    }
+  },
+);
+
+test('screenshot preparation preserves unsubmitted edits, but upload consumes the original caption and file', async () => {
+  await setupBoard();
+  const images = await screenshotFixture(harness);
+  await harness.startBoard(images.options);
+  await reopenWorker('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'ready screenshot worker');
+  const receipt = submitGate();
+  const received = submitGate();
+  const posts: object[] = [];
+  let result: unknown;
+  const browser = await loadBrowser(async (route, init) => {
+    const response = await harness.fetchBoard(harness.url + route, {
+      ...init,
+      headers: { ...init?.headers, ...(route === '/api/screenshot' && { Origin: harness.url }) },
+    } as Parameters<typeof harness.fetchBoard>[1]);
+    if (route === '/api/screenshot') {
+      posts.push(JSON.parse(String(init?.body)));
+      result = await response.clone().json();
+      received.resolve();
+      await receipt.promise;
+    }
+    return response;
+  }, 'work');
+  const { node, run, event } = browser;
+  event('channels', await harness.request('/api/channels'));
+  const content = Buffer.from(png.data, 'base64');
+  const files = [new File([content], 'isolated.png', { type: png.mimeType })];
+  let read!: () => void;
+  class HeldReader {
+    result = 'data:' + png.mimeType + ';base64,' + png.data;
+    onload!: () => void;
+    readAsDataURL() {
+      read = () => this.onload();
+    }
+  }
+  const text = 'same caption';
+  const input = node('input');
+  run('stageScreenshot(files, screenshotTarget())', { files, FileReader: HeldReader });
+  const preflight = submitBrowserCommand(browser, text);
+  expect(input.value).toBe(text);
+  expect(node('screenshotNotice').textContent).toContain('Preparing screenshot');
+  run('updateDraft()'); // A same-value edit during preparation invalidates that attempt.
+  read();
+  await preflight;
+  expect(posts).toEqual([]);
+  expect(input.value).toBe(text);
+
+  const upload = submitBrowserCommand(browser, text);
+  try {
+    read();
+    await received.promise;
+    expect(result).toMatchObject({ ok: true, disposition: 'started' });
+    expect(input.value).toBe('');
+    expect(posts).toEqual([expect.objectContaining({ channel: 'work', text, image: png })]);
+    expect(node('localPrompts').textContent).toBe('');
+    input.value = text;
+    run('updateDraft()');
+    await run("switchChannel('lobby')");
+    receipt.resolve();
+    await upload;
+    await run("switchChannel('work')");
+    expect(input.value).toBe(text);
+    expect(node('screenshotLabel').textContent).toBe('');
+    expect((await images.records()).filter(({ type }) => type === 'prompt')).toHaveLength(1);
+  } finally {
+    receipt.resolve();
+    await upload;
+  }
+});
+
 test('shared compact composer previews the recipient and keeps /session separate', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.2.0', undefined, false, (options) =>
@@ -1691,7 +1915,7 @@ test('shared compact shows a quarantined unknown receipt only for the original w
       }
       receipt.resolve();
       await pending;
-      expect(node('input').value).toBe(command);
+      expect(node('input').value).toBe('');
       expect(node('controlResult').textContent).toBe(
         replace
           ? ''
@@ -1761,14 +1985,9 @@ test.each(['new conversation', 'new draft', 'navigation'] as const)(
       }
       receipt.resolve();
       await pending;
-      expect(notice.textContent).toBe('');
+      expect(notice.textContent).toBe(change === 'new draft' ? 'Compacted review in #work.' : '');
       if (change === 'navigation') await run("switchChannel('work')");
-      expect(input.value).toBe(change === 'new draft' ? 'a newer chat draft' : command);
-      if (change === 'new conversation') {
-        await run('composerKey(event)', { event: draftKey('Enter') });
-        expect(notice.textContent).toMatch(/Target changed/);
-        expect(input.value).toBe(command);
-      }
+      expect(input.value).toBe(change === 'new draft' ? 'a newer chat draft' : '');
       expect(confirm).not.toHaveBeenCalled();
       expect(posts).toEqual([command]);
       expect(
