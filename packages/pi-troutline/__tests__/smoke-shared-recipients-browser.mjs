@@ -20,6 +20,8 @@ const room = async () => (await h.request('/api/channels')).find((c) => c.name =
 const tail = () => h.request('/api/messages?channel=work');
 const input = `document.querySelector('#input').value`;
 const transcript = `document.querySelector('#log').textContent`;
+const historyChat = `Array.from(document.querySelectorAll('#log > .chat-human .chat-body'))`;
+const systemRows = `Array.from(document.querySelectorAll('#log .msg.system'))`;
 let a, board;
 const list = async (file) =>
   (await fs.readFile(file, 'utf8')).trim().split('\n').filter(Boolean).map(JSON.parse);
@@ -62,10 +64,11 @@ async function reject(text, message) {
   await a.edit(text);
   await a.key('Enter', 'Enter', 13);
   await a.until(
-    `document.querySelector('#controlResult').textContent.includes(${JSON.stringify(message)})`,
+    `${systemRows}.some(row => row.textContent.includes(${JSON.stringify(message)}))`,
     message,
   );
   assert.equal(await a.dom(input), text);
+  assert.equal(await a.dom(`document.querySelector('#controlNotice').hidden`), true);
   assert.equal(a.posts(), before);
 }
 
@@ -110,7 +113,11 @@ try {
   assert.equal(a.posts(), before);
   assert.deepEqual(await prompts(), []);
   await a.submit(true);
-  await visible('[review: accepted; work: accepted]');
+  await a.until(
+    `${historyChat}.some(body => body.textContent === ${JSON.stringify(exact)})`,
+    'clean saved chat line',
+  );
+  assert.equal(await a.dom(`${transcript}.includes('review: accepted')`), false);
   await ready(['work', 'review', 'build']);
   assert.deepEqual(
     (await prompts()).map((r) => r.message),
@@ -125,20 +132,32 @@ try {
     ['review', 'work'],
   );
 
-  await reject('review, MISSING: not default', 'Unknown member: missing');
-  await reject('review, *: not a wildcard', 'Unknown member: *');
+  await reject('review, MISSING: not default', 'missing: No such nick in #work. Nothing sent.');
+  assert.deepEqual(
+    await a.dom(`(() => {
+    const nick = document.querySelector('#log .send-rejection-nick');
+    return [nick.textContent, getComputedStyle(nick).color, getComputedStyle(nick).fontWeight,
+      !!nick.closest('.system').querySelector('.bitchx-system-marker')];
+  })()`),
+    ['missing', 'rgb(238, 247, 255)', '700', false],
+  );
+  await reject('review, *: not a wildcard', '*: No such nick in #work. Nothing sent.');
   const pids = (await list(starts)).map((r) => r.pid);
   await configure({ perPid: { [pids[0]]: { pending: 4 } } });
   const blocked = 'review, work: no admission';
   await a.edit(blocked);
   await a.key('Enter', 'Enter', 13);
   await a.until(
-    `document.querySelector('#controlResult').textContent.includes('Nothing sent. work:')`,
-    'admission failure names the blocker',
+    `${systemRows}.some(row => row.textContent.includes('work: No capacity available.') && row.textContent.includes('Nothing sent.')) && ${input} === ${JSON.stringify(blocked)}`,
+    'admission failure names the blocker and restores the draft',
   );
-  assert.equal(await a.dom(input), blocked);
+  assert.equal(await a.dom(`document.querySelector('#controlNotice').hidden`), true);
   assert.equal((await prompts()).length, 2);
   assert.deepEqual(await humanRows('no admission'), []);
+  assert.equal(
+    (await tail()).some((r) => r.text.includes('No such nick') || r.text.includes('Nothing sent.')),
+    false,
+  );
 
   await configure({
     perPid: {
@@ -147,9 +166,39 @@ try {
     },
   });
   await a.send('review, work, build: mixed result');
-  await visible(
-    '[review: accepted; work: not sent (Pi rejected the prompt.); build: delivery unknown]',
-  );
+  const rejection = 'work: Prompt not sent (Pi rejected the prompt).';
+  const unknown = 'build: Delivery unconfirmed. Check before resending.';
+  const assertMixed = async () => {
+    await a.until(
+      `${historyChat}.some(body => body.textContent === 'mixed result') &&
+      ${systemRows}.some(row => row.textContent.includes(${JSON.stringify(rejection)})) &&
+      ${systemRows}.some(row => row.textContent.includes(${JSON.stringify(unknown)}))`,
+      'clean chat and two named system notices',
+    );
+    assert.deepEqual(
+      await a.dom(`(() => {
+      const chat = ${historyChat}.find(body => body.textContent === 'mixed result').closest('.chat-human');
+      const notices = [chat.nextElementSibling, chat.nextElementSibling.nextElementSibling];
+      return notices.map(row => {
+        const marker = row.querySelector('.bitchx-system-marker');
+        const nick = row.querySelector('.bitchx-notice-highlight');
+        return [marker.textContent, nick.textContent, getComputedStyle(marker).color, getComputedStyle(nick).color];
+      });
+    })()`),
+      [
+        ['***', 'work', 'rgb(121, 231, 233)', 'rgb(121, 231, 233)'],
+        ['***', 'build', 'rgb(121, 231, 233)', 'rgb(121, 231, 233)'],
+      ],
+    );
+    assert.equal(await a.dom(`${transcript}.includes('review: accepted')`), false);
+    assert.equal(
+      await a.dom(
+        `${systemRows}.filter(row => row.textContent.includes(${JSON.stringify(rejection)}) || row.textContent.includes(${JSON.stringify(unknown)})).length`,
+      ),
+      2,
+    );
+  };
+  await assertMixed();
   assert.deepEqual(
     (await prompts()).map((r) => r.message),
     [exact, exact, 'mixed result', 'mixed result', 'mixed result'],
@@ -159,9 +208,8 @@ try {
   await a.until(`currentChannel === 'lobby' && !loadingHistory`, 'leave room');
   await a.dom(`switchChannel('work');`);
   await a.until(`currentChannel === 'work' && !loadingHistory`, 'reload room history');
-  await visible(
-    '[review: accepted; work: not sent (Pi rejected the prompt.); build: delivery unknown]',
-  );
+  await assertMixed();
+  assert.equal(await a.dom(`${transcript}.includes('Nothing sent.')`), false);
   assert.equal(
     await a.dom(
       `Array.from(document.querySelectorAll('#log .chat-human')).filter(r => r.textContent.includes('mixed result')).length`,
@@ -252,10 +300,41 @@ try {
   );
   await reject(held + ', edited body', 'The draft recipients changed');
   await reject('held without a prefix', 'The draft recipient changed');
+  await a.edit('');
+  const late = 'review, work: delayed admission rejection';
+  const stateReads = async () => (await list(wire)).filter((r) => r.type === 'get_state').length;
+  await configure({ perPid: { [pids[0]]: { holdState: true } } });
+  const readsBefore = await stateReads();
+  await a.send(late);
+  await waitFor(
+    async () => (await stateReads()) >= readsBefore + 2,
+    'both targets in read-only preflight',
+  );
+  await a.dom(`switchChannel('lobby');`);
+  await a.until(`currentChannel === 'lobby' && !loadingHistory`, 'leave before the rejection');
+  await send('/kill --nick review', 'review');
+  await fs.writeFile(gate + '.state-reply', '');
+  await a.until(
+    `Array.from(localPrompts.values()).some(p => p.draft === ${JSON.stringify(late)} && p.status === 'not sent')`,
+    'late rejection',
+  );
+  assert.equal(await a.dom(`${transcript}.includes('Nothing sent.')`), false);
+  await a.dom(`switchChannel('work');`);
+  await a.until(
+    `currentChannel === 'work' && !loadingHistory && ${systemRows}.some(row => row.textContent.includes('review:') && row.textContent.includes('Nothing sent.'))`,
+    'local rejection in the original room',
+  );
+  await a.dom(`(() => {
+    const recovery = document.querySelector('#log .prompt-recovery');
+    recovery.open = true;
+    recovery.querySelector('button').click();
+  })()`);
+  assert.equal(await a.dom(input), late);
+  assert.deepEqual(await humanRows('delayed admission rejection'), []);
   assert.equal(a.dialogs.length, 2, 'only moved-draft cancel and accept asked for confirmation');
   assert.equal((await prompts()).length, 11, 'no replay, fallthrough or other send');
   console.log(
-    'PASS: Google Chrome for Testing, exact payload/recipient fences, moved cancel and accept, admission and mixed outcomes, transcript reload, image refusal and single caption, default/single/escape, fresh session and replaced draft.',
+    'PASS: Chrome recipient fences, draft recovery, private BitchX rejection, clean chat and named/color-coded shared send events after reload, single-image routing, default/single/escape, fresh and replaced sessions.',
   );
 } finally {
   try {

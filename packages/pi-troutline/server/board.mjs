@@ -3150,7 +3150,11 @@ async function sendSharedList(channel, body, { nicks, payload }, author, res) {
   const submissionId = promptSubmissionId(body);
   if (!isPlainPrompt(payload) || !submissionId) return rejected('invalid');
   const unknown = nicks.filter((nick) => !shared.members.some((member) => member.nick === nick));
-  if (unknown.length) return rejected(`Unknown member: ${unknown.join(', ')}.`);
+  if (unknown.length)
+    return {
+      ...rejected(`Unknown member: ${unknown.join(', ')}.`),
+      blocked: unknown.map((nick) => ({ nick, error: `No such nick in #${room}.` })),
+    };
   if (!Array.isArray(body.recipients) || body.recipients.length !== nicks.length) return stale();
   const targets = nicks.map((nick, index) => {
     const fields = body.recipients[index];
@@ -4107,6 +4111,8 @@ function renderHtml() {
     :is(.bitchx-system-marker, .bitchx-notice-highlight),
     .command-rejection::before,
     .bitchx-join-nick { color: var(--ansi-cyan); font-weight: bold; }
+    .send-rejection-nick { color: var(--ansi-white); font-weight: bold; }
+    .send-rejection-colon { color: #808080; }
     .command-rejection::before { content: ${JSON.stringify(BITCHX_NOTICE_BANNER)}; white-space: pre; }
     .bitchx-join-host { color: color-mix(in srgb, var(--ansi-cyan) 70%, var(--bg)); }
     .bitchx-join-bracket { color: #808080; }
@@ -6201,7 +6207,7 @@ function renderHtml() {
     if (matchesLocalPrompt(row, localPrompts.get(row.submissionId))) return localPrompts.delete(row.submissionId);
   }
 
-  function promptRecovery(prompt, label) {
+  function promptRecovery(prompt, label, { showError = true } = {}) {
     const recovery = document.createElement('details');
     recovery.className = 'prompt-recovery';
     const field = document.createElement('textarea');
@@ -6210,7 +6216,7 @@ function renderHtml() {
     field.setAttribute('aria-label', 'Submitted draft');
     field.value = prompt.draft;
     recovery.append(workerUiText('summary', label));
-    if (prompt.error) recovery.append(workerUiText('p', prompt.error));
+    if (showError && prompt.error) recovery.append(workerUiText('p', prompt.error));
     recovery.append(field);
     const canRestore = () => currentChannel === prompt.channel && currentRoom()?.roomId === prompt.roomId;
     if (prompt.stale && canRestore()) {
@@ -6253,6 +6259,16 @@ function renderHtml() {
       if (receipt && (displayed.has(receipt.id) || (!loadingHistory && logRoomId && receipt.roomSequence <= tailSequence))) {
         // Avoid drawing the receipt twice, but don't retire it based on a cached row.
         if (!previewIds.has(receipt.id)) localPrompts.delete(id);
+        continue;
+      }
+      if (prompt.recipients && !receipt) {
+        if (prompt.status === 'sending') appendMsgDom(prompt, localRows);
+        else {
+          const node = prompt.status === 'not sent' ? appendListRejection(prompt, localRows) :
+            appendSendEvent(prompt.channel, prompt.recipients.map(r => r.nick).join(', '),
+              'Delivery unconfirmed. Check before resending.', { parent: localRows, ts: prompt.ts });
+          node.appendChild(promptRecovery(prompt, 'Copy draft', { showError: false }));
+        }
         continue;
       }
       const node = appendMsgDom(receipt ?? prompt, localRows);
@@ -6454,6 +6470,21 @@ function renderHtml() {
     }
   }
 
+  function appendSendEvent(channel, nick, reason, { parent = log, ts, local = false } = {}) {
+    const text = nick ? nick + ': ' + reason : reason;
+    return appendMsgDom({ channel, ts, kind: 'system', text,
+      presentation: { type: local ? 'send-rejection' : 'notice', start: 0, end: nick.length } }, parent);
+  }
+
+  function appendListRejection({ channel, blocked, error }, parent = log) {
+    if (!blocked?.length) return appendSendEvent(channel, '', error || 'Nothing sent. Try again.', { parent, local: true });
+    let node;
+    for (const { nick, error } of blocked) {
+      node = appendSendEvent(channel, nick, (controlErrors[error] || error) + ' Nothing sent.', { parent, local: true });
+    }
+    return node;
+  }
+
   function appendMsgDom(m, parent = log) {
     if (m.channel !== currentChannel || (m.id && displayed.has(m.id))) return;
     const div = document.createElement("div");
@@ -6477,12 +6508,17 @@ function renderHtml() {
         workerUiText('span', ' has joined #' + m.channel + joinDuration(presentation.startupMs))]) div.appendChild(part);
     } else if (m.kind === "system") {
       div.className = presentation === 'whois' ? 'msg system whois' : 'msg system';
-      const prefix = '<span class="bitchx-system-marker">' + bitchxNoticeBanner.trimEnd() + '</span> ';
+      const prefix = presentation?.type === 'send-rejection' ? '' :
+        '<span class="bitchx-system-marker">' + bitchxNoticeBanner.trimEnd() + '</span> ';
       // Render only the board's marked reference. If the copy changes in a
       // later build, the saved notice still shows its original text.
       let body = presentation === 'command-reference' && m.text === commandReference.text
         ? commandReference.html : escapeHtml(m.text);
-      if (presentation?.type === 'notice') {
+      if (presentation?.type === 'send-rejection') {
+        const { end } = presentation;
+        if (end) body = '<span class="send-rejection-nick">' + escapeHtml(m.text.slice(0, end)) +
+          '</span><span class="send-rejection-colon">:</span>' + escapeHtml(m.text.slice(end + 1));
+      } else if (presentation?.type === 'notice') {
         const { start, end, detailsStart } = presentation;
         body = escapeHtml(m.text.slice(0, start)) + '<span class="bitchx-notice-highlight">' +
           escapeHtml(m.text.slice(start, end)) + '</span>' + escapeHtml(m.text.slice(end, detailsStart));
@@ -6512,14 +6548,6 @@ function renderHtml() {
         if (savedScreenshot) refreshScreenshotMarker = localScreenshotMarker(m, body);
         div.append(body);
       }
-      if (m.recipients?.some(r => r.outcome)) {
-        const outcomes = m.recipients.map(({ nick, outcome, error }) => nick + ': ' +
-          (outcome === 'unknown' ? 'delivery unknown' : outcome === 'held' ? 'held by board' : outcome) +
-          (error && outcome !== 'unknown' ? ' (' + (controlErrors[error] || error) + ')' : ''));
-        const result = workerUiText('span', ' [' + outcomes.join('; ') + ']');
-        result.className = 'prompt-suffix';
-        div.querySelector('.chat-body').append(result);
-      }
     }
     if (m.requestId) {
       const reference = document.createElement("span");
@@ -6532,6 +6560,16 @@ function renderHtml() {
     if (parent !== localRows && (m.id || m.kind === 'chat')) displayed.set(m.id || div, { row: m, node: div, refreshScreenshotMarker });
     void refreshScreenshotMarker?.();
     if (!m.recipients && m.id && queuedPromptIds.has(m.id)) setQueuedSuffix(div, true);
+    // Render exceptions from the saved receipt without rewriting the chat line or logging them twice.
+    for (const { nick, outcome, error } of m.recipients ?? []) {
+      if (outcome === 'unknown')
+        appendSendEvent(m.channel, nick, 'Delivery unconfirmed. Check before resending.', { parent, ts: m.ts });
+      if (outcome === 'not sent') {
+        const reason = controlErrors[error] || error;
+        appendSendEvent(m.channel, nick, reason ? 'Prompt not sent (' + reason.replace(/\\.$/, '') + ').' : 'Prompt not sent.',
+          { parent, ts: m.ts });
+      }
+    }
     return div;
   }
 
@@ -6792,7 +6830,8 @@ function renderHtml() {
       if (addressed?.nicks) {
         const members = addressed.nicks.map(nick => room.members.find(m => m.nick === nick));
         const unknown = addressed.nicks.filter((_, i) => !members[i]);
-        if (unknown.length) return {error:'Unknown member: '+unknown.join(', ')+'.'};
+        if (unknown.length) return {error:'Unknown member: '+unknown.join(', ')+'.',
+          blocked: unknown.map(nick => ({ nick, error: 'No such nick in #' + room.name + '.' }))};
         return {target:room, targets:members.map(m => memberTarget(room, m)), payload:addressed.payload};
       }
       const nick = addressed ? addressed.nick
@@ -6850,7 +6889,7 @@ function renderHtml() {
   }
 
   async function postPrompt(prompt, body) {
-    let status = 'delivery unknown', error = controlErrors.unknown, stale = false;
+    let status = 'delivery unknown', error = controlErrors.unknown, stale = false, blocked;
     try {
       const response = await fetch('/api/send', {
         method: 'POST',
@@ -6867,9 +6906,8 @@ function renderHtml() {
       } else if (response.status < 500 && result?.ok === false && typeof result.error === 'string' && result.error !== 'unknown') {
         status = 'not sent';
         stale = !!(prompt.roomId || prompt.quote) && result.error === 'stale';
-        error = prompt.recipients && Array.isArray(result.blocked) ? 'Nothing sent. ' +
-          result.blocked.map(({ nick, error }) => nick + ': ' + (controlErrors[error] || error)).join('; ') :
-          stale ? 'The destination changed before sending.' :
+        if (prompt.recipients && Array.isArray(result.blocked)) blocked = result.blocked;
+        error = stale ? 'The destination changed before sending.' :
           result.error === 'pending' ? undefined : controlErrors[result.error] || result.error;
       }
     } catch {
@@ -6877,8 +6915,7 @@ function renderHtml() {
     }
     if (!localPrompts.has(prompt.submissionId)) return { status: 'accepted' }; // SSE or history already proved acceptance.
     if (!prompt.receipt) {
-      Object.assign(prompt, { status, error, stale: stale && !prompt.quote });
-      if (prompt.recipients) prompt.recipients.forEach(r => { r.outcome = status === 'not sent' ? 'not sent' : 'unknown'; });
+      Object.assign(prompt, { status, error, blocked, stale: stale && !prompt.quote });
     }
     if (stale) rosterNeedsRefresh = true;
     const pinned = logPinned();
@@ -6925,7 +6962,9 @@ function renderHtml() {
       localPrompts.delete(submissionId);
       renderLocalPrompts();
       renderDetachedPrompts();
-      showControlResult(result.error || 'Nothing was sent. Try again.', true);
+      const pinned = logPinned();
+      appendListRejection(prompt);
+      if (pinned) log.scrollTop = log.scrollHeight;
     }
   }
 
@@ -6943,8 +6982,8 @@ function renderHtml() {
       if (!unchangedDraft(request) || connection !== connectionEpoch) return;
       if (!refreshed) return {ok:false,error:'Could not refresh the room roster. Try again.'};
     }
-    const { target: resolved, targets, payload: listPayload, error } = sendTarget(text);
-    if (error) return { ok: false, error };
+    const { target: resolved, targets, payload: listPayload, error, blocked } = sendTarget(text);
+    if (error) return { ok: false, error, blocked };
     if (targets && plain) return sendSharedListDraft(request, targets, listPayload, connection);
     const target = { ...resolved }; // Status events can mutate a channel object in place.
     if (sharedChat && !target.roomId) return {ok:false,error:'Not a current shared room.'};
@@ -7221,6 +7260,8 @@ function renderHtml() {
     slashDismissed = text;
     closeSlash();
     const clearQueue = token.toLowerCase() === '/clearqueue';
+    const sharedList = /^[^/!]/.test(token) && currentRoom()?.members &&
+      (addressPrompt(text).nicks || request.fence?.chatRecipient?.multiple);
     try {
       if (whois) return await showWhois(request);
       if (clearQueue || picker || slap || sharedCompact || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
@@ -7231,6 +7272,12 @@ function renderHtml() {
       if (!data.ok) {
         if (data.error === 'pending') {
           if ((clearQueue || picker) && noticeRevision === controlNoticeRevision) showControlResult('Another session action is still running.', true);
+          return;
+        }
+        if (sharedList) {
+          const pinned = logPinned();
+          appendListRejection({ channel: request.channel, blocked: data.blocked, error: controlErrors[data.error] || data.error });
+          if (pinned) log.scrollTop = log.scrollHeight;
           return;
         }
         if (!slash) { showControlResult(controlErrors[data.error] || data.error, token.startsWith('/')); return; }
