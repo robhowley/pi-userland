@@ -22,7 +22,10 @@ export async function screenshotFixture(h) {
   await fs.writeFile(wire, '');
   const configure = async (options = {}) => {
     const file = `${gate}.commands`;
-    await fs.writeFile(`${file}.tmp`, JSON.stringify({ modelInput: ['text', 'image'], ...options }));
+    await fs.writeFile(
+      `${file}.tmp`,
+      JSON.stringify({ modelInput: ['text', 'image'], ...options }),
+    );
     await fs.rename(`${file}.tmp`, file);
   };
   await configure();
