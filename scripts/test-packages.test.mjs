@@ -86,10 +86,11 @@ process.exit(Number(process.env.STUB_STATUS ?? 0));
     results = { 'future-tests': 'skipped', 'native-tests': 'success' },
   ) => ({
     changes: { result: 'success', outputs: { 'test-plan': JSON.stringify(selection) } },
+    'ordinary-package-tests': { result: selection.ordinaryTests.length ? 'success' : 'skipped' },
     ...Object.fromEntries(Object.entries(results).map(([job, result]) => [job, { result }])),
   });
-  const ci = (dependencies = needs(), extraEnv = {}) =>
-    run(['--ci'], { TEST_PACKAGE_NEEDS: JSON.stringify(dependencies), ...extraEnv });
+  const ci = (dependencies = needs()) =>
+    run(['--ci'], { TEST_PACKAGE_NEEDS: JSON.stringify(dependencies) });
   return { root, write, addPackage, env, run, calls, plan, needs, ci };
 }
 
@@ -99,7 +100,7 @@ function failsBeforeTests(f, result, expected) {
   assert.deepEqual(f.calls(), []);
 }
 
-test('CI discovers only declarations, including an additional package and shared job', (t) => {
+test('CI discovers ordinary test packages separately from declared jobs', (t) => {
   const f = fixture(t);
   f.addPackage('shared', { ci: { testJob: 'future-tests' } });
   f.addPackage('looks-native', { scripts: { test: supportedTest, 'test:native': 'cargo test' } });
@@ -142,26 +143,30 @@ test('CI discovers only declarations, including an additional package and shared
       { directory: 'shared', testJob: 'future-tests', changed: false },
     ],
     jobs: ['native-tests'],
+    ordinaryTests: ['looks-native', 'ordinary'],
   });
-  assert.equal(f.ci().status, 0);
-  assert.deepEqual(
-    f.calls().map(({ cwd }) => path.basename(cwd)),
-    ['looks-native', 'ordinary'],
-  );
+  f.addPackage('another', {});
+  assert.deepEqual(f.plan().ordinaryTests, ['another', 'looks-native', 'ordinary']);
+  assert.deepEqual(f.calls(), []);
 });
 
-test('CI runs ordinary tests, not declared suites, after validating successful selected jobs', (t) => {
-  const f = fixture(t);
-  const selection = f.plan({ 'future-tests': 'true', 'native-tests': 'true' });
-  const result = f.ci(f.needs(selection, { 'future-tests': 'success', 'native-tests': 'success' }));
-  assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(f.calls(), [
-    {
-      cwd: path.join(f.root, 'packages/ordinary'),
-      args: ['exec', 'vitest', 'run', '__tests__', '--maxWorkers=1', '--minWorkers=1'],
-    },
-  ]);
-});
+for (const hasOrdinary of [false, true]) {
+  for (const result of ['success', 'skipped', 'failure', 'cancelled', 'unknown', undefined]) {
+    test(`CI with ${hasOrdinary ? 'a nonempty' : 'an empty'} matrix reports ${result}`, (t) => {
+      const f = fixture(t, hasOrdinary ? { ordinary: {} } : {});
+      const needs = f.needs(f.plan({}), {});
+      if (result === undefined) delete needs['ordinary-package-tests'];
+      else needs['ordinary-package-tests'].result = result;
+      const run = f.ci(needs);
+      if (result === (hasOrdinary ? 'success' : 'skipped')) {
+        assert.equal(run.status, 0, run.stderr);
+        assert.deepEqual(f.calls(), []);
+      } else {
+        failsBeforeTests(f, run, /ordinary-package-tests must be/);
+      }
+    });
+  }
+}
 
 test('CI permits intentionally unchanged skipped jobs and an empty generic selection', (t) => {
   const f = fixture(t, { native: { ci: { testJob: 'native-tests' } } });
@@ -180,10 +185,10 @@ test('CI permits intentionally unchanged skipped jobs and an empty generic selec
 test('CI with no declared jobs still requires a complete, successful changes plan', (t) => {
   const f = fixture(t, { ordinary: {} });
   const selection = f.plan({});
-  assert.deepEqual(selection, { packages: [], jobs: [] });
+  assert.deepEqual(selection, { packages: [], jobs: [], ordinaryTests: ['ordinary'] });
   const run = f.ci(f.needs(selection, {}));
   assert.equal(run.status, 0, run.stderr);
-  assert.equal(f.calls().length, 1);
+  assert.deepEqual(f.calls(), []);
 });
 
 for (const changed of [false, true]) {
@@ -199,7 +204,7 @@ for (const changed of [false, true]) {
       const run = f.ci(dependencies);
       if (result === 'success' || (!changed && result === 'skipped')) {
         assert.equal(run.status, 0, run.stderr);
-        assert.equal(f.calls().length, 1);
+        assert.deepEqual(f.calls(), []);
       } else {
         failsBeforeTests(f, run, /native: CI job native-tests must/);
       }
@@ -227,6 +232,7 @@ for (const value of [
   { testJob: 1 },
   { testJob: 'bad job' },
   { testJob: 'changes' },
+  { testJob: 'ordinary-package-tests' },
 ]) {
   test(`CI rejects malformed metadata ${JSON.stringify(value)} but local tests ignore it`, (t) => {
     const f = fixture(t, { ordinary: { ci: value } });
@@ -240,14 +246,21 @@ for (const value of [
 
 test('an empty ci object leaves a package on the generic path', (t) => {
   const f = fixture(t, { ordinary: { ci: {} } });
-  const selection = f.plan({});
-  assert.equal(f.ci(f.needs(selection, {})).status, 0);
-  assert.equal(f.calls().length, 1);
+  assert.deepEqual(f.plan({}).ordinaryTests, ['ordinary']);
 });
 
 test('CI declarations require the supported full package test script', (t) => {
   const f = fixture(t, { native: { ci: { testJob: 'native-tests' }, scripts: {} } });
   failsBeforeTests(f, f.run(['--ci-filters']), /requires the supported package test script/);
+});
+
+test('the ordinary matrix refuses an unsupported test command rather than omitting it', (t) => {
+  const f = fixture(t, { ordinary: { scripts: { test: 'different runner' } } });
+  failsBeforeTests(
+    f,
+    f.run(['--ci-plan'], { TEST_PACKAGE_FILTERS: '{}' }),
+    /ordinary has an unsupported test script: different runner/,
+  );
 });
 
 for (const value of [
@@ -321,6 +334,18 @@ const corruptions = {
   },
   'duplicate job': (_needs, plan) => {
     plan.jobs.push('native-tests');
+  },
+  'missing ordinary matrix': (_needs, plan) => {
+    delete plan.ordinaryTests;
+  },
+  'omitted ordinary package': (_needs, plan) => {
+    plan.ordinaryTests.pop();
+  },
+  'duplicate ordinary package': (_needs, plan) => {
+    plan.ordinaryTests.push('ordinary');
+  },
+  'declared package in ordinary matrix': (_needs, plan) => {
+    plan.ordinaryTests.push('native');
   },
 };
 for (const [name, corrupt] of Object.entries(corruptions)) {
@@ -400,20 +425,17 @@ test('local unsupported scripts fail only when reached, including selector bypas
   );
 });
 
-for (const ci of [false, true]) {
-  test(`${ci ? 'CI' : 'local'} propagates subprocess failure, spawn error and signal exit`, (t) => {
-    const f = fixture(t);
-    const run = (env) => (ci ? f.ci(undefined, env) : f.run([], env));
-    assert.equal(run({ STUB_STATUS: '17' }).status, 17);
-    assert.equal(f.calls().length, 1);
-    assert.equal(run({ STUB_SIGNAL: '1' }).status, 1);
-    assert.equal(f.calls().length, 2);
-    const result = run({ PATH: path.join(f.root, 'missing-bin') });
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /ENOENT/);
-    assert.equal(f.calls().length, 2);
-  });
-}
+test('local execution propagates subprocess failure, spawn error and signal exit', (t) => {
+  const f = fixture(t);
+  assert.equal(f.run([], { STUB_STATUS: '17' }).status, 17);
+  assert.equal(f.calls().length, 1);
+  assert.equal(f.run([], { STUB_SIGNAL: '1' }).status, 1);
+  assert.equal(f.calls().length, 2);
+  const result = f.run([], { PATH: path.join(f.root, 'missing-bin') });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /ENOENT/);
+  assert.equal(f.calls().length, 2);
+});
 
 test('CI modes reject selectors rather than silently narrowing validation', (t) => {
   const f = fixture(t);
@@ -421,8 +443,9 @@ test('CI modes reject selectors rather than silently narrowing validation', (t) 
     failsBeforeTests(f, f.run([mode, 'ordinary']), /does not accept package selectors/);
 });
 
-test('workflow filter/plan/test commands execute the routing boundary using JSON env inputs', (t) => {
+test('workflow plans, runs and verifies an ordinary job per discovered package', (t) => {
   const f = fixture(t);
+  f.addPackage('added-without-ci-config', {});
   const changes = workflow.match(/^ {2}changes:\n[\s\S]*?(?=^ {2}junction-native:)/m)[0];
   const output = path.join(f.root, 'github-output');
   const runStep = (name, env = {}) => {
@@ -447,20 +470,52 @@ test('workflow filter/plan/test commands execute the routing boundary using JSON
   });
   assert.equal(result.status, 0, result.stderr);
   const plan = JSON.parse(readFileSync(output, 'utf8').trim().split('\n')[1].slice('plan='.length));
-  const tests = workflow.match(/- name: Run package tests\n([\s\S]*)$/)[1];
-  assert.match(tests, /TEST_PACKAGE_NEEDS: \$\{\{ toJSON\(needs\) \}\}/);
-  const command = tests.match(/ {8}run: (.+)/)[1];
-  assert.equal(command, 'node scripts/test-packages.mjs --ci');
-  result = spawnSync('/bin/bash', ['-e', '-c', command], {
+  assert.deepEqual(plan.ordinaryTests, ['added-without-ci-config', 'ordinary']);
+  const matrix = workflow.match(
+    /^ {2}ordinary-package-tests:\n[\s\S]*?(?=^ {2}package-tests:)/m,
+  )[0];
+  assert.match(matrix, /^ {4}needs: changes$/m);
+  assert.match(
+    matrix,
+    /^ {4}if: fromJSON\(needs\.changes\.outputs\.test-plan\)\.ordinaryTests\[0\]$/m,
+  );
+  assert.match(
+    matrix,
+    /package: \$\{\{ fromJSON\(needs\.changes\.outputs\.test-plan\)\.ordinaryTests \}\}/,
+  );
+  assert.match(matrix, /working-directory: packages\/\$\{\{ matrix\.package \}\}/);
+  const suite = matrix.match(/- name: Run package suite\n[\s\S]*? {8}run: (.+)/)[1];
+  const suiteResults = plan.ordinaryTests.map((directory) =>
+    spawnSync('/bin/bash', ['-e', '-c', suite], {
+      cwd: path.join(f.root, 'packages', directory),
+      env: f.env,
+      encoding: 'utf8',
+    }),
+  );
+  for (const suiteResult of suiteResults) assert.equal(suiteResult.status, 0, suiteResult.stderr);
+  assert.deepEqual(
+    f.calls(),
+    plan.ordinaryTests.map((directory) => ({
+      cwd: path.join(f.root, 'packages', directory),
+      args: ['test', '--maxWorkers=1', '--minWorkers=1'],
+    })),
+  );
+
+  const gate = workflow.match(/^ {2}package-tests:\n[\s\S]*$/m)[0];
+  assert.match(
+    gate,
+    /^ {4}needs: \[changes, junction-native, remembrancer-native, ordinary-package-tests\]$/m,
+  );
+  assert.match(gate, /^ {4}if: always\(\)$/m);
+  const verify = gate.match(/- name: Verify package test results\n([\s\S]*)$/)[1];
+  assert.match(verify, /TEST_PACKAGE_NEEDS: \$\{\{ toJSON\(needs\) \}\}/);
+  result = spawnSync('/bin/bash', ['-e', '-c', verify.match(/ {8}run: (.+)/)[1]], {
     cwd: f.root,
     env: { ...f.env, TEST_PACKAGE_NEEDS: JSON.stringify(f.needs(plan)) },
     encoding: 'utf8',
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(
-    f.calls().map(({ cwd }) => path.basename(cwd)),
-    ['ordinary'],
-  );
+  assert.equal(f.calls().length, plan.ordinaryTests.length);
   assert.match(changes, /filters: \$\{\{ steps.filters.outputs.filters \}\}/);
   assert.match(changes, /TEST_PACKAGE_FILTERS: \$\{\{ toJSON\(steps.paths.outputs\) \}\}/);
   assert.match(changes, /test-plan: \$\{\{ steps.plan.outputs.plan \}\}/);

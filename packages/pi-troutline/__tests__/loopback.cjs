@@ -25,7 +25,12 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
   const deadlineClock = process.env.TEST_RPC_DEADLINE_CLOCK
     ? require('node:test').mock.timers
     : null;
-  deadlineClock?.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  if (deadlineClock) {
+    const performance = require('node:perf_hooks').performance;
+    const origin = Date.now() - performance.now();
+    deadlineClock.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+    performance.now = () => Date.now() - origin;
+  }
   const heartbeatMs = Number(process.env.TEST_SSE_HEARTBEAT_MS);
   if (heartbeatMs) {
     const setInterval = globalThis.setInterval;

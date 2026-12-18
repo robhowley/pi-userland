@@ -95,8 +95,38 @@ jobs:
       - name: Run package typecheck
         run: pnpm typecheck
 
+  ordinary-package-tests:
+    name: Test ${{ matrix.package }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.test-plan).ordinaryTests[0]
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.changes.outputs.test-plan).ordinaryTests }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+          cache: 'pnpm'
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build publishable packages
+        run: pnpm -r --filter './packages/*' --filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --if-present build
+
+      - name: Run package suite
+        working-directory: packages/${{ matrix.package }}
+        run: pnpm test --maxWorkers=1 --minWorkers=1
+
   package-tests:
-    needs: [changes, junction-native, remembrancer-native]
+    needs: [changes, junction-native, remembrancer-native, ordinary-package-tests]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -140,7 +170,7 @@ jobs:
       - name: Test release recovery
         run: node --test scripts/recover-release.test.mjs scripts/junction-release.test.mjs scripts/test-packages.test.mjs
 
-      - name: Run package tests
+      - name: Verify package test results
         env:
           TEST_PACKAGE_NEEDS: ${{ toJSON(needs) }}
         run: node scripts/test-packages.mjs --ci

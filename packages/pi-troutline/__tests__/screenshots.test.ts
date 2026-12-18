@@ -384,14 +384,18 @@ test.each(['started', 'drop', 'missing'] as const)(
 );
 
 test('a late marker precedes its assistant response and is not the receipt for a repeated caption', async () => {
-  await h.startBoard(fixture.options);
+  await h.startBoard({ ...fixture.options, TEST_RPC_DEADLINE_CLOCK: '1' });
   const fence = await open();
   const caption = 'same caption';
   await fixture.configure({ imageOutcome: 'late-user-event' });
   const late = submit(fence, caption);
   await waitFor(async () => (await prompts()).length === 1, 'first screenshot dispatched');
   expect(await submit(fence, caption, jpeg)).toEqual({ ok: false, error: 'busy' });
+  await waitFor(async () => (await state('work'))?.busy, 'board observed the screenshot run');
+  await h.request('/__test/tick/4000');
   expect(await late).toEqual({ ok: false, error: 'unknown' });
+  expect((await history()).filter((m) => m.kind === 'chat')).toEqual([]);
+  await fs.writeFile(`${fixture.gate}.user-event`, '');
   const chat = await waitFor(async () => {
     const chat = (await history()).filter((m) => m.kind === 'chat');
     return chat.some((m) => m.text === 'fixture screenshot turn') && chat;

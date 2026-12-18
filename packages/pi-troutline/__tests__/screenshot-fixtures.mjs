@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { rpcLauncher } from './harness.mjs';
 
 // Two-by-two RGB pixels, generated offline with zlib (PNG) and cjpeg -progressive.
 export const png = {
@@ -17,14 +17,17 @@ export async function screenshotFixture(h) {
   const exe = path.join(h.root, 'worker');
   const gate = path.join(h.root, 'gate');
   const wire = path.join(h.root, 'wire');
-  const fixture = fileURLToPath(new URL('./rpc-fixture.mjs', import.meta.url));
-  await fs.writeFile(exe, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, {
-    mode: 0o755,
-  });
+  await fs.symlink(rpcLauncher, exe);
   await fs.writeFile(gate, 'ready');
   await fs.writeFile(wire, '');
-  const configure = (options = {}) =>
-    fs.writeFile(`${gate}.commands`, JSON.stringify({ modelInput: ['text', 'image'], ...options }));
+  const configure = async (options = {}) => {
+    const file = `${gate}.commands`;
+    await fs.writeFile(
+      `${file}.tmp`,
+      JSON.stringify({ modelInput: ['text', 'image'], ...options }),
+    );
+    await fs.rename(`${file}.tmp`, file);
+  };
   await configure();
   return {
     gate,
