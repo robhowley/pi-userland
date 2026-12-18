@@ -68,7 +68,6 @@ const boardCommandHints = [
   '/whois <nick>',
   '/invite <nick>',
   '/part <nick>',
-  '/theme [name]',
   '/view plain|default',
   '/paste · Paste from scrollback',
   '/topic <text>',
@@ -161,7 +160,7 @@ test('channel history shows cold loading, retries stalled bodies, and previews t
   await revisiting;
   expect(rows()).toEqual(['new tail']);
   expect(log.contains(notice)).toBe(false);
-  expect([...storage.keys()]).toEqual(['pi_troutline_channel', 'pi_troutline_theme']);
+  expect([...storage.keys()]).toEqual(['pi_troutline_channel']);
 });
 
 test.each(['headers', 'body', 'error', 'roster'])(
@@ -881,7 +880,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   const page = await fetch('/');
   expect(page.headers.get('x-dns-prefetch-control')).toBe('off');
   await page.body?.cancel();
-  const { node, event } = await loadBrowser(fetch, channel, null, {}, true);
+  const { node, event } = await loadBrowser(fetch, channel, {}, true);
   const log = node('log');
   const formattedBodies = log.children.flatMap((row) =>
     row.children.filter((child) => child.className === 'chat-body formatted'),
@@ -2188,9 +2187,11 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   press('Tab');
   expect(input.value).toBe('review: ');
   expect(posts).toEqual([]);
-  expect(node('recipient').textContent).toContain('To review');
-  expect(node('recipient').children).toHaveLength(0);
-  expect(node('roster').textContent).toContain('@_ops [default, idle]');
+  expect(node('recipient')).toMatchObject({
+    hidden: false,
+    textContent: expect.stringContaining('To review'),
+    children: [],
+  });
   type('/scan');
   await press('Enter');
   expect(input.value).toBe('');
@@ -2283,29 +2284,23 @@ test('browser appends literal extension statuses after built-ins and clears them
   await harness.startBoard();
   let work = { name: 'work', type: 'rpc', controlView: 'view', uiRevision: 1, generation: 'one' };
   let statuses = ['❌ #334 Checks failing', '🟡 ctx watch', 'cache 92%\n  <b>plain & exact</b>  '];
-  const { html, node, event, run } = await loadBrowser(
-    async (route) => {
-      if (route === '/api/channels') return Response.json([work]);
-      if (route.startsWith('/api/worker-ui?')) {
-        return Response.json({
-          ok: true,
-          dialog: null,
-          pending: 0,
-          statuses,
-          widgets: [],
-          notice: null,
-        });
-      }
-      return Response.json([]);
-    },
-    'work',
-    'irssi',
-  );
+  const { html, node, event, run } = await loadBrowser(async (route) => {
+    if (route === '/api/channels') return Response.json([work]);
+    if (route.startsWith('/api/worker-ui?')) {
+      return Response.json({
+        ok: true,
+        dialog: null,
+        pending: 0,
+        statuses,
+        widgets: [],
+        notice: null,
+      });
+    }
+    return Response.json([]);
+  }, 'work');
   expect(html.match(/id="extensionStatus"/g)).toHaveLength(1);
   const bar = html.slice(html.indexOf('<div class="status-bar">'), html.indexOf('id="workerUi"'));
   expect([...bar.matchAll(/id="([^"\n]+)"/g)].map((match) => match[1])).toEqual([
-    'statusLine',
-    'sessionReadout',
     'bitchxTelemetry',
     'bitchxWindow',
     'bitchxModel',
@@ -2326,22 +2321,13 @@ test('browser appends literal extension statuses after built-ins and clears them
   );
   expect(strip.children[2]?.firstElementChild?.children).toEqual([]);
   expect(strip.children[2]?.firstElementChild?.innerHTML).toBeUndefined();
-  expect(
-    node('statusLine')
-      .children.map((field) => field.textContent)
-      .slice(-2),
-  ).toEqual(['[1:#work]', '[idle]']);
+  expect(node('bitchxWindow').textContent).toBe('[W:1/#work]');
+  expect(node('bitchxState').textContent).toBe('[State: idle]');
   expect(node('workerUi').hidden).toBe(true);
   expect(log.scrollTop).toBe(500);
 
   log.scrollTop = 200;
   log.focus();
-  const first = strip.children[0];
-  run("applyTheme('bitchx')");
-  expect(node('bitchxState').textContent).toBe('[State: idle]');
-  expect(strip.children[0]).toBe(first);
-  run("applyTheme('irssi')");
-  expect(strip.hidden).toBe(false);
   statuses = ['cache 99%', '⏳ #334 Checks running'];
   event('channels', [{ ...work, uiRevision: 2 }]);
   await waitFor(
@@ -2609,7 +2595,7 @@ test('reply marker opens only the waiting guest, preserves the source draft and 
 });
 
 test.each([false, true])(
-  'mIRC keyboard reply jump preserves focus ownership across tab replacement (user moved: %s)',
+  'a focused BitchX reply marker opens the heading only if focus stayed put (user moved: %s)',
   async (moved) => {
     await setupBoard();
     await harness.startBoard();
@@ -2626,52 +2612,24 @@ test.each([false, true])(
     const pending = new Promise<Response>((resolve) => {
       complete = resolve;
     });
-    const { node, run, event, document } = await loadBrowser(
-      async (route) => {
-        if (route.startsWith('/api/worker-ui?')) return (await pending).clone();
-        return Response.json(route === '/api/channels' ? [build, patch] : []);
-      },
-      'build',
-      'mirc',
-    );
-    const tabs = node('tabs');
-    const focus = (control: ReturnType<typeof node>) => {
-      control.focus();
-      document.dispatchEvent(new Event('focusin'));
-    };
-    // Model the relevant DOM behavior: replacing innerHTML disconnects the old
-    // buttons, and focusing a replacement dispatches focusin.
-    Object.defineProperty(tabs, 'innerHTML', {
-      set: (markup: string) => {
-        if (tabs.contains(document.activeElement)) document.activeElement.blur();
-        tabs.replaceChildren(
-          ...Array.from(markup.matchAll(/<button ([^>]+)>/g), ([, attrs]) => {
-            const button = document.createElement('button');
-            button.value = /value="([^"]+)"/.exec(attrs!)![1]!;
-            const request = /data-request="([^"]+)"/.exec(attrs!)?.[1];
-            if (request) button.setAttribute('data-request', request);
-            const nativeFocus = button.focus;
-            button.focus = () => {
-              nativeFocus();
-              document.dispatchEvent(new Event('focusin'));
-            };
-            return button;
-          }),
-        );
-      },
-    });
-    const badge = () => tabs.children.find((button) => button.value === '!patch')!;
+    const { node, event, document } = await loadBrowser(async (route) => {
+      if (route.startsWith('/api/worker-ui?')) return (await pending).clone();
+      return Response.json(route === '/api/channels' ? [build, patch] : []);
+    }, 'build');
+    const marker = () =>
+      node('bitchxWindows').children.find((button) => button.value === '!patch')!;
     event('channels', [build, patch]);
-    const original = badge();
+    const original = marker();
     original.focus();
-    run("jumpToReply('patch', key)", { key: original.getAttribute('data-request') });
-    expect(badge()).not.toBe(original);
-    expect(document.activeElement).toBe(badge());
+    original.onclick?.();
+    event('channels', [build, patch]);
+    expect(marker()).toBe(original);
+    expect(document.activeElement).toBe(original);
     if (moved) {
-      focus(node('input'));
-      badge().focus();
-      // A later rerender may restore the badge, but must not renew the old jump guard.
-      event('channels', [build, patch, { name: 'extra', type: 'attached' }]);
+      node('input').focus();
+      document.dispatchEvent(new Event('focusin'));
+      original.focus();
+      document.dispatchEvent(new Event('focusin'));
     }
     complete(
       Response.json({
@@ -2681,7 +2639,7 @@ test.each([false, true])(
       }),
     );
     await waitFor(() => !node('workerUiHeading').hidden, 'opened reply');
-    expect(document.activeElement).toBe(moved ? badge() : node('workerUiHeading'));
+    expect(document.activeElement).toBe(moved ? original : node('workerUiHeading'));
   },
 );
 
@@ -2772,7 +2730,7 @@ test('/view changes only browser rendering for loaded, live and previous chat', 
       headers: { 'X-Troutline-Generation': room.generation },
     });
   };
-  const browser = await loadBrowser(fetch, 'work', 'mirc', {}, true);
+  const browser = await loadBrowser(fetch, 'work', {}, true);
   const { node, storage, run, event } = browser;
   const row = (id: string) => run('displayed.get(id).node', { id });
   const body = (id: string) => row(id).querySelector('.chat-body');
@@ -2822,7 +2780,7 @@ test('/view changes only browser rendering for loaded, live and previous chat', 
   event('message', { ...saved, id: 'live', generation: room.generation, requestId: undefined });
   expect(body('live').textContent).toBe(source);
   expect(body('live').className).toBe('chat-body');
-  const reopened = await loadBrowser(fetch, 'work', 'mirc', { pi_troutline_view: 'plain' }, true);
+  const reopened = await loadBrowser(fetch, 'work', { pi_troutline_view: 'plain' }, true);
   expect(reopened.run("displayed.get('saved').node.querySelector('.chat-body').textContent")).toBe(
     source + ' [request request]',
   );
@@ -3217,10 +3175,10 @@ test('fast Pi answer follows the verified quote in shared history and SSE, with 
   }
 });
 
-test('all skins bracket valid transcript timestamps in browser-local 24-hour time', async () => {
+test('BitchX brackets valid transcript timestamps in browser-local 24-hour time', async () => {
   await setupBoard();
   await harness.startBoard();
-  const { node, event, run } = await loadBrowser(async (route) =>
+  const { node, event } = await loadBrowser(async (route) =>
     Response.json(await harness.request(route)),
   );
   const log = node('log');
@@ -3236,23 +3194,18 @@ test('all skins bracket valid transcript timestamps in browser-local 24-hour tim
     [123, ''],
   ] as const;
   const message = { channel: 'lobby', author: 'rob', text: 'hello' };
-  for (const skin of run('themes') as string[]) {
-    run('applyTheme(skin)', { skin });
-    for (const [ts, stamp] of timestamps) {
-      for (const kind of ['chat', 'system']) {
-        event('message', { ...message, kind, ts });
-        expect(log.children.at(-1)?.innerHTML).toContain(`<span class="ts">${stamp}</span>`);
-      }
-      if (skin === 'bitchx') {
-        event('message', {
-          ...message,
-          kind: 'system',
-          ts,
-          presentation: { type: 'worker-join', directory: 'workspace', cwd: '/workspace' },
-        });
-        expect(log.children.at(-1)?.children[0]?.textContent).toBe(stamp);
-      }
+  for (const [ts, stamp] of timestamps) {
+    for (const kind of ['chat', 'system']) {
+      event('message', { ...message, kind, ts });
+      expect(log.children.at(-1)?.innerHTML).toContain(`<span class="ts">${stamp}</span>`);
     }
+    event('message', {
+      ...message,
+      kind: 'system',
+      ts,
+      presentation: { type: 'worker-join', directory: 'workspace', cwd: '/workspace' },
+    });
+    expect(log.children.at(-1)?.children[0]?.textContent).toBe(stamp);
   }
 });
 
@@ -3262,11 +3215,9 @@ test('BitchX keeps chat colors, escaped nicks, and literal multiline text', asyn
   const { html, node, event } = await loadBrowser(async (route) =>
     Response.json(await harness.request(route)),
   );
-  expect(html).toContain('[data-theme="bitchx"] .msg .nick { color: inherit; }');
-  expect(html).toContain('[data-theme="bitchx"] .chat-bracket { color: var(--ansi-blue); }');
-  expect(html).toContain(
-    '[data-theme="bitchx"] .chat-bracket.sent { color: var(--ansi-magenta); }',
-  );
+  expect(html).toMatch(/^[ \t]*\.msg \.nick\s*\{(?:[^{};]*;)*?\s*color\s*:\s*inherit\s*;[^{}]*\}/m);
+  expect(html).toContain('.chat-bracket { color: var(--ansi-blue); }');
+  expect(html).toContain('.chat-bracket.sent { color: var(--ansi-magenta); }');
   event('message', {
     channel: 'lobby',
     kind: 'chat',
@@ -3331,7 +3282,6 @@ test('RPC replies and saved worker joins use the exact nick, including real pi- 
     const { node, event } = await loadBrowser(
       async (route) => Response.json(await harness.request(route)),
       channel,
-      'bitchx',
     );
     const log = node('log');
     const rendered = await waitFor(
@@ -3363,7 +3313,7 @@ test('RPC replies and saved worker joins use the exact nick, including real pi- 
   }
 });
 
-test('all skins keep literal history and distinguish human rob from the assistant in #rob', async () => {
+test('BitchX keeps literal history and distinguishes human rob from the assistant in #rob', async () => {
   await setupBoard();
   const worker = await startControlWorker();
   const logFile = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'rob.jsonl');
@@ -3412,45 +3362,25 @@ test('all skins keep literal history and distinguish human rob from the assistan
     ['human', 'pi-rob', 'pi-rob', 'chat-bracket'],
     ['human', '@pi-guest', '@pi-guest', 'chat-bracket'],
   ] as const;
-  for (const skin of [
-    'bitchx',
-    'irssi',
-    'mirc',
-    'textual',
-    'thelounge',
-    'quassel',
-    'erc',
-    'colloquy',
-    'glowingbear',
-  ]) {
-    const { node, event } = await loadBrowser(
-      async (route) => Response.json(await harness.request(route)),
-      'rob',
-      skin,
+  const { node, event } = await loadBrowser(
+    async (route) => Response.json(await harness.request(route)),
+    'rob',
+  );
+  const log = node('log');
+  for (const [role, author, text, bracket] of expected) {
+    const nick = `<span class="${bracket}">&lt;</span>${author}<span class="${bracket}">&gt;</span>`;
+    expect(log.children, `${role} ${author}`).toContainEqual(
+      expect.objectContaining({
+        className: `msg chat-${role}`,
+        innerHTML: expect.stringContaining(
+          `<span class="nick ${role}">${nick}</span> <span class="chat-body">${text}</span>`,
+        ),
+      }),
     );
-    const log = node('log');
-    for (const [role, author, text, bracket] of expected) {
-      const nick = ['irssi', 'glowingbear'].includes(skin)
-        ? author
-        : ['textual', 'colloquy'].includes(skin)
-          ? `${author}:`
-          : `<span class="${bracket}">&lt;</span>${author}<span class="${bracket}">&gt;</span>`;
-      expect(log.children, `${skin}: ${role} ${author}`).toContainEqual(
-        expect.objectContaining({
-          className: `msg chat-${role}`,
-          innerHTML: expect.stringContaining(
-            `<span class="nick ${role}">${nick}</span> <span class="chat-body">${text}</span>`,
-          ),
-        }),
-      );
-    }
-    if (skin === 'mirc') {
-      expect(node('nicklist').innerHTML).toContain('>@rob<');
-      expect(node('nicklist').innerHTML).toContain('>+rob<');
-      event('status', { channel: 'rob', status: 'tool pi-tool@local', busy: true });
-      expect(node('statusLine').textContent).toBe('* rob tool pi-tool@local');
-    }
   }
+  event('channels', await harness.request('/api/channels'));
+  event('status', { channel: 'rob', status: 'tool pi-tool@local', busy: true });
+  expect(node('bitchxState').textContent).toBe('[State: tool pi-tool@local]');
   expect((await fs.readFile(logFile, 'utf8')).startsWith(saved)).toBe(true);
 });
 
@@ -3590,7 +3520,8 @@ test('terminal attach, topic and detach notices stay in the terminal channel', a
   );
   const rows = () =>
     browser.node('log').children.flatMap(({ innerHTML }) => (innerHTML ? [innerHTML] : []));
-  expect(rows()).toEqual([
+  const notices = rows();
+  expect(notices).toEqual([
     expect.stringContaining(
       '***</span> Terminal attached to <span class="bitchx-notice-highlight">#desk</span>',
     ),
@@ -3601,13 +3532,9 @@ test('terminal attach, topic and detach notices stay in the terminal channel', a
       '***</span> Terminal detached from <span class="bitchx-notice-highlight">#desk</span>',
     ),
   ]);
-  browser.run("applyTheme('irssi')");
   await browser.run("switchChannel('lobby')");
   await browser.run("switchChannel('desk')");
-  expect(rows()[1]).toContain(
-    '--> rob&lt;&amp;&gt; has changed the topic on channel #desk to: Release &lt;checks&gt;',
-  );
-  expect(rows().join('')).not.toContain('bitchx-');
+  expect(rows()).toEqual(notices);
 });
 
 test('lobby shows one standing hint and rejects ordinary drafts without logging them', async () => {
@@ -3651,8 +3578,6 @@ test('lobby shows one standing hint and rejects ordinary drafts without logging 
   expect(
     node('log').children.filter((row) => row.innerHTML?.includes('class="command-reference"')),
   ).toHaveLength(2);
-  expect(node('lobbyHint').hidden).toBe(false);
-  run("applyTheme('irssi')");
   expect(node('lobbyHint').hidden).toBe(false);
 });
 
@@ -3726,7 +3651,6 @@ test('typed /help posts a stored reference to the selected channel on the first 
     ['/scan', expect.stringContaining('browser only')],
     ['/whois <nick>', expect.stringContaining('browser only')],
     ['/topic <text>', expect.stringContaining('channel topic')],
-    ['/theme [name]', expect.stringContaining('/theme list')],
     ['/view plain|default', expect.stringContaining('browser only')],
     ['/paste', expect.stringContaining('Paste from scrollback')],
     ['/kill [channel]', expect.stringMatching(/not #lobby.*detach.*Keep logs and saved sessions/)],
@@ -3888,15 +3812,10 @@ test.each([
     JSON.stringify({ channels: { lobby: { name: 'lobby', type: 'lobby', topic } } }),
   );
   await harness.startBoard();
-  const { node, run } = await loadBrowser(async (route) =>
-    Response.json(await harness.request(route)),
-  );
+  const { node } = await loadBrowser(async (route) => Response.json(await harness.request(route)));
   expect(node('bitchxTopChannel').textContent).toBe('#lobby');
   expect(node('bitchxTopTopic').textContent).toBe(shown ? ' ' + topic : '');
   expect(node('bitchxTopTopic')).not.toHaveProperty('innerHTML');
-  run("applyTheme('mirc')");
-  expect(node('topicBar').hidden).toBe(!shown);
-  expect(node('topicText').textContent).toBe(shown ? topic : '');
 });
 
 test.each([
@@ -3913,15 +3832,12 @@ test.each([
     JSON.stringify({ channels: { work: { name: 'work', type, cwd: harness.cwd, topic } } }),
   );
   await harness.startBoard();
-  const { node, run } = await loadBrowser(
+  const { node } = await loadBrowser(
     async (route) => Response.json(await harness.request(route)),
     'work',
   );
   expect(node('bitchxTopChannel').textContent).toBe('#work');
   expect(node('bitchxTopTopic').textContent).toBe('');
-  run("applyTheme('mirc')");
-  expect(node('topicBar').hidden).toBe(false);
-  expect(node('topicText').textContent).toBe(topic);
 });
 
 test('typed /session shows a local status without opening a form, starting Pi, or writing to history', async () => {
@@ -4348,13 +4264,10 @@ test('WHOIS renders a private BitchX notice for an exact shared nick', async () 
     await worker.releaseReply('ack');
     await hold;
   }
-  run("applyTheme('irssi')");
   log.scrollTop = 100;
   await submit('/whois work');
   expect(log.scrollTop).toBe(log.scrollHeight);
-  expect(notices().at(-1)?.innerHTML).toMatch(
-    /^<span class="ts"><\/span>--> WHOIS work \(primary in #work\)\n/,
-  );
+  expect(notices().at(-1)?.innerHTML).toContain('***</span> WHOIS work (primary in #work)\n');
   expect(notices().at(-1)?.innerHTML.split('\n').slice(6)).toEqual(['| Status  : primary strip']);
   const { uiRevision } = (await sharedRoom('work')).members[1]!;
   await emitMemberEvents(
@@ -4741,11 +4654,16 @@ async function watchReadout(initialChannel: string) {
     initialChannel,
   );
   const close = await connectBrowserFeed(browser, ['status', 'channels']);
-  const node = browser.node('sessionReadout');
+  const fields = ['bitchxModel', 'bitchxProvider', 'bitchxContext'].map(browser.node);
+  const readout = () =>
+    fields
+      .filter((field) => !field.hidden)
+      .map((field) => field.textContent)
+      .join(' ');
   return {
     ...browser,
-    readout: node,
-    wait: (text: string) => waitFor(() => !node.hidden && node.textContent === text, text),
+    readout,
+    wait: (text: string) => waitFor(() => readout() === text, text),
     close,
   };
 }
@@ -4775,8 +4693,6 @@ test('the selected ready worker pushes effective settings and clears the readout
       hidden: false,
       textContent: '[Ctx:25.4%/500k]',
     });
-    browser.run("applyTheme('erc')");
-    expect(browser.readout).toMatchObject({ hidden: false, textContent: label });
     expect(browser.node('bitchxState').textContent).toBe('[State: idle]');
     const original = (await state('work'))!;
     expect(original.readout).toEqual({
@@ -4791,8 +4707,6 @@ test('the selected ready worker pushes effective settings and clears the readout
     await worker.configureCommands({ contextUsage: { ...contextUsage, percent: 28 } });
     await send('work', 'update context without changing settings');
     await browser.wait(`${modelLabel} [Ctx:28.0%/500k]`);
-    browser.run("applyTheme('bitchx')");
-    expect(browser.node('bitchxContext').textContent).toBe('[Ctx:28.0%/500k]');
     await worker.configureCommands({ contextUsage: { ...contextUsage, percent: null } });
     expect(await control('work', 'compact')).toEqual({ ok: true });
     await browser.wait(`${modelLabel} [Ctx:?/500k]`);
@@ -4828,15 +4742,12 @@ test('the selected ready worker pushes effective settings and clears the readout
     );
     expect(browser.node('bitchxState').textContent).not.toBe('[State: idle]');
     await browser.run("switchChannel('lobby')");
-    expect(browser.readout.hidden).toBe(true);
+    expect(browser.readout()).toBe('[M:—]');
     expect(browser.node('bitchxWindows').children[1]?.textContent).toBe('[2*:#work]');
-    expect(browser.node('bitchxModel').textContent).toBe('[M:—]');
     await browser.run("switchChannel('work')");
     await browser.wait('[M:same-thinking(+medium)] [P:extension] [Ctx:0.0%/128k]');
     await send('work', '/stop');
-    await waitFor(() => browser.readout.hidden, 'offline worker readout to clear');
-    expect(browser.readout.textContent).toBe('');
-    expect(browser.node('bitchxModel').textContent).toBe('[M:—]');
+    await browser.wait('[M:—]');
     expect(browser.node('bitchxState').textContent).toBe('[State: offline]');
     expect(await state('work')).toMatchObject({ status: 'offline', readout: null });
 
@@ -4845,7 +4756,7 @@ test('the selected ready worker pushes effective settings and clears the readout
     const replacement = (await state('work'))!;
     expect(replacement.controlView).not.toBe(original.controlView);
     expect(replacement.readout).toBeNull();
-    expect(browser.readout.hidden).toBe(true);
+    expect(browser.readout()).toBe('[M:—]');
   } finally {
     await browser.close();
     await send('work', '/kill');
@@ -5019,8 +4930,6 @@ test('the attached terminal pushes live settings without accepting updates from 
     const label = `${modelLabel} [Ctx:25.4%/500k]`;
     await browser.wait(label);
     expect(browser.node('bitchxModel').textContent).toBe('[M:reasoning/model(+medium)]');
-    browser.run("applyTheme('erc')");
-    expect(browser.readout).toMatchObject({ hidden: false, textContent: label });
     expect(first.readout).toEqual({
       provider: 'terminal',
       modelId: 'reasoning/model',
@@ -5077,7 +4986,7 @@ test('the attached terminal pushes live settings without accepting updates from 
     });
     await browser.wait('[M:small(+low)] [P:terminal]');
     await terminal.command('detach');
-    await waitFor(() => browser.readout.hidden, 'detached terminal readout to clear');
+    await browser.wait('[M:—]');
     terminal.getModel.mockReturnValue({ provider: 'new', id: 'model' });
     await terminal.command('desk');
     await browser.wait('[M:model(+low)] [P:new]');
@@ -5091,7 +5000,7 @@ test('the attached terminal pushes live settings without accepting updates from 
     // A fresh runtime snapshot that cannot be represented must not leave the old label.
     terminal.getModel.mockReturnValue({ provider: 'new', id: 'x'.repeat(193) });
     await terminal.emit('model_select');
-    await waitFor(() => browser.readout.hidden, 'invalid model readout to clear');
+    await browser.wait('[M:—]');
     expect((await state('desk'))?.readout).toBeNull();
   } finally {
     await browser.close();
@@ -5118,24 +5027,24 @@ test('browser renders readout text literally and only while its event stream is 
   // Inject strings the server would reject to prove the DOM path itself never parses HTML.
   await browser.run("switchChannel('work')");
   browser.event('channels', [work]);
-  expect(browser.node('sessionReadout')).toMatchObject({
+  expect(browser.node('bitchxModel')).toMatchObject({
     hidden: false,
-    textContent: '[M:<img onerror=alert(1)>(+off)] [P:literal&] [Ctx:25.4%/500k]',
+    textContent: '[M:<img onerror=alert(1)>(+off)]',
   });
-  expect(browser.node('sessionReadout')).not.toHaveProperty('innerHTML');
-  expect(browser.node('bitchxModel').textContent).toBe('[M:<img onerror=alert(1)>(+off)]');
   expect(browser.node('bitchxModel')).not.toHaveProperty('innerHTML');
   expect(browser.node('bitchxProvider').textContent).toBe('[P:literal&]');
   expect(browser.node('bitchxContext').textContent).toBe('[Ctx:25.4%/500k]');
   browser.event('error');
-  expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
   expect(browser.node('bitchxModel')).toMatchObject({ hidden: false, textContent: '[M:—]' });
   for (const id of ['bitchxProvider', 'bitchxContext']) {
     expect(browser.node(id)).toMatchObject({ hidden: true, textContent: '', title: '' });
   }
   expect(browser.node('bitchxState').textContent).toBe('[State: disconnected]');
   browser.event('channels', [{ ...work, controlView: 'replacement', readout: null }]);
-  expect(browser.node('sessionReadout')).toMatchObject({ hidden: true, textContent: '' });
+  expect(browser.node('bitchxModel')).toMatchObject({ hidden: false, textContent: '[M:—]' });
+  for (const id of ['bitchxProvider', 'bitchxContext']) {
+    expect(browser.node(id)).toMatchObject({ hidden: true, textContent: '', title: '' });
+  }
 });
 
 test('the browser composer leaves line breaks to the textarea and sends on trusted Enter', async () => {
@@ -5362,9 +5271,8 @@ test('browser number shortcuts follow the channel buttons and preserve history a
   expect(press({ code: 'Digit1', key: '⁄' })).toBe(false);
   expect(run('document.activeElement')).toBe(input);
 
-  run("applyTheme('irssi')");
   event('channels', [lobby, ...rooms.slice(0, 7), work, rooms[7]]);
-  expect(node('tabs').innerHTML).toContain('[9:#work]');
+  expect(node('bitchxWindows').children[8]?.textContent).toBe('[9:#work]');
   log.focus();
   expect(press({ code: 'Digit9', key: '·' })).toBe(false);
   expect(selected()).toBe('work');
@@ -5784,7 +5692,7 @@ test.each([
       }
       return Response.json([]);
     };
-    const { node, run } = await loadBrowser(fetch, null, null, {}, false, width);
+    const { node, run } = await loadBrowser(fetch, null, {}, false, width);
     const input = node('input');
     input.focus();
     const focus = vi.spyOn(input, 'focus');
@@ -6864,145 +6772,50 @@ test('browser sends the drafted slap destination fences and displays only accept
   expect(jokeCount()).toBe(0);
 });
 
-test('browser theme suggestions stage a skin and only apply it on submit, including without a worker', async () => {
-  await setupBoard();
-  await fs.mkdir(harness.env.PI_TROUTLINE_DIR);
-  await fs.writeFile(
-    path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'),
-    JSON.stringify({ channels: { work: { name: 'work', type: 'rpc', cwd: harness.cwd } } }),
-  );
-  await harness.startBoard();
-
-  const sends: { channel: string; text: string }[] = [];
-  const { node, run, storage } = await loadBrowser(async (route, init) => {
-    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-    if (route === '/api/send') sends.push({ channel: body.channel, text: body.text });
-    return Response.json(await harness.request(route, body));
-  });
-  const input = node('input');
-  const list = node('slashList');
-  const suggestions = () => list.children.map((option) => option.textContent);
-  const type = (value: string, caret = value.length) => {
-    input.focus();
-    input.value = value;
-    input.setSelectionRange(caret, caret);
-    run('updateDraft()');
-  };
-  const press = (key: string, args = {}) => {
-    const event = { key, preventDefault: vi.fn(), ...args };
-    run('slashKey(event)', { event });
-    return event.preventDefault.mock.calls.length > 0;
-  };
-  const enter = () => run('composerKey(event)', { event: draftKey('Enter') });
-
-  type('/the');
-  expect(suggestions()).toEqual(['/theme [name]']);
-  expect(press('Tab')).toBe(true);
-  expect(input.value).toBe('/theme ');
-  expect(suggestions()).toEqual([
-    'bitchx',
-    'mirc',
-    'irssi',
-    'textual',
-    'thelounge',
-    'quassel',
-    'erc',
-    'colloquy',
-    'glowingbear',
-  ]);
-  expect(list.attributes.get('aria-label')).toBe('Themes');
-  expect(press('ArrowDown')).toBe(true);
-  expect(input.attributes.get('aria-activedescendant')).toBe(list.children[1]?.id);
-  expect(press('Tab')).toBe(true);
-  expect(input.value).toBe('/theme mirc');
-  expect(list.hidden).toBe(true);
-  expect(sends).toEqual([]);
-  await enter();
-  expect(sends).toEqual([{ channel: 'lobby', text: '/theme mirc' }]);
-  expect(node('body').attributes.get('data-theme')).toBe('mirc');
-
-  await run("switchChannel('work')");
-  expect(await state('work')).toMatchObject({ status: 'offline' });
-  type('/THEME TE');
-  expect(suggestions()).toEqual(['textual', 'thelounge']);
-  input.dispatchEvent(new Event('compositionstart'));
-  expect(list.hidden).toBe(true);
-  await enter();
-  expect(input.value).toBe('/THEME TE');
-  input.dispatchEvent(new Event('compositionend'));
-  expect(suggestions()).toEqual(['textual', 'thelounge']);
-  await enter();
-  expect(input.value).toBe('/theme textual');
-  const heldEnter = draftKey('Enter', { repeat: true });
-  run('composerKey(event)', { event: heldEnter });
-  expect(heldEnter.defaultPrevented).toBe(true);
-  expect(sends).toHaveLength(1);
-  await enter();
-  expect(storage.get('pi_troutline_theme')).toBe('textual');
-
-  type('/theme  GlO');
-  expect(suggestions()).toEqual(['glowingbear']);
-  list.children[0]!.onclick!();
-  expect(input.value).toBe('/theme glowingbear');
-  expect(sends).toHaveLength(2);
-  await enter();
-  expect(storage.get('pi_troutline_theme')).toBe('glowingbear');
-
-  type('/theme qu');
-  expect(press('Escape')).toBe(true);
-  expect(press('Enter')).toBe(false);
-  for (const text of ['/theme mi extra', '/theme --mi', '/topic mi', 'hello /theme mi']) {
-    type(text);
-    expect(list.hidden).toBe(true);
-    expect(press('Enter')).toBe(false);
-    expect(input.value).toBe(text);
-  }
-  for (const text of ['/THEME\tMiRc', '/theme list', '/theme']) {
-    type(text, 6);
-    await enter();
-    expect(sends.at(-1)).toEqual({ channel: 'work', text });
-    expect(input.value).toBe('');
-  }
-  expect(sends).toHaveLength(6);
-  expect(storage.get('pi_troutline_theme')).toBe('mirc');
-  expect(await state('work')).toMatchObject({ status: 'offline' });
-});
-
-test('browser ignores old preferences, uses BitchX by default and still supports other skins', async () => {
+test('obsolete preferences are ignored and /theme is not a board command', async () => {
   await setupBoard();
   await harness.startBoard();
-  const fetchBoard = async (route: string, init?: RequestInit) =>
-    Response.json(await harness.request(route, init?.body && JSON.parse(String(init.body))));
   await harness.request('/api/attach', { channel: 'desk', cwd: harness.cwd });
-  const legacy = { pi_irc_channel: 'desk', pi_irc_theme: 'mirc' };
-  for (const [stored, expected] of [
-    [null, 'bitchx'],
-    ['default', 'bitchx'],
-    ['irssi', 'irssi'],
-  ] as const) {
-    const browser = await loadBrowser(fetchBoard, null, stored, legacy);
-    const { node, storage } = browser;
-    expect(storage.get('pi_troutline_theme')).toBe(expected);
-    expect(storage.get('pi_troutline_channel')).toBe('lobby');
-    expect(node('input').attributes.get('aria-label')).toBe('Message #lobby');
-    expect(node('body').attributes.get('data-theme')).toBe(expected);
-    expect(node('input').placeholder).toBe(
-      expected === 'bitchx' ? '' : 'Message channel, or type / for commands…',
-    );
-    await submitBrowserCommand(browser, '/theme mirc');
-    expect(storage.get('pi_troutline_theme')).toBe('mirc');
-    await submitBrowserCommand(browser, '/theme bitchx');
-    expect(storage.get('pi_troutline_theme')).toBe('bitchx');
-    expect(storage.get('pi_irc_channel')).toBe(legacy.pi_irc_channel);
-    expect(storage.get('pi_irc_theme')).toBe(legacy.pi_irc_theme);
-  }
-  expect(await send('lobby', '/theme default')).not.toHaveProperty('setTheme');
-  await send('lobby', '/theme list');
-  expect(await messages('lobby')).toContainEqual(
-    expect.objectContaining({
-      text: 'Available themes: bitchx, mirc, irssi, textual, thelounge, quassel, erc, colloquy, glowingbear (Usage: /theme bitchx)',
-    }),
+  const oldPreferences = {
+    pi_irc_channel: 'desk',
+    pi_irc_theme: 'mirc',
+    pi_troutline_theme: 'irssi',
+  };
+  const browser = await loadBrowser(
+    async (route, init) =>
+      Response.json(await harness.request(route, init?.body && JSON.parse(String(init.body)))),
+    null,
+    oldPreferences,
   );
+  const { node, run, storage } = browser;
+  const input = node('input');
+  expect(input.attributes.get('aria-label')).toBe('Message #lobby');
+  expect(node('bitchxTopChannel').textContent).toBe('#lobby');
+  expect(node('body').attributes.has('data-theme')).toBe(false);
+  expect(Object.fromEntries(storage)).toEqual({ ...oldPreferences, pi_troutline_channel: 'lobby' });
+
+  input.focus();
+  input.value = '/the';
+  input.setSelectionRange(input.value.length, input.value.length);
+  run('updateDraft()');
+  expect(node('slashList').hidden).toBe(true);
+
+  const before = await messages('lobby');
+  if (!Array.isArray(before)) throw new Error('Expected lobby history to be an array');
+  await submitBrowserCommand(browser, '/theme mirc');
+  expect(node('controlResult').textContent).toBe('Command unavailable. Type / for suggestions.');
+  expect(await messages('lobby')).toEqual(before);
+  expect(node('body').attributes.has('data-theme')).toBe(false);
+  expect(Object.fromEntries(storage)).toEqual({ ...oldPreferences, pi_troutline_channel: 'lobby' });
+
+  await submitBrowserCommand(browser, '/help');
+  expect(await messages('lobby')).toEqual([
+    ...before,
+    expect.objectContaining({
+      presentation: 'command-reference',
+      text: expect.not.stringMatching(/\/theme\b/i),
+    }),
+  ]);
 });
 
 test('BitchX prepends startup once, preserves a scrolled-up reader, and switches to offline history', async () => {
@@ -7101,41 +6914,6 @@ test('BitchX prepends startup once, preserves a scrolled-up reader, and switches
   expect(await messages('lobby')).toHaveLength(3);
 });
 
-test('BitchX prepends startup when selected after history and live rows', async () => {
-  await setupBoard();
-  await harness.startBoard();
-  const work = { name: 'work', type: 'rpc', generation: 'current' };
-  const row = { channel: 'work', kind: 'chat', author: 'rob' };
-  const { node, event, run } = await loadBrowser(
-    async (route) =>
-      route === '/api/channels'
-        ? Response.json([work])
-        : Response.json(
-            [
-              { ...row, text: 'previous' },
-              { ...row, generation: work.generation, text: 'stored' },
-            ],
-            { headers: { 'X-Troutline-Generation': work.generation } },
-          ),
-    'work',
-    'mirc',
-  );
-  event('message', { ...row, generation: work.generation, text: 'live' });
-  const log = node('log');
-  const before = log.children;
-  expect(before.map((child) => child.className)).toEqual(['', 'msg chat-human', 'msg chat-human']);
-  expect(before[0]?.children[0]?.textContent).toBe('Previous conversation');
-  expect(before[1]?.innerHTML).toContain('stored');
-  expect(before[2]?.innerHTML).toContain('live');
-
-  run("applyTheme('bitchx')");
-  const splash = log.children[0];
-  expect(splash?.className).toBe('startup-splash');
-  expect(log.children.slice(1)).toEqual(before);
-  run("applyTheme('mirc'); applyTheme('bitchx')");
-  expect(log.children).toEqual([splash, ...before]);
-});
-
 test('only skips an identical status already applied to the current channel snapshot', async () => {
   await setupBoard();
   await harness.startBoard();
@@ -7160,7 +6938,7 @@ test('only skips an identical status already applied to the current channel snap
   );
   event('channels', snapshot);
   const renders = vi.fn();
-  run('const render = renderTabs; renderTabs = () => { countRender(); render(); };', {
+  run('const render = renderBoard; renderBoard = () => { countRender(); render(); };', {
     countRender: renders,
   });
   const input = node('input');
@@ -7227,31 +7005,6 @@ test('only skips an identical status already applied to the current channel snap
   expect(run("channels.find(c => c.name === 'work').busy")).toBe(true);
 });
 
-test('identical irssi statuses refresh elapsed time before the 500 ms timer fires', async () => {
-  await setupBoard();
-  await harness.startBoard();
-  const work = { name: 'work', type: 'rpc' };
-  const { node, event, run } = await loadBrowser(
-    async (route) => Response.json(route === '/api/channels' ? [work] : []),
-    'work',
-    'irssi',
-  );
-  event('channels', [work]);
-  const clock = { now: 1_000 };
-  run('Date.now = () => clock.now', { clock });
-  const status = {
-    channel: 'work',
-    status: 'writing response...',
-    busy: true,
-    turnStart: clock.now,
-  };
-  event('status', status);
-  expect(node('statusLine').textContent).toContain('[writing response... 0.0s]');
-  clock.now += 100;
-  event('status', status);
-  expect(node('statusLine').textContent).toContain('[writing response... 0.1s]');
-});
-
 test('BitchX terminal chrome is served only on loopback, even with a LAN interface', async () => {
   await setupBoard();
   await harness.startBoard({ TEST_LAN_IP: lan });
@@ -7270,7 +7023,8 @@ test('BitchX terminal chrome is served only on loopback, even with a LAN interfa
   const pageBytes = Buffer.from(await page.arrayBuffer());
   expect(Buffer.from(await warmPage.arrayBuffer())).toEqual(pageBytes);
   const html = pageBytes.toString('utf8');
-  expect(html).toContain('<body data-theme="bitchx">');
+  expect(html).not.toMatch(/\bdata-theme\b/);
+  expect(html).not.toMatch(/\bid="(?:roster|nicklist|tabs|statusLine|sessionReadout)"/);
   expect(html).toContain('<link rel="icon" type="image/png" href="/favicon.png">');
   const icon = await harness.fetchBoard(`${harness.url}/favicon.png`, {
     signal: AbortSignal.timeout(1000),
@@ -7280,7 +7034,7 @@ test('BitchX terminal chrome is served only on loopback, even with a LAN interfa
   expect(Buffer.from(await icon.arrayBuffer())).toEqual(
     await fs.readFile(new URL('../server/favicon.png', import.meta.url)),
   );
-  expect(html).not.toMatch(/<header class="startup"|Commands: \/new|data-theme="default"/);
+  expect(html).not.toMatch(/<header class="startup"|Commands: \/new/);
   const top = html.match(/<h1 class="bitchx-top" id="bitchxTop">(.*?)<\/h1>/)?.[1];
   expect(top?.replace(/<[^>]+>/g, '')).toBe('#lobby (+imn)');
   expect(top).not.toContain('bitchxTopHelp');
@@ -7299,17 +7053,14 @@ test('BitchX terminal chrome is served only on loopback, even with a LAN interfa
   expect(html).toContain('aria-label="Channel windows"');
   expect(html).not.toMatch(/bitchxWorkers|bitchxActivity|\[Act[:\]]/);
   expect(html).not.toMatch(/<button\b[^>]*\/help[^>]*>|\/help<\/button>/);
-  expect(html).not.toMatch(
-    />\s*(?:\/(?:stop|topic|theme|kill)|Topic|Abort|Theme)\s*<\/(?:button|span)>/,
-  );
-  expect(html).toContain('<div class="session-readout" id="sessionReadout" hidden></div>');
+  expect(html).not.toMatch(/>\s*(?:\/(?:stop|topic|kill)|Topic|Abort)\s*<\/(?:button|span)>/);
+  expect(html).toContain('<div class="bitchx-telemetry" id="bitchxTelemetry">');
   expect(html).not.toContain('sendButton');
   expect(html).not.toMatch(
     /session-panel|id="(?:sessionPanel|sessionMember|queueText)"|data-control=/,
   );
-  expect(html).not.toMatch(/themeSelect|typeBadge|sessionToggle|controls-right|theme-select/);
+  expect(html).not.toMatch(/typeBadge|sessionToggle|controls-right/);
   expect(html).not.toMatch(
     /newChannel(?:Panel|Toggle|Submit)|troutlineNew|promptNew|>\s*(?:New channel|Create channel|New|\+ \/new)\s*</i,
   );
-  expect(await send('lobby', '/theme bitchx')).toEqual({ ok: true, setTheme: 'bitchx' });
 });

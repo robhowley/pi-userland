@@ -1785,9 +1785,10 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
       maxName,
       'Look:1',
       'Look:2',
+      'theMe',
       'Draft',
       'skill:tool',
-      ...moreNames.slice(0, 122),
+      ...moreNames.slice(0, 121),
     ];
     expect(await waitForNames('work')).toEqual(expected);
     for (const name of builtinNames) {
@@ -1813,7 +1814,7 @@ test('worker slash discovery correlates both reply fields, projects a bounded li
       frames += decoder.decode(part.value, { stream: true });
     }
     const hiddenMetadata =
-      /wrongReply|private (?:description|content)|\/private\/skill|"sourceInfo"|cmd-122/;
+      /wrongReply|private (?:description|content)|\/private\/skill|"sourceInfo"|cmd-121/;
     expect(frames).not.toMatch(hiddenMetadata);
     expect(JSON.stringify(await harness.request('/api/channels'))).not.toMatch(hiddenMetadata);
     expect(await control('work', 'status')).toMatchObject({ ok: true });
@@ -2057,7 +2058,6 @@ test.each([
       expect(await worker.probeStarts()).toHaveLength(probes.length);
       const { controlView } = (await state('work'))!;
       await expectUnverifiedWorker(worker, controlView);
-      expect(await send('work', '/THEME mirc')).toEqual({ ok: true, setTheme: 'mirc' });
       await send('work', 'plain prompt');
       await waitFor(
         async () =>
@@ -2227,7 +2227,7 @@ test('slash send invokes only the exact worker name, preserves args and never qu
   });
   await worker.start('work');
   try {
-    expect(await waitForNames('work')).toEqual(['Inspect', 'Refused', 'Unexpected']);
+    expect(await waitForNames('work')).toEqual(['Inspect', 'Refused', 'Unexpected', 'theme']);
     const view = (await state('work'))!.controlView;
     expect(await send('work', '/Inspect')).toEqual({ ok: false, error: 'disconnected' });
     await send('work', 'hold run');
@@ -2256,7 +2256,7 @@ test('slash send invokes only the exact worker name, preserves args and never qu
     expect(await send('work', '/Refused', view)).toEqual({ ok: false, error: 'failed' });
     expect(await send('work', '/Unexpected', view)).toEqual({ ok: false, error: 'failed' });
     expect(await control('work', 'status')).toMatchObject({ ok: true, busy: true, pending: 0 });
-    expect(await send('work', '/THEME\tmirc')).toEqual({ ok: true, setTheme: 'mirc' });
+    expect(await send('work', '/theme', view)).toEqual({ ok: true });
     expect(await send('work', '/ToPiC   worker topic')).toEqual({ ok: true });
     expect(await state('work')).toMatchObject({ topic: 'worker topic' });
     expect(await send('work', '/OPEN work')).toEqual({ ok: true, switchTo: 'work' });
@@ -2280,7 +2280,7 @@ test('slash send invokes only the exact worker name, preserves args and never qu
       expect(await pending).toEqual({ ok: true });
     }
     const wire = await worker.commands();
-    expect(wire.filter(({ type }) => type === 'get_commands')).toHaveLength(4);
+    expect(wire.filter(({ type }) => type === 'get_commands')).toHaveLength(5);
     expect(wire.filter(({ type }) => type === 'abort')).toHaveLength(1);
     expect(wire.filter(({ type }) => type === 'prompt')).toEqual([
       {
@@ -2289,14 +2289,14 @@ test('slash send invokes only the exact worker name, preserves args and never qu
         message: 'hold run',
         streamingBehavior: 'steer',
       },
-      ...['/Inspect  one\t  two  ', '/Refused', '/Unexpected'].map((message) => ({
+      ...['/Inspect  one\t  two  ', '/Refused', '/Unexpected', '/theme'].map((message) => ({
         id: expect.stringMatching(/^troutline-control-/),
         type: 'prompt',
         message,
       })),
     ]);
     expect(JSON.stringify(await messages('work'))).not.toMatch(
-      /private slash error|\/Inspect|\/Refused|\/Unexpected/,
+      /private slash error|\/Inspect|\/Refused|\/Unexpected|\/theme|Switched theme/,
     );
   } finally {
     expect(await send('work', '/KiLl')).toEqual({ ok: true, switchTo: 'lobby' });

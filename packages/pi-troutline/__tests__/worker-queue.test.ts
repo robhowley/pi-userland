@@ -2074,9 +2074,9 @@ test('shared bar stays primary during held guest compaction and /session inspect
       'guest compaction starts',
     );
     expect(node('bitchxState').textContent).toBe('[State: idle]');
-    expect(
-      node('bitchxWindows').children.find((button) => button.value === 'work')?.textContent,
-    ).toContain('*:#work');
+    const windowLabel = () =>
+      node('bitchxWindows').children.find((button) => button.value === 'work')?.textContent;
+    expect(windowLabel()).toContain('*:#work');
     const history = await messages('work');
     const statsReaders = async () =>
       (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
@@ -2092,11 +2092,7 @@ test('shared bar stays primary during held guest compaction and /session inspect
       'review: Thinking: high' + counts + ' · State: compacting',
     );
     expect(node('bitchxState').textContent).toBe('[State: idle]');
-    expect(node('roster').textContent).toContain('review [busy]');
-    expect(node('roster').textContent).not.toContain('compacting');
-    run("applyTheme('irssi')");
-    expect(node('statusLine').textContent).toContain('[idle]');
-    expect(node('tabs').innerHTML).toContain('#work*');
+    expect(windowLabel()).toContain('*:#work');
     await submitBrowserCommand(browser, '/session');
     expect(node('controlResult').textContent).toBe(
       'work: Thinking: off' + counts + ' · State: idle',
@@ -2106,17 +2102,20 @@ test('shared bar stays primary during held guest compaction and /session inspect
 
     await worker.releaseReply('compact');
     expect(await compact).toEqual({ ok: true });
-    await waitFor(() => !node('tabs').innerHTML.includes('#work*'), 'aggregate busy clears');
+    await waitFor(() => windowLabel() === '[2:#work]', 'aggregate busy clears');
     expect(await roomSend(room, '/kill --nick ' + guest.nick, guest.nick)).toMatchObject({
       ok: true,
     });
+    const input = node('input');
+    input.value = 'Review: draft';
+    run('updateDraft()');
     await waitFor(
-      () => node('roster').textContent.includes('review [offline]'),
-      'guest goes offline',
+      () => node('recipient').textContent.startsWith('To review · offline'),
+      'recipient preview shows the offline guest',
     );
     await submitBrowserCommand(browser, '/session review');
     expect(node('controlResult').textContent).toContain('State: offline');
-    expect(node('statusLine').textContent).toContain('[idle]');
+    expect(node('bitchxState').textContent).toBe('[State: idle]');
     expect(await worker.workerStarts()).toEqual(starts);
   } finally {
     await worker.releaseReply('compact');

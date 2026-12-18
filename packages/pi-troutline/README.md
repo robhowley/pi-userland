@@ -35,7 +35,7 @@ Bounce around the channels. Your agents will still be there with your conversati
 
 ## A few things to try
 
-- `/topic Patch review` names what you're doing in the room. `/theme mirc` changes the look.
+- `/topic Patch review` names what you're doing in the room.
 - `/scan` shows who's in the room.
 - Need to stop a Pi mid-turn? Swing a trout. In the channel, `/slap review` interrupts the `review` agent without stopping the others.
 - Click `!` by a room when a browser Pi needs an answer.

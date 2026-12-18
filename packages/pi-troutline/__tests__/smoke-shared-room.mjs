@@ -236,8 +236,8 @@ async function closePages() {
   for (const stop of stops) if (stop.status === 'rejected') throw stop.reason;
 }
 async function select(page, name) {
-  const selector = `Array.from(document.querySelectorAll('#bitchxWindows button,#tabs button')).find(b => b.getBoundingClientRect().width && b.innerText.includes('#${name}'))`;
-  await page.until(`!!(${selector})`, `live #${name} tab`);
+  const selector = `document.querySelector('#bitchxWindows button[value="${name}"]')`;
+  await page.until(`${selector}?.checkVisibility()`, `live #${name} window`);
   await page.dom(`(${selector}).click()`);
   await page.until(
     `document.querySelector('#input').getAttribute('aria-label') === 'Message #${name}'`,
@@ -536,12 +536,6 @@ function waitStatus(nick, status) {
 }
 async function shared(a, b, primary, initial) {
   const scanRows = `${rowList}.filter(r => r.includes('#patch (2 agents'))`;
-  async function roster(page) {
-    await page.until(
-      `(() => {const r = document.querySelector('#roster'); const t = r.innerText.replace(/@\\s+/g,'@'); return r.checkVisibility() && /@patch\\b/.test(t) && /\\breview\\b/i.test(t) && !/@review/i.test(t) && /default/i.test(t + ' ' + (document.querySelector('[data-member-nick="patch"]')?.getAttribute('aria-label') || ''));})()`,
-      'visible roster with only @patch as default',
-    );
-  }
   const sends = [[primary, 'SMOKE-P']];
   const transcript = [];
   async function sent(page, pid, nick, prompt, command, old) {
@@ -681,57 +675,36 @@ async function shared(a, b, primary, initial) {
   assert(JSON.stringify(unchanged) === JSON.stringify(await tail()));
   await prompts(sends);
 
-  for (const theme of [
-    'mirc',
-    'irssi',
-    'textual',
-    'thelounge',
-    'quassel',
-    'erc',
-    'colloquy',
-    'glowingbear',
-    'bitchx',
-  ]) {
-    await a.send(`/theme ${theme}`);
-    await a.until(`document.body.dataset.theme === '${theme}'`, `applied ${theme} skin`);
-    for (const width of [1240, 390]) {
-      await a.cdp('Emulation.setDeviceMetricsOverride', {
-        width,
-        height: 850,
-        deviceScaleFactor: 1,
-        mobile: false,
-      });
-      const selectors = ['#input', '#log', '#recipient'];
-      if (theme === 'bitchx') {
-        assert(
-          await a.dom(`(() => {
-            const roster = document.querySelector('#roster');
-            const log = document.querySelector('#log').getBoundingClientRect();
-            const workspace = document.querySelector('.workspace').getBoundingClientRect();
-            return !roster.getClientRects().length && Math.abs(log.bottom - workspace.bottom) < 1;
-          })()`),
-          `BitchX roster still takes up space at ${width}px`,
-        );
-      } else {
-        await roster(a);
-        selectors.push('#roster', '[data-member-nick="patch"]', '[data-member-nick="review"]');
-      }
-      const fits = await a.dom(
-        `(() => { const visible = n => {const r=n?.getBoundingClientRect();return r && r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= innerWidth+1 && r.top >= -1 && r.bottom <= innerHeight+1}; return document.documentElement.scrollWidth <= innerWidth+1 && ${JSON.stringify(selectors)}.every(s => Array.from(document.querySelectorAll(s)).some(visible)); })()`,
-      );
-      assert(fits, `Shared room controls or history clipped at ${theme} ${width}px`);
-      await labeled(a);
-    }
-    if (theme === 'mirc' || theme === 'irssi') {
-      await a.dom(`document.querySelector('[data-member-nick="review"]').click()`);
-      assert.equal(await a.dom(`document.querySelector('#input').value`), 'review: ');
-    }
+  for (const width of [1240, 390]) {
+    await a.cdp('Emulation.setDeviceMetricsOverride', {
+      width,
+      height: 850,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await a.until(`innerWidth === ${width}`, `viewport ${width}px`);
+    await a.edit('rev');
+    await a.key('Tab', 'Tab', 9);
+    await a.until(
+      `document.querySelector('#input').value === 'review: ' && document.querySelector('#recipient').checkVisibility() && document.querySelector('#recipient').textContent.startsWith('To review')`,
+      `nick completion and recipient at ${width}px`,
+    );
+    const fits = await a.dom(`(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      const workspace = box('.workspace');
+      const log = box('#log');
+      return document.documentElement.scrollWidth <= innerWidth + 1 &&
+        ['#input', '#log', '#recipient'].map(box).every(r =>
+          r.width > 0 && r.height > 0 && r.left >= -1 && r.right <= innerWidth + 1 &&
+          r.top >= -1 && r.bottom <= innerHeight + 1
+        ) && Math.abs(log.bottom - workspace.bottom) < 1;
+    })()`);
+    assert(fits, `BitchX composer, recipient or history clipped at ${width}px`);
+    await labeled(a);
   }
   await a.cdp('Emulation.clearDeviceMetricsOverride');
   await sameTranscript();
-  console.log(
-    'Layout: roster hidden without a gap in BitchX and visible in eight other skins at 1240px and 390px; log, recipient and composer fit.',
-  );
+  console.log('BitchX layout: log, recipient and composer fit at 1240px and 390px.');
 
   const heldDraft = 'Review: SMOKE-R';
   const reviewBefore = member(await room(), 'review');
