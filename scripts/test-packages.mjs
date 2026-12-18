@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const packagesDirectory = path.join(root, 'packages');
 const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+const supportedTest = 'vitest run __tests__';
+const ordinaryTestJob = 'ordinary-package-tests';
 const args = process.argv.slice(2).filter((argument) => argument !== '--');
 const ciMode = ['--ci', '--ci-filters', '--ci-plan'].includes(args[0]) ? args.shift() : undefined;
 if (ciMode && args.length > 0) throw new Error(`${ciMode} does not accept package selectors.`);
@@ -35,11 +37,12 @@ function declarations() {
     if (
       typeof testJob !== 'string' ||
       !/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(testJob) ||
-      testJob === 'changes'
+      testJob === 'changes' ||
+      testJob === ordinaryTestJob
     ) {
       throw new Error(`${directory}: invalid ci.testJob.`);
     }
-    if (manifest.scripts?.test !== 'vitest run __tests__') {
+    if (manifest.scripts?.test !== supportedTest) {
       throw new Error(`${directory}: ci.testJob requires the supported package test script.`);
     }
     declared.push({ directory, testJob });
@@ -58,6 +61,22 @@ function readJsonEnv(name) {
 
 function selectedJobs(packages) {
   return [...new Set(packages.filter(({ changed }) => changed).map(({ testJob }) => testJob))];
+}
+
+function requireSupportedTest(manifest) {
+  if (manifest.scripts.test !== supportedTest) {
+    throw new Error(`${manifest.name} has an unsupported test script: ${manifest.scripts.test}`);
+  }
+}
+
+function ordinaryTests() {
+  const directories = [];
+  for (const { directory, manifest } of packages()) {
+    if (manifest.ci?.testJob !== undefined || !manifest.scripts?.test) continue;
+    requireSupportedTest(manifest);
+    directories.push(directory);
+  }
+  return directories.sort();
 }
 
 function validateCi(declared) {
@@ -99,6 +118,17 @@ function validateCi(declared) {
   if (JSON.stringify(plan.jobs) !== JSON.stringify(selectedJobs(plan.packages))) {
     throw new Error('Selected CI jobs do not match the package test plan.');
   }
+  const ordinary = ordinaryTests();
+  if (JSON.stringify(plan.ordinaryTests) !== JSON.stringify(ordinary)) {
+    throw new Error('Ordinary packages do not match the package test plan.');
+  }
+  const expected = ordinary.length > 0 ? 'success' : 'skipped';
+  const result = needs[ordinaryTestJob]?.result;
+  if (result !== expected) {
+    throw new Error(
+      `CI job ${ordinaryTestJob} must be ${expected}; got ${result ?? 'missing dependency'}.`,
+    );
+  }
 }
 
 if (ciMode === '--ci-filters') {
@@ -117,9 +147,16 @@ if (ciMode === '--ci-filters') {
     }
     return { directory, testJob, changed: filters[testJob] === 'true' };
   });
-  console.log(JSON.stringify({ packages: selections, jobs: selectedJobs(selections) }));
+  console.log(
+    JSON.stringify({
+      packages: selections,
+      jobs: selectedJobs(selections),
+      ordinaryTests: ordinaryTests(),
+    }),
+  );
+} else if (ciMode === '--ci') {
+  validateCi(declarations());
 } else {
-  if (ciMode) validateCi(declarations());
   let testPackageCount = 0;
   for (const { directory, manifest: packageJson } of packages()) {
     if (
@@ -129,13 +166,8 @@ if (ciMode === '--ci-filters') {
     ) {
       continue;
     }
-    if (ciMode && packageJson.ci?.testJob !== undefined) continue;
     if (!packageJson.scripts?.test) continue;
-    if (packageJson.scripts.test !== 'vitest run __tests__') {
-      throw new Error(
-        `${packageJson.name} has an unsupported test script: ${packageJson.scripts.test}`,
-      );
-    }
+    requireSupportedTest(packageJson);
 
     testPackageCount += 1;
     console.log(`\n> ${packageJson.name}`);
@@ -153,5 +185,5 @@ if (ciMode === '--ci-filters') {
     if (result.status !== 0) process.exit(result.status ?? 1);
   }
 
-  if (testPackageCount === 0 && !ciMode) throw new Error('No package test scripts found.');
+  if (testPackageCount === 0) throw new Error('No package test scripts found.');
 }
