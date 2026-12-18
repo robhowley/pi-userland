@@ -101,7 +101,6 @@ jobs:
     if: fromJSON(needs.changes.outputs.test-plan).ordinaryTests[0]
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
         package: ${{ fromJSON(needs.changes.outputs.test-plan).ordinaryTests }}
     runs-on: ubuntu-latest
