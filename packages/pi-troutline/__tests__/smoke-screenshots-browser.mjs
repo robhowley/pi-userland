@@ -15,7 +15,12 @@ const h = await setup();
 let chrome, closed, board;
 try {
   const fixture = await screenshotFixture(h);
-  board = await h.startBoard(fixture.options);
+  const startsFile = path.join(h.root, 'worker-starts');
+  board = await h.startBoard({
+    ...fixture.options,
+    TEST_RPC_STARTS: startsFile,
+    TEST_SESSION_TRACE: '2',
+  });
   await h.request('/api/send', { channel: 'lobby', text: '/open work' });
   const worker = () =>
     h.request('/api/channels').then((list) => list.find((c) => c.name === 'work'));
@@ -155,6 +160,20 @@ try {
     return ${kind === 'paste' ? `${field}.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: transfer }));` : `${field}.form.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: transfer}));`}
   })()`);
 
+  async function pick() {
+    chooser = undefined;
+    const [x, y] = await dom(`(() => {
+      const r = document.getElementById('screenshotPick').getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    })()`);
+    const click = { x, y, button: 'left', clickCount: 1 };
+    await cdp('Input.dispatchMouseEvent', { ...click, type: 'mousePressed' });
+    await cdp('Input.dispatchMouseEvent', { ...click, type: 'mouseReleased' });
+    await waitFor(() => chooser, 'visible picker opened the file chooser');
+    await cdp('DOM.setFileInputFiles', { files: [file], backendNodeId: chooser });
+    await until(`${label}.includes('PNG')`, 'picked file staged');
+  }
+
   const { targetInfos } = await cdp('Target.getTargets');
   ({ sessionId } = await cdp('Target.attachToTarget', {
     targetId: targetInfos.find((t) => t.type === 'page').targetId,
@@ -206,27 +225,7 @@ try {
   assert.deepEqual(posts, ['/api/send', '/api/screenshot'], 'double Enter posts one screenshot');
   await fs.rm(fixture.gate + '.prompt');
 
-  const [x, y] = await dom(`(() => {
-    const r = document.getElementById('screenshotPick').getBoundingClientRect();
-    return [r.x + r.width / 2, r.y + r.height / 2];
-  })()`);
-  await cdp('Input.dispatchMouseEvent', {
-    type: 'mousePressed',
-    x,
-    y,
-    button: 'left',
-    clickCount: 1,
-  });
-  await cdp('Input.dispatchMouseEvent', {
-    type: 'mouseReleased',
-    x,
-    y,
-    button: 'left',
-    clickCount: 1,
-  });
-  await waitFor(() => chooser, 'visible picker opened the file chooser');
-  await cdp('DOM.setFileInputFiles', { files: [file], backendNodeId: chooser });
-  await until(`${label}.includes('PNG')`, 'picked file staged');
+  await pick();
   await key();
   await waitFor(async () => (await prompts()).length === 2, 'image-only send in flight');
   await ctrlC();
@@ -579,7 +578,156 @@ try {
   await reload();
   await until(`${markers}.length === 3`, 'cleared storage restores literal markers');
   assert.equal(await dom(`${buttons}.length`), 0);
-  console.log('Offline Chromium screenshot smoke passed');
+  await cdp('Emulation.clearDeviceMetricsOverride');
+  await cdp('Emulation.setTouchEmulationEnabled', { enabled: false });
+  assert((await h.request('/api/send', { channel: 'lobby', text: '/open _team' })).ok);
+  const team = () =>
+    h.request('/api/channels').then((list) => list.find((c) => c.name === '_team'));
+  const ready = await waitFor(async () => {
+    const state = await team();
+    return state?.online && state;
+  }, 'primary ready');
+  const send = (text, fence) => h.request('/api/send', { channel: '_team', text, ...fence });
+  assert(
+    (await send('/invite review', { view: ready.controlView, generation: ready.generation })).ok,
+  );
+  const member = async (nick) => (await team()).members.find((m) => m.nick === nick);
+  await waitFor(async () => (await member('review')).online, 'guest ready');
+  const teamFence = async (nick) => {
+    const { roomId, revision } = await team();
+    const { id, targetToken, controlView: view, generation } = await member(nick);
+    return { roomId, revision, memberId: id, targetToken, view, generation };
+  };
+  const [primary, guest] = (await fs.readFile(startsFile, 'utf8'))
+    .trim()
+    .split('\n')
+    .slice(-2)
+    .map((line) => JSON.parse(line));
+  const teamPrompts = async () =>
+    (await fs.readFile(h.env.TEST_PI_WIRE, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+      .filter(
+        ({ pid, record }) => [primary.pid, guest.pid].includes(pid) && record.type === 'prompt',
+      );
+  await dom(`${tab('_team')}.click()`);
+  await until(
+    `!document.getElementById('screenshotPick').hidden`,
+    'picker visible in the shared room',
+  );
+
+  // The primary being busy must not prevent a send to the idle guest.
+  assert((await send('hold run', await teamFence('_team'))).ok);
+  await until('currentRoom().busy', 'primary busy');
+  posts.length = 0;
+  await pick();
+  await edit(' Review: browser named ');
+  await key();
+  await until(shows(started), 'shared picker sent to review');
+  assert((await send('/stop', await teamFence('_team'))).ok);
+  await until('!currentRoom().busy', 'shared room idle');
+  await stage('paste');
+  await edit('unnamed default caption');
+  await key();
+  await until(shows(started), 'shared paste sent to default');
+  await stage('drop');
+  await key();
+  await until(shows(started), 'shared drop sent image-only to default');
+  await until(`${buttons}.length === 3`, 'shared markers have local previews');
+  const routed = await teamPrompts();
+  assert.deepEqual(
+    routed.map(({ pid, record: { id, ...record } }) => [pid, record]),
+    [
+      [primary.pid, { type: 'prompt', message: 'hold run', streamingBehavior: 'steer' }],
+      ...[
+        [guest.pid, 'browser named'],
+        [primary.pid, 'unnamed default caption'],
+        [primary.pid, ''],
+      ].map(([pid, message]) => [
+        pid,
+        { type: 'prompt', message, images: [{ type: 'image', ...png }] },
+      ]),
+    ],
+  );
+  assert.deepEqual(posts, ['/api/screenshot', '/api/screenshot', '/api/screenshot']);
+
+  posts.length = 0;
+  const logBefore = await dom(`${log}.textContent`);
+  await stage('paste');
+  for (const text of [
+    '/scan',
+    '/help',
+    '/paste',
+    '/view default',
+    '/slap',
+    '/whois review',
+    '/model',
+    '/open --nick *',
+    '/open spare --cwd /',
+    '!cmd',
+    'review: /new',
+    'review: !cmd',
+    'review: caption !{cmd}',
+    'review:',
+  ]) {
+    await edit(text);
+    await key();
+    assert.equal(await dom(notice), 'Use a plain caption, not a command.', text);
+    assert.equal(await dom(`${field}.value`), text);
+    assert(
+      await dom(`document.getElementById('slashList').hidden && !document.querySelector(':modal')`),
+    );
+  }
+  assert.equal(await dom(`${log}.textContent`), logBefore, 'local commands did not run');
+  await edit('unknown: unavailable');
+  await key();
+  await until(shows('Unknown member: unknown.'), 'unknown nick did not fall back');
+
+  await edit('review: reading the image');
+  await dom(`window.fixtureFileReader = FileReader;
+    window.FileReader = class extends FileReader {
+      readAsDataURL(file) { window.completeFixtureRead = () => super.readAsDataURL(file); }
+    }`);
+  await key();
+  await until('!!window.completeFixtureRead', 'shared image read pending');
+  await edit('different recipient while reading');
+  await dom('completeFixtureRead(); window.FileReader = fixtureFileReader');
+  await until('!screenshot.sending', 'shared image read discarded');
+  assert.equal(await dom(`${field}.value`), 'different recipient while reading');
+
+  await edit('review: original session');
+  const previousGuest = await teamFence('review');
+  const switched = await send('/new review', previousGuest);
+  assert(
+    switched.ok &&
+      typeof switched.generation === 'string' &&
+      switched.generation !== previousGuest.generation,
+  );
+  await until(
+    `(() => {
+    const target = sendTarget('review: original session').target;
+    return target?.generation === ${JSON.stringify(switched.generation)} &&
+      target.controlView && target.controlView !== ${JSON.stringify(previousGuest.view)};
+  })()`,
+    'browser observed new guest generation and view',
+  );
+  await key();
+  await until(shows('Screenshot not sent: target changed.'), 'stale session not retargeted');
+  await dom(`${field}.setSelectionRange(0, 0)`);
+  await ctrlC();
+  assert((await send('/kill --nick _team', await teamFence('_team'))).ok);
+  await until(`!primaryTarget().online && currentRoom().online`, 'only guest remains online');
+  await stage('drop');
+  await key();
+  await until(shows('Session offline.'), 'image-only has no fallback when default is offline');
+  assert.deepEqual(posts, [], 'commands, invalid routes and races made no POST');
+  assert.deepEqual(
+    await teamPrompts(),
+    routed,
+    'no separate prompt or fallback reached either worker',
+  );
+  console.log('Offline Chromium screenshot smoke passed (solo and shared)');
 } finally {
   if (chrome?.pid && chrome.exitCode === null && chrome.signalCode === null) {
     process.kill(-chrome.pid, 'SIGKILL');

@@ -2873,23 +2873,29 @@ function trackScreenshot(ch, worker, text) {
   return shot;
 }
 
-async function deliverScreenshot({ channel: ch, generation, view, text }, image, res) {
+async function deliverScreenshot(body, { nick, payload: text }, image, res) {
+  const { channel: room, generation, view } = body;
+  const slot = nick === undefined ? undefined : fencedSlot(meta.channels[room], body, nick);
+  if (nick !== undefined && !slot) return stale();
+  const ch = slot?.name ?? room;
   const worker = rpcWorkers.get(ch);
-  const current = () =>
-    listening &&
-    meta.channels[ch]?.type === 'rpc' &&
-    !meta.channels[ch].shared &&
-    !slots.has(ch) &&
-    worker?.ready &&
-    rpcWorkers.get(ch) === worker &&
-    worker.view === view &&
-    (generations.get(ch) ?? null) === generation &&
-    worker.proc.stdin.writable &&
-    worker.proc.exitCode === null &&
-    worker.proc.signalCode === null;
+  const current = () => {
+    const channel = meta.channels[room];
+    return (
+      listening &&
+      (slot
+        ? fencedSlot(channel, body, nick) === slot
+        : channel?.type === 'rpc' && !channel.shared && !slots.has(ch)) &&
+      worker?.ready &&
+      rpcWorkers.get(ch) === worker &&
+      worker.view === view &&
+      (generations.get(ch) ?? null) === generation &&
+      workerPipeOpen(worker)
+    );
+  };
   if (!current()) return stale();
   const occupied = () =>
-    meta.channels[ch].busy ||
+    ownerInfo(ch).busy ||
     worker.run ||
     worker.control ||
     worker.registryPending ||
@@ -5380,13 +5386,16 @@ function renderHtml() {
   function screenshotTarget() {
     const channel = currentRoom();
     if (!controlsConnected || reconciling || loadingHistory || historyFailed || logChannel !== currentChannel ||
-        channel?.type !== 'rpc' || channel.members || !channel.online || !channel.controlView) return;
-    return { channel: channel.name, generation: channel.generation ?? null, view: channel.controlView };
+        channel?.type !== 'rpc' || !channel.online) return;
+    // The caption may pick a member later, but not a replacement for that member.
+    if (channel.members) return { channel: channel.name, roomId: channel.roomId, members: channel.members };
+    if (channel.controlView) return { channel: channel.name, generation: channel.generation ?? null, view: channel.controlView };
   }
 
   function sameScreenshotTarget(fence) {
     const actual = screenshotTarget();
-    return actual && fence?.channel === actual.channel && fence.generation === actual.generation && fence.view === actual.view;
+    return actual && fence?.channel === actual.channel && fence.roomId === actual.roomId &&
+      fence.generation === actual.generation && fence.view === actual.view;
   }
 
   const screenshotStarted = 'Pi started a turn with an image.';
@@ -5429,12 +5438,13 @@ function renderHtml() {
 
   function stageScreenshot(files, fence) {
     if (screenshot) screenshot.notice = 'Remove the current screenshot first.';
-    else if (!sameScreenshotTarget(fence)) screenshotNotice = 'Open a ready solo browser worker.';
+    else if (!sameScreenshotTarget(fence)) screenshotNotice = 'Open a room with a ready browser worker.';
     else if (files.length !== 1 || !['image/png', 'image/jpeg'].includes(files[0].type) ||
         !files[0].size || files[0].size > ${SCREENSHOT_BYTES}) screenshotNotice = 'Choose one nonempty PNG or JPEG up to 4 MiB.';
     else {
       screenshot = { file: files[0], fence };
       screenshotNotice = '';
+      if (fence.roomId) closeSlash();
       // A pending text receipt must not clear this newly staged caption.
       draftRevision++;
       composer.focus();
@@ -5541,12 +5551,22 @@ function renderHtml() {
     if (staged.sending) return;
     if (!sameScreenshotTarget(staged.fence)) return renderScreenshot();
     const imageLimits = 'Use a supported PNG or JPEG: up to 4 MiB, 4,096 px per side, and 12 MP. Caption: up to 32 KiB.';
-    const notReady = () => currentRoom().busy || currentRoom().waiting;
+    const room = currentRoom();
+    const shared = !!room.roomId;
+    const { payload } = shared ? addressPrompt(text, room.name) : { payload: text };
+    const { target, error } = shared ? sendTarget(text) : { target: room };
+    const attached = shared && staged.fence.members.find(m => m.id === target?.memberId);
+    const chatTarget = request.fence?.chatTarget;
     if (new TextEncoder().encode(text).length > ${CAPTION_BYTES}) staged.notice = imageLimits;
-    else if (text.trim() && !isPlainPrompt(text)) staged.notice = 'Use a plain caption, not a command.';
-    else if (notReady()) staged.notice = screenshotBusyNotice;
+    else if (text.trim() && !isPlainPrompt(payload)) staged.notice = 'Use a plain caption, not a command.';
+    else if (error) staged.notice = error;
+    else if (!target.online || !target.controlView) staged.notice = controlErrors.offline;
+    else if (shared && (!attached || !sameCommandTarget(memberTarget(room, attached), target) ||
+        (text.trim() && chatTarget?.nick === target.nick && !sameChatConversation(chatTarget, target)))) staged.notice = screenshotStaleNotice;
+    else if (target.busy || target.waiting) staged.notice = screenshotBusyNotice;
     else staged.notice = '';
     if (staged.notice) return renderScreenshot();
+    const fence = { channel: room.name, view: target.controlView, generation: target.generation ?? null, ...targetFence(target) };
     if (staged.retryOutcome && !confirm(staged.retryOutcome + ' Send this screenshot again?')) return;
     staged.sending = 'Preparing screenshot…';
     closeSlash();
@@ -5565,11 +5585,16 @@ function renderHtml() {
         return;
       }
       if (screenshot !== staged || !unchangedDraft(request)) return;
-      if (notReady()) {
+      const now = shared ? sendTarget(text).target : currentRoom();
+      if (shared && !sameCommandTarget(target, now)) {
+        staged.notice = screenshotStaleNotice;
+        return;
+      }
+      if (now.busy || now.waiting) {
         staged.notice = screenshotBusyNotice;
         return;
       }
-      const body = JSON.stringify({ ...staged.fence, text, image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) } });
+      const body = JSON.stringify({ ...fence, text, image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) } });
       if (!consumeDraft(request)) return;
       staged.sending = 'Sending screenshot…';
       renderScreenshot();
@@ -6204,6 +6229,7 @@ function renderHtml() {
   }
 
   function slashCompletion() {
+    if (screenshot?.fence.roomId) return;
     const text = composer.value;
     const cursor = composer.selectionEnd;
     if (text.includes('\\n')) return;
@@ -7578,7 +7604,7 @@ function renderHtml() {
     const { text } = request;
     const trimmed = text.trimStart();
     const token = trimmed.split(/\\s/, 1)[0];
-    if (screenshot && !token.startsWith('/') && !token.startsWith('!')) return sendScreenshot(request);
+    if (screenshot && (screenshot.fence.roomId || (!token.startsWith('/') && !token.startsWith('!')))) return sendScreenshot(request);
     if (!token) return;
     const cmd = token.toLowerCase();
     if (cmd === '/scan') {
@@ -8122,9 +8148,14 @@ async function routeRequest(req, res, url, base, local) {
           request,
         );
       const { body } = request;
+      const shared = isRecord(body) && Object.hasOwn(body, 'roomId');
       if (
         !isRecord(body) ||
-        Object.keys(body).length !== 5 ||
+        Object.keys(body).length !== (shared ? 8 : 5) ||
+        (shared &&
+          (typeof body.roomId !== 'string' ||
+            typeof body.memberId !== 'string' ||
+            typeof body.targetToken !== 'string')) ||
         typeof body.channel !== 'string' ||
         sanitizeChannel(body.channel) !== body.channel ||
         typeof body.view !== 'string' ||
@@ -8137,14 +8168,12 @@ async function routeRequest(req, res, url, base, local) {
         return controlResponse(res, rejected('image-invalid'), 400);
       }
       const text = body.text.trim();
-      if (text && !isPlainPrompt(text)) return controlResponse(res, rejected('image-command'), 400);
+      const route = shared ? addressPrompt(text, body.channel) : { payload: text };
+      if (text && !isPlainPrompt(route.payload))
+        return controlResponse(res, rejected('image-command'), 400);
       const image = parseScreenshot(body.image);
       if (!image) return controlResponse(res, rejected('image-invalid'), 400);
-      const { channel, generation, view } = body;
-      return controlResponse(
-        res,
-        await deliverScreenshot({ channel, generation, view, text }, image, res),
-      );
+      return controlResponse(res, await deliverScreenshot(body, route, image, res));
     } finally {
       screenshotRequests--;
     }
