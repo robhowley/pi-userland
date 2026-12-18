@@ -17,7 +17,7 @@ import { requestWatch } from '../server/watch-control.mjs';
 import { acceptWorkerReply, rpc, waitForReply } from '../server/worker-controls.mjs';
 import { createWorkerUi } from '../server/worker-ui.mjs';
 import { guardBoardFetch, identityHeader } from './board-fetch.cjs';
-import { boardScript, setup, waitFor } from './harness.mjs';
+import { boardScript, rpcLauncher, setup, waitFor } from './harness.mjs';
 import {
   brokenTables,
   citation,
@@ -2531,9 +2531,7 @@ async function startControlWorker(
   const gate = path.join(harness.root, 'gate');
   const wire = path.join(harness.root, 'wire');
   const starts = path.join(harness.root, 'starts');
-  await fs.writeFile(exe, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, {
-    mode: 0o755,
-  });
+  await fs.symlink(rpcLauncher, exe);
   await fs.writeFile(gate, 'ready');
   await Promise.all([fs.writeFile(wire, ''), fs.writeFile(starts, '')]);
   const options = {

@@ -9,6 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { guardBoardFetch } from './board-fetch.cjs';
 
+// Link this immutable script into each private store instead of creating a new executable.
+export const rpcLauncher = fileURLToPath(new URL('./rpc-launcher.sh', import.meta.url));
 export const boardScript = fileURLToPath(new URL('../server/board.mjs', import.meta.url));
 
 export async function waitFor(get, description, ms = 5000) {
@@ -46,6 +48,8 @@ export async function setup(script = boardScript) {
     PI_TROUTLINE_PORT: String(port),
     PI_TROUTLINE_DIR: path.join(root, 'board'),
     NODE_OPTIONS: `--require ${JSON.stringify(fileURLToPath(new URL('./loopback.cjs', import.meta.url)))}`,
+    TEST_RPC_NODE: process.execPath,
+    TEST_RPC_FIXTURE: fileURLToPath(new URL('./rpc-fixture.mjs', import.meta.url)),
     TEST_BOARD_SCRIPT: await fs.realpath(script),
     TEST_BOARD_PID: pidFile,
     TEST_BOARD_TOKEN: randomUUID(),
