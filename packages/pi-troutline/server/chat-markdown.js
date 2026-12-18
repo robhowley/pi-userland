@@ -28,6 +28,13 @@
   }
 
   class TranscriptTokenizer extends Tokenizer {
+    link(source) {
+      const token = super.link(source);
+      // Marked also emits link tokens for references, bare URLs and autolinks.
+      if (token?.type === 'link') token.explicitLink = true;
+      return token;
+    }
+
     table(source) {
       // Use the pinned GFM grammar for the candidate's block boundaries. End
       // the candidate before the first pipeless row, even without a blank line.
@@ -57,30 +64,32 @@
     }
   }
 
-  // Reject spellings the URL parser would reinterpret (in particular authority
-  // escapes, credentials, IP shorthand and hostless HTTPS). Do not resolve hosts.
+  const transcriptLexer = () => new Lexer({ gfm: true, tokenizer: new TranscriptTokenizer() });
+
+  // Require an explicit HTTPS DNS authority, not one repaired by the URL parser.
+  // This excludes credentials, empty hosts, authority escapes and IP spellings.
   const dnsAuthority =
     /^https:\/\/((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)(?::[1-9]\d{0,4})?(?=[/?#]|$)/i;
   const localHost =
     /(?:^|\.)(?:localhost|local|localdomain|lan|internal|intranet|corp|home|home\.arpa)$/i;
-  const boardEndpoint =
-    /^\/api\/(?:health|host\/stop|channels|worker-ui|messages|events|send|control|control-result|attach|detach|bridge)(?:\/|$)/;
-  const invisible = /[\p{Other}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\\]/u;
+  const invisible = /[\p{Other}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/u;
 
   function citationUrl({ raw, href, text }) {
-    if (!raw.startsWith('[') || !text.trim() || invisible.test(text)) return;
-    if (!raw.endsWith('](' + href + ')') && !raw.endsWith('](<' + href + '>)')) return;
-    if (/[\p{White_Space}<>]/u.test(href) || /&(?:#\w+|[a-z]\w*);/i.test(href)) return;
+    // Marked can trim non-space whitespace before we see href.
+    if (!text.trim() || invisible.test(raw) || /[^\S ]/u.test(raw)) return;
+    // Don't let URL reinterpret backslashes. Marked leaves entities in href;
+    // don't guess whether they were meant as literal text.
+    if (/[\p{White_Space}<>\\]/u.test(href) || /&(?:#\w+|[a-z]\w*);/i.test(href)) return;
     const authority = dnsAuthority.exec(href);
     if (!authority) return;
     try {
+      // Inspect escapes for invisible characters without using the decoded URL.
       if (invisible.test(decodeURIComponent(href))) return;
       const url = new URL(href);
       if (
         url.hostname !== authority[1].toLowerCase() ||
         localHost.test(url.hostname) ||
-        url.hostname === location.hostname.toLowerCase().replace(/\.$/, '') ||
-        boardEndpoint.test(decodeURIComponent(url.pathname))
+        url.hostname === location.hostname.toLowerCase().replace(/\.$/, '')
       )
         return;
       return url;
@@ -143,7 +152,7 @@
         parent.append(code);
         continue;
       }
-      const url = allowLinks && token.type === 'link' && citationUrl(token);
+      const url = allowLinks && token.explicitLink && citationUrl(token);
       if (url) parent.append(...citation(token, url));
       else parent.append(token.raw);
     }
@@ -181,7 +190,7 @@
           normalized.replace(/ +/g, ' ') !== source.replace(/[ \t]+/g, ' ')
         )
           return parent.append(block.raw);
-        const lexer = new Lexer({ gfm: true });
+        const lexer = transcriptLexer();
         lexer.tokens.links = links;
         tokens = lexer.inlineTokens(source);
         if (tokens.map((token) => token.raw).join('') !== source || hasInlineHtml(tokens))
@@ -191,8 +200,7 @@
     }
     for (const { prefix, tokens, ending } of items) {
       parent.append(prefix);
-      // Numbered items only gain inline styles; their citations stay literal.
-      appendInline(parent, tokens, !block.ordered);
+      appendInline(parent, tokens);
       parent.append(ending);
     }
     parent.append(trailing);
@@ -247,8 +255,7 @@
     if (text.length > 16_384 || !/[*_[|`]/.test(text)) return null;
     try {
       const source = text.replace(/\r\n?/g, '\n');
-      const lex = (value) => Lexer.lex(value, { gfm: true, tokenizer: new TranscriptTokenizer() });
-      let blocks = lex(source);
+      let blocks = transcriptLexer().lex(source);
       let repairedList;
       const raw = blocks.map((block) => block.raw).join('');
       if (raw !== source) {
@@ -259,7 +266,7 @@
           blocks.at(-1)?.type !== 'list'
         )
           return null;
-        blocks = lex(source + '\n');
+        blocks = transcriptLexer().lex(source + '\n');
         const space = blocks.at(-1);
         repairedList = blocks.at(-2);
         if (space?.type !== 'space' || space.raw !== '\t\n' || repairedList?.type !== 'list')

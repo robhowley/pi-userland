@@ -51,6 +51,7 @@ import {
   commitUrl,
   destination,
   inlineOnlySource,
+  lineSource,
   literalCode,
   numberedSource,
   rejectedCitations,
@@ -900,7 +901,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
       'Here are three steps.',
       '1. Start a draft. Run review.',
       '2.  Where it breaks. Keep details.',
-      `3. With the fix. Repeat. ${citation} [local](http://example.org/)`,
+      '3. With the fix. Source↗ github.com\tSee synthetic.ts↗ github.com [local](http://example.org/)',
       '',
       '  03)\tKeep the marker',
       '  08)   Do not renumber',
@@ -912,8 +913,20 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     ['strong', 'Where it breaks.'],
     ['em', 'details'],
     ['strong', 'With the fix.'],
+    ['a', 'Source↗'],
+    ['details', 'github.com'],
+    ['a', 'See synthetic.ts↗'],
+    ['details', 'github.com'],
     ['strong', 'Keep the marker'],
     ['em', 'Do not renumber'],
+  ]);
+  const numberedLinks = numberedBody?.children.filter((child) => child.tagName === 'a');
+  expect(numberedLinks).toMatchObject([
+    { href: lineSource + '#L3697-L3714' },
+    { href: lineSource + '#L3697%E2%80%93L3714' },
+  ]);
+  expect(numberedLinks?.[1]?.children[0]?.children).toMatchObject([
+    { tagName: 'code', textContent: 'synthetic.ts' },
   ]);
   expect(formattedBodies).toHaveLength(5);
   const body = formattedBodies[0]!;
@@ -1092,6 +1105,58 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     .join('\n');
   expect(fallback).toContain('**Result** and *detail*');
   expect(fallback).toContain(inlineOnlySource);
+});
+
+test('explicit links use the same URL rules in prose, flat lists, and tables', async () => {
+  await setupBoard();
+  await harness.startBoard();
+  const browser = await loadBrowser(
+    (route) => harness.fetchBoard(harness.url + route),
+    null,
+    {},
+    true,
+  );
+  const parts = [
+    String.raw`[Escaped](https://example.org:8443/a\)?query=x\&sort=y#part)`,
+    '[Encoded](<https://EXAMPLE.ORG/api/messages?q=a%20b%26c%5Cd#phase>)',
+    '[Balanced](https://example.org/docs/file(v2)?mode=one&sort=two#part)',
+    '[Tab](<https://example.org/a\tb>) [NUL](<https://example.org/a\u0000>)',
+    '[BOM](https://example.org/\uFEFF) [NBSP](https://example.org/\u00A0)',
+    '[File](file:///synthetic/file) ![image](https://example.org/image)',
+    '<https://example.org/auto> https://example.org/bare [Ref][id]',
+  ];
+  const phrase = parts.join(' ');
+  for (const block of [
+    phrase,
+    '- ' + phrase,
+    '03) ' + phrase,
+    `| Links | B |\n| --- | --- |\n| ${phrase} | y |`,
+  ]) {
+    const message = block + '\n\n[id]: https://example.org/reference';
+    const body: typeof browser.document.body = browser.run('renderAssistantMarkdown(message)', {
+      message,
+    });
+    function descendants(tag: string, node = body): (typeof body)[] {
+      return node.children.flatMap((child) => [
+        ...(child.tagName === tag ? [child] : []),
+        ...descendants(tag, child),
+      ]);
+    }
+    const destinations = [
+      'https://example.org:8443/a)?query=x&sort=y#part',
+      'https://example.org/api/messages?q=a%20b%26c%5Cd#phase',
+      'https://example.org/docs/file(v2)?mode=one&sort=two#part',
+    ];
+    expect(descendants('a').map((anchor) => Reflect.get(anchor, 'href'))).toEqual(destinations);
+    expect(descendants('textarea').map((address) => address.value)).toEqual(destinations);
+    expect(descendants('summary').map((summary) => summary.textContent)).toEqual([
+      'example.org:8443',
+      'example.org',
+      'example.org',
+    ]);
+    expect(descendants('img')).toEqual([]);
+    expect(body.textContent).toContain(parts.slice(3).join(' '));
+  }
 });
 
 test('terminal tabs preserve formatting and exact source for flat transcript lists', async () => {
