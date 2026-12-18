@@ -19,6 +19,7 @@
     "packages/pi-remembrancer": {},
     "packages/pi-openrouter": {},
     "packages/pi-spinner-verbs": {},
+    "packages/pi-troutline": {},
     "packages/pi-yolo-seatbelt": {}
   },
   "always-update": true,

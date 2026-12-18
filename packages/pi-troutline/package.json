@@ -1,0 +1,49 @@
+{
+  "name": "@robhowley/pi-troutline",
+  "version": "0.1.0",
+  "description": "IRC-style webui for pi rpc and attached tui sessions. UX skins for several of the IRC classics.",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "troutline": "./server/cli.mjs"
+  },
+  "license": "MIT",
+  "files": [
+    "extensions",
+    "server",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "pi-package",
+    "pi-userland"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/troutline"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/robhowley/pi-userland.git",
+    "directory": "packages/pi-troutline"
+  },
+  "homepage": "https://github.com/robhowley/pi-userland/tree/main/packages/pi-troutline",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "eslint extensions/ server/ __tests__/*.test.ts",
+    "format:check": "prettier --check extensions/ server/ __tests__/ README.md package.json tsconfig.json",
+    "format:write": "prettier --write extensions/ server/ __tests__/ README.md package.json tsconfig.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run __tests__"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.2.0",
+    "@types/node": "^22.15.17"
+  }
+}
