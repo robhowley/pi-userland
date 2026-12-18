@@ -13,13 +13,19 @@ import { guardBoardFetch } from './board-fetch.cjs';
 export const rpcLauncher = fileURLToPath(new URL('./rpc-launcher.sh', import.meta.url));
 export const boardScript = fileURLToPath(new URL('../server/board.mjs', import.meta.url));
 
-export async function waitFor(get, description, ms = 5000) {
+/** @param {AbortSignal} [wake] Interrupt one polling delay when progress is reported. */
+export async function waitFor(get, description, ms = 5000, wake) {
   const deadline = Date.now() + ms;
   let interval = 2;
   do {
     const value = await get();
     if (value) return value;
-    await delay(interval);
+    try {
+      await delay(interval, undefined, { signal: wake });
+    } catch (err) {
+      if (!wake?.aborted || err.name !== 'AbortError') throw err;
+      wake = undefined;
+    }
     interval = Math.min(25, interval * 2);
   } while (Date.now() < deadline);
   throw new Error(`Timed out waiting for ${description}`);
@@ -110,11 +116,19 @@ export async function setup(script = boardScript) {
   async function startBoard(changes = {}) {
     await releasePort();
     const board = launch(process.execPath, [script], changes);
+    // Startup output wakes the probe; only an authenticated, healthy HTTP response is ready.
+    const output = new AbortController();
+    board.child.stdout.once('data', () => output.abort());
     board.child.stdout.resume();
-    await waitFor(async () => {
-      if (board.child.exitCode !== null) throw new Error(`Board exited: ${board.stderr()}`);
-      return (await request('/api/health').catch(() => undefined))?.ok;
-    }, 'board HTTP health');
+    await waitFor(
+      async () => {
+        if (board.child.exitCode !== null) throw new Error(`Board exited: ${board.stderr()}`);
+        return (await request('/api/health').catch(() => undefined))?.ok;
+      },
+      'board HTTP health',
+      5000,
+      output.signal,
+    );
     return board;
   }
 
