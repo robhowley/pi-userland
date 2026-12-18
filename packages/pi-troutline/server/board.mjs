@@ -96,6 +96,15 @@ const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
 const OPEN_ARGS_PREFIX = /^(?:(\S+)(?:\s+(--cwd)(?=\s|$))?)?\s*/;
 const OPEN_ALL_COMMAND = '/open --nick *';
+const NOTICE_ROOM_HELP = 'Use /notice in a shared room. To prompt one Pi, send plain chat.';
+
+function noticePrompt(text) {
+  const payload = text.trimStart().slice('/notice'.length).trim();
+  if (!payload) return { error: 'Usage: /notice <message>.' };
+  if (/[\r\n\u2028\u2029]/.test(text)) return { error: 'Keep /notice on one line.' };
+  if (!isPlainPrompt(payload)) return { error: 'Use plain prompt text after /notice.' };
+  return { payload };
+}
 const WORKER_SESSION_COMMANDS = {
   '/new': { description: 'Start a fresh Pi conversation.' },
   '/reload': { description: 'Reload Pi resources in the same worker without sending a prompt.' },
@@ -142,6 +151,10 @@ const BOARD_COMMANDS = {
   '/part': {
     args: '<nick>',
     description: 'Remove an offline guest. Its saved files and board history remain.',
+  },
+  '/notice': {
+    args: '<message>',
+    description: 'Send the same plain prompt to every Pi in the current shared room only.',
   },
   ...BROWSER_CHAT_COMMANDS,
   '/topic': { args: '<text>', description: 'Set the current channel topic.' },
@@ -231,6 +244,7 @@ const HELP_SECTIONS = [
       '/open',
       '/invite',
       '/part',
+      '/notice',
       '/scan',
       '/whois',
       '/topic',
@@ -2980,8 +2994,9 @@ async function deliverShared(
     rpcWorkers.get(key) === worker &&
     (quote
       ? currentQuoteTarget(meta.channels[channel?.name], slot, worker, body)
-      : fencedSlot(meta.channels[channel.name], body, slot.nick) === slot &&
-        (!rowId || currentSharedPromptView(slot, worker, body)));
+      : rowId
+        ? currentSharedListTarget(slot, worker, body)
+        : fencedSlot(meta.channels[channel.name], body, slot.nick) === slot);
   if ((quote || rowId) && !current()) return stale();
   if (!worker?.ready) return rejected('offline');
   if (worker.ui.waiting) return rejected('needs-reply');
@@ -3137,18 +3152,25 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
   }
 }
 
-function currentSharedPromptView(slot, worker, fence) {
+function currentSharedListTarget(slot, worker, fence) {
+  const channel = meta.channels[slot.room];
   return (
+    fencedSlot(channel, fence, slot.nick) === slot &&
+    (fence.revision === undefined || channel.shared.revision === fence.revision) &&
     (worker?.ready ? worker.view : null) === fence.view &&
     (generations.get(slot.name) ?? null) === fence.generation &&
     !worker?.switchEvents
   );
 }
 
-async function sendSharedList(channel, body, { nicks, payload }, author, res) {
+async function sendSharedList(channel, body, { nicks, payload, wholeRoom = false }, author, res) {
   const { name: room, shared } = channel;
   const submissionId = promptSubmissionId(body);
   if (!isPlainPrompt(payload) || !submissionId) return rejected('invalid');
+  if (wholeRoom) {
+    if (!fencedRoom(channel, body, true) || shared.closed) return stale();
+    nicks = shared.members.map((member) => member.nick);
+  }
   const unknown = nicks.filter((nick) => !shared.members.some((member) => member.nick === nick));
   if (unknown.length)
     return {
@@ -3158,15 +3180,16 @@ async function sendSharedList(channel, body, { nicks, payload }, author, res) {
   if (!Array.isArray(body.recipients) || body.recipients.length !== nicks.length) return stale();
   const targets = nicks.map((nick, index) => {
     const fields = body.recipients[index];
-    const fence = { ...fields, roomId: body.roomId };
+    const fence = {
+      ...fields,
+      roomId: body.roomId,
+      revision: wholeRoom ? body.revision : undefined,
+    };
     const slot = fencedSlot(channel, fence, nick);
     return { nick, fence, slot, worker: rpcWorkers.get(slot?.name) };
   });
-  const current = ({ nick, slot, worker, fence }) =>
-    slot &&
-    fencedSlot(meta.channels[room], fence, nick) === slot &&
-    rpcWorkers.get(slot.name) === worker &&
-    currentSharedPromptView(slot, worker, fence);
+  const current = ({ slot, worker, fence }) =>
+    slot && rpcWorkers.get(slot.name) === worker && currentSharedListTarget(slot, worker, fence);
 
   function conflict(target, state) {
     const { slot, worker } = target;
@@ -4707,6 +4730,9 @@ function renderHtml() {
   const addressPrompt = ${addressPrompt.toString()};
   const compactNick = ${compactNick.toString()};
   const isPlainPrompt = ${isPlainPrompt.toString()};
+  const noticePrompt = ${noticePrompt.toString()};
+  const noticeRoomHelp = ${JSON.stringify(NOTICE_ROOM_HELP)};
+  const noticeStale = 'The room roster changed. Check the recipients, then clear and rewrite /notice.';
   const quotePrompt = ${quotePrompt.toString()};
   function startupClock(startup, previous) {
     if (!startup) return;
@@ -5329,8 +5355,14 @@ function renderHtml() {
         (!m ? 'unknown member' : !controlsConnected || reconciling ? 'disconnected; last known' : m.busy ? 'busy' : m.status) +
         (m?.readout ? ' · ' + m.readout.modelId : '');
     };
-    line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) :
-      'To '+(nicks ?? [nick]).map(destination).join('; ');
+    if (command?.targets) {
+      const binding = draftFor?.chatRecipient;
+      line.textContent = binding && (binding.roomId !== room.roomId || binding.revision !== room.revision)
+        ? noticeStale : 'To ' + command.targets.map(t => destination(t.nick)).join('; ');
+    } else {
+      line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) :
+        'To '+(nicks ?? [nick]).map(destination).join('; ');
+    }
     if (screenshot && nicks) line.textContent += ' · Screenshots can address only one recipient.';
     const opening = activeCommands.get('/open');
     if (!text && opening?.text === openAllCommand && opening.navigation === navigation && opening.target.roomId === room.roomId)
@@ -5880,7 +5912,7 @@ function renderHtml() {
     const sessionAvailable = controlsConnected && (room?.members?.some(m => m.sessionCommands) || channel?.sessionCommands);
     const reloadAvailable = controlsConnected && (room?.members?.some(m => m.reloadReady) || channel?.reloadReady);
     const visibleBoardNames = boardNames.filter(name => {
-      if (name === '/followup') return !!room?.members;
+      if (name === '/followup' || name === '/notice') return !!room?.members;
       if (name === '/clearqueue') return channel?.type === 'rpc';
       if (name === '/reload') return reloadAvailable;
       return sessionAvailable || name === '/new' || !workerSessionNames.includes(name);
@@ -5975,19 +6007,30 @@ function renderHtml() {
     const { target } = sendTarget(text);
     const room = currentRoom();
     const plain = /^[^/!]/.test(text.trimStart());
-    let chatRecipient = text.trim() ? draftFor?.chatRecipient : undefined;
-    // null records that a plain draft started before it had a shared destination.
-    if (plain && !room?.members) chatRecipient ??= null;
+    const notice = text.trimStart().split(/\\s/, 1)[0].toLowerCase() === '/notice';
+    const previousDraft = text.trim() ? draftFor : undefined;
+    let chatRecipient = previousDraft?.chatRecipient;
+    // Keep the notice roster if its prefix is removed and then put back.
+    const noticeRecipient = chatRecipient?.revision !== undefined ? chatRecipient : previousDraft?.noticeRecipient;
+    // null records that a draft started before it had a shared destination.
+    if ((plain || notice) && !room?.members) chatRecipient ??= null;
+    if (notice && noticeRecipient) {
+      chatRecipient = noticeRecipient;
+    } else if (notice && room?.members && chatRecipient !== null && (!chatRecipient || chatRecipient.roomId === room.roomId)) {
+      chatRecipient = { roomId: room.roomId, revision: room.revision, multiple: true,
+        members: room.members.map(({ nick, id }) => ({ nick, memberId: id })) };
+    }
     if (plain && room?.members && chatRecipient !== null) {
       const { nick, nicks, escaped } = addressPrompt(text);
       const names = nicks ?? [nick ?? room.name];
       const previous = chatRecipient?.members ?? [];
+      const fromNotice = chatRecipient?.revision !== undefined;
       const changed = !!nicks !== !!chatRecipient?.multiple || names.join(',') !== previous.map(m => m.nick).join(',');
-      // Body edits never rebind a nick, even if the roster has replaced it.
-      // Losing a list (or a stale single prefix) can't silently choose the default.
-      if (!chatRecipient || (changed && room.roomId === chatRecipient.roomId &&
-          (nicks || (target && (nick || (escaped && chatRecipient.multiple) ||
-            (!chatRecipient.multiple && room.members.some(m => m.id === previous[0]?.memberId))))))) {
+      // Switching from /notice explicitly replaces its addressing; removing an ordinary list
+      // (or a stale single prefix) still can't silently choose the default.
+      const changedAddress = changed && (nicks || (target && (nick || (escaped && chatRecipient?.multiple) ||
+        (!chatRecipient?.multiple && room.members.some(m => m.id === previous[0]?.memberId)))));
+      if (!chatRecipient || (room.roomId === chatRecipient.roomId && (fromNotice || changedAddress))) {
         chatRecipient = { roomId: room.roomId, multiple: !!nicks, members: names.map(nick => {
           const pinned = previous.find(m => m.nick === nick);
           const m = room.members.find(m => m.nick === nick);
@@ -5995,7 +6038,7 @@ function renderHtml() {
         }) };
       }
     }
-    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatRecipient };
+    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatRecipient, noticeRecipient };
     renderRecipient();
     slashDismissed = undefined;
     if (el('controlResult').textContent === multilineCommandNotice) showControlResult('');
@@ -6050,7 +6093,7 @@ function renderHtml() {
   }
 
   function slashKey(event) {
-    if (event.key === 'Enter' && ['/whois', ...browserChatCommands].includes(composer.value.trimStart().split(/\\s/, 1)[0].toLowerCase())) return;
+    if (event.key === 'Enter' && ['/whois', '/notice', ...browserChatCommands].includes(composer.value.trimStart().split(/\\s/, 1)[0].toLowerCase())) return;
     if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/clearqueue', ...workerSessionNames].includes(composer.value.trim().toLowerCase())) return;
     renderSlash();
     if (event.key === 'Escape' && (slashMatches.length ||
@@ -6227,7 +6270,10 @@ function renderHtml() {
         if (composer.value || composing || screenshot) return showControlResult('Clear the composer before restoring this draft.');
         composer.value = prompt.draft;
         updateDraft();
-        draftFor.chatRecipient = prompt.chatRecipient ?? { roomId: prompt.roomId, members: [{ nick: prompt.nickAtWrite, memberId: prompt.targetMemberId }] };
+        draftFor.chatRecipient = prompt.chatRecipient !== undefined ? prompt.chatRecipient :
+          { roomId: prompt.roomId, members: [{ nick: prompt.nickAtWrite, memberId: prompt.targetMemberId }] };
+        draftFor.noticeRecipient = prompt.noticeRecipient;
+        renderRecipient();
         localPrompts.delete(prompt.submissionId);
         renderLocalPrompts();
         renderDetachedPrompts();
@@ -6798,6 +6844,11 @@ function renderHtml() {
     const [token, named] = text.trimStart().split(/\\s+/, 2);
     const cmd = token.toLowerCase();
     const room=currentRoom();
+    if (cmd === '/notice') {
+      const { payload, error } = noticePrompt(text);
+      if (error || !room?.members) return { error: error || noticeRoomHelp };
+      return { target: room, targets: room.members.map(m => memberTarget(room, m)), payload };
+    }
     if (cmd === '/whois') {
       const nick = whoisNick(text);
       if (!nick) return {error: whoisUsage};
@@ -6927,7 +6978,7 @@ function renderHtml() {
     return { status, error, stale };
   }
 
-  async function sendSharedListDraft(request, targets, payload, connection) {
+  async function sendSharedListDraft(request, targets, payload, connection, revision) {
     const { text, fence } = request;
     const { name: channel, roomId } = targets[0];
     const utf8 = new TextEncoder();
@@ -6936,21 +6987,23 @@ function renderHtml() {
     const destination = targets.map(t => t.nick).join(', ') + ' in #' + channel;
     if (binding === null) {
       if (!confirm('This draft started outside the shared room. Send it to ' + destination + '?')) return;
-    } else if (!binding?.multiple || binding.roomId !== roomId || binding.members.length !== targets.length ||
+    } else if (!binding?.multiple || binding.roomId !== roomId || binding.revision !== revision ||
+        binding.members.length !== targets.length ||
         targets.some((t, i) => t.memberId !== binding.members[i].memberId || t.nick !== binding.members[i].nick)) {
-      return { ok: false, error: 'The draft recipients changed. Check the roster before sending.' };
+      return { ok: false, error: revision === undefined ? 'The draft recipients changed. Check the roster before sending.' : noticeStale };
     }
     const now = sendTarget(text).targets;
     if (!unchangedDraft(request) || connection !== connectionEpoch || rosterNeedsRefresh ||
-        !now || now.length !== targets.length || targets.some((t, i) => !sameCommandTarget(t, now[i]))) return;
+        !now || now.length !== targets.length || (revision !== undefined && now[0].revision !== revision) ||
+        targets.some((t, i) => !sameCommandTarget(t, now[i]))) return;
     const recipients = targets.map(({ memberId, targetToken, controlView, generation }) =>
       ({ memberId, targetToken, view: controlView ?? null, generation: generation ?? null }));
     const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-    const body = JSON.stringify({ channel, roomId, recipients, text, author: localNick, submissionId });
+    const body = JSON.stringify({ channel, roomId, revision, recipients, text, author: localNick, submissionId });
     if (utf8.encode(body).length > 65536) return { ok: false, error: 'invalid' };
     const prompt = { submissionId, channel, roomId, recipients: targets.map(({ memberId, nick }) => ({ memberId, nick })),
       kind: 'chat', assistant: false, author: localNick, text: payload, draft: text, chatRecipient: binding,
-      ts: new Date().toISOString(), status: 'sending' };
+      noticeRecipient: fence?.noticeRecipient, ts: new Date().toISOString(), status: 'sending' };
     if (!consumeDraft(request)) return;
     localPrompts.set(submissionId, prompt);
     renderLocalPrompts();
@@ -6975,8 +7028,9 @@ function renderHtml() {
     const cmd = token.toLowerCase();
     const slap = cmd === slapCommand;
     const plain = /^[^/!]/.test(token) && currentChannel !== 'lobby';
+    const notice = cmd === '/notice';
     const connection=connectionEpoch;
-    const sharedChat = plain && !!(currentRoom()?.roomId || draft?.roomId || draft?.chatRecipient);
+    const sharedChat = (plain || notice) && !!(currentRoom()?.roomId || draft?.roomId || draft?.chatRecipient);
     if (sharedChat && (disconnected || rosterNeedsRefresh)) {
       const refreshed = await refreshChatRoster();
       if (!unchangedDraft(request) || connection !== connectionEpoch) return;
@@ -6984,7 +7038,7 @@ function renderHtml() {
     }
     const { target: resolved, targets, payload: listPayload, error, blocked } = sendTarget(text);
     if (error) return { ok: false, error, blocked };
-    if (targets && plain) return sendSharedListDraft(request, targets, listPayload, connection);
+    if (targets) return sendSharedListDraft(request, targets, listPayload, connection, notice ? resolved.revision : undefined);
     const target = { ...resolved }; // Status events can mutate a channel object in place.
     if (sharedChat && !target.roomId) return {ok:false,error:'Not a current shared room.'};
     const shared=!!(target.roomId || draft?.roomId);
@@ -7065,7 +7119,7 @@ function renderHtml() {
       }
       const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId,
         generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
-        ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
+        noticeRecipient: draft?.noticeRecipient, ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
       if (!consumeDraft(request)) return;
       localPrompts.set(submissionId, prompt);
       renderLocalPrompts();
@@ -7227,7 +7281,11 @@ function renderHtml() {
       return;
     }
     const whois = cmd === '/whois';
-    if (!whois && text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
+    const notice = cmd === '/notice';
+    if (notice) {
+      const { error } = noticePrompt(text);
+      if (error) return showControlResult(error, true);
+    } else if (!whois && text.includes('\\n') && (token.startsWith('/') || token.startsWith('!'))) {
       showControlResult(multilineCommandNotice, true);
       return;
     }
@@ -7260,11 +7318,11 @@ function renderHtml() {
     slashDismissed = text;
     closeSlash();
     const clearQueue = token.toLowerCase() === '/clearqueue';
-    const sharedList = /^[^/!]/.test(token) && currentRoom()?.members &&
-      (addressPrompt(text).nicks || request.fence?.chatRecipient?.multiple);
+    const sharedList = currentRoom()?.members && (notice || (/^[^/!]/.test(token) &&
+      (addressPrompt(text).nicks || request.fence?.chatRecipient?.multiple)));
     try {
       if (whois) return await showWhois(request);
-      if (clearQueue || picker || slap || sharedCompact || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
+      if (notice || clearQueue || picker || slap || sharedCompact || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
       const noticeRevision = controlNoticeRevision;
       const data = await sendRaw(request);
       if (!data || (request.clearedRevision !== undefined ? !isActiveCommand(request) : !unchangedDraft(request)) ||
@@ -7844,6 +7902,22 @@ async function routeRequest(req, res, url, base, local) {
     const token = text.split(/\s/, 1)[0];
     const cmd = token.toLowerCase();
     const parts = text.trim().split(/\s+/);
+    if (cmd === '/notice') {
+      const invalid = sharedTransport(req);
+      if (invalid || Buffer.byteLength(body.text) > 32768)
+        return controlResponse(res, rejected('invalid'), invalid || 413);
+      const { payload, error } = noticePrompt(body.text);
+      if (error) return controlResponse(res, rejected(error));
+      if (!channel?.shared)
+        return controlResponse(
+          res,
+          body.roomId === undefined ? rejected(NOTICE_ROOM_HELP) : stale(),
+        );
+      return controlResponse(
+        res,
+        await sendSharedList(channel, body, { payload, wholeRoom: true }, author, res),
+      );
+    }
     if (Object.hasOwn(body, 'recipients') && (!channel?.shared || !/^[^/!]/.test(token)))
       return controlResponse(res, stale());
     const memberFlag = ['/open', '/kill'].includes(cmd) && /^--nick/i.test(parts[1] || '');

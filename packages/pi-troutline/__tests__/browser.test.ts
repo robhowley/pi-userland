@@ -3755,6 +3755,7 @@ test('typed /help posts a stored reference to the selected channel on the first 
     ],
     ['/invite <nick>', expect.stringContaining('independent Pi')],
     ['/part <nick>', expect.stringContaining('offline guest')],
+    ['/notice <message>', expect.stringContaining('every Pi in the current shared room only')],
     ['/scan', expect.stringContaining('browser only')],
     ['/whois <nick>', expect.stringContaining('browser only')],
     ['/topic <text>', expect.stringContaining('channel topic')],
