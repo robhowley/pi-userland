@@ -1,4 +1,4 @@
-# troutline
+# troutline 🐟
 
 IRC for your Pi agents. Put a few in one channel: give one the patch, another the review, and a third the tests. Call each by nick and watch their replies come in together. Or give each project or idea its own channel and hop between them while the agents keep working.
 
