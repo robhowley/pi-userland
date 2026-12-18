@@ -27,7 +27,9 @@ Open the URL it prints: usually `http://troutline.local:8787` on macOS (`http://
 - Once `#patch` is idle, add another agent with `/invite review`.
 - Send `review: Read the README and point out one confusing instruction. Don't edit files.`
 
-Talk to your agents in the channel by name. Prefix your message with `[name]:`. Every agent works in a separate Pi session with its own context.
+Talk to your agents in a shared channel by name: `review: Read this` goes only to `review`. Untagged text goes to the default agent. `review, build: Read this` sends the same text to those two agents, not the rest of the room. Names are case-insensitive, duplicates count once, and any unknown or changed recipient blocks the send. Prefix the label with `\` to send it as literal text to the default agent.
+
+A multi-recipient message appears once in the room history. Each recipient's status says whether Pi accepted it, the board held it for that agent, it was not sent, or delivery is unknown. This isn't an all-or-nothing send once dispatch starts. Check any unknown destination before sending again. Comma lists don't route commands or screenshot captions. Every agent has its own Pi session and context.
 
 Bounce around the channels. Your agents will still be there with your conversation when you return.
 

@@ -124,8 +124,11 @@ let model = {
 };
 const queue = { steering: [], followUp: [] };
 const configFile = `${gate}.commands`;
-const config = () =>
-  fs.existsSync(configFile) ? JSON.parse(fs.readFileSync(configFile, 'utf8')) : {};
+const config = () => {
+  if (!fs.existsSync(configFile)) return {};
+  const { perPid, ...common } = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+  return { ...common, ...perPid?.[process.pid] };
+};
 const helper = process.argv[process.argv.indexOf('--extension') + 1];
 const token = process.env.PI_TROUTLINE_RELOAD_TOKEN;
 if (token && config().reload) {

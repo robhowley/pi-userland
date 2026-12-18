@@ -316,6 +316,12 @@ test('shared screenshots reject mismatched, stale and invalid routes without a f
       result: { ok: false, error: 'image-command' },
     });
   }
+  for (const text of ['review, work: caption', 'review, REVIEW: caption']) {
+    expect(await imageRequest({ ...guest, text, image: png })).toEqual({
+      status: 400,
+      result: { ok: false, error: 'image-recipient-list' },
+    });
+  }
   const body = { ...guest, text: 'review: caption', image: png };
   expect((await imageRequest(body, { Origin: 'http://other.invalid' })).status).toBe(403);
   expect((await imageRequest(body, { 'Content-Type': 'text/plain' })).status).toBe(415);

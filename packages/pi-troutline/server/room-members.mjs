@@ -12,12 +12,21 @@ export function inviteNick(text) {
 }
 
 // Also embedded in the browser for recipient preview. Parse only once; never inspect replies.
-export function addressPrompt(text, primary) {
+export function addressPrompt(text, primary, lists = true) {
   const input = text.trimStart();
-  const prefix = /^(\\?)([A-Za-z0-9_][A-Za-z0-9_-]*):(?=\s|$)/.exec(input);
+  const prefix =
+    (lists &&
+      /^(\\?)((?:[A-Za-z0-9_][A-Za-z0-9_-]*|\*)(?:[ \t]*,[ \t]*(?:[A-Za-z0-9_][A-Za-z0-9_-]*|\*))+):(?=\s|$)/.exec(
+        input,
+      )) ||
+    /^(\\?)([A-Za-z0-9_][A-Za-z0-9_-]*):(?=\s|$)/.exec(input);
   if (!prefix) return { nick: primary, payload: input.trimEnd() };
-  if (prefix[1]) return { nick: primary, payload: input.slice(1).trimEnd() };
-  return { nick: prefix[2].toLowerCase(), payload: input.slice(prefix[0].length).trim() };
+  if (prefix[1]) return { nick: primary, payload: input.slice(1).trimEnd(), escaped: true };
+  const address = prefix[2].toLowerCase();
+  const payload = input.slice(prefix[0].length).trim();
+  if (address.includes(','))
+    return { nicks: [...new Set(address.split(',').map((nick) => nick.trim()))], payload };
+  return { nick: address, payload };
 }
 
 export function cwdIdentity(dir) {
