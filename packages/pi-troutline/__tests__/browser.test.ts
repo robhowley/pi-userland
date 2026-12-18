@@ -1519,7 +1519,7 @@ test('editing a held solo draft after enrollment and /new still needs confirmati
   input.value = original;
   run('updateDraft()');
 
-  const room = await enroll(worker, 'patch');
+  const room = await enroll(worker, 'patch', 'patch');
   event('channels', await harness.request('/api/channels'));
   expect(await roomSend(room, '/new patch', 'patch')).toMatchObject({ ok: true });
   const fresh = (await sharedRoom('patch')).members[0]!;
@@ -1557,7 +1557,7 @@ test('browser plain text wakes the exact saved shared member and stays queued un
   const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
     harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
   );
-  const room = await enroll(worker, 'work');
+  const room = await enroll(worker, 'work', 'review');
   await worker.configureCommands({ freshHeader: {} });
   expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
   const offline = await stopRoomMembers(await sharedRoom('work'));
@@ -1822,7 +1822,7 @@ test.each(['before launch', 'while starting', 'after readiness'])(
   async (when) => {
     await setupBoard();
     const worker = await startControlWorker('1.9.0');
-    const room = await enroll(worker, 'work');
+    const room = await enroll(worker, 'work', 'review');
     await worker.configureCommands({ freshHeader: {} });
     expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
     const offline = await stopRoomMembers(await sharedRoom('work'));
@@ -1901,7 +1901,7 @@ test.each(['before launch', 'while starting', 'after readiness'])(
 test('a held shared draft uses the new fence after the same saved Pi conversation reopens', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
-  const room = await enroll(worker, 'work');
+  const room = await enroll(worker, 'work', 'review');
   await worker.configureCommands({ freshHeader: {} });
   expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
   const saved = await sharedRoom('work');
@@ -2082,7 +2082,8 @@ test.each([
     const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
       harness.startBoard({ ...env, TEST_SESSION_TRACE: '2' }),
     );
-    const room = await enroll(worker, 'work');
+    const reset = retarget ? 'review' : nick;
+    const room = await enroll(worker, 'work', reset);
     const { pid } = (await worker.workerStarts())[nick === 'work' ? 0 : 1];
     const posts: Record<string, unknown>[] = [];
     const { node, run, event } = await loadBrowser((route, init) => {
@@ -2097,7 +2098,6 @@ test.each([
       run('updateDraft()');
     };
     type(draft);
-    const reset = retarget ? 'review' : nick;
     expect(await roomSend(room, `/new ${reset}`, reset)).toMatchObject({ ok: true });
     const current = await sharedRoom('work');
     const fresh = current.members.find((m) => m.nick === nick)!;
@@ -2132,7 +2132,7 @@ test.each([
 test('a stale shared send refreshes without replay and restores exact text without replacing a newer draft', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
-  const room = await enroll(worker, 'work');
+  const room = await enroll(worker, 'work', 'review');
   const confirm = vi.fn(() => true);
   const dispatch = submitGate();
   const posts: Record<string, unknown>[] = [];
@@ -3139,7 +3139,7 @@ test.each(['picker', 'target dialog'] as const)(
 test('quoted send rejects an old Pi conversation even with the current member view and never routes through slash handling', async () => {
   await setupBoard();
   const worker = await startUiWorker();
-  const room = await enroll(worker, 'patch');
+  const room = await enroll(worker, 'patch', 'review');
   const review = room.members[1]!;
   expect(
     await roomSend(room, '/new review', 'review', {

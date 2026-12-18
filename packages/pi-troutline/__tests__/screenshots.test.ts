@@ -349,6 +349,14 @@ test('shared screenshots reject mismatched, stale and invalid routes without a f
 test('a submitted screenshot with a pre-reset wire fence cannot reach the fresh conversation', async () => {
   const shared = await openShared();
   const before = screenshotFence(shared, 'review');
+  await waitFor(
+    async () =>
+      (await room(shared.name)).members.some(
+        (m) =>
+          m.id === before.memberId && m.targetToken === before.targetToken && m.sessionCommands,
+      ),
+    'review session commands',
+  );
   expect(await send(shared.name, '/new review', before)).toMatchObject({ ok: true });
   const fresh = screenshotFence(await room(shared.name), 'review');
   expect(fresh.memberId).toBe(before.memberId);
