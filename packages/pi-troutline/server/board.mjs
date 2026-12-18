@@ -560,19 +560,24 @@ function appendMessage(key, msg) {
   const ch = slot?.room ?? key;
   // Screenshot IDs are also browser storage keys and must not collide across boards.
   const id =
-    msg.presentation === 'screenshot'
+    msg.rowId ??
+    (msg.presentation === 'screenshot'
       ? randomUUID()
-      : `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
   const requestId = msg.browserRequest ? id : msg.requestId;
   const entry = {
     id,
     ts: new Date().toISOString(),
     channel: ch,
     ...(slot ? { roomId: meta.channels[ch].shared.roomId } : {}),
-    ...(slot && (msg.kind === 'chat' || msg.conversationMarker)
-      ? { [msg.assistant ? 'senderMemberId' : 'targetMemberId']: slot.id, nickAtWrite: slot.nick }
-      : {}),
-    ...(generations.get(key) && (!slot || msg.kind === 'chat' || msg.conversationMarker)
+    ...(msg.recipients
+      ? { recipients: msg.recipients }
+      : slot && (msg.kind === 'chat' || msg.conversationMarker)
+        ? { [msg.assistant ? 'senderMemberId' : 'targetMemberId']: slot.id, nickAtWrite: slot.nick }
+        : {}),
+    ...(!msg.recipients &&
+    generations.get(key) &&
+    (!slot || msg.kind === 'chat' || msg.conversationMarker)
       ? { generation: generations.get(key) }
       : {}),
     kind: msg.kind || 'chat',
@@ -821,7 +826,10 @@ function checkedRpcSelection(ch, cwd, create = false) {
   if (selection.generation !== (generations.get(ch) ?? null)) throw new Error('Selection changed');
   if (cwd && selection.cwd && fs.realpathSync(selection.cwd) !== cwd)
     throw new Error('Working directory changed');
-  const header = (cwd || selection.cwd) && checkSessionHeader(selection.file, cwd ?? selection.cwd);
+  const header =
+    selection.file &&
+    (cwd || selection.cwd) &&
+    checkSessionHeader(selection.file, cwd ?? selection.cwd);
   return { selection, header };
 }
 
@@ -1678,6 +1686,7 @@ function deferPrompt(ch, worker, prompt, { position, id, startupSend } = {}) {
   if (position && !queue.messages.includes(position)) return rejected('pending');
   if (!position && queueFull(queue)) return rejected('capacity');
   // Startup prompts already have a held chat row. A board receipt is not Pi delivery.
+  id ??= prompt.rowId;
   const row = id ? undefined : appendMessage(ch, { ...prompt, presentation: 'board-held' });
   id ??= row.id;
   const held = {
@@ -1691,7 +1700,12 @@ function deferPrompt(ch, worker, prompt, { position, id, startupSend } = {}) {
   worker.deferred = queue;
   broadcast('channels', getChannelList());
   void flushDeferredPrompts(ch, worker);
-  return { ok: true, disposition: 'queued', ...(row?.submissionId && { row }) };
+  return {
+    ok: true,
+    disposition: 'queued',
+    ...(prompt.rowId && { held: true }),
+    ...(row?.submissionId && { row }),
+  };
 }
 
 function deferAfterPreflight(ch, worker, prompt, position, state, shared = slots.has(ch)) {
@@ -2601,14 +2615,14 @@ function inspectNick(channel, body) {
     ].join('\n'),
   };
 }
-function sharedCapacity(enrolling) {
+function sharedCapacity(enrolling, launches = 1) {
   const cohort = [...rpcChildren.keys()].filter((key) => slots.has(key));
-  if (cohort.length + (enrolling ? 2 : 1) > 8) return 'workers';
+  if (cohort.length + launches + Number(!!enrolling) > 8) return 'workers';
   const starting = cohort.filter((key) => {
     const worker = rpcWorkers.get(key);
     return worker && (!worker.ready || !worker.probed);
   }).length;
-  if (starting + Number(!!enrolling && !enrolling.probed) >= 2) return 'starts';
+  if (starting + launches + Number(!!enrolling && !enrolling.probed) > 2) return 'starts';
 }
 function sharedStartConflict(key) {
   if (workerClosing(key)) return rejected('closing');
@@ -2958,7 +2972,7 @@ async function deliverShared(
   body,
   payload,
   author,
-  { mode, submissionId, quote = false } = {},
+  { mode, submissionId, quote = false, rowId } = {},
 ) {
   const key = slot?.name;
   const worker = rpcWorkers.get(key);
@@ -2966,8 +2980,9 @@ async function deliverShared(
     rpcWorkers.get(key) === worker &&
     (quote
       ? currentQuoteTarget(meta.channels[channel?.name], slot, worker, body)
-      : fencedSlot(meta.channels[channel.name], body, slot.nick));
-  if (quote && !current()) return stale();
+      : fencedSlot(meta.channels[channel.name], body, slot.nick) === slot &&
+        (!rowId || currentSharedPromptView(slot, worker, body)));
+  if ((quote || rowId) && !current()) return stale();
   if (!worker?.ready) return rejected('offline');
   if (worker.ui.waiting) return rejected('needs-reply');
   if ((!quote && !isPlainPrompt(payload)) || Buffer.byteLength(payload) > 32768)
@@ -2978,6 +2993,7 @@ async function deliverShared(
     assistant: false,
     text: payload,
     submissionId,
+    rowId,
     ...(quote && { quoteFence: body }),
   };
   if (mode) return deliverWorkerPrompt(slot, worker, prompt, current, { mode });
@@ -2995,19 +3011,25 @@ async function deliverShared(
   });
 }
 
-async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, position }) {
-  const key = slot.name;
-  const previous = worker.reservation;
-  if (
+function workerPromptBusy(worker, { mode, position, quoteFence } = {}) {
+  return (
     worker.delivering ||
     worker.control ||
     worker.registryPending ||
     worker.unconfirmedMutation ||
     (!mode &&
-      ((previous && !previous.ack) ||
-        (worker.deferred?.messages[0] !== position && !prompt.quoteFence) ||
+      ((worker.reservation && !worker.reservation.ack) ||
+        (worker.deferred?.messages[0] !== position && !quoteFence) ||
         worker.prompting ||
-        [...worker.replies.values()].some(({ expected }) => expected === 'abort'))) ||
+        [...worker.replies.values()].some(({ expected }) => expected === 'abort')))
+  );
+}
+
+async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, position }) {
+  const key = slot.name;
+  const previous = worker.reservation;
+  if (
+    workerPromptBusy(worker, { mode, position, quoteFence: prompt.quoteFence }) ||
     (mode && !slot.busy)
   )
     return rejected('busy');
@@ -3050,6 +3072,7 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
     if (quoteOutput && !state.busy && !worker.run) worker.quoteOutput = quoteOutput;
     let row;
     const save = () => {
+      if (prompt.rowId) return; // The enclosing request records every recipient in one row.
       try {
         row = appendMessage(key, prompt);
       } catch {
@@ -3099,7 +3122,7 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
       if (quoteOutput.overflow) return rejected('unknown');
       save();
     }
-    if (!row) return rejected('unknown');
+    if (!row && !prompt.rowId) return rejected('unknown');
     return { ok: true, disposition, ...(row?.submissionId && { row }) };
   } finally {
     // Session switches are blocked while delivering. On worker loss releaseWorker
@@ -3111,6 +3134,149 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
       broadcast('channels', getChannelList());
       void flushDeferredPrompts(key, worker);
     }
+  }
+}
+
+function currentSharedPromptView(slot, worker, fence) {
+  return (
+    (worker?.ready ? worker.view : null) === fence.view &&
+    (generations.get(slot.name) ?? null) === fence.generation &&
+    !worker?.switchEvents
+  );
+}
+
+async function sendSharedList(channel, body, { nicks, payload }, author, res) {
+  const { name: room, shared } = channel;
+  const submissionId = promptSubmissionId(body);
+  if (!isPlainPrompt(payload) || !submissionId) return rejected('invalid');
+  const unknown = nicks.filter((nick) => !shared.members.some((member) => member.nick === nick));
+  if (unknown.length)
+    return {
+      ...rejected(`Unknown member: ${unknown.join(', ')}.`),
+      blocked: unknown.map((nick) => ({ nick, error: `No such nick in #${room}.` })),
+    };
+  if (!Array.isArray(body.recipients) || body.recipients.length !== nicks.length) return stale();
+  const targets = nicks.map((nick, index) => {
+    const fields = body.recipients[index];
+    const fence = { ...fields, roomId: body.roomId };
+    const slot = fencedSlot(channel, fence, nick);
+    return { nick, fence, slot, worker: rpcWorkers.get(slot?.name) };
+  });
+  const current = ({ nick, slot, worker, fence }) =>
+    slot &&
+    fencedSlot(meta.channels[room], fence, nick) === slot &&
+    rpcWorkers.get(slot.name) === worker &&
+    currentSharedPromptView(slot, worker, fence);
+
+  function conflict(target, state) {
+    const { slot, worker } = target;
+    if (!current(target)) return 'stale';
+    const key = slot.name;
+    if (worker ? !workerPipeOpen(worker) : workerClosing(key)) return 'closing';
+    if (worker?.unconfirmedMutation) return 'unverified';
+    if (worker?.ui.waiting) return 'needs-reply';
+    if (worker && queueFull(deferredQueue(key, worker))) return 'capacity';
+    if (!worker?.ready) {
+      try {
+        if (worker) verifySharedStartup(key, worker);
+        else {
+          if (roomDirectoryConflict(room, shared, checkRoomDirectory(shared))) return 'stale';
+          checkedRpcSelection(key, shared.cwd);
+        }
+      } catch {
+        return 'stale';
+      }
+    } else if (isWorkerSessionAction(worker.controlAction)) return 'busy';
+    else if (!canDeferPrompt(worker, true)) {
+      if (state?.compacting && worker.extensionCommands) return;
+      if (workerPromptBusy(worker)) return 'busy';
+      if (state && !state.compacting) {
+        if (state.pending >= 4) return 'capacity';
+        const previous = worker.reservation;
+        const awaitingRun = previous?.needsSettle && !previous.settled && !worker.run;
+        if (!state.busy && (state.pending || awaitingRun)) return 'busy';
+      }
+    }
+  }
+
+  function rejectedList(errors) {
+    const blocked = targets.flatMap(({ nick }, i) =>
+      errors[i] ? [{ nick, error: errors[i] }] : [],
+    );
+    if (blocked.length)
+      return {
+        ...rejected(blocked.some(({ error }) => error === 'stale') ? 'stale' : 'admission'),
+        blocked,
+      };
+    const offline = targets.filter((t) => !t.worker);
+    if (offline.length && sharedCapacity(undefined, offline.length))
+      return {
+        ...rejected('admission'),
+        blocked: offline.map(({ nick }) => ({ nick, error: 'capacity' })),
+      };
+  }
+
+  const initial = rejectedList(targets.map((t) => conflict(t)));
+  if (initial) return initial;
+  const states = await Promise.all(
+    targets.map(async ({ worker }) => {
+      if (!worker?.ready || canDeferPrompt(worker, true)) return;
+      const reply = await rpc(worker, { type: 'get_state' });
+      return sameSession(worker, reply.data) || false;
+    }),
+  );
+  // Recheck every fence and local gate after the read-only probes. No Pi prompt,
+  // worker launch, hold, or transcript row has been written yet.
+  const blocked = rejectedList(
+    targets.map((t, i) => conflict(t, states[i]) || (states[i] === false && 'unverified')),
+  );
+  if (blocked) return blocked;
+  if (res.destroyed) return rejected('disconnected');
+  try {
+    const file = channelLogPath(room);
+    fs.accessSync(fs.existsSync(file) ? file : channelsDir, fs.constants.W_OK);
+  } catch {
+    return rejected('Could not open the room transcript. Nothing was sent.');
+  }
+
+  const rowId = randomUUID();
+  const prompt = { kind: 'chat', assistant: false, author, text: payload, submissionId, rowId };
+  const recipients = await Promise.all(
+    targets.map(async (t) => {
+      const { nick, slot, worker, fence } = t;
+      let result;
+      try {
+        result = !current(t)
+          ? stale()
+          : !worker?.ready
+            ? queueSharedStartupPrompt(slot, fence, worker, prompt)
+            : await deliverShared(channel, slot, fence, payload, author, { rowId });
+      } catch {
+        // Unexpected I/O might fail after the request reached Pi. Don't retry it.
+        result = rejected('unknown');
+      }
+      return {
+        memberId: slot.id,
+        nick,
+        outcome: result.ok
+          ? result.held
+            ? 'held'
+            : 'accepted'
+          : result.error === 'unknown'
+            ? 'unknown'
+            : 'not sent',
+        ...(!result.ok && { error: result.error }),
+      };
+    }),
+  );
+  try {
+    return { ok: true, row: appendMessage(room, { ...prompt, recipients }) };
+  } catch {
+    broadcast('health-error', {
+      channel: room,
+      text: 'The prompt outcomes could not be saved in the room transcript.',
+    });
+    return rejected('unknown');
   }
 }
 
@@ -3208,8 +3374,10 @@ async function sharedSend(channel, token, text, body, author, res) {
   if (cmd === '/reset') return rejected('Use /new [nick].');
   const followUp = cmd === '/followup';
   const addressed = followUp
-    ? addressPrompt(text.slice(token.length).trimStart(), room)
+    ? addressPrompt(text.slice(token.length), room, false)
     : !token.startsWith('/') && addressPrompt(text, room);
+  if (addressed?.nicks) return sendSharedList(channel, body, addressed, author, res);
+  if (Object.hasOwn(body, 'recipients')) return rejected('invalid');
   const sessionCommand = Object.hasOwn(WORKER_SESSION_COMMANDS, cmd);
   const namedCommand =
     sessionCommand ||
@@ -3943,6 +4111,8 @@ function renderHtml() {
     :is(.bitchx-system-marker, .bitchx-notice-highlight),
     .command-rejection::before,
     .bitchx-join-nick { color: var(--ansi-cyan); font-weight: bold; }
+    .send-rejection-nick { color: var(--ansi-white); font-weight: bold; }
+    .send-rejection-colon { color: #808080; }
     .command-rejection::before { content: ${JSON.stringify(BITCHX_NOTICE_BANNER)}; white-space: pre; }
     .bitchx-join-host { color: color-mix(in srgb, var(--ansi-cyan) 70%, var(--bg)); }
     .bitchx-join-bracket { color: #808080; }
@@ -5016,10 +5186,11 @@ function renderHtml() {
     const imageLimits = 'Use a supported PNG or JPEG: up to 4 MiB, 4,096 px per side, and 12 MP. Caption: up to 32 KiB.';
     const room = currentRoom();
     const shared = !!room.roomId;
-    const { payload } = shared ? addressPrompt(text, room.name) : { payload: text };
+    const { payload, nicks } = shared ? addressPrompt(text, room.name) : { payload: text };
     const { target, error } = shared ? sendTarget(text) : { target: room };
     const chatRecipient = request.fence?.chatRecipient;
     if (new TextEncoder().encode(text).length > ${CAPTION_BYTES}) staged.notice = imageLimits;
+    else if (nicks) staged.notice = 'A screenshot caption can address only one recipient.';
     else if (text.trim() && !isPlainPrompt(payload)) staged.notice = 'Use a plain caption, not a command.';
     else if (error) staged.notice = error;
     else if (shared && (!staged.fence.memberIds.includes(target.memberId) ||
@@ -5088,6 +5259,7 @@ function renderHtml() {
           'image-invalid': imageLimits,
           'image-size': imageLimits,
           'image-command': 'Use a plain caption, not a command.',
+          'image-recipient-list': 'A screenshot caption can address only one recipient.',
           'image-upload-timeout': 'Upload timed out. Try again.',
           'image-unsupported': "This model doesn't advertise image input. Switch models.",
           stale: screenshotStaleNotice,
@@ -5139,7 +5311,9 @@ function renderHtml() {
     return '#'+room.name+' ('+roster.length+' agent'+(roster.length===1?'':'s')+(cached?', last known':'')+'): '+labels.join(', ');
   }
   function insertNick(nick) {
-    const prefix=/^\\s*(?:[A-Za-z0-9_][A-Za-z0-9_-]*:(?:\\s+|$)|[A-Za-z0-9_-]+$)/.exec(composer.value);
+    const prefix = addressPrompt(composer.value).nicks
+      ? /^\\s*[^:\\r\\n]*:(?:\\s+|$)/.exec(composer.value)
+      : /^\\s*(?:[A-Za-z0-9_][A-Za-z0-9_-]*:(?:\\s+|$)|[A-Za-z0-9_-]+$)/.exec(composer.value);
     composer.value=nick+': '+composer.value.slice(prefix?.[0].length || 0);
     composer.focus();composer.setSelectionRange(nick.length+2,nick.length+2);updateDraft();
   }
@@ -5147,10 +5321,17 @@ function renderHtml() {
     const line=el('recipient');line.hidden=!room?.members;
     if (line.hidden) return;
     const text=composer.value.trimStart();
-    const {nick}=addressPrompt(text,room.name);
-    const m=room.members.find(m=>m.nick===nick);
+    const {nick, nicks}=addressPrompt(text,room.name);
     const command=text.startsWith('/') && sendTarget(text);
-    line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) : 'To '+nick+(m?.id===room.defaultMemberId?' (default)':'')+' · '+(!controlsConnected || reconciling?'disconnected; last known':!m?'unknown member':m.busy?'busy':m.status)+(m?.readout?' · '+m.readout.modelId:'');
+    const destination = nick => {
+      const m = room.members.find(m => m.nick === nick);
+      return nick + (m?.id === room.defaultMemberId ? ' (default)' : '') + ' · ' +
+        (!m ? 'unknown member' : !controlsConnected || reconciling ? 'disconnected; last known' : m.busy ? 'busy' : m.status) +
+        (m?.readout ? ' · ' + m.readout.modelId : '');
+    };
+    line.textContent=command ? command.error || (command.target.nick?'For '+command.target.nick:'Channel #'+command.target.name) :
+      'To '+(nicks ?? [nick]).map(destination).join('; ');
+    if (screenshot && nicks) line.textContent += ' · Screenshots can address only one recipient.';
     const opening = activeCommands.get('/open');
     if (!text && opening?.text === openAllCommand && opening.navigation === navigation && opening.target.roomId === room.roomId)
       line.textContent = 'Opening offline members in #' + room.name;
@@ -5798,13 +5979,20 @@ function renderHtml() {
     // null records that a plain draft started before it had a shared destination.
     if (plain && !room?.members) chatRecipient ??= null;
     if (plain && room?.members && chatRecipient !== null) {
-      const explicitNick = addressPrompt(text).nick;
-      const nick = explicitNick ?? room.name;
-      // Keep the same-nick pin on body edits. Losing the prefix on a stale
-      // draft must not fall back to the default unless it was named explicitly.
-      if (!chatRecipient || (target && room.roomId === chatRecipient.roomId && nick !== chatRecipient.nick &&
-          (explicitNick || room.members.some(m => m.id === chatRecipient.memberId)))) {
-        chatRecipient = { nick, roomId: room.roomId, memberId: target?.memberId };
+      const { nick, nicks, escaped } = addressPrompt(text);
+      const names = nicks ?? [nick ?? room.name];
+      const previous = chatRecipient?.members ?? [];
+      const changed = !!nicks !== !!chatRecipient?.multiple || names.join(',') !== previous.map(m => m.nick).join(',');
+      // Body edits never rebind a nick, even if the roster has replaced it.
+      // Losing a list (or a stale single prefix) can't silently choose the default.
+      if (!chatRecipient || (changed && room.roomId === chatRecipient.roomId &&
+          (nicks || (target && (nick || (escaped && chatRecipient.multiple) ||
+            (!chatRecipient.multiple && room.members.some(m => m.id === previous[0]?.memberId))))))) {
+        chatRecipient = { roomId: room.roomId, multiple: !!nicks, members: names.map(nick => {
+          const pinned = previous.find(m => m.nick === nick);
+          const m = room.members.find(m => m.nick === nick);
+          return pinned ?? { nick, memberId: m?.id };
+        }) };
       }
     }
     draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatRecipient };
@@ -5989,7 +6177,10 @@ function renderHtml() {
     if (!removed.length && !added.length) return;
     const pinned = logPinned();
     for (const id of removed) setQueuedSuffix(displayed.get(id)?.node, false);
-    for (const id of added) setQueuedSuffix(displayed.get(id)?.node, true);
+    for (const id of added) {
+      const entry = displayed.get(id);
+      if (!entry?.row.recipients) setQueuedSuffix(entry?.node, true);
+    }
     queuedPromptIds = next;
     if (next.has(pasteState?.rowId) || pasteState?.rows?.some(row => next.has(row.id))) el('pasteDialog').close();
     renderLocalPrompts();
@@ -6005,6 +6196,9 @@ function renderHtml() {
     return prompt && row?.submissionId === prompt.submissionId &&
       samePromptChannel(prompt, row.channel, row.roomId, row.generation) &&
       row.targetMemberId === prompt.targetMemberId && row.kind === 'chat' && row.assistant === false &&
+      (!prompt.recipients || (Array.isArray(row.recipients) && row.text === prompt.text && row.author === prompt.author &&
+        row.recipients.length === prompt.recipients.length && row.recipients.every((r, i) =>
+          r.memberId === prompt.recipients[i].memberId && r.nick === prompt.recipients[i].nick))) &&
       (!prompt.quote || (typeof row.id === 'string' && row.id && (row.generation ?? null) === prompt.generation &&
         row.text === prompt.text && row.author === prompt.author));
   }
@@ -6013,7 +6207,7 @@ function renderHtml() {
     if (matchesLocalPrompt(row, localPrompts.get(row.submissionId))) return localPrompts.delete(row.submissionId);
   }
 
-  function promptRecovery(prompt, label) {
+  function promptRecovery(prompt, label, { showError = true } = {}) {
     const recovery = document.createElement('details');
     recovery.className = 'prompt-recovery';
     const field = document.createElement('textarea');
@@ -6022,7 +6216,7 @@ function renderHtml() {
     field.setAttribute('aria-label', 'Submitted draft');
     field.value = prompt.draft;
     recovery.append(workerUiText('summary', label));
-    if (prompt.error) recovery.append(workerUiText('p', prompt.error));
+    if (showError && prompt.error) recovery.append(workerUiText('p', prompt.error));
     recovery.append(field);
     const canRestore = () => currentChannel === prompt.channel && currentRoom()?.roomId === prompt.roomId;
     if (prompt.stale && canRestore()) {
@@ -6033,7 +6227,7 @@ function renderHtml() {
         if (composer.value || composing || screenshot) return showControlResult('Clear the composer before restoring this draft.');
         composer.value = prompt.draft;
         updateDraft();
-        draftFor.chatRecipient = { nick: prompt.nickAtWrite, roomId: prompt.roomId, memberId: prompt.targetMemberId };
+        draftFor.chatRecipient = prompt.chatRecipient ?? { roomId: prompt.roomId, members: [{ nick: prompt.nickAtWrite, memberId: prompt.targetMemberId }] };
         localPrompts.delete(prompt.submissionId);
         renderLocalPrompts();
         renderDetachedPrompts();
@@ -6050,7 +6244,7 @@ function renderHtml() {
       !channels.some(c => samePromptChannel(p, c.name, c.roomId, c.generation)));
     recovery.hidden = !rows.length;
     recovery.replaceChildren(...rows.map(p => promptRecovery(p, 'Copy draft for #' + p.channel +
-      (p.nickAtWrite ? ' → ' + p.nickAtWrite : '') + ' [' + p.status + ']')));
+      (p.recipients ? ' → ' + p.recipients.map(r => r.nick).join(', ') : p.nickAtWrite ? ' → ' + p.nickAtWrite : '') + ' [' + p.status + ']')));
   }
 
   function appendLog(node) {
@@ -6065,6 +6259,16 @@ function renderHtml() {
       if (receipt && (displayed.has(receipt.id) || (!loadingHistory && logRoomId && receipt.roomSequence <= tailSequence))) {
         // Avoid drawing the receipt twice, but don't retire it based on a cached row.
         if (!previewIds.has(receipt.id)) localPrompts.delete(id);
+        continue;
+      }
+      if (prompt.recipients && !receipt) {
+        if (prompt.status === 'sending') appendMsgDom(prompt, localRows);
+        else {
+          const node = prompt.status === 'not sent' ? appendListRejection(prompt, localRows) :
+            appendSendEvent(prompt.channel, prompt.recipients.map(r => r.nick).join(', '),
+              'Delivery unconfirmed. Check before resending.', { parent: localRows, ts: prompt.ts });
+          node.appendChild(promptRecovery(prompt, 'Copy draft', { showError: false }));
+        }
         continue;
       }
       const node = appendMsgDom(receipt ?? prompt, localRows);
@@ -6266,6 +6470,21 @@ function renderHtml() {
     }
   }
 
+  function appendSendEvent(channel, nick, reason, { parent = log, ts, local = false } = {}) {
+    const text = nick ? nick + ': ' + reason : reason;
+    return appendMsgDom({ channel, ts, kind: 'system', text,
+      presentation: { type: local ? 'send-rejection' : 'notice', start: 0, end: nick.length } }, parent);
+  }
+
+  function appendListRejection({ channel, blocked, error }, parent = log) {
+    if (!blocked?.length) return appendSendEvent(channel, '', error || 'Nothing sent. Try again.', { parent, local: true });
+    let node;
+    for (const { nick, error } of blocked) {
+      node = appendSendEvent(channel, nick, (controlErrors[error] || error) + ' Nothing sent.', { parent, local: true });
+    }
+    return node;
+  }
+
   function appendMsgDom(m, parent = log) {
     if (m.channel !== currentChannel || (m.id && displayed.has(m.id))) return;
     const div = document.createElement("div");
@@ -6289,12 +6508,17 @@ function renderHtml() {
         workerUiText('span', ' has joined #' + m.channel + joinDuration(presentation.startupMs))]) div.appendChild(part);
     } else if (m.kind === "system") {
       div.className = presentation === 'whois' ? 'msg system whois' : 'msg system';
-      const prefix = '<span class="bitchx-system-marker">' + bitchxNoticeBanner.trimEnd() + '</span> ';
+      const prefix = presentation?.type === 'send-rejection' ? '' :
+        '<span class="bitchx-system-marker">' + bitchxNoticeBanner.trimEnd() + '</span> ';
       // Render only the board's marked reference. If the copy changes in a
       // later build, the saved notice still shows its original text.
       let body = presentation === 'command-reference' && m.text === commandReference.text
         ? commandReference.html : escapeHtml(m.text);
-      if (presentation?.type === 'notice') {
+      if (presentation?.type === 'send-rejection') {
+        const { end } = presentation;
+        if (end) body = '<span class="send-rejection-nick">' + escapeHtml(m.text.slice(0, end)) +
+          '</span><span class="send-rejection-colon">:</span>' + escapeHtml(m.text.slice(end + 1));
+      } else if (presentation?.type === 'notice') {
         const { start, end, detailsStart } = presentation;
         body = escapeHtml(m.text.slice(0, start)) + '<span class="bitchx-notice-highlight">' +
           escapeHtml(m.text.slice(start, end)) + '</span>' + escapeHtml(m.text.slice(end, detailsStart));
@@ -6308,7 +6532,8 @@ function renderHtml() {
       const isHuman = (m.assistant ?? (m.author !== localNick)) === false;
       const cls = isHuman ? "human" : "agent";
       div.className = \`msg \${isHuman ? "chat-human" : "chat-agent"}\`;
-      const nick = escapeHtml(m.author + (m.targetMemberId && m.nickAtWrite ? ' → ' + m.nickAtWrite : ''));
+      const to = m.recipients?.map(r => r.nick).join(', ') || (m.targetMemberId && m.nickAtWrite);
+      const nick = escapeHtml(m.author + (to ? ' → ' + to : ''));
       const bracket = isHuman && m.author === localNick ? 'chat-bracket sent' : 'chat-bracket';
       const nickDisplay = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
       const formatted = chatMarkdown(m);
@@ -6334,7 +6559,17 @@ function renderHtml() {
     else parent.appendChild(div);
     if (parent !== localRows && (m.id || m.kind === 'chat')) displayed.set(m.id || div, { row: m, node: div, refreshScreenshotMarker });
     void refreshScreenshotMarker?.();
-    if (m.id && queuedPromptIds.has(m.id)) setQueuedSuffix(div, true);
+    if (!m.recipients && m.id && queuedPromptIds.has(m.id)) setQueuedSuffix(div, true);
+    // Render exceptions from the saved receipt without rewriting the chat line or logging them twice.
+    for (const { nick, outcome, error } of m.recipients ?? []) {
+      if (outcome === 'unknown')
+        appendSendEvent(m.channel, nick, 'Delivery unconfirmed. Check before resending.', { parent, ts: m.ts });
+      if (outcome === 'not sent') {
+        const reason = controlErrors[error] || error;
+        appendSendEvent(m.channel, nick, reason ? 'Prompt not sent (' + reason.replace(/\\.$/, '') + ').' : 'Prompt not sent.',
+          { parent, ts: m.ts });
+      }
+    }
     return div;
   }
 
@@ -6551,7 +6786,8 @@ function renderHtml() {
   }
 
   function sameChatRecipient(draft, target) {
-    return !!draft?.memberId && draft.roomId === target.roomId && draft.memberId === target.memberId;
+    return !draft?.multiple && draft?.roomId === target.roomId && !!draft?.members[0]?.memberId &&
+      draft.members[0].memberId === target.memberId;
   }
   const whoisNick = ${whoisNick.toString()};
   const whoisUsage = 'Usage: /whois <nick> (current channel only).';
@@ -6589,10 +6825,18 @@ function renderHtml() {
         return member ? {target:memberTarget(room,member)} : {error:'Unknown member: '+nick+'.'};
       }
       if (['/invite','/topic','/help'].includes(cmd) || (cmd==='/kill' && named!=='--nick') || (cmd==='/open' && named!=='--nick')) return {target:room};
-      const nick = cmd==='/followup' ? addressPrompt(text.trimStart().slice(token.length).trimStart(), room.name).nick
+      const addressed = cmd === '/followup' ? addressPrompt(text.trimStart().slice(token.length), room.name, false)
+        : !token.startsWith('/') && addressPrompt(text, room.name);
+      if (addressed?.nicks) {
+        const members = addressed.nicks.map(nick => room.members.find(m => m.nick === nick));
+        const unknown = addressed.nicks.filter((_, i) => !members[i]);
+        if (unknown.length) return {error:'Unknown member: '+unknown.join(', ')+'.',
+          blocked: unknown.map(nick => ({ nick, error: 'No such nick in #' + room.name + '.' }))};
+        return {target:room, targets:members.map(m => memberTarget(room, m)), payload:addressed.payload};
+      }
+      const nick = addressed ? addressed.nick
         : ['/open','/kill'].includes(cmd) && named==='--nick' ? words[2]?.toLowerCase()
-        : namedCommand ? (named || room.name).toLowerCase()
-        : token.startsWith('/') ? room.name : addressPrompt(text,room.name).nick;
+        : namedCommand ? (named || room.name).toLowerCase() : room.name;
       const member=room.members.find(m=>m.nick===nick);
       return member ? {target:memberTarget(room,member)} : {error:'Unknown member: '+(nick || '(missing)')+'.'};
     }
@@ -6645,7 +6889,7 @@ function renderHtml() {
   }
 
   async function postPrompt(prompt, body) {
-    let status = 'delivery unknown', error = controlErrors.unknown, stale = false;
+    let status = 'delivery unknown', error = controlErrors.unknown, stale = false, blocked;
     try {
       const response = await fetch('/api/send', {
         method: 'POST',
@@ -6662,6 +6906,7 @@ function renderHtml() {
       } else if (response.status < 500 && result?.ok === false && typeof result.error === 'string' && result.error !== 'unknown') {
         status = 'not sent';
         stale = !!(prompt.roomId || prompt.quote) && result.error === 'stale';
+        if (prompt.recipients && Array.isArray(result.blocked)) blocked = result.blocked;
         error = stale ? 'The destination changed before sending.' :
           result.error === 'pending' ? undefined : controlErrors[result.error] || result.error;
       }
@@ -6669,7 +6914,9 @@ function renderHtml() {
       // The request may already have run. Keep the original text for explicit recovery, never replay it.
     }
     if (!localPrompts.has(prompt.submissionId)) return { status: 'accepted' }; // SSE or history already proved acceptance.
-    if (!prompt.receipt) Object.assign(prompt, { status, error, stale: stale && !prompt.quote });
+    if (!prompt.receipt) {
+      Object.assign(prompt, { status, error, blocked, stale: stale && !prompt.quote });
+    }
     if (stale) rosterNeedsRefresh = true;
     const pinned = logPinned();
     renderLocalPrompts();
@@ -6678,6 +6925,47 @@ function renderHtml() {
     if (stale) await refreshChatRoster();
     if (prompt.receipt || !localPrompts.has(prompt.submissionId)) return { status: 'accepted' };
     return { status, error, stale };
+  }
+
+  async function sendSharedListDraft(request, targets, payload, connection) {
+    const { text, fence } = request;
+    const { name: channel, roomId } = targets[0];
+    const utf8 = new TextEncoder();
+    if (!isPlainPrompt(payload) || utf8.encode(text).length > 32768) return { ok: false, error: 'invalid' };
+    const binding = fence?.chatRecipient;
+    const destination = targets.map(t => t.nick).join(', ') + ' in #' + channel;
+    if (binding === null) {
+      if (!confirm('This draft started outside the shared room. Send it to ' + destination + '?')) return;
+    } else if (!binding?.multiple || binding.roomId !== roomId || binding.members.length !== targets.length ||
+        targets.some((t, i) => t.memberId !== binding.members[i].memberId || t.nick !== binding.members[i].nick)) {
+      return { ok: false, error: 'The draft recipients changed. Check the roster before sending.' };
+    }
+    const now = sendTarget(text).targets;
+    if (!unchangedDraft(request) || connection !== connectionEpoch || rosterNeedsRefresh ||
+        !now || now.length !== targets.length || targets.some((t, i) => !sameCommandTarget(t, now[i]))) return;
+    const recipients = targets.map(({ memberId, targetToken, controlView, generation }) =>
+      ({ memberId, targetToken, view: controlView ?? null, generation: generation ?? null }));
+    const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+    const body = JSON.stringify({ channel, roomId, recipients, text, author: localNick, submissionId });
+    if (utf8.encode(body).length > 65536) return { ok: false, error: 'invalid' };
+    const prompt = { submissionId, channel, roomId, recipients: targets.map(({ memberId, nick }) => ({ memberId, nick })),
+      kind: 'chat', assistant: false, author: localNick, text: payload, draft: text, chatRecipient: binding,
+      ts: new Date().toISOString(), status: 'sending' };
+    if (!consumeDraft(request)) return;
+    localPrompts.set(submissionId, prompt);
+    renderLocalPrompts();
+    log.scrollTop = log.scrollHeight;
+    const result = await postPrompt(prompt, body);
+    // Only admission failures can restore the whole draft. A dispatch receipt,
+    // even a mixed one, is history; a lost receipt is copy-only, never replayed.
+    if (result.status === 'not sent' && restoreDraft(request)) {
+      localPrompts.delete(submissionId);
+      renderLocalPrompts();
+      renderDetachedPrompts();
+      const pinned = logPinned();
+      appendListRejection(prompt);
+      if (pinned) log.scrollTop = log.scrollHeight;
+    }
   }
 
   async function sendRaw(request) {
@@ -6694,8 +6982,9 @@ function renderHtml() {
       if (!unchangedDraft(request) || connection !== connectionEpoch) return;
       if (!refreshed) return {ok:false,error:'Could not refresh the room roster. Try again.'};
     }
-    const { target: resolved, error } = sendTarget(text);
-    if (error) return { ok: false, error };
+    const { target: resolved, targets, payload: listPayload, error, blocked } = sendTarget(text);
+    if (error) return { ok: false, error, blocked };
+    if (targets && plain) return sendSharedListDraft(request, targets, listPayload, connection);
     const target = { ...resolved }; // Status events can mutate a channel object in place.
     if (sharedChat && !target.roomId) return {ok:false,error:'Not a current shared room.'};
     const shared=!!(target.roomId || draft?.roomId);
@@ -6971,6 +7260,8 @@ function renderHtml() {
     slashDismissed = text;
     closeSlash();
     const clearQueue = token.toLowerCase() === '/clearqueue';
+    const sharedList = /^[^/!]/.test(token) && currentRoom()?.members &&
+      (addressPrompt(text).nicks || request.fence?.chatRecipient?.multiple);
     try {
       if (whois) return await showWhois(request);
       if (clearQueue || picker || slap || sharedCompact || text===openAllCommand || (currentChannel === 'lobby' && token.startsWith('/'))) showControlResult('');
@@ -6981,6 +7272,12 @@ function renderHtml() {
       if (!data.ok) {
         if (data.error === 'pending') {
           if ((clearQueue || picker) && noticeRevision === controlNoticeRevision) showControlResult('Another session action is still running.', true);
+          return;
+        }
+        if (sharedList) {
+          const pinned = logPinned();
+          appendListRejection({ channel: request.channel, blocked: data.blocked, error: controlErrors[data.error] || data.error });
+          if (pinned) log.scrollTop = log.scrollHeight;
           return;
         }
         if (!slash) { showControlResult(controlErrors[data.error] || data.error, token.startsWith('/')); return; }
@@ -7493,6 +7790,7 @@ async function routeRequest(req, res, url, base, local) {
       }
       const text = body.text.trim();
       const route = shared ? addressPrompt(text, body.channel) : { payload: text };
+      if (route.nicks) return controlResponse(res, rejected('image-recipient-list'), 400);
       if (text && !isPlainPrompt(route.payload))
         return controlResponse(res, rejected('image-command'), 400);
       const image = parseScreenshot(body.image);
@@ -7546,6 +7844,8 @@ async function routeRequest(req, res, url, base, local) {
     const token = text.split(/\s/, 1)[0];
     const cmd = token.toLowerCase();
     const parts = text.trim().split(/\s+/);
+    if (Object.hasOwn(body, 'recipients') && (!channel?.shared || !/^[^/!]/.test(token)))
+      return controlResponse(res, stale());
     const memberFlag = ['/open', '/kill'].includes(cmd) && /^--nick/i.test(parts[1] || '');
     const destination =
       cmd === '/open' && !memberFlag && parts[1] && meta.channels[sanitizeChannel(parts[1])];

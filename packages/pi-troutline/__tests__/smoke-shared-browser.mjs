@@ -60,7 +60,9 @@ export async function relay(h) {
               '/api/worker-ui',
             ].includes(target.pathname)
           : method === 'POST' &&
-              ['/api/send', '/api/control', '/api/worker-ui'].includes(target.pathname),
+              ['/api/send', '/api/screenshot', '/api/control', '/api/worker-ui'].includes(
+                target.pathname,
+              ),
       );
       const headers = {};
       const chunks = [];
@@ -182,8 +184,9 @@ export async function browser(h, name) {
   const dialogs = [];
   const closed = once(child, 'close');
   child.stdio[3].on('error', () => {});
-  closed.then(() => {
-    for (const p of pending.values()) p.reject(new Error('Chrome closed before CDP response'));
+  closed.then(([code, signal]) => {
+    for (const p of pending.values())
+      p.reject(new Error('Chrome closed before CDP response (' + (signal ?? code) + ')'));
   });
   function cdp(method, params = {}, session = sessionId) {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error('Chrome exited');
@@ -294,9 +297,10 @@ export async function browser(h, name) {
     }
   }
   try {
-    const { targetInfos } = await cdp('Target.getTargets');
-    const page = targetInfos.find((info) => info.type === 'page');
-    assert(page, 'Chrome started without a page target');
+    const page = await waitFor(async () => {
+      const { targetInfos } = await cdp('Target.getTargets');
+      return targetInfos.find((info) => info.type === 'page');
+    }, 'Chrome page target');
     ({ sessionId } = await cdp('Target.attachToTarget', {
       targetId: page.targetId,
       flatten: true,

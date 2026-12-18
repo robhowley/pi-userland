@@ -33,6 +33,183 @@ import {
 import { waitFor } from './harness.mjs';
 import { watchHealth, watchSourceCopy } from './watch-fixture.ts';
 
+function listFences(room: SharedRoom, ...nicks: string[]) {
+  return nicks.map((nick) => {
+    const m = room.members.find((member) => member.nick === nick)!;
+    return {
+      memberId: m.id,
+      targetToken: m.targetToken,
+      view: m.controlView,
+      generation: m.generation,
+    };
+  });
+}
+
+const workRows = async () =>
+  (await messages('work')) as {
+    assistant?: boolean;
+    submissionId?: string;
+    nickAtWrite?: string;
+  }[];
+
+test('shared text checks the exact recipient set before dispatch and records mixed actual outcomes once', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  let room = await enroll(worker, 'work');
+  expect(await roomSend(room, '/invite build')).toMatchObject({ ok: true });
+  room = await waitFor(async () => {
+    const now = await sharedRoom('work');
+    return now.members.length === 3 && now.members.every((m) => m.online) && now;
+  }, 'three ready members');
+  const starts = await worker.workerStarts();
+  const recipients = listFences(room, 'review', 'work');
+  const submissionId = '0123456789abcdef0123456789abcdef';
+  const submit = (text: string, fences = recipients, id = submissionId) =>
+    roomSend(room, text, undefined, { recipients: fences, submissionId: id });
+  const promptWrites = async () =>
+    (await worker.commands()).filter(({ type }) => type === 'prompt');
+  for (const [text, fences] of [
+    ['review, missing: nope', recipients],
+    ['review, *: nope', recipients],
+    ['review, everyone: nope', recipients],
+    ['review, work: /new', recipients],
+    ['review, work: !{ nope', recipients],
+    ['review, work: nope', recipients.slice(0, 1)],
+    ['review, work: nope', [...recipients].reverse()],
+    ['review, work: nope', [recipients[0]!, { ...recipients[1]!, generation: 'stale' }]],
+    ['review, work: nope', [recipients[0]!, { ...recipients[1]!, view: null }]],
+  ] as const)
+    expect(await submit(text, [...fences])).toMatchObject({ ok: false });
+  await worker.configureCommands({ perPid: { [starts[0].pid]: { pending: 4 } } });
+  expect(await submit('review, work: no admission')).toMatchObject({
+    ok: false,
+    blocked: [{ nick: 'work', error: 'capacity' }],
+  });
+  expect(await promptWrites()).toEqual([]);
+  expect((await workRows()).filter((m) => m.assistant === false)).toEqual([]);
+
+  await worker.configureCommands({});
+  const payload = 'build: two  spaces\n\n  indented';
+  const result = await submit('  ReVIew, REVIEW, WORK:  ' + payload + '  ');
+  expect(result).toMatchObject({
+    ok: true,
+    row: {
+      text: payload,
+      recipients: [
+        { nick: 'review', memberId: recipients[0]!.memberId, outcome: 'accepted' },
+        { nick: 'work', memberId: recipients[1]!.memberId, outcome: 'accepted' },
+      ],
+    },
+  });
+  expect((await promptWrites()).map(({ message }) => message)).toEqual([payload, payload]);
+  await waitFor(
+    async () => (await workRows()).filter((m) => m.assistant === true).length >= 2,
+    'both accepted recipients replied',
+  );
+  const log = await workRows();
+  expect(log.filter((m) => m.submissionId === submissionId)).toHaveLength(1);
+  expect(
+    log
+      .filter((m) => m.assistant === true)
+      .map((m) => m.nickAtWrite)
+      .sort(),
+  ).toEqual(['review', 'work']);
+
+  await worker.configureCommands({
+    perPid: {
+      [starts[0].pid]: { rejectPrompt: 'mixed' },
+      [starts[2].pid]: { breakAfterDispatch: 'mixed' },
+    },
+  });
+  const mixedId = 'f'.repeat(32);
+  expect(
+    await submit(
+      'review, work, build: mixed',
+      listFences(room, 'review', 'work', 'build'),
+      mixedId,
+    ),
+  ).toMatchObject({
+    ok: true,
+    row: {
+      submissionId: mixedId,
+      recipients: [
+        { nick: 'review', outcome: 'accepted' },
+        { nick: 'work', outcome: 'not sent', error: 'Pi rejected the prompt.' },
+        { nick: 'build', outcome: 'unknown' },
+      ],
+    },
+  });
+  expect((await promptWrites()).map(({ message }) => message)).toEqual([
+    payload,
+    payload,
+    'mixed',
+    'mixed',
+    'mixed',
+  ]);
+  expect((await workRows()).filter((m) => m.submissionId === mixedId)).toHaveLength(1);
+});
+
+test('a shared list uses the existing held path for an offline member without another human row', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  let room = await enroll(worker, 'work');
+  expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+  room = await waitFor(async () => {
+    const now = await sharedRoom('work');
+    return now.members[1]!.status === 'offline' && now;
+  }, 'guest offline');
+  expect(
+    await roomSend(room, 'review, work: wake guest', undefined, {
+      submissionId: 'c'.repeat(32),
+      recipients: listFences(room, 'review', 'work'),
+    }),
+  ).toMatchObject({
+    ok: true,
+    row: {
+      recipients: [
+        { nick: 'review', outcome: 'held' },
+        { nick: 'work', outcome: 'accepted' },
+      ],
+    },
+  });
+  await waitFor(
+    async () => (await worker.commands()).filter(({ type }) => type === 'prompt').length === 2,
+    'both prompt writes',
+  );
+  expect(
+    (await worker.commands()).filter(({ type }) => type === 'prompt').map(({ message }) => message),
+  ).toEqual(['wake guest', 'wake guest']);
+  expect((await workRows()).filter((m) => m.assistant === false)).toHaveLength(1);
+});
+
+test('a member lost during shared-list preflight prevents every prompt write', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  const [{ pid }] = await worker.workerStarts();
+  await worker.configureCommands({ perPid: { [pid]: { holdState: true } } });
+  const stateReads = async () =>
+    (await worker.commands()).filter(({ type }) => type === 'get_state').length;
+  const before = await stateReads();
+  const submitted = roomSend(room, 'work, review: not sent after fence loss', undefined, {
+    recipients: listFences(room, 'work', 'review'),
+    submissionId: 'd'.repeat(32),
+  });
+  await waitFor(
+    async () => (await stateReads()) >= before + 2,
+    'both members in read-only preflight',
+  );
+  expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+  await worker.releaseReply('state-reply');
+  expect(await submitted).toMatchObject({
+    ok: false,
+    error: 'stale',
+    blocked: [{ nick: 'review', error: 'stale' }],
+  });
+  expect((await worker.commands()).filter(({ type }) => type === 'prompt')).toEqual([]);
+  expect((await workRows()).filter((m) => m.assistant === false)).toEqual([]);
+});
+
 test.each(['123', '_ops'])(
   'shared #%s routes one native prompt to one independent Pi, never from a reply',
   async (name) => {
