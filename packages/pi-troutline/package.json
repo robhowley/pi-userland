@@ -33,7 +33,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "lint": "eslint extensions/ server/ __tests__/*.test.ts",
+    "lint": "eslint extensions/ server/ __tests__/*.ts",
     "format:check": "prettier --check extensions/ server/ __tests__/ README.md package.json tsconfig.json",
     "format:write": "prettier --write extensions/ server/ __tests__/ README.md package.json tsconfig.json",
     "typecheck": "tsc --noEmit",
