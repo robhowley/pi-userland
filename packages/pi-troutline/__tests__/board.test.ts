@@ -2155,12 +2155,11 @@ test('startup retries do not resend old prompts and flush only the ready attempt
   const wire = path.join(harness.root, 'wire');
   const gate = path.join(harness.root, 'gate');
   const startupStderr = 'fixture-stderr-on-ready-b4bf';
-  await harness.startBoard({
+  await startClockedBoard({
     PI_TROUTLINE_HOST_CLI: fixture,
     TEST_RPC_WIRE: wire,
     TEST_RPC_GATE: gate,
     TEST_RPC_STARTUP_STDERR: startupStderr,
-    TEST_RPC_STARTUP_TIMERS: '1',
   });
   const commands = async () =>
     (await fs.readFile(wire, 'utf8').catch(() => ''))
@@ -2217,8 +2216,11 @@ test('startup retries do not resend old prompts and flush only the ready attempt
     const second = 'fixture-fresh-second-96b9';
     await send('work', first);
     await send('work', second);
-    await waitFor(async () => (await state('work'))?.status === 'still starting', 'grace period');
-    expect(await state('work')).toMatchObject({ online: false });
+    await waitFor(async () => (await commands()).length === 4, 'retry startup handshake');
+    await tickBoard(9999);
+    expect((await state('work'))?.status).toBe('starting...');
+    await tickBoard(1);
+    expect(await state('work')).toMatchObject({ status: 'still starting', online: false });
     expect(await state('fresh')).toMatchObject({
       status: 'still starting',
       startup: { nick: 'fresh', elapsedMs: expect.any(Number) },
@@ -2418,10 +2420,9 @@ test('/kill reaps a starting worker and its timers do not affect a ready replace
   await fs.writeFile(exe, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, {
     mode: 0o755,
   });
-  await harness.startBoard({
+  await startClockedBoard({
     PI_TROUTLINE_PI: exe,
     TEST_STUBBORN_PID: pidFile,
-    TEST_RPC_STARTUP_TIMERS: '1',
     TEST_RPC_WIRE: path.join(harness.root, 'wire'),
     TEST_RPC_GATE: path.join(harness.root, 'gate'),
   });
@@ -2439,7 +2440,7 @@ test('/kill reaps a starting worker and its timers do not affect a ready replace
     await fs.writeFile(path.join(harness.root, 'gate'), 'ready');
     await reopenWorker('stubborn');
     await waitFor(async () => (await state('stubborn'))?.online, 'ready replacement');
-    await delay(2_000); // Both original deadlines would have elapsed by now.
+    await tickBoard(30_000); // Both original startup deadlines have elapsed.
     expect(await state('stubborn')).toMatchObject({ status: 'idle', online: true });
     expect(await startupNotices('stubborn')).toEqual([]);
     expect(await startupFailures('stubborn')).toEqual([]);
