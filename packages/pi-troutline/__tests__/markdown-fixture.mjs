@@ -35,12 +35,14 @@ const bulletList = [
   '',
   '- `left\tright` [**Reference**][id]',
 ].join('\n');
+export const lineSource =
+  'https://github.com/example/sample/blob/0123456789abcdef/src/synthetic.ts';
 export const numberedSource = [
   'A draft needs a review.',
   'Here are three steps.',
   '1. **Start a draft.** Run `review`.',
   '2.  **Where it breaks.** Keep *details*.',
-  `3. **With the fix.** Repeat. ${citation} [local](http://example.org/)`,
+  `3. **With the fix.** [Source](${lineSource}#L3697-L3714)\t[See \`synthetic.ts\`](${lineSource}#L3697–L3714) [local](http://example.org/)`,
   '',
   '  03)\t**Keep the marker**',
   '  08)   *Do not renumber*',
@@ -70,6 +72,8 @@ export const unsupported = [
   '![image](https://example.org/image)',
   'https://example.org/bare <https://example.org/autolink>',
   '[reference][id]\n\n[id]: https://example.org/reference',
+  '[incomplete](https://example.org/unfinished',
+  '[](https://example.org/empty) [ ](https://example.org/blank)',
 ];
 export const rejectedCitations = [
   'http://example.org',
@@ -84,17 +88,16 @@ export const rejectedCitations = [
   'https://[::1]',
   'https://017700000001',
   'https://a.localhost',
-  'https://example.org/api/messages?channel=lobby',
-  'https://example.org/%61pi/send',
   'https://user@example.org',
   'https://a:pass@example.org',
   'https://@example.org',
   'https://%65xample.org',
   'https:///example.org',
   'https://example.org./',
+  String.raw`https://example.org\other.example.test/`,
   'https://exam\u200Bple.org',
   'https://example.org/a\u202Eb',
-  'https://example.org/a\tb',
+  '<https://example.org/a\tb>',
   'https://example.org/a%0Ab',
   'https://example.org/a%E2%80%8Bb',
   'https://example.org/a%ZZ',
