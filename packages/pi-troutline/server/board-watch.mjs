@@ -1,4 +1,4 @@
-/* global process, console, setTimeout, clearTimeout */
+/* global process, console, setTimeout, clearTimeout, AbortController */
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -52,6 +52,7 @@ const dir = fs.realpathSync(requestedDir);
 const storeId = boardStoreId(dir);
 const lock = acquireBoardLock(dir, 'hot-reload.lock');
 const children = new Set();
+const poll = new AbortController();
 let stopping;
 let unconfirmedDrain = false;
 
@@ -227,13 +228,16 @@ try {
         }
       }
     }
-    await delay(200);
+    await delay(200, undefined, { signal: poll.signal }).catch((err) => {
+      if (err.name !== 'AbortError') throw err;
+    });
   }
 } finally {
   await stopOwner();
 }
 
 async function finishStopping() {
+  poll.abort();
   await Promise.all([...children].map((child) => child.stop()));
   let confirmed = !unconfirmedDrain;
   control.close();
