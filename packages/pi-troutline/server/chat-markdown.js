@@ -149,34 +149,50 @@
     }
   }
 
-  function appendSimpleList(parent, block) {
-    if (block.ordered) return parent.append(block.raw);
+  function appendSimpleList(parent, block, links) {
     const rawItems = block.items.map((item) => item.raw).join('');
     // Marked can attach the following newline to the list but not its last item.
     const trailing = block.raw.slice(rawItems.length);
     if (!block.raw.startsWith(rawItems) || !/^\n*$/.test(trailing)) return parent.append(block.raw);
 
-    // Marked strips list indentation. Only render when each item's inline
-    // tokens account for exactly one source line after its original marker.
+    // Render one source line per item, plus its literal marker and blank lines.
     const items = [];
     for (const item of block.items) {
-      const line = /^( {0,3}[-+*][ \t]+)([^\n]+)(\n*)$/.exec(item.raw);
-      const [content] = item.tokens;
+      const line = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+)([^\n]+)(\n[ \t\n]*)?$/.exec(item.raw);
+      const [content, ...separators] = item.tokens;
       if (
         !line ||
         item.task ||
-        item.tokens.length !== 1 ||
-        (content.type !== 'text' && content.type !== 'paragraph') ||
+        (content?.type !== 'text' && content?.type !== 'paragraph') ||
+        separators.some((token) => token.type !== 'space') ||
         !content.tokens ||
-        content.tokens.map((token) => token.raw).join('') !== line[2] ||
         hasInlineHtml(content.tokens)
       )
         return parent.append(block.raw);
-      items.push({ prefix: line[1], tokens: content.tokens, ending: line[3] });
+
+      const [, prefix, source, ending = ''] = line;
+      let tokens = content.tokens;
+      const normalized = tokens.map((token) => token.raw).join('');
+      if (normalized !== source) {
+        // Marked expands tabs in list items. Re-lex only that mismatch, with
+        // the row's definitions so references stay literal rather than splitting.
+        if (
+          !source.includes('\t') ||
+          normalized.replace(/ +/g, ' ') !== source.replace(/[ \t]+/g, ' ')
+        )
+          return parent.append(block.raw);
+        const lexer = new Lexer({ gfm: true });
+        lexer.tokens.links = links;
+        tokens = lexer.inlineTokens(source);
+        if (tokens.map((token) => token.raw).join('') !== source || hasInlineHtml(tokens))
+          return parent.append(block.raw);
+      }
+      items.push({ prefix, tokens, ending });
     }
     for (const { prefix, tokens, ending } of items) {
       parent.append(prefix);
-      appendInline(parent, tokens);
+      // Numbered items only gain inline styles; their citations stay literal.
+      appendInline(parent, tokens, !block.ordered);
       parent.append(ending);
     }
     parent.append(trailing);
@@ -214,24 +230,52 @@
   }
 
   function looksLikeBrokenTable(text) {
-    // Invalid delimiter syntax can be returned as a paragraph, not a table.
+    // Invalid delimiters can be parsed as prose, but escaped pipes aren't separators.
     const lines = text.split('\n');
-    return lines.some(
-      (line, i) => i > 0 && /^[ \t|:]*-.*\|/.test(line) && pipeColumns(lines[i - 1]) !== null,
-    );
+    return lines.some((line, i) => {
+      if (i === 0) return false;
+      const delimiter = /^[ \t|:]*(-.*)/.exec(line)?.[1];
+      return (
+        delimiter !== undefined &&
+        pipeColumns(delimiter) !== null &&
+        pipeColumns(lines[i - 1]) !== null
+      );
+    });
   }
 
   globalThis.renderAssistantMarkdown = (text) => {
     if (text.length > 16_384 || !/[*_[|`]/.test(text)) return null;
     try {
       const source = text.replace(/\r\n?/g, '\n');
-      const blocks = Lexer.lex(source, { gfm: true, tokenizer: new TranscriptTokenizer() });
-      if (blocks.map((block) => block.raw).join('') !== source) return null;
+      const lex = (value) => Lexer.lex(value, { gfm: true, tokenizer: new TranscriptTokenizer() });
+      let blocks = lex(source);
+      let repairedList;
+      const raw = blocks.map((block) => block.raw).join('');
+      if (raw !== source) {
+        // Marked can replace a list's terminal tab with a newline in block.raw.
+        if (
+          !source.endsWith('\t') ||
+          raw !== source.slice(0, -1) + '\n' ||
+          blocks.at(-1)?.type !== 'list'
+        )
+          return null;
+        blocks = lex(source + '\n');
+        const space = blocks.at(-1);
+        repairedList = blocks.at(-2);
+        if (space?.type !== 'space' || space.raw !== '\t\n' || repairedList?.type !== 'list')
+          return null;
+        space.raw = space.raw.slice(0, -1);
+        if (blocks.map((block) => block.raw).join('') !== source) return null;
+      }
       const fragment = document.createDocumentFragment();
       for (const block of blocks) {
         if (block.type === 'table') appendTable(fragment, block);
-        else if (block.type === 'list') appendSimpleList(fragment, block);
-        else if (
+        else if (block.type === 'list') {
+          const before = fragment.childElementCount;
+          appendSimpleList(fragment, block, blocks.links);
+          // The retry only helps when the final list itself can be formatted.
+          if (block === repairedList && fragment.childElementCount === before) return null;
+        } else if (
           block.type === 'paragraph' &&
           !hasInlineHtml(block.tokens) &&
           !looksLikeBrokenTable(block.text) &&
