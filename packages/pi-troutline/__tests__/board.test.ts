@@ -2024,7 +2024,7 @@ test('startup retries do not resend old prompts and flush only the ready attempt
       if (route === '/api/send') requests.push(body);
       return Response.json(await harness.request(route, body));
     });
-    await browser.run("sendRaw('/open work')");
+    await submitBrowserCommand(browser, '/open work');
     expect(browser.run('currentChannel')).toBe('work');
     expect(await state('work')).not.toHaveProperty('startup');
     expect(browserStartupLine(browser)).toBeUndefined();
