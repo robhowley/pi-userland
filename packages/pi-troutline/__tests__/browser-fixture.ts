@@ -5,7 +5,6 @@ import { harness } from './board-fixture.ts';
 export async function loadBrowser(
   fetch: (route: string, init?: RequestInit) => Promise<Response>,
   initialChannel: string | null = null,
-  initialTheme: string | null = null,
   initialStorage: Record<string, string> = {},
   loadMarkdown = false,
   viewportWidth = 1024,
@@ -142,7 +141,6 @@ export async function loadBrowser(
   const storage = new Map<string, string | null>([
     ...Object.entries(initialStorage),
     ['pi_troutline_channel', initialChannel],
-    ['pi_troutline_theme', initialTheme],
   ]);
   const listeners = new Map<string, (event: { data: string }) => void>();
   const document = Object.assign(new EventTarget(), {

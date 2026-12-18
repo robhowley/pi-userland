@@ -1021,7 +1021,7 @@ test('shared prompt preflight can lose its member, but a lost HTTP receipt does 
   expect(await dispatched).toEqual({ ok: false, error: 'unknown' });
 });
 
-test('exact /session opens only that waiting member and keeps the primary bar in BitchX and irssi', async () => {
+test('exact /session opens only that waiting member and keeps the primary telemetry', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0', undefined, false, (opts) =>
     harness.startBoard({ ...opts, TEST_RPC_UI: '1', TEST_SESSION_TRACE: '2' }),
@@ -1122,10 +1122,6 @@ test('exact /session opens only that waiting member and keeps the primary bar in
   expectBitchxPrimary();
   expect(node('extensionStatus').textContent).toBe('[Primary status]');
 
-  run("applyTheme('irssi')");
-  expect(node('statusLine').textContent).toContain('[idle]');
-  expect(node('sessionReadout').textContent).toBe(primaryBar.join(' '));
-  expect(node('extensionStatus').textContent).toBe('[Primary status]');
   const guestForm = slot.children[0];
   const revision = (await sharedRoom('work')).members[0]!.uiRevision;
   await emitMemberEvents(primary.pid, status('Primary status updated'));
@@ -1139,7 +1135,6 @@ test('exact /session opens only that waiting member and keeps the primary bar in
     'passive status while answering guest',
   );
   expect(slot.children[0]).toBe(guestForm);
-  run("applyTheme('bitchx')");
   expectBitchxPrimary();
   expect(node('extensionStatus').textContent).toBe('[Primary status updated]');
 

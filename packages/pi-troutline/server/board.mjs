@@ -143,10 +143,6 @@ const BOARD_COMMANDS = {
     args: '<nick>',
     description: 'Remove an offline guest. Its saved files and board history remain.',
   },
-  '/theme': {
-    args: '[name]',
-    description: 'Switch skins. Use /theme list or bare /theme to see the choices.',
-  },
   ...BROWSER_CHAT_COMMANDS,
   '/topic': { args: '<text>', description: 'Set the current channel topic.' },
   '/session': {
@@ -238,7 +234,6 @@ const HELP_SECTIONS = [
       '/scan',
       '/whois',
       '/topic',
-      '/theme',
       ...Object.keys(BROWSER_CHAT_COMMANDS),
       '/kill',
     ],
@@ -1930,24 +1925,11 @@ function sendPromptToChannel(
   }
 }
 
-const DEFAULT_THEME = 'bitchx';
 const BITCHX_NOTICE_BANNER = '*** ';
 
 function joinDuration(startupMs) {
   return Number.isFinite(startupMs) ? ` (${(startupMs / 1000).toFixed(1)} secs)` : '';
 }
-
-const VALID_THEMES = [
-  DEFAULT_THEME,
-  'mirc',
-  'irssi',
-  'textual',
-  'thelounge',
-  'quassel',
-  'erc',
-  'colloquy',
-  'glowingbear',
-];
 
 function saveRpcChannel(ch, topic, cwd) {
   saveChannel(
@@ -2111,32 +2093,6 @@ function handleBoardCommand(ch, cmd, parts, author) {
   if (cmd === '/help') {
     appendMessage(ch, { kind: 'system', text: BOARD_HELP, presentation: 'command-reference' });
     return {};
-  }
-
-  if (cmd === '/theme') {
-    const requested = (parts[1] || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    if (!requested || requested === 'list') {
-      appendMessage(ch, {
-        kind: 'system',
-        author: 'system',
-        text: `Available themes: ${VALID_THEMES.join(', ')} (Usage: /theme bitchx)`,
-      });
-      return {};
-    }
-    if (!VALID_THEMES.includes(requested)) {
-      appendMessage(ch, {
-        kind: 'system',
-        author: 'system',
-        text: `Unknown theme "${requested}". Try: ${VALID_THEMES.join(', ')}`,
-      });
-      return {};
-    }
-    appendMessage(ch, {
-      kind: 'system',
-      author: 'system',
-      text: `Switched theme to: ${requested}`,
-    });
-    return { setTheme: requested };
   }
 
   if (cmd === '/topic') {
@@ -3245,7 +3201,7 @@ async function sharedSend(channel, token, text, body, author, res) {
     broadcast('channels', getChannelList());
     return { ok: true, switchTo: 'lobby' };
   }
-  if (['/topic', '/help', '/theme'].includes(cmd)) {
+  if (['/topic', '/help'].includes(cmd)) {
     if (cmd === '/topic' && !fencedRoom(channel, body, true)) return stale();
     return handleBoardCommand(room, cmd, parts, author);
   }
@@ -3940,193 +3896,27 @@ function renderHtml() {
   <title>troutline</title>
   <link rel="icon" type="image/png" href="/favicon.png">
   <style>
-    /* ==========================================================================
-       DESIGN TOKENS & IRC CLIENT SKINS
-       ========================================================================== */
+    /* BitchX palette */
     :root {
-      --bg: #0d1117;
-      --panel: #161b22;
-      --subpanel: #11161d;
-      --border: #30363d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --human: #58a6ff;
-      --agent: #3fb950;
-      --status: #d29922;
-      --btn-bg: #58a6ff;
-      --btn-fg: #0d1117;
-      --tab-active-bg: #1f2937;
-      --radius: 6px;
-      --font-body: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }
-
-    /* 1. BITCHX (Late 1990s ANSI Cyberpunk TUI) */
-    [data-theme="bitchx"] {
       --bg: #000000;
       --panel: #000000;
-      --subpanel: #000814;
       --border: #2a4a6b;
       --text: #cccccc;
       --muted: #5588bb;
       --human: #00ffff;
-      --agent: #00ff66;
       --status: #ffff55;
       --btn-bg: #002b55;
       --btn-fg: #00ffff;
-      --tab-active-bg: #001a33;
       --radius: 0px;
       --ansi-blue: #6e9cff;
       --ansi-cyan: #79e7e9;
       --ansi-magenta: #ff55ff;
       --ansi-white: #eef7ff;
       --telemetry-bg: #0a2244;
+      --font-body: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
     }
 
-    /* 2. mIRC (1990s Windows 95 Classic MDI) */
-    [data-theme="mirc"] {
-      --bg: #ffffff;
-      --panel: #c0c0c0;
-      --subpanel: #000080;
-      --border: #808080;
-      --text: #000000;
-      --muted: #555555;
-      --human: #000080;
-      --agent: #008000;
-      --status: #800000;
-      --btn-bg: #c0c0c0;
-      --btn-fg: #000000;
-      --tab-active-bg: #ffffff;
-      --radius: 0px;
-      --font-mono: "Courier New", Courier, monospace;
-    }
-
-    /* 3. irssi (2000s Terminal Linux Console) */
-    [data-theme="irssi"] {
-      --bg: #000000;
-      --panel: #0000aa;
-      --subpanel: #111111;
-      --border: #333333;
-      --text: #d8d8d8;
-      --muted: #666666;
-      --human: #55ffff;
-      --agent: #55ff55;
-      --status: #ffff55;
-      --btn-bg: #0000aa;
-      --btn-fg: #ffffff;
-      --tab-active-bg: #00aaaa;
-      --radius: 0px;
-    }
-
-    /* 4. Textual / LimeChat (2010s macOS Desktop) */
-    [data-theme="textual"] {
-      --bg: #f6f7f9;
-      --panel: #e6e8ec;
-      --subpanel: #dcdfe4;
-      --border: #c5c9d0;
-      --text: #1f2328;
-      --muted: #656d76;
-      --human: #0969da;
-      --agent: #1a7f37;
-      --status: #9a6700;
-      --btn-bg: #0969da;
-      --btn-fg: #ffffff;
-      --tab-active-bg: #ffffff;
-      --radius: 6px;
-      --font-body: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
-    }
-
-    /* 5. The Lounge / Halloy (2020s Modern Web & Mobile) */
-    [data-theme="thelounge"] {
-      --bg: #1e2124;
-      --panel: #282b30;
-      --subpanel: #23262a;
-      --border: #36393f;
-      --text: #dcddde;
-      --muted: #72767d;
-      --human: #7289da;
-      --agent: #43b581;
-      --status: #faa61a;
-      --btn-bg: #7289da;
-      --btn-fg: #ffffff;
-      --tab-active-bg: #36393f;
-      --radius: 8px;
-      --font-body: system-ui, -apple-system, sans-serif;
-    }
-
-    /* 6. Quassel (Late 2000s Qt Distributed Core) */
-    [data-theme="quassel"] {
-      --bg: #fcfcfc;
-      --panel: #e4e6e8;
-      --subpanel: #eef0f2;
-      --border: #b8bec4;
-      --text: #1c1e21;
-      --muted: #6c757d;
-      --human: #0055aa;
-      --agent: #227733;
-      --status: #b35900;
-      --btn-bg: #d0d4d8;
-      --btn-fg: #000000;
-      --tab-active-bg: #ffffff;
-      --radius: 3px;
-      --font-body: system-ui, "Segoe UI", sans-serif;
-    }
-
-    /* 7. Emacs ERC (Pure Text Buffer) */
-    [data-theme="erc"] {
-      --bg: #1c1c1c;
-      --panel: #303030;
-      --subpanel: #242424;
-      --border: #444444;
-      --text: #e4e4e4;
-      --muted: #808080;
-      --human: #87afff;
-      --agent: #afd787;
-      --status: #ffd787;
-      --btn-bg: #444444;
-      --btn-fg: #ffffff;
-      --tab-active-bg: #1c1c1c;
-      --radius: 0px;
-    }
-
-    /* 8. Colloquy (Mid-2000s macOS WebKit Bubbles) */
-    [data-theme="colloquy"] {
-      --bg: #edf1f5;
-      --panel: #d5dce4;
-      --subpanel: #e2e7ed;
-      --border: #b4bec8;
-      --text: #1a1a1a;
-      --muted: #5c6670;
-      --human: #1c5b9e;
-      --agent: #2b6e3f;
-      --status: #8a5300;
-      --btn-bg: #3b82f6;
-      --btn-fg: #ffffff;
-      --tab-active-bg: #ffffff;
-      --radius: 14px;
-      --font-body: "Lucida Grande", -apple-system, sans-serif;
-    }
-
-    /* 9. Glowing Bear (WeeChat Web Frontend) */
-    [data-theme="glowingbear"] {
-      --bg: #22252a;
-      --panel: #2c3036;
-      --subpanel: #1b1d21;
-      --border: #3a3f47;
-      --text: #abb2bf;
-      --muted: #5c6370;
-      --human: #61afef;
-      --agent: #98c379;
-      --status: #e5c07b;
-      --btn-bg: #61afef;
-      --btn-fg: #1b1d21;
-      --tab-active-bg: #3a3f47;
-      --radius: 4px;
-    }
-
-    /* ==========================================================================
-       CORE CHROME & STRUCTURAL MORPHING PER HISTORICAL DESIGN
-       ========================================================================== */
     * { box-sizing: border-box; }
     body {
       margin: 0;
@@ -4138,132 +3928,7 @@ function renderHtml() {
       height: 100dvh;
     }
 
-    /* mIRC Win95 Title Bar & Toolbar */
-    .mirc-chrome { display: none; flex-shrink: 0; }
-    [data-theme="mirc"] .mirc-chrome { display: block; }
-    .mirc-titlebar {
-      background: linear-gradient(90deg, #000080, #1084d0);
-      color: #ffffff;
-      font-family: "MS Sans Serif", Tahoma, sans-serif;
-      font-weight: bold;
-      font-size: 12px;
-      padding: 3px 6px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-    .mirc-winbtns span {
-      display: inline-block;
-      background: #c0c0c0;
-      color: #000;
-      width: 15px;
-      height: 14px;
-      text-align: center;
-      line-height: 12px;
-      font-size: 10px;
-      margin-left: 2px;
-      border-top: 1px solid #fff;
-      border-left: 1px solid #fff;
-      border-right: 1px solid #404040;
-      border-bottom: 1px solid #404040;
-    }
-    /* macOS Window Traffic Lights (Textual & Colloquy) */
-    .mac-titlebar { display: none; flex-shrink: 0; }
-    [data-theme="textual"] .mac-titlebar,
-    [data-theme="colloquy"] .mac-titlebar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 6px 10px;
-      background: linear-gradient(180deg, #ededed, #d8d8d8);
-      border-bottom: 1px solid #b4b4b4;
-      color: #333;
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .traffic-lights { display: flex; gap: 6px; }
-    .traffic-lights span { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
-    .tl-red { background: #ff5f56; border: 1px solid #e0443e; }
-    .tl-yel { background: #ffbd2e; border: 1px solid #dea123; }
-    .tl-grn { background: #27c93f; border: 1px solid #1aab29; }
-
-    /* Glowing Bear Hotlist Bar */
-    .gb-hotlist { display: none; flex-shrink: 0; }
-    [data-theme="glowingbear"] .gb-hotlist {
-      display: flex;
-      gap: 8px;
-      padding: 4px 10px;
-      background: #1b1d21;
-      border-bottom: 1px solid #3a3f47;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      color: #98c379;
-      overflow-x: auto;
-    }
-
-    /* Top Channel Tabs */
-    .tabs {
-      display: flex;
-      gap: 6px;
-      padding: 8px 10px;
-      background: var(--panel);
-      border-bottom: 1px solid var(--border);
-      overflow-x: auto;
-      white-space: nowrap;
-      flex-shrink: 0;
-      align-items: center;
-    }
-    .tab {
-      padding: 6px 10px;
-      border-radius: var(--radius);
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--muted);
-      font-family: var(--font-mono);
-      font-size: 13px;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .tab.active {
-      color: var(--text);
-      border-color: var(--human);
-      background: var(--tab-active-bg);
-      font-weight: bold;
-    }
-
-    /* mIRC Win95 Switchbar */
-    [data-theme="mirc"] .tabs { padding: 4px 6px; gap: 3px; background: #c0c0c0; }
-    [data-theme="mirc"] .tab, [data-theme="mirc"] .pill {
-      border-top: 2px solid #ffffff;
-      border-left: 2px solid #ffffff;
-      border-right: 2px solid #404040;
-      border-bottom: 2px solid #404040;
-      background: #c0c0c0;
-      color: #000000;
-      padding: 3px 8px;
-    }
-    [data-theme="mirc"] .tab.active {
-      border-top: 2px solid #404040;
-      border-left: 2px solid #404040;
-      border-right: 2px solid #ffffff;
-      border-bottom: 2px solid #ffffff;
-      background: #e0e0e0;
-    }
-    [data-theme="mirc"] .topic-bar { background: #ffffff; color: #000080; border-bottom: 1px solid #808080; }
-
-    /* irssi Top Info Bar */
-    [data-theme="irssi"] .tabs { padding: 3px 8px; background: #0000aa; border-bottom: none; }
-    [data-theme="irssi"] .tab { border: none; background: transparent; color: #cccccc; padding: 2px 6px; }
-    [data-theme="irssi"] .tab.active { background: #00aaaa; color: #000000; }
-
-    /* BitchX terminal chrome */
-    .bitchx-top, .bitchx-windows-line, .bitchx-prompt,
-    .bitchx-cursor, .startup-splash { display: none; }
-    [data-theme="bitchx"] :is(.tabs, .topic-bar) { display: none; }
-    [data-theme="bitchx"] .bitchx-top {
-      display: block;
+    .bitchx-top {
       margin: 0;
       flex: none;
       padding: 5px 10px;
@@ -4275,14 +3940,13 @@ function renderHtml() {
       text-overflow: ellipsis;
     }
     .bitchx-delimiter { color: var(--ansi-cyan); }
-    [data-theme="bitchx"] :is(.bitchx-system-marker, .bitchx-notice-highlight),
-    [data-theme="bitchx"] .command-rejection::before,
+    :is(.bitchx-system-marker, .bitchx-notice-highlight),
+    .command-rejection::before,
     .bitchx-join-nick { color: var(--ansi-cyan); font-weight: bold; }
-    [data-theme="bitchx"] .command-rejection::before { content: ${JSON.stringify(BITCHX_NOTICE_BANNER)}; white-space: pre; }
-    [data-theme="bitchx"] .msg.bitchx-join { color: var(--text); }
+    .command-rejection::before { content: ${JSON.stringify(BITCHX_NOTICE_BANNER)}; white-space: pre; }
     .bitchx-join-host { color: color-mix(in srgb, var(--ansi-cyan) 70%, var(--bg)); }
     .bitchx-join-bracket { color: #808080; }
-    [data-theme="bitchx"] .startup-splash {
+    .startup-splash {
       display: block;
       flex: none;
       overflow-x: auto;
@@ -4301,22 +3965,6 @@ function renderHtml() {
     .startup-logo > span { grid-area: 1 / 1; }
     .startup-shadow { color: var(--ansi-cyan); }
 
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
-    .dot.online { background: var(--agent); }
-    .dot.busy { background: var(--status); }
-
-    .topic-bar {
-      padding: 6px 12px;
-      font-size: 12px;
-      color: var(--muted);
-      background: var(--subpanel);
-      border-bottom: 1px solid var(--border);
-      flex-shrink: 0;
-    }
-    [data-theme="erc"] .topic-bar { background: #1c1c1c; border-bottom: none; padding-bottom: 2px; }
-    .topic-text { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
-    /* Main Workspace (Supports Desktop-style Nicklist Drawer on Wide Screens for mIRC/Textual/Quassel/TheLounge) */
     .board-main {
       display: grid;
       grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
@@ -4333,57 +3981,20 @@ function renderHtml() {
       padding: 12px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
     }
-    [data-theme="bitchx"] .log { gap: 8px; }
     #localPrompts { display: contents; }
     .prompt-recovery { color: var(--text); font-size: 12px; }
     .prompt-recovery textarea { display: block; width: 100%; box-sizing: border-box; }
-    .nicklist {
-      display: none;
-      width: 145px;
-      background: var(--panel);
-      border-left: 1px solid var(--border);
-      padding: 8px;
-      font-family: var(--font-mono);
-      font-size: 12px;
-      flex-shrink: 0;
-      flex-direction: column;
-      gap: 6px;
-    }
-    @media (min-width: 680px) {
-      [data-theme="mirc"] .nicklist,
-      [data-theme="textual"] .nicklist,
-      [data-theme="thelounge"] .nicklist,
-      [data-theme="quassel"] .nicklist {
-        display: flex;
-      }
-    }
-    .workspace:has(#roster:not([hidden])) { flex-direction:column; }
-    .workspace:has(#roster:not([hidden])) .nicklist { display:none; }
-    #roster:not([hidden]) { display:flex; flex-wrap:wrap; gap:0.3em; padding:4px; border-top:1px solid var(--border); background:var(--panel); }
-    [data-theme="bitchx"] #roster { display: none; }
-    #roster button { text-align:left; font:inherit; color:var(--agent); background:transparent; border:1px solid var(--border); overflow-wrap:anywhere; }
     #recipient:not([hidden]) { font:12px var(--font-mono); padding:2px 8px; overflow-wrap:anywhere; }
-    body:has(#roster:not([hidden])) .msg .nick { white-space:normal; overflow-wrap:anywhere; }
-    @media(min-width:680px) {
-      [data-theme="mirc"] .workspace:has(#roster:not([hidden])) { flex-direction:row; }
-      [data-theme="mirc"] #roster:not([hidden]) { width:clamp(10em,20%,18em); flex-direction:column; align-content:start; border-left:1px solid var(--border); }
-    }
-    .nicklist-title {
-      font-size: 10px;
-      text-transform: uppercase;
-      color: var(--muted);
-      border-bottom: 1px solid var(--border);
-      padding-bottom: 4px;
-    }
+    body:has(#recipient:not([hidden])) .workspace { flex-direction: column; }
+    body:has(#recipient:not([hidden])) .msg .nick { white-space: normal; overflow-wrap: anywhere; }
 
     .msg { line-height: 1.45; font-size: 14px; word-break: break-word; }
     .msg .ts { color: var(--muted); font-size: 12px; margin-right: 6px; font-family: var(--font-mono); }
-    .msg .nick { font-weight: bold; font-family: var(--font-mono); }
-    .nick.human { color: var(--human); }
-    .nick.agent { color: var(--agent); }
+    .msg .nick { font-weight: bold; font-family: var(--font-mono); color: inherit; }
     .msg.system, .worker-startup { color: var(--muted); font-size: 12px; font-family: var(--font-mono); white-space: pre-wrap; }
+    .msg.bitchx-join { color: var(--text); }
     .msg.system.whois { overflow-wrap: anywhere; }
     .lobby-hint { margin: 0; padding: 4px 12px; }
     .worker-startup:has(#workerStartupPhase:not(:empty)) { padding: 4px 12px; }
@@ -4448,17 +4059,16 @@ function renderHtml() {
       .chat-link-address summary { min-block-size: 44px; }
     }
 
-    [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) {
+    .msg:is(.chat-human, .chat-agent) {
       display: grid;
       grid-template-columns: max-content fit-content(40%) minmax(0, 1fr);
       align-items: baseline;
       word-break: normal;
       overflow-wrap: anywhere;
     }
-    [data-theme="bitchx"] .msg > .chat-body { padding-inline-start: 1ch; }
-    [data-theme="bitchx"] .msg .nick { color: inherit; }
-    [data-theme="bitchx"] .chat-bracket { color: var(--ansi-blue); }
-    [data-theme="bitchx"] .chat-bracket.sent { color: var(--ansi-magenta); }
+    .msg > .chat-body { padding-inline-start: 1ch; }
+    .chat-bracket { color: var(--ansi-blue); }
+    .chat-bracket.sent { color: var(--ansi-magenta); }
 
     .command-reference {
       --reference-rule: var(--ansi-cyan, var(--human));
@@ -4509,78 +4119,15 @@ function renderHtml() {
       .reference-section dd { padding: 0; margin: 0; }
     }
 
-    /* irssi & Glowing Bear Pipe-Gutter Alignment */
-    [data-theme="irssi"] .msg, [data-theme="glowingbear"] .msg {
-      display: grid;
-      grid-template-columns: 44px 108px 1fr;
-      gap: 6px;
-      align-items: baseline;
-    }
-    [data-theme="irssi"] .msg .nick, [data-theme="glowingbear"] .msg .nick {
-      text-align: right;
-      border-right: 1px solid var(--border);
-      padding-right: 8px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-    [data-theme="irssi"] .msg.system, [data-theme="glowingbear"] .msg.system { display: block; }
-
-    /* Textual Zebra Striping */
-    [data-theme="textual"] .log { gap: 0; padding: 0; }
-    [data-theme="textual"] .msg { padding: 8px 12px; border-bottom: 1px solid #eaecef; }
-    [data-theme="textual"] .msg:nth-child(even) { background: #ffffff; }
-
-    /* Colloquy WebKit Speech Bubbles */
-    [data-theme="colloquy"] .msg.chat-human {
-      align-self: flex-end;
-      background: #cfe5ff;
-      border: 1px solid #9ec5fe;
-      border-radius: 14px 14px 2px 14px;
-      padding: 8px 12px;
-      max-width: 88%;
-    }
-    [data-theme="colloquy"] .msg.chat-agent {
-      align-self: flex-start;
-      background: #ffffff;
-      border: 1px solid #cbd5e1;
-      border-radius: 14px 14px 14px 2px;
-      padding: 8px 12px;
-      max-width: 92%;
-      box-shadow: 0 1px 2px rgba(0,0,0,0.05);
-    }
-    [data-theme="colloquy"] .msg.system { text-align: center; }
-
-    /* Quassel "New Messages" Marker */
-    .new-marker {
-      display: none;
-      align-items: center;
-      text-align: center;
-      color: #d9534f;
-      font-size: 11px;
-      font-family: var(--font-mono);
-      margin: 4px 0;
-    }
-    .new-marker::before, .new-marker::after {
-      content: "";
-      flex: 1;
-      border-bottom: 1px solid #d9534f;
-    }
-    .new-marker::before { margin-right: 8px; }
-    .new-marker::after { margin-left: 8px; }
-    [data-theme="quassel"] .new-marker { display: flex; }
-
     /* Status / Telemetry Bar */
     .status-bar {
-      display: none;
-      padding: 3px 12px;
+      display: block;
+      padding: 3px 10px;
       white-space: nowrap;
       font: 12px/1.35 var(--font-mono);
-      background: var(--telemetry-bg, var(--panel));
-      border-top: 1px solid var(--border);
+      background: var(--telemetry-bg);
+      color: var(--ansi-white);
     }
-    .status-bar:has(> .status-fields > :not([hidden], .bitchx-telemetry)),
-    [data-theme="bitchx"] .status-bar { display: block; }
     .status-fields {
       display: flex;
       flex-wrap: wrap;
@@ -4591,17 +4138,6 @@ function renderHtml() {
     }
     /* All visible groups share the same flex lines, in DOM order. */
     .status-fields > div { display: contents; }
-    [data-theme="bitchx"] :is(.status-line, .session-readout),
-    body:not([data-theme="bitchx"]) .bitchx-telemetry { display: none; }
-    .status-line { color: var(--status); }
-    [data-theme="irssi"] .status-bar { color: #ffffff; border-top: none; }
-    [data-theme="erc"] .status-bar { color: var(--text); }
-    :is([data-theme="irssi"], [data-theme="erc"]) .status-line { color: inherit; }
-    [data-theme="bitchx"] .status-bar {
-      padding: 3px 10px;
-      border: 0;
-      color: var(--ansi-white);
-    }
     .status-fields > div > span {
       flex: none;
       max-width: 100%;
@@ -4612,17 +4148,17 @@ function renderHtml() {
     }
     .extension-status > span { display: flex; }
 
-    [data-theme="bitchx"] .bitchx-windows-line {
+    .bitchx-windows-line {
       display: flex;
       flex: none;
       flex-wrap: wrap;
       align-items: center;
       gap: 0 1ch;
       padding: 3px 10px;
+      background: #061529;
       color: var(--ansi-white);
       font: 12px/1.35 var(--font-mono);
     }
-    .bitchx-windows-line { background: #061529; }
     .bitchx-identity, .bitchx-prompt {
       overflow: hidden;
       white-space: nowrap;
@@ -4660,11 +4196,11 @@ function renderHtml() {
     }
     @media ${narrowChat} {
       .bitchx-windows { flex-basis: 100%; }
-      [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) {
+      .msg:is(.chat-human, .chat-agent) {
         grid-template-columns: max-content minmax(0, 1fr);
       }
-      [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) > .ts:empty { margin-right: 0; }
-      [data-theme="bitchx"] .msg:is(.chat-human, .chat-agent) > .chat-body {
+      .msg:is(.chat-human, .chat-agent) > .ts:empty { margin-right: 0; }
+      .msg:is(.chat-human, .chat-agent) > .chat-body {
         grid-column: 1 / -1;
         padding-inline-start: 0;
       }
@@ -4673,7 +4209,7 @@ function renderHtml() {
       .bitchx-windows button { min-height: 44px; }
     }
     @media ${narrowChat} and (pointer: coarse) {
-      [data-theme="bitchx"] .bitchx-windows-line { padding-block: 0; }
+      .bitchx-windows-line { padding-block: 0; }
     }
 
     .pill {
@@ -4690,15 +4226,10 @@ function renderHtml() {
       display: flex;
       flex-wrap: wrap;
       gap: 2px 8px;
-      padding: 8px 10px;
-      background: var(--panel);
-      border-top: 1px solid var(--border);
+      padding: 0 10px;
       flex-shrink: 0;
       align-items: center;
     }
-    [data-theme="erc"] .composer { background: var(--bg); border-top: none; padding-top: 4px; }
-    .erc-prompt { display: none; color: #87afff; font-family: var(--font-mono); font-weight: bold; }
-    [data-theme="erc"] .erc-prompt { display: inline; }
 
     .composer-entry { position: relative; display: flex; flex: 1; min-width: 0; }
     .composer #input:focus-visible { outline: 2px solid var(--status); outline-offset: -2px; }
@@ -4771,29 +4302,16 @@ function renderHtml() {
       background: var(--bg);
       color: var(--text);
     }
-    [data-theme="mirc"] input[type="text"], [data-theme="mirc"] #input {
-      border-top: 2px solid #808080;
-      border-left: 2px solid #808080;
-      border-right: 2px solid #ffffff;
-      border-bottom: 2px solid #ffffff;
-    }
-    [data-theme="erc"] input[type="text"], [data-theme="erc"] #input { border: none; padding: 6px 4px; outline: none; }
-
-    [data-theme="bitchx"] .composer {
-      padding: 0 10px;
-      border: 0;
-      background: transparent;
-    }
-    [data-theme="bitchx"] .bitchx-prompt {
+    .bitchx-prompt {
       display: block;
       max-width: min(24ch, 30%);
       color: var(--ansi-cyan);
     }
     /* The selected channel is already in the BitchX header and window list. */
     @media (max-width: 400px) {
-      [data-theme="bitchx"] .bitchx-prompt { display: none; }
+      .bitchx-prompt { display: none; }
     }
-    [data-theme="bitchx"] #input {
+    #input {
       padding: 6px 0;
       border: 0;
       border-radius: 0;
@@ -4801,15 +4319,15 @@ function renderHtml() {
       caret-color: var(--ansi-white);
       caret-shape: block;
     }
-    [data-theme="bitchx"] .composer #input:focus-visible {
+    .composer #input:focus-visible {
       outline-color: transparent;
       box-shadow: inset 0 -2px var(--muted);
     }
     @media (forced-colors: active) {
-      [data-theme="bitchx"] .composer #input:focus-visible { outline-color: Highlight; }
+      .composer #input:focus-visible { outline-color: Highlight; }
     }
     /* Keep native editing. Draw the resting block only while the input is empty. */
-    [data-theme="bitchx"] .bitchx-cursor {
+    .bitchx-cursor {
       display: block;
       position: absolute;
       inset-inline-start: 0;
@@ -4820,7 +4338,7 @@ function renderHtml() {
       background: var(--ansi-white);
     }
     @supports (caret-shape: block) {
-      [data-theme="bitchx"] #input:focus + .bitchx-cursor { display: none; }
+      #input:focus + .bitchx-cursor { display: none; }
     }
 
     .session-notice {
@@ -4894,31 +4412,10 @@ function renderHtml() {
       button.needs-reply { min-width: 44px; }
     }
     [hidden] { display: none !important; }
-    @media (max-width: 580px) {
-      .session-group input[type="text"] { flex: 1 1 8em; }
-    }
   </style>
 </head>
-<body data-theme="${DEFAULT_THEME}">
+<body>
   <h1 class="bitchx-top" id="bitchxTop"><span id="bitchxTopChannel">#lobby</span> <span class="bitchx-delimiter">(+imn)</span><span id="bitchxTopTopic"></span></h1>
-  <!-- mIRC Windows 95 MDI Chrome -->
-  <div class="mirc-chrome">
-    <div class="mirc-titlebar">
-      <span id="mircTitle">troutline - [#lobby]</span>
-      <div class="mirc-winbtns"><span>_</span><span>□</span><span>×</span></div>
-    </div>
-  </div>
-
-  <!-- macOS Traffic Light Window Chrome (Textual & Colloquy) -->
-  <div class="mac-titlebar">
-    <div class="traffic-lights"><span class="tl-red"></span><span class="tl-yel"></span><span class="tl-grn"></span></div>
-    <span id="macTitle">troutline / #lobby</span>
-    <span style="width:36px"></span>
-  </div>
-
-  <!-- Glowing Bear Hotlist -->
-  <div class="gb-hotlist" id="gbHotlist"></div>
-
   <template id="bitchxSplash">
     <section class="startup-splash" aria-label="troutline startup">
       <div class="startup-frame" aria-hidden="true">
@@ -4950,11 +4447,6 @@ function renderHtml() {
     </section>
   </template>
 
-  <div class="tabs" id="tabs"></div>
-  <div class="topic-bar" id="topicBar" hidden>
-    <span class="topic-text" id="topicText"></span>
-  </div>
-
   <div class="board-main">
     <div class="worker-startup"><span id="workerStartupPhase" role="status"></span><span id="workerStartupTime" aria-live="off"></span></div>
     <div class="workspace">
@@ -4965,8 +4457,6 @@ function renderHtml() {
         </div>
         <div id="localPrompts"></div>
       </div>
-      <aside class="nicklist" id="nicklist"></aside>
-      <aside id="roster" aria-label="Channel members" hidden></aside>
     </div>
     <div>
       <div class="session-notice" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
@@ -4979,8 +4469,6 @@ function renderHtml() {
       </div>
       <div class="status-bar">
         <div class="status-fields">
-          <div class="status-line" id="statusLine" hidden></div>
-          <div class="session-readout" id="sessionReadout" hidden></div>
           <div class="bitchx-telemetry" id="bitchxTelemetry">
             <span id="bitchxWindow"></span>
             <span id="bitchxModel"></span>
@@ -5013,7 +4501,6 @@ function renderHtml() {
     <p id="screenshotCaption" tabindex="0"></p>
   </dialog>
   <form class="composer" onsubmit="handleSubmit(event)">
-    <span class="erc-prompt">ERC&gt;</span>
     <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
     <div class="composer-entry">
       <textarea id="input" rows="1" aria-label="Message #lobby" aria-autocomplete="list" aria-controls="slashList"
@@ -5035,9 +4522,7 @@ function renderHtml() {
 <script src="/chat-markdown.js"></script>
 <script>
   const localNick = "rob";
-  const themes = ${JSON.stringify(VALID_THEMES)};
   let currentChannel = localStorage.getItem("pi_troutline_channel") || "lobby";
-  let currentTheme;
   let plainView = localStorage.getItem('pi_troutline_view') === 'plain';
   let channels = [];
   let closedRooms = [];
@@ -5087,8 +4572,6 @@ function renderHtml() {
   }
   // A fresh channel snapshot has new objects, so its first status is always applied.
   const appliedStatus = new WeakMap();
-  let timerHandle;
-  let clockHandle;
   let startupTimer;
   let channelUpdates = 0;
   let rosterNeedsRefresh = false;
@@ -5127,7 +4610,6 @@ function renderHtml() {
   let uiFetch;
   let uiSubmission;
   const uiDeliveryUnknown = 'Could not confirm delivery. Check the current request before answering again.';
-  let tabMarkup;
   const boardNames = ${JSON.stringify(BOARD_NAMES)};
   const browserChatCommands = ${JSON.stringify(Object.keys(BROWSER_CHAT_COMMANDS))};
   const workerSessionNames = ${JSON.stringify(workerSessionNames)};
@@ -5257,25 +4739,6 @@ function renderHtml() {
     const time = formatLocalTime(new Date());
     el('bitchxClock').dateTime = time;
     el('bitchxClock').textContent = '[' + time + ']';
-  }
-
-  function applyTheme(theme) {
-    const pinned = logPinned();
-    currentTheme = themes.includes(theme) ? theme : ${JSON.stringify(DEFAULT_THEME)};
-    localStorage.setItem('pi_troutline_theme', currentTheme);
-    document.body.setAttribute('data-theme', currentTheme);
-    const bitchx = currentTheme === 'bitchx';
-    composer.placeholder = bitchx ? '' : 'Message channel, or type / for commands…';
-    clearInterval(clockHandle);
-    if (bitchx) {
-      clearInterval(timerHandle);
-      updateClock();
-      clockHandle = setInterval(updateClock, 1000);
-    }
-    renderTabs();
-    updateComposer();
-    prependStartupSplash();
-    if (pinned) log.scrollTop = log.scrollHeight;
   }
 
   const escapeHtml = ${escapeHtml.toString()};
@@ -5648,74 +5111,19 @@ function renderHtml() {
     if (dialog.open && sessionDialogGuard && !sessionDialogGuard()) dialog.close();
   }
 
-  function renderTabs() {
+  function renderBoard() {
     closeStaleSessionDialog();
     const cur = currentRoom();
     renderWorkerStartup(cur);
     renderScreenshot();
     composer.setAttribute('aria-label', 'Message #' + currentChannel);
     el('lobbyHint').hidden = currentChannel !== 'lobby';
-    renderRoster(cur);
+    renderRecipient(cur);
     const target = primaryTarget(cur);
     syncWorkerUi(target);
     const status = target?.status || 'idle';
     const pinned = logPinned();
-    if (currentTheme === 'bitchx') {
-      renderBitchx(cur, target, controlsConnected ? status : 'disconnected');
-      renderControls();
-      if (pinned) log.scrollTop = log.scrollHeight;
-      return;
-    }
-    const markup = channels.map((c, idx) => {
-      const active = c.name === currentChannel ? "active" : "";
-      const dotClass = c.busy ? "busy" : (c.online ? "online" : "");
-      const label = currentTheme === "irssi"
-        ? \`[\${idx + 1}:#\${c.name}\${c.busy ? "*" : ""}]\`
-        : \`#\${c.name}\`;
-      const showDot = !["irssi", "erc", "mirc"].includes(currentTheme);
-      const waiting = waitingTarget(c);
-      const reply = waiting ? \`<button type="button" class="tab needs-reply" value="!\${c.name}" data-request="\${escapeHtml(replyTargetKey(waiting))}" aria-label="Open Pi reply in \${escapeHtml(destinationLabel(waiting))}" onclick="jumpToReply('\${c.name}', this.getAttribute('data-request'))">!</button>\` : '';
-      return \`<button class="tab \${active}" value="\${c.name}" onclick="switchChannel('\${c.name}', { focusComposer: true })">\${showDot ? \`<span class="dot \${dotClass}"></span>\` : ""}\${label}</button>\${reply}\`;
-    }).join("");
-    if (markup !== tabMarkup) {
-      const tabs = el('tabs');
-      const focused = document.activeElement;
-      const focus = tabs.contains(focused) && focused.value;
-      const key = focus && focused.getAttribute('data-request');
-      const jump = key && replyJump?.focus?.() && replyJump;
-      const activity = focusActivity;
-      tabs.innerHTML = tabMarkup = markup;
-      if (focus) {
-        const buttons = Array.from(tabs.children);
-        const same = buttons.find(button => button.value === focus && button.getAttribute('data-request') === key);
-        (same || buttons.find(button => button.value === focus.replace(/^!/, '')))?.focus();
-        // Only our refocus of the same request may carry the opening focus guard forward.
-        if (jump && replyJump === jump && key === replyTargetKey(jump.target) &&
-            same === document.activeElement && focusActivity === activity + 1)
-          jump.focus = composerFocusIfUnchanged();
-      }
-    }
-
-    // Glowing Bear hotlist
-    const gb = document.getElementById("gbHotlist");
-    gb.innerHTML = channels.map((c, idx) => \`<span>[\${idx + 1}: \${controlsConnected && c.waiting ? '!' : ''}#\${c.name}\${c.busy ? " (act)" : ""}]</span>\`).join(" ");
-
-    if (cur) {
-      el('topicBar').hidden = !cur.topic;
-      el('topicText').textContent = cur.topic || '';
-      el('mircTitle').textContent = \`troutline - [#\${cur.name}]\`;
-      el('macTitle').textContent = \`troutline / #\${cur.name}\`;
-
-      // Nicklist Sidebar (Desktop mIRC / Textual / The Lounge / Quassel)
-      const agentNick = cur.type === "lobby" ? "@dispatcher" : \`@\${cur.name}\`;
-      el('nicklist').innerHTML = \`
-        <div class="nicklist-title">Users (2)</div>
-        <div style="color:var(--agent);font-weight:bold;">\${agentNick}</div>
-        <div style="color:var(--human);">+rob</div>
-      \`;
-
-      updateStatus(cur.name, status, status !== 'compacting' && target?.busy, target?.turnStart);
-    }
+    renderBitchx(cur, target, controlsConnected ? status : 'disconnected');
     renderControls();
     if (pinned) log.scrollTop = log.scrollHeight;
   }
@@ -5734,22 +5142,6 @@ function renderHtml() {
     const prefix=/^\\s*(?:[A-Za-z0-9_][A-Za-z0-9_-]*:(?:\\s+|$)|[A-Za-z0-9_-]+$)/.exec(composer.value);
     composer.value=nick+': '+composer.value.slice(prefix?.[0].length || 0);
     composer.focus();composer.setSelectionRange(nick.length+2,nick.length+2);updateDraft();
-  }
-  function renderRoster(room) {
-    const roster=el('roster'); roster.hidden=!room?.members;
-    if (roster.hidden) {el('recipient').hidden=true;return;}
-    const signature=scanRoster(room)+room.members.map(m=>m.id+String(m.waiting)).join();
-    if (roster.signature!==signature) {
-      roster.signature=signature;
-      roster.replaceChildren(...room.members.map(m=>{
-        const primary=m.id===room.defaultMemberId;
-        const status = !controlsConnected || reconciling ? 'last known'
-          : m.status === 'compacting' || (m.busy && m.status === 'idle') ? 'busy' : m.status;
-        const b=workerUiText('button',(primary?'@':'')+m.nick+' ['+(primary?'default, ':'')+status+(m.waiting?', needs reply':'')+']');
-        b.type='button';b.setAttribute('data-member-nick',m.nick);b.onclick=()=>insertNick(m.nick);return b;
-      }));
-    }
-    renderRecipient(room);
   }
   function renderRecipient(room=currentRoom()) {
     const line=el('recipient');line.hidden=!room?.members;
@@ -5988,21 +5380,17 @@ function renderHtml() {
     });
   }
 
-  function renderStatusFields(group, fields) {
-    group.replaceChildren(...fields.flatMap((field, i) => i ? [' ', field] : [field]));
-    group.hidden = fields.length === 0;
-  }
-
   function renderExtensionStatuses(statuses) {
     const strip = el('extensionStatus');
     if (strip.children.length === statuses.length && statuses.every((text, i) => strip.children[i].firstElementChild.textContent === text)) return;
     const pinned = logPinned();
-    renderStatusFields(strip, statuses.map(text => {
+    strip.replaceChildren(...statuses.flatMap((text, i) => {
       const entry = document.createElement('span');
       entry.title = text;
       entry.append('[', workerUiText('span', text), ']');
-      return entry;
+      return i ? [' ', entry] : [entry];
     }));
+    strip.hidden = statuses.length === 0;
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
@@ -6022,8 +5410,8 @@ function renderHtml() {
   function endReplyJump() {
     clearReplyJump();
     primaryUiFetch = undefined;
-    renderTabs();
-    document.querySelector(currentTheme === 'bitchx' ? '#bitchxWindows [aria-current="true"]' : '#tabs .active')?.focus();
+    renderBoard();
+    document.querySelector('#bitchxWindows [aria-current="true"]')?.focus();
   }
 
   function unavailableReplyJump(result = uiSubmission ? 'Waiting for reply delivery…' : 'That Pi request is no longer available.') {
@@ -6182,7 +5570,7 @@ function renderHtml() {
         uiFetch = undefined;
         if (selection === primaryUiSelection) primaryUiFetch = undefined;
       }
-      renderTabs();
+      renderBoard();
     } catch { /* The event stream can refresh later. */ }
     if (uiForm === form) {
       form.sending = false;
@@ -6208,7 +5596,6 @@ function renderHtml() {
   function renderControls() {
     const channel = primaryTarget();
     const view = controlsConnected && !(channel?.roomId && reconciling) ? channel?.controlView || null : null;
-    const hasSession = channel?.type === 'rpc' || channel?.type === 'attached';
     if (view !== controlView || controlToken !== channel?.targetToken) {
       controlView = view;
       controlToken = channel?.targetToken;
@@ -6222,8 +5609,6 @@ function renderHtml() {
     const wait = el('newSessionWait');
     if (wait.textContent !== waitText) wait.textContent = waitText;
     el('newSessionNotice').hidden = !waitText;
-    const readout = hasSession && view && channel.readout;
-    renderStatusFields(el('sessionReadout'), readout ? formatReadoutFields(readout).map(text => workerUiText('span', text)) : []);
     renderSlash();
   }
 
@@ -6246,13 +5631,6 @@ function renderHtml() {
           }
         }
       }
-    }
-    const theme = /^\\/theme\\s/i.exec(text);
-    if (theme) {
-      const arg = text.slice(theme[0].length).trim();
-      const query = arg.toLowerCase();
-      if (query === 'list' || themes.includes(query)) return;
-      if (cursor >= theme[0].length && !/\\s/.test(arg)) return { kind: 'theme', token: arg };
     }
     const token = text.split(/\\s/, 1)[0];
     if (token.toLowerCase() === '/compact' && text.trimEnd() !== token) return;
@@ -6339,7 +5717,7 @@ function renderHtml() {
     const { token, kind } = target;
     const query = token.toLowerCase();
     const matches = kind === 'cwd' ? cwdMatches(target.name, query) :
-      (kind === 'theme' ? themes : slashCommandNames())
+      slashCommandNames()
         .map(name => ({ name, rank: slashRank(name, query) }))
         .filter(match => match.rank >= 0)
         .sort((a, b) => a.rank - b.rank || Number(b.name === token) - Number(a.name === token))
@@ -6352,7 +5730,7 @@ function renderHtml() {
     slashKind = kind;
     slashMatches = matches;
     const list = el('slashList');
-    list.setAttribute('aria-label', kind === 'cwd' ? 'Host directories' : kind === 'theme' ? 'Themes' : 'Slash commands');
+    list.setAttribute('aria-label', kind === 'cwd' ? 'Host directories' : 'Slash commands');
     list.replaceChildren(...matches.map((name, i) => {
       const option = document.createElement('li');
       option.id = 'slash-option-' + i;
@@ -6450,12 +5828,11 @@ function renderHtml() {
       updateDraft();
       return;
     }
-    const prefix = kind === 'theme' ? '/theme ' + name : name;
-    const suffix = kind === 'theme' ? '' : composer.value.slice(token.length) ||
+    const suffix = composer.value.slice(token.length) ||
       (Object.hasOwn(sessionAliases, name) && !sessionAliases[name].args ? '' : ' ');
-    composer.value = prefix + suffix;
+    composer.value = name + suffix;
     composer.focus();
-    const end = prefix.length + (suffix ? 1 : 0);
+    const end = name.length + (suffix ? 1 : 0);
     composer.setSelectionRange(end, end);
     updateDraft();
   }
@@ -6486,7 +5863,7 @@ function renderHtml() {
 
   function slashKey(event) {
     if (event.key === 'Enter' && ['/whois', ...browserChatCommands].includes(composer.value.trimStart().split(/\\s/, 1)[0].toLowerCase())) return;
-    if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/clearqueue', '/theme', ...workerSessionNames].includes(composer.value.trim().toLowerCase())) return;
+    if (event.key === 'Enter' && ['/scan', '/kill', '/help', '/session', '/clearqueue', ...workerSessionNames].includes(composer.value.trim().toLowerCase())) return;
     renderSlash();
     if (event.key === 'Escape' && (slashMatches.length ||
         (cwdLookup && !cwdLookup.paths && slashCompletion()?.name === cwdLookup.name))) {
@@ -6564,34 +5941,6 @@ function renderHtml() {
     showControlResult(nick + 'Thinking: ' + status.level + counts + state);
   }
 
-  function updateStatus(ch, status, busy, turnStart) {
-    if (ch !== currentChannel) return;
-    if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
-
-    const renderBar = () => {
-      const pinned = logPinned();
-      const elapsed = (busy && turnStart) ? \` \${((Date.now() - turnStart) / 1000).toFixed(1)}s\` : "";
-      const state = status || "idle";
-      let fields = [];
-      if (currentTheme === "irssi") {
-        const chIdx = Math.max(1, channels.findIndex(c => c.name === ch) + 1);
-        const timeStr = new Date().toTimeString().slice(0, 5);
-        fields = [\`[\${timeStr}]\`, '[rob(+i)]', \`[\${chIdx}:#\${ch}]\`, \`[\${state}\${elapsed}]\`];
-      } else if (currentTheme === "erc") {
-        fields = [\`-U:--- #\${ch} (ERC:rob [pi-lan])---\${state}\${elapsed}---------\`];
-      } else if (state !== "idle") {
-        fields = [\`* \${ch} \${state}\${elapsed}\`];
-      }
-      renderStatusFields(el('statusLine'), fields.map(text => workerUiText('span', text)));
-      if (pinned) log.scrollTop = log.scrollHeight;
-    };
-
-    renderBar();
-    if (busy && turnStart) {
-      timerHandle = setInterval(renderBar, 500);
-    }
-  }
-
   function logPinned() {
     return log.scrollHeight - log.clientHeight - log.scrollTop <= 2;
   }
@@ -6615,7 +5964,7 @@ function renderHtml() {
   }
 
   function prependStartupSplash() {
-    if (showedStartup || currentTheme !== 'bitchx' || !logChannel || loadingHistory) return;
+    if (showedStartup || !logChannel || loadingHistory) return;
     showedStartup = true;
     log.prepend(el('bitchxSplash').content.cloneNode(true));
   }
@@ -6924,7 +6273,7 @@ function renderHtml() {
     const time = hhmm ? "[" + hhmm + "]" : "";
     const presentation = m.presentation;
     let refreshScreenshotMarker;
-    if (m.kind === 'system' && currentTheme === 'bitchx' && presentation?.type === 'worker-join') {
+    if (m.kind === 'system' && presentation?.type === 'worker-join') {
       div.className = 'msg system bitchx-join';
       const stamp = workerUiText('span', time);
       stamp.className = 'ts';
@@ -6940,15 +6289,12 @@ function renderHtml() {
         workerUiText('span', ' has joined #' + m.channel + joinDuration(presentation.startupMs))]) div.appendChild(part);
     } else if (m.kind === "system") {
       div.className = presentation === 'whois' ? 'msg system whois' : 'msg system';
-      let prefix = "* ";
-      if (currentTheme === "bitchx") prefix = '<span class="bitchx-system-marker">' + bitchxNoticeBanner.trimEnd() + '</span> ';
-      else if (currentTheme === "mirc") prefix = "*** ";
-      else if (currentTheme === "irssi" || currentTheme === "glowingbear") prefix = "--> ";
+      const prefix = '<span class="bitchx-system-marker">' + bitchxNoticeBanner.trimEnd() + '</span> ';
       // Render only the board's marked reference. If the copy changes in a
       // later build, the saved notice still shows its original text.
       let body = presentation === 'command-reference' && m.text === commandReference.text
         ? commandReference.html : escapeHtml(m.text);
-      if (currentTheme === 'bitchx' && presentation?.type === 'notice') {
+      if (presentation?.type === 'notice') {
         const { start, end, detailsStart } = presentation;
         body = escapeHtml(m.text.slice(0, start)) + '<span class="bitchx-notice-highlight">' +
           escapeHtml(m.text.slice(start, end)) + '</span>' + escapeHtml(m.text.slice(end, detailsStart));
@@ -6963,13 +6309,8 @@ function renderHtml() {
       const cls = isHuman ? "human" : "agent";
       div.className = \`msg \${isHuman ? "chat-human" : "chat-agent"}\`;
       const nick = escapeHtml(m.author + (m.targetMemberId && m.nickAtWrite ? ' → ' + m.nickAtWrite : ''));
-      let nickDisplay = nick;
-      if (currentTheme === "textual" || currentTheme === "colloquy") {
-        nickDisplay = \`\${nick}:\`;
-      } else if (currentTheme !== "irssi" && currentTheme !== "glowingbear") {
-        const bracket = isHuman && m.author === localNick ? 'chat-bracket sent' : 'chat-bracket';
-        nickDisplay = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
-      }
+      const bracket = isHuman && m.author === localNick ? 'chat-bracket sent' : 'chat-bracket';
+      const nickDisplay = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
       const formatted = chatMarkdown(m);
       const savedScreenshot = m.id && m.kind === 'chat' && m.assistant === false && presentation === 'screenshot' &&
         (m.text === screenshotMarkerText || m.text.endsWith('\\n' + screenshotMarkerText));
@@ -7039,15 +6380,7 @@ function renderHtml() {
       for (const m of msgs) if (m.generation !== generation) appendMsgDom(m, history);
       msgs = msgs.filter(m => m.generation === generation);
     }
-    msgs.forEach((m, idx) => {
-      if (idx === Math.max(0, msgs.length - 2) && msgs.length > 2) {
-        const marker = document.createElement('div');
-        marker.className = 'new-marker';
-        marker.textContent = 'New Messages';
-        appendLog(marker);
-      }
-      appendMsgDom(m);
-    });
+    for (const m of msgs) appendMsgDom(m);
   }
 
   async function readHistory(name, fence, signal) {
@@ -7105,7 +6438,7 @@ function renderHtml() {
       el('replyJumpDone').hidden = false;
       showWorkerUiResult('Opening reply in ' + destinationLabel(jump.target) + '…');
       if (sameLog && !historyFailed) {
-        renderTabs();
+        renderBoard();
         return;
       }
     }
@@ -7140,7 +6473,7 @@ function renderHtml() {
     // Leave local rows, the status, and notices produced during the request in place.
     const historyNodes = Array.from(log.children).filter(node => node !== localRows && node !== historyNotice);
     renderLocalPrompts();
-    renderTabs();
+    renderBoard();
     updateComposer();
     if (!sameLog || pinnedAtStart) log.scrollTop = log.scrollHeight;
     if (shouldFocus) composer.focus({ preventScroll: true });
@@ -7189,7 +6522,7 @@ function renderHtml() {
     if (reconciling && !disconnected && snapshot) {
       reconciling=false;controlsConnected=true;
       appendMsgDom({channel:name,kind:'system',text:'Reconnected. Catch-up is limited to the latest 120 rows.'});
-      renderTabs();
+      renderBoard();
     }
     renderRecipient();
     renderScreenshot();
@@ -7213,7 +6546,7 @@ function renderHtml() {
       // Keep the old roster for preview only when refresh fails.
     }
     if (channels === previous) return false;
-    renderTabs();
+    renderBoard();
     return true;
   }
 
@@ -7255,7 +6588,7 @@ function renderHtml() {
         const member = nick ? room.members.find(m => m.nick === nick) : room.members.find(m => m.id === room.defaultMemberId);
         return member ? {target:memberTarget(room,member)} : {error:'Unknown member: '+nick+'.'};
       }
-      if (['/invite','/topic','/help','/theme'].includes(cmd) || (cmd==='/kill' && named!=='--nick') || (cmd==='/open' && named!=='--nick')) return {target:room};
+      if (['/invite','/topic','/help'].includes(cmd) || (cmd==='/kill' && named!=='--nick') || (cmd==='/open' && named!=='--nick')) return {target:room};
       const nick = cmd==='/followup' ? addressPrompt(text.trimStart().slice(token.length).trimStart(), room.name).nick
         : ['/open','/kill'].includes(cmd) && named==='--nick' ? words[2]?.toLowerCase()
         : namedCommand ? (named || room.name).toLowerCase()
@@ -7566,9 +6899,6 @@ function renderHtml() {
     }
     if (scopedSessionCommand && !stillTarget()) return;
     if (!scopedSessionCommand && text !== openAllCommand && epoch !== controlEpoch) return;
-    if (data.setTheme) {
-      applyTheme(data.setTheme);
-    }
     if (data.switchTo || (!shared && data.generation)) {
       await loadChannels();
       if (!current() || epoch !== controlEpoch || (data.generation && data.generation !== channels.find(c => c.name === submittedChannel)?.generation)) return;
@@ -7729,7 +7059,7 @@ function renderHtml() {
   es.addEventListener("error", () => {
     connectionEpoch++;disconnected=true;controlsConnected = false;
     tailSequence = 0;
-    renderTabs();
+    renderBoard();
   });
   es.addEventListener("channels", (e) => {
     const catchUp=disconnected;
@@ -7739,25 +7069,27 @@ function renderHtml() {
     controlsConnected = !reconciling || !currentRoom()?.members;
     if (logChannel && !channels.some(c => c.name === currentChannel)) void switchChannel('lobby');
     else if (catchUp || (logChannel && !sameHistoryFence(currentRoom(), { roomId: logRoomId, generation: logGeneration }))) void switchChannel(currentChannel, { refresh: catchUp });
-    else renderTabs();
+    else renderBoard();
   });
   es.addEventListener("status", (e) => {
     const s = JSON.parse(e.data);
     channelUpdates++;
     const ch = channels.find(c => c.name === s.channel);
-    // Other themes refresh their clock or elapsed status on every event.
-    if (!ch || (currentTheme === 'bitchx' && appliedStatus.get(ch) === e.data)) return;
+    if (!ch || appliedStatus.get(ch) === e.data) return;
     if (ch.controlView !== s.controlView) ch.slashNames = [];
     Object.assign(ch, s, { startup: startupClock(s.startup, ch.startup) });
     appliedStatus.set(ch, e.data);
     const cached = historyCache.get(ch.name);
     if (cached && !sameHistoryFence(ch, cached)) historyCache.delete(ch.name);
     if (ch.name === logChannel && !sameHistoryFence(ch, { roomId: logRoomId, generation: logGeneration })) void switchChannel(ch.name);
-    else renderTabs();
+    else renderBoard();
   });
 
   (async () => {
-    applyTheme(localStorage.getItem('pi_troutline_theme'));
+    updateClock();
+    setInterval(updateClock, 1000);
+    renderBoard();
+    updateComposer();
     const focusOnStart = composerFocusIfUnchanged();
     const activityAtStart = composerActivity;
     await loadChannels();

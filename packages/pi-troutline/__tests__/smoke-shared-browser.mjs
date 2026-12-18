@@ -306,8 +306,8 @@ export async function browser(h, name) {
     await cdp('Network.setExtraHTTPHeaders', { headers: { 'x-browser-proof': proxy.key } });
     await cdp('Page.navigate', { url: `http://127.0.0.1:${proxy.port}` });
     await until(
-      `document.querySelector('#input')?.getAttribute('aria-label') === 'Message #lobby' && document.querySelector('#bitchxWindows button,#tabs button')`,
-      'board composer and tabs',
+      `document.querySelector('#input')?.getAttribute('aria-label') === 'Message #lobby' && document.querySelector('#bitchxWindows button')`,
+      'board composer and channel windows',
     );
   } catch (error) {
     await close();
