@@ -598,19 +598,31 @@ try {
     const { id, targetToken, controlView: view, generation } = await member(nick);
     return { roomId, revision, memberId: id, targetToken, view, generation };
   };
-  const [primary, guest] = (await fs.readFile(startsFile, 'utf8'))
-    .trim()
-    .split('\n')
-    .slice(-2)
-    .map((line) => JSON.parse(line));
+  const starts = async () =>
+    (await fs.readFile(startsFile, 'utf8'))
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+  const [primary, guest] = (await starts()).slice(-2);
+  const teamPids = new Set([primary.pid, guest.pid]);
   const teamPrompts = async () =>
     (await fs.readFile(h.env.TEST_PI_WIRE, 'utf8'))
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line))
-      .filter(
-        ({ pid, record }) => [primary.pid, guest.pid].includes(pid) && record.type === 'prompt',
-      );
+      .filter(({ pid, record }) => teamPids.has(pid) && record.type === 'prompt');
+  const freshTeamSession = async (nick) => {
+    const before = await teamFence(nick);
+    const switched = await send(`/new ${nick}`, before);
+    assert(switched.ok && typeof switched.generation === 'string');
+    assert.notEqual(switched.generation, before.generation);
+    await until(
+      `currentRoom().members.some(m => m.id === ${JSON.stringify(before.memberId)} &&
+        m.generation === ${JSON.stringify(switched.generation)} && m.controlView &&
+        m.controlView !== ${JSON.stringify(before.view)})`,
+      `browser observed new ${nick} generation and view`,
+    );
+  };
   await dom(`${tab('_team')}.click()`);
   await until(
     `!document.getElementById('screenshotPick').hidden`,
@@ -621,19 +633,24 @@ try {
   assert((await send('hold run', await teamFence('_team'))).ok);
   await until('currentRoom().busy', 'primary busy');
   posts.length = 0;
+  dialog = undefined;
   await pick();
   await edit(' Review: browser named ');
+  await freshTeamSession('review');
   await key();
   await until(shows(started), 'shared picker sent to review');
   assert((await send('/stop', await teamFence('_team'))).ok);
   await until('!currentRoom().busy', 'shared room idle');
   await stage('paste');
   await edit('unnamed default caption');
+  await freshTeamSession('_team');
   await key();
-  await until(shows(started), 'shared paste sent to default');
+  await until(shows(started), 'shared paste sent to default after /new');
   await stage('drop');
+  await freshTeamSession('_team');
   await key();
-  await until(shows(started), 'shared drop sent image-only to default');
+  await until(shows(started), 'shared drop sent image-only to default after /new');
+  assert.equal(dialog, undefined, 'shared screenshot drafts did not ask about /new');
   await until(`${buttons}.length === 3`, 'shared markers have local previews');
   const routed = await teamPrompts();
   assert.deepEqual(
@@ -696,24 +713,57 @@ try {
   await until('!screenshot.sending', 'shared image read discarded');
   assert.equal(await dom(`${field}.value`), 'different recipient while reading');
 
-  await edit('review: original session');
-  const previousGuest = await teamFence('review');
-  const switched = await send('/new review', previousGuest);
-  assert(
-    switched.ok &&
-      typeof switched.generation === 'string' &&
-      switched.generation !== previousGuest.generation,
-  );
-  await until(
-    `(() => {
-    const target = sendTarget('review: original session').target;
-    return target?.generation === ${JSON.stringify(switched.generation)} &&
-      target.controlView && target.controlView !== ${JSON.stringify(previousGuest.view)};
-  })()`,
-    'browser observed new guest generation and view',
-  );
+  assert.deepEqual(posts, [], 'commands, invalid routes and draft edits made no POST');
+  await edit('review: change my destination');
+  await freshTeamSession('review');
+  await edit('_team: change my destination');
   await key();
-  await until(shows('Screenshot not sent: target changed.'), 'stale session not retargeted');
+  await until(shows(started), 'edited address sent to the selected member after /new');
+  assert.equal(dialog, undefined, 'retargeting the caption did not ask about /new');
+  const delivered = await teamPrompts();
+  assert.deepEqual(delivered.slice(0, -1), routed);
+  const {
+    pid: lastPid,
+    record: { id: lastId, ...lastPrompt },
+  } = delivered.at(-1);
+  assert.equal(lastPid, primary.pid);
+  assert(lastId);
+  assert.deepEqual(lastPrompt, {
+    type: 'prompt',
+    message: 'change my destination',
+    images: [{ type: 'image', ...png }],
+  });
+  assert.deepEqual(posts, ['/api/screenshot']);
+  posts.length = 0;
+
+  await stage('paste');
+  await edit('review: do not send to a replacement');
+  const beforeReplacement = await teamFence('review');
+  assert((await send('/kill --nick review', beforeReplacement)).ok);
+  await waitFor(async () => (await member('review')).status === 'offline', 'old guest reaped');
+  assert((await send('/part review', await teamFence('review'))).ok);
+  assert((await send('/invite review', await teamFence('_team'))).ok);
+  const replacement = await waitFor(async () => {
+    const next = await member('review');
+    return next.online && next;
+  }, 'same-nick guest ready');
+  assert.notEqual(replacement.id, beforeReplacement.memberId);
+  teamPids.add((await starts()).at(-1).pid);
+  await until(
+    `sendTarget('review: caption').target?.memberId === ${JSON.stringify(replacement.id)}`,
+    'browser observed same-nick replacement',
+  );
+  const stale = 'Screenshot not sent: target changed.';
+  await key();
+  await until(shows(stale), 'staged image did not follow the same nick to a replacement');
+  await dom("document.getElementById('screenshotRemove').click()");
+  await stage('paste');
+  await key();
+  await until(
+    shows(stale),
+    'untouched caption did not follow the same nick with a newly staged image',
+  );
+  assert.equal(await dom(`${field}.value`), 'review: do not send to a replacement');
   await dom(`${field}.setSelectionRange(0, 0)`);
   await ctrlC();
   assert((await send('/kill --nick _team', await teamFence('_team'))).ok);
@@ -721,11 +771,11 @@ try {
   await stage('drop');
   await key();
   await until(shows('Session offline.'), 'image-only has no fallback when default is offline');
-  assert.deepEqual(posts, [], 'commands, invalid routes and races made no POST');
+  assert.deepEqual(posts, [], 'same-nick replacement and offline default made no POST');
   assert.deepEqual(
     await teamPrompts(),
-    routed,
-    'no separate prompt or fallback reached either worker',
+    delivered,
+    'no separate prompt or fallback reached any worker',
   );
   console.log('Offline Chromium screenshot smoke passed (solo and shared)');
 } finally {

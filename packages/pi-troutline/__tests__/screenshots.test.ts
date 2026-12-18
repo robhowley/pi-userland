@@ -346,6 +346,29 @@ test('shared screenshots reject mismatched, stale and invalid routes without a f
   expect((await history()).filter((row) => row.kind === 'chat')).toEqual([]);
 });
 
+test('a submitted screenshot with a pre-reset wire fence cannot reach the fresh conversation', async () => {
+  const shared = await openShared();
+  const before = screenshotFence(shared, 'review');
+  expect(await send(shared.name, '/new review', before)).toMatchObject({ ok: true });
+  const fresh = screenshotFence(await room(shared.name), 'review');
+  expect(fresh.memberId).toBe(before.memberId);
+  expect(fresh.generation).not.toBe(before.generation);
+  const caption = 'review: held image';
+  expect(await submit(before, caption)).toEqual({ ok: false, error: 'stale' });
+  expect(await promptRoutes()).toEqual([]);
+  expect(await submit(fresh, caption)).toMatchObject({ ok: true, disposition: 'started' });
+  const [, guest] = await starts();
+  expect(await promptRoutes()).toEqual([
+    {
+      pid: guest!.pid,
+      record: expect.objectContaining({
+        message: 'held image',
+        images: [{ type: 'image', ...png }],
+      }),
+    },
+  ]);
+});
+
 test('a shared worker stopped during image preflight never sends or wakes a replacement', async () => {
   const shared = await openShared();
   const guest = screenshotFence(shared, 'review');

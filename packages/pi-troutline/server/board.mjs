@@ -5388,7 +5388,7 @@ function renderHtml() {
     if (!controlsConnected || reconciling || loadingHistory || historyFailed || logChannel !== currentChannel ||
         channel?.type !== 'rpc' || !channel.online) return;
     // The caption may pick a member later, but not a replacement for that member.
-    if (channel.members) return { channel: channel.name, roomId: channel.roomId, members: channel.members };
+    if (channel.members) return { channel: channel.name, roomId: channel.roomId, memberIds: channel.members.map(m => m.id) };
     if (channel.controlView) return { channel: channel.name, generation: channel.generation ?? null, view: channel.controlView };
   }
 
@@ -5555,14 +5555,13 @@ function renderHtml() {
     const shared = !!room.roomId;
     const { payload } = shared ? addressPrompt(text, room.name) : { payload: text };
     const { target, error } = shared ? sendTarget(text) : { target: room };
-    const attached = shared && staged.fence.members.find(m => m.id === target?.memberId);
-    const chatTarget = request.fence?.chatTarget;
+    const chatRecipient = request.fence?.chatRecipient;
     if (new TextEncoder().encode(text).length > ${CAPTION_BYTES}) staged.notice = imageLimits;
     else if (text.trim() && !isPlainPrompt(payload)) staged.notice = 'Use a plain caption, not a command.';
     else if (error) staged.notice = error;
+    else if (shared && (!staged.fence.memberIds.includes(target.memberId) ||
+        (text.trim() && chatRecipient && !sameChatRecipient(chatRecipient, target)))) staged.notice = screenshotStaleNotice;
     else if (!target.online || !target.controlView) staged.notice = controlErrors.offline;
-    else if (shared && (!attached || !sameCommandTarget(memberTarget(room, attached), target) ||
-        (text.trim() && chatTarget?.nick === target.nick && !sameChatConversation(chatTarget, target)))) staged.notice = screenshotStaleNotice;
     else if (target.busy || target.waiting) staged.notice = screenshotBusyNotice;
     else staged.notice = '';
     if (staged.notice) return renderScreenshot();
@@ -6417,24 +6416,20 @@ function renderHtml() {
     const { target } = sendTarget(text);
     const room = currentRoom();
     const plain = /^[^/!]/.test(text.trimStart());
-    let chatTarget = text.trim() ? draftFor?.chatTarget : undefined;
+    let chatRecipient = text.trim() ? draftFor?.chatRecipient : undefined;
     // null records that a plain draft started before it had a shared destination.
-    if (plain && !room?.members) chatTarget ??= null;
-    if (plain && room?.members && chatTarget !== null) {
-      const { nick, payload } = addressPrompt(text, room.name);
-      const fresh = !disconnected && !rosterNeedsRefresh;
-      const previous = room.members.find(m => m.nick === chatTarget?.nick);
-      // Completing a nick before writing the body can select a member even if the default is offline.
-      const completingAddress = !payload && !chatTarget?.conversationId && nick.startsWith(draftFor?.text?.trim().toLowerCase() ?? '');
-      if (!chatTarget || (target && nick !== chatTarget.nick && fresh &&
-          (completingAddress || sameChatConversation(chatTarget, memberTarget(room, previous))))) {
-        chatTarget = { nick, roomId: room.roomId, memberId: target?.memberId,
-          conversationId: fresh && target?.online ? target.conversationId : undefined,
-          targetToken: fresh && target?.online === false ? target.targetToken : undefined,
-          generation: target?.generation };
+    if (plain && !room?.members) chatRecipient ??= null;
+    if (plain && room?.members && chatRecipient !== null) {
+      const explicitNick = addressPrompt(text).nick;
+      const nick = explicitNick ?? room.name;
+      // Keep the same-nick pin on body edits. Losing the prefix on a stale
+      // draft must not fall back to the default unless it was named explicitly.
+      if (!chatRecipient || (target && room.roomId === chatRecipient.roomId && nick !== chatRecipient.nick &&
+          (explicitNick || room.members.some(m => m.id === chatRecipient.memberId)))) {
+        chatRecipient = { nick, roomId: room.roomId, memberId: target?.memberId };
       }
     }
-    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatTarget };
+    draftFor = { text, name: target?.name, generation: target?.generation, view: target?.controlView, ...targetFence(target), revision:target?.revision, chatRecipient };
     renderRecipient();
     slashDismissed = undefined;
     if (el('controlResult').textContent === multilineCommandNotice) showControlResult('');
@@ -6680,7 +6675,7 @@ function renderHtml() {
     recovery.append(workerUiText('summary', label));
     if (prompt.error) recovery.append(workerUiText('p', prompt.error));
     recovery.append(field);
-    const canRestore = () => currentChannel === prompt.channel && currentRoom()?.roomId;
+    const canRestore = () => currentChannel === prompt.channel && currentRoom()?.roomId === prompt.roomId;
     if (prompt.stale && canRestore()) {
       const restore = workerUiText('button', 'Restore unsent draft');
       restore.type = 'button';
@@ -6689,7 +6684,7 @@ function renderHtml() {
         if (composer.value || composing || screenshot) return showControlResult('Clear the composer before restoring this draft.');
         composer.value = prompt.draft;
         updateDraft();
-        draftFor.chatTarget = prompt.chatTarget;
+        draftFor.chatRecipient = { nick: prompt.nickAtWrite, roomId: prompt.roomId, memberId: prompt.targetMemberId };
         localPrompts.delete(prompt.submissionId);
         renderLocalPrompts();
         renderDetachedPrompts();
@@ -7222,11 +7217,8 @@ function renderHtml() {
     return true;
   }
 
-  function sameChatConversation(draft, target) {
-    if (!draft?.memberId || draft.roomId !== target.roomId || draft.memberId !== target.memberId) return false;
-    return target.online
-      ? !!draft.conversationId && draft.conversationId === target.conversationId
-      : !!draft.targetToken && draft.targetToken === target.targetToken && draft.generation === target.generation;
+  function sameChatRecipient(draft, target) {
+    return !!draft?.memberId && draft.roomId === target.roomId && draft.memberId === target.memberId;
   }
   const whoisNick = ${whoisNick.toString()};
   const whoisUsage = 'Usage: /whois <nick> (current channel only).';
@@ -7363,7 +7355,7 @@ function renderHtml() {
     const slap = cmd === slapCommand;
     const plain = /^[^/!]/.test(token) && currentChannel !== 'lobby';
     const connection=connectionEpoch;
-    const sharedChat = plain && !!(currentRoom()?.roomId || draft?.roomId || draft?.chatTarget);
+    const sharedChat = plain && !!(currentRoom()?.roomId || draft?.roomId || draft?.chatRecipient);
     if (sharedChat && (disconnected || rosterNeedsRefresh)) {
       const refreshed = await refreshChatRoster();
       if (!unchangedDraft(request) || connection !== connectionEpoch) return;
@@ -7432,16 +7424,16 @@ function renderHtml() {
       const body = JSON.stringify({ channel, view, generation, ...targetFence(target), text, author: localNick, submissionId });
       if (utf8.encode(body).length > (shared ? 65536 : 8 * 1024 * 1024)) return {ok:false,error:'invalid'};
       const blocked = shared && target.waiting ? controlErrors['needs-reply'] : undefined;
-      const chatTarget = draft?.chatTarget;
-      if (sharedChat && !blocked) {
-        if (!sameChatConversation(chatTarget, target) &&
-            !confirm('This draft was written for a different or unverified conversation. Send it to ' + target.nick + ' in #' + channel + '?')) return;
+      if (sharedChat) {
+        if (draft?.chatRecipient === null) {
+          if (!blocked && !confirm('This draft started outside the shared room. Send it to ' + target.nick + ' in #' + channel + '?')) return;
+        } else if (!sameChatRecipient(draft?.chatRecipient, target)) {
+          return {ok:false,error:'The draft recipient changed. Check the roster before sending.'};
+        }
         const now = sendTarget(text).target;
         if (!unchangedDraft(request) || connection !== connectionEpoch || rosterNeedsRefresh ||
-            !now || now.online !== target.online || now.waiting || now.roomId !== target.roomId || now.memberId !== target.memberId ||
-            now.targetToken !== target.targetToken || now.controlView !== target.controlView ||
-            now.generation !== target.generation || now.conversationId !== target.conversationId) return;
-      } else if (!sharedChat && staleDraft) {
+            !sameCommandTarget(target, now) || now.online !== target.online || now.waiting !== target.waiting) return;
+      } else if (staleDraft) {
         if (draft.name !== channel && target.type === 'attached' && !view) return {ok:false,error:'offline'};
         const destination = generation != null || draft.name === channel ? 'the new conversation in #' : '#';
         if (!confirm('This draft was written for a different conversation. Send it to ' + destination + channel + '?')) return;
@@ -7449,7 +7441,7 @@ function renderHtml() {
         if (!unchangedDraft(request) || connection !== connectionEpoch ||
             now?.name !== channel || now.roomId || (now.controlView ?? null) !== view || now.generation !== generation) return;
       }
-      const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId, chatTarget,
+      const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId,
         generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
         ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
       if (!consumeDraft(request)) return;
