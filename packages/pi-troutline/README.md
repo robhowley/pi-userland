@@ -53,3 +53,7 @@ pi install ./packages/pi-troutline
 If Pi is already open, run `/reload` there after installing.
 
 Want to access your terminal session in a channel named `#desk`? Run `/troutline desk` in Pi and open the URL it prints.
+
+## License
+
+[MIT](LICENSE)
