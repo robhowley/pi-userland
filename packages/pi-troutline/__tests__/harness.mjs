@@ -15,10 +15,12 @@ export const boardScript = fileURLToPath(new URL('../server/board.mjs', import.m
 
 export async function waitFor(get, description, ms = 5000) {
   const deadline = Date.now() + ms;
+  let interval = 2;
   do {
     const value = await get();
     if (value) return value;
-    await delay(25);
+    await delay(interval);
+    interval = Math.min(25, interval * 2);
   } while (Date.now() < deadline);
   throw new Error(`Timed out waiting for ${description}`);
 }
