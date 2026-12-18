@@ -52,6 +52,7 @@ import {
   destination,
   inlineOnlySource,
   literalCode,
+  numberedSource,
   rejectedCitations,
   source,
   underscoreSource,
@@ -843,7 +844,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     harness.request('/api/bridge', {
       channel,
       attachmentId,
-      author: 'pi-markdown',
+      author: 'ux',
       assistant,
       kind,
       message: text,
@@ -859,6 +860,7 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
       .join('\n') + ` \`${codeUrl}\``;
   expect(longList.length).toBeGreaterThanOrEqual(8_400);
   await post(longList);
+  await post(numberedSource);
   const human = '- **Human** `human code` ' + citation;
   const notice = '- **Notice** `notice code`';
   await post(human, false);
@@ -880,12 +882,40 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   const page = await fetch('/');
   expect(page.headers.get('x-dns-prefetch-control')).toBe('off');
   await page.body?.cancel();
-  const { node, event } = await loadBrowser(fetch, channel, {}, true);
+  const browser = await loadBrowser(fetch, channel, {}, true);
+  const { node, event } = browser;
   const log = node('log');
   const formattedBodies = log.children.flatMap((row) =>
     row.children.filter((child) => child.className === 'chat-body formatted'),
   );
-  expect(formattedBodies).toHaveLength(4);
+  const numberedRow: typeof log = browser.run(
+    '[...displayed.values()].find(({ row }) => row.text === numberedSource).node',
+    { numberedSource },
+  );
+  const numberedBody = numberedRow.querySelector('.chat-body') ?? undefined;
+  expect(numberedRow.innerHTML).toContain('>ux<span');
+  expect(numberedBody?.textContent).toBe(
+    [
+      'A draft needs a review.',
+      'Here are three steps.',
+      '1. Start a draft. Run review.',
+      '2.  Where it breaks. Keep details.',
+      `3. With the fix. Repeat. ${citation} [local](http://example.org/)`,
+      '',
+      '  03)\tKeep the marker',
+      '  08)   Do not renumber',
+    ].join('\n'),
+  );
+  expect(numberedBody?.children.map(({ tagName, textContent }) => [tagName, textContent])).toEqual([
+    ['strong', 'Start a draft.'],
+    ['code', 'review'],
+    ['strong', 'Where it breaks.'],
+    ['em', 'details'],
+    ['strong', 'With the fix.'],
+    ['strong', 'Keep the marker'],
+    ['em', 'Do not renumber'],
+  ]);
+  expect(formattedBodies).toHaveLength(5);
   const body = formattedBodies[0]!;
   expect(formattedBodies[2]).toMatchObject({
     textContent: 'npm test',
@@ -924,13 +954,24 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
       '- [Local path](file:///absolute/path.md)',
       ' +  plus',
       '* star',
+      '',
+      '- First',
+      ' \t ',
+      '- second',
+      '',
+      '- left\tright [**Reference**][id]',
     ].join('\n'),
+  );
+  expect(body.textContent).toContain(
+    'A draft needs a pass.\nRun left | right to compare outputs.\n--literal writes \\| unchanged.',
   );
   expect(labels('strong')).toEqual([
     'Result',
     'Factory shadow tests in CI',
     'Flat',
+    'First',
     'emphasis',
+    'draft',
     'Still works after literal blocks',
   ]);
   expect(labels('em')).toEqual(['detail', 'one line', 'cell code']);
@@ -952,7 +993,10 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     ['/absolute/path.md'],
     ['plus'],
     ['star'],
+    ['second'],
+    ['left\tright'],
     ['cell code'],
+    ['left | right'],
   ]);
   const links = descendants(body, 'a');
   const disclosures = descendants(body, 'details');
@@ -994,29 +1038,49 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
   });
   const reader = res.body!.getReader();
   try {
-    await post(source);
     const decoder = new TextDecoder();
-    let feed = '';
-    let match;
-    do {
-      const chunk = await reader.read();
-      expect(chunk.done).toBe(false);
-      feed += decoder.decode(chunk.value, { stream: true });
-      match = feed.match(/event: message\ndata: (.+)\n\n/);
-    } while (!match);
-    const live = JSON.parse(match[1]!);
-    expect(live.text).toBe(source);
-    event('message', live);
     const snapshot = (element: Node | undefined) =>
       JSON.stringify(element, (_key, value) => (value instanceof Map ? [...value] : value));
-    expect(snapshot(log.children.at(-1)?.children[0])).toBe(snapshot(body));
+    for (const [text, expected] of [
+      [source, body],
+      [numberedSource, numberedBody],
+    ] as const) {
+      await post(text);
+      let feed = '';
+      let match;
+      do {
+        const chunk = await reader.read();
+        expect(chunk.done).toBe(false);
+        feed += decoder.decode(chunk.value, { stream: true });
+        match = feed.match(/event: message\ndata: (.+)\n\n/);
+      } while (!match);
+      const live = JSON.parse(match[1]!);
+      expect(live.text).toBe(text);
+      event('message', live);
+      expect(snapshot(log.children.at(-1)?.children[0])).toBe(snapshot(expected));
+    }
+    const liveRow = log.children.at(-1);
+    await submitBrowserCommand(browser, '/view plain');
+    for (const row of [numberedRow, liveRow])
+      expect(row?.querySelector('.chat-body')?.textContent).toBe(numberedSource);
+    await submitBrowserCommand(browser, '/view default');
+    for (const row of [numberedRow, liveRow])
+      expect(snapshot(row?.querySelector('.chat-body') ?? undefined)).toBe(snapshot(numberedBody));
     const saved = (await messages(channel)) as { text: string; assistant?: boolean }[];
     expect(
       saved.filter((row) => row.assistant && row.text !== oversized).map((row) => row.text),
-    ).toEqual([source, underscoreSource, inlineOnlySource, longList, source]);
+    ).toEqual([
+      source,
+      underscoreSource,
+      inlineOnlySource,
+      longList,
+      numberedSource,
+      source,
+      numberedSource,
+    ]);
     const persisted = await fs.readFile(file, 'utf8');
     expect(persisted.startsWith(originalLog)).toBe(true);
-    expect(JSON.parse(persisted.trimEnd().split('\n').at(-1)!).text).toBe(source);
+    expect(JSON.parse(persisted.trimEnd().split('\n').at(-1)!).text).toBe(numberedSource);
   } finally {
     await reader.cancel();
   }
@@ -1028,6 +1092,49 @@ test('only flagged assistant chat renders Markdown on history and live; the log 
     .join('\n');
   expect(fallback).toContain('**Result** and *detail*');
   expect(fallback).toContain(inlineOnlySource);
+});
+
+test('terminal tabs preserve formatting and exact source for flat transcript lists', async () => {
+  await setupBoard();
+  await harness.startBoard();
+  const channel = 'ux';
+  const { attachmentId } = (await harness.request('/api/attach', { channel })) as {
+    attachmentId: string;
+  };
+  const list = '1. **First**\n2. **Second**';
+  const complex = '**Intro**\n\n1. **First**\n2. [x] **Second**\t';
+  const inputs = [list + '\t', list + '\t\n', list + ' \t ', complex];
+  for (const message of inputs)
+    await harness.request('/api/bridge', {
+      channel,
+      attachmentId,
+      author: 'ux',
+      assistant: true,
+      kind: 'chat',
+      message,
+    });
+  const fetch = (route: string) => harness.fetchBoard(harness.url + route);
+  const browser = await loadBrowser(fetch, channel, {}, true);
+  const rows: (typeof browser.document.body)[] = browser.run(
+    '[...displayed.values()].map(({ node }) => node)',
+  );
+  const bodies = () => rows.map((row) => row.querySelector('.chat-body'));
+  expect(bodies().map((body) => body?.textContent)).toEqual([
+    '1. First\n2. Second\t',
+    '1. First\n2. Second\t\n',
+    '1. First\n2. Second \t ',
+    complex,
+  ]);
+  for (const body of bodies().slice(0, 3))
+    expect(body?.children.map(({ tagName, textContent }) => [tagName, textContent])).toEqual([
+      ['strong', 'First'],
+      ['strong', 'Second'],
+    ]);
+  expect(bodies().at(-1)?.children).toEqual([]);
+  await submitBrowserCommand(browser, '/view plain');
+  expect(bodies().map((body) => body?.textContent)).toEqual(inputs);
+  const saved = (await messages(channel)) as { text: string }[];
+  expect(saved.map((row) => row.text)).toEqual(inputs);
 });
 
 test.each([
@@ -1412,7 +1519,7 @@ test('editing a held solo draft after enrollment and /new still needs confirmati
   input.value = original;
   run('updateDraft()');
 
-  const room = await enroll(worker, 'patch');
+  const room = await enroll(worker, 'patch', 'patch');
   event('channels', await harness.request('/api/channels'));
   expect(await roomSend(room, '/new patch', 'patch')).toMatchObject({ ok: true });
   const fresh = (await sharedRoom('patch')).members[0]!;
@@ -1450,7 +1557,7 @@ test('browser plain text wakes the exact saved shared member and stays queued un
   const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
     harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
   );
-  const room = await enroll(worker, 'work');
+  const room = await enroll(worker, 'work', 'review');
   await worker.configureCommands({ freshHeader: {} });
   expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
   const offline = await stopRoomMembers(await sharedRoom('work'));
@@ -1715,7 +1822,7 @@ test.each(['before launch', 'while starting', 'after readiness'])(
   async (when) => {
     await setupBoard();
     const worker = await startControlWorker('1.9.0');
-    const room = await enroll(worker, 'work');
+    const room = await enroll(worker, 'work', 'review');
     await worker.configureCommands({ freshHeader: {} });
     expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
     const offline = await stopRoomMembers(await sharedRoom('work'));
@@ -1794,7 +1901,7 @@ test.each(['before launch', 'while starting', 'after readiness'])(
 test('a held shared draft uses the new fence after the same saved Pi conversation reopens', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
-  const room = await enroll(worker, 'work');
+  const room = await enroll(worker, 'work', 'review');
   await worker.configureCommands({ freshHeader: {} });
   expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
   const saved = await sharedRoom('work');
@@ -1975,7 +2082,8 @@ test.each([
     const worker = await startControlWorker('1.9.0', undefined, false, (env) =>
       harness.startBoard({ ...env, TEST_SESSION_TRACE: '2' }),
     );
-    const room = await enroll(worker, 'work');
+    const reset = retarget ? 'review' : nick;
+    const room = await enroll(worker, 'work', reset);
     const { pid } = (await worker.workerStarts())[nick === 'work' ? 0 : 1];
     const posts: Record<string, unknown>[] = [];
     const { node, run, event } = await loadBrowser((route, init) => {
@@ -1990,7 +2098,6 @@ test.each([
       run('updateDraft()');
     };
     type(draft);
-    const reset = retarget ? 'review' : nick;
     expect(await roomSend(room, `/new ${reset}`, reset)).toMatchObject({ ok: true });
     const current = await sharedRoom('work');
     const fresh = current.members.find((m) => m.nick === nick)!;
@@ -2025,7 +2132,7 @@ test.each([
 test('a stale shared send refreshes without replay and restores exact text without replacing a newer draft', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
-  const room = await enroll(worker, 'work');
+  const room = await enroll(worker, 'work', 'review');
   const confirm = vi.fn(() => true);
   const dispatch = submitGate();
   const posts: Record<string, unknown>[] = [];
@@ -3032,7 +3139,7 @@ test.each(['picker', 'target dialog'] as const)(
 test('quoted send rejects an old Pi conversation even with the current member view and never routes through slash handling', async () => {
   await setupBoard();
   const worker = await startUiWorker();
-  const room = await enroll(worker, 'patch');
+  const room = await enroll(worker, 'patch', 'review');
   const review = room.members[1]!;
   expect(
     await roomSend(room, '/new review', 'review', {

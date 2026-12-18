@@ -265,6 +265,7 @@ export type SharedMember = {
   busy: boolean;
   waiting: boolean;
   controlView: string | null;
+  sessionCommands: boolean;
   sessionSettings: boolean;
   uiRevision: number;
   readout: SessionReadout | null;
@@ -298,6 +299,7 @@ export const roomSend = (room: SharedRoom, text: string, nick?: string, extra = 
 export async function enroll(
   worker: Awaited<ReturnType<typeof startControlWorker>>,
   name: string,
+  sessionCommandsFor?: string,
 ): Promise<SharedRoom> {
   await worker.start(name);
   const old = (await state(name))!;
@@ -309,10 +311,20 @@ export async function enroll(
       generation: old.generation,
     }),
   ).toEqual({ ok: true });
-  return waitFor(async () => {
-    const room = await sharedRoom(name);
-    return room.members.every((m) => m.online) && room;
-  }, 'both Pi processes ready');
+  return waitFor(
+    async () => {
+      const room = await sharedRoom(name);
+      return (
+        room.members.every((m) => m.online) &&
+        (sessionCommandsFor === undefined ||
+          room.members.some((m) => m.nick === sessionCommandsFor && m.sessionCommands)) &&
+        room
+      );
+    },
+    sessionCommandsFor === undefined
+      ? 'both Pi processes ready'
+      : `both Pi processes ready and ${sessionCommandsFor} supports session commands`,
+  );
 }
 
 export async function stopRoomMembers(room: SharedRoom) {
