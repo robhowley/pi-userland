@@ -25,6 +25,7 @@ import {
 } from './board-fixture.ts';
 import {
   connectBrowserFeed,
+  draftKey,
   loadBrowser,
   queueBrowser,
   submitBrowserCommand,
@@ -149,38 +150,324 @@ test('shared text checks the exact recipient set before dispatch and records mix
   expect((await workRows()).filter((m) => m.submissionId === mixedId)).toHaveLength(1);
 });
 
-test('a shared list uses the existing held path for an offline member without another human row', async () => {
+test('browser /notice previews the current room, confirms a draft from solo, and reconciles one receipt', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  await worker.start('elsewhere');
+  const elsewhereHistory = await messages('elsewhere');
+  let posts = 0;
+  let receipt: unknown;
+  const browser = await loadBrowser(async (route, init) => {
+    const response = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (route === '/api/send') {
+      posts++;
+      ({ row: receipt } = (await response.clone().json()) as { row?: unknown });
+    }
+    return response;
+  }, 'work');
+  const { node, run, event } = browser;
+  const input = node('input');
+  const payload = 'review: Preserve  two spaces';
+  const notice = '  /NoTiCe  ' + payload + '  ';
+  const promptWrites = async () => (await worker.commands()).filter((c) => c.type === 'prompt');
+
+  await submitBrowserCommand(browser, notice);
+  expect(node('controlResult').textContent).toContain('Use /notice in a shared room.');
+  expect(input.value).toBe(notice);
+  expect(posts).toBe(0);
+  expect(await send('lobby', notice)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining('shared room'),
+  });
+
   let room = await enroll(worker, 'work');
-  expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+  expect(await roomSend(room, '/invite build')).toEqual({ ok: true });
   room = await waitFor(async () => {
     const now = await sharedRoom('work');
-    return now.members[1]!.status === 'offline' && now;
-  }, 'guest offline');
-  expect(
-    await roomSend(room, 'review, work: wake guest', undefined, {
-      submissionId: 'c'.repeat(32),
-      recipients: listFences(room, 'review', 'work'),
-    }),
-  ).toMatchObject({
-    ok: true,
-    row: {
-      recipients: [
-        { nick: 'review', outcome: 'held' },
-        { nick: 'work', outcome: 'accepted' },
-      ],
-    },
-  });
+    return now.members.length === 3 && now.members.every((m) => m.online) && now;
+  }, 'all three members ready');
+  event('channels', await harness.request('/api/channels'));
   await waitFor(
-    async () => (await worker.commands()).filter(({ type }) => type === 'prompt').length === 2,
-    'both prompt writes',
+    () => run('logRoomId === currentRoom()?.roomId && !loadingHistory'),
+    'shared history',
   );
+  expect(node('recipient').textContent).toMatch(/^To work \(default\).*; review.*; build/);
+
+  const confirmations: string[] = [];
+  const press = (key: string, answer = false) =>
+    run('composerKey(event)', {
+      event: draftKey(key),
+      confirm: (text: string) => {
+        confirmations.push(text);
+        return answer;
+      },
+    });
+  await press('Enter');
+  expect(confirmations).toEqual([
+    'This draft started outside the shared room. Send it to work, review, build in #work?',
+  ]);
+  expect(input.value).toBe(notice);
+  expect(posts).toBe(0);
   expect(
-    (await worker.commands()).filter(({ type }) => type === 'prompt').map(({ message }) => message),
-  ).toEqual(['wake guest', 'wake guest']);
-  expect((await workRows()).filter((m) => m.assistant === false)).toHaveLength(1);
+    await roomSend(room, notice, undefined, {
+      submissionId: 'a'.repeat(32),
+      recipients: listFences(room, 'review'),
+    }),
+  ).toEqual({ ok: false, error: 'stale' });
+  expect(await promptWrites()).toEqual([]);
+  await press('Enter', true);
+  expect(confirmations).toHaveLength(2);
+  expect(input.value).toBe('');
+  expect(posts).toBe(1);
+  const writes = await promptWrites();
+  expect(writes.map(({ message }) => message)).toEqual([payload, payload, payload]);
+  const replies = async () => (await workRows()).filter((r) => r.assistant === true);
+  await waitFor(async () => (await replies()).length >= 3, 'all fake workers replied');
+  expect((await replies()).map((r) => r.nickAtWrite).sort()).toEqual(['build', 'review', 'work']);
+  expect(await messages('elsewhere')).toEqual(elsewhereHistory);
+  expect(receipt).toMatchObject({
+    text: payload,
+    recipients: [
+      { nick: 'work', outcome: 'accepted' },
+      { nick: 'review', outcome: 'accepted' },
+      { nick: 'build', outcome: 'accepted' },
+    ],
+  });
+  const chatRows = () =>
+    [...node('log').children, ...node('localPrompts').children].filter(
+      (r) => r.className === 'msg chat-human',
+    );
+  expect(chatRows()).toHaveLength(1);
+  expect(chatRows()[0]!.innerHTML).toContain('rob → work, review, build');
+  expect(chatRows()[0]!.innerHTML).not.toContain('/NoTiCe');
+  expect(node('localPrompts').children).toHaveLength(1);
+  event('message', receipt);
+  expect(chatRows()).toHaveLength(1);
+  expect(node('localPrompts').children).toHaveLength(0);
+  expect((await workRows()).filter((r) => r.assistant === false)).toHaveLength(1);
+
+  input.value = '/noti';
+  input.setSelectionRange(input.value.length, input.value.length);
+  run('updateDraft()');
+  expect(node('slashList').children.map((option) => option.textContent)).toContain(
+    '/notice <message>',
+  );
+  await press('Tab');
+  expect(input.value).toBe('/notice ');
+  expect(posts).toBe(1);
+  for (const [text, guidance] of [
+    ['/notice', 'Usage: /notice <message>.'],
+    ['/notice \t\n', 'Usage: /notice <message>.'],
+    ['/notice /new', 'Use plain prompt text after /notice.'],
+    ['/notice !shell', 'Use plain prompt text after /notice.'],
+    ['/notice hello !{shell}', 'Use plain prompt text after /notice.'],
+    ['/notice first\nsecond', 'Keep /notice on one line.'],
+  ] as const) {
+    await submitBrowserCommand(browser, text);
+    expect(node('controlResult').textContent).toBe(guidance);
+    expect(input.value).toBe(text);
+    expect(await roomSend(room, text)).toMatchObject({ ok: false, error: guidance });
+  }
+  expect(posts).toBe(1);
+  await submitBrowserCommand(browser, 'review: /notice no broadcast');
+  expect(await promptWrites()).toEqual(writes);
+  expect((await workRows()).filter((r) => r.assistant === false)).toHaveLength(1);
+
+  for (const text of ['review: just review', 'review, build: just guests', 'just the primary']) {
+    await waitFor(
+      async () => (await sharedRoom('work')).members.every((m) => !m.busy),
+      'members idle',
+    );
+    input.value = '/notice send to everyone';
+    run('updateDraft()');
+    await submitBrowserCommand(browser, text);
+    expect(input.value).toBe('');
+  }
+  expect((await workRows()).filter((r) => r.assistant === false).slice(1)).toMatchObject([
+    { text: 'just review', nickAtWrite: 'review' },
+    { text: 'just guests', recipients: [{ nick: 'review' }, { nick: 'build' }] },
+    { text: 'just the primary', nickAtWrite: 'work' },
+  ]);
+  expect((await promptWrites()).slice(writes.length).map((r) => r.message)).toEqual([
+    'just review',
+    'just guests',
+    'just guests',
+    'just the primary',
+  ]);
 });
+
+test('browser /notice keeps pre-dispatch failures private and will not retarget a stale draft', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  const [primary, guest] = await worker.workerStarts();
+  let posts = 0;
+  const browser = await loadBrowser((route, init) => {
+    if (route === '/api/send') posts++;
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  }, 'work');
+  const { node, run } = browser;
+  const input = node('input');
+  const rejection = () =>
+    node('log')
+      .children.filter((el) => el.className === 'msg system')
+      .at(-1)?.innerHTML;
+  const blocked = '/notice queue is full';
+  await worker.configureCommands({ perPid: { [guest!.pid]: { pending: 4 } } });
+  await submitBrowserCommand(browser, blocked);
+  expect(input.value).toBe(blocked);
+  expect(rejection()).toMatch(/>review<.*No capacity available.*Nothing sent/);
+
+  const stale = '/notice changed while sending';
+  const stateReads = async () =>
+    (await worker.commands()).filter((c) => c.type === 'get_state').length;
+  const before = await stateReads();
+  await worker.configureCommands({ perPid: { [primary!.pid]: { holdState: true } } });
+  const sending = submitBrowserCommand(browser, stale);
+  await waitFor(async () => (await stateReads()) >= before + 2, 'both targets in preflight');
+  await run("switchChannel('lobby')");
+  try {
+    expect(await roomSend(room, '/invite build')).toEqual({ ok: true });
+  } finally {
+    await worker.releaseReply('state-reply');
+    await sending;
+  }
+  expect(rejection() ?? '').not.toContain('Nothing sent.');
+  expect(input.value).toBe('');
+  await run("switchChannel('work')");
+  expect(node('localPrompts').children.at(-1)?.innerHTML).toContain('Nothing sent.');
+  const recovery = node('localPrompts')
+    .children.at(-1)!
+    .children.find((el) => el.className === 'prompt-recovery')!;
+  await recovery.children.find((el) => el.tagName === 'button')!.onclick!();
+  expect(input.value).toBe(stale);
+  await submitBrowserCommand(browser, stale + ', body edit');
+  expect(rejection()).toContain('The room roster changed.');
+  expect(input.value).toBe(stale + ', body edit');
+
+  const latest = await sharedRoom('work');
+  expect(await roomSend(latest, '/kill --nick review', 'review')).toEqual({ ok: true });
+  const offline = await waitFor(async () => {
+    const now = await sharedRoom('work');
+    return now.members[1]?.status === 'offline' && now;
+  }, 'review offline');
+  expect(await roomSend(offline, '/part review', 'review')).toEqual({ ok: true });
+  expect(await roomSend(await sharedRoom('work'), '/invite review')).toEqual({ ok: true });
+  const replaced = await waitFor(async () => {
+    const now = await sharedRoom('work');
+    return now.members.length === 3 && now.members.every((m) => m.online) && now;
+  }, 'all members ready after replacement');
+  browser.event('channels', await harness.request('/api/channels'));
+  await submitBrowserCommand(browser, 'review: stale nick');
+  expect(node('controlResult').textContent).toContain('The draft recipient changed.');
+  await submitBrowserCommand(browser, stale + ', restored prefix');
+  expect(rejection()).toContain('The room roster changed.');
+  expect(posts).toBe(2);
+  expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+  expect((await workRows()).filter((r) => r.assistant === false)).toEqual([]);
+  expect(JSON.stringify(await messages('work'))).not.toMatch(/Nothing sent|room roster changed/);
+  await stopRoomMembers(replaced);
+  await worker.reap();
+});
+
+test.each(['review: narrowed prompt', 'review, work: narrowed prompt'])(
+  'browser /notice keeps its roster through recovery of %s',
+  async (narrowed) => {
+    await setupBoard();
+    const worker = await startControlWorker('1.9.0');
+    const room = await enroll(worker, 'work');
+    const gate = submitGate();
+    let posts = 0;
+    const browser = await loadBrowser(async (route, init) => {
+      if (route === '/api/send' && ++posts === 1) await gate.promise;
+      return harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+    }, 'work');
+    const input = browser.node('input');
+    input.value = '/notice original prompt';
+    browser.run('updateDraft()');
+    const sending = submitBrowserCommand(browser, narrowed);
+    let offline: SharedRoom;
+    try {
+      await browser.run("switchChannel('lobby')");
+      expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+      offline = await waitFor(async () => {
+        const now = await sharedRoom('work');
+        return now.members[1]?.status === 'offline' && now;
+      }, 'review offline before the request reaches the board');
+    } finally {
+      gate.resolve();
+      await sending;
+    }
+    expect(await roomSend(offline, '/part review', 'review')).toEqual({ ok: true });
+    browser.event('channels', await harness.request('/api/channels'));
+    await browser.run("switchChannel('work')");
+    const recovery = browser
+      .node('localPrompts')
+      .children.at(-1)!
+      .children.find((el) => el.className === 'prompt-recovery')!;
+    await recovery.children.find((el) => el.tagName === 'button')!.onclick!();
+    expect(input.value).toBe(narrowed);
+    expect(posts).toBe(1);
+    await submitBrowserCommand(browser, '/notice restored prefix');
+    expect(posts).toBe(1);
+    expect(input.value).toBe('/notice restored prefix');
+    expect(browser.node('recipient').textContent).toContain('The room roster changed.');
+    expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+    await stopRoomMembers(await sharedRoom('work'));
+    await worker.reap();
+  },
+);
+
+test.each([
+  ['review, work: wake guest', ['review', 'work']],
+  ['/notice wake guest', ['work', 'review']],
+] as const)(
+  '%s uses the existing held path for an offline member without another human row',
+  async (text, nicks) => {
+    await setupBoard();
+    const worker = await startControlWorker('1.9.0');
+    let room = await enroll(worker, 'work');
+    expect(await roomSend(room, '/kill --nick review', 'review')).toEqual({ ok: true });
+    room = await waitFor(async () => {
+      const now = await sharedRoom('work');
+      return now.members[1]!.status === 'offline' && now;
+    }, 'guest offline');
+    expect(
+      await roomSend(room, text, undefined, {
+        submissionId: 'c'.repeat(32),
+        recipients: listFences(room, ...nicks),
+      }),
+    ).toMatchObject({
+      ok: true,
+      row: {
+        recipients: nicks.map((nick) => ({
+          nick,
+          outcome: nick === 'review' ? 'held' : 'accepted',
+        })),
+      },
+    });
+    await waitFor(
+      async () => (await worker.commands()).filter(({ type }) => type === 'prompt').length === 2,
+      'both prompt writes',
+    );
+    expect(
+      (await worker.commands())
+        .filter(({ type }) => type === 'prompt')
+        .map(({ message }) => message),
+    ).toEqual(['wake guest', 'wake guest']);
+    expect((await workRows()).filter((m) => m.assistant === false)).toHaveLength(1);
+  },
+);
 
 test('a member lost during shared-list preflight prevents every prompt write', async () => {
   await setupBoard();
