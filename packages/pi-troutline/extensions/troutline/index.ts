@@ -35,6 +35,8 @@ type Attachment = {
   attachmentId: string;
   controller: AbortController;
   readoutRevision: number;
+  pendingTurnReadout?: ExtensionContext;
+  postingTurnReadout?: boolean;
   activity: string;
   compacting?: boolean;
   writing: boolean;
@@ -323,9 +325,27 @@ export default function (pi: ExtensionAPI) {
     if (!readout && !attachment.readoutRevision) return;
     return bridge({
       readout,
-      // Thinking notifications aren't awaited by Pi; requests can arrive out of order.
+      // Nonblocking notifications can arrive out of order.
       readoutRevision: ++attachment.readoutRevision,
     });
+  }
+
+  async function publishTurnReadout(ctx: ExtensionContext) {
+    const current = attachment;
+    if (!current) return;
+    current.pendingTurnReadout = ctx;
+    if (current.postingTurnReadout) return;
+    current.postingTurnReadout = true;
+    try {
+      await Promise.resolve();
+      while (attachment === current && current.pendingTurnReadout) {
+        const pending = current.pendingTurnReadout;
+        delete current.pendingTurnReadout;
+        await publishReadout(pending);
+      }
+    } finally {
+      current.postingTurnReadout = false;
+    }
   }
 
   async function checkSelectedStream(eventsUrl: string) {
@@ -631,7 +651,19 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('agent_start', () => bridgeStatus('thinking...'));
 
-  pi.on('tool_execution_start', (event) => bridgeStatus(`tool ${event.toolName}`));
+  pi.on('context', (_event, ctx) => {
+    // Pi has saved the input by now. Observe usage without changing the request.
+    void publishTurnReadout(ctx);
+  });
+
+  pi.on('tool_execution_start', (event, ctx) => {
+    if (event.parentToolCallId === undefined) void publishTurnReadout(ctx);
+    return bridgeStatus(`tool ${event.toolName}`);
+  });
+
+  pi.on('turn_end', (_event, ctx) => {
+    void publishTurnReadout(ctx);
+  });
 
   pi.on('message_update', (event) => {
     if (

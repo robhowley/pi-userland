@@ -2,7 +2,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
-import { acceptWorkerReply, rpc, waitForReply } from '../server/worker-controls.mjs';
+import {
+  acceptWorkerReply,
+  refreshWorkerReadout,
+  rpc,
+  waitForReply,
+} from '../server/worker-controls.mjs';
 import { createWorkerUi } from '../server/worker-ui.mjs';
 import {
   alive,
@@ -242,6 +247,44 @@ describe('worker RPC deadlines', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(settled).toHaveBeenCalledWith({ ok: false, error: 'timeout' });
   });
+});
+
+test('in-turn readout discards stats from a model switched after the first state reply', async () => {
+  const session = { sessionId: 'session', sessionFile: '/session.jsonl' };
+  let modelId = 'model-a';
+  const worker = {
+    ...session,
+    view: 'view',
+    lifetime: new AbortController(),
+    readoutRequest: 0,
+    readout: {
+      provider: 'fixture',
+      modelId,
+      level: 'off',
+      contextUsage: { percent: 8, contextWindow: 500_000 },
+    },
+    updateReadout: vi.fn(),
+    replies: new Map(),
+    proc: {
+      stdin: {
+        write(line: string) {
+          const { id, type } = JSON.parse(line);
+          // Switch silently, with the same session and thinking level, before sampling usage.
+          if (type === 'get_session_stats') modelId = 'model-b';
+          const data =
+            type === 'get_state'
+              ? { ...session, model: { provider: 'fixture', id: modelId }, thinkingLevel: 'off' }
+              : { ...session, contextUsage: { percent: 6, contextWindow: 128_000 } };
+          acceptWorkerReply(worker, { id, command: type, success: true, data }, undefined);
+        },
+      },
+    },
+  };
+
+  await refreshWorkerReadout(worker, 'turn');
+
+  expect(modelId).toBe('model-b');
+  expect(worker.updateReadout).not.toHaveBeenCalled();
 });
 
 type UiSnapshot = { dialog: { token: string; method: string; prefill?: string } };
