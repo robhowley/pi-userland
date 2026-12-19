@@ -1,6 +1,6 @@
 {
   "name": "@robhowley/pi-troutline",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "IRC-style web UI for Pi RPC workers and attached terminal sessions.",
   "private": true,
   "type": "module",
