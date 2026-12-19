@@ -541,7 +541,14 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       const result = commandConfig.rejectCompact
         ? undefined
         : { summary: 'private compaction', tokensBefore: 123 };
-      send({ type: 'compaction_end', reason: 'manual', result, aborted: false, willRetry: false });
+      if (!commandConfig.omitCompactEnd)
+        send({
+          type: 'compaction_end',
+          reason: 'manual',
+          result,
+          aborted: false,
+          willRetry: false,
+        });
       if (commandConfig.holdCompactReceipt) await holdReply('compact-reply');
       if (result) reply(commandConfig.badCompactReceipt ? {} : result);
       else send({ ...response, success: false });

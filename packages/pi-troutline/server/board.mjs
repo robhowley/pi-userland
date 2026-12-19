@@ -702,6 +702,17 @@ function appendWorkerEvent(ch, text) {
   );
 }
 
+function appendCompactionEvent(ch, phase) {
+  try {
+    appendWorkerEvent(ch, `${phase} compacting the conversation`);
+  } catch {
+    broadcast('health-error', {
+      channel: slots.get(ch)?.room ?? ch,
+      text: `Could not save the compaction ${phase === 'started' ? 'start' : 'finish'} notice. Check the session before retrying.`,
+    });
+  }
+}
+
 function appendNotice(ch, before, highlight, after, details) {
   const text = before + highlight + after;
   /** @type {{type: 'notice', start: number, end: number, detailsStart?: number}} */
@@ -1775,28 +1786,30 @@ function handleRpcEvent(ch, worker, ev) {
     showWorkerActivity(ch, worker);
     // There is no RPC model-change event for switches that leave thinking alone.
     void refreshWorkerReadout(worker);
-  } else if (ev.type === 'compaction_start') {
-    worker.compacting = true;
-    worker.promptPhase = {};
-    worker.compactionRetry = false;
-    if (ev.reason === 'threshold' || ev.reason === 'overflow') worker.activity = 'thinking...';
-    // Pi does not put a request ID on progress events.
+  } else if (ev.type === 'compaction_start' || ev.type === 'compaction_end') {
+    const started = ev.type === 'compaction_start';
+    if (started) {
+      worker.compacting = true;
+      worker.promptPhase = {};
+      worker.compactionRetry = false;
+      if (ev.reason === 'threshold' || ev.reason === 'overflow') worker.activity = 'thinking...';
+    } else {
+      worker.compacting = false;
+      worker.compactionRetry = ev.willRetry === true;
+    }
     if (
-      ev.reason === 'manual' &&
-      worker.onManualCompactStart &&
+      (started || (ev.aborted === false && ev.result && !ev.errorMessage)) &&
+      listening &&
+      rpcWorkers.get(ch) === worker &&
       worker.proc.exitCode === null &&
-      worker.proc.signalCode === null &&
-      [...worker.replies.values()].some(
-        ({ expected, signal }) => expected === 'compact' && signal === worker.control?.signal,
-      )
-    )
-      worker.onManualCompactStart();
+      worker.proc.signalCode === null
+    ) {
+      const phase = started ? 'started' : 'finished';
+      if (ev.reason === 'manual') worker.onManualCompactEvent?.(phase);
+      appendCompactionEvent(ch, phase);
+    }
     showWorkerActivity(ch, worker);
-  } else if (ev.type === 'compaction_end') {
-    worker.compacting = false;
-    worker.compactionRetry = ev.willRetry === true;
-    showWorkerActivity(ch, worker);
-    if (ev.aborted === false && ev.result) void refreshWorkerReadout(worker);
+    if (!started && ev.aborted === false && ev.result) void refreshWorkerReadout(worker);
   }
 }
 
@@ -3897,27 +3910,7 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
   const controller = new AbortController();
   const browserCompact = worker && control.action === 'compact';
   let compactStarted = false;
-  function compactEvent(phase) {
-    if (
-      !listening ||
-      controller.signal.aborted ||
-      worker.control !== controller ||
-      rpcWorkers.get(ch) !== worker
-    )
-      return;
-    if (phase === 'started') {
-      if (compactStarted) return;
-      compactStarted = true;
-    }
-    try {
-      appendWorkerEvent(ch, `${phase} compacting the conversation`);
-    } catch {
-      broadcast('health-error', {
-        channel: slots.get(ch)?.room ?? ch,
-        text: `Could not save the compaction ${phase === 'started' ? 'start' : 'finish'} notice. Check the session before retrying.`,
-      });
-    }
-  }
+  let compactFinished = false;
   let admitCompact;
   if (browserCompact && slots.has(ch)) {
     const { sessionId, sessionFile } = worker;
@@ -3992,15 +3985,40 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
         worker.stopWorker('control outcome unknown');
       return { result };
     }
-    if (browserCompact) worker.onManualCompactStart = () => compactEvent('started');
+    if (browserCompact) {
+      worker.onManualCompactEvent = (phase) => {
+        // Manual progress is unkeyed. Use it to avoid extra log rows, never as a reply.
+        if (
+          controller.signal.aborted ||
+          worker.control !== controller ||
+          ![...worker.replies.values()].some(
+            ({ expected, signal }) => expected === 'compact' && signal === controller.signal,
+          )
+        )
+          return;
+        if (phase === 'finished') {
+          if (!compactStarted) appendCompactionEvent(ch, 'started');
+          compactFinished = true;
+        }
+        compactStarted = true;
+      };
+    }
     const result = worker
       ? await runWorkerControl(worker, control, controller.signal, admitCompact)
       : await waitForReply(owner, control.action, controller.signal, (id) => {
           owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
         });
-    if (browserCompact && result.ok) {
-      compactEvent('started'); // Older Pi can return a valid receipt without a start event.
-      compactEvent('finished');
+    if (
+      browserCompact &&
+      result.ok &&
+      listening &&
+      !controller.signal.aborted &&
+      worker.control === controller &&
+      rpcWorkers.get(ch) === worker
+    ) {
+      // Older Pi can return a valid receipt without lifecycle events.
+      if (!compactStarted) appendCompactionEvent(ch, 'started');
+      if (!compactFinished) appendCompactionEvent(ch, 'finished');
     }
     if (admitCompact) {
       if (result.error === 'unknown' && rpcWorkers.get(ch) === worker) {
@@ -4033,7 +4051,7 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
     }
     return { result };
   } finally {
-    if (browserCompact) worker.onManualCompactStart = undefined;
+    if (browserCompact) worker.onManualCompactEvent = undefined;
     target.control = undefined;
     target.controlAction = undefined;
     if (publishDeferral) broadcast('channels', getChannelList());
