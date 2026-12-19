@@ -545,7 +545,7 @@ test('workflow plans, runs and verifies an ordinary job per changed test package
   const gate = workflow.match(/^ {2}package-tests:\n[\s\S]*$/m)[0];
   assert.match(
     gate,
-    /^ {4}needs: \[changes, junction-native, remembrancer-native, ordinary-package-tests\]$/m,
+    /^ {4}needs: \[changes, junction-native, remembrancer-native, chronicles-native, ordinary-package-tests\]$/m,
   );
   assert.match(gate, /^ {4}if: always\(\)$/m);
   const verify = gate.match(/- name: Verify package test results\n([\s\S]*)$/)[1];

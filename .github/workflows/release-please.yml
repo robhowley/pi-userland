@@ -104,8 +104,11 @@ jobs:
         # npm trusted publishing requires npm 11.5.1+ on Node 22.14+.
         run: npm install -g npm@11
       - run: pnpm install --frozen-lockfile
-      - name: Build publishable packages
-        run: pnpm -r --filter './packages/*' --filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --if-present build
+      - name: Build the released package and its workspace dependencies
+        env:
+          PACKAGE_PATH: ${{ matrix.packagePath }}
+        # Braces tell pnpm to include the path's workspace dependencies.
+        run: pnpm -r --filter "{./${PACKAGE_PATH}}..." --filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --if-present build
       - name: Use tested Junction artifacts
         if: matrix.packagePath == 'packages/pi-cmux-junction'
         uses: actions/download-artifact@v4
