@@ -48,6 +48,7 @@ import {
   readAssistantText,
   readForkPoints,
   readHtmlExport,
+  readJsonlExport,
   readWorkerCounts,
   refreshWorkerReadout,
   runWorkerControl,
@@ -92,6 +93,10 @@ const COMPACT_BROWSER_TIMEOUT = UI_WAIT_LIMIT + COMPACT_RPC_TIMEOUT + 8_000;
 const MAX_STARTUP_CANCELS = 16;
 const HANDSHAKE_ID = 'troutline-ready';
 const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
+const SHARED_RPC_LINE_BYTES = 1024 * 1024;
+// get_entries carries the entire tree, even though the download is capped at 32 MiB.
+const JSONL_EXPORT_REPLY_BYTES = 40 * 1024 * 1024;
+const JSONL_REPLY_PREFIX_CHARS = 256;
 const ATTACH_STREAM_TIMEOUT = 3000;
 const SSE_HEARTBEAT_INTERVAL = 15_000; // Below Pi's shortest HTTP idle timeout preset (30 s).
 const OPEN_ARGS_PREFIX = /^(?:(\S+)(?:\s+(--cwd)(?=\s|$))?)?\s*/;
@@ -114,7 +119,9 @@ const WORKER_SESSION_COMMANDS = {
   },
   '/clone': { description: 'Copy the current active branch into a new Pi conversation.' },
   '/export': {
-    description: 'Download Pi’s HTML export of this conversation. No path or viewer link.',
+    args: '[--jsonl] [nick]',
+    description:
+      'Download Pi’s HTML export by default. Use --jsonl for the raw active branch, which may include tool inputs and outputs and is not board history. No path or viewer link.',
   },
   '/copy': {
     description: 'Copy the last assistant text from this Pi conversation, not the board log.',
@@ -218,6 +225,15 @@ function compactNick(text) {
   if (/[\r\n\u2028\u2029]/.test(text)) return;
   const match = /^\/compact(?:\s+--nick\s+([A-Za-z0-9_][A-Za-z0-9_-]*))?$/.exec(text.trim());
   if (match) return match[1]?.toLowerCase() ?? '';
+}
+function exportArgs(text, shared) {
+  const [, ...args] = text.trim().split(/\s+/);
+  const format = args[0] === '--jsonl' ? 'jsonl' : 'html';
+  if (format === 'jsonl') args.shift();
+  if (!args.length) return { format };
+  if (shared && args.length === 1 && /^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(args[0]))
+    return { format, nick: args[0].toLowerCase() };
+  return { error: shared ? 'Usage: /export [--jsonl] [nick].' : 'Usage: /export [--jsonl].' };
 }
 function settingsPickerAction(text) {
   const command = text.trim();
@@ -865,6 +881,27 @@ function workerPipeOpen(worker) {
   return proc.stdin.writable && proc.exitCode === null && proc.signalCode === null;
 }
 
+function jsonlExportReply(worker, prefix) {
+  // Pi emits the four receipt fields before the data object, with no required order.
+  const dataStart = prefix.indexOf(',"data":{');
+  if (dataStart < 0) return;
+  try {
+    const header = JSON.parse(prefix.slice(0, dataStart) + '}');
+    const { id, type, command, success } = header;
+    if (
+      type !== 'response' ||
+      command !== 'get_entries' ||
+      success !== true ||
+      Object.keys(header).length !== 4
+    )
+      return;
+    const pending = worker.replies.get(id);
+    if (pending?.expected === 'get_entries' && pending.jsonlExport) return { id, pending };
+  } catch {
+    // Not the start of a correlated native receipt. Keep the normal line limit.
+  }
+}
+
 function ensureRpcWorker(ch, { newChannel = false } = {}) {
   if (!listening || storeFenced) return null;
   const slot = slots.get(ch);
@@ -947,6 +984,14 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
   const stages = {};
   const launchIdentity = workerLaunchIdentity(executable, cwd, hostEntry);
   launchDirectory ??= canUseDirectory(cwd) ? cwdIdentity(cwd) : undefined;
+  let exportHeader = header;
+  let exportCwd;
+  try {
+    if (existingSession) exportHeader ??= checkSessionHeader(sessionFile, cwd);
+    exportCwd = exportHeader?.cwd ?? launchDirectory?.cwd;
+  } catch {
+    // Leave legacy launch behavior alone, but do not guess the JSONL header cwd.
+  }
   const launchStartedAt = performance.now();
   const proc = ownChild(
     spawn(executable, rpcArgs, {
@@ -1022,6 +1067,8 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
   let stderr = '';
   let writeError;
   let buffer = '';
+  let lineBytes = 0;
+  let exportReply;
   let startupDialogSeen = false;
   const awaitingReady = () => rpcWorkers.get(ch) === worker && !worker.ready;
   worker.startupNotice = setTimeout(() => {
@@ -1158,15 +1205,48 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     if (rpcWorkers.get(ch) !== worker) return;
     if (!worker.ready) stages['first stdout'] ??= elapsed();
     let start = 0;
-    let newline;
     const held = worker.switchEvents;
-    while (rpcWorkers.get(ch) === worker && (newline = chunk.indexOf('\n', start)) !== -1) {
-      const line = buffer + chunk.slice(start, newline);
-      buffer = '';
-      start = newline + 1;
+    while (rpcWorkers.get(ch) === worker && start < chunk.length) {
+      const newline = chunk.indexOf('\n', start);
+      const complete = newline !== -1;
+      const end = complete ? newline : chunk.length;
+      const part = chunk.slice(start, end);
+      start = end + 1;
       const sharedFrame = slots.has(ch);
-      if (sharedFrame && Buffer.byteLength(line) > 1024 * 1024)
+      lineBytes += Buffer.byteLength(part);
+      if (
+        worker.controlAction === 'export' &&
+        exportReply === undefined &&
+        (complete || lineBytes >= JSONL_REPLY_PREFIX_CHARS)
+      ) {
+        const prefix = (
+          buffer.slice(0, JSONL_REPLY_PREFIX_CHARS) + part.slice(0, JSONL_REPLY_PREFIX_CHARS)
+        ).slice(0, JSONL_REPLY_PREFIX_CHARS);
+        exportReply = jsonlExportReply(worker, prefix) ?? false;
+      }
+      if (exportReply && lineBytes > JSONL_EXPORT_REPLY_BYTES) {
+        // Drop only this oversized receipt through its newline, then resume framing.
+        buffer = '';
+        if (complete) {
+          const { id, pending } = exportReply;
+          if (worker.replies.get(id) === pending)
+            pending.finish(rejected('Pi’s session snapshot is larger than 40 MiB.'));
+          lineBytes = 0;
+          exportReply = undefined;
+        }
+        continue;
+      }
+      if (sharedFrame && !exportReply && lineBytes > SHARED_RPC_LINE_BYTES)
         return stopWorker('RPC line too large');
+      if (!complete) {
+        buffer += part;
+        break;
+      }
+      const line = buffer + part;
+      const expectedExport = exportReply;
+      buffer = '';
+      lineBytes = 0;
+      exportReply = undefined;
       let event;
       try {
         event = JSON.parse(line);
@@ -1174,6 +1254,14 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         if (sharedFrame) return stopWorker('invalid RPC output');
         // Outside a native switch, keep ignoring non-RPC output as before.
       }
+      if (
+        expectedExport &&
+        (event?.id !== expectedExport.id ||
+          event.type !== 'response' ||
+          event.command !== 'get_entries' ||
+          event.success !== true)
+      )
+        return stopWorker('invalid RPC output');
       if (
         !event ||
         typeof event !== 'object' ||
@@ -1259,6 +1347,8 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         if (carryQueue) startupQueue.token = slot.targetToken;
         worker.ready = true;
         worker.sessionId = event.data.sessionId;
+        if (!exportHeader || exportHeader.sessionId === worker.sessionId)
+          worker.sessionCwd = exportCwd;
         for (const id of worker.startupCancels)
           void writeUiReply({ type: 'extension_ui_response', id, cancelled: true });
         worker.startupCancels.clear();
@@ -1287,11 +1377,8 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         void refreshWorkerReadout(worker, 'context');
       }
     }
-    buffer += chunk.slice(start);
-    if (slots.has(ch) && Buffer.byteLength(buffer) > 1024 * 1024)
-      return stopWorker('RPC line too large');
     if (held) {
-      held.partial = buffer.length > 0;
+      held.partial = lineBytes > 0;
       if (held.chars + buffer.length > MAX_SWITCH_ACTIVITY_CHARS)
         stopWorker('too much activity while switching');
     }
@@ -2242,7 +2329,9 @@ async function handleSlash(ch, token, text, body, author) {
   const cmd = token.toLowerCase();
   if (cmd === '/slap') return handleSlap(text, body);
   if (Object.hasOwn(WORKER_SESSION_COMMANDS, cmd)) {
-    if (text.trimEnd() !== token)
+    const exporting = cmd === '/export' ? exportArgs(text, false) : undefined;
+    if (exporting?.error) return rejected(exporting.error);
+    if (!exporting && text.trimEnd() !== token)
       return rejected(
         cmd === '/new'
           ? 'Usage: /new (no arguments). To open a channel use /open <channel>.'
@@ -2261,6 +2350,7 @@ async function handleSlash(ch, token, text, body, author) {
       await dispatchSessionControl(meta.channels[ch], view, {
         action: cmd.slice(1),
         choice: body.choice,
+        format: exporting?.format,
       })
     ).result;
   }
@@ -2532,9 +2622,10 @@ function controlResponse(res, result, status = 200) {
 function sendCommandResponse(res, result) {
   if (!result?.download) return controlResponse(res, { ok: true, ...result });
   if (res.destroyed) return;
+  const { format } = result;
   res.writeHead(200, {
-    'Content-Type': 'application/octet-stream',
-    'Content-Disposition': 'attachment; filename="pi-session.html"',
+    'Content-Type': format === 'jsonl' ? 'application/x-ndjson' : 'application/octet-stream',
+    'Content-Disposition': `attachment; filename="pi-session.${format}"`,
     'Content-Length': result.download.length,
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
@@ -3407,12 +3498,14 @@ async function sharedSend(channel, token, text, body, author, res) {
   if (addressed?.nicks) return sendSharedList(channel, body, addressed, author, res);
   if (Object.hasOwn(body, 'recipients')) return rejected('invalid');
   const sessionCommand = Object.hasOwn(WORKER_SESSION_COMMANDS, cmd);
+  const exporting = cmd === '/export' ? exportArgs(text, true) : undefined;
+  if (exporting?.error) return rejected(exporting.error);
   const namedCommand =
-    sessionCommand ||
+    (sessionCommand && !exporting) ||
     ['/part', '/stop', '/abort', '/session', '/clearqueue', '/slap'].includes(cmd);
   if (namedCommand && (parts.length > 2 || (['/part', '/slap'].includes(cmd) && !named)))
     return rejected('Use an exact local nick.');
-  const rawNick = memberFlag ? parts[2] : (namedCommand && named) || room;
+  const rawNick = memberFlag ? parts[2] : exporting?.nick || (namedCommand && named) || room;
   if (!addressed && !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(rawNick))
     return rejected('Use an exact local nick.');
   const nick = addressed ? addressed.nick : rawNick.toLowerCase();
@@ -3505,6 +3598,7 @@ async function sharedSend(channel, token, text, body, author, res) {
         await dispatchSessionControl(slot, worker.view, {
           action: cmd.slice(1),
           choice: body.choice,
+          format: exporting?.format,
         })
       ).result;
     }
@@ -3770,7 +3864,7 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
   }
 }
 
-async function workerSessionCommand(ch, worker, { action, choice }, signal) {
+async function workerSessionCommand(ch, worker, { action, choice, format }, signal) {
   if (!worker.nativeNew) return rejected('unsupported');
   if (action === 'reload' && !worker.reloadReady)
     return rejected('The worker reload helper is unavailable. No prompt was sent.');
@@ -3829,7 +3923,9 @@ async function workerSessionCommand(ch, worker, { action, choice }, signal) {
       selection.generation !== (generations.get(ch) ?? null)
     )
       throw new Error();
-    checkSessionHeader(selection.file, worker.cwd);
+    const saved = checkSessionHeader(selection.file, worker.cwd);
+    if (format === 'jsonl' && (!worker.sessionCwd || (saved && saved.sessionId !== sessionId)))
+      throw new Error();
   } catch {
     return {
       ok: false,
@@ -3861,33 +3957,27 @@ async function workerSessionCommand(ch, worker, { action, choice }, signal) {
   }
 
   if (action === 'copy' || action === 'export') {
+    const label = format === 'jsonl' ? 'JSONL' : 'HTML';
+    const read =
+      action === 'copy' ? readAssistantText : format === 'jsonl' ? readJsonlExport : readHtmlExport;
+    const failure =
+      action === 'copy'
+        ? 'Pi could not read the assistant text.'
+        : `Pi could not make the ${label} export.`;
     try {
-      const result = await (action === 'copy'
-        ? readAssistantText(worker, signal)
-        : readHtmlExport(worker, signal));
+      const result = await read(worker, signal);
       if (worker.unconfirmedMutation && current())
-        return retire('could not confirm the HTML export');
+        return retire(`could not confirm the ${label} export`);
       if (!current()) return rejected('disconnected');
-      if (!result.ok)
-        return result.error === 'failed'
-          ? rejected(
-              action === 'export'
-                ? 'Pi could not make the HTML export.'
-                : 'Pi could not read the assistant text.',
-            )
-          : result;
+      if (!result.ok) return result.error === 'failed' ? rejected(failure) : result;
       const after = await rpc(worker, { type: 'get_state' }, signal);
       if (!current()) return rejected('disconnected');
       const state = sameSession(worker, after.data);
       if (!state || busy() || state.busy || state.compacting || state.pending)
         return rejected('stale');
-      return result;
+      return action === 'export' ? { ...result, format } : result;
     } catch {
-      return rejected(
-        action === 'export'
-          ? 'Pi could not make the HTML export.'
-          : 'Pi could not read the assistant text.',
-      );
+      return rejected(failure);
     }
   }
 
@@ -4038,6 +4128,7 @@ async function workerSessionCommand(ch, worker, { action, choice }, signal) {
   worker.sessionChoices?.clear();
   worker.sessionFile = after.sessionFile;
   worker.sessionId = after.sessionId;
+  if (action === 'resume') worker.sessionCwd = destination.cwd;
   worker.view = nextView;
   rotateToken(ch);
   const member = slots.get(ch);
@@ -4734,6 +4825,7 @@ function renderHtml() {
   const localPrompts = new Map();
   const addressPrompt = ${addressPrompt.toString()};
   const compactNick = ${compactNick.toString()};
+  const exportArgs = ${exportArgs.toString()};
   const isPlainPrompt = ${isPlainPrompt.toString()};
   const noticePrompt = ${noticePrompt.toString()};
   const noticeRoomHelp = ${JSON.stringify(NOTICE_ROOM_HELP)};
@@ -6855,6 +6947,8 @@ function renderHtml() {
     const [token, named] = text.trimStart().split(/\\s+/, 2);
     const cmd = token.toLowerCase();
     const room=currentRoom();
+    const exporting = cmd === '/export' ? exportArgs(text, !!room?.members) : undefined;
+    if (exporting?.error) return {error:exporting.error};
     if (cmd === '/notice') {
       const { payload, error } = noticePrompt(text);
       if (error || !room?.members) return { error: error || noticeRoomHelp };
@@ -6877,7 +6971,7 @@ function renderHtml() {
     }
     if (room?.members) {
       if (browserChatCommands.includes(cmd)) return {target:room};
-      const namedCommand = [...workerSessionNames,'/part','/session','/clearqueue','/stop','/abort','/slap'].includes(cmd);
+      const namedCommand = !exporting && [...workerSessionNames,'/part','/session','/clearqueue','/stop','/abort','/slap'].includes(cmd);
       if (namedCommand && named && (words.length !== 2 || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(named)))
         return {error:'Use an exact local nick.'};
       if (cmd === '/compact') {
@@ -6898,13 +6992,13 @@ function renderHtml() {
       }
       const nick = addressed ? addressed.nick
         : ['/open','/kill'].includes(cmd) && named==='--nick' ? words[2]?.toLowerCase()
-        : namedCommand ? (named || room.name).toLowerCase() : room.name;
+        : exporting?.nick || (namedCommand ? (named || room.name).toLowerCase() : room.name);
       const member=room.members.find(m=>m.nick===nick);
-      return member ? {target:memberTarget(room,member)} : {error:'Unknown member: '+(nick || '(missing)')+'.'};
+      return member ? {target:memberTarget(room,member), exportFormat:exporting?.format} : {error:'Unknown member: '+(nick || '(missing)')+'.'};
     }
     if (cmd === slapCommand) return resolveSlap(text, channels);
     const name = named && ['/open', '/kill'].includes(cmd) ? sanitizeTarget(named) : currentChannel;
-    return { target: channels.find(c => c.name === name) || { name } };
+    return { target: channels.find(c => c.name === name) || { name }, exportFormat:exporting?.format };
   }
 
   function sameCommandTarget(target, now) {
@@ -7048,7 +7142,7 @@ function renderHtml() {
       if (!unchangedDraft(request) || connection !== connectionEpoch) return;
       if (!refreshed) return {ok:false,error:'Could not refresh the room roster. Try again.'};
     }
-    const { target: resolved, targets, payload: listPayload, error, blocked } = sendTarget(text);
+    const { target: resolved, targets, payload: listPayload, error, blocked, exportFormat } = sendTarget(text);
     if (error) return { ok: false, error, blocked };
     if (targets) return sendSharedListDraft(request, targets, listPayload, connection, notice ? resolved.revision : undefined);
     const target = { ...resolved }; // Status events can mutate a channel object in place.
@@ -7064,7 +7158,7 @@ function renderHtml() {
     const lifecycle=['/invite','/part','/kill','/open','/topic'].includes(cmd);
     if (!plain && (request.slash || sharedCompact) && text.trimStart().length > 8192) return {ok:false,error:'slash-length'};
     if (!shared && cmd === '/compact' && compactNick(text) !== '') return {ok:false,error:'slash-usage'};
-    if (!shared && workerSession && text.trimEnd().trimStart() !== token)
+    if (!shared && workerSession && !exportFormat && text.trimEnd().trimStart() !== token)
       return {ok:false,error:cmd === '/new' ? 'Usage: /new (no arguments). To open a channel use /open <channel>.' : 'Usage: ' + cmd + ' (no arguments).'};
     if (!shared && cmd==='/invite' && (draft?.view!==target.controlView || draft?.generation!==target.generation)) return {ok:false,error:'Worker changed. Check the worker and edit the invite.'};
     if (shared && !plain && (!controlsConnected || reconciling || loadingHistory || historyFailed || currentChannel!==logChannel)) return {ok:false,error:'Wait for the room history to reconnect.'};
@@ -7161,16 +7255,17 @@ function renderHtml() {
         body: JSON.stringify({ ...payload, choice })
       });
       const res = await post();
-      if (cmd === '/export' && res.ok && res.headers.get('Content-Disposition') === 'attachment; filename="pi-session.html"') {
+      const filename = 'pi-session.' + exportFormat;
+      if (exportFormat && res.ok && res.headers.get('Content-Disposition') === 'attachment; filename="' + filename + '"') {
         const blob = await res.blob();
         if (!stillTarget()) return;
         const url = URL.createObjectURL(blob);
         const download = document.createElement('a');
         download.href = url;
-        download.download = 'pi-session.html';
+        download.download = filename;
         download.click();
         setTimeout(() => URL.revokeObjectURL(url), 10_000);
-        data = { ok: true, downloaded: true };
+        data = { ok: true, downloaded: exportFormat };
       } else {
         data = await res.json();
       }
@@ -7373,7 +7468,7 @@ function renderHtml() {
         else if (clearQueue) showControlResult('Cleared ' + data.steering + ' steering and ' + data.followUp + ' follow-up messages.');
         else if (token.toLowerCase() === '/followup') showControlResult(data.disposition === 'queued' ? 'Pi queued the follow-up.' : data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the follow-up.');
         else if (data.generation) showControlResult({ '/resume':'Resumed a saved conversation.', '/fork':'Forked the conversation.', '/clone':'Cloned the active branch.' }[token.toLowerCase()] || 'Started a fresh conversation.');
-        else if (data.downloaded) showControlResult('Downloaded the Pi session HTML.');
+        else if (data.downloaded) showControlResult('Downloaded the Pi session ' + data.downloaded.toUpperCase() + '.');
         else if (data.copied) showControlResult('Copied the last assistant text.');
         else if (data.reloaded) showControlResult('Reloaded Pi resources.');
         else if (alias) showSessionActionResult(alias.action, data);

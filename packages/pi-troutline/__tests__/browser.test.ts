@@ -834,6 +834,115 @@ test('browser session commands keep pickers, clipboard data and downloads privat
   expect((await worker.commands()).some((record) => record.type === 'prompt')).toBe(false);
 });
 
+test('browser JSONL downloads only the exact submitted member and discards a stale body without replacing a draft', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work', 'review');
+  const guest = room.members.find((member) => member.nick === 'review')!;
+  const channels = (await harness.request('/api/channels')) as SharedRoom[];
+  const history = await messages('work');
+  const command = '/export --jsonl review';
+  const posts: object[] = [];
+  const bodyGate = submitGate();
+  let holdBody = false;
+  let readingBody = false;
+  const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+    const response = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (holdBody && response.headers.has('Content-Disposition')) {
+      const read = response.blob.bind(response);
+      Object.assign(response, {
+        blob: async () => {
+          readingBody = true;
+          await bodyGate.promise;
+          return read();
+        },
+      });
+    }
+    return response;
+  }, 'work');
+  const { node, event, run, document } = browser;
+  event('channels', channels);
+  const click = vi.fn();
+  const anchor = Object.assign(document.createElement('a'), { click });
+  const createElement = document.createElement;
+  document.createElement = (tag) => (tag === 'a' ? anchor : createElement(tag));
+  const createObjectURL = vi.fn(() => 'blob:jsonl');
+  run('void 0', {
+    URL: { createObjectURL, revokeObjectURL: vi.fn() },
+    setTimeout: (fn: () => void) => fn(),
+  });
+  const submit = (text: string) => {
+    node('input').value = text;
+    run('updateDraft()');
+    return run('handleSubmit({preventDefault(){}})');
+  };
+  const invalid = '/export --jsonl ./output.jsonl';
+  await submit(invalid);
+  expect(node('input').value).toBe(invalid);
+  expect(posts).toEqual([]);
+  await submit(command);
+  expect(posts).toEqual([
+    expect.objectContaining({
+      channel: 'work',
+      roomId: room.roomId,
+      memberId: guest.id,
+      targetToken: guest.targetToken,
+      view: guest.controlView,
+      generation: guest.generation,
+      text: command,
+    }),
+  ]);
+  expect(node('input').value).toBe('');
+  expect(node('controlResult').textContent).toBe('Downloaded the Pi session JSONL.');
+  expect(createObjectURL).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ type: 'application/x-ndjson' }),
+  );
+  expect(anchor).toMatchObject({ href: 'blob:jsonl', download: 'pi-session.jsonl' });
+
+  holdBody = true;
+  run("showControlResult('')");
+  const pending = submit(command);
+  try {
+    await waitFor(() => readingBody, 'JSONL body requested');
+    run('composer.value = draft; updateDraft()', { draft: 'new draft' });
+    event(
+      'channels',
+      channels.map((channel) =>
+        channel.name !== 'work'
+          ? channel
+          : {
+              ...channel,
+              members: channel.members.map((member) =>
+                member.id === guest.id
+                  ? {
+                      ...member,
+                      generation: 'replacement',
+                    }
+                  : member,
+              ),
+            },
+      ),
+    );
+  } finally {
+    bodyGate.resolve();
+    await pending;
+  }
+  expect(createObjectURL).toHaveBeenCalledOnce();
+  expect(click).toHaveBeenCalledOnce();
+  expect(node('input').value).toBe('new draft');
+  expect(node('controlResult').textContent).toBe('');
+  expect(await messages('work')).toEqual(history);
+  expect(
+    (await worker.commands())
+      .filter(({ type }) => ['get_entries', 'prompt'].includes(type))
+      .map(({ type }) => type),
+  ).toEqual(['get_entries', 'get_entries']);
+});
+
 test('only flagged assistant chat renders Markdown on history and live; the log keeps its source', async () => {
   await setupBoard();
   await harness.startBoard();
@@ -3840,7 +3949,10 @@ test('typed /help posts a stored reference to the selected channel on the first 
     ['/resume', expect.stringContaining('saved Pi conversation from this worker')],
     ['/fork', expect.stringContaining('user message on the active branch')],
     ['/clone', expect.stringContaining('current active branch')],
-    ['/export', expect.stringContaining('HTML export')],
+    [
+      '/export [--jsonl] [nick]',
+      expect.stringMatching(/HTML export.*tool inputs and outputs.*not board history/),
+    ],
     ['/copy', expect.stringContaining('assistant text')],
     [
       '/stop',

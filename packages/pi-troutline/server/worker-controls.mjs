@@ -47,6 +47,7 @@ const interactiveCommands = new Set([
 ]);
 
 export const COMPACT_RPC_TIMEOUT = 180_000;
+const EXPORT_BYTE_LIMIT = 32 * 1024 * 1024;
 
 // Kept on the exact worker or attachment object, never on a reusable channel name.
 /**
@@ -132,13 +133,13 @@ export function disconnectControls(target) {
 
 /**
  * @param {WorkerCommand} command
- * @param {{onSuccess?: (data: Record<string, unknown> | undefined) => void, timeout?: number}} [options]
+ * @param {{onSuccess?: (data: Record<string, unknown> | undefined) => void, timeout?: number, jsonlExport?: boolean}} [options]
  */
 export async function rpc(
   worker,
   command,
   signal = worker.lifetime.signal,
-  { onSuccess, timeout } = {},
+  { onSuccess, timeout, jsonlExport } = {},
 ) {
   // Compact replies follow completion. Image prompts can take longer to acknowledge.
   if (command.type === 'compact') timeout ??= COMPACT_RPC_TIMEOUT;
@@ -149,6 +150,7 @@ export async function rpc(
     signal,
     (id) => {
       if (command.type === 'prompt') worker.unsettled.add(id);
+      if (jsonlExport && command.type === 'get_entries') worker.replies.get(id).jsonlExport = true;
       worker.proc.stdin.write(JSON.stringify({ ...command, id }) + '\n');
     },
     timeout,
@@ -594,10 +596,11 @@ export async function readWorkerCounts(worker, { signal, expectedSession } = {})
   return { ok: true, messages, toolCalls, tokens: tokens.total };
 }
 
-// Pi's get_fork_messages includes abandoned branches. Walk only the parent
-// chain of its reported active leaf and show the original user text.
-export async function readForkPoints(worker, signal, since) {
-  const reply = await rpc(worker, { type: 'get_entries', ...(since && { since }) }, signal);
+// Pi's get_entries includes abandoned branches. Follow only the active leaf's parents.
+async function readActiveBranch(worker, signal, { since, jsonlExport } = {}) {
+  const reply = await rpc(worker, { type: 'get_entries', ...(since && { since }) }, signal, {
+    jsonlExport,
+  });
   if (!reply.ok) return reply;
   const { entries, leafId } = reply.data ?? {};
   if (!Array.isArray(entries) || !(leafId === null || typeof leafId === 'string'))
@@ -608,12 +611,24 @@ export async function readForkPoints(worker, signal, since) {
     if (typeof entry?.id !== 'string' || byId.has(entry.id)) return failed('failed');
     byId.set(entry.id, entry);
   }
-  const points = [];
+  const branch = [];
   for (let id = leafId; id !== null; ) {
     const entry = byId.get(id);
     if (!entry) return failed('failed');
     byId.delete(id);
-    if (entry.type === 'message' && entry.message?.role === 'user' && points.length < 64) {
+    branch.push(entry);
+    id = entry.parentId;
+  }
+  return { ok: true, leafId, branch };
+}
+
+export async function readForkPoints(worker, signal, since) {
+  const result = await readActiveBranch(worker, signal, { since });
+  if (!result.ok || since) return result;
+  const { leafId, branch } = result;
+  const points = [];
+  for (const entry of branch) {
+    if (entry.type === 'message' && entry.message?.role === 'user') {
       const { content } = entry.message;
       const text =
         typeof content === 'string'
@@ -625,11 +640,11 @@ export async function readForkPoints(worker, signal, since) {
                 .join('')
             : '';
       points.push({
-        entryId: id,
+        entryId: entry.id,
         label: text.trim().slice(0, 180) || '(No text in this user message)',
       });
+      if (points.length === 64) break;
     }
-    id = entry.parentId;
   }
   return { ok: true, leafId, points };
 }
@@ -729,8 +744,34 @@ export async function readAssistantText(worker, signal) {
   return { ok: true, copyText: text };
 }
 
+export async function readJsonlExport(worker, signal) {
+  const { sessionId, sessionCwd } = worker;
+  const result = await readActiveBranch(worker, signal, { jsonlExport: true });
+  if (!result.ok) return result;
+
+  // Match Pi's native v3 export: a fresh header, then every active entry in path order.
+  const lines = [
+    JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: sessionId,
+      timestamp: new Date().toISOString(),
+      cwd: sessionCwd,
+    }),
+  ];
+  let bytes = Buffer.byteLength(lines[0]) + 1;
+  let parentId = null;
+  for (const entry of result.branch.reverse()) {
+    const line = JSON.stringify({ ...entry, parentId });
+    bytes += Buffer.byteLength(line) + 1;
+    if (bytes > EXPORT_BYTE_LIMIT) return failed('The JSONL export is larger than 32 MiB.');
+    lines.push(line);
+    parentId = entry.id;
+  }
+  return { ok: true, download: Buffer.from(lines.join('\n') + '\n') };
+}
+
 export async function readHtmlExport(worker, signal) {
-  const large = 32 * 1024 * 1024;
   const dir = await fs.mkdtemp(join(await fs.realpath(tmpdir()), 'troutline-export-'));
   const outputPath = join(dir, 'session.html');
   try {
@@ -754,7 +795,7 @@ export async function readHtmlExport(worker, signal) {
         !stat.size
       )
         return failed('failed');
-      if (stat.size > large) return failed('The HTML export is larger than 32 MiB.');
+      if (stat.size > EXPORT_BYTE_LIMIT) return failed('The HTML export is larger than 32 MiB.');
       const download = Buffer.alloc(stat.size);
       const { bytesRead } = await file.read(download, 0, download.length, 0);
       if (bytesRead !== download.length || (await file.stat()).size !== stat.size)

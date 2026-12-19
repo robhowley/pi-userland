@@ -974,7 +974,7 @@ test('resume only accepts a current opaque choice for the same worker and cwd', 
 test('fork filters the active branch and uses shared /new fencing; native failure retires only the target', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
-  const room = await enroll(worker, 'work');
+  const room = await enroll(worker, 'work', 'review');
   const target = room.members.find((m) => m.nick === 'review')!;
   const primary = room.members.find((m) => m.nick === 'work')!;
   const input = (id: string, parentId: string | null) => ({
@@ -991,11 +991,14 @@ test('fork filters the active branch and uses shared /new fencing; native failur
       generation: target.generation,
       choice,
     });
-  const { choices } = (await run('/fork')) as ChoiceReply;
-  expect(choices.map(({ label }) => label)).toEqual(['question active', 'question root']);
+  const listed = (await run('/fork')) as ChoiceReply;
+  expect(listed).toMatchObject({
+    ok: true,
+    choices: [{ label: 'question active' }, { label: 'question root' }],
+  });
   expect(await run('/fork', 'abandoned')).toMatchObject({ ok: false, error: 'stale' });
   await worker.configureCommands({ entries, leaf: 'abandoned' });
-  expect(await run('/fork', choices[0]!.value)).toMatchObject({ ok: false, error: 'stale' });
+  expect(await run('/fork', listed.choices[0]!.value)).toMatchObject({ ok: false, error: 'stale' });
   expect((await worker.commands()).filter((c) => c.type === 'fork')).toEqual([]);
   await worker.configureCommands({ entries, leaf: 'active', failSwitch: true });
   const next = ((await run('/fork')) as ChoiceReply).choices[0]!;
@@ -1124,6 +1127,371 @@ test('export and copy return only a private active Pi result and never use brows
     expect(outputPath).not.toBe(privateFile);
     await expect(fs.stat(path.dirname(outputPath))).rejects.toThrow('ENOENT');
   }
+});
+
+function exportResponse(body: object, headers: Record<string, string> = {}) {
+  return harness.fetchBoard(`${harness.url}/api/send`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+test('JSONL downloads exactly the native in-memory branch without changing the saved transcript', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.pi.jsonl');
+  const savedCwd = path.join(harness.root, 'saved-alias');
+  await fs.symlink(harness.cwd, savedCwd);
+  const saved =
+    [
+      {
+        type: 'session',
+        version: 3,
+        id: 'fixture-session',
+        timestamp: '2000-01-01T00:00:00.000Z',
+        cwd: savedCwd + '/.',
+      },
+      { type: 'custom', id: 'disk-only', parentId: null, data: 'not the in-memory branch' },
+    ]
+      .map((row) => JSON.stringify(row))
+      .join('\n') + '\n';
+  await fs.writeFile(file, saved);
+  await worker.start('work');
+  const current = await waitFor(async () => {
+    const channel = await state('work');
+    return channel?.sessionSettings && channel;
+  }, 'native session commands');
+  const sendExport = (extra = {}, headers = {}) =>
+    exportResponse(
+      {
+        channel: 'work',
+        view: current.controlView,
+        generation: current.generation,
+        text: '/export --jsonl',
+        ...extra,
+      },
+      headers,
+    );
+  const timestamp = '2026-01-01T00:00:00.000Z';
+  const root = {
+    type: 'model_change',
+    id: 'root',
+    parentId: null,
+    timestamp,
+    provider: 'test',
+    modelId: 'fake',
+  };
+  const user = {
+    type: 'message',
+    id: 'user',
+    parentId: 'root',
+    timestamp,
+    message: { role: 'user', content: 'trout 🐟\nline two' },
+  };
+  const tool = {
+    type: 'message',
+    id: 'tool',
+    parentId: 'user',
+    timestamp,
+    message: { role: 'toolResult', content: [{ type: 'text', text: 'private output' }] },
+  };
+  await worker.configureCommands({
+    entries: [tool, root, { ...user, id: 'abandoned' }, user],
+    leaf: 'tool',
+  });
+  const history = await messages('work');
+  const baseline = (await worker.commands()).length;
+  for (const text of [
+    '/export jsonl',
+    '/export --jsonl /tmp/out.jsonl',
+    '/export --jsonl ./out',
+    '/export --jsonl work extra',
+  ]) {
+    expect(await (await sendExport({ text })).json()).toEqual({
+      ok: false,
+      error: 'Usage: /export [--jsonl].',
+    });
+  }
+  for (const extra of [{ view: 'stale' }, { generation: 'stale' }]) {
+    expect(await (await sendExport(extra)).json()).toMatchObject({ ok: false });
+  }
+  expect((await sendExport({}, { origin: 'https://other.example' })).status).toBe(403);
+  expect((await sendExport({}, { 'Content-Type': 'text/plain' })).status).toBe(415);
+  expect((await worker.commands()).slice(baseline).some(({ type }) => type === 'get_entries')).toBe(
+    false,
+  );
+
+  const before = new Date().toISOString();
+  const response = await sendExport({ outputPath: file });
+  const bytes = Buffer.from(await response.arrayBuffer());
+  expect(response.status).toBe(200);
+  expect(Object.fromEntries(response.headers)).toMatchObject({
+    'content-type': 'application/x-ndjson',
+    'content-disposition': 'attachment; filename="pi-session.jsonl"',
+    'content-length': String(bytes.length),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "sandbox; default-src 'none'",
+  });
+  const stamp = JSON.parse(bytes.toString('utf8').split('\n', 1)[0]!).timestamp;
+  expect(new Date(stamp).toISOString()).toBe(stamp);
+  expect(stamp >= before && stamp <= new Date().toISOString()).toBe(true);
+  const rows = [
+    { type: 'session', version: 3, id: 'fixture-session', timestamp: stamp, cwd: savedCwd },
+    root,
+    user,
+    tool,
+  ];
+  expect(bytes.equals(Buffer.from(rows.map((row) => JSON.stringify(row) + '\n').join('')))).toBe(
+    true,
+  );
+  expect(await fs.readFile(file, 'utf8')).toBe(saved);
+  expect(await messages('work')).toEqual(history);
+  const commands = (await worker.commands()).slice(baseline);
+  expect(commands.filter(({ type }) => type !== 'get_state')).toEqual([
+    { type: 'get_entries', id: expect.any(String) },
+  ]);
+  expect(commands.map(({ type }) => type)).toEqual(['get_state', 'get_entries', 'get_state']);
+});
+
+test('JSONL uses the physical launch cwd before Pi persists a session and checks that session after reading', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const stateId = { sessionId: 'unpersisted-session' };
+  await worker.configureCommands({ startupState: stateId, preState: stateId });
+  const launchAlias = path.join(harness.root, 'launch-alias');
+  await fs.symlink(harness.cwd, launchAlias);
+  expect(await send('lobby', `/open work --cwd "${launchAlias}"`)).toMatchObject({
+    switchTo: 'work',
+  });
+  const current = await waitFor(async () => {
+    const channel = await state('work');
+    return channel?.sessionSettings && channel;
+  }, 'native session commands');
+  const [{ session }] = await worker.workerStarts();
+  const download = () =>
+    exportResponse({
+      channel: 'work',
+      view: current.controlView,
+      generation: current.generation,
+      text: '/export --jsonl',
+    });
+  const response = await download();
+  const [header, ...rest] = (await response.text()).split('\n');
+  expect(JSON.parse(header!)).toEqual({
+    type: 'session',
+    version: 3,
+    id: 'unpersisted-session',
+    timestamp: expect.any(String),
+    cwd: harness.cwd,
+  });
+  expect(rest).toEqual(['']);
+
+  await worker.configureCommands({ preState: stateId, stateBusy: true });
+  expect(await (await download()).json()).toEqual({ ok: false, error: 'busy' });
+  await worker.configureCommands({
+    preState: stateId,
+    afterEntriesState: { sessionId: 'different-session' },
+  });
+  const stale = await download();
+  expect(stale.headers.has('content-disposition')).toBe(false);
+  expect(await stale.json()).toEqual({ ok: false, error: 'stale' });
+  await expect(fs.stat(session)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+test('JSONL retains the resumed cwd alias across a new unpersisted session', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  const initial = await waitFor(async () => {
+    const channel = await state('work');
+    return channel?.sessionSettings && channel;
+  }, 'native session commands');
+  const savedCwd = path.join(harness.root, 'resume-alias');
+  await fs.symlink(harness.cwd, savedCwd);
+  const [{ session }] = await worker.workerStarts();
+  const saved = path.join(path.dirname(session), 'work.sessions', 'saved.jsonl');
+  await fs.writeFile(
+    saved,
+    JSON.stringify({ type: 'session', id: 'resumed', cwd: savedCwd }) + '\n',
+  );
+  const { choices } = (await privateCommand(initial, '/resume')) as ChoiceReply;
+  expect(await privateCommand(initial, '/resume', choices[0]!.value)).toMatchObject({ ok: true });
+  const current = (await state('work'))!;
+  const downloadHeader = async (worker: typeof current) => {
+    const response = await exportResponse({
+      channel: 'work',
+      text: '/export --jsonl',
+      view: worker.controlView,
+      generation: worker.generation,
+    });
+    expect(response.headers.get('content-type')).toBe('application/x-ndjson');
+    return JSON.parse((await response.text()).split('\n', 1)[0]!);
+  };
+  expect(await downloadHeader(current)).toMatchObject({ id: 'resumed', cwd: savedCwd });
+  expect(await privateCommand(current, '/new')).toMatchObject({ ok: true });
+  const next = await downloadHeader((await state('work'))!);
+  expect(next.cwd).toBe(savedCwd);
+  expect(next.id).not.toBe('resumed');
+});
+
+test('shared JSONL accepts a large tool result and discards an oversized tree without disconnecting', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work', 'review');
+  const guest = room.members.find((member) => member.nick === 'review')!;
+  const [, { pid }] = await worker.workerStarts();
+  const history = await messages('work');
+  const fence = { view: guest.controlView, generation: guest.generation };
+  const download = () =>
+    exportResponse({
+      channel: 'work',
+      text: '/export --jsonl review',
+      ...fenced(room, 'review'),
+      ...fence,
+    });
+  const configure = (toolOutputChars: number, leaf: string, nativeEntriesOrder = false) =>
+    worker.configureCommands({
+      perPid: {
+        [pid]: {
+          entries: [{ type: 'custom', id: 'root', parentId: null }],
+          toolOutputChars,
+          leaf,
+          nativeEntriesOrder,
+        },
+      },
+    });
+  const chars = 576_700; // Each fixture character is two UTF-8 bytes.
+  for (const nativeOrder of [false, true]) {
+    await configure(chars, 'tool', nativeOrder);
+    const response = await download();
+    expect(response.headers.get('content-type')).toBe('application/x-ndjson');
+    const [, , tool] = (await response.text()).split('\n');
+    const text = JSON.parse(tool!).message.content[0].text;
+    expect(Buffer.byteLength(text)).toBe(1_153_400);
+    expect(text).toBe('é'.repeat(chars));
+
+    if (!nativeOrder) {
+      // The enormous row is off the active branch, but Pi still sends it over RPC.
+      await configure(20 * 1024 * 1024, 'root', true);
+      const rejected = await download();
+      expect(rejected.headers.has('content-disposition')).toBe(false);
+      expect(await rejected.json()).toEqual({
+        ok: false,
+        error: 'Pi’s session snapshot is larger than 40 MiB.',
+      });
+    }
+  }
+  expect((await sharedRoom('work')).members.find((m) => m.nick === 'review')).toEqual(guest);
+  expect(alive(pid)).toBe(true);
+  expect(await messages('work')).toEqual(history);
+  expect(await worker.workerStarts()).toHaveLength(2);
+
+  // The same large get_entries response for a different command still has the 1 MiB guard.
+  expect(await roomSend(room, '/fork review', 'review', fence)).toEqual({
+    ok: false,
+    error: 'disconnected',
+  });
+  const after = await sharedRoom('work');
+  expect(after.members.find((m) => m.nick === 'review')?.online).toBe(false);
+  expect(after.members.find((m) => m.nick === 'work')?.online).toBe(true);
+});
+
+test('shared export distinguishes the JSONL flag from the exact member named jsonl', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  expect(await privateCommand((await state('work'))!, '/invite jsonl')).toEqual({ ok: true });
+  const room = await waitFor(async () => {
+    const current = await sharedRoom('work');
+    return current.members.every((member) => member.sessionCommands) && current;
+  }, 'both members support native commands');
+  const [primary, guest] = await worker.workerStarts();
+  const config = (id: string) => ({ leaf: id, entries: [{ type: 'custom', id, parentId: null }] });
+  await worker.configureCommands({
+    perPid: { [primary.pid]: config('primary'), [guest.pid]: config('guest') },
+  });
+  const wireStart = (await worker.commands()).length;
+  const history = await messages('work');
+  const request = (
+    text: string,
+    nick: string,
+    extra = {},
+    roster: Awaited<ReturnType<typeof sharedRoom>> = room,
+  ) => {
+    const member = roster.members.find((m) => m.nick === nick)!;
+    return exportResponse({
+      channel: roster.name,
+      text,
+      ...fenced(roster, nick),
+      view: member.controlView,
+      generation: member.generation,
+      ...extra,
+    });
+  };
+  for (const [text, nick] of [
+    ['/export', 'work'],
+    ['/export jsonl', 'jsonl'],
+  ] as const) {
+    const html = await request(text, nick);
+    expect(html.headers.get('content-disposition')).toBe('attachment; filename="pi-session.html"');
+    expect(await html.text()).toContain('<!DOCTYPE html>');
+  }
+  for (const [text, nick, id] of [
+    ['/export --jsonl', 'work', 'primary'],
+    ['/export --jsonl JSONL', 'jsonl', 'guest'],
+  ] as const) {
+    const jsonl = await request(text, nick);
+    expect(jsonl.headers.get('content-disposition')).toBe(
+      'attachment; filename="pi-session.jsonl"',
+    );
+    const [, row, end] = (await jsonl.text()).split('\n');
+    expect(JSON.parse(row!)).toEqual({ type: 'custom', id, parentId: null });
+    expect(end).toBe('');
+  }
+  expect(await (await request('/export --jsonl jsonl', 'work')).json()).toEqual({
+    ok: false,
+    error: 'stale',
+  });
+  expect(await (await request('/export --jsonl', 'jsonl')).json()).toEqual({
+    ok: false,
+    error: 'stale',
+  });
+  for (const field of ['roomId', 'memberId', 'targetToken', 'view', 'generation']) {
+    expect(
+      await (await request('/export --jsonl jsonl', 'jsonl', { [field]: 'stale' })).json(),
+    ).toEqual({ ok: false, error: 'stale' });
+  }
+  for (const text of ['/export ../out', '/export --jsonl ./out', '/export --jsonl jsonl extra']) {
+    expect(await (await request(text, 'jsonl')).json()).toEqual({
+      ok: false,
+      error: 'Usage: /export [--jsonl] [nick].',
+    });
+  }
+  expect(await messages('work')).toEqual(history);
+  expect(
+    (await worker.commands())
+      .slice(wireStart)
+      .map(({ type }) => type)
+      .filter((type) => type !== 'get_state'),
+  ).toEqual(['export_html', 'export_html', 'get_entries', 'get_entries']);
+
+  expect(await roomSend(room, '/kill --nick jsonl', 'jsonl')).toEqual({ ok: true });
+  const offline = await waitFor(async () => {
+    const current = await sharedRoom('work');
+    return current.members.find((m) => m.nick === 'jsonl')?.status === 'offline' && current;
+  }, 'guest offline');
+  expect(await (await request('/export --jsonl jsonl', 'jsonl', {}, offline)).json()).toEqual({
+    ok: false,
+    error: 'offline',
+  });
+  expect(await worker.workerStarts()).toHaveLength(2);
+  await harness.request('/api/attach', { channel: 'desk' });
+  expect(await privateCommand((await state('desk'))!, '/export --jsonl')).toEqual({
+    ok: false,
+    error: 'Use /export in your Pi terminal, or select a browser worker.',
+  });
 });
 
 test.each(['done', 'timeout'])(
