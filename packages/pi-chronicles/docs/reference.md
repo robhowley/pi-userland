@@ -16,10 +16,38 @@ History and curated notes are on by default.
 | `memory.enabled` | A trusted project's explicit value wins unless that project's root switch is off. Otherwise the user root and memory switches govern. |
 | `memory.readOnly`, `memory.guidanceFile` | Trusted project values override user values. `readOnly: true` applies to all bundles, in addition to any per-folder read-only setting. |
 | `memory.bundles` | Trusted project entries override user entries by name. Set a name to `false` to unregister it, not delete its files. |
+| `indexDir` | Profile only. Nonempty path to the history and curated-note indexes. Nonempty `PI_CHRONICLES_DIR` takes precedence; the default is `~/.pi/chronicles`. |
+| `history.sessionRoots` | Profile only. Array of additional session directories (default `[]`). If set, `PI_CHRONICLES_SESSION_ROOTS` replaces the list, even when empty. |
 
 Malformed or unreadable settings files and invalid toggles block capture, rather
 than falling back to enabled. Replace obsolete `disabled` keys with `enabled`
 and invert the boolean yourself; the extension does not rewrite settings.
+
+### Choose an archive or add session roots
+
+Set `indexDir` and `history.sessionRoots` only in the Pi profile's `settings.json`.
+Neither trusted nor untrusted projects can override them. Relative paths resolve
+from that profile directory; absolute paths and `~/` work too. For example:
+
+```json
+{
+  "pi-chronicles": {
+    "indexDir": "~/local-indexes/chronicles",
+    "history": { "sessionRoots": ["./imported-sessions"] }
+  }
+}
+```
+
+Chronicles also scans the profile's `sessions/` and the active log's directory.
+The additional list does not grant capture permission. Environment paths still
+resolve from the process working directory if relative; the environment root
+list uses the OS path delimiter and ignores empty entries.
+
+Run `/reload` or restart Pi to apply path edits. Until then, the extension keeps
+using the paths it loaded. Invalid profile path values or a malformed or
+unreadable profile at load block archive access and Chronicles writes, even
+with environment overrides. Fix the profile and reload; Chronicles does not
+fall back to another archive. Changing the index path does not move old data.
 
 For bulk backfill and live files from a different project, user history, the
 initiating project, and the project recorded in the log must all allow capture.
@@ -202,9 +230,9 @@ means the file change succeeded but index reconciliation did not finish.
 
 ### Local storage
 
-- `~/.pi/chronicles` is the default archive/index root (`PI_CHRONICLES_DIR` overrides it). Note indexes live under `okf/okf-live/` there and can be rebuilt from the Markdown. Keep the indexes on a local filesystem with working OS locks.
+- Note indexes live under `okf/okf-live/` in the [archive directory](#choose-an-archive-or-add-session-roots) and can be rebuilt from the Markdown. Keep the indexes on a local filesystem with working OS locks.
 - `~/.pi/agent/chronicles/memory/` holds default `guidance.md` and `personal/`. It moves with `PI_CODING_AGENT_DIR`, independently of the index root. `index.md` and `log.md` are not searched.
-- The Pi user directory's `sessions/` and the active session's directory are scanned. `PI_CHRONICLES_SESSION_ROOTS` adds roots, separated by the OS path delimiter. `PI_CHRONICLES_BIN` can select an explicit history helper.
+- `PI_CHRONICLES_BIN` can select an explicit history helper.
 - Known image and signature fields in recognized Pi content blocks are omitted from text indexing, not removed from raw records. Protect both the archive and its source files as sensitive data.
 
 ### Stop before upgrading
@@ -212,12 +240,13 @@ means the file change succeeded but index reconciliation did not finish.
 One writer daemon per resolved index root starts automatically as needed and
 survives Pi exit. It uses a private Unix socket, not a network port. Close Pi
 clients that use the index so they cannot restart the old daemon. Run from the
-**built checkout** root with the same `PI_CHRONICLES_DIR` as Pi (or pass an
-absolute `--index-dir`):
+**built checkout** root. The standalone CLI does not read Pi profile settings;
+pass an absolute `--index-dir` for a custom archive. Without the flag, the CLI
+uses `PI_CHRONICLES_DIR` or the default `~/.pi/chronicles`.
 
 ```sh
-node packages/pi-chronicles/scripts/cli.mjs daemon status
-node packages/pi-chronicles/scripts/cli.mjs daemon stop
+node packages/pi-chronicles/scripts/cli.mjs --index-dir /absolute/path/to/chronicles daemon status
+node packages/pi-chronicles/scripts/cli.mjs --index-dir /absolute/path/to/chronicles daemon stop
 ```
 
 `pi install` does not add the CLI to your shell's `PATH`. `daemon status` checks

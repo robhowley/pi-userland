@@ -1,6 +1,7 @@
 import { CONFIG_DIR_NAME, getAgentDir } from '@earendil-works/pi-coding-agent';
 import { lstatSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { resolveConfiguredPath } from './configured-path.js';
 
 export const SETTINGS_KEY = 'pi-chronicles';
 
@@ -25,19 +26,21 @@ function enabled(value: Json, path: string, scope: string): boolean | undefined 
   return field;
 }
 
+function section(parent: Json, key: string, location: string): Json {
+  return Object.hasOwn(parent, key) ? object(parent[key], location) : {};
+}
+
 function readToggles(settings: Json, scope: string) {
-  const section = (parent: Json, key: string, path: string) =>
-    Object.hasOwn(parent, key) ? object(parent[key], `${scope}: ${path}`) : {};
-  const root = section(settings, SETTINGS_KEY, SETTINGS_KEY);
+  const root = section(settings, SETTINGS_KEY, `${scope}: ${SETTINGS_KEY}`);
   return {
     root: enabled(root, SETTINGS_KEY, scope),
     history: enabled(
-      section(root, 'history', `${SETTINGS_KEY}.history`),
+      section(root, 'history', `${scope}: ${SETTINGS_KEY}.history`),
       `${SETTINGS_KEY}.history`,
       scope,
     ),
     memory: enabled(
-      section(root, 'memory', `${SETTINGS_KEY}.memory`),
+      section(root, 'memory', `${scope}: ${SETTINGS_KEY}.memory`),
       `${SETTINGS_KEY}.memory`,
       scope,
     ),
@@ -58,6 +61,35 @@ function settingsAt(base: string, project: boolean): Json {
     JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(path))),
     path,
   );
+}
+
+/** Read only profile-owned paths, once per extension runtime. */
+export function loadArchivePaths(agentDir: string) {
+  const settingsFile = join(agentDir, 'settings.json');
+  try {
+    const root = section(settingsAt(agentDir, false), SETTINGS_KEY, SETTINGS_KEY);
+    const history = section(root, 'history', `${SETTINGS_KEY}.history`);
+    function invalid(location: string, reason: string): never {
+      throw new Error(`${location} ${reason}.`);
+    }
+    const indexDir = Object.hasOwn(root, 'indexDir')
+      ? resolveConfiguredPath(root['indexDir'], agentDir, `${SETTINGS_KEY}.indexDir`, invalid)
+      : undefined;
+    const location = `${SETTINGS_KEY}.history.sessionRoots`;
+    const roots = Object.hasOwn(history, 'sessionRoots') ? history['sessionRoots'] : [];
+    if (!Array.isArray(roots)) invalid(location, 'must be an array of paths');
+    return {
+      indexDir,
+      sessionRoots: roots.map((path, i) =>
+        resolveConfiguredPath(path, agentDir, `${location}[${i}]`, invalid),
+      ),
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Could not load archive paths from ${settingsFile}: ${message} Fix the settings file, then /reload or restart Pi.`,
+    );
+  }
 }
 
 export function loadOptions(cwd: string, projectTrusted: boolean) {

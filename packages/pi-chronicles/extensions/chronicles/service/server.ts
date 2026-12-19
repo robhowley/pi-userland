@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { StringDecoder } from 'node:string_decoder';
 import type { OkfSearchOptions } from 'okf-search-native';
-import { daemonSocket, normalizeIndexDir } from '../daemon-client.js';
+import { daemonSocket, normalizeIndexDir, requireDirectoryOwnerAccess } from '../daemon-client.js';
 import type { MemoryBundle } from '../memory/config.js';
 import { MAX_SELECTED_BUNDLES } from '../memory/limits.js';
 import { MemorySearch } from '../memory/search.js';
@@ -65,6 +65,7 @@ async function privateDirectory(path: string): Promise<void> {
     throw new Error(`${path} must be a directory, not a symlink.`);
   if (typeof process.getuid === 'function' && info.uid !== process.getuid())
     throw new Error(`Chronicles directory ${path} is not owned by the current user.`);
+  requireDirectoryOwnerAccess(path, info.mode);
   if ((info.mode & 0o077) !== 0) await chmod(path, 0o700);
 }
 
@@ -440,7 +441,11 @@ export async function runDaemon(indexArg: string): Promise<void> {
   process.umask(0o077);
   if (process.platform === 'win32') throw new Error('pi-chronicles requires macOS or Linux.');
   const indexDir = normalizeIndexDir(indexArg);
-  await privateDirectory(indexDir);
+  try {
+    await privateDirectory(indexDir);
+  } catch (error) {
+    throw new NativeError('DAEMON_INDEX_REFUSED', errorText(error));
+  }
   const socketPath = daemonSocket(indexDir);
   await privateDirectory(dirname(socketPath));
   const lease = acquireOwner(join(indexDir, OWNER_LOCK_FILE));

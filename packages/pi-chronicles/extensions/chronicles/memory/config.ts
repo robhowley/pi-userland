@@ -1,8 +1,8 @@
 import { lstatSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { getAgentDir, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { loadOptions, SETTINGS_KEY } from '../options.js';
+import { requiredString, resolveConfiguredPath } from '../configured-path.js';
 
 export interface MemoryBundle {
   name: string;
@@ -172,6 +172,7 @@ export function bundlesForFailedConfig(cwd: string, projectTrusted: boolean): Me
             entry['path'],
             base,
             `${SETTINGS_KEY}.memory.bundles.${name}.path`,
+            invalid,
           );
           bundles.set(name, { name, path, description: '', readOnly: entry['readOnly'] === true });
         } catch {
@@ -234,7 +235,7 @@ function readLayer(settings: unknown, base: string, source: string): Layer {
   const layer: Layer = {
     readOnly: optionalBoolean(value, 'readOnly', location),
     guidanceFile: Object.hasOwn(value, 'guidanceFile')
-      ? resolveConfiguredPath(value['guidanceFile'], base, `${location}.guidanceFile`)
+      ? resolveConfiguredPath(value['guidanceFile'], base, `${location}.guidanceFile`, invalid)
       : undefined,
     bundles: new Map(),
   };
@@ -244,18 +245,22 @@ function readLayer(settings: unknown, base: string, source: string): Layer {
     invalid(`${location}.bundles`, 'must be an object keyed by bundle name');
   for (const [name, entry] of Object.entries(rawBundles)) {
     const entryLocation = `${location}.bundles[${JSON.stringify(name)}]`;
-    requiredString(name, `${entryLocation}.name`);
+    requiredString(name, `${entryLocation}.name`, invalid);
     if (entry === false) {
       layer.bundles.set(name, false);
       continue;
     }
     if (!isRecord(entry))
       invalid(entryLocation, 'must be a bundle object, a group object, or false');
-    const description = requiredString(entry['description'], `${entryLocation}.description`);
+    const description = requiredString(
+      entry['description'],
+      `${entryLocation}.description`,
+      invalid,
+    );
     if (Object.hasOwn(entry, 'path')) {
       allowedFields(entry, ['path', 'description', 'readOnly'], entryLocation);
       layer.bundles.set(name, {
-        path: resolveConfiguredPath(entry['path'], base, `${entryLocation}.path`),
+        path: resolveConfiguredPath(entry['path'], base, `${entryLocation}.path`, invalid),
         description,
         readOnly: optionalBoolean(entry, 'readOnly', entryLocation) ?? false,
       });
@@ -268,30 +273,12 @@ function readLayer(settings: unknown, base: string, source: string): Layer {
       layer.bundles.set(name, {
         description,
         bundles: children.map((child, index) =>
-          requiredString(child, `${entryLocation}.bundles[${index}]`),
+          requiredString(child, `${entryLocation}.bundles[${index}]`, invalid),
         ),
       });
     }
   }
   return layer;
-}
-
-function resolveConfiguredPath(value: unknown, base: string, location: string): string {
-  const path = requiredString(value, location);
-  if (path === '~') return homedir();
-  if (path.startsWith('~/') || path.startsWith('~\\')) return resolve(homedir(), path.slice(2));
-  if (path.startsWith('~')) invalid(location, 'must use ~/ for a home-relative path');
-  return resolve(base, path);
-}
-
-function requiredString(value: unknown, location: string): string {
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    invalid(location, 'must be a nonempty string');
-  }
-  if (/[\p{Cc}\u2028\u2029]/u.test(value)) {
-    invalid(location, 'must not contain control characters or line breaks');
-  }
-  return value;
 }
 
 function optionalBoolean(

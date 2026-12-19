@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { expandPath, type RpcClient } from './native.js';
 import { DaemonClient } from './daemon-client.js';
+import { loadArchivePaths } from './options.js';
 
 const MAX_SCAN_ROOTS = 64; // Native cap per request.
 const SCAN_DETAIL_LIMIT = 100;
@@ -26,13 +27,17 @@ export interface FlushResult {
 
 export function runtimeOptions(): RuntimeOptions {
   const agentDir = expandPath(getAgentDir());
-  const roots = [
-    join(agentDir, 'sessions'),
-    ...(process.env['PI_CHRONICLES_SESSION_ROOTS'] ?? '').split(delimiter).filter(Boolean),
-  ];
+  const profile = loadArchivePaths(agentDir);
+  const envRoots = process.env['PI_CHRONICLES_SESSION_ROOTS'];
+  const additionalRoots =
+    envRoots === undefined
+      ? profile.sessionRoots
+      : envRoots.split(delimiter).filter(Boolean).map(expandPath);
   return {
-    indexDir: expandPath(process.env['PI_CHRONICLES_DIR'] || join(homedir(), '.pi', 'chronicles')),
-    sessionRoots: [...new Set(roots.map(expandPath))],
+    indexDir: expandPath(
+      process.env['PI_CHRONICLES_DIR'] || profile.indexDir || join(homedir(), '.pi', 'chronicles'),
+    ),
+    sessionRoots: [...new Set([join(agentDir, 'sessions'), ...additionalRoots])],
   };
 }
 

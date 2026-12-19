@@ -1,14 +1,14 @@
 import { readFileSync, renameSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import type {
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionToolContext,
 } from '@earendil-works/pi-coding-agent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ChroniclesRuntime } from '../extensions/chronicles/capture.js';
+import { ChroniclesRuntime, runtimeOptions } from '../extensions/chronicles/capture.js';
 import { DaemonClient } from '../extensions/chronicles/daemon-client.js';
 import chronicles, { type SearchInput } from '../extensions/chronicles/index.js';
 import {
@@ -72,14 +72,24 @@ function hooks() {
       handlers.set(event, fn),
     registerCommand,
     registerTool,
-    getActiveTools: () => ['memory_search'],
+    getActiveTools: () => ['memory_search', 'memory_write'],
   } as unknown as ExtensionAPI);
   const tool = registerTool.mock.calls.find(([t]) => t.name === 'memory_search')![0];
   return {
     file,
     notify,
     isProjectTrusted,
-    fire: (event: string) => handlers.get(event)!({}, ctx),
+    fire: (event: string, input: unknown = {}) => handlers.get(event)!(input, ctx),
+    write: () =>
+      registerTool.mock.calls
+        .find(([t]) => t.name === 'memory_write')![0]
+        .execute(
+          'test',
+          { bundle: 'personal', path: 'note.md', markdown: '---\ntype: note\n---\n# Note\n' },
+          undefined,
+          undefined,
+          ctx,
+        ),
     beforeAgentStart: () =>
       handlers.get('before_agent_start')!({ systemPrompt: 'Test prompt' }, ctx) as Promise<{
         systemPrompt: string;
@@ -99,6 +109,115 @@ function hooks() {
       ),
   };
 }
+
+describe('Chronicles archive settings', () => {
+  it.each([
+    ['defaults', undefined, undefined, undefined, '.pi/chronicles', []],
+    [
+      'profile',
+      { indexDir: './index', history: { sessionRoots: ['./extra'] } },
+      '',
+      undefined,
+      'agent/index',
+      ['agent/extra'],
+    ],
+    [
+      'repeated separators after ~ stay under home',
+      { indexDir: '~//archive', history: { sessionRoots: ['~///extra/'] } },
+      undefined,
+      undefined,
+      'archive',
+      ['extra'],
+    ],
+    [
+      'empty profile list',
+      { history: { sessionRoots: [] } },
+      undefined,
+      undefined,
+      '.pi/chronicles',
+      [],
+    ],
+    [
+      'empty environment list',
+      { history: { sessionRoots: ['./extra'] } },
+      '~/override',
+      '',
+      'override',
+      [],
+    ],
+    [
+      'environment paths',
+      { indexDir: './index', history: { sessionRoots: ['./extra'] } },
+      '~/override',
+      `${delimiter}relative${delimiter}~/extra${delimiter}relative${delimiter}`,
+      'override',
+      [resolve('relative'), 'extra'],
+    ],
+  ] as const)('%s', async (_name, profile, envIndex, envRoots, index, roots) => {
+    vi.stubEnv('HOME', directory);
+    vi.stubEnv('PI_CHRONICLES_DIR', envIndex);
+    vi.stubEnv('PI_CHRONICLES_SESSION_ROOTS', envRoots);
+    if (profile) await settings('global', profile);
+    expect(runtimeOptions()).toEqual({
+      indexDir: join(directory, index),
+      sessionRoots: [join(agent, 'sessions'), ...roots.map((path) => resolve(directory, path))],
+    });
+  });
+
+  it.each([
+    ['blank index', { indexDir: '  ' }, 'indexDir must be a nonempty string'],
+    ['not a path list', { history: { sessionRoots: 'extra' } }, 'sessionRoots must be an array'],
+    [
+      'empty root',
+      { history: { sessionRoots: ['extra', ''] } },
+      'sessionRoots[1] must be a nonempty string',
+    ],
+    [
+      'control character',
+      { indexDir: 'index\u0000' },
+      'indexDir must not contain control characters',
+    ],
+    [
+      'unsupported tilde',
+      { history: { sessionRoots: ['~someone/logs'] } },
+      'sessionRoots[0] must use ~/',
+    ],
+    ['malformed file', undefined, 'Could not load archive paths'],
+    ['unreadable file', {}, 'synthetic EACCES'],
+  ] as const)(
+    'rejects %s without opening an archive or writing notes',
+    async (name, profile, reason) => {
+      const request = vi.spyOn(DaemonClient.prototype, 'request').mockResolvedValue({});
+      if (profile) await settings('global', profile);
+      else await writeFile(join(agent, 'settings.json'), '{');
+      if (name === 'unreadable file') {
+        const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+        vi.mocked(readFileSync).mockImplementation((...args) => {
+          if (args[0] === join(agent, 'settings.json')) throw new Error('synthetic EACCES');
+          return fs.readFileSync(...args);
+        });
+      }
+      const ext = hooks();
+      try {
+        await ext.fire('session_start');
+        await ext.command('sync');
+        await ext.command('refresh');
+        await expect(ext.search('knowledge')).rejects.toThrow(reason);
+        await expect(ext.write()).rejects.toThrow(reason);
+        expect(ext.notify).toHaveBeenCalledWith(expect.stringContaining(reason), 'warning');
+        const path = join(agent, 'chronicles', 'memory', 'personal', 'note.md');
+        await expect(
+          ext.fire('tool_call', { toolName: 'write', input: { path } }),
+        ).resolves.toMatchObject({ block: true });
+        await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
+      } finally {
+        await ext.fire('session_shutdown');
+      }
+      expect(ext.file).not.toHaveBeenCalled();
+      expect(request).not.toHaveBeenCalled();
+    },
+  );
+});
 
 describe('Chronicles enable settings', () => {
   const on = { enabled: true };
