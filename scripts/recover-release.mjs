@@ -235,15 +235,17 @@ export function recover(input, root, run = command, log = console.log) {
       log(`${tag}: publishing ${name}@${version} from ${commit}`);
       run('pnpm', ['install', '--frozen-lockfile'], checkout);
       // Old tag checkouts can still contain packages retired from the current allowlist.
-      const buildFilters = Object.keys(releasePackages(root)).flatMap((packagePath) => [
-        '--filter',
-        `./${packagePath}`,
-      ]);
+      const packages = releasePackages(root);
+      const excluded = readdirSync(path.join(checkout, 'packages'))
+        .filter((name) => !Object.hasOwn(packages, `packages/${name}`))
+        .flatMap((name) => ['--filter', `!./packages/${name}`]);
       run(
         'pnpm',
         [
           '-r',
-          ...buildFilters,
+          '--filter',
+          `{./${packagePath}}...`,
+          ...excluded,
           '--filter',
           '!./packages/pi-cmux-junction',
           '--filter',

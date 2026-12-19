@@ -13,10 +13,22 @@
     "check": "pnpm lint && pnpm format:check && pnpm typecheck"
   },
   "pi": {
-    "extensions": ["./packages/*/extensions"],
-    "skills": ["./packages/*/skills"],
-    "prompts": ["./packages/*/prompts"],
-    "themes": ["./packages/*/themes"]
+    "extensions": [
+      "./packages/*/extensions",
+      "!packages/pi-chronicles/**"
+    ],
+    "skills": [
+      "./packages/*/skills",
+      "!packages/pi-chronicles/**"
+    ],
+    "prompts": [
+      "./packages/*/prompts",
+      "!packages/pi-chronicles/**"
+    ],
+    "themes": [
+      "./packages/*/themes",
+      "!packages/pi-chronicles/**"
+    ]
   },
   "keywords": ["pi-package", "monorepo"],
   "author": "Rob Howley",

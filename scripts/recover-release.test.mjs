@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import process from 'node:process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
@@ -350,9 +351,7 @@ test('publication failure does not prevent later selections; uses exact resolved
       [
         '-r',
         '--filter',
-        './packages/pi-one',
-        '--filter',
-        './packages/pi-two',
+        '{./packages/pi-one}...',
         '--filter',
         '!./packages/pi-cmux-junction',
         '--filter',
@@ -364,9 +363,7 @@ test('publication failure does not prevent later selections; uses exact resolved
       [
         '-r',
         '--filter',
-        './packages/pi-one',
-        '--filter',
-        './packages/pi-two',
+        '{./packages/pi-two}...',
         '--filter',
         '!./packages/pi-cmux-junction',
         '--filter',
@@ -486,38 +483,59 @@ assert.equal(readFileSync('native/bin/${junctionBinary}', 'utf8'), readFileSync(
   return { ...value, junction, remembrancer };
 }
 
-test('publish builds skip native packages and recovery skips retired packages in old tags', (t) => {
+test('publishers build only the target and allowed nonnative workspace dependencies', (t) => {
   const { root, write, git } = fixture(t);
   const publish = workflowJob('publish');
   const recovery = workflowJob('recover');
   for (const job of [publish, recovery]) assert.doesNotMatch(job, /rust-toolchain|musl-tools/);
   const normalBuild = publish.match(/run: (pnpm -r[^\n]+ build)/)[1];
   writeFileSync(path.join(root, 'pnpm-workspace.yaml'), "packages:\n  - 'packages/*'\n");
-  const components = ['pi-one', 'pi-cmux-junction', 'pi-remembrancer', 'pi-retired'];
-  for (const component of components) {
+  const native = ['pi-cmux-junction', 'pi-remembrancer'];
+  const components = ['pi-one', 'pi-dependency', 'pi-two', ...native];
+  const dependencies = Object.fromEntries(
+    ['pi-dependency', ...native].map((name) => [`@robhowley/${name}`, 'workspace:*']),
+  );
+  for (const component of [...components, 'pi-chronicles', 'pi-retired']) {
+    const build =
+      component === 'pi-one'
+        ? 'node -e "console.log(\'JS_BUILD_RAN\')"'
+        : component === 'pi-dependency'
+          ? 'node -e "console.log(\'DEPENDENCY_BUILD_RAN\')"'
+          : `node -e "throw Error('${component} must not build')"`;
     write(`packages/${component}/package.json`, {
       name: `@robhowley/${component}`,
       version: '1.0.0',
-      scripts: {
-        build:
-          component === 'pi-one'
-            ? 'node -e "console.log(\'JS_BUILD_RAN\')"'
-            : 'node -e "throw Error(\'Rust must not be required\')"',
-      },
+      ...(component === 'pi-one' ? { dependencies } : {}),
+      ...(component === 'pi-chronicles' ? { private: true } : {}),
+      scripts: { build },
     });
   }
-  const allowlist = (components) =>
+  const normal = spawnSync('sh', ['-c', normalBuild], {
+    cwd: root,
+    env: { ...process.env, PACKAGE_PATH: 'packages/pi-one' },
+    encoding: 'utf8',
+  });
+  const expectedBuilds = /DEPENDENCY_BUILD_RAN[\s\S]*JS_BUILD_RAN/;
+  assert.equal(normal.status, 0, normal.error?.message ?? `${normal.stdout}\n${normal.stderr}`);
+  assert.match(normal.stdout, expectedBuilds);
+
+  const allowlist = (names) =>
     write('.github/release-please-config.json', {
-      packages: Object.fromEntries(components.map((name) => [`packages/${name}`, {}])),
+      packages: Object.fromEntries(names.map((name) => [`packages/${name}`, {}])),
     });
-  allowlist(components);
+  const target = 'packages/pi-one/package.json';
+  const manifest = JSON.parse(readFileSync(path.join(root, target), 'utf8'));
+  write(target, {
+    ...manifest,
+    dependencies: { ...dependencies, '@robhowley/pi-retired': 'workspace:*' },
+  });
+  allowlist([...components, 'pi-retired']);
   git('add', '.');
-  git('commit', '-qm', 'release with all packages');
+  git('commit', '-qm', 'release with retired dependency');
   git('tag', '-f', 'pi-one-v1.0.0');
   git('tag', 'pi-retired-v1.0.0');
-  allowlist(components.slice(0, -1));
+  allowlist(components);
   rmSync(path.join(root, 'packages/pi-retired'), { recursive: true });
-  assert.match(command('sh', ['-c', normalBuild], root), /JS_BUILD_RAN/);
 
   let buildOutput;
   const mock = mockCommands(root, {
@@ -527,7 +545,7 @@ test('publish builds skip native packages and recovery skips retired packages in
   });
   assert.throws(() => mock.recover('pi-retired-v1.0.0'), /not allowlisted/);
   assert.equal(mock.recover('pi-one-v1.0.0'), 0, mock.logs.join('\n'));
-  assert.match(buildOutput, /JS_BUILD_RAN/);
+  assert.match(buildOutput, expectedBuilds);
 });
 
 test('recovery workflow checks registry eligibility before selecting native work', (t) => {
