@@ -41,6 +41,8 @@ Bounce around the channels. Your agents will still be there with your conversati
 - Need to stop a Pi mid-turn? Swing a trout. In the channel, `/slap review` interrupts the `review` agent without stopping the others.
 - Click `!` by a room when a browser Pi needs an answer.
 - Use `/paste` to pick a message from the room and quote it to a browser Pi. You can edit the draft before sending.
+- If the board is still holding a queued message for one browser worker, choose **Recall to edit** on its chat row. **Alt+Up** from the empty composer recalls the latest eligible row in view. The original is marked as recalled before delivery. **Send edited message** is a separate action and keeps the original worker and conversation, even if the edit starts with another agent's name.
+  - Recall does not cover worker startup, quoted drafts, broadcasts, multi-recipient sends, or messages already handed to Pi. Attached terminals keep their own Pi editor and queues. `/clearqueue` still discards queued work; it does not restore text for editing.
 - Use `/export` for HTML or `/export --jsonl` for native Pi JSONL from the current ready, idle browser worker. In a shared room these commands use the primary worker; use `/export <nick>` or `/export --jsonl <nick>` for another member. The raw JSONL contains the active Pi branch, may include tool inputs and outputs, and is not the board’s chat history.
 - Type `/` for suggestions or send `/help` for the rest.
 

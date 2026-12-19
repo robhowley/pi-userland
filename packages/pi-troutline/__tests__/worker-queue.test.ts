@@ -173,6 +173,285 @@ test.each(['success', 'failed', 'missing'] as const)(
   },
 );
 
+test.each(['solo', 'shared'] as const)(
+  'recall edits board-held text for its original %s worker while drain is checking state',
+  async (lane) => {
+    await setupBoard();
+    const worker = await startUiWorker();
+    const room = lane === 'shared' ? await enroll(worker, 'work') : undefined;
+    if (!room) await worker.start('work');
+    const target = room ? room.members[1]! : (await state('work'))!;
+    const { pid } = (await worker.workerStarts())[room ? 1 : 0];
+    const original = 'adjust the first instruction';
+    // U+0001 is one UTF-8 byte but takes six bytes as a JSON escape.
+    const edited = room
+      ? 'work: ' + '\u0001'.repeat(32768 - 6)
+      : 'work: adjusted text\nKeep this second line.';
+    if (room) {
+      expect(Buffer.byteLength(edited)).toBe(32768);
+      expect(Buffer.byteLength(JSON.stringify(edited))).toBeGreaterThan(65536);
+    }
+    const fence = {
+      channel: 'work',
+      view: target.controlView,
+      generation: target.generation ?? null,
+      conversationId: target.conversationId,
+      ...(room && fenced(room, 'review')),
+    };
+    const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+    const recall = (id: string, override = {}) =>
+      harness.request('/api/queue-draft', { ...fence, action: 'recall', id, ...override });
+    const browser = await queueBrowser();
+    let close: (() => Promise<void>) | undefined = await connectBrowserFeed(browser);
+    const { run, node } = browser;
+    try {
+      await emitMemberEvents(pid, { type: 'compaction_start', reason: 'manual' });
+      await waitFor(
+        () =>
+          run(
+            room
+              ? "currentRoom()?.members[1].status === 'compacting'"
+              : "currentRoom()?.status === 'compacting'",
+          ),
+        'compaction observed',
+      );
+      expect(
+        await (room ? roomSend(room, 'review: ' + original, 'review') : send('work', original)),
+      ).toMatchObject({ ok: true, disposition: 'queued' });
+      const [id] = await humanPromptIds(original);
+      const button = () => run('displayed.get(id)?.recallButton', { id });
+      await waitFor(button, 'recall button on the specific held row');
+      expect(button().textContent).toBe('Recall to edit');
+      expect(await recall(id!, { view: 'old-view' })).toEqual({ ok: false, error: 'stale' });
+      if (room)
+        expect(await recall(id!, { targetToken: 'old-member-token' })).toEqual({
+          ok: false,
+          error: 'stale',
+        });
+      node('input').value = 'unsent text';
+      run('updateDraft()');
+      const blocked = Object.assign(draftKey('ArrowUp'), { altKey: true });
+      run('composerKey(key)', { key: blocked });
+      expect(blocked.defaultPrevented).toBe(false);
+      await button().onclick();
+      expect(node('input').value).toBe('unsent text');
+      expect(node('queueDraft').hidden).toBe(true);
+      expect(node('controlResult').textContent).toContain('Finish or clear the current draft');
+      node('input').value = '';
+      run('updateDraft()');
+
+      await worker.configureCommands({ holdState: true });
+      const reads = async () =>
+        (await worker.commands()).filter(({ type }) => type === 'get_state').length;
+      const before = await reads();
+      await emitMemberEvents(pid, { type: 'compaction_end', aborted: false, willRetry: false });
+      await waitFor(async () => (await reads()) > before, 'drain is awaiting its state response');
+      if (room) await button().onclick();
+      else {
+        const key = Object.assign(draftKey('ArrowUp'), { altKey: true });
+        await run('composerKey(key)', { key });
+        expect(key.defaultPrevented).toBe(true);
+      }
+      expect(node('input').value).toBe('');
+      expect(node('queueDraftText').value).toBe(original);
+      expect(node('queueDraftLabel').textContent).toBe(
+        'Recalled draft for #work' + (room ? ' / review' : ''),
+      );
+      const token = run('recalledDraft.id');
+      await waitFor(
+        () => run('displayed.get(id)?.recalled', { id }),
+        'recall receipt changes original row',
+      );
+      expect(promptSuffix(browser, id!)).toBeUndefined();
+      expect(button()).toBeUndefined();
+      expect(await recall(id!)).toEqual({ ok: false, error: 'not-held' });
+      expect(await prompts()).toEqual([]);
+
+      if (room) {
+        // The existing live feed drops backpressured clients on large frames. Verify the
+        // large edit through its send receipt and reloaded history, not the live feed.
+        await close();
+        close = undefined;
+        const submitEdited = (text: string) =>
+          harness.request('/api/queue-draft', { ...fence, action: 'send', id: token, text });
+        expect(await submitEdited(edited + 'x')).toEqual({ ok: false, error: 'invalid' });
+        await expect(submitEdited(edited + '\u0001'.repeat(1024))).rejects.toThrow('HTTP 413');
+      }
+      await worker.configureCommands({ holdStartedAck: edited });
+      await worker.releaseReply('state-reply');
+      node('queueDraftText').value = edited;
+      const sent = run('sendQueueDraft()');
+      await waitFor(async () => (await prompts()).length === 1, 'only edited text on the wire');
+      await run('sendQueueDraft()');
+      const duplicate = () =>
+        harness.request('/api/queue-draft', { ...fence, action: 'send', id: token, text: edited });
+      expect(await duplicate()).toEqual({ ok: false, error: 'stale' });
+      await worker.releaseReply('ack');
+      await sent;
+      expect(node('queueDraft').hidden).toBe(true);
+      expect(node('controlResult').textContent).toBe('Pi accepted the edited message.');
+      expect(await duplicate()).toEqual({ ok: false, error: 'stale' });
+      expect(await prompts()).toEqual([
+        { id: expect.any(String), type: 'prompt', message: edited, streamingBehavior: 'steer' },
+      ]);
+      expect(
+        await chatEchoes('work', 'fixture received: ' + edited, room ? 'review' : 'work'),
+      ).toHaveLength(1);
+      const reloaded = await queueBrowser();
+      await waitFor(
+        () => reloaded.run('displayed.get(id)?.recalled', { id }),
+        'recall receipt in reloaded transcript',
+      );
+    } finally {
+      await close?.();
+    }
+  },
+);
+
+test.each(['lost receipt', 'room switched'] as const)(
+  'recalled resend does not become retryable after a %s',
+  async (outcome) => {
+    await setupBoard();
+    const worker = await startUiWorker();
+    await worker.start('work');
+    const { pid } = (await worker.workerStarts())[0];
+    const target = (await state('work'))!;
+    const release = submitGate();
+    const delivered = submitGate();
+    const browser = await loadBrowser(async (route, init) => {
+      const response = await harness.fetchBoard(
+        harness.url + route,
+        init as Parameters<typeof harness.fetchBoard>[1],
+      );
+      if (route === '/api/queue-draft' && JSON.parse(String(init?.body)).action === 'send') {
+        delivered.resolve();
+        await release.promise;
+        if (outcome === 'lost receipt') throw new Error('simulated lost browser receipt');
+      }
+      return response;
+    }, 'work');
+    const close = await connectBrowserFeed(browser);
+    const fence = {
+      channel: 'work',
+      generation: target.generation,
+      view: target.controlView,
+      conversationId: target.conversationId,
+    };
+    const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+    const { run, node } = browser;
+    try {
+      await emitMemberEvents(pid, { type: 'compaction_start', reason: 'manual' });
+      await waitFor(
+        async () => (await state('work'))?.status === 'compacting',
+        'compaction observed',
+      );
+      await send('work', 'first to drain');
+      await send('work', 'second to recall');
+      const [head] = await humanPromptIds('first to drain');
+      const [recall] = await humanPromptIds('second to recall');
+      const button = (id: string) => run('displayed.get(id)?.recallButton', { id });
+      await waitFor(() => button(recall!), 'second recall button');
+      await button(recall!).onclick();
+      await worker.configureCommands({ holdStartedAck: 'first to drain' });
+      await emitMemberEvents(pid, { type: 'compaction_end', aborted: false, willRetry: false });
+      await waitFor(
+        async () => (await prompts()).length === 1 && !button(head!),
+        'in-flight prompt loses recall',
+      );
+      expect(promptSuffix(browser, head!)).toBe(' [queued]');
+      expect(
+        await harness.request('/api/queue-draft', { ...fence, action: 'recall', id: head }),
+      ).toEqual({ ok: false, error: 'not-held' });
+      await worker.releaseReply('ack');
+      await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'first delivery receipt');
+
+      const input = node('queueDraftText');
+      input.value = 'edited second only';
+      const sent = run('sendQueueDraft()');
+      await delivered.promise;
+      if (outcome === 'room switched') {
+        await run("switchChannel('lobby')");
+        node('input').value = 'different room draft';
+        run('updateDraft()');
+      }
+      release.resolve();
+      await sent;
+      expect(node('controlResult').textContent).not.toContain('accepted the edited message');
+      if (outcome === 'room switched') {
+        expect(node('input').value).toBe('different room draft');
+        await run("switchChannel('work')");
+      }
+      expect(input.value).toBe('edited second only');
+      expect(node('queueDraftSend').disabled).toBe(true);
+      expect(node('queueDraftNotice').textContent).toContain(
+        'Check the original Pi before resending.',
+      );
+      await run('sendQueueDraft()');
+      expect((await prompts()).map(({ message }) => message)).toEqual([
+        'first to drain',
+        'edited second only',
+      ]);
+    } finally {
+      release.resolve();
+      await close();
+    }
+  },
+);
+
+test('a held room notice cannot be recalled through one recipient', async () => {
+  await setupBoard();
+  const worker = await startUiWorker();
+  const room = await enroll(worker, 'work');
+  const members = await worker.workerStarts();
+  for (const { pid } of members)
+    await emitMemberEvents(pid, { type: 'compaction_start', reason: 'manual' });
+  await waitFor(
+    async () => (await sharedRoom('work')).members.every((m) => m.status === 'compacting'),
+    'both members compacting',
+  );
+  const recipients = room.members.map(({ nick, controlView, generation }) => ({
+    ...fenced(room, nick),
+    view: controlView,
+    generation,
+  }));
+  const text = 'keep the full recipient set';
+  const result = await roomSend(room, '/notice ' + text, undefined, {
+    recipients,
+    submissionId: 'a'.repeat(32),
+  });
+  expect(result).toMatchObject({
+    ok: true,
+    row: {
+      recipients: [
+        { nick: 'work', outcome: 'held' },
+        { nick: 'review', outcome: 'held' },
+      ],
+    },
+  });
+  const { id } = (result as { row: { id: string } }).row;
+  expect((await state('work'))?.queuedPromptIds).toContain(id);
+  const browser = await queueBrowser();
+  await waitFor(
+    () => browser.run('displayed.has(id) && !loadingHistory', { id }),
+    'notice in transcript',
+  );
+  expect(browser.run('displayed.get(id).recallButton', { id })).toBeUndefined();
+  expect(
+    await harness.request('/api/queue-draft', {
+      ...recipients[1],
+      action: 'recall',
+      id,
+      channel: 'work',
+      conversationId: room.members[1]?.conversationId,
+    }),
+  ).toEqual({ ok: false, error: 'not-held' });
+  for (const { pid } of members)
+    await emitMemberEvents(pid, { type: 'compaction_end', aborted: false, willRetry: false });
+  await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'both notices delivered');
+  for (const { nick } of room.members)
+    expect(await chatEchoes('work', 'fixture received: ' + text, nick)).toHaveLength(1);
+});
+
 test('queued suffix follows the exact row through hold, RPC acknowledgement, and reconnect', async () => {
   await setupBoard();
   const worker = await startControlWorker();
