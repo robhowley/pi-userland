@@ -974,7 +974,7 @@ test('resume only accepts a current opaque choice for the same worker and cwd', 
 test('fork filters the active branch and uses shared /new fencing; native failure retires only the target', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
-  const room = await enroll(worker, 'work');
+  const room = await enroll(worker, 'work', 'review');
   const target = room.members.find((m) => m.nick === 'review')!;
   const primary = room.members.find((m) => m.nick === 'work')!;
   const input = (id: string, parentId: string | null) => ({
@@ -991,11 +991,14 @@ test('fork filters the active branch and uses shared /new fencing; native failur
       generation: target.generation,
       choice,
     });
-  const { choices } = (await run('/fork')) as ChoiceReply;
-  expect(choices.map(({ label }) => label)).toEqual(['question active', 'question root']);
+  const listed = (await run('/fork')) as ChoiceReply;
+  expect(listed).toMatchObject({
+    ok: true,
+    choices: [{ label: 'question active' }, { label: 'question root' }],
+  });
   expect(await run('/fork', 'abandoned')).toMatchObject({ ok: false, error: 'stale' });
   await worker.configureCommands({ entries, leaf: 'abandoned' });
-  expect(await run('/fork', choices[0]!.value)).toMatchObject({ ok: false, error: 'stale' });
+  expect(await run('/fork', listed.choices[0]!.value)).toMatchObject({ ok: false, error: 'stale' });
   expect((await worker.commands()).filter((c) => c.type === 'fork')).toEqual([]);
   await worker.configureCommands({ entries, leaf: 'active', failSwitch: true });
   const next = ((await run('/fork')) as ChoiceReply).choices[0]!;
