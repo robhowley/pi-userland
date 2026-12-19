@@ -3293,7 +3293,12 @@ async function sendSharedList(channel, body, { nicks, payload, wholeRoom = false
     }),
   );
   try {
-    return { ok: true, row: appendMessage(room, { ...prompt, recipients }) };
+    const row = appendMessage(room, {
+      ...prompt,
+      recipients,
+      ...(wholeRoom && { presentation: 'channel-notice' }),
+    });
+    return { ok: true, row };
   } catch {
     broadcast('health-error', {
       channel: room,
@@ -6353,7 +6358,8 @@ function renderHtml() {
   function pasteEligible(row) {
     return row.channel === currentChannel && typeof row.id === 'string' && row.id &&
       row.kind === 'chat' && typeof row.assistant === 'boolean' && !queuedPromptIds.has(row.id) &&
-      !row.presentation && !row.requestId && typeof row.author === 'string' && typeof row.text === 'string' && row.text.trim() &&
+      (!row.presentation || row.presentation === 'channel-notice') && !row.requestId &&
+      typeof row.author === 'string' && typeof row.text === 'string' && row.text.trim() &&
       typeof row.ts === 'string' && Number.isFinite(Date.parse(row.ts)) && !/(?:^|\\n)\\[image attached\\]$/.test(row.text);
   }
 
@@ -6578,17 +6584,22 @@ function renderHtml() {
       const isHuman = (m.assistant ?? (m.author !== localNick)) === false;
       const cls = isHuman ? "human" : "agent";
       div.className = \`msg \${isHuman ? "chat-human" : "chat-agent"}\`;
-      const to = m.recipients?.map(r => r.nick).join(', ') || (m.targetMemberId && m.nickAtWrite);
-      const nick = escapeHtml(m.author + (to ? ' → ' + to : ''));
-      const bracket = isHuman && m.author === localNick ? 'chat-bracket sent' : 'chat-bracket';
-      const nickDisplay = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
+      let prefix;
+      if (presentation === 'channel-notice') {
+        prefix = '[notice(#' + escapeHtml(m.channel) + ')]';
+      } else {
+        const to = m.recipients?.map(r => r.nick).join(', ') || (m.targetMemberId && m.nickAtWrite);
+        const nick = escapeHtml(m.author + (to ? ' → ' + to : ''));
+        const bracket = isHuman && m.author === localNick ? 'chat-bracket sent' : 'chat-bracket';
+        prefix = \`<span class="\${bracket}">&lt;</span>\${nick}<span class="\${bracket}">&gt;</span>\`;
+      }
       const formatted = chatMarkdown(m);
       const savedScreenshot = m.id && m.kind === 'chat' && m.assistant === false && presentation === 'screenshot' &&
         (m.text === screenshotMarkerText || m.text.endsWith('\\n' + screenshotMarkerText));
       // The HTML parser normalizes CRs and NULs even in escaped text.
       const useDom = savedScreenshot || formatted || plainView || /[\\r\\0]/.test(m.text);
       const literal = useDom ? '' : \`<span class="chat-body">\${escapeHtml(m.text)}</span>\`;
-      div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${nickDisplay}</span> \${literal}\`;
+      div.innerHTML = \`<span class="ts">\${time}</span><span class="nick \${cls}">\${prefix}</span> \${literal}\`;
       if (useDom) {
         const body = chatBody(m, formatted);
         if (savedScreenshot) refreshScreenshotMarker = localScreenshotMarker(m, body);
@@ -7003,6 +7014,7 @@ function renderHtml() {
     if (utf8.encode(body).length > 65536) return { ok: false, error: 'invalid' };
     const prompt = { submissionId, channel, roomId, recipients: targets.map(({ memberId, nick }) => ({ memberId, nick })),
       kind: 'chat', assistant: false, author: localNick, text: payload, draft: text, chatRecipient: binding,
+      ...(revision !== undefined && { presentation: 'channel-notice' }),
       noticeRecipient: fence?.noticeRecipient, ts: new Date().toISOString(), status: 'sending' };
     if (!consumeDraft(request)) return;
     localPrompts.set(submissionId, prompt);
