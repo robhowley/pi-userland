@@ -157,8 +157,10 @@ test('browser /notice previews the current room, confirms a draft from solo, and
   await worker.start('elsewhere');
   const elsewhereHistory = await messages('elsewhere');
   let posts = 0;
+  let pendingMarkup: string | undefined;
   let receipt: unknown;
   const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/send') pendingMarkup = node('localPrompts').firstElementChild?.innerHTML;
     const response = await harness.fetchBoard(
       harness.url + route,
       init as Parameters<typeof harness.fetchBoard>[1],
@@ -241,14 +243,19 @@ test('browser /notice previews the current room, confirms a draft from solo, and
     [...node('log').children, ...node('localPrompts').children].filter(
       (r) => r.className === 'msg chat-human',
     );
+  const noticeMarkup = `>[notice(#work)]</span> <span class="chat-body">${payload}</span>`;
+  expect(pendingMarkup).toContain(noticeMarkup);
   expect(chatRows()).toHaveLength(1);
-  expect(chatRows()[0]!.innerHTML).toContain('rob → work, review, build');
-  expect(chatRows()[0]!.innerHTML).not.toContain('/NoTiCe');
+  expect(chatRows()[0]!.innerHTML).toContain(noticeMarkup);
   expect(node('localPrompts').children).toHaveLength(1);
   event('message', receipt);
   expect(chatRows()).toHaveLength(1);
+  expect(chatRows()[0]!.innerHTML).toContain(noticeMarkup);
   expect(node('localPrompts').children).toHaveLength(0);
   expect((await workRows()).filter((r) => r.assistant === false)).toHaveLength(1);
+  expect(
+    run('[...displayed.values()].some(({ row }) => !row.assistant && pasteEligible(row))'),
+  ).toBe(true);
 
   input.value = '/noti';
   input.setSelectionRange(input.value.length, input.value.length);
@@ -277,7 +284,11 @@ test('browser /notice previews the current room, confirms a draft from solo, and
   expect(await promptWrites()).toEqual(writes);
   expect((await workRows()).filter((r) => r.assistant === false)).toHaveLength(1);
 
-  for (const text of ['review: just review', 'review, build: just guests', 'just the primary']) {
+  for (const text of [
+    'review: just review',
+    'work, review, build: all by name',
+    'just the primary',
+  ]) {
     await waitFor(
       async () => (await sharedRoom('work')).members.every((m) => !m.busy),
       'members idle',
@@ -289,15 +300,22 @@ test('browser /notice previews the current room, confirms a draft from solo, and
   }
   expect((await workRows()).filter((r) => r.assistant === false).slice(1)).toMatchObject([
     { text: 'just review', nickAtWrite: 'review' },
-    { text: 'just guests', recipients: [{ nick: 'review' }, { nick: 'build' }] },
+    { text: 'all by name', recipients: [{ nick: 'work' }, { nick: 'review' }, { nick: 'build' }] },
     { text: 'just the primary', nickAtWrite: 'work' },
   ]);
   expect((await promptWrites()).slice(writes.length).map((r) => r.message)).toEqual([
     'just review',
-    'just guests',
-    'just guests',
+    'all by name',
+    'all by name',
+    'all by name',
     'just the primary',
   ]);
+  await run("switchChannel('work', { refresh: true })");
+  const history = chatRows().map((row) => row.innerHTML);
+  expect(history.filter((html) => html.includes(noticeMarkup))).toHaveLength(1);
+  expect(history.find((html) => html.includes('all by name'))).toContain(
+    'rob → work, review, build',
+  );
 });
 
 test('browser /notice keeps pre-dispatch failures private and will not retarget a stale draft', async () => {
