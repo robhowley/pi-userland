@@ -64,7 +64,21 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
   if (fault) {
     let renamed;
     const rename = fs.renameSync,
-      sync = fs.fsyncSync;
+      sync = fs.fsyncSync,
+      append = fs.appendFileSync;
+    fs.appendFileSync = (file, text, options) => {
+      if (
+        typeof file === 'number' &&
+        typeof text === 'string' &&
+        text.includes('"type":"kick"') &&
+        fs.existsSync(fault) &&
+        fs.readFileSync(fault, 'utf8') === 'kick:short-append'
+      ) {
+        append(file, text.slice(0, 32), options);
+        throw new Error('fixture partial kick notice append');
+      }
+      return append(file, text, options);
+    };
     fs.renameSync = (from, to) => {
       const mode = fs.existsSync(fault) && fs.readFileSync(fault, 'utf8');
       if (!mode || !to.endsWith('/' + mode.split(':')[0])) return rename(from, to);
