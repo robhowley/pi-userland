@@ -1651,6 +1651,11 @@ function handleRpcEvent(ch, worker, ev) {
   } else if (ev.type === 'tool_execution_start') {
     worker.activity = ev.toolName ? `tool ${ev.toolName}` : 'tool';
     showWorkerActivity(ch, worker);
+    // Pi has saved the assistant reply by the first top-level tool start.
+    if (ev.parentToolCallId === undefined) void refreshWorkerReadout(worker, 'turn');
+  } else if ((ev.type === 'message_end' && ev.message?.role === 'user') || ev.type === 'turn_end') {
+    // A new RPC can read the saved user message or completed tool results.
+    void refreshWorkerReadout(worker, 'turn');
   } else if (ev.type === 'message_update' && ev.assistantMessageEvent?.type === 'text_delta') {
     worker.textAccum += ev.assistantMessageEvent.delta || '';
     worker.activity = 'writing response...';

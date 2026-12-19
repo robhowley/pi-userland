@@ -177,6 +177,13 @@ function matchesWorkerSession(worker, data) {
   return data?.sessionId === worker.sessionId && data?.sessionFile === worker.sessionFile;
 }
 
+async function confirmsWorkerModel(worker, readout) {
+  const state = await rpc(worker, { type: 'get_state' });
+  if (!state.ok || !matchesWorkerSession(worker, state.data)) return false;
+  const live = workerReadout(state.data);
+  return !!live && live.provider === readout.provider && live.modelId === readout.modelId;
+}
+
 async function readWorkerState(
   worker,
   signal = worker.lifetime.signal,
@@ -200,15 +207,37 @@ async function readWorkerState(
 }
 
 export async function refreshWorkerReadout(worker, refresh = 'state') {
+  if (refresh !== 'turn') {
+    worker.pendingTurnReadout = false;
+    return sampleWorkerReadout(worker, refresh);
+  }
+  worker.pendingTurnReadout = true;
+  if (worker.samplingTurnReadout) return;
+  worker.samplingTurnReadout = true;
+  try {
+    // Coalesce in-run observations only; a model or session refresh must not wait for them.
+    while (worker.pendingTurnReadout && !worker.lifetime.signal.aborted) {
+      worker.pendingTurnReadout = false;
+      await sampleWorkerReadout(worker, 'turn');
+    }
+  } finally {
+    worker.samplingTurnReadout = false;
+  }
+}
+
+async function sampleWorkerReadout(worker, refresh) {
   const {
     view,
     lifetime: { signal },
   } = worker;
   if (signal.aborted) return;
-  const request = ++worker.readoutRequest;
+  const inTurn = refresh === 'turn';
+  // An in-run sample can use the current request fence, but must not advance it.
+  const request = inTurn ? worker.readoutRequest : ++worker.readoutRequest;
   if (worker.control) {
     // Pi can emit events while a control still needs to send another RPC.
-    if (refresh === 'state' || !worker.pendingReadout) worker.pendingReadout = refresh;
+    if (refresh === 'state' || !worker.pendingReadout || worker.pendingReadout === 'turn')
+      worker.pendingReadout = refresh;
     return;
   }
   const current = () =>
@@ -216,15 +245,33 @@ export async function refreshWorkerReadout(worker, refresh = 'state') {
   if (refresh === 'state') {
     const state = await readWorkerState(worker, signal, request);
     if (!state.ok || !matchesWorkerSession(worker, state.data)) return;
+  } else if (inTurn) {
+    const known = worker.readout;
+    if (!known || !(await confirmsWorkerModel(worker, known)) || worker.readout !== known) return;
   }
-  if (!current() || !worker.readout) return;
+  const readout = worker.readout;
+  if (!current() || !readout) return;
   if (worker.control) {
-    worker.pendingReadout ??= 'context';
+    if (!worker.pendingReadout || worker.pendingReadout === 'turn')
+      worker.pendingReadout = inTurn ? 'turn' : 'context';
     return;
   }
-  const { provider, modelId, level } = worker.readout;
+  function canPublish() {
+    if (!current() || worker.readout !== readout) return false;
+    if (inTurn && worker.control) {
+      worker.pendingReadout ??= 'turn';
+      return false;
+    }
+    return true;
+  }
   const stats = await rpc(worker, { type: 'get_session_stats' });
-  if (!current()) return;
+  if (!canPublish()) return;
+  if (inTurn) {
+    // Stats don't identify the model, and Pi can switch it without a wire event.
+    const modelMatches = await confirmsWorkerModel(worker, readout);
+    if (!canPublish() || !modelMatches) return;
+  }
+  const { provider, modelId, level } = readout;
   const contextUsage =
     stats.ok && matchesWorkerSession(worker, stats.data) ? stats.data.contextUsage : undefined;
   worker.updateReadout(sessionReadout(provider, modelId, level, contextUsage));

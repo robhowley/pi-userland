@@ -8,6 +8,7 @@ import {
   cliScript,
   control,
   emitMemberEvents,
+  emitWorkerUi,
   enroll,
   extension,
   fenced,
@@ -5048,6 +5049,125 @@ test('the selected ready worker pushes effective settings and clears the readout
   }
 });
 
+test('worker context updates before a reply, during tools, and after a turn without settling', async () => {
+  await setupBoard();
+  const worker = await startUiWorker();
+  const statsCount = async () =>
+    (await worker.commands()).filter(({ type }) => type === 'get_session_stats').length;
+  const usage = (percent: number) => ({ percent, contextWindow: 500_000 });
+  const emit = (...events: object[]) => emitWorkerUi(worker.options.TEST_RPC_GATE, ...events);
+  await worker.configureCommands({ contextUsage: usage(8) });
+  await worker.start('work');
+  const browser = await watchReadout('work');
+  const model = '[M:hidden-model(+off)] [P:hidden-provider]';
+  try {
+    await browser.wait(`${model} [Ctx:8.0%/500k]`);
+    expect(await send('work', 'hold run')).toEqual({ ok: true });
+    await worker.configureCommands({ contextUsage: usage(12) });
+    await emit({ type: 'message_end', message: { role: 'user', content: 'hold run' } });
+    await browser.wait(`${model} [Ctx:12.0%/500k]`);
+    expect((await state('work'))?.status).toBe('thinking...');
+
+    await worker.configureCommands({ contextUsage: usage(16), holdStats: 'tool-stats' });
+    await emit(
+      { type: 'message_end', message: { role: 'assistant', content: [] } },
+      { type: 'tool_execution_start', toolName: 'fixture-tool', toolCallId: 'call-1' },
+    );
+    await waitFor(async () => (await statsCount()) === 3, 'held tool stats');
+    await worker.configureCommands({ contextUsage: usage(20) });
+    await emit(
+      { type: 'tool_execution_start', toolName: 'fixture-tool', toolCallId: 'call-2' },
+      { type: 'tool_execution_start', toolName: 'fixture-tool', toolCallId: 'call-3' },
+    );
+    expect(await control('work', 'rename', { name: 'while stats are held' })).toEqual({ ok: true });
+    expect(await statsCount()).toBe(3);
+    await worker.releaseReply('tool-stats');
+    await browser.wait(`${model} [Ctx:20.0%/500k]`);
+    expect((await state('work'))?.status).toBe('tool fixture-tool');
+    expect(await statsCount()).toBe(4);
+
+    await worker.configureCommands({ contextUsage: usage(24) });
+    await emit(
+      {
+        type: 'tool_execution_start',
+        toolName: 'nested-tool',
+        toolCallId: 'call-3/1',
+        parentToolCallId: 'call-3',
+      },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'delta' } },
+    );
+    expect(await control('work', 'rename', { name: 'after nested tool and delta' })).toEqual({
+      ok: true,
+    });
+    expect(await statsCount()).toBe(4);
+    await emit(
+      { type: 'message_end', message: { role: 'toolResult', content: [] } },
+      { type: 'turn_end' },
+    );
+    await browser.wait(`${model} [Ctx:24.0%/500k]`);
+    expect((await state('work'))?.status).not.toBe('idle');
+
+    await worker.configureCommands({ contextUsage: usage(28), holdStats: 'late-turn-stats' });
+    await emit({ type: 'tool_execution_start', toolName: 'fixture-tool', toolCallId: 'call-4' });
+    await waitFor(async () => (await statsCount()) === 6, 'held late in-turn stats');
+    await worker.configureCommands({ contextUsage: usage(32) });
+    await emit({ type: 'agent_settled' });
+    await browser.wait(`${model} [Ctx:32.0%/500k]`);
+    await worker.releaseReply('late-turn-stats');
+    await waitFor(
+      () => fs.stat(path.join(harness.root, 'gate.late-turn-stats-sent')).catch(() => undefined),
+      'late in-turn stats sent',
+    );
+    expect(await control('work', 'rename', { name: 'after late in-turn stats' })).toEqual({
+      ok: true,
+    });
+    expect((await state('work'))?.readout?.contextUsage).toEqual(usage(32));
+  } finally {
+    await browser.close();
+    await send('work', '/kill');
+  }
+});
+
+test('in-turn samples leave an in-flight model refresh alone', async () => {
+  await setupBoard();
+  const worker = await startUiWorker();
+  const emit = (...events: object[]) => emitWorkerUi(worker.options.TEST_RPC_GATE, ...events);
+  const count = async (command: string) =>
+    (await worker.commands()).filter(({ type }) => type === command).length;
+  await worker.configureCommands({ contextUsage: { percent: 8, contextWindow: 500_000 } });
+  await worker.start('work');
+  const browser = await watchReadout('work');
+  const oldReadout = '[M:hidden-model(+off)] [P:hidden-provider] [Ctx:8.0%/500k]';
+  try {
+    await browser.wait(oldReadout);
+    expect(await send('work', 'hold run')).toEqual({ ok: true });
+    const newModel = {
+      preState: { model: { provider: 'new', id: 'model' } },
+      contextUsage: { percent: 6, contextWindow: 128_000 },
+    };
+    const before = await count('get_state');
+    await worker.configureCommands({ ...newModel, holdState: true });
+    await emit({ type: 'thinking_level_changed' });
+    await waitFor(async () => (await count('get_state')) === before + 1, 'held model state');
+    expect(await control('work', 'rename', { name: 'while model state is held' })).toEqual({
+      ok: true,
+    });
+
+    await worker.configureCommands(newModel);
+    await emit({ type: 'message_end', message: { role: 'user', content: 'hold run' } });
+    await waitFor(async () => (await count('get_state')) === before + 2, 'in-turn state');
+    expect(await control('work', 'rename', { name: 'after in-turn state' })).toEqual({ ok: true });
+    expect(await count('get_session_stats')).toBe(1);
+    expect(browser.readout()).toBe(oldReadout);
+
+    await worker.releaseReply('state-reply');
+    await browser.wait('[M:model(+off)] [P:new] [Ctx:6.0%/128k]');
+  } finally {
+    await browser.close();
+    await send('work', '/kill');
+  }
+});
+
 test('optional worker stats do not block readiness, prompts, or controls and cannot overwrite a newer model or conversation', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
@@ -5203,9 +5323,17 @@ test('the attached terminal pushes live settings without accepting updates from 
     readoutRevision: number;
     readout: SessionReadout;
   };
+  const readoutGate = submitGate();
+  let holdReadout = false;
   vi.stubGlobal('fetch', (...args: Parameters<typeof harness.fetchBoard>) => {
-    if (!first && new URL(args[0]).pathname === '/api/bridge')
-      first = JSON.parse(args[1]!.body as string);
+    if (new URL(args[0]).pathname === '/api/bridge') {
+      const body = JSON.parse(args[1]!.body as string);
+      if (!first) first = body;
+      if (holdReadout && body.readoutRevision) {
+        holdReadout = false;
+        return readoutGate.promise.then(() => harness.fetchBoard(...args));
+      }
+    }
     return harness.fetchBoard(...args);
   });
   await terminal.command('desk');
@@ -5221,15 +5349,49 @@ test('the attached terminal pushes live settings without accepting updates from 
       level: 'medium',
       contextUsage: { percent: 25.36, contextWindow: 500_000 },
     });
-    terminal.getContextUsage.mockReturnValue({
-      percent: 25.36,
-      contextWindow: 2_000_000,
-      tokens: 507_200,
-    });
-    await terminal.emit('message_end', { message: { role: 'assistant', content: [] } });
+    const setUsage = (percent: number) =>
+      terminal.getContextUsage.mockReturnValue({
+        percent,
+        contextWindow: 2_000_000,
+        tokens: 507_200,
+      });
+    await terminal.emit('agent_start');
+    await terminal.emit('message_end', { message: { role: 'user', content: 'active prompt' } });
     expect(terminal.getContextUsage).toHaveBeenCalledTimes(1);
+    setUsage(26);
+    expect(terminal.emit('context', { type: 'context', messages: [] })).toBeUndefined();
+    await browser.wait(`${modelLabel} [Ctx:26.0%/2.0M]`);
+    expect((await state('desk'))?.status).toBe('thinking...');
+
+    setUsage(28);
+    await terminal.emit('message_end', { message: { role: 'assistant', content: [] } });
+    expect(terminal.getContextUsage).toHaveBeenCalledTimes(2);
+    await terminal.emit('tool_execution_start', { toolName: 'read' });
+    await browser.wait(`${modelLabel} [Ctx:28.0%/2.0M]`);
+    expect((await state('desk'))?.status).toBe('tool read');
+    await terminal.emit('tool_execution_start', { toolName: 'nested', parentToolCallId: 'call' });
+    expect(terminal.getContextUsage).toHaveBeenCalledTimes(3);
+
+    holdReadout = true;
+    setUsage(30);
+    expect(terminal.emit('turn_end')).toBeUndefined();
+    await waitFor(() => terminal.getContextUsage.mock.calls.length === 4, 'held turn-end readout');
+    setUsage(31);
+    terminal.emit('context');
+    await terminal.emit('tool_execution_start', { toolName: 'read' });
+    await terminal.emit('turn_end');
+    expect(terminal.getContextUsage).toHaveBeenCalledTimes(4);
+    setUsage(32);
+    await terminal.emit('model_select');
+    await browser.wait(`${modelLabel} [Ctx:32.0%/2.0M]`);
+    setUsage(33);
+    readoutGate.resolve();
+    await browser.wait(`${modelLabel} [Ctx:33.0%/2.0M]`);
+    expect(terminal.getContextUsage).toHaveBeenCalledTimes(6);
+    expect((await state('desk'))?.status).not.toBe('idle');
+    setUsage(34);
     await terminal.emit('agent_settled');
-    await browser.wait(`${modelLabel} [Ctx:25.4%/2.0M]`);
+    await browser.wait(`${modelLabel} [Ctx:34.0%/2.0M]`);
     terminal.getContextUsage.mockReturnValue({
       percent: null,
       contextWindow: 2_000_000,
@@ -5288,6 +5450,7 @@ test('the attached terminal pushes live settings without accepting updates from 
     await browser.wait('[M:—]');
     expect((await state('desk'))?.readout).toBeNull();
   } finally {
+    readoutGate.resolve();
     await browser.close();
     await terminal.command('detach');
   }
