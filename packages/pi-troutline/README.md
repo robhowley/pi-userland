@@ -33,6 +33,14 @@ Bounce around the channels. Your agents will still be there with your conversati
 
 <img src="img/fm-chat.jpg" alt="Agents fm and moth replying in the same chat, with #fm highlighted among the room tabs below" width="480">
 
+## Recall a sent prompt
+
+In the message box, press **Up** when it's empty or the caret is at the very start of a plain draft. Browse your sends in this room, newest first, including prompts to named agents and lists. The original addresses and their order are kept; you don't need to type an address first. Keep pressing **Up** for older prompts. **Down** at the end goes newer and eventually restores your exact live draft. On a recalled prompt that fits on one screen line, either arrow can browse without moving the caret first. In multiline or wrapped text, the arrows still move the caret until it reaches the appropriate end. Slash suggestions, selections, modifier keys, and IME input keep their usual behavior.
+
+Recall skips prompts whose original recipients or conversations have changed. The result is editable text, not a quote or a resend. Typing ends browsing. Clear a recalled draft before changing recipients or sending to a new session.
+
+Each tab keeps up to 50 of its own confirmed text prompts in memory, across its rooms, until reload or tab close. Prompts over 32,768 characters, slash commands, screenshots, attached-terminal sends, drafts held by the board, and sends without confirmation from every recipient are not kept.
+
 ## A few things to try
 
 - `/topic Patch review` names what you're doing in the room.

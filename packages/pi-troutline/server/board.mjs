@@ -1094,7 +1094,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     pending: [],
     startupReceipts: new Map(),
     sendPrompt,
-    sends: new Set(),
+    sends: new Map(),
     unsettled: new Set(),
     get prompting() {
       return (
@@ -1493,10 +1493,10 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     }
   }
 
-  function sendPrompt(message, rowId) {
+  function sendPrompt(message, rowId, receipt) {
     const id = `troutline-send-${randomUUID()}`;
     worker.unsettled.add(id);
-    worker.sends.add(id);
+    worker.sends.set(id, receipt);
     worker.updateDialogScope();
     const writeFailed = (err) => {
       if (!err) return;
@@ -1515,6 +1515,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     } catch (err) {
       writeFailed(err);
     }
+    return id;
   }
 }
 
@@ -1576,7 +1577,7 @@ function dialogScope(worker) {
   if (worker.unconfirmedMutation) return;
   if (worker.switchEvents)
     return worker.switchEvents.concurrentRun ? undefined : worker.switchEvents;
-  const producers = [...worker.sends];
+  const producers = [...worker.sends.keys()];
   if (worker.run) producers.push(worker.run);
   for (const [id, reply] of worker.replies) {
     if (reply.interactive || reply.expected === 'abort')
@@ -1675,16 +1676,15 @@ function handleRpcEvent(ch, worker, ev) {
     }
     if (normalPromptReply) {
       let queued;
+      const disposition = ev.data?.disposition;
+      const accepted = ev.success === true && promptDispositions.includes(disposition);
       if (typeof ev.success === 'boolean') {
+        const receipt = worker.sends.get(ev.id);
         worker.sends.delete(ev.id);
+        receipt?.(accepted);
         queued = clearStartupReceipt(worker, ev.id)?.current();
       }
-      const disposition = ev.data?.disposition;
-      if (
-        ev.success === true &&
-        !(queued && disposition === undefined) &&
-        !['handled', 'started', 'queued'].includes(disposition)
-      )
+      if (ev.success === true && !(queued && disposition === undefined) && !accepted)
         worker.unconfirmedMutation = true;
       worker.updateDialogScope();
       if (queued) {
@@ -2096,6 +2096,24 @@ function sendPromptToChannel(
       ch,
       worker.ready ? prompt : { ...prompt, presentation: 'board-held' },
     );
+    if (worker.ready && submissionId) {
+      // A solo worker's chat row only means the board wrote to Pi. Keep that
+      // transcript behavior, but tell the submitting browser what Pi accepted.
+      const { signal } = worker.lifetime;
+      return new Promise((resolve) => {
+        const finish = (accepted) => {
+          clearTimeout(timer);
+          signal.removeEventListener('abort', expired);
+          if (worker.sends.has(id)) worker.sends.set(id, undefined);
+          resolve({ ok: true, row, ...(accepted && { promptAccepted: true }) });
+        };
+        const expired = () => finish(false);
+        const id = worker.sendPrompt(text, undefined, finish);
+        const timer = setTimeout(expired, PROMPT_RPC_TIMEOUT);
+        if (signal.aborted) expired();
+        else signal.addEventListener('abort', expired, { once: true });
+      });
+    }
     if (worker.ready) worker.sendPrompt(text);
     else {
       worker.pending.push({ id: row.id, text, startupSend: !explicitOpen });
@@ -3160,7 +3178,7 @@ async function verifyReservation(key, worker, hold) {
   }
 }
 
-const sharedPromptDispositions = ['handled', 'started', 'queued'];
+const promptDispositions = ['handled', 'started', 'queued'];
 
 function promptSubmissionId(body) {
   return typeof body.submissionId === 'string' && /^[a-f0-9]{32}$/.test(body.submissionId)
@@ -3316,7 +3334,7 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
         onSuccess(data) {
           // The next RPC line can already contain the assistant's answer. Keep
           // reading events, but delay their transcript writes for quote verification.
-          if (!sharedPromptDispositions.includes(data?.disposition) || !current()) return;
+          if (!promptDispositions.includes(data?.disposition) || !current()) return;
           if (!quoteOutput) save();
           else if (!quoteOutput.overflow) worker.quoteOutput = quoteOutput;
         },
@@ -3326,7 +3344,7 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
     const disposition = reply.data?.disposition;
     if (
       (!reply.ok && reply.error !== 'failed') ||
-      (reply.ok && !sharedPromptDispositions.includes(disposition))
+      (reply.ok && !promptDispositions.includes(disposition))
     ) {
       worker.stopWorker('prompt acknowledgement unknown');
       return rejected('unknown');
@@ -4912,7 +4930,7 @@ function renderHtml() {
     <div class="composer-entry">
       <textarea id="input" rows="1" aria-label="Message #lobby" aria-autocomplete="list" aria-controls="slashList"
         autocomplete="off" spellcheck="false" enterkeyhint="send"
-        oninput="updateDraft()" onfocus="renderSlash()" onblur="closeSlash()" onclick="renderSlash()" onkeyup="renderSlash()"
+        oninput="updateDraft(event)" onfocus="renderSlash()" onblur="closeSlash()" onclick="renderSlash()" onkeyup="renderSlash()"
         onkeydown="composerKey(event)"></textarea>
       <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
       <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" onpointerdown="event.preventDefault()" hidden></ul>
@@ -4941,6 +4959,8 @@ function renderHtml() {
   let disconnected = false, reconciling = false;
   const drafts = new Map();
   const localPrompts = new Map();
+  const sentPromptHistory = [];
+  let promptBrowse;
   const addressPrompt = ${addressPrompt.toString()};
   const compactNick = ${compactNick.toString()};
   const exportArgs = ${exportArgs.toString()};
@@ -5095,10 +5115,17 @@ function renderHtml() {
     updateComposer();
     closeSlash();
   });
-  composer.addEventListener('compositionend', () => {
+  composer.addEventListener('compositionend', (event) => {
     composing = false;
+    if (promptBrowse) {
+      if (event.data || composer.value !== promptBrowse.entries[promptBrowse.index].text) promptBrowse = undefined;
+      else if (restoreStalePromptPreview()) return;
+    }
     updateComposer();
     renderSlash();
+  });
+  composer.addEventListener('beforeinput', (event) => {
+    if (!event.isComposing && event.cancelable && restoreStalePromptPreview()) event.preventDefault();
   });
   window.addEventListener('resize', updateComposer);
 
@@ -5316,6 +5343,7 @@ function renderHtml() {
     else if (files.length !== 1 || !['image/png', 'image/jpeg'].includes(files[0].type) ||
         !files[0].size || files[0].size > ${SCREENSHOT_BYTES}) screenshotNotice = 'Choose one nonempty PNG or JPEG up to 4 MiB.';
     else {
+      promptBrowse = undefined;
       screenshot = { file: files[0], fence };
       screenshotNotice = '';
       if (fence.roomId) closeSlash();
@@ -5525,6 +5553,7 @@ function renderHtml() {
   }
 
   function renderBoard() {
+    restoreStalePromptPreview();
     closeStaleSessionDialog();
     const cur = currentRoom();
     renderWorkerStartup(cur);
@@ -6193,6 +6222,7 @@ function renderHtml() {
     }
     composer.value = '';
     draftFor = undefined;
+    promptBrowse = undefined;
     slashDismissed = undefined;
     closeSlash();
     closeStaleSessionDialog();
@@ -6215,7 +6245,9 @@ function renderHtml() {
     return true;
   }
 
-  function updateDraft() {
+  function updateDraft(event) {
+    if (!event?.isComposing && restoreStalePromptPreview()) return;
+    promptBrowse = undefined;
     draftRevision++;
     closeStaleSessionDialog();
     const text = composer.value;
@@ -6257,7 +6289,7 @@ function renderHtml() {
     const fence = kickAddress && kickAddress === previousDraft?.kickAddress ? previousDraft : {
       name:target?.name, generation:target?.generation, view:target?.controlView, ...targetFence(target), revision:target?.revision
     };
-    draftFor = { ...fence, text, kickAddress, chatRecipient, noticeRecipient };
+    draftFor = { ...fence, text, kickAddress, chatRecipient, noticeRecipient, recalledPrompt: previousDraft?.recalledPrompt };
     renderRecipient();
     slashDismissed = undefined;
     if (el('controlResult').textContent === multilineCommandNotice) showControlResult('');
@@ -6308,7 +6340,82 @@ function renderHtml() {
       if (matches?.length===1) {event.preventDefault();insertNick(matches[0].nick);return;}
     }
     slashKey(event);
+    if (!event.defaultPrevented && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) browsePromptHistory(event);
     if (enter && !event.defaultPrevented) return handleSubmit(event);
+  }
+
+  function promptHistoryKey(targets) {
+    if (targets.some(t => t?.type !== 'rpc' || !t.controlView || !t.conversationId)) return;
+    return JSON.stringify([targets[0].name, targets[0].roomId,
+      targets.map(t => [t.memberId, t.generation, t.conversationId])]);
+  }
+
+  function promptDraftKey(text) {
+    if (/^[!/]/.test(text.trimStart())) return;
+    const { target, targets } = sendTarget(text);
+    return promptHistoryKey(targets ?? [target]);
+  }
+
+  function rememberSentPrompt(prompt, result) {
+    const { historyKey: key, draft: text, order, receipt } = prompt;
+    if (!key || text.length > 32768 || receipt.presentation === 'board-held') return;
+    if (receipt.recipients ? !receipt.recipients.every(r => r.outcome === 'accepted') :
+        !prompt.roomId && result.promptAccepted !== true) return;
+    sentPromptHistory.push({ key, text, order });
+    sentPromptHistory.sort((a, b) => b.order - a.order);
+    if (sentPromptHistory.length > 50) sentPromptHistory.pop();
+  }
+
+  function restoreHistoryDraft() {
+    const { text, fence, caret } = promptBrowse;
+    promptBrowse = undefined;
+    composer.value = text;
+    composer.setSelectionRange(caret, caret);
+    draftFor = fence;
+    draftRevision++;
+    updateComposer();
+    renderRecipient();
+    renderSlash();
+  }
+
+  function restoreStalePromptPreview() {
+    if (composing) return false;
+    const entry = promptBrowse?.entries[promptBrowse.index];
+    if (!entry || promptDraftKey(entry.text) === entry.key) return false;
+    restoreHistoryDraft();
+    return true;
+  }
+
+  function browsePromptHistory(event) {
+    if (screenshot || !controlsConnected || reconciling || composer.selectionStart !== composer.selectionEnd) return;
+    const up = event.key === 'ArrowUp';
+    if (!promptBrowse && (!up || /^[!/]/.test(composer.value.trimStart()))) return;
+    if (restoreStalePromptPreview()) { event.preventDefault(); return; }
+    const caret = composer.selectionStart;
+    if (caret !== (up ? 0 : composer.value.length)) {
+      if (!promptBrowse) return;
+      // Changing direction on one visual line need not move a caret first.
+      // In wrapped or multiline text the browser owns vertical movement.
+      const { lineHeight, paddingTop, paddingBottom } = getComputedStyle(composer);
+      if (composer.scrollHeight > parseFloat(lineHeight) + parseFloat(paddingTop) + parseFloat(paddingBottom) + 1) return;
+    }
+    const entries = promptBrowse?.entries ?? sentPromptHistory;
+    const step = up ? 1 : -1;
+    let index = (promptBrowse?.index ?? -1) + step;
+    while (entries[index] && promptDraftKey(entries[index].text) !== entries[index].key) index += step;
+    const entry = entries[index];
+    if (!entry && !promptBrowse) return;
+    event.preventDefault();
+    if (index < 0) return restoreHistoryDraft();
+    if (!entry) return;
+    const browse = promptBrowse ?? { text: composer.value, fence: draftFor, caret, entries: entries.slice() };
+    composer.value = entry.text;
+    const nextCaret = up ? 0 : composer.value.length;
+    composer.setSelectionRange(nextCaret, nextCaret);
+    draftFor = undefined;
+    updateDraft();
+    draftFor.recalledPrompt = entry.key;
+    promptBrowse = { ...browse, index };
   }
 
   function slashKey(event) {
@@ -6492,6 +6599,7 @@ function renderHtml() {
         draftFor.chatRecipient = prompt.chatRecipient !== undefined ? prompt.chatRecipient :
           { roomId: prompt.roomId, members: [{ nick: prompt.nickAtWrite, memberId: prompt.targetMemberId }] };
         draftFor.noticeRecipient = prompt.noticeRecipient;
+        draftFor.recalledPrompt = prompt.recalledPrompt;
         renderRecipient();
         localPrompts.delete(prompt.submissionId);
         renderLocalPrompts();
@@ -6939,11 +7047,12 @@ function renderHtml() {
     }
     if (currentChannel !== name || pasteState?.rows) el('pasteDialog').close();
     if (currentChannel !== name) {
+      if (promptBrowse) restoreHistoryDraft();
       if (replyJump) clearReplyJump();
       const parked = drafts.get(name);
       // Dismiss old typing focus, not a deliberate composer interaction while navigation was pending.
       if (narrow && activityAtStart === composerActivity && document.activeElement === composer) composer.blur();
-      if (jump || screenshot || currentRoom()?.members || roomId || draftFor?.roomId || parked) {
+      if (jump || screenshot || currentRoom()?.members || roomId || draftFor?.roomId || draftFor?.recalledPrompt || parked) {
         drafts.set(currentChannel,{text:composer.value,fence:draftFor,screenshot,
           ...(jump && {selection:[composer.selectionStart, composer.selectionEnd]})});
         composer.value=parked?.text || ''; draftFor=parked?.fence;draftRevision++;
@@ -7205,6 +7314,7 @@ function renderHtml() {
           typeof row.id === 'string' && row.id && (!prompt.roomId || (Number.isSafeInteger(row.roomSequence) && row.roomSequence > 0)) &&
           typeof row.text === 'string' && typeof row.author === 'string') {
         prompt.receipt = row;
+        rememberSentPrompt(prompt, result);
       } else if (response.status < 500 && result?.ok === false && typeof result.error === 'string' && result.error !== 'unknown') {
         status = 'not sent';
         stale = !!(prompt.roomId || prompt.quote) && result.error === 'stale';
@@ -7255,7 +7365,8 @@ function renderHtml() {
     const prompt = { submissionId, channel, roomId, recipients: targets.map(({ memberId, nick }) => ({ memberId, nick })),
       kind: 'chat', assistant: false, author: localNick, text: payload, draft: text, chatRecipient: binding,
       ...(revision !== undefined && { presentation: 'channel-notice' }),
-      noticeRecipient: fence?.noticeRecipient, ts: new Date().toISOString(), status: 'sending' };
+      historyKey: revision === undefined ? promptHistoryKey(targets) : undefined, order: request.revision,
+      noticeRecipient: fence?.noticeRecipient, recalledPrompt: fence?.recalledPrompt, ts: new Date().toISOString(), status: 'sending' };
     if (!consumeDraft(request)) return;
     localPrompts.set(submissionId, prompt);
     renderLocalPrompts();
@@ -7290,6 +7401,8 @@ function renderHtml() {
     }
     const { target: resolved, targets, payload: listPayload, error, blocked, exportFormat } = sendTarget(text);
     if (error) return { ok: false, error, blocked };
+    if (draft?.recalledPrompt && draft.recalledPrompt !== promptHistoryKey(targets ?? [resolved]))
+      return { ok: false, error: recalledPromptChanged };
     if (targets) return sendSharedListDraft(request, targets, listPayload, connection, notice ? resolved.revision : undefined);
     const target = { ...resolved }; // Status events can mutate a channel object in place.
     if (sharedChat && !target.roomId) return {ok:false,error:'Not a current shared room.'};
@@ -7371,6 +7484,7 @@ function renderHtml() {
       }
       const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId,
         generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
+        historyKey: promptHistoryKey([target]), order: request.revision, recalledPrompt: draft?.recalledPrompt,
         noticeRecipient: draft?.noticeRecipient, ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
       if (!consumeDraft(request)) return;
       localPrompts.set(submissionId, prompt);
@@ -7518,11 +7632,15 @@ function renderHtml() {
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
+  const recalledPromptChanged = 'This recalled draft belongs to a different conversation. Clear it before changing recipients.';
+
   async function handleSubmit(e) {
     e.preventDefault();
     if (composing || e.isComposing || e.keyCode === 229) return;
     const request = readDraft();
     const { text } = request;
+    if (request.fence?.recalledPrompt && request.fence.recalledPrompt !== promptDraftKey(text))
+      return showControlResult(recalledPromptChanged, true);
     const trimmed = text.trimStart();
     const token = trimmed.split(/\\s/, 1)[0];
     if (screenshot && (screenshot.fence.roomId || (!token.startsWith('/') && !token.startsWith('!')))) return sendScreenshot(request);
@@ -8281,21 +8399,24 @@ async function routeRequest(req, res, url, base, local) {
     const worker = rpcWorkers.get(ch);
     const submissionId = promptSubmissionId(body);
     if (text && worker?.extensionCommands && !canDeferPrompt(worker)) {
+      let sent;
       const result = await withPromptPosition(ch, worker, async (position) => {
         const prompt = text.trimEnd();
-        return (
-          (await deferExtensionMaintenance(
-            ch,
-            worker,
-            { kind: 'chat', author, assistant: false, text: prompt, submissionId },
-            position,
-            () => (res.destroyed ? rejected('disconnected') : mutationConflict(ch, body)),
-          )) ?? sendPromptToChannel(ch, prompt, author, { position, submissionId })
+        const deferred = await deferExtensionMaintenance(
+          ch,
+          worker,
+          { kind: 'chat', author, assistant: false, text: prompt, submissionId },
+          position,
+          () => (res.destroyed ? rejected('disconnected') : mutationConflict(ch, body)),
         );
+        // Release the preflight slot before waiting for a direct solo receipt.
+        if (!deferred) sent = sendPromptToChannel(ch, prompt, author, { position, submissionId });
+        return deferred;
       });
-      return controlResponse(res, result ?? { ok: true });
+      return controlResponse(res, result ?? (await sent) ?? { ok: true });
     }
-    const result = text && sendPromptToChannel(ch, text.trimEnd(), author, { submissionId });
+    const result =
+      text && (await sendPromptToChannel(ch, text.trimEnd(), author, { submissionId }));
     controlResponse(res, result || { ok: true });
     return;
   }
