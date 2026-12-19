@@ -533,8 +533,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   } else if (request.type === 'set_session_name') {
     reply();
   } else if (request.type === 'compact') {
+    if (commandConfig.holdCompactStart) await holdReply('compact-start');
     compacting = true;
-    send({ type: 'compaction_start', reason: 'manual' });
+    if (!commandConfig.omitCompactStart) send({ type: 'compaction_start', reason: 'manual' });
     const respond = async () => {
       compacting = false;
       const result = commandConfig.rejectCompact

@@ -258,7 +258,7 @@ export async function connectBrowserFeed(
       for (let end; (end = buffer.indexOf('\n\n')) !== -1; ) {
         const frame = buffer.slice(0, end);
         buffer = buffer.slice(end + 2);
-        const event = /^event: (\w+)\ndata: (.+)$/.exec(frame);
+        const event = /^event: ([\w-]+)\ndata: (.+)$/.exec(frame);
         if (event && events.includes(event[1]!)) browser.event(event[1]!, JSON.parse(event[2]!));
       }
     }
