@@ -151,7 +151,8 @@ jobs:
         run: pnpm test --maxWorkers=1 --minWorkers=1
 
   package-tests:
-    needs: [changes, junction-native, remembrancer-native, chronicles-native, ordinary-package-tests]
+    needs:
+      [changes, junction-native, remembrancer-native, chronicles-native, ordinary-package-tests]
     if: always()
     runs-on: ubuntu-latest
     steps:

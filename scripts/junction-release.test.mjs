@@ -124,7 +124,7 @@ test('CI routes native package and root changes to the declared workflows', () =
     );
     return run('--ci-plan', { TEST_PACKAGE_FILTERS: JSON.stringify(matches) }).jobs;
   };
-  assert.deepEqual(jobsFor('pnpm-lock.yaml'), ['junction-native', 'remembrancer-native']);
+  const rootJobs = jobsFor('pnpm-lock.yaml');
   assert.deepEqual(jobsFor('packages/pi-merge-ready/extensions/merge-ready/index.ts'), []);
   for (const [component, job, examples] of [
     [
@@ -148,6 +148,7 @@ test('CI routes native package and root changes to the declared workflows', () =
       ],
     ],
   ]) {
+    assert.ok(rootJobs.includes(job));
     for (const file of ['package.json', 'scripts/build-native.mjs', ...examples]) {
       assert.deepEqual(jobsFor(`packages/${component}/${file}`), [job]);
     }
@@ -158,7 +159,7 @@ test('CI routes native package and root changes to the declared workflows', () =
       ),
     );
     assert.ok(invocation.includes(`uses: ./.github/workflows/${job}.yml`));
-    assert.match(workflow, new RegExp(`needs: \\[changes, [^\\n]*${job}`));
+    assert.match(workflow, new RegExp(`needs:\\s+\\[changes, [^\\n]*${job}`));
   }
 });
 
