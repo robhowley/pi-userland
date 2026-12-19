@@ -10,7 +10,7 @@ function physicalDirectory(dir) {
     throw new Error('Invalid session directory');
 }
 
-function syncDirectory(dir) {
+export function syncDirectory(dir) {
   const fd = fs.openSync(dir, 'r');
   try {
     fs.fsyncSync(fd);

@@ -7,6 +7,7 @@ import {
   control,
   emitMemberEvents,
   enroll,
+  extension,
   fenced,
   harness,
   humanPromptIds,
@@ -52,6 +53,481 @@ const workRows = async () =>
     submissionId?: string;
     nickAtWrite?: string;
   }[];
+
+test('browser /kick posts both forms to the target only, renders literal BitchX notices, and never prompts Pi', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  let room = await addOpenAllGuests(await enroll(worker, 'ux'), 'guest', 'maul');
+  const starts = await worker.workerStarts();
+  expect(await roomSend(room, '/kill --nick maul', 'maul')).toEqual({ ok: true });
+  room = await waitFor(async () => {
+    const current = await sharedRoom('ux');
+    return current.members[3]?.status === 'offline' && current;
+  }, 'maul is offline');
+  const before = await messages('ux');
+  const lobby = await messages('lobby');
+  const posts: object[] = [];
+  const browser = await loadBrowser(async (route, init) => {
+    if (route === '/api/send') posts.push(JSON.parse(init?.body as string));
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  });
+  const { node, run } = browser;
+  const stopFeed = await connectBrowserFeed(browser);
+  const kickRows = () =>
+    node('log').children.filter((row) => row.querySelector('.bitchx-kick-bracket'));
+  const line = (row: ReturnType<typeof node>) =>
+    row.textContent.slice(row.firstElementChild!.textContent.length);
+  try {
+    await waitFor(
+      () => run('controlsConnected && logChannel === "lobby" && !loadingHistory'),
+      'connected lobby',
+    );
+    await submitBrowserCommand(browser, '/kick #ux gue');
+    expect(node('controlResult').textContent).toContain('No such nick in #ux: gue.');
+    expect(posts).toEqual([]);
+    const named = '/kick #ux guest you were never invited';
+    await submitBrowserCommand(browser, named);
+    expect(node('controlResult').textContent).toBe('');
+    expect(node('input').value).toBe('');
+    expect(posts).toEqual([
+      expect.objectContaining({ channel: 'lobby', text: named, ...fenced(room, 'guest') }),
+    ]);
+    expect(kickRows()).toEqual([]);
+    expect(await messages('lobby')).toEqual(lobby);
+    await run("switchChannel('ux')");
+    expect(kickRows().map(line)).toEqual([
+      '[TL] guest was kicked off [#ux] by rob [you were never invited]',
+    ]);
+    expect(kickRows()[0]!.querySelector('.bitchx-notice-highlight')?.textContent).toBe('TL');
+    expect(
+      kickRows()[0]!
+        .children.filter((n) => n.className === 'bitchx-kick-bracket')
+        .map((n) => n.textContent),
+    ).toEqual(['[', ']', '[', ']', '[', ']']);
+    expect(browser.html).toContain('.bitchx-kick-bracket { color: #808080; }');
+    expect(browser.html).toContain('.bitchx-kick-bracket { font-weight: 900; }');
+
+    await submitBrowserCommand(browser, '/kick maul');
+    expect(node('input').value).toBe('');
+    expect(posts).toHaveLength(2);
+    expect(posts[1]).toMatchObject({ channel: 'ux', text: '/kick maul' });
+    await waitFor(() => kickRows().length === 2, 'second kick in the live room');
+    expect(kickRows().map(line)).toEqual([
+      '[TL] guest was kicked off [#ux] by rob [you were never invited]',
+      '[TL] maul was kicked off [#ux] by rob',
+    ]);
+
+    const literal = '<img src=x onerror=alert(1)> [literal] !{ text';
+    const author = '<rob>';
+    const current = await sharedRoom('ux');
+    expect(await roomSend(current, '/KICK @ReViEw ' + literal, 'review', { author })).toEqual({
+      ok: true,
+    });
+    await waitFor(() => kickRows().length === 3, 'literal kick in the live room');
+    expect(line(kickRows()[2]!)).toBe(`[TL] review was kicked off [#ux] by ${author} [${literal}]`);
+    expect(kickRows()[2]!.children.map((n) => n.tagName)).not.toContain('img');
+    const log = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'ux.jsonl');
+    const saved = (await fs.readFile(log, 'utf8'))
+      .trimEnd()
+      .split('\n')
+      .map((row) => JSON.parse(row));
+    expect(saved).toEqual(await messages('ux'));
+    expect(saved.slice(0, -3)).toEqual(before);
+    expect(saved.slice(-3).map((row) => row.text)).toEqual(kickRows().map(line));
+    expect(saved.at(-1)).toMatchObject({
+      author,
+      channel: 'ux',
+      kind: 'system',
+      roomId: room.roomId,
+    });
+    expect(await worker.workerStarts()).toEqual(starts);
+    expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+    expect((await sharedRoom('ux')).members.map(({ nick }) => nick)).toEqual(['ux']);
+    expect(alive(starts[0].pid)).toBe(true);
+  } finally {
+    await stopFeed();
+  }
+  const finalLog = await messages('ux');
+  worker.board.child.kill('SIGTERM');
+  await worker.board.closed;
+  await worker.reap();
+  await harness.startBoard(worker.options);
+  expect(await messages('ux')).toEqual(finalLog);
+  expect((await sharedRoom('ux')).members).toEqual([
+    expect.objectContaining({ nick: 'ux', online: false }),
+  ]);
+});
+
+test('browser /kick keeps a reason-only edit bound to the removed guest, not a same-nick replacement', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const original = await enroll(worker, 'work');
+  const posts: object[] = [];
+  const browser = await loadBrowser((route, init) => {
+    if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  });
+  const { node, run } = browser;
+  const stopFeed = await connectBrowserFeed(browser);
+  const draft = '/kick #work review old reason';
+  try {
+    await waitFor(
+      () => run('controlsConnected && logChannel === "lobby" && !loadingHistory'),
+      'connected lobby',
+    );
+    node('input').value = draft;
+    run('updateDraft()');
+    expect(await roomSend(original, '/kick review', 'review')).toEqual({ ok: true });
+    const fresh = await addOpenAllGuests(await sharedRoom('work'), 'review');
+    const replacement = fenced(fresh, 'review');
+    expect(replacement.memberId).not.toBe(fenced(original, 'review').memberId);
+    await waitFor(
+      () => run(`sendTarget(${JSON.stringify(draft)}).target?.memberId`) === replacement.memberId,
+      'browser sees the same nick with a new member ID',
+    );
+    const before = await messages('work');
+    const edited = draft + ' edited';
+    await submitBrowserCommand(browser, edited);
+    expect(posts).toEqual([]);
+    expect(node('controlResult').textContent).toContain('Kick target changed.');
+    expect(node('input').value).toBe(edited);
+    node('input').value = draft + '\nnewline in the reason';
+    run('updateDraft()');
+    await submitBrowserCommand(browser, edited);
+    expect(posts).toEqual([]);
+    expect(fenced(await sharedRoom('work'), 'review')).toEqual(replacement);
+    expect(await messages('work')).toEqual(before);
+
+    node('input').value = '';
+    run('updateDraft()');
+    const freshCommand = '/KICK #WORK @Review new reason';
+    await submitBrowserCommand(browser, freshCommand);
+    expect(posts).toEqual([expect.objectContaining({ text: freshCommand, ...replacement })]);
+    expect(node('input').value).toBe('');
+    expect((await sharedRoom('work')).members.map(({ nick }) => nick)).toEqual(['work']);
+  } finally {
+    await stopFeed();
+  }
+});
+
+test('/kick cannot change a closed room, even with its current member fence', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await stopRoomMembers(await enroll(worker, 'work'));
+  expect(await roomSend(room, '/kill', undefined, { confirm: true })).toMatchObject({ ok: true });
+  const closed = await sharedRoom('work');
+  expect(closed.closed).toBe(true);
+  const before = await messages('work');
+  const text = '/kick #work review';
+  expect(await roomSend(closed, text, 'review', { channel: 'lobby' })).toEqual({
+    ok: false,
+    error: 'stale',
+  });
+
+  const posts: object[] = [];
+  const browser = await loadBrowser((route, init) => {
+    if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  });
+  await submitBrowserCommand(browser, text);
+  expect(browser.node('controlResult').textContent).toContain('Unknown channel: #work.');
+  expect(posts).toEqual([]);
+  expect(await sharedRoom('work')).toEqual(closed);
+  expect(await messages('work')).toEqual(before);
+});
+
+test('/kick rejects the normalized default agent, unknown nicks, unique prefixes, and foreign origins server-side', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await addOpenAllGuests(await enroll(worker, 'ux-design'), 'ready');
+  const starts = await worker.workerStarts();
+  const before = await messages(room.name);
+  for (const target of ['UX-Design', '@UX-DESIGN', 'Pi-Ux-Design']) {
+    // Even a valid guest fence cannot turn an op kick into a guest removal.
+    expect(await roomSend(room, `/KiCk #UX.Design ${target}`, 'review')).toEqual({
+      ok: false,
+      error: 'The default agent in #ux-design cannot be kicked.',
+    });
+  }
+  for (const [text, error] of [
+    ['/kick #missing review', 'Unknown channel'],
+    ['/kick nobody', 'No such nick'],
+    ['/kick rev', 'No such nick in #ux-design: rev.'],
+    ['/kick #ux-design', 'Usage'],
+    ['/kick review reason\nextra', 'one line'],
+  ])
+    expect(await roomSend(room, text!, 'review')).toMatchObject({
+      ok: false,
+      error: expect.stringContaining(error!),
+    });
+  expect(await send(room.name, '/kick review')).toEqual({ ok: false, error: 'stale' });
+  const terminal = extension();
+  try {
+    await terminal.command('#desk');
+    await waitFor(async () => (await state('desk'))?.online, 'external terminal attachment');
+    expect(await send('lobby', '/kick #desk @pi-desk')).toMatchObject({ ok: false });
+    expect(await send('desk', '/kick missing')).toMatchObject({ ok: false });
+    expect(await state('desk')).toMatchObject({ online: true });
+    expect(terminal.sendUserMessage).not.toHaveBeenCalled();
+    expect(terminal.abort).not.toHaveBeenCalled();
+  } finally {
+    await terminal.emit('session_shutdown');
+  }
+  const foreign = await harness.fetchBoard(harness.url + '/api/send', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'http://elsewhere.invalid' },
+    body: JSON.stringify({
+      channel: 'lobby',
+      text: '/kick #ux-design review',
+      ...fenced(room, 'review'),
+    }),
+  });
+  expect(foreign.status).toBe(403);
+  expect(await foreign.json()).toMatchObject({ ok: false });
+  expect(await messages(room.name)).toEqual(before);
+  expect(await sharedRoom(room.name)).toMatchObject({
+    revision: room.revision,
+    members: room.members.map(({ id }) => ({ id })),
+  });
+  expect(starts.every(({ pid }) => alive(pid))).toBe(true);
+  expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
+});
+
+test('/kick stops only the active guest, discards held work, and fences out a late event and stale reinvite requests', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
+    harness.startBoard({
+      ...options,
+      TEST_RPC_UI: '1',
+      TEST_STUBBORN_PID: path.join(harness.root, 'stubborn'),
+      TEST_SESSION_TRACE: '2',
+    }),
+  );
+  let room = await enroll(worker, 'work', 'review');
+  const [primary, guest] = await worker.workerStarts();
+  await worker.configureCommands({ freshHeader: {} });
+  expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
+  room = await sharedRoom('work');
+  const sessionsDir = path.join(path.dirname(guest.session), 'member.sessions');
+  const selectionFile = path.join(sessionsDir, 'active.json');
+  const selection = await fs.readFile(selectionFile, 'utf8');
+  const savedSession = path.join(sessionsDir, JSON.parse(selection).basename);
+  const session = await fs.readFile(savedSession, 'utf8');
+  const oldFence = fenced(room, 'review');
+  expect(await roomSend(room, 'review: hold run', 'review')).toMatchObject({ ok: true });
+  await emitMemberEvents(guest.pid, { type: 'compaction_start' });
+  await waitFor(
+    async () => (await sharedRoom('work')).members[1]?.status === 'compacting',
+    'active guest compacts',
+  );
+  expect(await roomSend(room, 'review: held before kick', 'review')).toMatchObject({
+    ok: true,
+    disposition: 'queued',
+  });
+  expect(await roomSend(room, '/kick #work review', 'review', { channel: 'lobby' })).toEqual({
+    ok: true,
+  });
+  const warning = '@review: 1 queued prompt was not sent. Nothing will be replayed.';
+  const history = (await messages('work')) as { text: string }[];
+  expect(history.filter(({ text }) => text === warning || text.startsWith('[TL] '))).toEqual([
+    expect.objectContaining({ kind: 'system', text: warning }),
+    expect.objectContaining({ kind: 'system', text: '[TL] review was kicked off [#work] by rob' }),
+  ]);
+  const removed = await sharedRoom('work');
+  expect(removed).toMatchObject({
+    revision: room.revision + 1,
+    members: [{ id: room.defaultMemberId, online: true }],
+  });
+  expect(removed).not.toHaveProperty('queuedPromptIds');
+  const meta = JSON.parse(
+    await fs.readFile(path.join(harness.env.PI_TROUTLINE_DIR, 'meta.json'), 'utf8'),
+  );
+  expect(meta.channels.work.shared).toMatchObject({
+    revision: removed.revision,
+    members: [{ id: room.defaultMemberId, nick: 'work' }],
+  });
+  expect(await roomSend(room, 'review: stale chat', 'review')).toEqual({
+    ok: false,
+    error: 'stale',
+  });
+  expect(await roomSend(room, '/open --nick review', 'review')).toMatchObject({ ok: false });
+  expect(await roomSend(removed, '/invite review')).toEqual({ ok: true });
+  await emitMemberEvents(
+    guest.pid,
+    { type: 'compaction_end' },
+    {
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'late from kicked worker' }],
+      },
+    },
+    { type: 'agent_settled' },
+  );
+  const late = path.join(harness.root, `gate.ui-${guest.pid}`);
+  await waitFor(
+    async () => (await fs.stat(late).catch(() => null)) === null,
+    'old Pi emitted late stdout',
+  );
+  const fresh = await waitFor(async () => {
+    const now = await sharedRoom('work');
+    return now.members[1]?.online && now;
+  }, 'replacement Pi ready');
+  const replacement = (await worker.workerStarts()).at(-1)!;
+  expect(fresh.members[1]!.id).not.toBe(oldFence.memberId);
+  expect(replacement.session).not.toBe(savedSession);
+  expect(await fs.readFile(selectionFile, 'utf8')).toBe(selection);
+  expect(await fs.readFile(savedSession, 'utf8')).toBe(session);
+  for (const revision of [oldFence.revision, fresh.revision]) {
+    expect(await roomSend(fresh, '/kick review', 'review', { ...oldFence, revision })).toEqual({
+      ok: false,
+      error: 'stale',
+    });
+  }
+  expect(
+    await roomSend(fresh, 'review: stale with current revision', 'review', {
+      ...oldFence,
+      revision: fresh.revision,
+    }),
+  ).toEqual({ ok: false, error: 'stale' });
+  expect(await roomSend(fresh, 'review: replacement only', 'review')).toMatchObject({ ok: true });
+  await waitFor(() => !alive(guest.pid), 'owned old child terminated');
+  expect(alive(primary.pid)).toBe(true);
+  expect(alive(replacement.pid)).toBe(true);
+  const routed = (await fs.readFile(harness.env.TEST_PI_WIRE, 'utf8'))
+    .trim()
+    .split('\n')
+    .map((r) => JSON.parse(r));
+  expect(
+    routed
+      .filter(({ record }) => record.type === 'prompt')
+      .map(({ pid, record }) => [pid, record.message]),
+  ).toEqual([
+    [guest.pid, 'hold run'],
+    [replacement.pid, 'replacement only'],
+  ]);
+  expect(JSON.stringify(await messages('work'))).not.toContain('late from kicked worker');
+});
+
+test.each(['state-reply', 'prompt'])('/kick fences a guest prompt held at %s', async (phase) => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  await worker.configureCommands(
+    phase === 'state-reply' ? { holdState: true } : { holdPrompt: true },
+  );
+  const kind = phase === 'state-reply' ? 'get_state' : 'prompt';
+  const reads = async () => (await worker.commands()).filter((r) => r.type === kind).length;
+  const before = await reads();
+  const inFlight = roomSend(room, 'review: in flight', 'review');
+  await waitFor(async () => (await reads()) > before, 'request held in Pi');
+  expect(await roomSend(room, '/kick review', 'review')).toEqual({ ok: true });
+  expect(await inFlight).toEqual({
+    ok: false,
+    error: phase === 'state-reply' ? 'stale' : 'unknown',
+  });
+  expect(await chatEchoes('work', 'in flight')).toEqual([]);
+  expect(
+    (await worker.commands()).filter((c) => c.type === 'prompt').map((c) => c.message),
+  ).toEqual(phase === 'state-reply' ? [] : ['in flight']);
+});
+
+test.each(['held', 'dispatched'])('/kick never replays a %s startup prompt', async (phase) => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work');
+  const gate = path.join(harness.root, 'gate');
+  await fs.unlink(gate);
+  expect(await roomSend(room, '/invite sleepy')).toEqual({ ok: true });
+  const starts = await waitFor(async () => {
+    const workers = await worker.workerStarts();
+    return workers.length === 3 && workers;
+  }, 'starting guest');
+  let target = await sharedRoom('work');
+  const message = 'only while starting';
+  const prompts = async () =>
+    (await worker.commands()).filter((c) => c.type === 'prompt').map((c) => c.message);
+  expect(await roomSend(target, `sleepy: ${message}`, 'sleepy')).toMatchObject({
+    ok: true,
+    disposition: 'queued',
+  });
+  if (phase === 'dispatched') {
+    await worker.configureCommands({ holdPrompt: true });
+    await fs.writeFile(gate, 'ready');
+    await waitFor(async () => (await prompts()).includes(message), 'prompt sent without receipt');
+    target = await sharedRoom('work');
+  }
+  expect(await roomSend(target, '/kick sleepy', 'sleepy')).toEqual({ ok: true });
+  if (phase === 'held') await fs.writeFile(gate, 'ready');
+  await waitFor(() => !alive(starts[2].pid), 'kicked child terminated');
+  expect(await roomSend(await sharedRoom('work'), '/open --nick sleepy', 'sleepy')).toMatchObject({
+    ok: false,
+  });
+  expect(await prompts()).toEqual(phase === 'held' ? [] : [message]);
+  const warning =
+    phase === 'held'
+      ? '@sleepy: 1 queued prompt was not sent. Nothing will be replayed.'
+      : '@sleepy: Queued prompt delivery unknown. Check this Pi session before resending.';
+  const history = (await messages('work')) as { text: string }[];
+  expect(history).toContainEqual(
+    expect.objectContaining({ text: message, presentation: 'board-held' }),
+  );
+  expect(history.filter(({ text }) => text === warning || text.startsWith('[TL] '))).toEqual([
+    expect.objectContaining({ kind: 'system', text: warning }),
+    expect.objectContaining({ kind: 'system', text: '[TL] sleepy was kicked off [#work] by rob' }),
+  ]);
+});
+
+test.each(['meta.json:before', 'meta.json:uncertain', 'kick:short-append'])(
+  '/kick never acknowledges success on %s and restart reflects the saved roster',
+  async (failure) => {
+    await setupBoard();
+    const fault = path.join(harness.root, 'fault');
+    const options = { TEST_STORE_FAULT: fault };
+    const worker = await startControlWorker('1.9.0', undefined, false, (opts) =>
+      harness.startBoard({ ...opts, ...options }),
+    );
+    const room = await enroll(worker, 'work');
+    const [, guest] = await worker.workerStarts();
+    const oldLog = await messages('work');
+    await fs.writeFile(fault, failure);
+    const result = await roomSend(room, '/kick review', 'review').catch(() => undefined);
+    const beforeCommit = failure === 'meta.json:before';
+    if (failure === 'meta.json:uncertain') {
+      expect(result ?? {}).not.toMatchObject({ ok: true });
+    } else {
+      expect(result).toMatchObject({ ok: false });
+      if (beforeCommit) expect(alive(guest.pid)).toBe(true);
+      else {
+        expect(result).toMatchObject({
+          error: expect.stringContaining(
+            'removed from #work, but the kick notice could not be saved',
+          ),
+        });
+        expect(await roomSend(room, '/kick review', 'review')).toMatchObject({ ok: false });
+        await waitFor(() => !alive(guest.pid), 'removed guest terminated despite log fault');
+      }
+      expect(await messages('work')).toEqual(oldLog);
+      worker.board.child.kill('SIGTERM');
+    }
+    await worker.board.closed;
+    await worker.reap();
+    await harness.startBoard(worker.options);
+    expect((await sharedRoom('work')).members.map(({ id }) => id)).toEqual(
+      (beforeCommit ? room.members : room.members.slice(0, 1)).map(({ id }) => id),
+    );
+    expect(await messages('work')).toEqual(oldLog);
+  },
+);
 
 test('shared text checks the exact recipient set before dispatch and records mixed actual outcomes once', async () => {
   await setupBoard();
