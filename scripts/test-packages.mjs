@@ -27,28 +27,37 @@ function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function declarations() {
-  const declared = [];
+function ciPackages() {
+  const testPackages = [];
   for (const { directory, manifest } of packages()) {
-    if (manifest.ci === undefined) continue;
-    if (!isObject(manifest.ci)) throw new Error(`${directory}: ci must be an object.`);
-    const testJob = manifest.ci.testJob;
-    if (testJob === undefined) continue;
-    if (
-      typeof testJob !== 'string' ||
-      !/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(testJob) ||
-      testJob === 'changes' ||
-      testJob === ordinaryTestJob
-    ) {
-      throw new Error(`${directory}: invalid ci.testJob.`);
+    if (manifest.ci !== undefined && !isObject(manifest.ci)) {
+      throw new Error(`${directory}: ci must be an object.`);
     }
-    if (manifest.scripts?.test !== supportedTest) {
-      throw new Error(`${directory}: ci.testJob requires the supported package test script.`);
+    const testJob = manifest.ci?.testJob;
+    if (testJob !== undefined) {
+      if (
+        typeof testJob !== 'string' ||
+        !/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(testJob) ||
+        testJob === 'changes' ||
+        testJob === ordinaryTestJob
+      ) {
+        throw new Error(`${directory}: invalid ci.testJob.`);
+      }
+      if (manifest.scripts?.test !== supportedTest) {
+        throw new Error(`${directory}: ci.testJob requires the supported package test script.`);
+      }
+    } else {
+      if (!manifest.scripts?.test) continue;
+      requireSupportedTest(manifest);
     }
-    declared.push({ directory, testJob });
+    testPackages.push({ directory, testJob: testJob ?? ordinaryTestJob });
   }
   // Changes detection and test execution may enumerate different checkout filesystems.
-  return declared.sort((left, right) => (left.directory < right.directory ? -1 : 1));
+  return testPackages.sort((left, right) => (left.directory < right.directory ? -1 : 1));
+}
+
+function packageFilter(directory) {
+  return `package-${directory}`;
 }
 
 function readJsonEnv(name) {
@@ -59,8 +68,15 @@ function readJsonEnv(name) {
   }
 }
 
-function selectedJobs(packages) {
-  return [...new Set(packages.filter(({ changed }) => changed).map(({ testJob }) => testJob))];
+function selectedTests(selections) {
+  const jobs = new Set();
+  const ordinaryTests = [];
+  for (const { directory, testJob, changed } of selections) {
+    if (!changed) continue;
+    if (testJob === ordinaryTestJob) ordinaryTests.push(directory);
+    else jobs.add(testJob);
+  }
+  return { jobs: [...jobs], ordinaryTests };
 }
 
 function requireSupportedTest(manifest) {
@@ -69,17 +85,7 @@ function requireSupportedTest(manifest) {
   }
 }
 
-function ordinaryTests() {
-  const directories = [];
-  for (const { directory, manifest } of packages()) {
-    if (manifest.ci?.testJob !== undefined || !manifest.scripts?.test) continue;
-    requireSupportedTest(manifest);
-    directories.push(directory);
-  }
-  return directories.sort();
-}
-
-function validateCi(declared) {
+function validateCi(testPackages) {
   const needs = readJsonEnv('TEST_PACKAGE_NEEDS');
   if (!isObject(needs) || needs.changes?.result !== 'success') {
     throw new Error('Package changes detection must succeed.');
@@ -93,12 +99,11 @@ function validateCi(declared) {
   if (
     !isObject(plan) ||
     !Array.isArray(plan.packages) ||
-    plan.packages.length !== declared.length ||
-    !Array.isArray(plan.jobs)
+    plan.packages.length !== testPackages.length
   ) {
     throw new Error('Invalid package test plan.');
   }
-  for (const [index, { directory, testJob }] of declared.entries()) {
+  for (const [index, { directory, testJob }] of testPackages.entries()) {
     const selection = plan.packages[index];
     if (
       !isObject(selection) ||
@@ -108,21 +113,25 @@ function validateCi(declared) {
     ) {
       throw new Error(`Invalid package test selection for ${directory}.`);
     }
+  }
+  const { jobs, ordinaryTests } = selectedTests(plan.packages);
+  if (JSON.stringify(plan.jobs) !== JSON.stringify(jobs)) {
+    throw new Error('Selected CI jobs do not match the package test plan.');
+  }
+  if (JSON.stringify(plan.ordinaryTests) !== JSON.stringify(ordinaryTests)) {
+    throw new Error('Ordinary packages do not match the package test plan.');
+  }
+  for (const { directory, testJob } of testPackages) {
+    if (testJob === ordinaryTestJob) continue;
+    const required = jobs.includes(testJob);
     const result = needs[testJob]?.result;
-    if (selection.changed ? result !== 'success' : !['success', 'skipped'].includes(result)) {
+    if (required ? result !== 'success' : !['success', 'skipped'].includes(result)) {
       throw new Error(
-        `${directory}: CI job ${testJob} must ${selection.changed ? 'succeed' : 'succeed or intentionally skip'}; got ${result ?? 'missing dependency'}.`,
+        `${directory}: CI job ${testJob} must ${required ? 'succeed' : 'succeed or intentionally skip'}; got ${result ?? 'missing dependency'}.`,
       );
     }
   }
-  if (JSON.stringify(plan.jobs) !== JSON.stringify(selectedJobs(plan.packages))) {
-    throw new Error('Selected CI jobs do not match the package test plan.');
-  }
-  const ordinary = ordinaryTests();
-  if (JSON.stringify(plan.ordinaryTests) !== JSON.stringify(ordinary)) {
-    throw new Error('Ordinary packages do not match the package test plan.');
-  }
-  const expected = ordinary.length > 0 ? 'success' : 'skipped';
+  const expected = ordinaryTests.length > 0 ? 'success' : 'skipped';
   const result = needs[ordinaryTestJob]?.result;
   if (result !== expected) {
     throw new Error(
@@ -132,30 +141,29 @@ function validateCi(declared) {
 }
 
 if (ciMode === '--ci-filters') {
-  const filters = Object.create(null);
-  for (const { directory, testJob } of declarations()) {
-    (filters[testJob] ??= []).push(`packages/${directory}/**`);
+  const filters = { root: ['!packages/**'] };
+  for (const { directory } of ciPackages()) {
+    filters[packageFilter(directory)] = [`packages/${directory}/**`];
   }
   console.log(JSON.stringify(filters));
 } else if (ciMode === '--ci-plan') {
-  const declared = declarations();
+  const testPackages = ciPackages();
   const filters = readJsonEnv('TEST_PACKAGE_FILTERS');
   if (!isObject(filters)) throw new Error('Package change filters must be an object.');
-  const selections = declared.map(({ directory, testJob }) => {
-    if (!Object.hasOwn(filters, testJob) || !['true', 'false'].includes(filters[testJob])) {
-      throw new Error(`${directory}: missing or invalid change result for ${testJob}.`);
+  const changed = (key) => {
+    if (!Object.hasOwn(filters, key) || !['true', 'false'].includes(filters[key])) {
+      throw new Error(`Missing or invalid change result for ${key}.`);
     }
-    return { directory, testJob, changed: filters[testJob] === 'true' };
+    return filters[key] === 'true';
+  };
+  const rootChanged = changed('root');
+  const selections = testPackages.map((pkg) => {
+    const packageChanged = changed(packageFilter(pkg.directory));
+    return { ...pkg, changed: rootChanged || packageChanged };
   });
-  console.log(
-    JSON.stringify({
-      packages: selections,
-      jobs: selectedJobs(selections),
-      ordinaryTests: ordinaryTests(),
-    }),
-  );
+  console.log(JSON.stringify({ packages: selections, ...selectedTests(selections) }));
 } else if (ciMode === '--ci') {
-  validateCi(declarations());
+  validateCi(ciPackages());
 } else {
   let testPackageCount = 0;
   for (const { directory, manifest: packageJson } of packages()) {

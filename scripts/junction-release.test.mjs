@@ -99,14 +99,33 @@ test('Junction recovery refuses missing artifacts and validates the replaced bin
   );
 });
 
-test('CI selects each native matrix only for its declared package', () => {
+test('CI routes native package and root changes to the declared workflows', () => {
   const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const result = spawnSync(process.execPath, ['scripts/test-packages.mjs', '--ci-filters'], {
-    cwd: new URL('..', import.meta.url),
-    encoding: 'utf8',
-  });
-  assert.equal(result.status, 0, result.stderr);
-  const filters = JSON.parse(result.stdout);
+  const run = (mode, env = {}) => {
+    const result = spawnSync(process.execPath, ['scripts/test-packages.mjs', mode], {
+      cwd: new URL('..', import.meta.url),
+      env: { ...process.env, ...env },
+      encoding: 'utf8',
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const filters = run('--ci-filters');
+  const jobsFor = (file) => {
+    const matches = Object.fromEntries(
+      Object.entries(filters).map(([key, [pattern]]) => [
+        key,
+        String(
+          key === 'root'
+            ? !path.matchesGlob(file, pattern.slice(1))
+            : path.matchesGlob(file, pattern),
+        ),
+      ]),
+    );
+    return run('--ci-plan', { TEST_PACKAGE_FILTERS: JSON.stringify(matches) }).jobs;
+  };
+  assert.deepEqual(jobsFor('pnpm-lock.yaml'), ['junction-native', 'remembrancer-native']);
+  assert.deepEqual(jobsFor('packages/pi-merge-ready/extensions/merge-ready/index.ts'), []);
   for (const [component, job, examples] of [
     [
       'pi-remembrancer',
@@ -129,36 +148,9 @@ test('CI selects each native matrix only for its declared package', () => {
       ],
     ],
   ]) {
-    const patterns = filters[job];
-    for (const [files, expected] of [
-      ...['package.json', 'scripts/build-native.mjs', ...examples].map((file) => [
-        [`packages/${component}/${file}`],
-        true,
-      ]),
-      ...[
-        'package.json',
-        'pnpm-lock.yaml',
-        'pnpm-workspace.yaml',
-        'tsconfig.base.json',
-        'README.md',
-        '.github/workflows/ci.yml',
-        '.github/workflows/junction-native.yml',
-        '.github/workflows/remembrancer-native.yml',
-        '.github/workflows/pr-title-check.yml',
-        'packages/pi-merge-ready/extensions/merge-ready/index.ts',
-        ...['pi-remembrancer', 'pi-cmux-junction']
-          .filter((other) => other !== component)
-          .map((other) => `packages/${other}/package.json`),
-      ].map((file) => [[file], false]),
-      [['packages/pi-merge-ready/extensions/merge-ready/index.ts', 'pnpm-lock.yaml'], false],
-    ]) {
-      assert.equal(
-        files.some((file) => patterns.some((pattern) => path.matchesGlob(file, pattern))),
-        expected,
-        `${job}: ${files.join(', ')}`,
-      );
+    for (const file of ['package.json', 'scripts/build-native.mjs', ...examples]) {
+      assert.deepEqual(jobsFor(`packages/${component}/${file}`), [job]);
     }
-    assert.deepEqual(patterns, [`packages/${component}/**`]);
     const invocation = workflow.match(new RegExp(`^  ${job}:\\n[\\s\\S]*?(?=^  [a-z-]+:)`, 'm'))[0];
     assert.ok(
       invocation.includes(
@@ -175,6 +167,8 @@ test('CI always passes dependency results to the package test gate', () => {
   const tests = workflow.match(/^ {2}package-tests:\n[\s\S]*/m)[0];
   assert.match(tests, /if: always\(\)/);
   assert.ok(tests.includes('TEST_PACKAGE_NEEDS: ${{ toJSON(needs) }}'));
+  assert.ok(tests.includes("if: needs.remembrancer-native.result == 'success'"));
+  assert.ok(tests.includes("REMEMBRANCER: ${{ needs.remembrancer-native.result == 'success' }}"));
   assert.match(tests, /run: node scripts\/test-packages\.mjs --ci/);
 });
 

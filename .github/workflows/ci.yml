@@ -20,19 +20,18 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      remembrancer: ${{ steps.paths.outputs.remembrancer-native }}
       test-plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22.19'
-      - name: Read package test jobs
+      - name: Read package test filters
         id: filters
         run: |
           filters=$(node scripts/test-packages.mjs --ci-filters)
           echo "filters=$filters" >> "$GITHUB_OUTPUT"
-      - name: Detect native package changes
+      - name: Detect package and root changes
         uses: dorny/paths-filter@v4
         id: paths
         with:
@@ -151,14 +150,14 @@ jobs:
         run: pnpm -r --filter './packages/*' --filter '!./packages/pi-cmux-junction' --filter '!./packages/pi-remembrancer' --if-present build
 
       - uses: actions/download-artifact@v4
-        if: needs.changes.outputs.remembrancer == 'true'
+        if: needs.remembrancer-native.result == 'success'
         with:
           name: remembrancer-ci
           path: packages/pi-remembrancer/native
 
       - name: Run package pack smokes
         env:
-          REMEMBRANCER: ${{ needs.changes.outputs.remembrancer }}
+          REMEMBRANCER: ${{ needs.remembrancer-native.result == 'success' }}
         run: |
           filters=(--filter '!./packages/pi-cmux-junction')
           if [[ "$REMEMBRANCER" != true ]]; then filters+=(--filter '!./packages/pi-remembrancer'); fi

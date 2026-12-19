@@ -76,8 +76,15 @@ process.exit(Number(process.env.STUB_STATUS ?? 0));
       throw error;
     }
   };
-  const plan = (filters = { 'future-tests': 'false', 'native-tests': 'true' }) => {
-    const result = run(['--ci-plan'], { TEST_PACKAGE_FILTERS: JSON.stringify(filters) });
+  const filters = () => {
+    const result = run(['--ci-filters']);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const plan = (files = ['packages/native/test.ts', 'packages/ordinary/test.ts']) => {
+    const result = run(['--ci-plan'], {
+      TEST_PACKAGE_FILTERS: JSON.stringify(filterResults(filters(), files)),
+    });
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
@@ -91,7 +98,22 @@ process.exit(Number(process.env.STUB_STATUS ?? 0));
   });
   const ci = (dependencies = needs()) =>
     run(['--ci'], { TEST_PACKAGE_NEEDS: JSON.stringify(dependencies) });
-  return { root, write, addPackage, env, run, calls, plan, needs, ci };
+  return { root, write, addPackage, env, run, calls, filters, plan, needs, ci };
+}
+
+function filterResults(filters, files) {
+  return Object.fromEntries(
+    Object.entries(filters).map(([key, [pattern]]) => [
+      key,
+      String(
+        files.some((file) =>
+          pattern.startsWith('!')
+            ? !path.matchesGlob(file, pattern.slice(1))
+            : path.matchesGlob(file, pattern),
+        ),
+      ),
+    ]),
+  );
 }
 
 function failsBeforeTests(f, result, expected) {
@@ -108,53 +130,64 @@ test('CI discovers ordinary test packages separately from declared jobs', (t) =>
   f.write('packages/looks-native/native/Cargo.toml', 'not routing metadata');
   f.write('packages/no-manifest/README.md', 'not a package');
   f.write('packages/not-a-directory', 'not a package');
-  const result = f.run(['--ci-filters']);
-  assert.equal(result.status, 0, result.stderr);
-  const filters = JSON.parse(result.stdout);
-  assert.deepEqual(filters, {
-    'future-tests': ['packages/future/**', 'packages/shared/**'],
-    'native-tests': ['packages/native/**'],
+  assert.deepEqual(f.filters(), {
+    root: ['!packages/**'],
+    'package-future': ['packages/future/**'],
+    'package-looks-native': ['packages/looks-native/**'],
+    'package-native': ['packages/native/**'],
+    'package-ordinary': ['packages/ordinary/**'],
+    'package-shared': ['packages/shared/**'],
   });
-  for (const [job, patterns] of Object.entries(filters)) {
-    const directory = job === 'native-tests' ? 'native' : 'future';
-    for (const file of [
-      'package.json',
-      'scripts/build-native.mjs',
-      'native/src/main.rs',
-      '__tests__/test.ts',
-    ]) {
-      assert.ok(
-        patterns.some((pattern) => path.matchesGlob(`packages/${directory}/${file}`, pattern)),
-      );
-    }
-    for (const file of [
-      'package.json',
-      'pnpm-lock.yaml',
-      '.github/workflows/ci.yml',
-      'packages/ordinary/test.ts',
-    ]) {
-      assert.ok(!patterns.some((pattern) => path.matchesGlob(file, pattern)));
-    }
-  }
-  assert.deepEqual(f.plan(), {
+  assert.deepEqual(f.plan(['packages/native/native/src/main.rs', 'packages/shared/README.md']), {
     packages: [
       { directory: 'future', testJob: 'future-tests', changed: false },
+      { directory: 'looks-native', testJob: 'ordinary-package-tests', changed: false },
       { directory: 'native', testJob: 'native-tests', changed: true },
-      { directory: 'shared', testJob: 'future-tests', changed: false },
+      { directory: 'ordinary', testJob: 'ordinary-package-tests', changed: false },
+      { directory: 'shared', testJob: 'future-tests', changed: true },
     ],
-    jobs: ['native-tests'],
-    ordinaryTests: ['looks-native', 'ordinary'],
+    jobs: ['native-tests', 'future-tests'],
+    ordinaryTests: [],
   });
-  f.addPackage('another', {});
-  assert.deepEqual(f.plan().ordinaryTests, ['another', 'looks-native', 'ordinary']);
+  assert.deepEqual(f.plan(['pnpm-lock.yaml']).jobs, ['future-tests', 'native-tests']);
   assert.deepEqual(f.calls(), []);
 });
+
+for (const [files, ordinaryTests, jobs] of [
+  [['packages/pi-troutline/server/board.mjs'], ['pi-troutline'], []],
+  [['packages/pi-merge-ready/README.md'], ['pi-merge-ready'], []],
+  [['packages/pi-proc/a.ts', 'packages/pi-troutline/b.ts'], ['pi-proc', 'pi-troutline'], []],
+  [['packages/native/native/src/main.rs'], [], ['native-tests']],
+  [['packages/no-tests/README.md'], [], []],
+  [[], [], []],
+  ...['pnpm-lock.yaml', '.github/workflows/ci.yml', 'scripts/test-packages.mjs'].map((file) => [
+    [file],
+    ['pi-merge-ready', 'pi-proc', 'pi-troutline'],
+    ['native-tests'],
+  ]),
+]) {
+  test(`CI selects only affected suites for ${files.join(', ') || 'no changed paths'}`, (t) => {
+    const f = fixture(t, {
+      'pi-proc': {},
+      'pi-troutline': {},
+      'pi-merge-ready': {},
+      native: { ci: { testJob: 'native-tests' } },
+      'no-tests': { scripts: {} },
+    });
+    const plan = f.plan(files);
+    assert.deepEqual(plan.ordinaryTests, ordinaryTests);
+    assert.deepEqual(plan.jobs, jobs);
+    const result = f.ci(f.needs(plan, { 'native-tests': jobs.length ? 'success' : 'skipped' }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(f.calls(), []);
+  });
+}
 
 for (const hasOrdinary of [false, true]) {
   for (const result of ['success', 'skipped', 'failure', 'cancelled', 'unknown', undefined]) {
     test(`CI with ${hasOrdinary ? 'a nonempty' : 'an empty'} matrix reports ${result}`, (t) => {
-      const f = fixture(t, hasOrdinary ? { ordinary: {} } : {});
-      const needs = f.needs(f.plan({}), {});
+      const f = fixture(t, { ordinary: {} });
+      const needs = f.needs(f.plan(hasOrdinary ? ['packages/ordinary/test.ts'] : []), {});
       if (result === undefined) delete needs['ordinary-package-tests'];
       else needs['ordinary-package-tests'].result = result;
       const run = f.ci(needs);
@@ -175,7 +208,7 @@ test('CI permits intentionally unchanged skipped jobs and an empty generic selec
     [false, 'success'],
     [true, 'success'],
   ]) {
-    const selection = f.plan({ 'native-tests': String(changed) });
+    const selection = f.plan(changed ? ['packages/native/test.ts'] : []);
     const run = f.ci(f.needs(selection, { 'native-tests': result }));
     assert.equal(run.status, 0, run.stderr);
     assert.deepEqual(f.calls(), []);
@@ -184,8 +217,12 @@ test('CI permits intentionally unchanged skipped jobs and an empty generic selec
 
 test('CI with no declared jobs still requires a complete, successful changes plan', (t) => {
   const f = fixture(t, { ordinary: {} });
-  const selection = f.plan({});
-  assert.deepEqual(selection, { packages: [], jobs: [], ordinaryTests: ['ordinary'] });
+  const selection = f.plan();
+  assert.deepEqual(selection, {
+    packages: [{ directory: 'ordinary', testJob: 'ordinary-package-tests', changed: true }],
+    jobs: [],
+    ordinaryTests: ['ordinary'],
+  });
   const run = f.ci(f.needs(selection, {}));
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(f.calls(), []);
@@ -195,7 +232,7 @@ for (const changed of [false, true]) {
   for (const result of ['success', 'skipped', 'failure', 'cancelled', 'unknown', undefined]) {
     test(`CI ${changed ? 'changed' : 'unchanged'} job result ${result}`, (t) => {
       const f = fixture(t);
-      const selection = f.plan({ 'future-tests': 'false', 'native-tests': String(changed) });
+      const selection = f.plan(changed ? ['packages/native/test.ts'] : []);
       const dependencies = f.needs(selection, {
         'future-tests': 'skipped',
         'native-tests': result,
@@ -215,11 +252,7 @@ for (const changed of [false, true]) {
 test('a newly declared but unwired job fails even if unchanged', (t) => {
   const f = fixture(t);
   f.addPackage('new-package', { ci: { testJob: 'not-in-needs' } });
-  const selection = f.plan({
-    'future-tests': 'false',
-    'native-tests': 'true',
-    'not-in-needs': 'false',
-  });
+  const selection = f.plan();
   failsBeforeTests(f, f.ci(f.needs(selection)), /not-in-needs.*missing dependency/);
 });
 
@@ -246,7 +279,7 @@ for (const value of [
 
 test('an empty ci object leaves a package on the generic path', (t) => {
   const f = fixture(t, { ordinary: { ci: {} } });
-  assert.deepEqual(f.plan({}).ordinaryTests, ['ordinary']);
+  assert.deepEqual(f.plan().ordinaryTests, ['ordinary']);
 });
 
 test('CI declarations require the supported full package test script', (t) => {
@@ -269,16 +302,16 @@ for (const value of [
   '[]',
   '{',
   '{}',
-  '{"native-tests":true}',
-  '{"native-tests":"false"}',
-  '{"native-tests":"true","future-tests":""}',
+  '{"root":true}',
+  '{"root":"false","package-future":"false","package-native":"true","package-ordinary":true}',
+  '{"root":"true","package-future":"false","package-native":"true"}',
 ]) {
   test(`plan rejects incomplete or malformed filter evidence ${value}`, (t) => {
     const f = fixture(t);
     failsBeforeTests(
       f,
       f.run(['--ci-plan'], { TEST_PACKAGE_FILTERS: value }),
-      /JSON|filters must be an object|missing or invalid change result/,
+      /JSON|filters must be an object|Missing or invalid change result/,
     );
   });
 }
@@ -382,7 +415,7 @@ for (const value of ['null', '[]', 'true', '"plan"']) {
 
 test('an empty generic selection cannot hide a required dedicated job failure', (t) => {
   const f = fixture(t, { native: { ci: { testJob: 'native-tests' } } });
-  const selection = f.plan({ 'native-tests': 'true' });
+  const selection = f.plan();
   failsBeforeTests(
     f,
     f.ci(f.needs(selection, { 'native-tests': 'skipped' })),
@@ -443,7 +476,7 @@ test('CI modes reject selectors rather than silently narrowing validation', (t) 
     failsBeforeTests(f, f.run([mode, 'ordinary']), /does not accept package selectors/);
 });
 
-test('workflow plans, runs and verifies an ordinary job per discovered package', (t) => {
+test('workflow plans, runs and verifies an ordinary job per changed test package', (t) => {
   const f = fixture(t);
   f.addPackage('added-without-ci-config', {});
   const changes = workflow.match(/^ {2}changes:\n[\s\S]*?(?=^ {2}junction-native:)/m)[0];
@@ -458,19 +491,27 @@ test('workflow plans, runs and verifies an ordinary job per discovered package',
       encoding: 'utf8',
     });
   };
-  let result = runStep('Read package test jobs');
+  let result = runStep('Read package test filters');
   assert.equal(result.status, 0, result.stderr);
   const filters = JSON.parse(readFileSync(output, 'utf8').trim().slice('filters='.length));
   assert.deepEqual(filters, {
-    'future-tests': ['packages/future/**'],
-    'native-tests': ['packages/native/**'],
+    root: ['!packages/**'],
+    'package-added-without-ci-config': ['packages/added-without-ci-config/**'],
+    'package-future': ['packages/future/**'],
+    'package-native': ['packages/native/**'],
+    'package-ordinary': ['packages/ordinary/**'],
   });
   result = runStep('Plan package tests', {
-    TEST_PACKAGE_FILTERS: JSON.stringify({ 'future-tests': 'false', 'native-tests': 'true' }),
+    TEST_PACKAGE_FILTERS: JSON.stringify(
+      filterResults(filters, [
+        'packages/added-without-ci-config/test.ts',
+        'packages/native/test.ts',
+      ]),
+    ),
   });
   assert.equal(result.status, 0, result.stderr);
   const plan = JSON.parse(readFileSync(output, 'utf8').trim().split('\n')[1].slice('plan='.length));
-  assert.deepEqual(plan.ordinaryTests, ['added-without-ci-config', 'ordinary']);
+  assert.deepEqual(plan.ordinaryTests, ['added-without-ci-config']);
   const matrix = workflow.match(
     /^ {2}ordinary-package-tests:\n[\s\S]*?(?=^ {2}package-tests:)/m,
   )[0];
