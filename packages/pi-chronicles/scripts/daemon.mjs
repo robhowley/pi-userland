@@ -17,15 +17,18 @@ try {
   // serves all clients, so this is normal, not an operational failure.
   if (error?.code === 'DAEMON_OWNER_BUSY') process.exit(0);
   const failure = `pi-chronicles writer daemon startup failed: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`;
-  try {
-    const { normalizeIndexDir } = await import('../dist/extensions/chronicles/daemon-client.js');
-    await writeFile(
-      join(normalizeIndexDir(indexDir), 'daemon-error.log'),
-      `${new Date().toISOString()} ${failure}\n`,
-      { mode: 0o600 },
-    );
-  } catch {
-    // The index path or the compiled service may be unavailable.
+  // Never write an error log into a directory the daemon refused to use.
+  if (error?.code !== 'DAEMON_INDEX_REFUSED') {
+    try {
+      const { normalizeIndexDir } = await import('../dist/extensions/chronicles/daemon-client.js');
+      await writeFile(
+        join(normalizeIndexDir(indexDir), 'daemon-error.log'),
+        `${new Date().toISOString()} ${failure}\n`,
+        { mode: 0o600 },
+      );
+    } catch {
+      // The index path or the compiled service may be unavailable.
+    }
   }
   console.error(failure);
   process.exitCode = 1;

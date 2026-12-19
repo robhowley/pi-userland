@@ -457,28 +457,40 @@ export default function chronicles(pi: ExtensionAPI): void {
     let settings: ReturnType<typeof loadOptions> | undefined;
     return () => (settings ??= readOptions(ctx));
   };
-  const options = runtimeOptions();
-  const runtime = new ChroniclesRuntime({
-    ...options,
-    onError: (error) => current?.ui.notify(`pi-chronicles: ${error}`, 'warning'),
-    historyPolicy: () => {
-      if (!current) throw new Error('No current Pi project for history capture.');
-      try {
-        const policy = historyPolicy(readOptions(current));
-        if (!policy) throw new Error('History indexing disabled.');
-        return policy;
-      } catch (error) {
-        warn(error, current);
-        throw error;
-      }
-    },
-  });
-  const memory = new RemoteMemorySearch(runtime);
+  // Pi reloads the extension instance. Keep archive selection fixed until then, but
+  // register the write guard and diagnostics even if there is no usable archive.
+  const archiveBinding = (() => {
+    try {
+      const runtime = new ChroniclesRuntime({
+        ...runtimeOptions(),
+        onError: (error) => current?.ui.notify(`pi-chronicles: ${error}`, 'warning'),
+        historyPolicy: () => {
+          if (!current) throw new Error('No current Pi project for history capture.');
+          try {
+            const policy = historyPolicy(readOptions(current));
+            if (!policy) throw new Error('History indexing disabled.');
+            return policy;
+          } catch (error) {
+            warn(error, current);
+            throw error;
+          }
+        },
+      });
+      return { runtime, memory: new RemoteMemorySearch(runtime) };
+    } catch (error) {
+      return { error };
+    }
+  })();
+  const requireArchive = () => {
+    if ('error' in archiveBinding) throw archiveBinding.error;
+    return archiveBinding;
+  };
   const continuations = new Continuations();
   let lastNotice = '';
   const configFor = (ctx: ExtensionContext) => loadMemoryConfig(ctx.cwd, ctx.isProjectTrusted());
   const hasHistory = (ctx: ExtensionContext, optionsFor = readOptions) => {
     current = ctx;
+    const { runtime } = requireArchive();
     try {
       if (historyPolicy(optionsFor(ctx))) return true;
     } catch (error) {
@@ -494,9 +506,10 @@ export default function chronicles(pi: ExtensionAPI): void {
     lastNotice = text;
   };
   const track = (ctx: ExtensionContext, optionsFor = readOptions) => {
-    const enabled = hasHistory(ctx, optionsFor);
-    if (enabled) runtime.start(ctx.sessionManager.getSessionFile());
-    return enabled;
+    const history = hasHistory(ctx, optionsFor);
+    const binding = requireArchive();
+    if (history) binding.runtime.start(ctx.sessionManager.getSessionFile());
+    return { ...binding, history };
   };
   pi.on('session_start', async (_event, ctx) => {
     try {
@@ -511,7 +524,8 @@ export default function chronicles(pi: ExtensionAPI): void {
   });
   const hint = (_event: unknown, ctx: ExtensionContext) => {
     try {
-      if (track(ctx)) runtime.schedule();
+      const { history, runtime } = track(ctx);
+      if (history) runtime.schedule();
     } catch (error) {
       warn(error, ctx);
     }
@@ -527,7 +541,7 @@ export default function chronicles(pi: ExtensionAPI): void {
   pi.on('thinking_level_select', hint);
   pi.on('user_bash', hint);
   pi.on('session_shutdown', async () => {
-    await runtime.stop();
+    await archiveBinding.runtime?.stop();
   });
   pi.on('before_agent_start', async (event, ctx) => {
     try {
@@ -617,6 +631,7 @@ export default function chronicles(pi: ExtensionAPI): void {
         knowledge: currentConfig && (await bundleScope(currentConfig)),
       });
     const binding = await scope(settings, config);
+    const { runtime } = requireArchive();
     const generation = () => archiveGeneration(() => runtime.request('status', {}, signal));
     const archive = page.mode === 'knowledge' ? undefined : await generation();
     return continuations.open(page.mode, cursor, digest([binding, archive]), async () => {
@@ -643,7 +658,7 @@ export default function chronicles(pi: ExtensionAPI): void {
     renderResult: renderSearchResult,
     async execute(_id, args: SearchInput, signal, _update, ctx) {
       const optionsFor = actionOptions(ctx);
-      const history = track(ctx, optionsFor);
+      const { history, runtime, memory } = track(ctx, optionsFor);
       if (args.page !== undefined) {
         signal?.throwIfAborted();
         if (!Value.Check(SearchParameters, args) || args.historyOffset !== undefined)
@@ -699,7 +714,8 @@ export default function chronicles(pi: ExtensionAPI): void {
             'Structured pages accept only the exact source locator, not context or text offsets.',
           );
         const optionsFor = actionOptions(ctx);
-        if (!track(ctx, optionsFor)) throw new Error('Historical indexing is disabled.');
+        const { history, runtime } = track(ctx, optionsFor);
+        if (!history) throw new Error('Historical indexing is disabled.');
         if (args.page.mode === 'links') {
           if (args.source !== 'knowledge' || !args.bundle || !args.path)
             throw new Error('Links require a knowledge bundle and path.');
@@ -724,7 +740,7 @@ export default function chronicles(pi: ExtensionAPI): void {
         if (!hasHistory(ctx)) throw new Error('Historical indexing is disabled.');
         if (!args.sourceId || !args.entryId)
           throw new Error('History read requires sourceId and entryId from a search hit.');
-        track(ctx);
+        const { runtime } = track(ctx);
         const result = await readHistoricalContext(
           (op, params, sig) => runtime.request(op, params, sig),
           {
@@ -781,6 +797,8 @@ export default function chronicles(pi: ExtensionAPI): void {
     parameters: writeParameters,
     async execute(_id, args, signal, _update, ctx) {
       if (!pi.getActiveTools().includes('memory_write')) throw new Error('memory_write disabled.');
+      signal?.throwIfAborted();
+      const { memory } = requireArchive();
       const result = await writeMemory(configFor(ctx), args, signal);
       // Publish through the single shared daemon, never open a writer in Pi. A durable file write has already
       // succeeded, so report index failures separately without claiming rollback.
@@ -826,7 +844,7 @@ export default function chronicles(pi: ExtensionAPI): void {
           );
           return;
         }
-        const history = track(ctx);
+        const { history, runtime, memory } = track(ctx);
         if (action === 'sync') {
           if (!history) throw new Error('History indexing disabled.');
           const { scanned, added, excluded, issues, warnings } = await runtime.syncHistory();

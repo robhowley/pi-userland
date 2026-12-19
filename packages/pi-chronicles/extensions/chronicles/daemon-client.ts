@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
@@ -64,6 +64,13 @@ export function daemonSocket(indexDir: string): string {
   return join('/tmp', `pi-chronicles-${userKey}`, `${indexKey}.sock`);
 }
 
+export function requireDirectoryOwnerAccess(path: string, mode: number): void {
+  if ((mode & 0o700) !== 0o700)
+    throw new Error(
+      `Chronicles directory ${path} must grant its owner read, write, and execute permissions.`,
+    );
+}
+
 export interface DaemonClientOptions {
   indexDir: string;
   binary?: string;
@@ -89,6 +96,9 @@ export class DaemonClient implements RpcClient {
     // still arbitrates launches across processes.
     const indexDir = this.indexDir;
     if (recentlySpawned.has(indexDir)) return;
+    // Report this refusal to Pi without relying on an error log in a read-only archive.
+    const info = lstatSync(indexDir, { throwIfNoEntry: false });
+    if (info?.isDirectory()) requireDirectoryOwnerAccess(indexDir, info.mode);
     recentlySpawned.add(indexDir);
     setTimeout(() => recentlySpawned.delete(indexDir), SPAWN_THROTTLE_MS).unref();
     const entry =
