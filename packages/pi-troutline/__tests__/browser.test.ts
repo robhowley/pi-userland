@@ -1678,6 +1678,43 @@ test('two shared drafts in flight keep their own recipients and reconcile in rec
   }
 });
 
+test('shared /new starts a fresh conversation for the default member without browser confirmation', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  const room = await enroll(worker, 'work', 'work');
+  const primary = room.members.find((m) => m.id === room.defaultMemberId)!;
+  const posts: Record<string, unknown>[] = [];
+  const browser = await loadBrowser((route, init) => {
+    if (route === '/api/send') posts.push(JSON.parse(String(init?.body)));
+    return harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+  }, room.name);
+  browser.event('channels', await harness.request('/api/channels'));
+  await waitFor(() => browser.run('controlsConnected && !loadingHistory'), 'room loaded');
+  const confirm = vi.fn(() => false);
+  browser.run('void 0', { confirm });
+
+  await submitBrowserCommand(browser, '/new');
+
+  expect(confirm).not.toHaveBeenCalled();
+  expect(posts).toEqual([
+    expect.objectContaining({
+      channel: room.name,
+      text: '/new',
+      roomId: room.roomId,
+      memberId: primary.id,
+      targetToken: primary.targetToken,
+      generation: primary.generation,
+      view: primary.controlView,
+    }),
+  ]);
+  const fresh = (await sharedRoom(room.name)).members.find((m) => m.id === primary.id)!;
+  expect(fresh.generation).toEqual(expect.any(String));
+  expect(fresh.generation).not.toBe(primary.generation);
+});
+
 test('editing a held solo draft after enrollment and /new still needs confirmation', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');

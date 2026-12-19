@@ -7314,7 +7314,6 @@ function renderHtml() {
     if (picker && (!controlsConnected || !target.controlView)) return {ok:false,error:'offline'};
     if ((scopedSessionCommand || picker || (shared && workerSession)) && (draft?.view !== target.controlView || draft?.generation !== target.generation || (picker && draft?.name !== target.name))) return {ok:false,error:'stale'};
     const roomClose=shared && cmd==='/kill' && text.trim().split(/\\s+/)[1]!=='--nick';
-    if (shared && cmd==='/new' && !confirm('Start a fresh conversation for '+target.nick+' in #'+target.name+'?')) return;
     if (roomClose && !confirm('Close #'+target.name+'? Its offline roster and history will be kept.')) return;
     if (privateSession && target.type === 'rpc' && (!controlsConnected || !target.controlView || draft?.view !== target.controlView || draft?.name !== target.name)) {
       return {ok:false,error:target.controlView ? 'The worker changed. Check the recipient and edit the command.' : 'Open the worker and wait for it to be ready.'};

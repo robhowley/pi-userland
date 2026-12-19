@@ -1571,15 +1571,8 @@ test.each([
   let pending: Promise<void> | undefined;
   try {
     await waitFor(() => browser.run('controlsConnected && !loadingHistory'), 'room loaded');
-    if (text === '/new review') {
-      const decline = vi.fn(() => false);
-      browser.run('void 0', { confirm: decline });
-      await submitBrowserCommand(browser, text);
-      expect(decline).toHaveBeenCalledOnce();
-      expect(browser.node('input').value).toBe(text);
-      expect(posts).toEqual([]);
-    }
-    browser.run('void 0', { confirm: () => true });
+    const confirm = vi.fn(() => true);
+    browser.run('void 0', { confirm });
     const history = (await messages('work')) as { kind: string }[];
     pending = submitBrowserCommand(browser, text);
     const input = browser.node('input');
@@ -1610,6 +1603,7 @@ test.each([
     browser.run('updateDraft()');
     hold.resolve();
     await pending;
+    expect(confirm).not.toHaveBeenCalled();
     expect(input.value).toBe(text);
     expect(posts).toHaveLength(1);
     const after = (await messages('work')) as typeof history;
