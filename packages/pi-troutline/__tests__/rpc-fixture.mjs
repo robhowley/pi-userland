@@ -262,10 +262,24 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       });
     }
   } else if (request.type === 'get_entries') {
-    reply({
-      entries: request.since ? [] : (commandConfig.entries ?? []),
-      leafId: commandConfig.leaf ?? null,
-    });
+    if (commandConfig.afterEntriesState) nextState = commandConfig.afterEntriesState;
+    const entries = request.since ? [] : (commandConfig.entries ?? []);
+    if (!request.since && commandConfig.toolOutputChars) {
+      entries.push({
+        type: 'message',
+        id: 'tool',
+        parentId: 'root',
+        message: {
+          role: 'toolResult',
+          content: [{ type: 'text', text: 'é'.repeat(commandConfig.toolOutputChars) }],
+        },
+      });
+    }
+    const data = { entries, leafId: commandConfig.leaf ?? null };
+    if (commandConfig.nativeEntriesOrder) {
+      const { id, type, command, success } = response;
+      send({ id, type, command, success, data });
+    } else reply(data);
   } else if (request.type === 'get_last_assistant_text') {
     if (commandConfig.copyFailure) send({ ...response, success: false, error: 'private error' });
     else reply({ text: commandConfig.copyText ?? null });

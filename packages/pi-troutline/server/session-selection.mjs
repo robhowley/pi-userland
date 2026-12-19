@@ -117,6 +117,7 @@ export function checkSessionHeader(file, cwd, sessionId) {
       throw new Error('Session header does not match the worker');
     return {
       sessionId: header.id,
+      cwd: path.resolve(header.cwd),
       updated: Number(stat.mtimeMs),
       identity: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`,
     };
