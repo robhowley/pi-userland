@@ -828,7 +828,7 @@ function clearStartupTimers(worker) {
   clearTimeout(worker.startupDeadline);
 }
 
-function releaseWorker(ch, worker, { queueNotice = deferredNotice } = {}) {
+function releaseWorker(ch, worker) {
   if (rpcWorkers.get(ch) !== worker) return false;
   // Save observed output before removing this worker's transcript ownership.
   flushQuoteOutput(ch, worker);
@@ -840,8 +840,8 @@ function releaseWorker(ch, worker, { queueNotice = deferredNotice } = {}) {
   const receipts = worker.startupReceipts.size;
   for (const id of worker.startupReceipts.keys()) clearStartupReceipt(worker, id);
   if (receipts)
-    queueNotice(ch, 'Queued prompt delivery unknown. Check this Pi session before resending.');
-  discardDeferredPrompts(ch, worker, { targetLost: true, notice: queueNotice });
+    deferredNotice(ch, 'Queued prompt delivery unknown. Check this Pi session before resending.');
+  discardDeferredPrompts(ch, worker, { targetLost: true });
   if (listening && (receipts || worker.pending.some(({ startupSend }) => startupSend)))
     broadcast('channels', getChannelList());
   disconnectControls(worker);
@@ -1905,7 +1905,7 @@ function deferredNotice(ch, text) {
   }
 }
 
-function discardDeferredPrompts(ch, worker, { targetLost = false, notice = deferredNotice } = {}) {
+function discardDeferredPrompts(ch, worker, { targetLost = false } = {}) {
   const queue = worker.deferred;
   const unknown = targetLost && worker.deferredWait;
   if (!queue && !unknown) return;
@@ -1915,11 +1915,11 @@ function discardDeferredPrompts(ch, worker, { targetLost = false, notice = defer
   // Clear and abort discard held text, not the receipt for an already dispatched prompt.
   if (unknown) {
     worker.deferredWait = undefined;
-    notice(ch, 'Queued prompt delivery unknown. Check this Pi session before resending.');
+    deferredNotice(ch, 'Queued prompt delivery unknown. Check this Pi session before resending.');
   }
   if (count) {
     const prompts = count === 1 ? 'prompt was' : 'prompts were';
-    notice(ch, `${count} queued ${prompts} not sent. Nothing will be replayed.`);
+    deferredNotice(ch, `${count} queued ${prompts} not sent. Nothing will be replayed.`);
   }
   if (listening && (unknown || count || (slots.has(ch) && rpcWorkers.get(ch) === worker)))
     broadcast('channels', getChannelList());
@@ -2836,10 +2836,7 @@ function kickMember(current, body, author) {
   saveRoster(room, { members: shared.members.filter((m) => m.id !== id) });
   const worker = rpcWorkers.get(key);
   if (worker) {
-    releaseWorker(key, worker, {
-      queueNotice: (_, text) =>
-        broadcast('health-error', { channel: name, text: `@${nick}: ${text}` }),
-    });
+    releaseWorker(key, worker);
     terminateChild(worker.proc, worker.ready ? 'SIGTERM' : 'SIGKILL');
   }
   slots.delete(key);

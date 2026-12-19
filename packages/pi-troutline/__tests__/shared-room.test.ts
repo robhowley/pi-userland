@@ -333,11 +333,14 @@ test('/kick stops only the active guest, discards held work, and fences out a la
     ok: true,
     disposition: 'queued',
   });
-  const oldLog = (await messages('work')) as object[];
-  expect(await roomSend(room, '/kick review', 'review')).toEqual({ ok: true });
-  expect(await messages('work')).toEqual([
-    ...oldLog,
-    expect.objectContaining({ text: '[TL] review was kicked off [#work] by rob' }),
+  expect(await roomSend(room, '/kick #work review', 'review', { channel: 'lobby' })).toEqual({
+    ok: true,
+  });
+  const warning = '@review: 1 queued prompt was not sent. Nothing will be replayed.';
+  const history = (await messages('work')) as { text: string }[];
+  expect(history.filter(({ text }) => text === warning || text.startsWith('[TL] '))).toEqual([
+    expect.objectContaining({ kind: 'system', text: warning }),
+    expect.objectContaining({ kind: 'system', text: '[TL] review was kicked off [#work] by rob' }),
   ]);
   const removed = await sharedRoom('work');
   expect(removed).toMatchObject({
@@ -438,7 +441,7 @@ test.each(['state-reply', 'prompt'])('/kick fences a guest prompt held at %s', a
   ).toEqual(phase === 'state-reply' ? [] : ['in flight']);
 });
 
-test('/kick a starting guest never replays its held startup prompt', async () => {
+test.each(['held', 'dispatched'])('/kick never replays a %s startup prompt', async (phase) => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
   const room = await enroll(worker, 'work');
@@ -449,24 +452,39 @@ test('/kick a starting guest never replays its held startup prompt', async () =>
     const workers = await worker.workerStarts();
     return workers.length === 3 && workers;
   }, 'starting guest');
-  const starting = await sharedRoom('work');
-  expect(await roomSend(starting, 'sleepy: only while starting', 'sleepy')).toMatchObject({
+  let target = await sharedRoom('work');
+  const message = 'only while starting';
+  const prompts = async () =>
+    (await worker.commands()).filter((c) => c.type === 'prompt').map((c) => c.message);
+  expect(await roomSend(target, `sleepy: ${message}`, 'sleepy')).toMatchObject({
     ok: true,
     disposition: 'queued',
   });
-  expect(await roomSend(starting, '/kick sleepy', 'sleepy')).toEqual({ ok: true });
-  await fs.writeFile(gate, 'ready');
-  await waitFor(() => !alive(starts[2].pid), 'starting child terminated');
+  if (phase === 'dispatched') {
+    await worker.configureCommands({ holdPrompt: true });
+    await fs.writeFile(gate, 'ready');
+    await waitFor(async () => (await prompts()).includes(message), 'prompt sent without receipt');
+    target = await sharedRoom('work');
+  }
+  expect(await roomSend(target, '/kick sleepy', 'sleepy')).toEqual({ ok: true });
+  if (phase === 'held') await fs.writeFile(gate, 'ready');
+  await waitFor(() => !alive(starts[2].pid), 'kicked child terminated');
   expect(await roomSend(await sharedRoom('work'), '/open --nick sleepy', 'sleepy')).toMatchObject({
     ok: false,
   });
-  expect((await worker.commands()).filter((c) => c.type === 'prompt')).toEqual([]);
-  expect(await messages('work')).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ text: 'only while starting', presentation: 'board-held' }),
-      expect.objectContaining({ text: '[TL] sleepy was kicked off [#work] by rob' }),
-    ]),
+  expect(await prompts()).toEqual(phase === 'held' ? [] : [message]);
+  const warning =
+    phase === 'held'
+      ? '@sleepy: 1 queued prompt was not sent. Nothing will be replayed.'
+      : '@sleepy: Queued prompt delivery unknown. Check this Pi session before resending.';
+  const history = (await messages('work')) as { text: string }[];
+  expect(history).toContainEqual(
+    expect.objectContaining({ text: message, presentation: 'board-held' }),
   );
+  expect(history.filter(({ text }) => text === warning || text.startsWith('[TL] '))).toEqual([
+    expect.objectContaining({ kind: 'system', text: warning }),
+    expect.objectContaining({ kind: 'system', text: '[TL] sleepy was kicked off [#work] by rob' }),
+  ]);
 });
 
 test.each(['meta.json:before', 'meta.json:uncertain', 'kick:short-append'])(
