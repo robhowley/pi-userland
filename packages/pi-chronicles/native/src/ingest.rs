@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, hash_map::Entry},
+    collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fs::{File, Metadata},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -18,7 +18,7 @@ use tantivy::{
     merge_policy::{DefaultMergePolicy, MergePolicy, NoMergePolicy},
     schema::TantivyDocument,
 };
-use walkdir::WalkDir;
+use walkdir::{DirEntry, WalkDir};
 
 const SAMPLE_BYTES: u64 = 4096;
 const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
@@ -508,10 +508,18 @@ impl HistoryPolicy {
 }
 
 const SCAN_WINDOW_ATTEMPTS: usize = 4;
-const BACKFILL_TURN_VISITS: usize = 32;
+const BACKFILL_TURN_VISITS: usize = 128;
+const BACKFILL_WALK_STEPS: usize = 160;
 const BACKFILL_WRITER_BYTES: usize = 64_000_000;
+const BACKFILL_STAGING: Duration = Duration::from_millis(100);
+const BACKFILL_GROUP_BYTES: u64 = 6 * 1024 * 1024;
 pub(super) const SCAN_WINDOW_ELAPSED: Duration = Duration::from_millis(500);
 const GROUP_SOURCE_BYTES: u64 = 512 * 1024;
+
+enum GroupOutcome {
+    Report(Value),
+    Retry(PathBuf, Stamp),
+}
 
 struct PendingSource {
     path: PathBuf,
@@ -590,7 +598,11 @@ struct WriteWindow<'a> {
     scheduled_backfill: bool,
     can_group: bool,
     pending: Vec<PendingSource>,
+    pending_bytes: u64,
     ready: Vec<Value>,
+    retries: VecDeque<GroupOutcome>,
+    end_turn: bool,
+    park_source: bool,
 }
 
 impl WriteWindow<'_> {
@@ -719,42 +731,45 @@ impl WriteWindow<'_> {
         }
     }
 
+    fn retry_source(&mut self, engine: &mut Chronicles, path: &Path, stamp: &Stamp) -> Value {
+        source_result(
+            path,
+            engine
+                .sync_resolved(path, false, self.group_policy, true, self, Some(stamp))
+                .map(|report| report.expect("retries commit independently")),
+        )
+    }
+
     fn flush_group(&mut self, engine: &mut Chronicles) {
         let pending = std::mem::take(&mut self.pending);
         if pending.is_empty() {
             return;
         }
+        self.pending_bytes = 0;
+        self.end_turn = true;
         let outcomes = self.publish_group(engine, &pending);
         for (source, outcome) in pending.into_iter().zip(outcomes) {
-            let result = match outcome {
-                Some(report) => report,
+            match outcome {
+                Some(report) if self.retries.is_empty() => self.ready.push(report),
+                Some(report) => self.retries.push_back(GroupOutcome::Report(report)),
+                // Only re-stage when publication was never attempted. Scheduled
+                // scans give each unaffected source its own turn and final veto.
+                None if self.scheduled_backfill => self
+                    .retries
+                    .push_back(GroupOutcome::Retry(source.path, source.stamp)),
                 None => {
-                    // Only discard/re-stage when publication was never attempted.
-                    // Give each unaffected source its own final policy/identity check.
-                    let result = engine.sync_resolved(
-                        &source.path,
-                        false,
-                        self.group_policy,
-                        true,
-                        self,
-                        Some(&source.stamp),
-                    );
-                    match result {
-                        Ok(None) => {
-                            let single = std::mem::take(&mut self.pending);
-                            self.publish_group(engine, &single)
-                                .pop()
-                                .flatten()
-                                .expect("one staged source either publishes or has a final veto")
-                        }
-                        other => source_result(
-                            &source.path,
-                            other.map(|report| report.expect("unstaged")),
-                        ),
-                    }
+                    let report = self.retry_source(engine, &source.path, &source.stamp);
+                    self.ready.push(report);
                 }
-            };
-            self.ready.push(result);
+            }
+        }
+    }
+
+    fn record(&mut self, report: &mut ScanReport, result: Value) {
+        if self.retries.is_empty() {
+            report.record(result);
+        } else {
+            self.retries.push_back(GroupOutcome::Report(result));
         }
     }
 
@@ -814,6 +829,7 @@ struct RootWalk {
     root: PathBuf,
     resolved: Option<PathBuf>,
     entries: walkdir::IntoIter,
+    parked: Option<DirEntry>,
     dirs: Vec<PathBuf>,
     failed: bool,
 }
@@ -826,6 +842,7 @@ pub(crate) struct Scan {
     walked_dirs: HashSet<PathBuf>,
     // Lexical fallback keys still deduplicate, but only canonical visits admit sync.
     visits: HashMap<PathBuf, bool>,
+    retries: VecDeque<GroupOutcome>,
     policy: Option<HistoryPolicy>,
     force: bool,
     report: ScanReport,
@@ -883,6 +900,7 @@ impl Scan {
                 walk: None,
                 walked_dirs: HashSet::new(),
                 visits: HashMap::new(),
+                retries: VecDeque::new(),
                 policy,
                 force,
                 report: ScanReport::default(),
@@ -897,9 +915,25 @@ impl Scan {
         report
     }
 
-    // Only the walk and its scan lease survive a turn. A single source transaction
-    // and its merge wait are indivisible; neither bound is a wall-time guarantee.
+    // No writer or writer lease survives a turn. One source, prepare/commit and
+    // merge waits are indivisible; the staging budget is not a reply deadline.
     fn advance(&mut self, engine: &mut Chronicles, sliced: bool) -> bool {
+        if let Some(GroupOutcome::Retry(path, stamp)) = self.retries.pop_front() {
+            let mut writes = WriteWindow {
+                group_policy: self.policy.as_ref(),
+                scheduled_backfill: true,
+                ..WriteWindow::default()
+            };
+            self.report
+                .record(writes.retry_source(engine, &path, &stamp));
+            writes.close(engine, &mut self.report);
+            while matches!(self.retries.front(), Some(GroupOutcome::Report(_))) {
+                if let Some(GroupOutcome::Report(result)) = self.retries.pop_front() {
+                    self.report.record(result);
+                }
+            }
+            return false;
+        }
         let scheduled_backfill = sliced && self.policy.is_some() && !self.force;
         let visit_limit = if scheduled_backfill {
             BACKFILL_TURN_VISITS
@@ -916,19 +950,27 @@ impl Scan {
         let max_elapsed = SCAN_WINDOW_ELAPSED;
         #[cfg(test)]
         let max_elapsed = engine.scan_window_elapsed;
+        let staging = if cfg!(test) {
+            max_elapsed
+        } else {
+            BACKFILL_STAGING
+        };
         let turn_start = scheduled_backfill.then(Instant::now);
         let report = &mut self.report;
-        let first_publication = report.added == 0;
         let start = report.scanned;
         let mut done = false;
-        for _ in 0..32 {
+        for _ in 0..if scheduled_backfill {
+            BACKFILL_WALK_STEPS
+        } else {
+            32
+        } {
             let visited = report.scanned - start;
-            // Let queued writes see the first commit, then check time only between
-            // sources, including any publication or merge work they triggered.
             if visited >= visit_limit as u64
-                || (scheduled_backfill && first_publication && report.added > 0)
+                || (scheduled_backfill && writes.end_turn)
+                // Leave room for one whole source before walking further.
+                || (scheduled_backfill && writes.pending_bytes > BACKFILL_GROUP_BYTES - GROUP_SOURCE_BYTES)
                 || (visited > 0
-                    && turn_start.is_some_and(|started| started.elapsed() >= max_elapsed))
+                    && turn_start.is_some_and(|started| started.elapsed() >= staging))
             {
                 break;
             }
@@ -952,13 +994,14 @@ impl Scan {
                         None
                     },
                     entries: WalkDir::new(path).follow_links(false).into_iter(),
+                    parked: None,
                     root: root.into(),
                     dirs: Vec::new(),
                     failed: false,
                 });
                 continue;
             };
-            let Some(item) = walk.entries.next() else {
+            let Some(item) = walk.parked.take().map(Ok).or_else(|| walk.entries.next()) else {
                 // Retry an explicitly named child if its parent walk failed.
                 if !walk.failed {
                     self.walked_dirs.extend(walk.dirs.drain(..));
@@ -972,12 +1015,7 @@ impl Scan {
                     walk.failed = true;
                     writes.flush_group(engine);
                     writes.record_ready(report);
-                    report.errors += 1;
-                    if report.sources.len() < 100 {
-                        report
-                            .sources
-                            .push(json!({"status":"error","error":error.to_string()}));
-                    }
+                    writes.record(report, json!({"status":"error","error":error.to_string()}));
                     continue;
                 }
             };
@@ -1006,12 +1044,10 @@ impl Scan {
             let Entry::Vacant(visit) = self.visits.entry(key.to_owned()) else {
                 continue;
             };
-            visit.insert(resolution.is_ok());
             if !scheduled_backfill && writes.expired(max_elapsed) {
                 writes.close(engine, report);
             }
             writes.attempts += 1;
-            report.scanned += 1;
             let result = match &resolution {
                 Ok(canonical) => engine.sync_resolved(
                     canonical,
@@ -1026,13 +1062,22 @@ impl Scan {
                 )),
                 Err(e) => Err(anyhow::anyhow!("cannot resolve session path: {e}")),
             };
+            if writes.park_source {
+                // Recheck this path on the next turn; the lookahead was not a visit.
+                walk.parked = Some(item);
+                break;
+            }
+            visit.insert(resolution.is_ok());
+            report.scanned += 1;
             if !matches!(result, Ok(None)) {
-                writes.flush_group(engine);
-                writes.record_ready(report);
                 let result = source_result(key, result.map(|result| result.expect("unstaged")));
+                if !scheduled_backfill || result["status"] != "unchanged" {
+                    writes.flush_group(engine);
+                    writes.record_ready(report);
+                }
                 let close_window = writes.writer.is_none()
                     || matches!(result["status"].as_str(), Some("error" | "excluded"));
-                report.record(result);
+                writes.record(report, result);
                 if close_window {
                     writes.close(engine, report);
                 }
@@ -1042,7 +1087,8 @@ impl Scan {
             }
         }
         writes.close(engine, report);
-        done
+        self.retries = writes.retries;
+        done && self.retries.is_empty()
     }
 }
 
@@ -1157,11 +1203,13 @@ impl Chronicles {
             .scan_cursor
             .as_ref()
             .context("CURSOR_LOST: no active scan")?;
-        let Some(canonical) = path
-            .canonicalize()
-            .ok()
-            .filter(|p| scan.visits.get(p) == Some(&true))
-        else {
+        let Some(canonical) = path.canonicalize().ok().filter(|p| {
+            scan.visits.get(p) == Some(&true)
+                && !scan
+                    .retries
+                    .iter()
+                    .any(|outcome| matches!(outcome, GroupOutcome::Retry(path, _) if path == p))
+        }) else {
             return Ok(json!({"ready":false}));
         };
         let result = source_result(
@@ -1245,6 +1293,16 @@ impl Chronicles {
                 json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed while opening","added":0}),
             ));
         }
+        if writes.scheduled_backfill
+            && !writes.pending.is_empty()
+            && match &old {
+                None => stamp.len > GROUP_SOURCE_BYTES,
+                Some(old) => old.needs_full_prefix() || stamp != old.stamp,
+            }
+        {
+            writes.park_source = true;
+            return Ok(None);
+        }
         // Inspect the header on the same file descriptor that supplies the snapshot,
         // before spooling any session content or mutating an existing checkpoint.
         let mut guarded_header = Vec::new();
@@ -1310,9 +1368,16 @@ impl Chronicles {
         let grouped = writes.can_group
             && writes.group_policy.is_some()
             && old.is_none()
+            && retry_stamp.is_none()
             && stamp.len <= GROUP_SOURCE_BYTES;
         if !grouped {
+            if writes.scheduled_backfill && !writes.pending.is_empty() {
+                writes.park_source = true;
+                return Ok(None);
+            }
             writes.flush_group(self);
+            // Return after the first publication or an existing/large transaction.
+            writes.end_turn = true;
         }
         if !stable(&source)? {
             return Ok(Some(changed_during_snapshot()));
@@ -1702,6 +1767,7 @@ impl Chronicles {
         if grouped {
             let (_, header) =
                 source_policy.expect("a grouped source must have passed the guarded header check");
+            writes.pending_bytes += stamp.len;
             writes.pending.push(PendingSource {
                 path: canonical.to_owned(),
                 file: source,
@@ -1719,7 +1785,9 @@ impl Chronicles {
                 writer,
                 report,
                 bulk,
-                policy.map(|_| || publication_veto(rewrite.then_some(&source))),
+                policy.map(|_| {
+                    || publication_veto((rewrite || retry_stamp.is_some()).then_some(&source))
+                }),
             )
             .map(Some)
     }
@@ -1779,7 +1847,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("sources");
         std::fs::create_dir(&root).unwrap();
-        for i in 0..40 {
+        let file_count = BACKFILL_TURN_VISITS + 12;
+        for i in 0..file_count {
             write_header(&root.join(format!("{i}.jsonl")), temp.path());
         }
         let policy = json!({"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true});
@@ -1787,7 +1856,7 @@ mod tests {
         for (op, force, expected) in [
             ("scan", false, 4),
             ("scan_history", true, 4),
-            ("scan_history", false, 32),
+            ("scan_history", false, BACKFILL_TURN_VISITS as u64),
         ] {
             let mut engine = Chronicles::open(temp.path().join(format!("{op}-{force}"))).unwrap();
             engine.scan_window_elapsed = Duration::MAX;
@@ -1800,7 +1869,14 @@ mod tests {
                 .unwrap();
             engine.handle(next.clone()).unwrap();
             let first = engine.scan_cursor.as_ref().unwrap().report.scanned;
-            assert_eq!(first, if expected == 32 { 1 } else { 4 });
+            assert_eq!(
+                first,
+                if expected == BACKFILL_TURN_VISITS as u64 {
+                    1
+                } else {
+                    4
+                }
+            );
             engine.handle(next.clone()).unwrap();
             let second = engine.scan_cursor.as_ref().unwrap().report.scanned;
             assert_eq!(second - first, expected);
@@ -1810,18 +1886,15 @@ mod tests {
                     break reply["result"].clone();
                 }
             };
-            assert_eq!(report["scanned"], 40);
-            assert_eq!(report["added"], 40);
+            assert_eq!(report["scanned"], file_count);
+            assert_eq!(report["added"], file_count);
         }
         let mut engine = Chronicles::open(temp.path().join("walk")).unwrap();
         let missing: Vec<_> = (0..40)
             .map(|i| temp.path().join(format!("missing-{i}")))
             .collect();
         engine
-            .handle(
-                json!({"op":"_scan_start","request":{"op":"scan_history","roots":missing,
-            "historyPolicy":policy}}),
-            )
+            .handle(json!({"op":"_scan_start","request":{"op":"scan","roots":missing}}))
             .unwrap();
         assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
         assert_eq!(
@@ -1841,6 +1914,66 @@ mod tests {
                 .len(),
             40
         );
+    }
+
+    #[test]
+    fn sliced_backfill_retries_vetoed_group_across_turns_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index");
+        let paths = ["first", "retry-a", "changed", "retry-b", "large"]
+            .map(|name| temp.path().join(format!("{name}.jsonl")));
+        for path in &paths {
+            write_header(path, temp.path());
+        }
+        writeln!(
+            File::options().append(true).open(&paths[4]).unwrap(),
+            "{}",
+            json!({"type":"custom","data":"x".repeat(GROUP_SOURCE_BYTES as usize)})
+        )
+        .unwrap();
+        let policy = json!({"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true});
+        let next = json!({"op":"_scan_next"});
+        let mut engine = Chronicles::open(&index).unwrap();
+        let mut observer = Chronicles::open(&index).unwrap();
+        engine.scan_window_elapsed = Duration::MAX;
+        let mut prepares = 0;
+        let changed = paths[2].clone();
+        engine.after_guarded_prepare = Some(Box::new(move || {
+            prepares += 1;
+            if prepares == 2 {
+                writeln!(File::options().append(true).open(&changed)?, "{{}}")?;
+            }
+            Ok(())
+        }));
+        engine
+            .handle(json!({"op":"_scan_start","request":{"op":"scan_history",
+            "roots":paths,"historyPolicy":policy}}))
+            .unwrap();
+        for (turn, count) in [1, 1, 2, 3, 4].into_iter().enumerate() {
+            assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+            assert_eq!(observer.status().unwrap()["sourceCount"], count);
+            if turn == 1 {
+                // The unpublished retry and parked large file are not live-ready.
+                for path in [&paths[1], &paths[4]] {
+                    let sync = json!({"op":"_scan_sync","paths":[path],"historyPolicy":policy});
+                    assert_eq!(engine.handle(sync).unwrap(), json!({"ready":false}));
+                }
+            }
+        }
+        let result = engine.handle(next).unwrap();
+        assert_eq!(result["done"], true);
+        let report = &result["result"];
+        assert_eq!(report["scanned"], 5);
+        assert_eq!(report["indexed"], 4);
+        assert_eq!(report["deferred"], 1);
+        let reports = report["sources"].as_array().unwrap();
+        assert_eq!(reports.len(), paths.len());
+        for (source, path) in reports.iter().zip(paths) {
+            assert_eq!(
+                source["sourcePath"],
+                path.canonicalize().unwrap().to_str().unwrap()
+            );
+        }
     }
 
     #[test]
