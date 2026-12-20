@@ -921,6 +921,7 @@ test.each([false, true])('reports a lost receipt without replay (timeout: %s)', 
   );
   await worker.start('work');
   const before = await state('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'model controls ready');
   await worker.configureCommands({
     holdControls: true,
     ...(timeout ? { holdStartedAck: 'possibly sent' } : { breakAfterDispatch: 'possibly sent' }),
