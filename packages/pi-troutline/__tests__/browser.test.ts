@@ -1715,6 +1715,201 @@ test('shared /new starts a fresh conversation for the default member without bro
   expect(fresh.generation).not.toBe(primary.generation);
 });
 
+test.each(['solo', 'shared'] as const)(
+  '%s switches render one saved BitchX row per commit',
+  async (mode) => {
+    await setupBoard();
+    const worker = await startControlWorker('1.9.0');
+    const config = {
+      freshHeader: {},
+      leaf: 'private-entry-id',
+      entries: [
+        {
+          id: 'private-entry-id',
+          parentId: null,
+          type: 'message',
+          message: { role: 'user', content: 'private fork choice' },
+        },
+      ],
+    };
+    const room = mode === 'shared' ? await enroll(worker, 'luke', 'luke') : undefined;
+    if (!room) {
+      await worker.start('luke');
+      await waitFor(
+        async () => (await state('luke'))?.sessionSettings,
+        'native switches available',
+      );
+    }
+    const [{ session }] = await worker.workerStarts();
+    await fs.writeFile(
+      path.join(path.dirname(session), 'luke.sessions', 'private-saved-path.jsonl'),
+      JSON.stringify({ type: 'session', id: 'private-session-id', cwd: harness.cwd }) + '\n',
+    );
+    const fetchBoard = (route: string, init?: RequestInit) =>
+      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]);
+    const browser = await loadBrowser(fetchBoard, 'luke');
+    const close = await connectBrowserFeed(browser);
+    const { node, run } = browser;
+    const markers = async () =>
+      ((await messages('luke')) as { id: string; text: string }[]).filter(({ text }) =>
+        /^luke (started a fresh|resumed a saved|forked the|cloned the)/.test(text),
+      );
+    const lines = (target: typeof browser, text: string) =>
+      target
+        .node('log')
+        .children.flatMap((child) => (child.tagName === 'details' ? child.children : [child]))
+        .filter((child) => child.innerHTML?.endsWith(text));
+    const actions = [
+      ['/new', 'Started a fresh conversation.'],
+      ['/resume', 'Resumed a saved conversation.'],
+      ['/fork', 'Forked the conversation.'],
+      ['/clone', 'Cloned the active branch.'],
+    ] as const;
+    const logText = (success: string) => 'luke ' + success.toLowerCase();
+    try {
+      await waitFor(() => run('controlsConnected && !loadingHistory'), 'channel loaded');
+      expect(browser.html).toContain('<span id="controlSuccess" role="status"></span>');
+      await worker.configureCommands({ newReply: { data: { cancelled: true } } });
+      await submitBrowserCommand(browser, '/new');
+      expect(node('controlResult').textContent).toContain('Pi declined the switch');
+      expect(node('controlSuccess').textContent).toBe('');
+      expect(await markers()).toEqual([]);
+      await worker.configureCommands(config);
+      const expected: Awaited<ReturnType<typeof markers>> = [];
+      const rendered: string[] = [];
+      for (const [cmd, success] of actions) {
+        const text = logText(success);
+        const pending = submitBrowserCommand(browser, cmd);
+        if (cmd === '/resume' || cmd === '/fork') {
+          const dialog = node('sessionDialog');
+          await waitFor(() => dialog.open, 'switch choices open');
+          expect(await markers()).toEqual(expected);
+          const select = dialog.children[1]!.children[0]!;
+          dialog.close(select.children[0]!.value);
+        }
+        await pending;
+        const row = (await markers()).at(-1)!;
+        const current = room ? (await sharedRoom('luke')).members[0] : await state('luke');
+        expect(current?.generation).toEqual(expect.any(String));
+        expect(row).toEqual({
+          id: expect.any(String),
+          ts: expect.any(String),
+          channel: 'luke',
+          generation: current?.generation,
+          kind: 'system',
+          author: 'system',
+          text,
+          ...(room && {
+            roomId: room.roomId,
+            targetMemberId: room.defaultMemberId,
+            nickAtWrite: 'luke',
+          }),
+        });
+        expected.push(row);
+        expect(await markers()).toEqual(expected);
+        await waitFor(() => lines(browser, text).length === 1, 'one switch row rendered');
+        const [line] = lines(browser, text);
+        expect(node('log').children).toContain(line); // A current event is a normal log row in both modes.
+        expect(line!.innerHTML).toMatch(
+          /^<span class="ts">\[\d{2}:\d{2}\]<\/span><span class="bitchx-system-marker">\*\*\*<\/span> luke /,
+        );
+        rendered.push(line!.innerHTML);
+        expect(node('controlNotice').hidden).toBe(true);
+        expect(node('controlSuccess').textContent).toBe(success);
+      }
+      const checkReload = async (grouped: boolean) => {
+        const reload = await loadBrowser(fetchBoard, 'luke');
+        await waitFor(
+          () => reload.run('logChannel === "luke" && !loadingHistory'),
+          'history reloaded',
+        );
+        expect(reload.node('controlSuccess').textContent).toBe('');
+        for (const [i, [, success]] of actions.entries()) {
+          const found = lines(reload, logText(success));
+          expect(found.map((line) => line.innerHTML)).toEqual([rendered[i]]);
+          expect(reload.node('log').children.includes(found[0]!)).toBe(
+            !grouped || i === actions.length - 1,
+          );
+        }
+        expect(await markers()).toEqual(expected);
+      };
+      await checkReload(!room);
+      if (!room) {
+        await submitBrowserCommand(browser, '/invite review');
+        expect((await sharedRoom('luke')).members.map(({ nick }) => nick)).toEqual([
+          'luke',
+          'review',
+        ]);
+        await checkReload(false);
+      }
+      await stopRoomMembers(await sharedRoom('luke'));
+    } finally {
+      await close();
+    }
+  },
+);
+
+test('a failed solo marker write leaves /new committed and surfaces a warning', async () => {
+  await setupBoard();
+  const worker = await startControlWorker('1.9.0');
+  await worker.start('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'native switches available');
+  await worker.configureCommands({ holdNew: true, freshHeader: {} });
+  let blocked = false;
+  let receipt: unknown;
+  const browser = await loadBrowser(async (route, init) => {
+    // The broken log also prevents history reads. Don't abort the test harness stream.
+    if (blocked && route === '/api/messages?channel=work')
+      return new Response(null, { status: 500 });
+    const response = await harness.fetchBoard(
+      harness.url + route,
+      init as Parameters<typeof harness.fetchBoard>[1],
+    );
+    if (route === '/api/send') receipt = await response.clone().json();
+    return response;
+  }, 'work');
+  const close = await connectBrowserFeed(browser, [
+    'channels',
+    'message',
+    'status',
+    'health-error',
+  ]);
+  const logFile = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.jsonl');
+  const before = await state('work');
+  let pending: Promise<void> | undefined;
+  try {
+    await waitFor(() => browser.run('controlsConnected && !loadingHistory'), 'channel loaded');
+    pending = submitBrowserCommand(browser, '/new');
+    await waitFor(
+      async () => (await worker.commands()).some(({ type }) => type === 'new_session'),
+      'switch dispatched',
+    );
+    await fs.rename(logFile, logFile + '.saved');
+    blocked = true;
+    await fs.mkdir(logFile);
+    await worker.releaseReply('new');
+    await pending;
+    await waitFor(
+      () => browser.node('controlResult').textContent.includes('could not save the marker'),
+      'marker warning',
+    );
+    expect(browser.node('controlResult').textContent).toContain('the switch is already committed');
+    expect(browser.node('controlSuccess').textContent).toBe('Started a fresh conversation.');
+    const after = await state('work');
+    expect(receipt).toEqual({ ok: true, generation: after?.generation });
+    expect(after?.generation).not.toBe(before?.generation);
+    expect(browser.node('input').value).toBe('');
+  } finally {
+    if (blocked) {
+      await fs.rm(logFile, { recursive: true, force: true });
+      await fs.rename(logFile + '.saved', logFile);
+    }
+    await worker.releaseReply('new');
+    await pending;
+    await close();
+  }
+});
+
 test('editing a held solo draft after enrollment and /new still needs confirmation', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
@@ -7000,7 +7195,7 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   type('a newer draft');
   reply(Response.json({ ok: true }));
   await deferred;
-  expect(notice.textContent).toBe('Compaction complete.');
+  expect(notice.textContent).toBe('');
   expect(input.value).toBe('a newer draft');
 
   type('/name Private terminal name');
@@ -7083,6 +7278,14 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   await replaced;
   expect(input.value).toBe('');
   expect(notice.textContent).toBe('');
+
+  roster = [{ ...work, type: 'attached', controlView: 'terminal-view' }];
+  event('channels', roster);
+  type('/compact');
+  const terminal = submit();
+  reply(Response.json({ ok: true }));
+  await terminal;
+  expect(notice.textContent).toBe('Compaction complete.');
 });
 
 test('browser completes slap without sending and keeps bare slap in the local transcript', async () => {

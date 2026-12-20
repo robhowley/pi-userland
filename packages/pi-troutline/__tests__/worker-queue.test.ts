@@ -1200,6 +1200,7 @@ test.each([false, true])('reports a lost receipt without replay (timeout: %s)', 
   );
   await worker.start('work');
   const before = await state('work');
+  await waitFor(async () => (await state('work'))?.sessionSettings, 'model controls ready');
   await worker.configureCommands({
     holdControls: true,
     ...(timeout ? { holdStartedAck: 'possibly sent' } : { breakAfterDispatch: 'possibly sent' }),
@@ -1423,6 +1424,54 @@ test.each([false, true])(
   },
 );
 
+async function compactRows() {
+  return ((await messages('work')) as { text: string }[]).filter(({ text }) =>
+    / (started|finished) compacting the conversation\.$/.test(text),
+  );
+}
+
+test('solo logs passive compaction starts and only successful finishes', async () => {
+  await setupBoard();
+  const worker = await startControlWorker(undefined, undefined, false, (options) =>
+    harness.startBoard({ ...options, TEST_RPC_UI: '1' }),
+  );
+  await worker.start('work');
+  const [{ pid }] = await worker.workerStarts();
+  const result = { summary: 'private compaction summary', tokensBefore: 123 };
+  const phases: string[] = [];
+  for (const { reason, end, finished } of [
+    { reason: 'threshold', end: { aborted: false, result }, finished: true },
+    { reason: 'overflow', end: { aborted: false, result, willRetry: true }, finished: true },
+    { reason: 'manual', end: { aborted: true, result } },
+    { reason: 'manual', end: { aborted: false, result, errorMessage: 'private compaction error' } },
+    { reason: 'manual', end: { aborted: false } },
+  ]) {
+    await emitMemberEvents(pid, { type: 'compaction_start', reason });
+    await waitFor(async () => (await state('work'))?.status === 'compacting', `${reason} started`);
+    phases.push('started');
+    expect(await compactRows()).toHaveLength(phases.length);
+    await emitMemberEvents(
+      pid,
+      { type: 'compaction_end', reason, ...end },
+      { type: 'agent_settled' },
+    );
+    await waitFor(async () => (await state('work'))?.status === 'idle', `${reason} ended`);
+    if (finished) phases.push('finished');
+    expect(await compactRows()).toEqual(
+      phases.map((phase) =>
+        expect.objectContaining({
+          channel: 'work',
+          kind: 'system',
+          author: 'system',
+          text: `work ${phase} compacting the conversation.`,
+        }),
+      ),
+    );
+  }
+  expect(await compactWire()).toEqual([]);
+  expect(JSON.stringify(await messages('work'))).not.toContain('private compaction');
+});
+
 test('browser acknowledges typed compact and rename through the RPC worker without losing a newer draft', async () => {
   await setupBoard();
   const worker = await startControlWorker();
@@ -1462,10 +1511,26 @@ test('browser acknowledges typed compact and rename through the RPC worker witho
       'Compaction failed or was declined. It can require more conversation history.',
     );
 
-    await worker.configureCommands({});
-    await submit();
+    const failedRows = await compactRows();
+    expect(failedRows.map(({ text }) => text)).toEqual([
+      'work started compacting the conversation.',
+    ]);
+    await worker.configureCommands({ omitCompactStart: true, holdCompactReceipt: true });
+    const endOnly = submit();
+    try {
+      await waitFor(async () => (await compactRows()).length === 3, 'native finish without start');
+      expect(node('controlSuccess').textContent).toBe('');
+    } finally {
+      await worker.releaseReply('compact-reply');
+      await endOnly;
+    }
     expect(input.value).toBe('');
-    expect(notice.textContent).toBe('Compaction complete.');
+    expect(notice.textContent).toBe('');
+    expect(node('controlSuccess').textContent).toBe('Compaction complete.');
+    expect((await compactRows()).slice(failedRows.length).map(({ text }) => text)).toEqual([
+      'work started compacting the conversation.',
+      'work finished compacting the conversation.',
+    ]);
     type(name);
     await submit();
     expect(input.value).toBe('');
@@ -1545,6 +1610,8 @@ test.each([false, true])(
     let competing: Promise<void> | undefined;
     try {
       await waitFor(() => run('controlsConnected && !loadingHistory'), 'worker loaded');
+      const log = node('log');
+      Object.assign(log, { scrollTop: 20, clientHeight: 60, scrollHeight: 400 });
       compact = submitBrowserCommand(browser, '/compact');
       await waitFor(
         () => node('bitchxState').textContent === '[State: compacting]',
@@ -1560,12 +1627,32 @@ test.each([false, true])(
       );
       expect(node('controlNotice').hidden).toBe(true);
       expect(posts).toEqual([{ ok: false, error: 'pending' }]);
+      const started = 'work started compacting the conversation.';
+      const finished = 'work finished compacting the conversation.';
+      const expected = rejectCompact ? [started] : [started, finished];
+      expect(await compactRows()).toMatchObject(expected.map((text) => ({ kind: 'system', text })));
+      expect(node('controlSuccess').textContent).toBe('');
+      const rendered = () =>
+        node('log').children.filter((n) => /compacting the conversation\./.test(n.innerHTML));
+      expect(rendered().map((n) => n.innerHTML)).toEqual(
+        expected.map((text) =>
+          expect.stringContaining(`<span class="bitchx-system-marker">***</span> ${text}`),
+        ),
+      );
       await worker.releaseReply('compact-reply');
       await compact;
       const outcome = rejectCompact
         ? 'Compaction failed or was declined. It can require more conversation history.'
-        : 'Compaction complete.';
+        : '';
       expect(notice.textContent).toBe(outcome);
+      expect(node('controlSuccess').textContent).toBe(rejectCompact ? '' : 'Compaction complete.');
+      await waitFor(() => rendered().length === expected.length, 'compaction log from feed');
+      const history = await compactRows();
+      expect(history.map(({ text }) => text)).toEqual(expected);
+      const live = rendered().map((n) => n.innerHTML);
+      await run("switchChannel('work', {refresh:true})");
+      expect(rendered().map((n) => n.innerHTML)).toEqual(live);
+      expect(log.scrollTop).toBe(20);
       release.resolve();
       await competing;
       expect(notice.textContent).toBe(outcome);
@@ -1664,9 +1751,10 @@ test('shared compact ingresses require the intended member and verify supplied s
       expect(await submission()).toEqual({ ok: false, error });
   }
   expect(await compactWire()).toEqual([]);
-  await worker.configureCommands({});
-  const history = await messages('work');
+  expect(await compactRows()).toEqual([]);
+  await worker.configureCommands({ omitCompactStart: true, omitCompactEnd: true });
   expect(await named()).toEqual({ ok: true });
+  await worker.configureCommands({});
   expect(await typed()).toEqual({ ok: true });
   expect(await typedRoomCompact(room)).toEqual({ ok: true });
   expect(await compactWire()).toEqual(
@@ -1675,7 +1763,21 @@ test('shared compact ingresses require the intended member and verify supplied s
       record: { type: 'compact', id: expect.stringMatching(/^troutline-control-/) },
     })),
   );
-  expect(await messages('work')).toEqual(history);
+  expect(await compactRows()).toEqual(
+    Array.from({ length: 3 }, () =>
+      ['started', 'finished'].map((phase) =>
+        expect.objectContaining({
+          channel: room.name,
+          roomId: room.roomId,
+          targetMemberId: guest.id,
+          nickAtWrite: 'review',
+          kind: 'system',
+          text: `review ${phase} compacting the conversation.`,
+        }),
+      ),
+    ).flat(),
+  );
+  expect((await sharedRoom('work')).members[1]?.generation).toBe(guest.generation);
 });
 
 test('shared compact writes before text queued behind its held preflight', async () => {
@@ -1698,6 +1800,7 @@ test('shared compact writes before text queued behind its held preflight', async
       disposition: 'queued',
     });
     expect(await compactWire()).toEqual([]);
+    expect(await compactRows()).toEqual([]);
   } finally {
     await worker.configureCommands({});
     await worker.releaseReply('state-reply');
@@ -1747,6 +1850,7 @@ test.each([
     await waitFor(async () => (await reads()) > before, 'compact preflight');
     expect(await typedRoomCompact(room)).toEqual({ ok: false, error: 'pending' });
     expect(await compactWire()).toEqual([]);
+    expect(await compactRows()).toEqual([]);
   }
   if (outcome === 'tool') {
     await emitMemberEvents(pid, {
@@ -1805,6 +1909,20 @@ test.each([
   });
   expect(await compactWire()).toEqual(
     preflight ? [] : [{ pid, record: { type: 'compact', id: expect.any(String) } }],
+  );
+  expect(await compactRows()).toMatchObject(
+    preflight
+      ? []
+      : [
+          {
+            targetMemberId: guest.id,
+            text: 'review started compacting the conversation.',
+          },
+          // A genuine finish still belongs in the log when the RPC reply is malformed.
+          ...(outcome === 'malformed'
+            ? [{ targetMemberId: guest.id, text: 'review finished compacting the conversation.' }]
+            : []),
+        ],
   );
 });
 
@@ -2027,12 +2145,13 @@ test('screenshot preparation preserves unsubmitted edits, but upload consumes th
 test('shared compact composer previews the recipient and keeps /session separate', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.2.0', undefined, false, (options) =>
-    harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
+    harness.startBoard({ ...options, TEST_SESSION_TRACE: '2', TEST_RPC_UI: '1' }),
   );
   const room = await enroll(worker, 'work');
   const [primary, guest] = room.members as [SharedMember, SharedMember];
   const [primaryStart, guestStart] = await worker.workerStarts();
   const receipt = submitGate();
+  let namedReplyReceived = false;
   const posts: Record<string, unknown>[] = [];
   const browser = await loadBrowser(async (route, init) => {
     const body = route === '/api/send' && JSON.parse(String(init?.body));
@@ -2041,7 +2160,10 @@ test('shared compact composer previews the recipient and keeps /session separate
       harness.url + route,
       init as Parameters<typeof harness.fetchBoard>[1],
     );
-    if (body && /ReViEw/.test(body.text)) await receipt.promise;
+    if (body && /ReViEw/.test(body.text)) {
+      namedReplyReceived = true;
+      await receipt.promise;
+    }
     return response;
   }, 'work');
   const close = await connectBrowserFeed(browser);
@@ -2057,18 +2179,49 @@ test('shared compact composer previews the recipient and keeps /session separate
   const key = (name: string, args = {}) =>
     run('composerKey(event)', { event: draftKey(name, args) });
   let pending: Promise<void> | undefined;
+  const guestStatus = () => run('currentRoom().members[1].status');
+  const guestRows = async () =>
+    (await compactRows()).map(({ text }) => text).filter((text) => text.startsWith('review '));
+  const pair = [
+    'review started compacting the conversation.',
+    'review finished compacting the conversation.',
+  ] as const;
+  async function unrelatedCompact(reason: string) {
+    await emitMemberEvents(guestStart.pid, { type: 'compaction_start', reason });
+    await waitFor(() => guestStatus() === 'compacting', 'unrelated compaction starts');
+    await emitMemberEvents(
+      guestStart.pid,
+      { type: 'compaction_end', reason, aborted: false, result: { summary: 'private' } },
+      { type: 'agent_settled' },
+    );
+    await waitFor(() => guestStatus() === 'idle', 'unrelated compaction ends');
+  }
   try {
     await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+    await unrelatedCompact('manual');
+    expect(await compactWire()).toEqual([]);
+    expect(await compactRows()).toEqual(
+      pair.map((text) =>
+        expect.objectContaining({
+          channel: 'work',
+          roomId: room.roomId,
+          targetMemberId: guest.id,
+          nickAtWrite: 'review',
+          kind: 'system',
+          text,
+        }),
+      ),
+    );
     await submitBrowserCommand(browser, '/session review');
     expect(notice.textContent).toMatch(/^review: Thinking:/);
     await submitBrowserCommand(browser, '/compact');
-    expect(notice.textContent).toBe('Compacted work in #work.');
+    expect(notice.textContent).toBe('');
     expect(node('bitchxState').textContent).toBe('[State: idle]');
 
     expect(await roomSend(room, '/kill --nick work', 'work')).toEqual({ ok: true });
     await waitFor(() => run("currentRoom().members[0].status === 'offline'"), 'primary offline');
     expect(node('bitchxState').textContent).toBe('[State: offline]');
-    const history = await messages('work');
+    const history = (await messages('work')) as object[];
     const before = await compactWire();
     type('/comp');
     expect(node('slashList').children[0]?.textContent).toContain('/compact [--nick <nick>]');
@@ -2094,6 +2247,11 @@ test('shared compact composer previews the recipient and keeps /session separate
     expect(await worker.workerStarts()).toEqual([primaryStart, guestStart]);
     expect(await messages('work')).toEqual(history);
 
+    await worker.configureCommands({
+      holdCompactStart: true,
+      holdControls: true,
+      holdCompactReceipt: true,
+    });
     type('/compact --nick ReViEw');
     expect(node('recipient').textContent).toBe('For review');
     expect(node('slashList').hidden).toBe(true);
@@ -2101,7 +2259,28 @@ test('shared compact composer previews the recipient and keeps /session separate
     key('Enter', { isComposing: true });
     expect(posts).toHaveLength(3);
     pending = key('Enter');
-    await waitFor(async () => (await compactWire()).length === 2, 'named compact dispatched once');
+    await waitFor(async () => (await compactWire()).length === 2, 'named compact dispatched');
+    expect(guestStatus()).toBe('idle');
+    expect(await guestRows()).toEqual(pair);
+    const added: string[] = [];
+    for (const reason of ['threshold', 'overflow']) {
+      await unrelatedCompact(reason);
+      added.push(...pair);
+      expect(await guestRows()).toEqual([...pair, ...added]);
+    }
+    await worker.releaseReply('compact-start');
+    await waitFor(() => guestStatus() === 'compacting', 'native manual progress');
+    added.push(pair[0]);
+    expect(await guestRows()).toEqual([...pair, ...added]);
+    await worker.releaseReply('compact');
+    await waitFor(() => guestStatus() === 'idle', 'native progress ends before reply');
+    added.push(pair[1]);
+    await unrelatedCompact('manual');
+    added.push(...pair);
+    expect(await guestRows()).toEqual([...pair, ...added]);
+    expect(namedReplyReceived).toBe(false);
+    expect(node('controlSuccess').textContent).toBe('Compacted work in #work.');
+    await worker.releaseReply('compact-reply');
     expect(posts.slice(3)).toEqual([
       {
         channel: 'work',
@@ -2116,7 +2295,8 @@ test('shared compact composer previews the recipient and keeps /session separate
     receipt.resolve();
     await pending;
     expect(input.value).toBe('');
-    expect(notice.textContent).toBe('Compacted review in #work.');
+    expect(notice.textContent).toBe('');
+    expect(node('controlSuccess').textContent).toBe('Compacted review in #work.');
     expect(node('bitchxState').textContent).toBe('[State: offline]');
     const writes = await compactWire();
     expect(writes).toEqual(
@@ -2125,7 +2305,24 @@ test('shared compact composer previews the recipient and keeps /session separate
         record: { type: 'compact', id: expect.any(String) },
       })),
     );
-    expect(await messages('work')).toEqual(history);
+    expect(await messages('work')).toEqual([
+      ...history,
+      ...added.map((text) => expect.objectContaining({ text, targetMemberId: guest.id })),
+    ]);
+    const expected = [...pair, ...added];
+    const rendered = () =>
+      node('log')
+        .children.map((n) => n.innerHTML)
+        .filter((html) => / review (started|finished) compacting/.test(html));
+    await waitFor(() => rendered().length === expected.length, 'guest rows on the live log');
+    const live = rendered();
+    expect(live).toEqual(
+      expected.map((text) =>
+        expect.stringContaining(`<span class="bitchx-system-marker">***</span> ${text}`),
+      ),
+    );
+    await run("switchChannel('work', {refresh:true})");
+    expect(rendered()).toEqual(live);
 
     expect(await roomSend(await sharedRoom('work'), '/kill --nick review', 'review')).toEqual({
       ok: true,
@@ -2138,6 +2335,9 @@ test('shared compact composer previews the recipient and keeps /session separate
     expect(await compactWire()).toEqual(writes);
   } finally {
     receipt.resolve();
+    await worker.releaseReply('compact-start');
+    await worker.releaseReply('compact');
+    await worker.releaseReply('compact-reply');
     await pending;
     await close();
   }
@@ -2258,7 +2458,10 @@ test.each(['new conversation', 'new draft', 'navigation'] as const)(
       }
       receipt.resolve();
       await pending;
-      expect(notice.textContent).toBe(change === 'new draft' ? 'Compacted review in #work.' : '');
+      expect(notice.textContent).toBe('');
+      expect(node('controlSuccess').textContent).toBe(
+        change === 'new draft' ? 'Compacted review in #work.' : '',
+      );
       if (change === 'navigation') await run("switchChannel('work')");
       expect(input.value).toBe(change === 'new draft' ? 'a newer chat draft' : '');
       expect(confirm).not.toHaveBeenCalled();

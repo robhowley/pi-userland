@@ -662,12 +662,10 @@ function appendMessage(key, msg, { durable = false } = {}) {
     ...(slot ? { roomId: meta.channels[ch].shared.roomId } : {}),
     ...(msg.recipients
       ? { recipients: msg.recipients }
-      : slot && (msg.kind === 'chat' || msg.conversationMarker)
+      : slot && (msg.kind === 'chat' || msg.workerEvent)
         ? { [msg.assistant ? 'senderMemberId' : 'targetMemberId']: slot.id, nickAtWrite: slot.nick }
         : {}),
-    ...(!msg.recipients &&
-    generations.get(key) &&
-    (!slot || msg.kind === 'chat' || msg.conversationMarker)
+    ...(!msg.recipients && generations.get(key) && (!slot || msg.kind === 'chat' || msg.workerEvent)
       ? { generation: generations.get(key) }
       : {}),
     kind: msg.kind || 'chat',
@@ -696,6 +694,26 @@ function appendMessage(key, msg, { durable = false } = {}) {
   }
   broadcast('message', entry);
   return entry;
+}
+
+function appendWorkerEvent(ch, text) {
+  const nick = slots.get(ch)?.nick ?? ch;
+  appendMessage(
+    ch,
+    { kind: 'system', workerEvent: true, text: `${nick} ${text}.` },
+    { durable: true },
+  );
+}
+
+function appendCompactionEvent(ch, phase) {
+  try {
+    appendWorkerEvent(ch, `${phase} compacting the conversation`);
+  } catch {
+    broadcast('health-error', {
+      channel: slots.get(ch)?.room ?? ch,
+      text: `Could not save the compaction ${phase === 'started' ? 'start' : 'finish'} notice. Check the session before retrying.`,
+    });
+  }
 }
 
 function appendNotice(ch, before, highlight, after, details) {
@@ -1771,17 +1789,30 @@ function handleRpcEvent(ch, worker, ev) {
     showWorkerActivity(ch, worker);
     // There is no RPC model-change event for switches that leave thinking alone.
     void refreshWorkerReadout(worker);
-  } else if (ev.type === 'compaction_start') {
-    worker.compacting = true;
-    worker.promptPhase = {};
-    worker.compactionRetry = false;
-    if (ev.reason === 'threshold' || ev.reason === 'overflow') worker.activity = 'thinking...';
+  } else if (ev.type === 'compaction_start' || ev.type === 'compaction_end') {
+    const started = ev.type === 'compaction_start';
+    if (started) {
+      worker.compacting = true;
+      worker.promptPhase = {};
+      worker.compactionRetry = false;
+      if (ev.reason === 'threshold' || ev.reason === 'overflow') worker.activity = 'thinking...';
+    } else {
+      worker.compacting = false;
+      worker.compactionRetry = ev.willRetry === true;
+    }
+    if (
+      (started || (ev.aborted === false && ev.result && !ev.errorMessage)) &&
+      listening &&
+      rpcWorkers.get(ch) === worker &&
+      worker.proc.exitCode === null &&
+      worker.proc.signalCode === null
+    ) {
+      const phase = started ? 'started' : 'finished';
+      if (ev.reason === 'manual') worker.onManualCompactEvent?.(phase);
+      appendCompactionEvent(ch, phase);
+    }
     showWorkerActivity(ch, worker);
-  } else if (ev.type === 'compaction_end') {
-    worker.compacting = false;
-    worker.compactionRetry = ev.willRetry === true;
-    showWorkerActivity(ch, worker);
-    if (ev.aborted === false && ev.result) void refreshWorkerReadout(worker);
+    if (!started && ev.aborted === false && ev.result) void refreshWorkerReadout(worker);
   }
 }
 
@@ -3986,8 +4017,11 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
 
   // Once dispatched, the wait belongs to this Pi target, not the HTTP client.
   const controller = new AbortController();
+  const browserCompact = worker && control.action === 'compact';
+  let compactStarted = false;
+  let compactFinished = false;
   let admitCompact;
-  if (slots.has(ch) && control.action === 'compact') {
+  if (browserCompact && slots.has(ch)) {
     const { sessionId, sessionFile } = worker;
     const conflict = () => {
       if (
@@ -4060,11 +4094,41 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
         worker.stopWorker('control outcome unknown');
       return { result };
     }
+    if (browserCompact) {
+      worker.onManualCompactEvent = (phase) => {
+        // Manual progress is unkeyed. Use it to avoid extra log rows, never as a reply.
+        if (
+          controller.signal.aborted ||
+          worker.control !== controller ||
+          ![...worker.replies.values()].some(
+            ({ expected, signal }) => expected === 'compact' && signal === controller.signal,
+          )
+        )
+          return;
+        if (phase === 'finished') {
+          if (!compactStarted) appendCompactionEvent(ch, 'started');
+          compactFinished = true;
+        }
+        compactStarted = true;
+      };
+    }
     const result = worker
       ? await runWorkerControl(worker, control, controller.signal, admitCompact)
       : await waitForReply(owner, control.action, controller.signal, (id) => {
           owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
         });
+    if (
+      browserCompact &&
+      result.ok &&
+      listening &&
+      !controller.signal.aborted &&
+      worker.control === controller &&
+      rpcWorkers.get(ch) === worker
+    ) {
+      // Older Pi can return a valid receipt without lifecycle events.
+      if (!compactStarted) appendCompactionEvent(ch, 'started');
+      if (!compactFinished) appendCompactionEvent(ch, 'finished');
+    }
     if (admitCompact) {
       if (result.error === 'unknown' && rpcWorkers.get(ch) === worker) {
         // Match only this quarantine, including the next token when this child closes.
@@ -4096,6 +4160,7 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
     }
     return { result };
   } finally {
+    if (browserCompact) worker.onManualCompactEvent = undefined;
     target.control = undefined;
     target.controlAction = undefined;
     if (publishDeferral) broadcast('channels', getChannelList());
@@ -4376,26 +4441,25 @@ async function workerSessionCommand(ch, worker, { action, choice, format }, sign
   if (action === 'resume') worker.sessionCwd = destination.cwd;
   worker.view = nextView;
   rotateToken(ch);
-  const member = slots.get(ch);
-  if (member) {
-    try {
-      appendMessage(ch, {
-        kind: 'system',
-        conversationMarker: true,
-        text: `${member.nick} ${transition}.`,
-      });
-    } catch {
-      broadcast('health-error', {
-        channel: member.room,
-        text: `${member.nick} switched conversations, but the board could not save the marker.`,
-      });
-    }
+  let markerFailed = false;
+  try {
+    appendWorkerEvent(ch, transition);
+  } catch {
+    markerFailed = true;
   }
   worker.ui.clear();
   worker.slashCommands.clear();
   worker.textAccum = '';
   worker.readout = workerReadout(after);
   broadcast('channels', getChannelList());
+  // Publish the warning after the new view, which clears notices for the old one.
+  if (markerFailed) {
+    const member = slots.get(ch);
+    broadcast('health-error', {
+      channel: member?.room ?? ch,
+      text: `${member?.nick ?? ch} switched conversations, but the board could not save the marker. Check the channel log; the switch is already committed.`,
+    });
+  }
   for (const event of held.events.slice(heldEventCount)) handleRpcEvent(ch, worker, event);
   refreshCommands(ch, worker);
   void refreshWorkerReadout(worker, 'context');
@@ -4652,6 +4716,15 @@ function renderHtml() {
         gap: 4px 3ch;
       }
       .reference-section dd { padding: 0; margin: 0; }
+    }
+
+    #controlSuccess {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
     }
 
     /* Status / Telemetry Bar */
@@ -5008,6 +5081,7 @@ function renderHtml() {
     </div>
     <div>
       <div class="session-notice" id="controlNotice" hidden><p class="control-result" id="controlResult" role="status"></p></div>
+      <span id="controlSuccess" role="status"></span>
       <div class="session-notice" id="newSessionNotice" hidden><p class="control-result" id="newSessionWait" role="status"></p></div>
       <p class="msg system lobby-hint" id="lobbyHint" hidden>Use <code>/open</code> to start a worker.</p>
       <div class="bitchx-windows-line">
@@ -7790,6 +7864,7 @@ function renderHtml() {
     // The reply has its own fences and must not wait for (or follow a newer
     // request after) the status RPC. Never pick another member for a named read.
     if (shared && cmd === '/session' && text.trim() !== token && canOpenReply(target)) openReply(target);
+    const noticeRevision = controlNoticeRevision;
     let data, submittedChoice = false;
     try {
       const post = choice => fetch('/api/send', {
@@ -7852,6 +7927,15 @@ function renderHtml() {
     if (kickUnknown) data.error = retryNotice;
     const restored = request.restored = !data.ok && !data.inviteCommitted && sameTarget() && restoreDraft(request, retryNotice);
     if (!current()) return;
+    if (data.ok && data.generation) {
+      // A committed switch can rotate its view and token before this reply arrives.
+      const now = sendTarget(text).target;
+      if (now?.name === target.name && now.roomId === target.roomId && now.memberId === target.memberId &&
+          (now.generation === target.generation || now.generation === data.generation)) {
+        if (noticeRevision === controlNoticeRevision) showControlResult('');
+        el('controlSuccess').textContent = { '/resume':'Resumed a saved conversation.', '/fork':'Forked the conversation.', '/clone':'Cloned the active branch.' }[cmd] || 'Started a fresh conversation.';
+      }
+    }
     if (picker) {
       if (retryNotice && submittedChoice && (restored || stillTarget())) {
         showControlResult(retryNotice, true);
@@ -7870,21 +7954,22 @@ function renderHtml() {
       }
       const recipient = target.nick + ' in #' + target.name;
       if (data.ok) {
-        showControlResult('Compacted ' + recipient + '.');
-      } else {
-        if (data.error === 'offline') {
-          const guest = compactNick(text) === '' && currentRoom().members.find(m => m.id !== target.memberId && m.online);
-          showControlResult(recipient + ' is offline. Use /open --nick ' + target.nick + ' to reopen it.' +
-            (guest ? ' To compact ' + guest.nick + ' instead, enter /compact --nick ' + guest.nick + '.' : ''), true);
-          return;
-        }
-        showControlResult(data.error === 'unknown'
-          ? 'Compaction outcome unknown for ' + recipient + '. Check that Pi before retrying.'
-          : data.error === 'failed'
-            ? recipient + ' did not compact. It may need more conversation history.'
-            : data.error === 'pending' ? 'Another session action is still running.'
-              : controlErrors[data.error] || 'Compaction was not sent.', true);
+        controlNoticeRevision++; // Don't let a late pending reply supersede the channel event.
+        el('controlSuccess').textContent = 'Compacted ' + recipient + '.';
+        return;
       }
+      if (data.error === 'offline') {
+        const guest = compactNick(text) === '' && currentRoom().members.find(m => m.id !== target.memberId && m.online);
+        showControlResult(recipient + ' is offline. Use /open --nick ' + target.nick + ' to reopen it.' +
+          (guest ? ' To compact ' + guest.nick + ' instead, enter /compact --nick ' + guest.nick + '.' : ''), true);
+        return;
+      }
+      showControlResult(data.error === 'unknown'
+        ? 'Compaction outcome unknown for ' + recipient + '. Check that Pi before retrying.'
+        : data.error === 'failed'
+          ? recipient + ' did not compact. It may need more conversation history.'
+          : data.error === 'pending' ? 'Another session action is still running.'
+            : controlErrors[data.error] || 'Compaction was not sent.', true);
       return;
     }
     // Roster-changing commands can invalidate their own target before the receipt.
@@ -7906,6 +7991,11 @@ function renderHtml() {
       const destinationEpoch = controlEpoch;
       await switching;
       if (navigation !== destination || controlEpoch !== destinationEpoch) return;
+    }
+    if (data.ok && request.alias?.action === 'compact' && target.type === 'rpc') {
+      controlNoticeRevision++;
+      el('controlSuccess').textContent = 'Compaction complete.';
+      return;
     }
     return slap && data.ok ? { ok: true, slapTarget: target.name } : data;
   }
@@ -8004,7 +8094,7 @@ function renderHtml() {
           'slash-usage': 'Use ' + commandUsage[token] + '.',
           'shell-command': 'Shell commands are not accepted by the board.',
         }[data.error] || controlErrors[data.error] || controlFailures[alias?.action] || 'Pi did not acknowledge the command. Check the worker before retrying.', true);
-      } else {
+      } else if (!data.generation) {
         if (slap) showSlap(data.slapTarget);
         else if (data.openAll) {
           const {started, blocked}=data.openAll;
@@ -8018,7 +8108,6 @@ function renderHtml() {
         } else if (data.sessionStatus) showSessionStatus(data.sessionStatus);
         else if (clearQueue) showControlResult('Cleared ' + data.steering + ' steering and ' + data.followUp + ' follow-up messages.');
         else if (token.toLowerCase() === '/followup') showControlResult(data.disposition === 'queued' ? 'Pi queued the follow-up.' : data.disposition === 'started' ? 'Pi started a new turn.' : 'Pi handled the follow-up.');
-        else if (data.generation) showControlResult({ '/resume':'Resumed a saved conversation.', '/fork':'Forked the conversation.', '/clone':'Cloned the active branch.' }[token.toLowerCase()] || 'Started a fresh conversation.');
         else if (data.downloaded) showControlResult('Downloaded the Pi session ' + data.downloaded.toUpperCase() + '.');
         else if (data.copied) showControlResult('Copied the last assistant text.');
         else if (data.reloaded) showControlResult('Reloaded Pi resources.');
