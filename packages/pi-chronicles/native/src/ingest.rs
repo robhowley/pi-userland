@@ -573,7 +573,14 @@ fn compact_committed(
             // A successful merge triggers the default-policy cascade without another commit.
             writer.set_merge_policy(Box::new(policy));
             #[cfg(target_os = "macos")]
-            let _store_read_ahead = scheduled_backfill.then(|| engine.store_directory.merging());
+            let _store_read_ahead = scheduled_backfill.then(|| {
+                use tantivy::index::SegmentComponent;
+                let stores = segments
+                    .iter()
+                    .filter(|segment| candidate.0.contains(&segment.id()))
+                    .map(|segment| segment.relative_path(SegmentComponent::Store));
+                engine.store_directory.merging(&engine.dir, stores)
+            });
             writer.merge(&candidate.0).wait()?;
         }
         Ok(())
