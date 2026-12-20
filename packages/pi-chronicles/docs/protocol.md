@@ -96,8 +96,10 @@ stream. Index-open failures can exit to stderr before a request is read.
 trust). Guarded ingest checks current settings and source project information
 before writes or `unchanged` results; it defers headers without an LF in the first
 1 MiB. Bulk ingest cannot infer old Pi trust and honors global and source project
-opt-outs. `excluded` does not purge data. **Raw `scan` and unguarded `sync` bypass
-these checks.** Pi uses guarded ingest and does not fall back to `scan` on error.
+opt-outs. Every guarded ingest commit rechecks applicable settings after preparing
+index changes and before publishing, without locking out external settings edits.
+`excluded` does not purge data. **Raw `scan` and unguarded `sync` bypass these
+checks.** Pi uses guarded ingest and does not fall back to `scan` on error.
 `force: true` checks committed prefixes even on unchanged stats, but cannot
 bypass policy or replacement checks.
 

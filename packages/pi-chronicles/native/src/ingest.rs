@@ -522,10 +522,7 @@ struct PendingSource {
 impl PendingSource {
     fn veto(&self, policy: &HistoryPolicy) -> Option<Value> {
         let check = || -> Result<Option<Value>> {
-            if self.path.canonicalize().as_ref().ok() != Some(&self.path)
-                || Stamp::of(&self.path)? != self.stamp
-                || Stamp::from_meta(&self.file.metadata()?) != self.stamp
-            {
+            if !publication_stamp_matches(&self.path, &self.file, &self.stamp)? {
                 return Ok(Some(json!({"sourcePath":self.report["sourcePath"],
                     "sourceId":self.report["sourceId"],"status":"deferred",
                     "reason":"source changed before publication","added":0})));
@@ -537,6 +534,46 @@ impl PendingSource {
             Ok(None)
         };
         check().unwrap_or_else(|error| Some(source_result(&self.path, Err(error))))
+    }
+}
+
+fn publication_stamp_matches(path: &Path, file: &File, stamp: &Stamp) -> Result<bool> {
+    Ok(path.canonicalize().as_deref().ok() == Some(path)
+        && Stamp::of(path)? == *stamp
+        && Stamp::from_meta(&file.metadata()?) == *stamp)
+}
+
+fn compact_committed(
+    engine: &Chronicles,
+    mut writer: Option<IndexWriter<TantivyDocument>>,
+    report: &mut Value,
+    context: &'static str,
+) {
+    let merge = (|| -> Result<()> {
+        let policy = DefaultMergePolicy::default();
+        let segments = engine.index.searchable_segment_metas()?;
+        if let Some(candidate) = policy
+            .compute_merge_candidates(&segments)
+            .into_iter()
+            .next()
+        {
+            let writer = match writer.as_mut() {
+                Some(writer) => writer,
+                // A veto or unconfirmed commit discarded the previous writer.
+                None => writer.insert(engine.writer()?),
+            };
+            // A successful merge triggers the default-policy cascade without another commit.
+            writer.set_merge_policy(Box::new(policy));
+            writer.merge(&candidate.0).wait()?;
+        }
+        Ok(())
+    })();
+    warn_committed(report, merge.context(context));
+    if let Some(writer) = writer {
+        warn_committed(
+            report,
+            writer.wait_merging_threads().context("waiting for merges"),
+        );
     }
 }
 
@@ -575,13 +612,13 @@ impl WriteWindow<'_> {
     fn take_writer(
         &mut self,
         engine: &Chronicles,
-        bulk: bool,
+        defer_merges: bool,
     ) -> Result<IndexWriter<TantivyDocument>> {
         if let Some(writer) = self.writer.take() {
             return Ok(writer);
         }
         let writer = engine.writer()?;
-        if bulk {
+        if defer_merges {
             // A failed commit can change the updater's in-memory committed segments
             // before saving meta.json. Do not let any merge publish that state.
             writer.set_merge_policy(Box::new(NoMergePolicy));
@@ -595,13 +632,29 @@ impl WriteWindow<'_> {
         mut writer: IndexWriter<TantivyDocument>,
         mut report: Value,
         bulk: bool,
+        veto: Option<impl FnOnce() -> Result<Option<Value>>>,
     ) -> Result<Value> {
-        if !bulk {
+        if let Some(veto) = veto {
+            if let Some(report) = engine.commit_guarded(&mut writer, veto)? {
+                return Ok(report);
+            }
+        } else if !bulk {
             return engine.finish_writer(writer, report);
+        } else {
+            commit_writer(&mut writer)?;
         }
-        commit_writer(&mut writer)?;
-        self.committed(engine, writer, &mut report);
-        self.can_group |= report["added"].as_u64().unwrap_or(0) > 0;
+        if bulk {
+            self.committed(engine, writer, &mut report);
+            self.can_group |= report["added"].as_u64().unwrap_or(0) > 0;
+        } else {
+            compact_committed(engine, Some(writer), &mut report, "merging guarded sync");
+            warn_committed(
+                &mut report,
+                engine
+                    .reload_after_commit()
+                    .context("refreshing the reader"),
+            );
+        }
         Ok(report)
     }
 
@@ -632,21 +685,10 @@ impl WriteWindow<'_> {
             return vec![None; pending.len()];
         };
         let policy = self.group_policy.expect("only guarded sources are grouped");
-        let publish = (|| -> Result<_> {
-            let prepared = writer.prepare_commit().context("preparing scan commit")?;
-            #[cfg(test)]
-            if let Some(before) = engine.before_group_publish.as_mut() {
-                before()?;
-            }
+        let publish = engine.commit_guarded(&mut writer, || {
             let vetoes: Vec<_> = pending.iter().map(|source| source.veto(policy)).collect();
-            if vetoes.iter().any(Option::is_some) {
-                return Ok(Some(vetoes));
-            }
-            prepared
-                .commit()
-                .context("write commit outcome not confirmed")?;
-            Ok(None)
-        })();
+            Ok(vetoes.iter().any(Option::is_some).then_some(vetoes))
+        });
         match publish {
             Ok(None) => {
                 let mut reports: Vec<_> =
@@ -718,35 +760,12 @@ impl WriteWindow<'_> {
         self.record_ready(report);
         let sources = &mut report.sources;
         if let Some(mut report) = self.last_commit.take() {
-            let mut writer = self.writer.take();
-            let merge = (|| -> Result<()> {
-                let policy = DefaultMergePolicy::default();
-                let segments = engine.index.searchable_segment_metas()?;
-                if let Some(candidate) = policy
-                    .compute_merge_candidates(&segments)
-                    .into_iter()
-                    .next()
-                {
-                    let writer = match writer.as_mut() {
-                        Some(writer) => writer,
-                        // A staged or unconfirmed source discarded its writer.
-                        // Compact the committed data from a fresh writer instead.
-                        None => writer.insert(engine.writer()?),
-                    };
-                    // A successful merge triggers the normal default-policy
-                    // cascade, without a separate commit to start it.
-                    writer.set_merge_policy(Box::new(policy));
-                    writer.merge(&candidate.0).wait()?;
-                }
-                Ok(())
-            })();
-            warn_committed(&mut report, merge.context("merging scan window"));
-            if let Some(writer) = writer {
-                warn_committed(
-                    &mut report,
-                    writer.wait_merging_threads().context("waiting for merges"),
-                );
-            }
+            compact_committed(
+                engine,
+                self.writer.take(),
+                &mut report,
+                "merging scan window",
+            );
             if report["warning"].is_string() {
                 // Error reports have a path but no source ID.
                 if let Some(source) = sources.iter_mut().find(|source| {
@@ -1012,6 +1031,29 @@ fn source_result(path: &Path, result: Result<Value>) -> Value {
 }
 
 impl Chronicles {
+    // Callers drop the writer on a veto or error, never reusing unpublished work.
+    fn commit_guarded<T>(
+        &mut self,
+        writer: &mut IndexWriter<TantivyDocument>,
+        veto: impl FnOnce() -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let prepared = writer
+            .prepare_commit()
+            .context("preparing guarded commit")?;
+        #[cfg(test)]
+        if let Some(after) = self.after_guarded_prepare.as_mut() {
+            after()?;
+        }
+        // Preparing drains the indexing workers. Recheck policy after that wait.
+        if let Some(report) = veto()? {
+            return Ok(Some(report));
+        }
+        prepared
+            .commit()
+            .context("write commit outcome not confirmed")?;
+        Ok(None)
+    }
+
     pub fn sync(&mut self, paths: Vec<String>, force: bool) -> Result<Value> {
         self.sync_with_policy(paths, force, None)
     }
@@ -1207,6 +1249,19 @@ impl Chronicles {
                 .map_or(Ok(true), |(p, cwd)| p.allows(cwd, bulk))
         };
         let excluded = || json!({"status":"excluded","sourcePath":source_path,"added":0});
+        let publication_veto = |require_stable: Option<&File>| -> Result<Option<Value>> {
+            if let Some(file) = require_stable
+                && !publication_stamp_matches(canonical, file, &stamp)?
+            {
+                return Ok(Some(json!({"sourcePath":source_path,"sourceId":source_id,
+                    "status":"deferred","reason":"source changed before publication","added":0})));
+            }
+            if !allowed()? {
+                return Ok(Some(excluded()));
+            }
+            Ok(None)
+        };
+        let defer_merges = bulk || policy.is_some();
         if !allowed()? {
             return Ok(Some(excluded()));
         }
@@ -1249,28 +1304,30 @@ impl Chronicles {
             if pending.is_none() && old.rewrite_observed && old.pending.is_none() {
                 return Ok(Some(report));
             }
-            if !allowed()? {
-                return Ok(Some(excluded()));
-            }
             if !stable(source)? {
                 return Ok(Some(changed_during_snapshot()));
             }
             let mut observed = old.clone();
             observed.rewrite_observed = true;
             observed.pending = pending;
-            let writer = writes.take_writer(engine, bulk)?;
+            let writer = writes.take_writer(engine, defer_merges)?;
             writer.delete_term(Term::from_field_text(
                 engine.fields.key,
                 &format!("source:{source_id}"),
             ));
             writer.add_document(observed.document(engine)?)?;
-            if !allowed()? {
-                return Ok(Some(excluded()));
-            }
-            if !stable(source)? {
+            if policy.is_none() && !stable(source)? {
                 return Ok(Some(changed_during_snapshot()));
             }
-            writes.finish_source(engine, writer, report, bulk).map(Some)
+            writes
+                .finish_source(
+                    engine,
+                    writer,
+                    report,
+                    bulk,
+                    policy.map(|_| || publication_veto(Some(source))),
+                )
+                .map(Some)
         };
         let preflight_error =
             |engine: &mut Self, writes: &mut WriteWindow, source: &File, rewrite, error| {
@@ -1455,16 +1512,13 @@ impl Chronicles {
             && cp.offset == old.offset
             && cp.digest == old.digest
         {
-            if !allowed()? {
-                return Ok(Some(excluded()));
-            }
             if !stable(&source)? {
                 return Ok(Some(changed_during_snapshot()));
             }
             let mut rebound = old.clone();
-            rebound.stamp = stamp;
+            rebound.stamp = stamp.clone();
             rebound.rewrite_observed = false;
-            let writer = writes.take_writer(self, bulk)?;
+            let writer = writes.take_writer(self, defer_merges)?;
             writer.delete_term(Term::from_field_text(
                 self.fields.key,
                 &format!("source:{source_id}"),
@@ -1475,6 +1529,7 @@ impl Chronicles {
                 writer,
                 json!({"sourcePath":source_path,"sourceId":source_id,"status":"indexed","added":0,"entries":rebound.entries,"offset":rebound.offset,"pendingBytes":0,"rewritten":false,"malformed":0,"diagnostics":[]}),
                 bulk,
+                policy.map(|_| || publication_veto(Some(&source))),
             ).map(Some);
         }
         cp.stamp = stamp.clone();
@@ -1512,7 +1567,7 @@ impl Chronicles {
                 );
             }
         }
-        let writer = writes.take_writer(self, bulk)?;
+        let writer = writes.take_writer(self, defer_merges)?;
         // Appends start at the committed offset; rewrites clear all old source documents.
         if rewrite {
             writer.delete_term(Term::from_field_text(self.fields.source_id, &source_id));
@@ -1581,10 +1636,16 @@ impl Chronicles {
             writes.writer = Some(writer);
             return Ok(None);
         }
-        if !allowed()? {
-            return Ok(Some(excluded()));
-        }
-        writes.finish_source(self, writer, report, bulk).map(Some)
+        // New sources and appends commit the captured prefix, even if the file has grown.
+        writes
+            .finish_source(
+                self,
+                writer,
+                report,
+                bulk,
+                policy.map(|_| || publication_veto(rewrite.then_some(&source))),
+            )
+            .map(Some)
     }
 }
 
@@ -1975,14 +2036,15 @@ mod tests {
                 }));
             }
             let (mut before, settings_at_publish, meta_at_publish, saved_at_publish, replaced) = (
-                true,
+                0,
                 settings.clone(),
                 meta.clone(),
                 saved_meta.clone(),
                 paths[2].clone(),
             );
-            engine.before_group_publish = Some(Box::new(move || {
-                if !std::mem::take(&mut before) {
+            engine.after_guarded_prepare = Some(Box::new(move || {
+                before += 1;
+                if before != 2 {
                     return Ok(());
                 }
                 let visible = reader.status()?;
@@ -2098,6 +2160,277 @@ mod tests {
                 row(1)
             );
         }
+    }
+
+    #[test]
+    fn guarded_first_large_source_rechecks_settings_after_prepare() {
+        check_single_publication("first", "opt_out");
+    }
+
+    #[test]
+    fn guarded_existing_sources_recheck_settings_after_prepare() {
+        for (kind, fault) in [
+            ("append", "opt_out"),
+            ("live_append", "opt_out"),
+            ("live_append", "settings_error"),
+            ("live_append", "publish_error"),
+            ("rebind", "opt_out"),
+            ("observe", "opt_out"),
+        ] {
+            check_single_publication(kind, fault);
+        }
+    }
+
+    fn check_single_publication(kind: &'static str, fault: &'static str) {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".pi")).unwrap();
+        let settings = project.join(".pi/settings.json");
+        let path = temp.path().join("session.jsonl");
+        let meta = index.join("meta.json");
+        let saved_meta = index.join("saved-meta.json");
+        let mut engine = Chronicles::open(&index).unwrap();
+        write_header(&path, &project);
+        let original = test_message("original", "originalmark");
+        let staged = test_message("staged", "stagedmark");
+        let source_id = source_id_for_path(path.canonicalize().unwrap().to_str().unwrap());
+        if kind != "first" {
+            append_row(&path, &original);
+            engine.handle(json!({"op":"sync","paths":[path]})).unwrap();
+        }
+        let committed_meta = std::fs::read(&meta).unwrap();
+        let mut observer = Chronicles::open(&index).unwrap();
+        let checkpoint = |reader: &Chronicles| {
+            serde_json::to_value(reader.checkpoint(&source_id).unwrap()).unwrap()
+        };
+        let before = checkpoint(&observer);
+        let read = |id| json!({"op":"read","sourceId":source_id,"entryId":id});
+        match kind {
+            "first" => {
+                append_row(&path, &staged);
+                for i in 0..8 {
+                    append_row(
+                        &path,
+                        &test_message(&format!("large{i}"), &"x".repeat(70_000)),
+                    );
+                }
+                assert!(Stamp::of(&path).unwrap().len > GROUP_SOURCE_BYTES);
+            }
+            "observe" | "rebind" => {
+                let replacement = path.with_extension("replacement");
+                write_header(&replacement, &project);
+                append_row(
+                    &replacement,
+                    if kind == "rebind" { &original } else { &staged },
+                );
+                std::fs::rename(&replacement, &path).unwrap();
+            }
+            _ => append_row(&path, &staged),
+        }
+        let policy = json!({"agentDir":temp.path(),"cwd":project,"projectTrusted":true});
+        let request = if kind == "live_append" {
+            json!({"op":"sync","paths":[path],"historyPolicy":policy})
+        } else {
+            json!({"op":"scan_history","roots":[path],"historyPolicy":policy})
+        };
+        let (at_settings, at_meta, at_saved) = (settings.clone(), meta.clone(), saved_meta.clone());
+        engine.after_guarded_prepare = Some(Box::new(move || {
+            match fault {
+                "opt_out" => std::fs::write(
+                    &at_settings,
+                    r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
+                )?,
+                "settings_error" => std::fs::create_dir(&at_settings)?,
+                "publish_error" => {
+                    std::fs::rename(&at_meta, &at_saved)?;
+                    std::fs::create_dir(&at_meta)?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(())
+        }));
+        let report = engine.handle(request.clone()).unwrap();
+        let result = &report["sources"][0];
+        assert_eq!(report["added"], 0, "{kind}/{fault}: {report}");
+        if fault == "opt_out" {
+            if kind == "live_append" {
+                assert_eq!(result["status"], "excluded", "{result}");
+            } else {
+                assert_eq!(report["excluded"], 1, "{kind}: {report}");
+            }
+            std::fs::remove_file(&settings).unwrap();
+        } else {
+            assert_eq!(result["status"], "error", "{result}");
+            let pattern = if fault == "publish_error" {
+                std::fs::remove_dir(&meta).unwrap();
+                std::fs::rename(&saved_meta, &meta).unwrap();
+                "write commit outcome not confirmed"
+            } else {
+                std::fs::remove_dir(&settings).unwrap();
+                "cannot read settings file"
+            };
+            assert!(
+                result["error"].as_str().unwrap().contains(pattern),
+                "{result}"
+            );
+            assert!(result["warning"].is_null());
+        }
+        assert_eq!(
+            std::fs::read(&meta).unwrap(),
+            committed_meta,
+            "{kind}/{fault}"
+        );
+        assert_eq!(
+            observer.status().unwrap()["entryCount"],
+            if kind == "first" { 0 } else { 2 }
+        );
+        assert_eq!(checkpoint(&observer), before, "{kind}/{fault}");
+        if kind != "first" {
+            assert_eq!(observer.handle(read("original")).unwrap()["raw"], original);
+        }
+        let search = json!({"op":"search","query":"stagedmark"});
+        assert_eq!(observer.handle(search).unwrap()["total"], 0);
+        if fault == "publish_error" {
+            // An unconfirmed commit is not automatically retryable.
+            return;
+        }
+
+        engine.after_guarded_prepare = None;
+        if kind == "live_append" {
+            engine.fail_post_commit_reload = true;
+        }
+        let retry = engine.handle(request).unwrap();
+        let result = &retry["sources"][0];
+        assert_eq!(
+            result["status"],
+            if kind == "observe" {
+                "rewrite_pending"
+            } else {
+                "indexed"
+            },
+            "{kind}/{fault}: {retry}"
+        );
+        assert_eq!(
+            retry["added"],
+            match kind {
+                "first" => 10,
+                "rebind" | "observe" => 0,
+                _ => 1,
+            }
+        );
+        observer.status().unwrap();
+        let after = observer.checkpoint(&source_id).unwrap().unwrap();
+        if kind == "observe" {
+            assert_eq!(
+                after.pending.unwrap().stamp.unwrap(),
+                Stamp::of(&path).unwrap()
+            );
+            assert_eq!(observer.handle(read("original")).unwrap()["raw"], original);
+        } else {
+            assert_eq!(after.stamp, Stamp::of(&path).unwrap());
+            assert_eq!(after.offset, after.stamp.len);
+            if kind != "rebind" {
+                assert_eq!(observer.handle(read("staged")).unwrap()["raw"], staged);
+            }
+        }
+        if kind == "live_append" {
+            assert!(
+                result["warning"]
+                    .as_str()
+                    .unwrap()
+                    .contains("synthetic reload failure")
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_single_publication_checks_rewrite_stamp_but_allows_snapshot_growth() {
+        for kind in ["first", "append", "rebind", "observe"] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("session.jsonl");
+            let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
+            write_header(&path, temp.path());
+            let original = test_message("original", "originalmark");
+            if kind != "first" {
+                append_row(&path, &original);
+                engine.handle(json!({"op":"sync","paths":[path]})).unwrap();
+            }
+            let source_id = source_id_for_path(path.canonicalize().unwrap().to_str().unwrap());
+            let before = serde_json::to_value(engine.checkpoint(&source_id).unwrap()).unwrap();
+            let rewrite = matches!(kind, "rebind" | "observe");
+            let new = test_message("new", "newmark");
+            let replacement = path.with_extension("replacement");
+            if rewrite {
+                write_header(&replacement, temp.path());
+                append_row(
+                    &replacement,
+                    if kind == "rebind" { &original } else { &new },
+                );
+                std::fs::rename(&replacement, &path).unwrap();
+            } else {
+                append_row(&path, &new);
+            }
+            let snap = Stamp::of(&path).unwrap();
+            let growth = test_message("growth", "growthmark");
+            let hook_path = path.clone();
+            let hook_growth = growth.clone();
+            engine.after_guarded_prepare = Some(Box::new(move || {
+                if kind == "rebind" {
+                    std::fs::copy(&hook_path, &replacement)?;
+                    std::fs::rename(&replacement, &hook_path)?;
+                } else {
+                    append_row(&hook_path, &hook_growth);
+                }
+                Ok(())
+            }));
+            let request = json!({"op":"sync","paths":[path],"historyPolicy":{
+                "agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}});
+            let result = engine.handle(request.clone()).unwrap();
+            if rewrite {
+                assert_eq!(
+                    result["sources"][0]["status"], "deferred",
+                    "{kind}: {result}"
+                );
+                assert_eq!(
+                    serde_json::to_value(engine.checkpoint(&source_id).unwrap()).unwrap(),
+                    before
+                );
+            } else {
+                assert_eq!(
+                    result["sources"][0]["status"], "indexed",
+                    "{kind}: {result}"
+                );
+                let captured = engine.checkpoint(&source_id).unwrap().unwrap();
+                assert_eq!(captured.stamp, snap);
+                assert_eq!(captured.offset, snap.len);
+            }
+            engine.after_guarded_prepare = None;
+            let retry = engine.handle(request).unwrap();
+            let after = engine.checkpoint(&source_id).unwrap().unwrap();
+            if kind == "observe" {
+                assert_eq!(retry["sources"][0]["status"], "rewrite_pending");
+                assert_eq!(
+                    after.pending.unwrap().stamp.unwrap(),
+                    Stamp::of(&path).unwrap()
+                );
+            } else {
+                assert_eq!(retry["added"], if kind == "rebind" { 0 } else { 1 });
+                assert_eq!(after.stamp, Stamp::of(&path).unwrap());
+                if kind != "rebind" {
+                    let read = json!({"op":"read","sourceId":source_id,"entryId":"growth"});
+                    assert_eq!(engine.handle(read).unwrap()["raw"], growth);
+                }
+            }
+        }
+    }
+
+    fn test_message(id: &str, content: &str) -> String {
+        json!({"type":"message","id":id,"message":{"role":"user","content":content}}).to_string()
+    }
+
+    fn append_row(path: &Path, row: &str) {
+        writeln!(File::options().append(true).open(path).unwrap(), "{row}").unwrap();
     }
 
     fn write_header(path: &Path, project: &Path) {
