@@ -659,6 +659,7 @@ dependencies = [
  "chrono",
  "fs2",
  "libc",
+ "memchr",
  "serde",
  "serde_json",
  "tantivy",

@@ -163,10 +163,7 @@ fn read_record(reader: &mut impl BufRead, line: &mut Vec<u8>) -> Result<usize> {
         if available.is_empty() {
             return Ok(line.len());
         }
-        let n = available
-            .iter()
-            .position(|b| *b == b'\n')
-            .map_or(available.len(), |n| n + 1);
+        let n = memchr::memchr(b'\n', available).map_or(available.len(), |n| n + 1);
         if line.len().saturating_add(n) > MAX_RECORD_BYTES {
             return Err(RecordTooLarge.into());
         }
