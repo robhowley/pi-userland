@@ -17,7 +17,7 @@ import { runDaemon } from '../dist/extensions/chronicles/service/server.js';
 
 const binary = process.env.PI_CHRONICLES_TEST_BIN ?? nativeBinary();
 const options = { skip: !existsSync(binary) || process.platform === 'win32', timeout: 15_000 };
-const guardedTurnLimit = 32;
+const guardedTurnLimit = 128;
 const isStep = ({ op }) => op === '_scan_next';
 const isLive = ({ op }) => op === 'sync' || op === '_scan_sync';
 
