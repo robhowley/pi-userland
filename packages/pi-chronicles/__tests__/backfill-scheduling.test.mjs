@@ -17,7 +17,7 @@ import { runDaemon } from '../dist/extensions/chronicles/service/server.js';
 
 const binary = process.env.PI_CHRONICLES_TEST_BIN ?? nativeBinary();
 const options = { skip: !existsSync(binary) || process.platform === 'win32', timeout: 15_000 };
-const maxVisits = 4;
+const guardedTurnLimit = 32;
 const isStep = ({ op }) => op === '_scan_next';
 const isLive = ({ op }) => op === 'sync' || op === '_scan_sync';
 
@@ -285,15 +285,15 @@ test(
           'tail',
         ].map((name) => path.join(temp, name));
         await Promise.all([first, target, middle, older, tail].map((root) => fs.mkdir(root)));
-        const tailCount = 3 * maxVisits;
-        await group(first, maxVisits, temp, 'firstseed');
+        const tailCount = 3 * guardedTurnLimit;
+        await group(first, guardedTurnLimit, temp, 'firstseed');
         const file = await session(target, 'target', temp, 'targetseed');
         const seedSize = (await fs.stat(file)).size;
         const alias = path.join(temp, 'live-alias.jsonl');
         await fs.symlink(file, alias);
         // Even if the target's visit shares its slice with the start of middle,
         // there is another whole slice before the oldest queued source can be visited.
-        await group(middle, 2 * maxVisits, temp, 'middleseed');
+        await group(middle, 2 * guardedTurnLimit, temp, 'middleseed');
         const olderFile = await session(older, 'older', temp, 'olderseed');
         await group(tail, tailCount, temp, 'tailseed');
         const project = path.join(temp, 'later-project');
@@ -317,17 +317,19 @@ test(
           gate = next;
           await paused(gate, scan);
         };
-        let visits = 0;
+        await advance();
+        assert.equal(await count('firstseed'), 1, 'first publication returns to the scheduler');
+        let visits = 1;
         while ((await count('targetseed')) === 0) {
           await advance();
           const now = await count('');
           assert.ok(
-            now - visits <= maxVisits,
+            now - visits <= guardedTurnLimit,
             `one scan step made ${now - visits} sources visible`,
           );
           visits = now;
         }
-        assert.equal(await count('firstseed'), maxVisits);
+        assert.equal(await count('firstseed'), guardedTurnLimit);
         assert.equal(await count('olderseed'), 0);
         assert.ok(dispatches.filter(isLive).every(({ paths }) => paths[0] === olderFile));
 
@@ -386,7 +388,7 @@ test(
         const backfill = await result(scan);
         assert.equal(backfill.busy, false);
         assert.equal(backfill.errors, 0);
-        const indexed = 3 * maxVisits + 2 + tailCount;
+        const indexed = 3 * guardedTurnLimit + 2 + tailCount;
         assert.equal(backfill.scanned, indexed + 1);
         assert.equal(backfill.indexed, indexed);
         assert.equal(
@@ -464,7 +466,7 @@ test(
         const tail = path.join(temp, 'tail');
         await Promise.all([target, tail].map((root) => fs.mkdir(root)));
         const file = await session(target, 'target', temp, 'shutdownseed');
-        await group(tail, maxVisits, temp, 'shutdowntail');
+        await group(tail, guardedTurnLimit, temp, 'shutdowntail');
         const roots = [target, tail];
 
         let gate = hold();
@@ -476,7 +478,7 @@ test(
           gate = next;
           await paused(gate, scan);
         }
-        assert.ok((await count('shutdowntail')) < maxVisits);
+        assert.equal(await count('shutdowntail'), 0);
 
         // The cursor is suspended before stdin, so this observes the lease between steps.
         const outside = await session(temp, 'outside', temp, 'externalwrite');
@@ -521,7 +523,7 @@ test(
         await start();
         assert.equal(await count('shutdownseed'), 1);
         assert.equal(await count('shutdownappend'), 1);
-        assert.equal(await count('shutdowntail'), maxVisits);
+        assert.equal(await count('shutdowntail'), guardedTurnLimit);
         assert.equal((await result(sync(file))).sources[0].status, 'unchanged');
         await fs.appendFile(file, line(message('m3', 'm2', 'reopenedappend')));
         const reopened = await result(scanHistory(roots));
@@ -555,7 +557,7 @@ test(
         const target = await session(temp, 'target', temp, 'prefixseed');
         const tail = path.join(temp, 'tail');
         await fs.mkdir(tail);
-        await group(tail, maxVisits, temp, 'tailseed');
+        await group(tail, guardedTurnLimit, temp, 'tailseed');
         const step = hold();
         const scan = scanHistory([target, tail]);
         await paused(step, scan);
@@ -578,7 +580,7 @@ test(
           ['_scan_start', '_scan_next', '_scan_sync'],
         );
         assert.equal(await count('prefixseed'), 1);
-        assert.ok((await count('tailseed')) < maxVisits);
+        assert.equal(await count('tailseed'), 0);
       },
     );
   },

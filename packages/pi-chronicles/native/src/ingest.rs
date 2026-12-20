@@ -508,6 +508,8 @@ impl HistoryPolicy {
 }
 
 const SCAN_WINDOW_ATTEMPTS: usize = 4;
+const BACKFILL_TURN_VISITS: usize = 32;
+const BACKFILL_WRITER_BYTES: usize = 64_000_000;
 pub(super) const SCAN_WINDOW_ELAPSED: Duration = Duration::from_millis(500);
 const GROUP_SOURCE_BYTES: u64 = 512 * 1024;
 
@@ -585,6 +587,7 @@ struct WriteWindow<'a> {
     attempts: usize,
     last_commit: Option<Value>,
     group_policy: Option<&'a HistoryPolicy>,
+    scheduled_backfill: bool,
     can_group: bool,
     pending: Vec<PendingSource>,
     ready: Vec<Value>,
@@ -617,7 +620,13 @@ impl WriteWindow<'_> {
         if let Some(writer) = self.writer.take() {
             return Ok(writer);
         }
-        let writer = engine.writer()?;
+        let writer = if self.scheduled_backfill {
+            engine
+                .index
+                .writer_with_num_threads(1, BACKFILL_WRITER_BYTES)?
+        } else {
+            engine.writer()?
+        };
         if defer_merges {
             // A failed commit can change the updater's in-memory committed segments
             // before saving meta.json. Do not let any merge publish that state.
@@ -890,9 +899,16 @@ impl Scan {
 
     // Only the walk and its scan lease survive a turn. A single source transaction
     // and its merge wait are indivisible; neither bound is a wall-time guarantee.
-    fn advance(&mut self, engine: &mut Chronicles) -> bool {
+    fn advance(&mut self, engine: &mut Chronicles, sliced: bool) -> bool {
+        let scheduled_backfill = sliced && self.policy.is_some() && !self.force;
+        let visit_limit = if scheduled_backfill {
+            BACKFILL_TURN_VISITS
+        } else {
+            SCAN_WINDOW_ATTEMPTS
+        };
         let mut writes = WriteWindow {
             group_policy: self.policy.as_ref(),
+            scheduled_backfill,
             can_group: self.report.added > 0,
             ..WriteWindow::default()
         };
@@ -900,14 +916,23 @@ impl Scan {
         let max_elapsed = SCAN_WINDOW_ELAPSED;
         #[cfg(test)]
         let max_elapsed = engine.scan_window_elapsed;
+        let turn_start = scheduled_backfill.then(Instant::now);
         let report = &mut self.report;
+        let first_publication = report.added == 0;
         let start = report.scanned;
         let mut done = false;
         for _ in 0..32 {
-            if report.scanned - start >= SCAN_WINDOW_ATTEMPTS as u64 {
+            let visited = report.scanned - start;
+            // Let queued writes see the first commit, then check time only between
+            // sources, including any publication or merge work they triggered.
+            if visited >= visit_limit as u64
+                || (scheduled_backfill && first_publication && report.added > 0)
+                || (visited > 0
+                    && turn_start.is_some_and(|started| started.elapsed() >= max_elapsed))
+            {
                 break;
             }
-            if writes.expired(max_elapsed) {
+            if !scheduled_backfill && writes.expired(max_elapsed) {
                 writes.close(engine, report);
             }
             let Some(walk) = &mut self.walk else {
@@ -982,7 +1007,7 @@ impl Scan {
                 continue;
             };
             visit.insert(resolution.is_ok());
-            if writes.expired(max_elapsed) {
+            if !scheduled_backfill && writes.expired(max_elapsed) {
                 writes.close(engine, report);
             }
             writes.attempts += 1;
@@ -1012,7 +1037,7 @@ impl Scan {
                     writes.close(engine, report);
                 }
             }
-            if writes.expired(max_elapsed) {
+            if !scheduled_backfill && writes.expired(max_elapsed) {
                 writes.close(engine, report);
             }
         }
@@ -1103,7 +1128,7 @@ impl Chronicles {
                 return Ok(json!({"done":false}));
             }
             Some(mut scan) => {
-                while !scan.advance(self) {}
+                while !scan.advance(self, false) {}
                 scan.finish()
             }
         };
@@ -1119,7 +1144,7 @@ impl Chronicles {
             .scan_cursor
             .take()
             .context("CURSOR_LOST: no active scan")?;
-        if scan.advance(self) {
+        if scan.advance(self, true) {
             Ok(json!({"done":true,"result":scan.finish()}))
         } else {
             self.scan_cursor = Some(scan);
@@ -1704,6 +1729,119 @@ impl Chronicles {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn sliced_backfill_yields_after_first_publication_and_after_expensive_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index");
+        let paths = ["first", "slow", "tail"].map(|name| temp.path().join(format!("{name}.jsonl")));
+        for path in &paths {
+            write_header(path, temp.path());
+        }
+        let mut engine = Chronicles::open(&index).unwrap();
+        let mut observer = Chronicles::open(&index).unwrap();
+        engine.scan_window_elapsed = Duration::MAX;
+        let scan = json!({"op":"_scan_start","request":{"op":"scan_history","roots":paths,
+            "historyPolicy":{"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}}});
+        let next = json!({"op":"_scan_next"});
+        assert_eq!(engine.handle(scan).unwrap(), json!({"done":false}));
+        assert_eq!(observer.status().unwrap()["sourceCount"], 0);
+        assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+        assert_eq!(observer.status().unwrap()["sourceCount"], 1);
+
+        // An exceeded clock does not preempt the current source or leak its staging.
+        // It must still stop the turn before the next file gets a natural visit.
+        engine.scan_window_elapsed = Duration::ZERO;
+        let mut during_prepare = Chronicles::open(&index).unwrap();
+        engine.after_guarded_prepare = Some(Box::new(move || {
+            assert_eq!(during_prepare.status()?["sourceCount"], 1);
+            Ok(())
+        }));
+        assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+        assert_eq!(observer.status().unwrap()["sourceCount"], 2);
+        let cursor = engine.scan_cursor.as_ref().unwrap();
+        assert_eq!(cursor.report.scanned, 2);
+        assert!(
+            !cursor
+                .visits
+                .contains_key(&paths[2].canonicalize().unwrap())
+        );
+        engine.after_guarded_prepare = None;
+        engine.scan_window_elapsed = Duration::MAX;
+        let result = engine.handle(next).unwrap();
+        assert_eq!(result["done"], true);
+        assert_eq!(result["result"]["added"], 3);
+        assert_eq!(observer.status().unwrap()["sourceCount"], 3);
+    }
+
+    #[test]
+    fn sliced_backfill_only_expands_guarded_nonforced_visits_and_keeps_walk_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("sources");
+        std::fs::create_dir(&root).unwrap();
+        for i in 0..40 {
+            write_header(&root.join(format!("{i}.jsonl")), temp.path());
+        }
+        let policy = json!({"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true});
+        let next = json!({"op":"_scan_next"});
+        for (op, force, expected) in [
+            ("scan", false, 4),
+            ("scan_history", true, 4),
+            ("scan_history", false, 32),
+        ] {
+            let mut engine = Chronicles::open(temp.path().join(format!("{op}-{force}"))).unwrap();
+            engine.scan_window_elapsed = Duration::MAX;
+            let mut request = json!({"op":op,"roots":[root],"force":force});
+            if op == "scan_history" {
+                request["historyPolicy"] = policy.clone();
+            }
+            engine
+                .handle(json!({"op":"_scan_start","request":request}))
+                .unwrap();
+            engine.handle(next.clone()).unwrap();
+            let first = engine.scan_cursor.as_ref().unwrap().report.scanned;
+            assert_eq!(first, if expected == 32 { 1 } else { 4 });
+            engine.handle(next.clone()).unwrap();
+            let second = engine.scan_cursor.as_ref().unwrap().report.scanned;
+            assert_eq!(second - first, expected);
+            let report = loop {
+                let reply = engine.handle(next.clone()).unwrap();
+                if reply["done"] == true {
+                    break reply["result"].clone();
+                }
+            };
+            assert_eq!(report["scanned"], 40);
+            assert_eq!(report["added"], 40);
+        }
+        let mut engine = Chronicles::open(temp.path().join("walk")).unwrap();
+        let missing: Vec<_> = (0..40)
+            .map(|i| temp.path().join(format!("missing-{i}")))
+            .collect();
+        engine
+            .handle(
+                json!({"op":"_scan_start","request":{"op":"scan_history","roots":missing,
+            "historyPolicy":policy}}),
+            )
+            .unwrap();
+        assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+        assert_eq!(
+            engine
+                .scan_cursor
+                .as_ref()
+                .unwrap()
+                .report
+                .missing_roots
+                .len(),
+            32
+        );
+        assert_eq!(
+            engine.handle(next).unwrap()["result"]["missingRoots"]
+                .as_array()
+                .unwrap()
+                .len(),
+            40
+        );
+    }
 
     #[test]
     fn append_boundary_is_the_exact_copy_length_within_the_snapshot() {
