@@ -105,7 +105,10 @@ bypass policy or replacement checks.
 
 Source errors do not roll back successful sources. Entries and checkpoints commit
 atomically, so retrying ingestion resumes from committed progress rather than
-duplicating records. Closing the client does not cancel accepted writes; a lost
+duplicating records. A guarded scan can publish several new small sources in one
+commit after the first source is visible. It rechecks their files and settings
+before publishing the group; a refused source does not publish with its siblings.
+Closing the client does not cancel accepted writes; a lost
 mutation reply can mean `OUTCOME_UNKNOWN`. A request ID is not a deduplication key.
 Retry busy or pending ingest, honoring `retryAfterMs` when present. See
 [archive coverage](schema.md) for source identity, raw bytes, and damaged inputs.
