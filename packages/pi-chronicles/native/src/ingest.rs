@@ -1222,16 +1222,16 @@ impl Chronicles {
         }
         // Inspect the header on the same file descriptor that supplies the snapshot,
         // before spooling any session content or mutating an existing checkpoint.
+        let mut guarded_header = Vec::new();
         let source_policy = if let Some(policy) = policy {
             let mut reader = BufReader::new((&mut source).take(1024 * 1024));
-            let mut line = Vec::new();
-            read_record(&mut reader, &mut line)?;
-            if line.last() != Some(&b'\n') {
+            read_record(&mut reader, &mut guarded_header)?;
+            if guarded_header.last() != Some(&b'\n') {
                 return Ok(Some(
                     json!({"status":"deferred","sourcePath":source_path,"reason":"incomplete or oversized session header"}),
                 ));
             }
-            let Some(header) = serde_json::from_slice(&line)
+            let Some(header) = serde_json::from_slice(&guarded_header)
                 .ok()
                 .and_then(|v| header_from(&v))
             else {
@@ -1239,14 +1239,14 @@ impl Chronicles {
                     json!({"status":if old.is_some() { "rewrite_pending" } else { "not_session" },"sourcePath":source_path}),
                 ));
             };
-            Some((policy, PathBuf::from(header.cwd)))
+            Some((policy, header))
         } else {
             None
         };
         let allowed = || {
-            source_policy
-                .as_ref()
-                .map_or(Ok(true), |(p, cwd)| p.allows(cwd, bulk))
+            source_policy.as_ref().map_or(Ok(true), |(p, header)| {
+                p.allows(Path::new(&header.cwd), bulk)
+            })
         };
         let excluded = || json!({"status":"excluded","sourcePath":source_path,"added":0});
         let publication_veto = |require_stable: Option<&File>| -> Result<Option<Value>> {
@@ -1345,9 +1345,9 @@ impl Chronicles {
             };
         let append = match &old {
             Some(old)
-                if source_policy
-                    .as_ref()
-                    .is_none_or(|(_, cwd)| cwd == Path::new(&old.header.cwd)) =>
+                if source_policy.as_ref().is_none_or(|(_, header)| {
+                    Path::new(&header.cwd) == Path::new(&old.header.cwd)
+                }) =>
             {
                 match prefix_matches(&mut source, &stamp, old, force) {
                     Ok(append) => append,
@@ -1373,50 +1373,59 @@ impl Chronicles {
         } else {
             0
         };
+        let direct_header = source_policy
+            .as_ref()
+            .filter(|_| old.is_none())
+            .map(|(_, header)| header);
+        let direct = direct_header.is_some();
         let mut cp = if append {
             old.as_ref().unwrap().clone()
         } else {
-            // Raw candidates use the usual record limit, not the guarded 1 MiB header cap.
-            let mut line = Vec::new();
-            let header_read = (|| {
-                source.seek(SeekFrom::Start(0))?;
-                read_record(
-                    &mut BufReader::new((&mut source).take(stamp.len)),
-                    &mut line,
-                )
-            })();
-            if let Err(error) = header_read {
-                return preflight_error(self, writes, &source, rewrite, error);
-            }
-            if !stable(&source)? {
-                return Ok(Some(changed_during_snapshot()));
-            }
-            let invalid_header = |status, reason| json!({"sourcePath":source_path,"sourceId":source_id,"status":status,"reason":reason,"added":0});
-            let status = if rewrite {
-                "rewrite_pending"
+            let header = if let Some(header) = direct_header {
+                header.clone()
             } else {
-                "not_session"
-            };
-            let header = if line.last() != Some(&b'\n') {
-                Err(invalid_header(
-                    "deferred",
-                    "session header not yet complete",
-                ))
-            } else {
-                match serde_json::from_slice(&line) {
-                    Err(_) => Err(invalid_header(status, "invalid session header")),
-                    Ok(value) => header_from(&value).ok_or_else(|| {
-                        invalid_header(status, "first record is not a Pi session header")
-                    }),
+                // Raw candidates use the usual record limit, not the guarded 1 MiB header cap.
+                let mut line = Vec::new();
+                let header_read = (|| {
+                    source.seek(SeekFrom::Start(0))?;
+                    read_record(
+                        &mut BufReader::new((&mut source).take(stamp.len)),
+                        &mut line,
+                    )
+                })();
+                if let Err(error) = header_read {
+                    return preflight_error(self, writes, &source, rewrite, error);
                 }
-            };
-            let header = match header {
-                Ok(header) => header,
-                // Unlike raw ingest, guarded ingest cannot write without a valid header.
-                Err(report) if rewrite && source_policy.is_none() => {
-                    return save_rewrite_observation(self, writes, &source, None, report);
+                if !stable(&source)? {
+                    return Ok(Some(changed_during_snapshot()));
                 }
-                Err(report) => return Ok(Some(report)),
+                let invalid_header = |status, reason| json!({"sourcePath":source_path,"sourceId":source_id,"status":status,"reason":reason,"added":0});
+                let status = if rewrite {
+                    "rewrite_pending"
+                } else {
+                    "not_session"
+                };
+                let header = if line.last() != Some(&b'\n') {
+                    Err(invalid_header(
+                        "deferred",
+                        "session header not yet complete",
+                    ))
+                } else {
+                    match serde_json::from_slice(&line) {
+                        Err(_) => Err(invalid_header(status, "invalid session header")),
+                        Ok(value) => header_from(&value).ok_or_else(|| {
+                            invalid_header(status, "first record is not a Pi session header")
+                        }),
+                    }
+                };
+                match header {
+                    Ok(header) => header,
+                    // Unlike raw ingest, guarded ingest cannot write without a valid header.
+                    Err(report) if rewrite && source_policy.is_none() => {
+                        return save_rewrite_observation(self, writes, &source, None, report);
+                    }
+                    Err(report) => return Ok(Some(report)),
+                }
             };
             Checkpoint {
                 version: SCHEMA_VERSION,
@@ -1435,72 +1444,80 @@ impl Chronicles {
                 rewrite_observed: false,
             }
         };
-        let end = if append {
-            match append_end(&mut source, start, stamp.len) {
-                Ok(end) => end,
-                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    return Ok(Some(changed_during_snapshot()));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            stamp.len
-        };
-        let mut spool = tempfile::tempfile_in(&self.dir)?;
-        source.seek(SeekFrom::Start(start))?;
-        let copied = std::io::copy(&mut (&mut source).take(end - start), &mut spool)?;
-        if copied != end - start || !stable(&source)? {
-            return Ok(Some(changed_during_snapshot()));
-        }
-        // The skipped tail still counts for the per-record limit and the durable stamp.
-        if append && stamp.len - end > MAX_RECORD_BYTES as u64 {
-            return Err(RecordTooLarge.into());
-        }
+        let mut spool = None;
         let mut line = Vec::new();
-        let validation = (|| -> Result<_> {
-            spool.seek(SeekFrom::Start(0))?;
-            {
-                let mut reader = BufReader::new(&mut spool);
-                while read_record(&mut reader, &mut line)? > 0 {
-                    if line.last() != Some(&b'\n') {
-                        break;
+        // Only new guarded sources may stage before validating the snapshot.
+        // Existing checkpoints still need the immutable spool for preflight.
+        let (matching_pending, replacement_valid) = if direct {
+            (None, false)
+        } else {
+            let end = if append {
+                match append_end(&mut source, start, stamp.len) {
+                    Ok(end) => end,
+                    Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                        return Ok(Some(changed_during_snapshot()));
                     }
-                    cp.digest = hash_chain_next(&cp.digest, &line)?;
-                    cp.offset += line.len() as u64;
+                    Err(error) => return Err(error.into()),
                 }
+            } else {
+                stamp.len
+            };
+            let snapshot = spool.insert(tempfile::tempfile_in(&self.dir)?);
+            source.seek(SeekFrom::Start(start))?;
+            let copied = std::io::copy(&mut (&mut source).take(end - start), snapshot)?;
+            if copied != end - start || !stable(&source)? {
+                return Ok(Some(changed_during_snapshot()));
             }
-            let matching_pending = old
-                .as_ref()
-                .and_then(|old| old.pending.as_ref())
-                .filter(|p| p.digest == cp.digest && p.bytes == cp.offset);
-            let mut replacement_valid = cp.offset == stamp.len;
-            // A matching pending digest and length already came from a complete, valid snapshot.
-            if rewrite && replacement_valid && matching_pending.is_none() {
-                spool.seek(SeekFrom::Start(0))?;
-                let mut reader = BufReader::new(&mut spool);
-                while read_record(&mut reader, &mut line)? > 0 {
-                    if !serde_json::from_slice::<Value>(&line)
-                        .is_ok_and(|value| record_type(&value).is_some())
-                    {
-                        replacement_valid = false;
-                        break;
+            // The skipped tail still counts for the per-record limit and the durable stamp.
+            if append && stamp.len - end > MAX_RECORD_BYTES as u64 {
+                return Err(RecordTooLarge.into());
+            }
+            let validation = (|| -> Result<_> {
+                snapshot.seek(SeekFrom::Start(0))?;
+                {
+                    let mut reader = BufReader::new(&mut *snapshot);
+                    while read_record(&mut reader, &mut line)? > 0 {
+                        if line.last() != Some(&b'\n') {
+                            break;
+                        }
+                        cp.digest = hash_chain_next(&cp.digest, &line)?;
+                        cp.offset += line.len() as u64;
                     }
                 }
+                let matching_pending = old
+                    .as_ref()
+                    .and_then(|old| old.pending.as_ref())
+                    .filter(|p| p.digest == cp.digest && p.bytes == cp.offset);
+                let mut replacement_valid = cp.offset == stamp.len;
+                // A matching pending digest and length already came from a complete, valid snapshot.
+                if rewrite && replacement_valid && matching_pending.is_none() {
+                    snapshot.seek(SeekFrom::Start(0))?;
+                    let mut reader = BufReader::new(snapshot);
+                    while read_record(&mut reader, &mut line)? > 0 {
+                        if !serde_json::from_slice::<Value>(&line)
+                            .is_ok_and(|value| record_type(&value).is_some())
+                        {
+                            replacement_valid = false;
+                            break;
+                        }
+                    }
+                }
+                let sample = SAMPLE_BYTES.min(cp.offset);
+                cp.head_hash = hash_range(&mut source, 0, sample)?;
+                cp.tail_hash = hash_range(&mut source, cp.offset - sample, sample)?;
+                Ok((matching_pending, replacement_valid))
+            })();
+            let (matching_pending, replacement_valid) = match validation {
+                Ok(validated) => validated,
+                Err(error) => return preflight_error(self, writes, &source, rewrite, error),
+            };
+            if !stable(&source)? {
+                return Ok(Some(
+                    json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during validation","added":0}),
+                ));
             }
-            let sample = SAMPLE_BYTES.min(cp.offset);
-            cp.head_hash = hash_range(&mut source, 0, sample)?;
-            cp.tail_hash = hash_range(&mut source, cp.offset - sample, sample)?;
-            Ok((matching_pending, replacement_valid))
-        })();
-        let (matching_pending, replacement_valid) = match validation {
-            Ok(validated) => validated,
-            Err(error) => return preflight_error(self, writes, &source, rewrite, error),
+            (matching_pending, replacement_valid)
         };
-        if !stable(&source)? {
-            return Ok(Some(
-                json!({"sourcePath":source_path,"sourceId":source_id,"status":"deferred","reason":"source changed during validation","added":0}),
-            ));
-        }
         // A different file at the same path can reuse the archive only after
         // validating every complete record, and without clearing a pending proof.
         if rewrite
@@ -1577,13 +1594,28 @@ impl Chronicles {
                 &format!("source:{source_id}"),
             ));
         }
-        spool.seek(SeekFrom::Start(0))?;
-        let mut reader = BufReader::new((&mut spool).take(cp.offset - start));
+        let mut reader = if let Some(spool) = &mut spool {
+            spool.seek(SeekFrom::Start(0))?;
+            BufReader::new(spool.take(cp.offset - start))
+        } else {
+            source.seek(SeekFrom::Start(0))?;
+            BufReader::new((&mut source).take(stamp.len))
+        };
         let mut byte_offset = start;
         let base_entries = cp.entries;
         let mut diagnostics = Vec::new();
         let mut malformed = 0u64;
         while read_record(&mut reader, &mut line)? > 0 {
+            if direct {
+                // Bind the staged header to the bytes used for policy preflight.
+                if byte_offset == 0 && line != guarded_header {
+                    return Ok(Some(changed_during_snapshot()));
+                }
+                if line.last() != Some(&b'\n') {
+                    break;
+                }
+                cp.digest = hash_chain_next(&cp.digest, &line)?;
+            }
             let value = serde_json::from_slice::<Value>(&line)
                 .ok()
                 .filter(Value::is_object);
@@ -1616,6 +1648,25 @@ impl Chronicles {
                 cp.last_entry_id = Some(meta.entry_id);
             }
         }
+        let unread = reader.into_inner().limit();
+        if direct {
+            if unread != 0 {
+                return Ok(Some(changed_during_snapshot()));
+            }
+            cp.offset = byte_offset;
+            let sample = SAMPLE_BYTES.min(cp.offset);
+            cp.head_hash = hash_range(&mut source, 0, sample)?;
+            cp.tail_hash = hash_range(&mut source, cp.offset - sample, sample)?;
+            #[cfg(test)]
+            if let Some(before) = self.before_direct_snapshot_check.as_mut() {
+                before(canonical)?;
+            }
+            // On failure the unpublished writer is dropped, including older staged
+            // group members. The scan window retries those members from disk.
+            if !publication_stamp_matches(canonical, &source, &stamp)? {
+                return Ok(Some(changed_during_snapshot()));
+            }
+        }
         let added = cp.entries - base_entries;
         writer.add_document(cp.document(self)?)?;
         #[cfg(test)]
@@ -1624,13 +1675,13 @@ impl Chronicles {
         }
         let report = json!({"sourcePath":source_path,"sourceId":source_id,"status":"indexed","added":added,"entries":cp.entries,"offset":cp.offset,"pendingBytes":stamp.len.saturating_sub(cp.offset),"rewritten":rewrite,"malformed":malformed,"diagnostics":diagnostics});
         if grouped {
-            let (_, cwd) =
+            let (_, header) =
                 source_policy.expect("a grouped source must have passed the guarded header check");
             writes.pending.push(PendingSource {
                 path: canonical.to_owned(),
                 file: source,
                 stamp,
-                cwd,
+                cwd: PathBuf::from(header.cwd),
                 report,
             });
             writes.writer = Some(writer);
@@ -2158,6 +2209,142 @@ mod tests {
                     tail["raw"].as_str().unwrap()
                 ),
                 row(1)
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_new_snapshot_matches_spooled_raw_and_checkpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        write_header(&path, temp.path());
+        let valid = test_message("valid", &"large record ".repeat(6000));
+        let partial = test_message("partial", "visible after newline");
+        let mut file = File::options().append(true).open(&path).unwrap();
+        write!(file, "{valid}\r\n").unwrap();
+        file.write_all(b"{malformed \xff}\r\n").unwrap();
+        let complete = file.metadata().unwrap().len();
+        file.write_all(partial.as_bytes()).unwrap();
+
+        let mut guarded = Chronicles::open(temp.path().join("guarded")).unwrap();
+        let mut spooled = Chronicles::open(temp.path().join("spooled")).unwrap();
+        let sync = json!({"op":"sync","paths":[path]});
+        let mut guarded_sync = sync.clone();
+        guarded_sync["historyPolicy"] =
+            json!({"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true});
+        for first in [true, false] {
+            let report = guarded.handle(guarded_sync.clone()).unwrap();
+            assert_eq!(report, spooled.handle(sync.clone()).unwrap());
+            let source = &report["sources"][0];
+            let source_id = source["sourceId"].as_str().unwrap();
+            let checkpoint = |engine: &Chronicles| {
+                serde_json::to_value(engine.checkpoint(source_id).unwrap().unwrap()).unwrap()
+            };
+            assert_eq!(checkpoint(&guarded), checkpoint(&spooled));
+            assert_eq!(source["status"], "indexed");
+            if first {
+                assert_eq!(source["added"], 3);
+                assert_eq!(source["offset"], complete);
+                assert_eq!(source["pendingBytes"], partial.len());
+                assert_eq!(source["malformed"], 1);
+                let page = guarded
+                    .handle(json!({"op":"read","sourceId":source_id,
+                    "entryId":"valid","rawOffset":65536,"rawLimit":65536}))
+                    .unwrap();
+                assert_eq!(page["raw"], format!("{}\r", &valid[65536..]));
+                let malformed = guarded
+                    .handle(json!({"op":"read","sourceId":source_id,
+                    "entryId":"@line:3"}))
+                    .unwrap();
+                assert_eq!(malformed["rawEncoding"], "base64");
+                assert_eq!(malformed["raw"], "e21hbGZvcm1lZCD/fQ0=");
+                file.write_all(b"\n").unwrap();
+            } else {
+                assert_eq!(source["added"], 1);
+                assert_eq!(source["pendingBytes"], 0);
+                let resumed = guarded
+                    .handle(json!({"op":"read","sourceId":source_id,
+                    "entryId":"partial"}))
+                    .unwrap();
+                assert_eq!(resumed["raw"], partial);
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_new_overlong_record_does_not_publish_complete_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        write_header(&path, temp.path());
+        append_row(&path, &test_message("valid", "unpublishedprefix"));
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(file.metadata().unwrap().len() + MAX_RECORD_BYTES as u64 + 1)
+            .unwrap();
+        let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
+        let report = engine
+            .handle(json!({"op":"sync","paths":[path],"historyPolicy":{
+            "agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}}))
+            .unwrap();
+        assert_eq!(report["sources"][0]["status"], "error");
+        assert_eq!(report["sources"][0]["error"], RECORD_TOO_LARGE);
+        assert_eq!(engine.status().unwrap()["sourceCount"], 0);
+        assert_eq!(engine.status().unwrap()["entryCount"], 0);
+    }
+
+    #[test]
+    fn guarded_new_snapshot_change_discards_staging_and_retries_other_group_members() {
+        for change in ["append", "replace"] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = ["first", "pending", "unstable"]
+                .map(|name| temp.path().join(format!("{name}.jsonl")));
+            for path in &paths {
+                write_header(path, temp.path());
+            }
+            let unstable = paths[2].canonicalize().unwrap();
+            append_row(&unstable, &test_message("old", "unpublishedold"));
+            let index = temp.path().join("index");
+            let mut engine = Chronicles::open(&index).unwrap();
+            engine.scan_window_elapsed = Duration::MAX;
+            engine.before_direct_snapshot_check = Some(Box::new(move |path| {
+                if path == unstable {
+                    if change == "replace" {
+                        let replacement = path.with_extension("replacement");
+                        write_header(&replacement, path.parent().unwrap());
+                        std::fs::rename(replacement, path)?;
+                    }
+                    append_row(path, &test_message("new", "publishedretry"));
+                }
+                Ok(())
+            }));
+            let scan = json!({"op":"scan_history","roots":paths,"historyPolicy":{
+                "agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}});
+            let report = engine.handle(scan.clone()).unwrap();
+            assert_eq!(report["indexed"], 2, "{change}: {report}");
+            assert_eq!(report["deferred"], 1, "{change}: {report}");
+            assert_eq!(report["errors"], 0);
+            assert_eq!(
+                report["sources"][2]["reason"],
+                "source changed during snapshot"
+            );
+            let mut reader = Chronicles::open(&index).unwrap();
+            assert_eq!(reader.status().unwrap()["sourceCount"], 2);
+            assert_eq!(reader.status().unwrap()["entryCount"], 2);
+            assert_eq!(
+                reader
+                    .handle(json!({"op":"search","query":"unpublishedold"}))
+                    .unwrap()["total"],
+                0
+            );
+            engine.before_direct_snapshot_check = None;
+            let retry = engine.handle(scan).unwrap();
+            assert_eq!(retry["indexed"], 1);
+            assert_eq!(retry["unchanged"], 2);
+            assert_eq!(retry["added"], if change == "append" { 3 } else { 2 });
+            assert_eq!(
+                reader
+                    .handle(json!({"op":"search","query":"publishedretry"}))
+                    .unwrap()["total"],
+                1
             );
         }
     }

@@ -27,6 +27,8 @@ pub const DOCSTORE_CACHE_BLOCKS_PER_SEGMENT: usize = 8;
 
 #[cfg(test)]
 type BeforeScanCommit = dyn FnMut(&Path, &IndexWriter<TantivyDocument>) -> Result<()>;
+#[cfg(test)]
+type BeforeDirectSnapshotCheck = dyn FnMut(&Path) -> Result<()>;
 
 pub struct Chronicles {
     pub(crate) dir: PathBuf,
@@ -39,6 +41,8 @@ pub struct Chronicles {
     fail_post_commit_reload: bool,
     #[cfg(test)]
     before_scan_commit: Option<Box<BeforeScanCommit>>,
+    #[cfg(test)]
+    before_direct_snapshot_check: Option<Box<BeforeDirectSnapshotCheck>>,
     #[cfg(test)]
     after_guarded_prepare: Option<Box<dyn FnMut() -> Result<()>>>,
     #[cfg(test)]
@@ -117,6 +121,8 @@ impl Chronicles {
             fail_post_commit_reload: false,
             #[cfg(test)]
             before_scan_commit: None,
+            #[cfg(test)]
+            before_direct_snapshot_check: None,
             #[cfg(test)]
             after_guarded_prepare: None,
             #[cfg(test)]
