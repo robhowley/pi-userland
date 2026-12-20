@@ -1,4 +1,6 @@
+use serde::Deserialize;
 use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tantivy::directory::{
@@ -6,35 +8,80 @@ use tantivy::directory::{
     TerminatingWrite, WatchCallback, WatchHandle, WritePtr,
     error::{DeleteError, LockError, OpenReadError, OpenWriteError},
 };
+use tantivy::index::SegmentId;
 
 const CHUNK: usize = 1024 * 1024;
 const LARGE_WRITE: usize = 8 * CHUNK;
-// The measured large merge had eight inputs. Leave room for a larger merge,
-// but don't retain an unbounded set of mappings or more VM than the scale archive.
+// The measured large merge had eight inputs. Bound retained mappings even
+// when a larger archive or several foreground cascade merges are involved.
 const MAX_INPUTS: usize = 16;
 const MAX_PINNED_BYTES: usize = 16 * 1024 * CHUNK;
+const MAX_COMMITTED_SEGMENTS: usize = 128;
+const MAX_META_BYTES: usize = 64 * 1024;
 
 type MergeScope = Arc<Mutex<Option<MergeInputs>>>;
 
+#[derive(Deserialize)]
+struct CommittedMeta {
+    segments: Vec<CommittedSegment>,
+}
+
+#[derive(Deserialize)]
+struct CommittedSegment {
+    segment_id: SegmentId,
+}
+
 #[derive(Debug)]
 struct MergeInputs {
-    stores: Vec<(PathBuf, Option<OwnedBytes>)>,
+    root: PathBuf,
+    committed: Vec<SegmentId>,
+    pins: Vec<(SegmentId, OwnedBytes)>,
     remaining_bytes: usize,
 }
 
 impl MergeInputs {
     fn contains(&self, buf: &[u8]) -> bool {
-        self.stores
-            .iter()
-            .filter_map(|(_, pin)| pin.as_ref())
-            .any(|pin| {
-                buf.as_ptr()
-                    .addr()
-                    .checked_sub(pin.as_ptr().addr())
-                    .and_then(|offset| offset.checked_add(buf.len()))
-                    .is_some_and(|end| end <= pin.len())
-            })
+        self.pins.iter().any(|(_, pin)| {
+            buf.as_ptr()
+                .addr()
+                .checked_sub(pin.as_ptr().addr())
+                .and_then(|offset| offset.checked_add(buf.len()))
+                .is_some_and(|end| end <= pin.len())
+        })
     }
+}
+
+pub(super) struct MergeGuard<'a>(&'a Mutex<Option<MergeInputs>>);
+
+impl Drop for MergeGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+    }
+}
+
+fn store_segment_on_merge_thread(path: &Path) -> Option<SegmentId> {
+    // Tantivy 0.26.1 opens merge inputs on this dedicated pool. An unknown
+    // caller fails closed, even if it reads a committed segment during the drain.
+    if path.extension()? != "store" || Path::new(path.file_name()?) != path {
+        return None;
+    }
+    let thread = std::thread::current();
+    let worker = thread.name()?.strip_prefix("merge_thread_")?;
+    if worker.is_empty() || !worker.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let id = path.file_stem()?.to_str()?;
+    if id.len() != 32
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    SegmentId::from_uuid_string(id).ok()
 }
 
 struct StoreWriter {
@@ -93,51 +140,35 @@ impl StoreDirectory {
         Self(directory, Arc::default())
     }
 
-    // The writer lease serializes these scopes. Only normal reads of the named
-    // committed inputs can pin mappings, and pins never survive the wait.
+    // The writer lease serializes these scopes. Remember only the committed IDs
+    // already loaded for merge selection. Normal mmap opens pin bytes lazily.
     pub(super) fn merging(
         &self,
         root: &Path,
-        stores: impl IntoIterator<Item = PathBuf>,
-    ) -> impl Drop + '_ {
-        struct Reset<'a>(&'a Mutex<Option<MergeInputs>>);
-        impl Drop for Reset<'_> {
-            fn drop(&mut self) {
-                self.0
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .take();
-            }
-        }
-        let mut stores: Vec<_> = stores.into_iter().take(MAX_INPUTS + 1).collect();
-        if stores.len() <= MAX_INPUTS
+        committed: impl IntoIterator<Item = SegmentId>,
+    ) -> MergeGuard<'_> {
+        let committed: Vec<_> = committed
+            .into_iter()
+            .take(MAX_COMMITTED_SEGMENTS + 1)
+            .collect();
+        if committed.len() <= MAX_COMMITTED_SEGMENTS
             && let Ok(mut scope) = self.1.lock()
         {
-            // Never opt in a symlink or a path outside the private index.
-            stores.retain(|path| {
-                path.file_name()
-                    .is_some_and(|name| Path::new(name) == path.as_path())
-                    && path.extension().is_some_and(|ext| ext == "store")
-                    && root
-                        .join(path)
-                        .symlink_metadata()
-                        .is_ok_and(|meta| meta.is_file())
+            *scope = Some(MergeInputs {
+                root: root.to_owned(),
+                committed,
+                pins: Vec::new(),
+                remaining_bytes: MAX_PINNED_BYTES,
             });
-            if !stores.is_empty() {
-                *scope = Some(MergeInputs {
-                    stores: stores.into_iter().map(|path| (path, None)).collect(),
-                    remaining_bytes: MAX_PINNED_BYTES,
-                });
-            }
         }
-        Reset(&self.1)
+        MergeGuard(&self.1)
     }
 }
 
 impl Directory for StoreDirectory {
     fn open_write(&self, path: &Path) -> Result<WritePtr, OpenWriteError> {
         let writer = self.0.open_write(path)?;
-        if path.extension().is_none_or(|ext| ext != "store")
+        if store_segment_on_merge_thread(path).is_none()
             || !self.1.lock().is_ok_and(|scope| scope.is_some())
         {
             return Ok(writer);
@@ -159,21 +190,35 @@ impl Directory for StoreDirectory {
     }
 
     fn get_file_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>, OpenReadError> {
-        let handle = self.0.get_file_handle(path)?;
-        if path.extension().is_some_and(|ext| ext == "store")
+        if let Some(segment) = store_segment_on_merge_thread(path)
             && let Ok(mut scope) = self.1.lock()
             && let Some(inputs) = scope.as_mut()
-            && (LARGE_WRITE..=inputs.remaining_bytes).contains(&handle.len())
-            && let Some((_, pin)) = inputs.stores.iter_mut().find(|(name, pin)| name.as_path() == path && pin.is_none())
-            // The pinned MmapDirectory uses an OwnedBytes handle over the mmap.
-            // Its read_bytes takes a slice of that mapping without touching pages.
-            && let Ok(bytes) = handle.read_bytes(0..handle.len())
-            && bytes.len() == handle.len()
+            && inputs.committed.contains(&segment)
+            && inputs.pins.len() < MAX_INPUTS
+            && !inputs.pins.iter().any(|(id, _)| *id == segment)
         {
-            inputs.remaining_bytes -= bytes.len();
-            *pin = Some(bytes);
+            let physical = inputs.root.join(path);
+            if let Ok(before) = physical.symlink_metadata()
+                && before.is_file()
+                && (LARGE_WRITE as u64..=inputs.remaining_bytes as u64).contains(&before.len())
+            {
+                let handle = self.0.get_file_handle(path)?;
+                if handle.len() as u64 == before.len()
+                    && physical.symlink_metadata().is_ok_and(|after| {
+                        after.is_file() && after.dev() == before.dev() && after.ino() == before.ino()
+                    })
+                    // MmapDirectory 0.26.1 returns an OwnedBytes mmap handle. Its
+                    // read_bytes only takes a slice; it does not fault in pages.
+                    && let Ok(bytes) = handle.read_bytes(0..handle.len())
+                    && bytes.len() == handle.len()
+                {
+                    inputs.remaining_bytes -= bytes.len();
+                    inputs.pins.push((segment, bytes));
+                }
+                return Ok(handle);
+            }
         }
-        Ok(handle)
+        self.0.get_file_handle(path)
     }
     fn delete(&self, path: &Path) -> Result<(), DeleteError> {
         self.0.delete(path)
@@ -185,7 +230,29 @@ impl Directory for StoreDirectory {
         self.0.atomic_read(path)
     }
     fn atomic_write(&self, path: &Path, data: &[u8]) -> io::Result<()> {
-        self.0.atomic_write(path, data)
+        self.0.atomic_write(path, data)?;
+        // A committed merge publishes its new inputs before starting the next
+        // cascade. Observe that publication without scanning or reopening files.
+        if path == Path::new("meta.json")
+            && let Ok(mut scope) = self.1.lock()
+            && let Some(inputs) = scope.as_mut()
+        {
+            inputs.committed.clear();
+            if data.len() <= MAX_META_BYTES
+                && let Ok(meta) = serde_json::from_slice::<CommittedMeta>(data)
+                && meta.segments.len() <= MAX_COMMITTED_SEGMENTS
+            {
+                inputs.committed = meta
+                    .segments
+                    .into_iter()
+                    .map(|segment| segment.segment_id)
+                    .collect();
+            }
+            inputs.pins.retain(|(id, _)| inputs.committed.contains(id));
+            inputs.remaining_bytes =
+                MAX_PINNED_BYTES - inputs.pins.iter().map(|(_, pin)| pin.len()).sum::<usize>();
+        }
+        Ok(())
     }
     fn sync_directory(&self) -> io::Result<()> {
         self.0.sync_directory()
@@ -202,12 +269,34 @@ impl Directory for StoreDirectory {
 mod tests {
     use super::*;
 
+    fn store_path(id: SegmentId) -> PathBuf {
+        PathBuf::from(format!("{}.store", id.uuid_string()))
+    }
+
+    fn on_merge_thread<T: Send>(
+        f: impl FnOnce() -> tantivy::Result<T> + Send,
+    ) -> tantivy::Result<T> {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("merge_thread_0".into())
+                .spawn_scoped(scope, f)?
+                .join()
+                .unwrap()
+        })
+    }
+
     #[test]
-    fn only_mapped_merge_inputs_to_store_outputs_are_chunked() -> tantivy::Result<()> {
+    fn guards_mapped_inputs_through_the_drain_without_chunking_heap_or_unrelated_reads()
+    -> tantivy::Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = StoreDirectory::new(MmapDirectory::open(temp.path())?);
-        let input = Path::new("input.store");
-        let other_input = Path::new("unlisted.store");
+        let first = SegmentId::generate_random();
+        let cascade = SegmentId::generate_random();
+        let symlink = SegmentId::generate_random();
+        let input = store_path(first);
+        let cascade_input = store_path(cascade);
+        let symlink_input = store_path(symlink);
+        let unlisted_input = store_path(SegmentId::generate_random());
         // SAFETY: sysconf reads the system page size and takes no pointer arguments.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         assert!(page.is_power_of_two() && page <= CHUNK);
@@ -215,32 +304,51 @@ mod tests {
         let offset = heap.as_ptr().align_offset(page);
         let heap = &heap[offset..offset + LARGE_WRITE];
         assert_eq!(heap.as_ptr().addr() % page, 0);
-        for path in [input, other_input] {
+        for path in [&input, &cascade_input, &unlisted_input] {
             std::fs::write(temp.path().join(path), heap)?;
         }
-        let mut before = dir.open_write(Path::new("before.store"))?;
-        let not_yet_pinned = dir.open_read(input)?.read_bytes()?;
-        let merge = dir.merging(temp.path(), [input.to_owned()]);
-        let mut store = dir.open_write(Path::new("inside.store"))?;
-        assert_eq!(store.write(&not_yet_pinned)?, not_yet_pinned.len());
-        let mapped = dir.open_read(input)?.read_bytes()?;
-        let unlisted = dir.open_read(other_input)?.read_bytes()?;
-        assert_eq!(mapped.as_ptr().addr() % page, 0);
-        let mut other = dir.open_write(Path::new("inside.idx"))?;
-        for file in [&mut before, &mut other] {
-            assert_eq!(file.write(&mapped)?, mapped.len());
-        }
-        assert_eq!(store.write(&heap)?, heap.len());
-        assert_eq!(store.write(&unlisted)?, unlisted.len());
-        assert_eq!(store.write(&mapped)?, CHUNK);
+        std::os::unix::fs::symlink(&unlisted_input, temp.path().join(&symlink_input))?;
+        let merge = dir.merging(temp.path(), [first]);
+        on_merge_thread(|| {
+            let mut store = dir.open_write(&store_path(SegmentId::generate_random()))?;
+            let mapped = dir.open_read(&input)?.read_bytes()?;
+            assert_eq!(store.write(&mapped)?, CHUNK);
+            let uncommitted = dir.open_read(&cascade_input)?.read_bytes()?;
+            assert_eq!(store.write(&uncommitted)?, uncommitted.len());
+            store.terminate()?;
+            Ok(())
+        })?;
+
+        // The explicit worker has returned. A committed store first opened by
+        // the subsequent worker must still qualify until the same drain ends.
+        let published =
+            serde_json::json!({"segments":[{"segment_id":cascade},{"segment_id":symlink}]});
+        dir.atomic_write(Path::new("meta.json"), published.to_string().as_bytes())?;
+        let live_read = dir.open_read(&cascade_input)?.read_bytes()?;
+        let (mut store, mapped) = on_merge_thread(|| {
+            let mut store = dir.open_write(&store_path(SegmentId::generate_random()))?;
+            assert_eq!(
+                store.write(&live_read)?,
+                live_read.len(),
+                "unrelated read did not pin"
+            );
+            for path in [&symlink_input, &unlisted_input] {
+                let unknown = dir.open_read(path)?.read_bytes()?;
+                assert_eq!(store.write(&unknown)?, unknown.len());
+            }
+            assert_eq!(store.write(heap)?, heap.len());
+            let mapped = dir.open_read(&cascade_input)?.read_bytes()?;
+            assert_eq!(mapped.as_ptr().addr() % page, 0);
+            assert_eq!(store.write(&mapped)?, CHUNK);
+            let mut other = dir.open_write(Path::new("inside.idx"))?;
+            assert_eq!(other.write(&mapped)?, mapped.len());
+            other.terminate()?;
+            Ok((store, mapped))
+        })?;
         drop(merge);
         assert!(dir.1.lock().unwrap().is_none());
         assert_eq!(store.write(&mapped)?, mapped.len());
-        let mut after = dir.open_write(Path::new("after.store"))?;
-        assert_eq!(after.write(&mapped)?, mapped.len());
-        for file in [before, store, other, after] {
-            file.terminate()?;
-        }
+        store.terminate()?;
         Ok(())
     }
 
@@ -249,27 +357,30 @@ mod tests {
     {
         let temp = tempfile::tempdir()?;
         let dir = StoreDirectory::new(MmapDirectory::open(temp.path())?);
-        let input = Path::new("input.store");
-        let path = Path::new("bytes.store");
+        let id = SegmentId::generate_random();
+        let input = store_path(id);
+        let path = store_path(SegmentId::generate_random());
         let bytes: Vec<u8> = (0..LARGE_WRITE + CHUNK + 11)
             .map(|i| (i % 251) as u8)
             .collect();
-        std::fs::write(temp.path().join(input), &bytes)?;
-        let _merge = dir.merging(temp.path(), [input.to_owned()]);
-        let mapped = dir.open_read(input)?.read_bytes()?;
-        let data = &mapped[3..];
-        let mut file = dir.open_write(path)?;
-        let first = file.write(data)?;
-        assert!((1..=CHUNK).contains(&first));
-        file.write_all(&data[first..])?;
-        file.flush()?;
-        assert_eq!(dir.open_read(path)?.read_bytes()?.as_slice(), data);
-        file.write_all(b"end")?;
-        file.terminate()?;
-        dir.sync_directory()?;
-        let final_bytes = dir.open_read(path)?.read_bytes()?;
-        assert_eq!(&final_bytes.as_slice()[..data.len()], data);
-        assert_eq!(&final_bytes.as_slice()[data.len()..], b"end");
-        Ok(())
+        std::fs::write(temp.path().join(&input), &bytes)?;
+        let _merge = dir.merging(temp.path(), [id]);
+        on_merge_thread(|| {
+            let mapped = dir.open_read(&input)?.read_bytes()?;
+            let data = &mapped[3..];
+            let mut file = dir.open_write(&path)?;
+            let first = file.write(data)?;
+            assert!((1..=CHUNK).contains(&first));
+            file.write_all(&data[first..])?;
+            file.flush()?;
+            assert_eq!(dir.open_read(&path)?.read_bytes()?.as_slice(), data);
+            file.write_all(b"end")?;
+            file.terminate()?;
+            dir.sync_directory()?;
+            let final_bytes = dir.open_read(&path)?.read_bytes()?;
+            assert_eq!(&final_bytes.as_slice()[..data.len()], data);
+            assert_eq!(&final_bytes.as_slice()[data.len()..], b"end");
+            Ok(())
+        })
     }
 }

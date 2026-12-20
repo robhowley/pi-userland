@@ -557,6 +557,9 @@ fn compact_committed(
     context: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] scheduled_backfill: bool,
 ) {
+    // Keep the scope through the existing synchronous drain, never past the lease.
+    #[cfg(target_os = "macos")]
+    let mut _store_read_ahead = None;
     let merge = (|| -> Result<()> {
         let policy = DefaultMergePolicy::default();
         let segments = engine.index.searchable_segment_metas()?;
@@ -573,14 +576,13 @@ fn compact_committed(
             // A successful merge triggers the default-policy cascade without another commit.
             writer.set_merge_policy(Box::new(policy));
             #[cfg(target_os = "macos")]
-            let _store_read_ahead = scheduled_backfill.then(|| {
-                use tantivy::index::SegmentComponent;
-                let stores = segments
-                    .iter()
-                    .filter(|segment| candidate.0.contains(&segment.id()))
-                    .map(|segment| segment.relative_path(SegmentComponent::Store));
-                engine.store_directory.merging(&engine.dir, stores)
-            });
+            {
+                _store_read_ahead = scheduled_backfill.then(|| {
+                    engine
+                        .store_directory
+                        .merging(&engine.dir, segments.iter().map(|segment| segment.id()))
+                });
+            }
             writer.merge(&candidate.0).wait()?;
         }
         Ok(())
