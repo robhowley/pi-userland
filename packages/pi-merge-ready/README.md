@@ -192,24 +192,14 @@ Example response:
 
 The included `merge-ready-loop` skill handles requests such as "make this PR ready to merge." It works one returned blocker at a time, verifies local changes, and distinguishes local fixes from blockers source control has confirmed as cleared.
 
-### Monitor other directories
+### Watch PRs in other checkouts
 
-Ask Pi to monitor a directory with `merge_ready_targets`:
+Ask Pi: “Watch the PR in `../other-worktree`.” Pi uses `merge_ready_targets` to follow the branch checked out in that directory.
 
-```ts
-merge_ready_targets({ action: 'add', cwd: '../other-worktree' });
-merge_ready_targets({ action: 'list' });
-merge_ready_targets({ action: 'remove', cwd: '../other-worktree' });
-merge_ready_targets({ action: 'clear' });
-```
+- **See updates:** Look for a labeled status in the Pi footer or the [cmux sidebar](#cmux).
+- **Manage watches:** Ask Pi to list watches, stop watching a directory, or clear all extra watches. You can watch up to eight extra directories. Watches reset when you switch sessions or reload Pi.
 
-Pi's own cwd is always implicit. `remove` and `clear` affect only extra targets. Paths are literal (no shell or `~` expansion). After stripping an optional Pi `@` prefix, the tool normalizes `.` and `..` relative to Pi's cwd for relative paths, then resolves symlinks. Git probes and the provider read use that physical directory, not its checkout root. Subdirectories and sibling worktrees remain distinct, even when they share a remote, PR, or name. Use the path from `list` to remove a directory that no longer exists.
-
-Up to eight extras per session independently follow their current branch, including before a PR exists. Each polls on the Pi session's cache interval, with an eight-second deadline for display. Extras do not delay ambient polling or one another. A read that ignores the deadline shows `Unknown` and is not retried until it settles. Its late result is discarded; the next poll reads fresh status.
-
-There are sixteen slots per Pi process, counting registered targets and unfinished reads from removed targets. Removing a target clears its display immediately. If its read is still running, its slot is released only when the read settles. When all slots are reserved, `add` returns a retryable error instead of taking a slot from an existing target. The list is not saved: `/new`, `/resume`, `/fork`, `/clone`, `/reload`, and exit clear it. `/tree` does not change it.
-
-Each extra has a `basename@number` label in the existing footer and, where cmux and Junction are active, in its own sidebar status and eligible GitHub PR notifications. `list` maps labels to full paths. Pi may clip the footer in a narrow terminal. cmux omits `No PR` pills and applies its existing TUI and settings checks using Pi's cwd. RPC clients can display footer updates but do not receive cmux updates; JSON and print modes have no background status surface. Extras never participate in auto-repair or the stack view, and `merge_ready_status` still reads only Pi's own current branch or an explicit PR URL.
+Pi keeps watching its own checkout. Extra watches never trigger auto-repair.
 
 ## Configuration
 
