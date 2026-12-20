@@ -508,8 +508,8 @@ impl HistoryPolicy {
 }
 
 const SCAN_WINDOW_ATTEMPTS: usize = 4;
-const BACKFILL_TURN_VISITS: usize = 128;
-const BACKFILL_WALK_STEPS: usize = 160;
+const BACKFILL_TURN_VISITS: usize = 64;
+const BACKFILL_WALK_STEPS: usize = 80;
 const BACKFILL_WRITER_BYTES: usize = 64_000_000;
 const BACKFILL_STAGING: Duration = Duration::from_millis(100);
 const BACKFILL_GROUP_BYTES: u64 = 6 * 1024 * 1024;
@@ -918,7 +918,10 @@ impl Scan {
     // No writer or writer lease survives a turn. One source, prepare/commit and
     // merge waits are indivisible; the staging budget is not a reply deadline.
     fn advance(&mut self, engine: &mut Chronicles, sliced: bool) -> bool {
-        if let Some(GroupOutcome::Retry(path, stamp)) = self.retries.pop_front() {
+        if let Some(outcome) = self.retries.pop_front() {
+            let GroupOutcome::Retry(path, stamp) = outcome else {
+                unreachable!("reports are drained behind the preceding retry");
+            };
             let mut writes = WriteWindow {
                 group_policy: self.policy.as_ref(),
                 scheduled_backfill: true,
@@ -1001,7 +1004,19 @@ impl Scan {
                 });
                 continue;
             };
-            let Some(item) = walk.parked.take().map(Ok).or_else(|| walk.entries.next()) else {
+            let item = if let Some(parked) = walk.parked.take() {
+                // A traversed regular file might have become a symlink while the
+                // cursor yielded. Don't use its stale type to follow a new link.
+                if !parked.path_is_symlink()
+                    && std::fs::symlink_metadata(parked.path()).is_ok_and(|meta| meta.is_symlink())
+                {
+                    continue;
+                }
+                Some(Ok(parked))
+            } else {
+                walk.entries.next()
+            };
+            let Some(item) = item else {
                 // Retry an explicitly named child if its parent walk failed.
                 if !walk.failed {
                     self.walked_dirs.extend(walk.dirs.drain(..));
@@ -1797,6 +1812,7 @@ impl Chronicles {
 mod tests {
     use super::*;
     use std::io::Write;
+    use tantivy::Directory;
 
     #[test]
     fn sliced_backfill_yields_after_first_publication_and_after_expensive_work() {
@@ -1974,6 +1990,143 @@ mod tests {
                 path.canonicalize().unwrap().to_str().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn full_backfill_group_veto_retries_one_original_stamp_per_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let index = temp.path().join("index");
+        let width = (BACKFILL_GROUP_BYTES / GROUP_SOURCE_BYTES) as usize;
+        let paths: Vec<_> = (0..width + 2)
+            .map(|i| temp.path().join(format!("source{i}.jsonl")))
+            .collect();
+        for (i, path) in paths.iter().enumerate() {
+            write_header(path, temp.path());
+            if (1..=width).contains(&i) {
+                let head = std::fs::read_to_string(path).unwrap();
+                let padding = " ".repeat(GROUP_SOURCE_BYTES as usize - head.len());
+                std::fs::write(path, format!("{}{padding}\n", head.trim_end())).unwrap();
+                assert_eq!(path.metadata().unwrap().len(), GROUP_SOURCE_BYTES);
+            }
+        }
+        let policy = json!({"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true});
+        let mut engine = Chronicles::open(&index).unwrap();
+        let mut observer = Chronicles::open(&index).unwrap();
+        engine.scan_window_elapsed = Duration::MAX;
+        let (changed_in_group, changed_in_retry) = (paths[2].clone(), paths[3].clone());
+        let mut prepares = 0;
+        engine.after_guarded_prepare = Some(Box::new(move || {
+            prepares += 1;
+            match prepares {
+                2 => append_row(&changed_in_group, r#"{"type":"custom"}"#),
+                3 => append_row(&changed_in_retry, r#"{"type":"custom"}"#),
+                _ => {}
+            }
+            Ok(())
+        }));
+        engine
+            .handle(json!({"op":"_scan_start","request":{"op":"scan_history",
+            "roots":paths,"historyPolicy":policy}}))
+            .unwrap();
+        let next = json!({"op":"_scan_next"});
+        assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+        assert_eq!(observer.status().unwrap()["sourceCount"], 1);
+        assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+        let cursor = engine.scan_cursor.as_ref().unwrap();
+        assert_eq!(cursor.report.scanned, (width + 1) as u64);
+        assert_eq!(
+            observer.status().unwrap()["sourceCount"],
+            1,
+            "no synchronous retries"
+        );
+        assert!(
+            locking::lock(&index, "writer.lock", None)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            engine
+                .index
+                .directory()
+                .acquire_lock(&tantivy::directory::INDEX_WRITER_LOCK)
+                .is_ok()
+        );
+        for path in [&paths[1], &paths[width + 1]] {
+            assert_eq!(
+                engine
+                    .handle(json!({"op":"_scan_sync","paths":[path],"historyPolicy":policy}))
+                    .unwrap(),
+                json!({"ready":false})
+            );
+        }
+        // Reject the original stamp first at opening, then also after prepare.
+        append_row(&paths[1], r#"{"type":"custom"}"#);
+        for retry in 0..width - 1 {
+            assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+            assert_eq!(
+                observer.status().unwrap()["sourceCount"],
+                1 + retry.saturating_sub(1)
+            );
+            assert_eq!(
+                engine.scan_cursor.as_ref().unwrap().report.scanned,
+                (width + 1) as u64
+            );
+        }
+        let report = loop {
+            let step = engine.handle(next.clone()).unwrap();
+            if step["done"] == true {
+                break step["result"].clone();
+            }
+        };
+        assert_eq!(report["scanned"], paths.len());
+        assert_eq!(report["indexed"], paths.len() - 3);
+        assert_eq!(report["added"], paths.len() - 3);
+        assert_eq!(report["deferred"], 3);
+        assert_eq!(report["errors"], 0);
+        assert_eq!(observer.status().unwrap()["entryCount"], paths.len() - 3);
+        let reports = report["sources"].as_array().unwrap();
+        assert_eq!(reports.len(), paths.len());
+        for (source, path) in reports.iter().zip(paths) {
+            assert_eq!(source["sourcePath"], json!(path.canonicalize().unwrap()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parked_backfill_entry_does_not_follow_a_new_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths =
+            ["first", "small", "parked"].map(|name| temp.path().join(format!("{name}.jsonl")));
+        for path in &paths {
+            write_header(path, temp.path());
+        }
+        File::options()
+            .write(true)
+            .open(&paths[2])
+            .unwrap()
+            .set_len(GROUP_SOURCE_BYTES + 1)
+            .unwrap();
+        let outside = temp.path().join("outside.jsonl");
+        write_header(&outside, temp.path());
+        let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
+        engine.scan_window_elapsed = Duration::MAX;
+        engine
+            .handle(
+                json!({"op":"_scan_start","request":{"op":"scan_history","roots":paths,
+            "historyPolicy":{"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}}}),
+            )
+            .unwrap();
+        let next = json!({"op":"_scan_next"});
+        for _ in 0..2 {
+            assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+        }
+        assert_eq!(engine.status().unwrap()["sourceCount"], 2);
+        std::fs::remove_file(&paths[2]).unwrap();
+        std::os::unix::fs::symlink(outside, &paths[2]).unwrap();
+        let reply = engine.handle(next).unwrap();
+        assert_eq!(reply["done"], true);
+        assert_eq!(reply["result"]["scanned"], 2);
+        assert_eq!(engine.status().unwrap()["sourceCount"], 2);
     }
 
     #[test]
@@ -2313,13 +2466,15 @@ mod tests {
 
     #[test]
     fn guarded_group_publication_is_atomic_and_restarts_from_committed_sources() {
-        for fault in [
-            "none",
-            "opt_out",
-            "settings_error",
-            "replace",
-            "stage",
-            "publish",
+        for (fault, sliced) in [
+            ("none", false),
+            ("opt_out", false),
+            ("settings_error", false),
+            ("replace", false),
+            ("stage", false),
+            ("publish", false),
+            ("stage", true),
+            ("publish", true),
         ] {
             let temp = tempfile::tempdir().unwrap();
             let index = temp.path().join("index");
@@ -2403,7 +2558,30 @@ mod tests {
                 Ok(())
             }));
             let mut reader = Chronicles::open(&index).unwrap();
-            let report = engine.handle(request.clone()).unwrap();
+            let report = if sliced {
+                let next = json!({"op":"_scan_next"});
+                engine
+                    .handle(json!({"op":"_scan_start","request":request}))
+                    .unwrap();
+                assert_eq!(engine.handle(next.clone()).unwrap(), json!({"done":false}));
+                let mut step = engine.handle(next.clone()).unwrap();
+                if fault == "stage" {
+                    assert_eq!(step["done"], false);
+                    assert_eq!(reader.status().unwrap()["sourceCount"], 1);
+                    for count in [2, 3] {
+                        step = engine.handle(next.clone()).unwrap();
+                        assert_eq!(step["done"], false);
+                        assert_eq!(reader.status().unwrap()["sourceCount"], count);
+                    }
+                    step = engine.handle(next).unwrap();
+                }
+                // A failed metadata commit has a final error for every member,
+                // never a retry, even though the scan has yielded before.
+                assert_eq!(step["done"], true, "{fault}: {step}");
+                step["result"].clone()
+            } else {
+                engine.handle(request.clone()).unwrap()
+            };
             drop(engine);
             if fault == "publish" {
                 std::fs::remove_dir(&meta).unwrap();

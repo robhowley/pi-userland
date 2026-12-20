@@ -17,7 +17,7 @@ import { runDaemon } from '../dist/extensions/chronicles/service/server.js';
 
 const binary = process.env.PI_CHRONICLES_TEST_BIN ?? nativeBinary();
 const options = { skip: !existsSync(binary) || process.platform === 'win32', timeout: 15_000 };
-const guardedTurnLimit = 128;
+const guardedTurnLimit = 64;
 const isStep = ({ op }) => op === '_scan_next';
 const isLive = ({ op }) => op === 'sync' || op === '_scan_sync';
 
@@ -286,7 +286,9 @@ test(
         ].map((name) => path.join(temp, name));
         await Promise.all([first, target, middle, older, tail].map((root) => fs.mkdir(root)));
         const tailCount = 3 * guardedTurnLimit;
-        await group(first, guardedTurnLimit, temp, 'firstseed');
+        // Keep the target's scan record inside the 100-detail report limit.
+        const firstCount = 32;
+        await group(first, firstCount, temp, 'firstseed');
         const file = await session(target, 'target', temp, 'targetseed');
         const seedSize = (await fs.stat(file)).size;
         const alias = path.join(temp, 'live-alias.jsonl');
@@ -329,7 +331,7 @@ test(
           );
           visits = now;
         }
-        assert.equal(await count('firstseed'), guardedTurnLimit);
+        assert.equal(await count('firstseed'), firstCount);
         assert.equal(await count('olderseed'), 0);
         assert.ok(dispatches.filter(isLive).every(({ paths }) => paths[0] === olderFile));
 
@@ -388,7 +390,7 @@ test(
         const backfill = await result(scan);
         assert.equal(backfill.busy, false);
         assert.equal(backfill.errors, 0);
-        const indexed = 3 * guardedTurnLimit + 2 + tailCount;
+        const indexed = firstCount + 2 * guardedTurnLimit + 2 + tailCount;
         assert.equal(backfill.scanned, indexed + 1);
         assert.equal(backfill.indexed, indexed);
         assert.equal(
