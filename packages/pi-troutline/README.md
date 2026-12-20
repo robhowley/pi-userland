@@ -41,6 +41,7 @@ Bounce around the channels. Your agents will still be there with your conversati
 - Need to stop a Pi mid-turn? Swing a trout. In the channel, `/slap review` interrupts the `review` agent without stopping the others.
 - Click `!` by a room when a browser Pi needs an answer.
 - Use `/paste` to pick a message from the room and quote it to a browser Pi. You can edit the draft before sending.
+- Edit queue messages with **Alt+↑**.
 - Use `/export` for HTML or `/export --jsonl` for native Pi JSONL from the current ready, idle browser worker. In a shared room these commands use the primary worker; use `/export <nick>` or `/export --jsonl <nick>` for another member. The raw JSONL contains the active Pi branch, may include tool inputs and outputs, and is not the board’s chat history.
 - Type `/` for suggestions or send `/help` for the rest.
 
