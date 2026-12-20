@@ -2282,7 +2282,10 @@ test('shared enrollment checks the headed primary and restart resumes only the r
   );
   room = await sharedRoom('patch');
   expect(await roomSend(room, '/open --nick review', 'review')).toEqual({ ok: true });
-  await waitFor(async () => (await sharedRoom('patch')).members[1]!.online, 'only guest reopened');
+  await waitFor(async () => {
+    const member = (await sharedRoom('patch')).members[1]!;
+    return member.online && member.sessionCommands;
+  }, 'reopened guest supports session commands');
   const paths = await worker.workerStarts();
   expect(paths).toHaveLength(starts.length + 1);
   const reopened = paths.at(-1);
