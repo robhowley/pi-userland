@@ -65,24 +65,22 @@ export function createMergeReadyUrlStatusReader(
 export async function getMergeReadyStatus(
   options: GetMergeReadyStatusOptions,
 ): Promise<MergeReadyStatus> {
+  if (options.url === undefined) return getCurrentBranchStatus(options);
+
   const generatedAt = options.generatedAt ?? options.now?.() ?? new Date();
-
-  if (options.url !== undefined) {
-    const providers = createMergeReadyProviders(options.exec, options.providers);
-    const selection = resolveMergeReadyProviderForUrl(options.url, providers);
-    const target: MergeReadyUrlTarget = selection
-      ? { mode: 'url', ...selection.target }
-      : assertValidGitHubPullRequestUrl(options.url);
-    return getUrlStatus(options, generatedAt, target, selection);
-  }
-
-  return getCurrentBranchStatus(options, generatedAt);
+  const providers = createMergeReadyProviders(options.exec, options.providers);
+  const selection = resolveMergeReadyProviderForUrl(options.url, providers);
+  const target: MergeReadyUrlTarget = selection
+    ? { mode: 'url', ...selection.target }
+    : assertValidGitHubPullRequestUrl(options.url);
+  return getUrlStatus(options, generatedAt, target, selection);
 }
 
-async function getCurrentBranchStatus(
-  options: GetMergeReadyStatusOptions,
-  generatedAt: string | Date,
+export async function getCurrentBranchStatus(
+  options: Omit<GetMergeReadyStatusOptions, 'url'>,
+  pollSignal?: AbortSignal,
 ): Promise<MergeReadyStatus> {
+  const generatedAt = options.generatedAt ?? options.now?.() ?? new Date();
   let githubPr: MergeReadyGitHubPullRequest | undefined;
   const providers = createMergeReadyProviders(options.exec, options.providers, (pr) => {
     githubPr = pr;
@@ -91,6 +89,7 @@ async function getCurrentBranchStatus(
     exec: options.exec,
     ...withOptionalCwd(options.cwd),
     ...withOptionalTimeout(options.timeout),
+    preserveCwd: pollSignal !== undefined,
   });
   const selection =
     gitFacts.repository.kind === 'git' && selectedRemote.kind === 'known'
@@ -107,9 +106,10 @@ async function getCurrentBranchStatus(
       mode: 'ambient',
       remote: { name: selectedRemote.name, url: selectedRemote.url },
       repository: selection.repository,
-      cwd: gitFacts.repository.root,
+      cwd: pollSignal ? (options.cwd ?? gitFacts.repository.root) : gitFacts.repository.root,
     },
     options.timeout,
+    pollSignal,
   );
   const status = createStatusFromProviderResult(result, target, generatedAt);
   if (githubPr) pinGitHubStackRoute(status, githubPr, gitFacts.repository.root);

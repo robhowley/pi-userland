@@ -41,6 +41,7 @@ export type MergeReadyStatusBarContext = MergeReadyAutoContext & {
   cwd: string;
   hasUI?: boolean;
   isProjectTrusted?: () => boolean;
+  mode?: string;
   ui?: {
     setStatus: (key: string, status?: string) => void;
     notify?: (message: string, level?: 'info' | 'warning' | 'error') => void;
@@ -240,7 +241,7 @@ export function registerMergeReadyStatusBar(
     await publisher?.shutdown();
     if (generation !== runtime.generation) return;
     const projectTrusted = ctx.isProjectTrusted?.() ?? false;
-    const mode = resolveMergeReadyStatusBarMode(ctx);
+    const mode = ctx.mode;
     let events: MergeReadyCmuxEventEmitter | undefined;
     try {
       events = pi.events;
@@ -382,6 +383,17 @@ function renderStatusBar(
   runtime: MergeReadyStatusBarRuntime,
   gitHubStackRoute = false,
 ): string {
+  const auto =
+    status.target.mode === 'current_branch' ? runtime.auto?.presentation(status) : undefined;
+  if (auto?.repairing) return `🟠 ${formatStatusPrPrefix(status)}Repairing · ${auto.reason}`;
+  return `${renderMergeReadyBadge(status, gitHubStackRoute)}${auto?.enabled ? ' · Auto' : ''}`;
+}
+
+export function renderMergeReadyBadge(
+  status: MergeReadyStatus | null,
+  gitHubStackRoute = false,
+): string {
+  if (!status) return UNKNOWN_STATUS_BAR_TEXT;
   const badgeId = selectMergeReadyBadgeId(status);
   let stackCaption = status.pr?.mergeRoute === 'stack' ? status.summary : undefined;
   if (gitHubStackRoute && badgeId === 'ready' && status.pr) {
@@ -393,12 +405,11 @@ function renderStatusBar(
   const specialCase = renderStatusBarSpecialCase(status, badgeId, stackCaption);
   const icon = specialCase?.icon ?? BADGE_ICON_BY_ID[badgeId];
   const caption = specialCase?.caption ?? renderStatusBarText(status, badgeId, stackCaption);
-  const prPrefix = status.pr ? `#${String(status.pr.number)} ` : '';
+  return `${icon} ${formatStatusPrPrefix(status)}${caption}`;
+}
 
-  const auto =
-    status.target.mode === 'current_branch' ? runtime.auto?.presentation(status) : undefined;
-  if (auto?.repairing) return `🟠 ${prPrefix}Repairing · ${auto.reason}`;
-  return `${icon} ${prPrefix}${caption}${auto?.enabled ? ' · Auto' : ''}`;
+function formatStatusPrPrefix(status: MergeReadyStatus): string {
+  return status.pr ? `#${String(status.pr.number)} ` : '';
 }
 
 function renderStatusBarSpecialCase(
@@ -786,11 +797,6 @@ function resolveMergeReadyStatusBarRuntimeSettings(options: {
     ttlMs: config.cacheTTLSeconds * 1_000,
     diagnosticsEnabled: config.enableStatusBarDiagnostics,
   };
-}
-
-function resolveMergeReadyStatusBarMode(ctx: MergeReadyStatusBarContext): string | undefined {
-  const mode = (ctx as MergeReadyStatusBarContext & { mode?: unknown }).mode;
-  return typeof mode === 'string' ? mode : undefined;
 }
 
 function resolveNowMs(value: number | Date | undefined): number {

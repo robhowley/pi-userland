@@ -119,13 +119,18 @@ export async function readMergeReadyProvider(
   provider: MergeReadyProvider,
   input: MergeReadyProviderReadInputWithoutTimeout,
   requestedTimeout?: number,
+  pollSignal?: AbortSignal,
 ): Promise<MergeReadyProviderReadResult> {
   const timeoutMs = normalizeTimeout(requestedTimeout);
   const publicInput = { ...input, timeoutMs } as MergeReadyProviderReadInput;
-  const promise = Promise.resolve().then(() => provider.read(publicInput));
+  const promise = Promise.resolve().then(() => {
+    pollSignal?.throwIfAborted();
+    return provider.read(publicInput);
+  });
   let result: MergeReadyProviderReadResult;
   try {
-    result = await withTimeout(promise, timeoutMs, provider.id);
+    // A monitor owns its deadline and must account for the read until it actually settles.
+    result = await (pollSignal ? promise : withTimeout(promise, timeoutMs, provider.id));
   } catch (error) {
     if (isProviderTimeout(error)) throw error;
     throw new Error(

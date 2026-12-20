@@ -112,7 +112,7 @@ export async function discoverMergeReadyGitFacts(
 }
 
 export async function discoverMergeReadyGitContext(
-  options: GetMergeReadyGitFactsOptions,
+  options: GetMergeReadyGitFactsOptions & { preserveCwd?: boolean },
 ): Promise<{ facts: MergeReadyGitLocalFacts; selectedRemote: MergeReadySelectedRemoteFact }> {
   const issues: MergeReadyGitCommandIssue[] = [];
   const cwd = await resolveCwd(options, issues);
@@ -170,7 +170,7 @@ export async function discoverMergeReadyGitContext(
     };
   }
 
-  const gitCwd = repositoryRoot;
+  const gitCwd = (options.preserveCwd ? commandCwd : undefined) ?? repositoryRoot;
   const branch = await resolveCurrentBranch(options.exec, gitCwd, options.timeout, issues);
   const { selectedRemote, remoteName } = await resolveSelectedRemote(
     options.exec,
