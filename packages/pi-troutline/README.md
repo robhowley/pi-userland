@@ -10,7 +10,7 @@ From the root of this repo:
 npm install -g ./packages/pi-troutline
 ```
 
-You'll need Node.js 20+ on macOS or Linux.
+You'll need Node.js 20+ on macOS or Linux. Browser workers require a stable Pi 1.x release, 1.9.0 or newer. Troutline checks the selected worker executable before opening its session. This requirement does not apply to attached terminals.
 
 You can start Troutline from any folder. Start it in your project to make that folder the default for new rooms:
 

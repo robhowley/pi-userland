@@ -104,7 +104,7 @@ test.each([false, true])(
     await waitFor(async () => (await prompts()).length === 2, 'second text steers the first turn');
     const records = await prompts();
     expect(records.map(({ message }) => message)).toEqual([first, 'second queued text']);
-    expect(records.map(({ streamingBehavior }) => streamingBehavior)).toEqual([undefined, 'steer']);
+    expect(records.map(({ streamingBehavior }) => streamingBehavior)).toEqual(['steer', 'steer']);
     expect(new Set(records.map(({ id }) => id)).size).toBe(2);
     expect(await control('work', 'clearQueue')).toEqual({ ok: true, steering: 1, followUp: 0 });
     await send('work', '/stop');
@@ -148,11 +148,19 @@ test.each(['success', 'failed', 'missing'] as const)(
       expect((await state('work'))?.queuedPromptIds).toEqual([id]);
       await harness.request('/__test/tick/1');
       expect(await compact).toEqual({ ok: false, error: 'timeout' });
-      expect((await state('work'))?.queuedPromptIds).toBeUndefined();
-      expect(JSON.stringify(await messages('work'))).toContain('1 queued prompt was not sent');
+      expect((await state('work'))?.queuedPromptIds).toEqual([id]);
+      expect(await prompts()).toEqual([]);
       await worker.releaseReply('compact');
       await waitFor(async () => (await state('work'))?.status === 'idle', 'late compaction end');
-      expect(await prompts()).toEqual([]);
+      await waitFor(
+        async () => !(await state('work'))?.queuedPromptIds,
+        'late exact receipt releases text',
+      );
+      expect((await compactRows()).map(({ text }) => text)).toEqual([
+        'work started compacting the conversation.',
+        'work finished compacting the conversation.',
+      ]);
+      expect((await prompts()).map((r) => r.message)).toEqual([text]);
       return;
     }
 
@@ -168,7 +176,9 @@ test.each(['success', 'failed', 'missing'] as const)(
       outcome === 'success' ? { ok: true } : { ok: false, error: 'failed' },
     );
     await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'queued prompt receipt');
-    expect(await prompts()).toEqual([{ id: expect.any(String), type: 'prompt', message: text }]);
+    expect(await prompts()).toEqual([
+      { id: expect.any(String), type: 'prompt', message: text, streamingBehavior: 'steer' },
+    ]);
     expect(await humanPromptIds(text)).toEqual([id]);
   },
 );
@@ -844,8 +854,8 @@ test('shared native admission racing compaction is rejected once, without joinin
   ).toEqual([
     ['hold run', 'steer'],
     ['racing prompt', 'steer'],
-    ['held first', undefined],
-    ['held second', undefined],
+    ['held first', 'steer'],
+    ['held second', 'steer'],
   ]);
 });
 
@@ -939,7 +949,7 @@ test.each([false, true])(
     );
     expect(
       (await wire('prompt')).map(({ message, streamingBehavior }) => [message, streamingBehavior]),
-    ).toEqual(expected.map((message) => [message, undefined]));
+    ).toEqual(expected.map((message) => [message, 'steer']));
   },
   10000,
 );
@@ -995,7 +1005,10 @@ test.each([
     await setupBoard();
     const worker = await startUiWorker();
     const compacting = async () => (await state('work'))?.status === 'compacting';
-    const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+    const prompts = async () =>
+      (await worker.commands()).filter(({ type }) =>
+        ['prompt', 'steer', 'follow_up'].includes(type),
+      );
     const publish = (...events: object[]) => emitWorkerUi(worker.options.TEST_RPC_GATE, ...events);
     await worker.start('work');
     await worker.configureCommands({
@@ -1030,11 +1043,15 @@ test.each([
     }
     await waitFor(async () => (await prompts()).length === 3, 'remaining prompts dispatched');
     expect(
-      (await prompts()).map(({ message, streamingBehavior }) => [message, streamingBehavior]),
+      (await prompts()).map(({ message, type, streamingBehavior }) => [
+        message,
+        type,
+        streamingBehavior,
+      ]),
     ).toEqual([
-      ['first', undefined],
-      ['second', willRetry ? 'steer' : undefined],
-      ['third', willRetry ? 'steer' : undefined],
+      ['first', 'prompt', 'steer'],
+      ['second', willRetry ? 'steer' : 'prompt', willRetry ? undefined : 'steer'],
+      ['third', willRetry ? 'steer' : 'prompt', willRetry ? undefined : 'steer'],
     ]);
   },
 );
@@ -1057,7 +1074,10 @@ test.each([
       room ? roomSend(room, 'review: ' + text, 'review') : send('work', text);
     const status = async () =>
       room ? (await sharedRoom('work')).members[1]?.status : (await state('work'))?.status;
-    const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
+    const prompts = async () =>
+      (await worker.commands()).filter(({ type }) =>
+        ['prompt', 'steer', 'follow_up'].includes(type),
+      );
     const publish = (...events: object[]) => emitMemberEvents(pid, ...events);
     expect(await post('hold run')).toMatchObject({ ok: true });
     await waitFor(async () => (await status()) === 'thinking...', 'running');
@@ -1067,6 +1087,14 @@ test.each([
     expect(await post('held text')).toEqual({ ok: true, disposition: 'queued' });
     expect((await prompts()).map((p) => p.message)).toEqual(['hold run']);
 
+    if (room) {
+      expect(
+        await control('work', 'followUp', { ...fenced(room, 'review'), text: 'held follow-up' }),
+      ).toMatchObject({ ok: true, disposition: 'queued' });
+      expect(await state('work')).toMatchObject({
+        recallablePromptIds: await humanPromptIds('held text'),
+      });
+    }
     // The end event is not enough if get_state still reports maintenance.
     if (willRetry) await worker.configureCommands({ compacting: true });
     const reads = async () =>
@@ -1083,9 +1111,15 @@ test.each([
 
     if (willRetry) await worker.configureCommands({});
     else await publish({ type: 'agent_settled' });
-    await waitFor(async () => (await prompts()).length === 2, 'held text reaches its Pi');
+    await waitFor(
+      async () => (await prompts()).length === (room ? 3 : 2),
+      'held text reaches its Pi',
+    );
+    if (room)
+      expect((await prompts())[2]).toMatchObject({ type: 'follow_up', message: 'held follow-up' });
     expect((await prompts())[1]).toMatchObject({ message: 'held text' });
-    expect((await prompts())[1].streamingBehavior).toBe(willRetry ? 'steer' : undefined);
+    expect((await prompts())[1].type).toBe(willRetry ? 'steer' : 'prompt');
+    expect((await prompts())[1].streamingBehavior).toBe(willRetry ? undefined : 'steer');
     if (willRetry) {
       const queueScope = room ? fenced(room, 'review') : {};
       if (room) {
@@ -1099,7 +1133,7 @@ test.each([
       expect(await control('work', 'clearQueue', queueScope)).toEqual({
         ok: true,
         steering: 1,
-        followUp: room ? 1 : 0,
+        followUp: room ? 2 : 0,
       });
       await publish({ type: 'agent_settled' });
     } else {
@@ -1128,7 +1162,9 @@ test('board-held text does not expire while same-session state still reports com
   const held = async () => (await state('work'))?.queuedPromptIds;
   const reads = async () => (await worker.commands()).filter((r) => r.type === 'get_state').length;
   const prompts = async () =>
-    (await worker.commands()).filter((r) => r.type === 'prompt').map((r) => r.message);
+    (await worker.commands())
+      .filter((r) => ['prompt', 'steer', 'follow_up'].includes(r.type))
+      .map((r) => r.message);
   const tick = (ms: number) => harness.request(`/__test/tick/${ms}`);
   const start = { type: 'compaction_start', reason: 'overflow' };
   const end = { type: 'compaction_end', reason: 'overflow', willRetry: true };
@@ -1233,6 +1269,15 @@ test.each([false, true])('reports a lost receipt without replay (timeout: %s)', 
       expect(new Set((await state('work'))?.queuedPromptIds)).toEqual(new Set([unknown, unsent]));
       expect(JSON.stringify(await messages('work'))).not.toContain('delivery unknown');
       await harness.request('/__test/tick/1');
+      expect((await state('work'))?.controlView).toBe(before?.controlView);
+      expect((await prompts()).map((r) => r.message)).toEqual(['possibly sent']);
+      expect(await control('work', 'clearQueue')).toMatchObject({ ok: true });
+      expect((await state('work'))?.queuedPromptIds).toEqual([unknown]);
+      await worker.releaseReply('ack');
+      await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'late exact ack');
+      expect((await prompts()).map((r) => r.message)).toEqual(['possibly sent']);
+      expect((await state('work'))?.controlView).toBe(before?.controlView);
+      return;
     }
     await waitFor(
       () => [unknown, unsent].every((id) => promptSuffix(browser, id!) === undefined),
@@ -1692,7 +1737,7 @@ function typedRoomCompact(room: SharedRoom, fields: Record<string, unknown> = {}
 
 test('shared compact ingresses require the intended member and verify supplied scope', async () => {
   await setupBoard();
-  const worker = await startControlWorker('1.1.0', undefined, false, (options) =>
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
     harness.startBoard({ ...options, TEST_SESSION_TRACE: '2' }),
   );
   const room = await enroll(worker, 'work');
@@ -1809,7 +1854,15 @@ test('shared compact writes before text queued behind its held preflight', async
   await waitFor(async () => (await compactWire()).length === 2, 'queued prompt flushed');
   expect(await compactWire()).toEqual([
     { pid, record: { type: 'compact', id: expect.any(String) } },
-    { pid, record: { type: 'prompt', id: expect.any(String), message: 'queued text' } },
+    {
+      pid,
+      record: {
+        type: 'prompt',
+        id: expect.any(String),
+        message: 'queued text',
+        streamingBehavior: 'steer',
+      },
+    },
   ]);
 });
 
@@ -1903,7 +1956,7 @@ test.each([
             : outcome === 'declined'
               ? 'failed'
               : 'unknown',
-    ...((outcome === 'timeout' || outcome === 'malformed') && {
+    ...(outcome === 'malformed' && {
       quarantineTokens: [expect.any(String), expect.any(String)],
     }),
   });
@@ -2013,7 +2066,7 @@ test.each([
 });
 
 test.each(['unchanged', 'same text', 'back to empty', 'IME'])(
-  'a lost command receipt restores only its own blank composer (%s)',
+  'a lost compact receipt neither restores the command nor overwrites subsequent edits (%s)',
   async (edit) => {
     await setupBoard();
     const worker = await startControlWorker('1.9.0');
@@ -2054,13 +2107,13 @@ test.each(['unchanged', 'same text', 'back to empty', 'IME'])(
       }
       receipt.resolve();
       await pending;
-      expect(input.value).toBe(['unchanged', 'same text'].includes(edit) ? text : '');
+      expect(input.value).toBe(edit === 'same text' ? text : '');
       expect(node('controlResult').textContent).toContain('Compaction outcome unknown for review');
       if (edit === 'unchanged') {
         const confirm = vi.fn(() => false);
         await run('composerKey(event)', { event: draftKey('Enter'), confirm });
-        expect(confirm).toHaveBeenCalledOnce();
-        expect(input.value).toBe(text);
+        expect(confirm).not.toHaveBeenCalled();
+        expect(input.value).toBe('');
       }
       expect(posts).toBe(1);
       expect(node('localPrompts').textContent).toBe('');
@@ -2144,7 +2197,7 @@ test('screenshot preparation preserves unsubmitted edits, but upload consumes th
 
 test('shared compact composer previews the recipient and keeps /session separate', async () => {
   await setupBoard();
-  const worker = await startControlWorker('1.2.0', undefined, false, (options) =>
+  const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
     harness.startBoard({ ...options, TEST_SESSION_TRACE: '2', TEST_RPC_UI: '1' }),
   );
   const room = await enroll(worker, 'work');

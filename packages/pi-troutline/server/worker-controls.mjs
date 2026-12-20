@@ -27,7 +27,6 @@ import {
   isThinkingLevel,
   parseControl,
   sessionReadout,
-  supportsSessionSettings,
   supportsWorkerSessionCommands,
   THINKING_LEVELS,
 } from './control-protocol.mjs';
@@ -39,6 +38,8 @@ import {
 const switches = new Set(['new_session', 'switch_session', 'fork', 'clone']);
 const interactiveCommands = new Set([
   'prompt',
+  'steer',
+  'follow_up',
   'reload',
   ...switches,
   'compact',
@@ -53,8 +54,9 @@ const EXPORT_BYTE_LIMIT = 32 * 1024 * 1024;
 /**
  * @param {number} [timeout]
  * @param {(data: Record<string, unknown> | undefined) => void} [onSuccess]
+ * @param {() => void} [onTimeout] Report a browser deadline without retiring this command.
  */
-export function waitForReply(target, expected, signal, write, timeout, onSuccess) {
+export function waitForReply(target, expected, signal, write, timeout, onSuccess, onTimeout) {
   timeout ??=
     expected === 'new_session'
       ? 20_000
@@ -68,7 +70,9 @@ export function waitForReply(target, expected, signal, write, timeout, onSuccess
     const id = `troutline-control-${randomUUID()}`;
     const interactive = !!target.ui && interactiveCommands.has(expected);
     const hardDeadline = performance.now() + UI_WAIT_LIMIT + timeout;
-    let timer, held;
+    let timer,
+      held,
+      expired = false;
     let reportWait = expected === 'new_session' && !!target.updateNewSessionWait;
     const noticeTimers = [];
     let noticeShown = false;
@@ -93,7 +97,7 @@ export function waitForReply(target, expected, signal, write, timeout, onSuccess
     }
     function updateDeadline() {
       const waiting = interactive && target.ui.waiting;
-      if (held === waiting) return;
+      if (!Number.isFinite(timeout) || held === waiting || expired) return;
       held = waiting;
       clearTimeout(timer);
       clearNotices();
@@ -101,7 +105,11 @@ export function waitForReply(target, expected, signal, write, timeout, onSuccess
       const now = performance.now();
       const left = hardDeadline - now;
       const duration = held ? left : Math.min(left, timeout);
-      timer = setTimeout(() => finish(failed('timeout')), duration);
+      timer = setTimeout(() => {
+        expired = true;
+        if (onTimeout) onTimeout();
+        else finish(failed('timeout'));
+      }, duration);
       if (held || !reportWait) return;
       for (const seconds of [5, 10, 15]) {
         if (seconds * 1000 >= duration) break;
@@ -133,35 +141,72 @@ export function disconnectControls(target) {
 
 /**
  * @param {WorkerCommand} command
- * @param {{onSuccess?: (data: Record<string, unknown> | undefined) => void, timeout?: number, jsonlExport?: boolean}} [options]
+ * @param {{onSuccess?: (data: Record<string, unknown> | undefined) => void, timeout?: number, jsonlExport?: boolean, onTimeout?: () => void}} [options]
  */
 export async function rpc(
   worker,
   command,
   signal = worker.lifetime.signal,
-  { onSuccess, timeout, jsonlExport } = {},
+  { onSuccess, timeout, jsonlExport, onTimeout } = {},
 ) {
   // Compact replies follow completion. Image prompts can take longer to acknowledge.
   if (command.type === 'compact') timeout ??= COMPACT_RPC_TIMEOUT;
   if (command.type === 'prompt' && command.images?.length) timeout ??= 20_000;
+  const { type } = command;
   const reply = await waitForReply(
     worker,
-    command.type,
+    type,
     signal,
     (id) => {
-      if (command.type === 'prompt') worker.unsettled.add(id);
-      if (jsonlExport && command.type === 'get_entries') worker.replies.get(id).jsonlExport = true;
+      if (jsonlExport && type === 'get_entries') worker.replies.get(id).jsonlExport = true;
       worker.proc.stdin.write(JSON.stringify({ ...command, id }) + '\n');
     },
     timeout,
     onSuccess,
+    onTimeout,
   );
-  if (!command.type.startsWith('get_') && ['timeout', 'disconnected'].includes(reply.error)) {
+  if (!type.startsWith('get_') && ['timeout', 'disconnected'].includes(reply.error)) {
     // A late mutation can still run after a later get_state reported idle.
     worker.unconfirmedMutation = true;
     worker.updateDialogScope();
   }
   return reply;
+}
+
+// Only overflow recovery queues into the imminent retry without starting a new turn.
+export function writeWorkerText(
+  worker,
+  message,
+  mode,
+  { retry = false, rowId, timeout, onSuccess, onTimeout } = {},
+) {
+  const type = retry ? (mode === 'followUp' ? 'follow_up' : 'steer') : 'prompt';
+  return waitForReply(
+    worker,
+    type,
+    worker.lifetime.signal,
+    (id) => {
+      Object.assign(worker.replies.get(id), { textWrite: true, rowId });
+      worker.activityEpoch++;
+      const failedWrite = (err) => {
+        if (err)
+          worker.stopWorker('prompt write failed: ' + (err.code || 'unknown error code'), {
+            promptWriteFailed: true,
+          });
+      };
+      try {
+        worker.proc.stdin.write(
+          JSON.stringify({ type, id, message, ...(!retry && { streamingBehavior: mode }) }) + '\n',
+          failedWrite,
+        );
+      } catch (err) {
+        failedWrite(err);
+      }
+    },
+    timeout,
+    onSuccess,
+    onTimeout,
+  );
 }
 
 function unconfirmedReply(worker) {
@@ -378,13 +423,12 @@ export function probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChi
           // This version floor also covers prompt replies with a disposition.
           if (!err) {
             const version = stdout.trim();
-            if (supportsWorkerSessionCommands(version)) return resolve('native-new');
-            return resolve(supportsSessionSettings(version) ? 'supported' : 'unsupported');
+            return resolve(supportsWorkerSessionCommands(version) ? 'supported' : 'unsupported');
           }
           if (err.killed && err.signal === 'SIGKILL') return resolve('timeout');
           // EAGAIN is a temporary spawn failure; 75 is EX_TEMPFAIL.
           if (err.code === 'EAGAIN' || err.code === 75) return resolve('temporary failure');
-          resolve('failed');
+          resolve(['ENOENT', 'EACCES', 'ENOEXEC'].includes(err.code) ? err.code : 'failed');
         },
       ),
     );
@@ -453,6 +497,7 @@ export async function runWorkerSettingsPicker(worker, { action, picker }, signal
   if (choice !== undefined && !validOffer()) return failed('stale');
   if (choice === undefined) worker.sessionChoices.delete(action);
 
+  const epoch = worker.activityEpoch;
   const before = await rpc(worker, { type: 'get_state' }, signal);
   if (!stillCurrent()) return failed('stale');
   const snapshot = before.ok && workerState(before.data);
@@ -468,10 +513,10 @@ export async function runWorkerSettingsPicker(worker, { action, picker }, signal
     if (worker.ui.waiting) return failed('needs-reply');
     if (model) {
       if (
+        worker.activityEpoch !== epoch ||
         worker.activity !== 'idle' ||
         worker.compacting ||
         worker.reservation ||
-        worker.unsettled.size ||
         worker.deferred?.inFlight ||
         worker.deferred?.messages.length
       )
@@ -562,16 +607,12 @@ function thinkingLevels(levels) {
 }
 
 /** @param {Control} control @returns {Promise<ControlResult>} */
-export async function runWorkerControl(worker, control, signal, admitCompact) {
+export async function runWorkerControl(worker, control, signal, admitCompact, onTimeout) {
   const { action } = control;
   if (action === 'steer' || action === 'followUp') {
     // Dedicated RPC steer/follow_up can leave an idle queue stranded. Prompt
     // with a delivery mode atomically lets Pi queue or start an idle turn.
-    const reply = await rpc(
-      worker,
-      { type: 'prompt', message: control.text, streamingBehavior: action },
-      signal,
-    );
+    const reply = await writeWorkerText(worker, control.text, action, { onTimeout });
     if (!reply.ok) return reply;
     const disposition = reply.data?.disposition;
     return disposition === 'queued' || disposition === 'started' || disposition === 'handled'
@@ -593,10 +634,14 @@ export async function runWorkerControl(worker, control, signal, admitCompact) {
   if ((action === 'model' || action === 'thinking') && !worker.sessionSettings)
     return failed('unsupported');
   if (action === 'thinking') return setWorkerThinking(worker, control.level, signal);
+  const epoch = worker.activityEpoch;
   const current = admitCompact
     ? await rpc(worker, { type: 'get_state' }, signal)
     : await readWorkerState(worker, signal);
   const snapshot = workerState(current.data);
+  if (action === 'compact' && current.ok && !matchesWorkerSession(worker, current.data))
+    return failed('unverified');
+  if (action === 'compact' && current.ok && epoch !== worker.activityEpoch) return failed('busy');
   if (admitCompact) {
     // The shared owner rechecks its reservation and exact session after the live read.
     const blocked = admitCompact(current, snapshot);
@@ -612,7 +657,7 @@ export async function runWorkerControl(worker, control, signal, admitCompact) {
   if (action === 'model') return setWorkerModel(worker, control, signal);
   if (action === 'compact') {
     // Pi starts manual compact by aborting. There is no atomic idle-only RPC.
-    const reply = await rpc(worker, { type: 'compact' }, signal);
+    const reply = await rpc(worker, { type: 'compact' }, signal, { onTimeout });
     if (reply.ok) {
       if (isCount(reply.data?.tokensBefore)) return { ok: true };
       const malformed = unconfirmedReply(worker);
@@ -873,6 +918,12 @@ export function acceptWorkerReply(worker, record, heldEventCount) {
     return;
   }
   if (typeof record.success !== 'boolean') return;
+  if (
+    pending.textWrite &&
+    record.success &&
+    !['started', 'queued', 'handled'].includes(record.data?.disposition)
+  )
+    return;
   // Raw data is for local projection only. Provider errors never leave this adapter.
   if (!record.success) return pending.finish(failed('failed'));
   const reply = { ok: true, data: isRecord(record.data) ? record.data : undefined };

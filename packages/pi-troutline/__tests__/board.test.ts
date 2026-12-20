@@ -1765,9 +1765,9 @@ async function startupNotices(channel: string) {
 }
 
 test.each([
-  ['override ENOENT', 'could not spawn worker (ENOENT)', 'Check that PI_TROUTLINE_PI'],
-  ['PATH ENOENT', 'could not spawn worker (ENOENT)', 'Check that pi is executable'],
-  ['missing host entry', 'worker exited before RPC ready (exit 1)', 'Check the host Pi entry'],
+  ['override ENOENT', 'Pi version check: ENOENT', 'Check that PI_TROUTLINE_PI'],
+  ['PATH ENOENT', 'Pi version check: ENOENT', 'Check that pi is executable'],
+  ['missing host entry', 'Pi version check: failed', 'Check the host Pi entry'],
   ['early exit', 'worker exited before RPC ready (exit 127)', undefined],
   ['early signal', 'worker exited before RPC ready (signal SIGTERM)', undefined],
   ['reject', 'get_state was rejected', undefined],
@@ -1786,9 +1786,13 @@ test.each([
     });
   } else if (failure === 'early exit' || failure === 'early signal') {
     const exit = failure === 'early exit' ? 'exit 127' : 'kill -TERM $$';
-    await fs.writeFile(exe, `#!/bin/sh\necho fixture-private-stderr-2f6e >&2\n${exit}\n`, {
-      mode: 0o755,
-    });
+    await fs.writeFile(
+      exe,
+      `#!/bin/sh\nif [ "$1" = --version ]; then echo 1.9.0; exit; fi\necho fixture-private-stderr-2f6e >&2\n${exit}\n`,
+      {
+        mode: 0o755,
+      },
+    );
   }
   const launch =
     failure === 'missing host entry'
@@ -1825,7 +1829,7 @@ test.each([
     expect(text).toContain(`override: executable ${JSON.stringify(exe)}`);
     expect(text).not.toMatch(/host entry|PATH/);
   }
-  if (failure.endsWith('ENOENT')) {
+  if (failure.endsWith('ENOENT') || failure === 'missing host entry') {
     expect(text).toContain('stderr absent');
     expect(text).not.toMatch(/spawn \+|get_state write attempted/);
   } else {
@@ -1838,7 +1842,7 @@ test.each([
   }
 });
 
-test('solo browser send-to-wake is queued until the matching legacy prompt reply', async () => {
+test('solo browser send-to-wake is queued until the matching native prompt reply', async () => {
   await setupBoard();
   const worker = await startControlWorker();
   await worker.start('work');
@@ -1849,7 +1853,7 @@ test('solo browser send-to-wake is queued until the matching legacy prompt reply
   const echo = 'fixture saw the startup prompt';
   await worker.configureCommands({
     holdStartedAck: text,
-    legacyPromptAck: true,
+    unrelatedPromptReplies: true,
     assistantText: echo,
   });
   const gate = worker.options.TEST_RPC_GATE;
@@ -1878,7 +1882,7 @@ test('solo browser send-to-wake is queued until the matching legacy prompt reply
     expect(await prompts()).toEqual([
       {
         type: 'prompt',
-        id: expect.stringMatching(/^troutline-send-/),
+        id: expect.stringMatching(/^troutline-control-/),
         message: text,
         streamingBehavior: 'steer',
       },
@@ -1886,7 +1890,7 @@ test('solo browser send-to-wake is queued until the matching legacy prompt reply
     await worker.releaseReply('ack');
     await waitFor(
       () => promptSuffix(browser, id!) === undefined,
-      'matching boolean receipt clears suffix',
+      'matching disposition clears suffix',
     );
     expect(await humanPromptIds(text)).toEqual([id]);
   } finally {
@@ -1929,7 +1933,8 @@ test.each(['rejection', 'missing receipt'])(
     const expected = missing ? 'Queued prompt delivery unknown.' : 'Pi rejected a queued prompt.';
     await waitFor(async () => JSON.stringify(await messages('work')).includes(expected), expected);
     expect(await state('work')).toMatchObject({ online: true });
-    expect(await state('work')).not.toHaveProperty('queuedPromptIds');
+    if (missing) expect((await state('work'))?.queuedPromptIds).toEqual(await humanPromptIds(text));
+    else expect(await state('work')).not.toHaveProperty('queuedPromptIds');
     expect(JSON.stringify(await messages('work'))).not.toContain(
       missing ? 'Pi rejected a queued prompt.' : 'Queued prompt delivery unknown.',
     );
@@ -1941,7 +1946,7 @@ test.each(['rejection', 'missing receipt'])(
   },
 );
 
-test('solo startup compaction hands off the queued row and accepts a legacy receipt', async () => {
+test('solo startup compaction hands off the queued row and matches the native receipt', async () => {
   await setupBoard();
   const worker = await startUiWorker();
   const gate = worker.options.TEST_RPC_GATE;
@@ -1951,7 +1956,7 @@ test('solo startup compaction hands off the queued row and accepts a legacy rece
     compacting: true,
     startupUi: [{ type: 'compaction_start' }],
     holdStartedAck: text,
-    legacyPromptAck: true,
+    unrelatedPromptReplies: true,
   });
   await reopenWorker('work');
   await send('work', text);
@@ -1966,12 +1971,12 @@ test('solo startup compaction hands off the queued row and accepts a legacy rece
   const prompts = async () => (await worker.commands()).filter(({ type }) => type === 'prompt');
   expect((await state('work'))?.queuedPromptIds).toEqual(ids);
   expect(await prompts()).toEqual([]);
-  await worker.configureCommands({ holdStartedAck: text, legacyPromptAck: true });
+  await worker.configureCommands({ holdStartedAck: text, unrelatedPromptReplies: true });
   await emitMemberEvents((await worker.workerStarts())[0].pid, { type: 'compaction_end' });
   await waitFor(async () => (await prompts()).length === 1, 'prompt written after compaction');
   expect((await state('work'))?.queuedPromptIds).toEqual(ids);
   await worker.releaseReply('ack');
-  await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'legacy receipt clears row');
+  await waitFor(async () => !(await state('work'))?.queuedPromptIds, 'exact receipt clears row');
   expect(await state('work')).toMatchObject({ online: true });
   expect(await humanPromptIds(text)).toEqual(ids);
 });

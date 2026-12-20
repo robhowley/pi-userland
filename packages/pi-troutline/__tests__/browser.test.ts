@@ -665,7 +665,7 @@ test.each([false, true])(
 
 test('settings picker uses the submitted target, not a later composer edit', async () => {
   await setupBoard();
-  const worker = await startControlWorker('1.2.0');
+  const worker = await startControlWorker('1.9.0');
   await worker.start('work');
   await waitFor(async () => (await state('work'))?.sessionSettings, 'settings support');
   const browser = await loadBrowser(

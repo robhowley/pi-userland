@@ -46,6 +46,7 @@ import {
   disconnectControls,
   discoverWorkerCommands,
   probeWorkerRpcSupport,
+  writeWorkerText,
   readAssistantText,
   readForkPoints,
   readHtmlExport,
@@ -854,12 +855,15 @@ function releaseWorker(ch, worker) {
   // Save observed output before removing this worker's transcript ownership.
   flushQuoteOutput(ch, worker);
   rpcWorkers.delete(ch);
+  if (!worker.proc) {
+    rpcChildren.delete(ch);
+    worker.reloader?.cleanup();
+  }
   rotateToken(ch);
   worker.ui.clear();
   worker.startupCancels.clear();
   clearStartupTimers(worker);
-  const receipts = worker.startupReceipts.size;
-  for (const id of worker.startupReceipts.keys()) clearStartupReceipt(worker, id);
+  const receipts = [...worker.replies.values()].some((reply) => reply.rowId);
   if (receipts)
     deferredNotice(ch, 'Queued prompt delivery unknown. Check this Pi session before resending.');
   discardDeferredPrompts(ch, worker, { targetLost: true });
@@ -959,7 +963,7 @@ function verifySharedStartup(ch, worker, sessionId = worker.sessionId) {
 
 function workerPipeOpen(worker) {
   const { proc } = worker;
-  return proc.stdin.writable && proc.exitCode === null && proc.signalCode === null;
+  return !!proc && proc.stdin.writable && proc.exitCode === null && proc.signalCode === null;
 }
 
 function jsonlExportReply(worker, prefix) {
@@ -1074,25 +1078,20 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     // Leave legacy launch behavior alone, but do not guess the JSONL header cwd.
   }
   const launchStartedAt = performance.now();
-  const proc = ownChild(
-    spawn(executable, rpcArgs, {
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe', storeFd, ...(reload ? ['pipe'] : [])],
-      ...(reload && { env: { ...process.env, PI_TROUTLINE_RELOAD_TOKEN: reload.token } }),
-    }),
-    ch,
-    launchDirectory,
-  );
+  let proc;
   const lifetime = new AbortController();
   const worker = {
-    proc,
+    get proc() {
+      return proc;
+    },
     lifetime,
-    sessionSettings: false,
+    sessionSettings: true,
     sessionFile,
     cwd,
     launchDirectory,
     ...(shared && { launchGeneration: selection.generation, savedSessionId: header?.sessionId }),
     stopWorker,
+    reloader: reload,
     ui: createWorkerUi(uiChanged, writeUiReply),
     updateDialogScope: () => worker.ui.retainScope(dialogScope(worker)),
     readout: null,
@@ -1109,41 +1108,28 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     slashCommands: new Map(),
     slashLookup: 0,
     ready: false,
-    channelStartup:
-      newChannel && proc.pid ? { id: randomUUID(), nick, startedAt: launchStartedAt } : undefined,
+    channelStartup: newChannel ? { id: randomUUID(), nick, startedAt: launchStartedAt } : undefined,
     startupCancels: new Set(),
     pending: [],
-    startupReceipts: new Map(),
-    sendPrompt,
-    sends: new Map(),
-    unsettled: new Set(),
     get prompting() {
-      return (
-        this.sends.size + [...this.replies.values()].filter((r) => r.expected === 'prompt').length
+      return [...this.replies.values()].some(({ expected }) =>
+        ['prompt', 'steer', 'follow_up'].includes(expected),
       );
     },
+    activityEpoch: 0,
     textAccum: '',
     activity: 'idle',
     compacting: false,
-    promptPhase: {},
     turnStart: null,
     view: randomUUID(),
     replies: new Map(),
   };
-  if (reload) {
-    worker.reloader = reload;
-    proc.once('close', reload.cleanup);
-    bindWorkerReloader(worker, reload.token, () => {
-      if (listening && worker.ready && rpcWorkers.get(ch) === worker)
-        broadcast('channels', getChannelList());
-    });
-  }
+  // Count the reserved room and directory while the version probe is running.
+  rpcChildren.set(ch, { room, nick, directory: launchDirectory });
   rotateToken(ch);
   rpcWorkers.set(ch, worker);
   setChannelStatus(ch, 'starting...', false);
-  void verifyWorkerRpc().finally(() => {
-    worker.probed = true;
-  });
+  worker.launch = startWorker().catch(() => stopWorker('could not launch worker'));
 
   let stderr = '';
   let writeError;
@@ -1215,7 +1201,6 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
   function uiChanged() {
     if (rpcWorkers.get(ch) !== worker || !worker.ready || !listening) return;
     for (const reply of worker.replies.values()) if (reply.interactive) reply.updateDeadline();
-    for (const receipt of worker.startupReceipts.values()) receipt.updateDeadline();
     activityRevision++;
     broadcast('channels', getChannelList());
     void flushDeferredPrompts(ch, worker);
@@ -1245,48 +1230,108 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
     });
   }
 
-  proc.on('error', (err) => {
-    if (worker.ready) return stopWorker(err.message);
-    let help = '';
-    if (['ENOENT', 'EACCES', 'ENOTDIR', 'ENOEXEC'].includes(err.code)) {
-      help = WORKER_CLI
-        ? 'Check that PI_TROUTLINE_PI points to an executable. '
+  return worker;
+
+  async function startWorker() {
+    const { signal } = lifetime;
+    for (let attempt = 1; ; attempt++) {
+      const result = await probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChild);
+      if (signal.aborted || !listening || rpcWorkers.get(ch) !== worker) return;
+      if (launchIdentity && workerLaunchIdentity(executable, cwd, hostEntry) !== launchIdentity)
+        return stopWorker('version check failed: launch files changed or could not be verified');
+      if (result === 'supported') break;
+      if (attempt === 1 && launchIdentity && ['timeout', 'temporary failure'].includes(result)) {
+        appendMessage(ch, {
+          kind: 'system',
+          text: 'Worker RPC version check: ' + result + '. Retrying once.',
+        });
+        await delay(250, undefined, { signal }).catch(() => {});
+        if (signal.aborted) return;
+        continue;
+      }
+      const routeHelp = WORKER_CLI
+        ? 'Check that PI_TROUTLINE_PI points to an executable.'
         : hostEntry
-          ? 'Check the host Node executable. '
-          : "Check that pi is executable on the board's PATH. ";
+          ? 'Check the host Pi entry path.'
+          : "Check that pi is executable on the board's PATH.";
+      return stopWorker('Pi version check: ' + result, {
+        help: routeHelp + ' Install stable Pi >=1.9.0 and <2.0.0. ',
+      });
     }
-    stopWorker(`could not spawn worker (${err.code || 'unknown error code'})`, { help });
-  });
-  proc.stdin.on('error', (err) => {
-    if (!worker.ready) writeError = err.code || 'unknown error code';
-    // Normal prompt write callbacks handle their errors before this event.
-    // Otherwise let close report a broken pipe's exit status.
-    if (err.code !== 'EPIPE') {
-      stopWorker(worker.ready ? err.message : 'could not write to worker stdin');
+    proc = ownChild(
+      spawn(executable, rpcArgs, {
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe', storeFd, ...(reload ? ['pipe'] : [])],
+        ...(reload && { env: { ...process.env, PI_TROUTLINE_RELOAD_TOKEN: reload.token } }),
+      }),
+      ch,
+      launchDirectory,
+    );
+    if (reload) {
+      proc.once('close', reload.cleanup);
+      bindWorkerReloader(worker, reload.token, () => {
+        if (listening && worker.ready && rpcWorkers.get(ch) === worker)
+          broadcast('channels', getChannelList());
+      });
     }
-  });
-  proc.once('exit', () => {
-    if (!worker.ready) stages.exit = elapsed();
-  });
-  proc.on('close', (code, signal) => {
-    if (rpcWorkers.get(ch) !== worker) return;
-    if (worker.ready) return stopWorker(signal || `exit ${code}`);
-    const status = signal ? `signal ${signal}` : `exit ${code}`;
-    const help =
-      code === 1 && hostEntry && !fs.existsSync(path.resolve(cwd, hostEntry))
-        ? 'Check the host Pi entry path or restart the board from Pi. '
-        : '';
-    stopWorker(`worker exited before RPC ready (${status})`, { help });
-  });
-  proc.stderr.setEncoding('utf8').on('data', (chunk) => {
-    // Preserve the startup stderr notice on success; a failure only reports presence.
-    if (!worker.ready) stderr = (stderr + chunk).slice(-2000);
-  });
-  proc.stdout.setEncoding('utf8').on('data', (chunk) => {
+
+    proc.on('error', (err) => {
+      if (worker.ready) return stopWorker(err.message);
+      let help = '';
+      if (['ENOENT', 'EACCES', 'ENOTDIR', 'ENOEXEC'].includes(err.code)) {
+        help = WORKER_CLI
+          ? 'Check that PI_TROUTLINE_PI points to an executable. '
+          : hostEntry
+            ? 'Check the host Node executable. '
+            : "Check that pi is executable on the board's PATH. ";
+      }
+      stopWorker(`could not spawn worker (${err.code || 'unknown error code'})`, { help });
+    });
+    proc.stdin.on('error', (err) => {
+      if (!worker.ready) writeError = err.code || 'unknown error code';
+      // Normal prompt write callbacks handle their errors before this event.
+      // Otherwise let close report a broken pipe's exit status.
+      if (err.code !== 'EPIPE') {
+        stopWorker(worker.ready ? err.message : 'could not write to worker stdin');
+      }
+    });
+    proc.once('exit', () => {
+      if (!worker.ready) stages.exit = elapsed();
+    });
+    proc.on('close', (code, signal) => {
+      if (rpcWorkers.get(ch) !== worker) return;
+      if (worker.ready) return stopWorker(signal || `exit ${code}`);
+      const status = signal ? `signal ${signal}` : `exit ${code}`;
+      const help =
+        code === 1 && hostEntry && !fs.existsSync(path.resolve(cwd, hostEntry))
+          ? 'Check the host Pi entry path or restart the board from Pi. '
+          : '';
+      stopWorker(`worker exited before RPC ready (${status})`, { help });
+    });
+    proc.stderr.setEncoding('utf8').on('data', (chunk) => {
+      // Preserve the startup stderr notice on success; a failure only reports presence.
+      if (!worker.ready) stderr = (stderr + chunk).slice(-2000);
+    });
+    proc.stdout.setEncoding('utf8').on('data', readStdout);
+    proc.once('spawn', () => {
+      if (!listening || rpcWorkers.get(ch) !== worker) return;
+      stages.spawn = elapsed();
+      stages['get_state write attempted'] = elapsed();
+      proc.stdin.write(JSON.stringify({ type: 'get_state', id: HANDSHAKE_ID }) + '\n', (err) => {
+        if (worker.ready) return;
+        if (err) writeError ??= err.code || 'unknown error code';
+        else stages['get_state write completed locally'] = elapsed();
+      });
+    });
+    return true;
+  }
+
+  function readStdout(chunk) {
     if (rpcWorkers.get(ch) !== worker) return;
     if (!worker.ready) stages['first stdout'] ??= elapsed();
     let start = 0;
     const held = worker.switchEvents;
+    let wakeQueue = false;
     while (rpcWorkers.get(ch) === worker && start < chunk.length) {
       const newline = chunk.indexOf('\n', start);
       const complete = newline !== -1;
@@ -1380,7 +1425,11 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
           held.events.push(event);
         }
       } else if (worker.ready) {
+        const epoch = worker.activityEpoch;
+        const pending = event.type === 'response' && worker.replies.get(event.id);
         handleRpcEvent(ch, worker, event);
+        wakeQueue ||=
+          epoch !== worker.activityEpoch || (pending && !pending.expected.startsWith('get_'));
       } else if (event.type === 'compaction_start' || event.type === 'compaction_end') {
         worker.compacting = event.type === 'compaction_start';
       } else if (
@@ -1427,6 +1476,7 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         // Only this verified launch can carry its held drafts across the ready token rotation.
         if (carryQueue) startupQueue.token = slot.targetToken;
         worker.ready = true;
+        wakeQueue = true;
         worker.sessionId = event.data.sessionId;
         if (!exportHeader || exportHeader.sessionId === worker.sessionId)
           worker.sessionCwd = exportCwd;
@@ -1449,9 +1499,9 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         while (worker.pending.length && rpcWorkers.get(ch) === worker) {
           const { id, text, startupSend } = worker.pending.shift();
           if (snapshot?.compacting || worker.compacting) {
-            const result = deferPrompt(ch, worker, { text }, { id, startupSend });
+            const result = deferPrompt(ch, worker, { text }, { id });
             if (!result.ok) deferredNotice(ch, `A startup prompt was not sent (${result.error}).`);
-          } else worker.sendPrompt(text, startupSend ? id : undefined);
+          } else void sendSoloPrompt(ch, worker, text, startupSend ? id : undefined);
         }
         if (publishQueue && rpcWorkers.get(ch) === worker) broadcast('channels', getChannelList());
         refreshCommands(ch, worker);
@@ -1463,124 +1513,48 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
       if (held.chars + buffer.length > MAX_SWITCH_ACTIVITY_CHARS)
         stopWorker('too much activity while switching');
     }
-    void flushDeferredPrompts(ch, worker);
-  });
-  proc.once('spawn', () => {
-    if (!listening || rpcWorkers.get(ch) !== worker) return;
-    stages.spawn = elapsed();
-    stages['get_state write attempted'] = elapsed();
-    proc.stdin.write(JSON.stringify({ type: 'get_state', id: HANDSHAKE_ID }) + '\n', (err) => {
-      if (worker.ready) return;
-      if (err) writeError ??= err.code || 'unknown error code';
-      else stages['get_state write completed locally'] = elapsed();
-    });
-  });
-  return worker;
-
-  async function verifyWorkerRpc() {
-    const { signal } = lifetime;
-    const stillRunning = () =>
-      rpcWorkers.get(ch) === worker && proc.exitCode === null && proc.signalCode === null;
-    function retryLaunchMatches() {
-      if (launchIdentity && workerLaunchIdentity(executable, cwd, hostEntry) === launchIdentity)
-        return true;
-      appendMessage(ch, {
-        kind: 'system',
-        text: 'Worker RPC version retry not used: launch files changed or could not be verified.',
-      });
-      return false;
-    }
-    // The first probe runs alongside spawn. A retry must still match that launch.
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      if (!stillRunning() || (attempt === 2 && !retryLaunchMatches())) return;
-      const result = await probeWorkerRpcSupport(executable, entryArgs, cwd, signal, ownChild);
-      if (!stillRunning()) return;
-      if (result === 'supported' || result === 'native-new') {
-        if (attempt === 2 && !retryLaunchMatches()) return;
-        worker.sessionSettings = true;
-        worker.nativeNew = result === 'native-new';
-        if (worker.ready) broadcast('channels', getChannelList());
-        return;
-      }
-      if (result === 'unsupported') return;
-      const retry = attempt === 1 && (result === 'timeout' || result === 'temporary failure');
-      appendMessage(ch, {
-        kind: 'system',
-        text: `Worker RPC version check: ${result}. ${retry ? 'Retrying once.' : 'Worker slash commands and model/thinking changes are unavailable.'}`,
-      });
-      if (!retry) return;
-      await delay(250, undefined, { signal }).catch(() => {});
-      if (signal.aborted) return;
-    }
-  }
-
-  function sendPrompt(message, rowId, receipt) {
-    const id = `troutline-send-${randomUUID()}`;
-    worker.unsettled.add(id);
-    worker.sends.set(id, receipt);
-    worker.updateDialogScope();
-    const writeFailed = (err) => {
-      if (!err) return;
-      const queued = clearStartupReceipt(worker, id)?.current();
-      stopWorker(`prompt write failed: ${err.code || 'unknown error code'}`, {
-        promptWriteFailed: true,
-      });
-      if (queued && listening) broadcast('channels', getChannelList());
-    };
-    if (rowId && rpcWorkers.get(ch) === worker) trackStartupReceipt(ch, worker, id, rowId);
-    try {
-      proc.stdin.write(
-        JSON.stringify({ type: 'prompt', id, message, streamingBehavior: 'steer' }) + '\n',
-        writeFailed,
-      );
-    } catch (err) {
-      writeFailed(err);
-    }
-    return id;
+    if (wakeQueue) void flushDeferredPrompts(ch, worker);
   }
 }
 
-function trackStartupReceipt(ch, worker, id, rowId) {
-  const { view } = worker;
-  const generation = generations.get(ch);
-  const hardDeadline = performance.now() + UI_WAIT_LIMIT + PROMPT_RPC_TIMEOUT;
-  let waiting;
-  const receipt = {
-    rowId,
-    current: () =>
-      rpcWorkers.get(ch) === worker && worker.view === view && generations.get(ch) === generation,
-    updateDeadline() {
-      if (waiting === worker.ui.waiting) return;
-      waiting = worker.ui.waiting;
-      clearTimeout(receipt.timer);
-      const remaining = hardDeadline - performance.now();
-      receipt.timer = setTimeout(
-        () => {
-          clearStartupReceipt(worker, id);
-          if (!receipt.current()) return;
-          worker.sends.delete(id);
-          worker.unconfirmedMutation = true;
-          worker.updateDialogScope();
+// A browser deadline ends its wait, not the worker's command. Only its matching
+// reply or worker loss ends the delivery and releases anything waiting behind it.
+function browserReceipt(send, timeoutResult) {
+  return new Promise((resolve, reject) => {
+    send(() => resolve(timeoutResult)).then(resolve, reject);
+  });
+}
+
+function sendSoloPrompt(ch, worker, text, rowId, row) {
+  const current = () => rpcWorkers.get(ch) === worker;
+  const result = { ok: true, row };
+  return browserReceipt(async (expire) => {
+    const reply = await writeWorkerText(worker, text, 'steer', {
+      rowId,
+      timeout: PROMPT_RPC_TIMEOUT,
+      onTimeout() {
+        expire();
+        if (rowId && current())
           deferredNotice(
             ch,
             'Queued prompt delivery unknown. Check this Pi session before resending.',
           );
-          broadcast('channels', getChannelList());
-          void flushDeferredPrompts(ch, worker);
-        },
-        waiting ? remaining : Math.min(remaining, PROMPT_RPC_TIMEOUT),
-      );
-    },
-  };
-  worker.startupReceipts.set(id, receipt);
-  receipt.updateDeadline();
-}
-
-function clearStartupReceipt(worker, id) {
-  const receipt = worker.startupReceipts.get(id);
-  clearTimeout(receipt?.timer);
-  worker.startupReceipts.delete(id);
-  return receipt;
+      },
+    });
+    const accepted = reply.ok && promptDispositions.includes(reply.data?.disposition);
+    if (current()) {
+      if (!reply.ok)
+        deferredNotice(
+          ch,
+          rowId
+            ? 'Pi rejected a queued prompt. It will not be retried.'
+            : 'Pi prompt failed: rejected before acceptance. It will not be retried.',
+        );
+      if (rowId) broadcast('channels', getChannelList());
+      void flushDeferredPrompts(ch, worker);
+    }
+    return accepted ? { ...result, promptAccepted: true } : result;
+  }, result);
 }
 
 function refreshCommands(ch, worker) {
@@ -1598,7 +1572,7 @@ function dialogScope(worker) {
   if (worker.unconfirmedMutation) return;
   if (worker.switchEvents)
     return worker.switchEvents.concurrentRun ? undefined : worker.switchEvents;
-  const producers = [...worker.sends.keys()];
+  const producers = [];
   if (worker.run) producers.push(worker.run);
   for (const [id, reply] of worker.replies) {
     if (reply.interactive || reply.expected === 'abort')
@@ -1655,30 +1629,30 @@ function handleRpcEvent(ch, worker, ev) {
       screenshot.observe(hasImage ? 'present' : 'image-dropped');
     } else if (ev.type === 'agent_settled') screenshot.observe('unknown');
   }
-  if (ev.type === 'agent_start' && worker.reservation) {
-    worker.reservation.settled = false;
-    worker.reservation.check = undefined;
-  }
-  if (ev.type === 'agent_settled') {
-    worker.unsettled.clear();
-    if (worker.reservation) {
-      worker.reservation.settled = true;
+  if (
+    [
+      'agent_start',
+      'agent_end',
+      'agent_settled',
+      'queue_update',
+      'compaction_start',
+      'compaction_end',
+      'auto_retry_start',
+      'auto_retry_end',
+    ].includes(ev.type)
+  ) {
+    worker.activityEpoch++;
+    if (['agent_settled', 'queue_update', 'compaction_end'].includes(ev.type) && worker.reservation)
       void verifyReservation(ch, worker, worker.reservation);
-    }
   }
   if (ev.type === 'extension_ui_request') {
     worker.ui.receive(ev, dialogScope(worker));
     return;
   }
-  const normalPromptReply = ev.command === 'prompt' && worker.sends.has(ev.id);
   if (ev.type === 'response' && typeof ev.id === 'string') {
-    if (
-      ev.command === 'prompt' &&
-      (normalPromptReply || worker.replies.get(ev.id)?.expected === 'prompt')
-    ) {
+    if (ev.command === 'prompt' && worker.replies.get(ev.id)?.expected === 'prompt') {
       const handled = ev.success === true && ev.data?.disposition === 'handled';
       if (handled || ev.success === false) {
-        worker.unsettled.delete(ev.id);
         worker.ui.settle(ev.id);
         // Pre-run auto-compaction can be followed by a failed preflight, before
         // Pi has emitted either agent_start or agent_settled.
@@ -1695,34 +1669,9 @@ function handleRpcEvent(ch, worker, ev) {
       acceptWorkerReply(worker, ev);
       return;
     }
-    if (normalPromptReply) {
-      let queued;
-      const disposition = ev.data?.disposition;
-      const accepted = ev.success === true && promptDispositions.includes(disposition);
-      if (typeof ev.success === 'boolean') {
-        const receipt = worker.sends.get(ev.id);
-        worker.sends.delete(ev.id);
-        receipt?.(accepted);
-        queued = clearStartupReceipt(worker, ev.id)?.current();
-      }
-      if (ev.success === true && !(queued && disposition === undefined) && !accepted)
-        worker.unconfirmedMutation = true;
-      worker.updateDialogScope();
-      if (queued) {
-        if (!ev.success) deferredNotice(ch, 'Pi rejected a queued prompt. It will not be retried.');
-        broadcast('channels', getChannelList());
-      }
-    }
   }
-  if (
-    ev.type === 'response' &&
-    ev.success === false &&
-    (ev.command === 'abort' || normalPromptReply)
-  ) {
-    appendMessage(ch, {
-      kind: 'system',
-      text: `Pi ${ev.command} failed: ${ev.error || 'unknown error'}`,
-    });
+  if (ev.type === 'response' && ev.success === false && ev.command === 'abort') {
+    appendMessage(ch, { kind: 'system', text: `Pi abort failed: ${ev.error || 'unknown error'}` });
   } else if (ev.type === 'agent_start') {
     worker.run ??= {};
     worker.updateDialogScope();
@@ -1782,7 +1731,7 @@ function handleRpcEvent(ch, worker, ev) {
   } else if (ev.type === 'agent_settled') {
     worker.ui.settle(worker.run);
     worker.run = undefined;
-    worker.promptPhase = {};
+    if (worker.deferred) worker.deferred.continuing = false;
     worker.compactionRetry = false;
     worker.screenshotRun = false;
     worker.activity = 'idle';
@@ -1793,12 +1742,12 @@ function handleRpcEvent(ch, worker, ev) {
     const started = ev.type === 'compaction_start';
     if (started) {
       worker.compacting = true;
-      worker.promptPhase = {};
+      if (worker.deferred) worker.deferred.continuing = false;
       worker.compactionRetry = false;
       if (ev.reason === 'threshold' || ev.reason === 'overflow') worker.activity = 'thinking...';
     } else {
       worker.compacting = false;
-      worker.compactionRetry = ev.willRetry === true;
+      worker.compactionRetry = ev.reason === 'overflow' && ev.willRetry === true;
     }
     if (
       (started || (ev.aborted === false && ev.result && !ev.errorMessage)) &&
@@ -1878,7 +1827,7 @@ async function withPromptPosition(ch, worker, check) {
   }
 }
 
-function deferPrompt(ch, worker, prompt, { position, id, startupSend } = {}) {
+function deferPrompt(ch, worker, prompt, { position, id } = {}) {
   const { text, quoteFence } = prompt;
   if (!quoteFence && !isPlainPrompt(text)) return rejected('invalid');
   if (worker.unconfirmedMutation) return rejected('unverified');
@@ -1887,13 +1836,13 @@ function deferPrompt(ch, worker, prompt, { position, id, startupSend } = {}) {
   if (!position && queueFull(queue)) return rejected('capacity');
   // Startup prompts already have a held chat row. A board receipt is not Pi delivery.
   id ??= prompt.rowId;
-  // List/notice rows have other recipients; quoted and startup prompts have different fences.
+  // Only plain unsent Returns are editable, not a control, quote, startup or list/notice row.
   const recallable =
     worker.ready &&
     !queue.startup &&
     !id &&
     !quoteFence &&
-    !startupSend &&
+    !prompt.mode &&
     Buffer.byteLength(text) <= QUEUE_DRAFT_TEXT_BYTES;
   const row = id
     ? undefined
@@ -1908,7 +1857,7 @@ function deferPrompt(ch, worker, prompt, { position, id, startupSend } = {}) {
     text,
     ...(recallable && { recallable, author: prompt.author }),
     ...(quoteFence && { quoteFence }),
-    ...(startupSend && { startupSend }),
+    ...(prompt.mode && { mode: prompt.mode }),
   };
   if (position) Object.assign(position, held);
   else queue.messages.push(held);
@@ -1983,8 +1932,7 @@ async function flushDeferredPrompts(ch, worker) {
   const queue = worker.deferred;
   if (!worker.ready || !queue || queue.flushing) return;
   const shared = slots.has(ch);
-  const canSteer = () =>
-    worker.compactionRetry || (!shared && queue.startedPhase === worker.promptPhase);
+  const canSteer = () => worker.compactionRetry || (!shared && queue.continuing);
   const currentTarget = () =>
     listening &&
     rpcWorkers.get(ch) === worker &&
@@ -2000,7 +1948,6 @@ async function flushDeferredPrompts(ch, worker) {
     worker.registryPending ||
     worker.enrolling ||
     (worker.reservation && (!worker.reservation.ack || !canSteer())) ||
-    (worker.run && !canSteer()) ||
     worker.prompting ||
     [...worker.replies.values()].some(({ expected }) => expected === 'abort');
   if (!current() || worker.unconfirmedMutation) return discardDeferredPrompts(ch, worker);
@@ -2011,22 +1958,25 @@ async function flushDeferredPrompts(ch, worker) {
   try {
     while (queue.messages[0]?.text !== undefined && !blocked()) {
       const head = queue.messages[0];
-      const phase = worker.promptPhase;
-      const reply = await rpc(worker, { type: 'get_state' });
+      const epoch = worker.activityEpoch;
+      const reply = await rpc(worker, { type: 'get_state' }, worker.lifetime.signal, {
+        timeout: Infinity,
+      });
       if (queue !== worker.deferred) return;
       if (!current() || worker.unconfirmedMutation) return discardDeferredPrompts(ch, worker);
       const state = sameSession(worker, reply.data);
       if (!state) return discardDeferredPrompts(ch, worker);
       if (blocked()) return;
-      if (head !== queue.messages[0] || phase !== worker.promptPhase) continue;
-      const steer = state.busy && canSteer();
+      if (head !== queue.messages[0] || epoch !== worker.activityEpoch) continue;
+      const steer = canSteer() && (state.busy || worker.compactionRetry);
       if (
         state.compacting ||
         (steer ? shared && state.pending >= 4 : state.busy || state.pending)
       ) {
         // Some maintenance has no terminal RPC event (e.g. a branch summary).
         // Recheck a verified blocked state without expiring unsent text.
-        queue.timer = setTimeout(() => void flushDeferredPrompts(ch, worker), 250);
+        if (state.compacting)
+          queue.timer = setTimeout(() => void flushDeferredPrompts(ch, worker), 250);
         return;
       }
       if (queue.startup) {
@@ -2053,21 +2003,26 @@ async function flushDeferredPrompts(ch, worker) {
       }
       queue.inFlight = worker.deferredWait = prompt;
       if (prompt.recallable) broadcast('channels', getChannelList());
-      const previous = worker.reservation;
-      const hold =
-        shared && (worker.reservation = { settled: false, ack: false, needsSettle: true });
-      // Let Pi choose queued or started if the active run settles before it reads the prompt.
-      const sent = await rpc(
-        worker,
-        { type: 'prompt', message: prompt.text, ...(steer && { streamingBehavior: 'steer' }) },
-        worker.lifetime.signal,
-        shared ? { timeout: PROMPT_RPC_TIMEOUT } : undefined,
-      );
+      queue.continuing = true; // Pi can steer the rest of this solo batch until the next maintenance boundary.
+      const hold = shared && (worker.reservation = { ack: false });
+      const sent = await writeWorkerText(worker, prompt.text, prompt.mode ?? 'steer', {
+        retry: worker.compactionRetry,
+        timeout: shared ? PROMPT_RPC_TIMEOUT : 11_000,
+        onTimeout() {
+          if (currentTarget())
+            deferredNotice(
+              ch,
+              'Still waiting for Pi to acknowledge the queued prompt. It will not be replayed.',
+            );
+        },
+      });
       if (worker.deferredWait !== prompt) return;
       if (!currentTarget() || !quoteCurrent())
         return discardDeferredPrompts(ch, worker, { targetLost: true });
       if (prompt.quoteFence && sent.ok) {
-        const after = await rpc(worker, { type: 'get_state' });
+        const after = await rpc(worker, { type: 'get_state' }, worker.lifetime.signal, {
+          timeout: Infinity,
+        });
         if (worker.deferredWait !== prompt) return;
         if (!currentTarget() || !quoteCurrent())
           return discardDeferredPrompts(ch, worker, { targetLost: true });
@@ -2075,22 +2030,15 @@ async function flushDeferredPrompts(ch, worker) {
           return worker.stopWorker('could not verify quoted prompt conversation');
       }
       const disposition = sent.data?.disposition;
-      const accepted =
-        sent.ok &&
-        (prompt.startupSend ||
-          ['started', 'handled', ...(steer ? ['queued'] : [])].includes(disposition));
+      const accepted = sent.ok && promptDispositions.includes(disposition);
       if (!accepted && sent.error !== 'failed') {
         worker.stopWorker('queued prompt acknowledgement unknown');
         return;
       }
       queue.inFlight = worker.deferredWait = undefined;
-      // A delayed receipt cannot authorize steer past compaction or settlement.
-      if (disposition === 'started') queue.startedPhase = phase;
       if (!accepted) deferredNotice(ch, 'Pi rejected a queued prompt. It will not be retried.');
       if (hold) {
         hold.ack = true;
-        hold.needsSettle =
-          (sent.ok && disposition !== 'handled') || (previous?.needsSettle && !previous.settled);
         void verifyReservation(ch, worker, hold);
       }
       broadcast('channels', getChannelList());
@@ -2148,26 +2096,10 @@ function sendPromptToChannel(
       ch,
       worker.ready ? prompt : { ...prompt, presentation: 'board-held' },
     );
-    if (worker.ready && submissionId) {
-      // A solo worker's chat row only means the board wrote to Pi. Keep that
-      // transcript behavior, but tell the submitting browser what Pi accepted.
-      const { signal } = worker.lifetime;
-      return new Promise((resolve) => {
-        const finish = (accepted) => {
-          clearTimeout(timer);
-          signal.removeEventListener('abort', expired);
-          if (worker.sends.has(id)) worker.sends.set(id, undefined);
-          resolve({ ok: true, row, ...(accepted && { promptAccepted: true }) });
-        };
-        const expired = () => finish(false);
-        const id = worker.sendPrompt(text, undefined, finish);
-        const timer = setTimeout(expired, PROMPT_RPC_TIMEOUT);
-        if (signal.aborted) expired();
-        else signal.addEventListener('abort', expired, { once: true });
-      });
-    }
-    if (worker.ready) worker.sendPrompt(text);
-    else {
+    if (worker.ready) {
+      const receipt = sendSoloPrompt(ch, worker, text, undefined, row);
+      if (submissionId) return receipt;
+    } else {
       worker.pending.push({ id: row.id, text, startupSend: !explicitOpen });
       if (!explicitOpen) broadcast('channels', getChannelList());
     }
@@ -2596,9 +2528,7 @@ async function handleSlash(ch, token, text, body, author) {
 
     // Pi looks only for an ASCII space. Normalize the first separator, not the args.
     const message = token.length < text.length ? token + ' ' + text.slice(token.length + 1) : token;
-    const priorHold = worker.reservation;
-    const hold =
-      slots.has(ch) && (worker.reservation = { ack: false, settled: false, needsSettle: true });
+    const hold = slots.has(ch) && (worker.reservation = { ack: false });
     if (!promptLike) worker.extensionCommands = (worker.extensionCommands ?? 0) + 1;
     const result = await runWorkerSlash(worker, command, message).finally(() => {
       if (!promptLike) worker.extensionCommands--;
@@ -2610,8 +2540,6 @@ async function handleSlash(ch, token, text, body, author) {
         return rejected('unknown');
       }
       hold.ack = true;
-      hold.needsSettle =
-        result.disposition === 'started' || (priorHold?.needsSettle && !priorHold.settled);
       await verifyReservation(ch, worker, hold);
       if (!currentTarget()) return rejected('disconnected');
     }
@@ -2658,8 +2586,8 @@ function channelConnection(channel) {
           waiting: online && target.ui.waiting,
           uiRevision: online ? target.ui.revision : null,
           ...(online && { conversationId: workerConversation(target) }),
-          sessionCommands: online && target.nativeNew === true,
-          reloadReady: online && target.nativeNew === true && target.reloadReady === true,
+          sessionCommands: online,
+          reloadReady: online && target.reloadReady === true,
           ...(online && target.newSessionWait && { newSessionWait: target.newSessionWait }),
         }
       : {}),
@@ -2675,7 +2603,7 @@ function queuedPromptIds(worker) {
   const ids = worker.deferred?.messages.flatMap(({ id }) => (id ? [id] : [])) ?? [];
   if (worker.deferredWait) ids.push(worker.deferredWait.id);
   for (const { id, startupSend } of worker.pending) if (startupSend) ids.push(id);
-  for (const { rowId } of worker.startupReceipts.values()) ids.push(rowId);
+  for (const { rowId } of worker.replies.values()) if (rowId) ids.push(rowId);
   return ids;
 }
 
@@ -2870,9 +2798,9 @@ function sharedCapacity(enrolling, launches = 1) {
   if (cohort.length + launches + Number(!!enrolling) > 8) return 'workers';
   const starting = cohort.filter(([key]) => {
     const worker = rpcWorkers.get(key);
-    return worker && (!worker.ready || !worker.probed);
+    return worker && !worker.ready;
   }).length;
-  if (starting + launches + Number(!!enrolling && !enrolling.probed) > 2) return 'starts';
+  if (starting + launches > 2) return 'starts';
 }
 function sharedStartConflict(key) {
   if (workerClosing(key)) return rejected('closing');
@@ -3107,7 +3035,9 @@ async function invite(channel, body, raw) {
     )
       return stale();
     if (nick === room) return rejected('Already a member.');
+    const epoch = worker.activityEpoch;
     const occupied = () =>
+      worker.activityEpoch !== epoch ||
       channel.busy ||
       worker.run ||
       worker.control ||
@@ -3117,7 +3047,6 @@ async function invite(channel, body, raw) {
       worker.deferred ||
       worker.prompting ||
       worker.unconfirmedMutation ||
-      worker.unsettled.size ||
       worker.registryPending;
     if (occupied() || worker.enrolling) return rejected('busy');
     worker.enrolling = true;
@@ -3172,7 +3101,7 @@ async function invite(channel, body, raw) {
       error: `${nick} is a member and is offline. The invite notice could not be saved. Repair the room log, then use /open --nick ${nick}.`,
     };
   }
-  return ensureRpcWorker(slot.name)
+  return (await ensureRpcWorker(slot.name)?.launch)
     ? { ok: true }
     : {
         ok: false,
@@ -3238,7 +3167,9 @@ async function deliverScreenshot(body, { nick, payload: text }, image, res) {
     );
   };
   if (!current()) return stale();
+  const epoch = worker.activityEpoch;
   const occupied = () =>
+    worker.activityEpoch !== epoch ||
     ownerInfo(ch).busy ||
     worker.run ||
     worker.control ||
@@ -3248,7 +3179,6 @@ async function deliverScreenshot(body, { nick, payload: text }, image, res) {
     worker.pending.length ||
     worker.deferred ||
     worker.prompting ||
-    worker.unsettled.size ||
     worker.ui.waiting ||
     [...worker.replies.values()].some(({ expected }) => expected === 'abort');
   if (worker.unconfirmedMutation) return rejected('unverified');
@@ -3291,21 +3221,24 @@ async function deliverScreenshot(body, { nick, payload: text }, image, res) {
 }
 
 async function verifyReservation(key, worker, hold) {
-  if (!hold || worker.reservation !== hold || !hold.ack || (!hold.settled && hold.needsSettle))
-    return;
+  if (!hold?.ack || worker.reservation !== hold || worker.delivering || worker.prompting) return;
+  const epoch = worker.activityEpoch;
   const check = (hold.check = {});
-  const reply = await rpc(worker, { type: 'get_state' });
+  const reply = await rpc(worker, { type: 'get_state' }, worker.lifetime.signal, {
+    timeout: Infinity,
+  });
   if (
     !listening ||
     rpcWorkers.get(key) !== worker ||
     worker.reservation !== hold ||
     hold.check !== check ||
-    worker.delivering
+    worker.activityEpoch !== epoch ||
+    worker.prompting
   )
     return;
   const state = sameSession(worker, reply.data);
   if (!state) return worker.stopWorker('could not verify prompt outcome');
-  if (!state.busy && !state.compacting && !state.pending && !worker.run) {
+  if (!state.busy && !state.compacting && !state.pending) {
     worker.reservation = undefined;
     broadcast('channels', getChannelList());
     void flushDeferredPrompts(key, worker);
@@ -3377,6 +3310,8 @@ async function deliverShared(
     rowId,
     ...(quote && { quoteFence: body }),
   };
+  if (mode && worker.compacting && canDeferPrompt(worker, true))
+    return deferPrompt(key, worker, { ...prompt, mode });
   if (mode) return deliverWorkerPrompt(slot, worker, prompt, current, { mode });
   if (isWorkerSessionAction(worker.controlAction)) return rejected('busy');
   if (!quote && canDeferPrompt(worker, true)) return deferPrompt(key, worker, prompt);
@@ -3406,30 +3341,31 @@ function workerPromptBusy(worker, { mode, position, quoteFence } = {}) {
   );
 }
 
-async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, position }) {
+function deliverWorkerPrompt(slot, worker, prompt, current, options) {
+  return browserReceipt(
+    (expire) => deliverVerifiedPrompt(slot, worker, prompt, current, options, expire),
+    rejected('unknown'),
+  );
+}
+
+async function deliverVerifiedPrompt(slot, worker, prompt, current, { mode, position }, expire) {
   const key = slot.name;
-  const previous = worker.reservation;
   if (
     workerPromptBusy(worker, { mode, position, quoteFence: prompt.quoteFence }) ||
     (mode && !slot.busy)
   )
     return rejected('busy');
   worker.delivering = true;
+  const previous = worker.reservation;
   try {
     const preflight = await rpc(worker, { type: 'get_state' });
     if (!current()) return stale();
     const state = sameSession(worker, preflight.data);
-    // A verified streaming snapshot can precede the local agent_start event.
-    const awaitingRun = previous?.needsSettle && !previous.settled && !worker.run;
-    if (!mode && awaitingRun && !state?.busy) return rejected('busy');
+    // While the shared reservation is held, only a verified streaming target can be steered.
+    if (!mode && worker.reservation && !worker.run && !state?.busy) return rejected('busy');
     if (!state) {
-      // The newer, already accepted drafts still get their own state check.
-      if (
-        preflight.ok ||
-        !position ||
-        !worker.deferred?.messages.some(({ text }) => text !== undefined)
-      )
-        worker.stopWorker('could not verify idle state');
+      // No text was written. A slow state read is not a reason to kill the target.
+      if (preflight.ok) worker.stopWorker('could not verify idle state');
       return rejected('unverified');
     }
     if (worker.ui.waiting) return rejected('busy');
@@ -3446,7 +3382,7 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
       if (worker.deferred?.messages[0] !== position) return rejected('pending');
       worker.deferred.messages.shift();
     }
-    const hold = (worker.reservation = { settled: false, ack: false, needsSettle: true });
+    const hold = (worker.reservation = { ack: false });
     const quoteOutput = prompt.quoteFence && { rows: [], chars: 0, overflow: false };
     // Preserve pre-ack output from an already busy turn in its normal order.
     // For an idle target, the quote can start producing output before its ack.
@@ -3465,21 +3401,17 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
     };
     // Pi chooses start or queue at admission. Never fall back to the board-held
     // queue after writing to Pi, even if compaction wins the race.
-    const reply = await rpc(
-      worker,
-      { type: 'prompt', message: prompt.text, streamingBehavior: mode ?? 'steer' },
-      worker.lifetime.signal,
-      {
-        timeout: mode ? undefined : PROMPT_RPC_TIMEOUT,
-        onSuccess(data) {
-          // The next RPC line can already contain the assistant's answer. Keep
-          // reading events, but delay their transcript writes for quote verification.
-          if (!promptDispositions.includes(data?.disposition) || !current()) return;
-          if (!quoteOutput) save();
-          else if (!quoteOutput.overflow) worker.quoteOutput = quoteOutput;
-        },
+    const reply = await writeWorkerText(worker, prompt.text, mode ?? 'steer', {
+      onTimeout: expire,
+      timeout: mode ? undefined : PROMPT_RPC_TIMEOUT,
+      onSuccess(data) {
+        // The next RPC line can already contain the assistant's answer. Keep
+        // reading events, but delay their transcript writes for quote verification.
+        if (!promptDispositions.includes(data?.disposition) || !current()) return;
+        if (!quoteOutput) save();
+        else if (!quoteOutput.overflow) worker.quoteOutput = quoteOutput;
       },
-    );
+    });
     if (!current()) return rejected('unknown');
     const disposition = reply.data?.disposition;
     if (
@@ -3490,11 +3422,11 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
       return rejected('unknown');
     }
     hold.ack = true;
-    hold.needsSettle =
-      (reply.ok && disposition !== 'handled') || (previous?.needsSettle && !previous.settled);
     if (!reply.ok) return rejected('Pi rejected the prompt.');
     if (prompt.quoteFence) {
-      const after = await rpc(worker, { type: 'get_state' });
+      const after = await rpc(worker, { type: 'get_state' }, worker.lifetime.signal, {
+        onTimeout: expire,
+      });
       if (!current()) return rejected('unknown');
       if (!sameSession(worker, after.data)) {
         worker.stopWorker('could not verify quoted prompt conversation');
@@ -3511,7 +3443,7 @@ async function deliverWorkerPrompt(slot, worker, prompt, current, { mode, positi
     flushQuoteOutput(key, worker);
     worker.delivering = false;
     if (listening && rpcWorkers.get(key) === worker) {
-      await verifyReservation(key, worker, worker.reservation);
+      if (worker.reservation !== previous) void verifyReservation(key, worker, worker.reservation);
       broadcast('channels', getChannelList());
       void flushDeferredPrompts(key, worker);
     }
@@ -3561,7 +3493,7 @@ async function sendSharedList(channel, body, { nicks, payload, wholeRoom = false
     const { slot, worker } = target;
     if (!current(target)) return 'stale';
     const key = slot.name;
-    if (worker ? !workerPipeOpen(worker) : workerClosing(key)) return 'closing';
+    if (worker?.proc ? !workerPipeOpen(worker) : workerClosing(key)) return 'closing';
     if (worker?.unconfirmedMutation) return 'unverified';
     if (worker?.ui.waiting) return 'needs-reply';
     if (worker && queueFull(deferredQueue(key, worker))) return 'capacity';
@@ -3581,9 +3513,7 @@ async function sendSharedList(channel, body, { nicks, payload, wholeRoom = false
       if (workerPromptBusy(worker)) return 'busy';
       if (state && !state.compacting) {
         if (state.pending >= 4) return 'capacity';
-        const previous = worker.reservation;
-        const awaitingRun = previous?.needsSettle && !previous.settled && !worker.run;
-        if (!state.busy && (state.pending || awaitingRun)) return 'busy';
+        if (!state.busy && (state.pending || (worker.reservation && !worker.run))) return 'busy';
       }
     }
   }
@@ -3834,7 +3764,7 @@ async function sharedSend(channel, token, text, body, author, res) {
         : result;
     }
     if (res.destroyed) return rejected('disconnected');
-    if (worker && !workerPipeOpen(worker)) return rejected('closing');
+    if (worker?.proc && !workerPipeOpen(worker)) return rejected('closing');
     const submissionId = promptSubmissionId(body);
     if (!worker?.ready) {
       // The request fence was checked above. Admit and bind to the selected
@@ -3994,7 +3924,17 @@ function controlConflict(error) {
   return { status: 409, result: { ok: false, error } };
 }
 
-async function dispatchSessionControl(channel, view, control, stillCurrent) {
+function dispatchSessionControl(channel, view, control, stillCurrent) {
+  const worker = rpcWorkers.get(channel?.name);
+  if (worker && ['compact', 'steer', 'followUp'].includes(control.action))
+    return browserReceipt(
+      (expire) => executeSessionControl(channel, view, control, stillCurrent, expire),
+      { result: rejected(slots.has(channel.name) ? 'unknown' : 'timeout') },
+    );
+  return executeSessionControl(channel, view, control, stillCurrent);
+}
+
+async function executeSessionControl(channel, view, control, stillCurrent, expire) {
   if (!channel || (channel.type !== 'rpc' && channel.type !== 'attached'))
     return controlConflict('channel');
   const ch = channel.name;
@@ -4006,6 +3946,19 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
   if (owner && (owner.controls !== CONTROL_PROTOCOL || control.action === 'clearQueue'))
     return controlConflict(control.action === 'clearQueue' ? 'mode' : 'legacy');
   if (worker?.ui.waiting && control.action !== 'status') return controlConflict('needs-reply');
+  const textMode = worker && ['steer', 'followUp'].includes(control.action);
+  if (textMode && worker.compacting && canDeferPrompt(worker, slots.has(ch)))
+    return {
+      result: deferPrompt(ch, worker, {
+        kind: 'chat',
+        author: 'rob',
+        assistant: false,
+        text: control.text,
+        mode: control.action,
+      }),
+    };
+  if (worker?.controlAction === 'compact' && control.action === 'status')
+    return { result: await runWorkerControl(worker, control, worker.lifetime.signal) };
   if (
     target.control ||
     target.enrolling ||
@@ -4050,7 +4003,6 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
         worker.reservation ||
         worker.prompting ||
         worker.registryPending ||
-        worker.unsettled.size ||
         [...worker.replies.values()].some(({ expected }) => !expected.startsWith('get_'))
       )
         return 'busy';
@@ -4113,7 +4065,7 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
       };
     }
     const result = worker
-      ? await runWorkerControl(worker, control, controller.signal, admitCompact)
+      ? await runWorkerControl(worker, control, controller.signal, admitCompact, expire)
       : await waitForReply(owner, control.action, controller.signal, (id) => {
           owner.stream.write(eventFrame('session-control', { channel: ch, id, control }));
         });
@@ -4174,7 +4126,7 @@ async function dispatchSessionControl(channel, view, control, stillCurrent) {
 }
 
 async function workerSessionCommand(ch, worker, { action, choice, format }, signal) {
-  if (!worker.nativeNew) return rejected('unsupported');
+  if (!worker) return rejected('unsupported');
   if (action === 'reload' && !worker.reloadReady)
     return rejected('The worker reload helper is unavailable. No prompt was sent.');
   const choosing = action === 'resume' || action === 'fork';
@@ -4186,13 +4138,14 @@ async function workerSessionCommand(ch, worker, { action, choice, format }, sign
     rpcWorkers.get(ch) === worker &&
     worker.proc.exitCode === null &&
     worker.proc.signalCode === null;
+  let epoch = worker.activityEpoch;
   const busy = () =>
+    worker.activityEpoch !== epoch ||
     worker.ui.waiting ||
     ownerInfo(ch)?.busy ||
     worker.reservation ||
     worker.pending.length ||
     worker.prompting ||
-    worker.unsettled.size ||
     [...worker.replies.values()].some((r) => r.expected === 'abort');
   if (worker.unconfirmedMutation)
     return rejected(
@@ -4200,7 +4153,11 @@ async function workerSessionCommand(ch, worker, { action, choice, format }, sign
     );
   if (busy()) return { ok: false, error: 'busy' };
   worker.slashLookup++;
-  const before = await rpc(worker, { type: 'get_state' }, signal);
+  let before = await rpc(worker, { type: 'get_state' }, signal);
+  if (current() && before.ok && epoch !== worker.activityEpoch) {
+    epoch = worker.activityEpoch;
+    before = await rpc(worker, { type: 'get_state' }, signal);
+  }
   if (!current()) return { ok: false, error: 'disconnected' };
   if (!before.ok) return before;
   function retire(reason) {
@@ -7925,7 +7882,8 @@ function renderHtml() {
       ['unknown', 'timeout'].includes(data.error)
         ? picker && submittedChoice ? settingOutcomeUnknown : controlErrors[data.error] : undefined;
     if (kickUnknown) data.error = retryNotice;
-    const restored = request.restored = !data.ok && !data.inviteCommitted && sameTarget() && restoreDraft(request, retryNotice);
+    const writtenOutcomeUnknown = target.type === 'rpc' && ['/followup','/compact'].includes(cmd) && ['unknown','timeout'].includes(data.error);
+    const restored = request.restored = !data.ok && !writtenOutcomeUnknown && !data.inviteCommitted && sameTarget() && restoreDraft(request, retryNotice);
     if (!current()) return;
     if (data.ok && data.generation) {
       // A committed switch can rotate its view and token before this reply arrives.
@@ -8329,7 +8287,7 @@ async function openHostChannel(req, res, local, named) {
   }
   let workerStartRequested = false;
   try {
-    workerStartRequested = !!ensureRpcWorker(channel, { newChannel: true });
+    workerStartRequested = !!(await ensureRpcWorker(channel, { newChannel: true })?.launch);
   } catch {
     try {
       setChannelStatus(channel, 'startup failed', false);
@@ -9187,7 +9145,6 @@ function canCheckReloadIdle() {
     [...rpcWorkers].every(
       ([ch, worker]) =>
         worker.ready &&
-        (!slots.has(ch) || worker.probed) &&
         !ownerInfo(ch).busy &&
         !worker.reservation &&
         !worker.enrolling &&
