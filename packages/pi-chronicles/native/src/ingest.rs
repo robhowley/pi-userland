@@ -555,6 +555,7 @@ fn compact_committed(
     mut writer: Option<IndexWriter<TantivyDocument>>,
     report: &mut Value,
     context: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] scheduled_backfill: bool,
 ) {
     let merge = (|| -> Result<()> {
         let policy = DefaultMergePolicy::default();
@@ -571,6 +572,8 @@ fn compact_committed(
             };
             // A successful merge triggers the default-policy cascade without another commit.
             writer.set_merge_policy(Box::new(policy));
+            #[cfg(target_os = "macos")]
+            let _store_read_ahead = scheduled_backfill.then(|| engine.store_directory.merging());
             writer.merge(&candidate.0).wait()?;
         }
         Ok(())
@@ -665,7 +668,13 @@ impl WriteWindow<'_> {
             self.committed(engine, writer, &mut report);
             self.can_group |= report["added"].as_u64().unwrap_or(0) > 0;
         } else {
-            compact_committed(engine, Some(writer), &mut report, "merging guarded sync");
+            compact_committed(
+                engine,
+                Some(writer),
+                &mut report,
+                "merging guarded sync",
+                false,
+            );
             warn_committed(
                 &mut report,
                 engine
@@ -786,6 +795,7 @@ impl WriteWindow<'_> {
                 self.writer.take(),
                 &mut report,
                 "merging scan window",
+                self.scheduled_backfill,
             );
             if report["warning"].is_string() {
                 // Error reports have a path but no source ID.

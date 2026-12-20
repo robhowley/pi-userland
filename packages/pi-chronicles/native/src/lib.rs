@@ -2,6 +2,8 @@ pub mod ingest;
 mod locking;
 mod query;
 pub mod schema;
+#[cfg(target_os = "macos")]
+mod store_directory;
 
 use anyhow::{Context, Result, bail};
 use ingest::Checkpoint;
@@ -33,6 +35,8 @@ type BeforeDirectSnapshotCheck = dyn FnMut(&Path) -> Result<()>;
 pub struct Chronicles {
     pub(crate) dir: PathBuf,
     pub(crate) index: Index,
+    #[cfg(target_os = "macos")]
+    store_directory: store_directory::StoreDirectory,
     pub(crate) reader: IndexReader,
     reader_meta: Vec<u8>,
     pub(crate) fields: Fields,
@@ -73,6 +77,10 @@ impl Chronicles {
             }
         }
         let directory = MmapDirectory::open(&dir)?;
+        #[cfg(target_os = "macos")]
+        let store_directory = store_directory::StoreDirectory::new(directory);
+        #[cfg(target_os = "macos")]
+        let directory = store_directory.clone();
         let index = if dir.join("meta.json").exists() { Index::open(directory) } else { Index::open_or_create(directory,schema.clone()) }.context("cannot open Tantivy index; preserve it and inspect permissions/format before rebuilding")?;
         if index.schema() != schema {
             bail!("SCHEMA_MISMATCH: incompatible Tantivy schema; use a new index directory");
@@ -113,6 +121,8 @@ impl Chronicles {
         Ok(Self {
             dir,
             index,
+            #[cfg(target_os = "macos")]
+            store_directory,
             reader,
             reader_meta,
             fields,
