@@ -1375,7 +1375,7 @@ impl Chronicles {
         };
         let direct_header = source_policy
             .as_ref()
-            .filter(|_| old.is_none())
+            .filter(|_| bulk && old.is_none())
             .map(|(_, header)| header);
         let direct = direct_header.is_some();
         let mut cp = if append {
@@ -1446,8 +1446,8 @@ impl Chronicles {
         };
         let mut spool = None;
         let mut line = Vec::new();
-        // Only new guarded sources may stage before validating the snapshot.
-        // Existing checkpoints still need the immutable spool for preflight.
+        // Only backfill of new guarded sources may stage before validating the
+        // snapshot. Live sync keeps the earlier capture point for growing files.
         let (matching_pending, replacement_valid) = if direct {
             (None, false)
         } else {
@@ -2226,16 +2226,17 @@ mod tests {
         let complete = file.metadata().unwrap().len();
         file.write_all(partial.as_bytes()).unwrap();
 
-        let mut guarded = Chronicles::open(temp.path().join("guarded")).unwrap();
-        let mut spooled = Chronicles::open(temp.path().join("spooled")).unwrap();
+        let guarded_index = temp.path().join("guarded");
+        let spooled_index = temp.path().join("spooled");
+        let scan = json!({"op":"scan_history","roots":[path],"historyPolicy":{
+            "agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}});
         let sync = json!({"op":"sync","paths":[path]});
-        let mut guarded_sync = sync.clone();
-        guarded_sync["historyPolicy"] =
-            json!({"agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true});
         for first in [true, false] {
-            let report = guarded.handle(guarded_sync.clone()).unwrap();
-            assert_eq!(report, spooled.handle(sync.clone()).unwrap());
+            let mut guarded = Chronicles::open(&guarded_index).unwrap();
+            let mut spooled = Chronicles::open(&spooled_index).unwrap();
+            let report = guarded.handle(scan.clone()).unwrap();
             let source = &report["sources"][0];
+            assert_eq!(*source, spooled.handle(sync.clone()).unwrap()["sources"][0]);
             let source_id = source["sourceId"].as_str().unwrap();
             let checkpoint = |engine: &Chronicles| {
                 serde_json::to_value(engine.checkpoint(source_id).unwrap().unwrap()).unwrap()
@@ -2282,7 +2283,7 @@ mod tests {
             .unwrap();
         let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
         let report = engine
-            .handle(json!({"op":"sync","paths":[path],"historyPolicy":{
+            .handle(json!({"op":"scan_history","roots":[path],"historyPolicy":{
             "agentDir":temp.path(),"cwd":temp.path(),"projectTrusted":true}}))
             .unwrap();
         assert_eq!(report["sources"][0]["status"], "error");
@@ -2562,6 +2563,8 @@ mod tests {
             let growth = test_message("growth", "growthmark");
             let hook_path = path.clone();
             let hook_growth = growth.clone();
+            engine.before_direct_snapshot_check =
+                Some(Box::new(|_| panic!("guarded live sync must use the spool")));
             engine.after_guarded_prepare = Some(Box::new(move || {
                 if kind == "rebind" {
                     std::fs::copy(&hook_path, &replacement)?;
