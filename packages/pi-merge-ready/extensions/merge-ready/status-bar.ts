@@ -134,6 +134,7 @@ type MergeReadyStatusBarRuntime = {
   ownerSeq: number;
   diagnosticsEnabled: boolean;
   getStatus: MergeReadyStatusReader;
+  onAmbientStatus: MergeReadyStatusBarDependencies['onAmbientStatus'];
   auto: ReturnType<typeof createMergeReadyAutoRepair> | null;
   lastStatus: MergeReadyStatus | null;
   unknown: boolean;
@@ -194,6 +195,7 @@ function getMergeReadyStatusBarRuntime(owner?: object): MergeReadyStatusBarRunti
 
 export type MergeReadyStatusBarDependencies = {
   getStatus?: MergeReadyStatusReader;
+  onAmbientStatus?: (status: MergeReadyStatus | null) => void;
   loadConfig?: Parameters<typeof createMergeReadyAutoRepair>[0]['loadConfig'];
 };
 
@@ -202,6 +204,7 @@ export function registerMergeReadyStatusBar(
   dependencies: MergeReadyStatusBarDependencies = {},
 ): void {
   const runtime = getMergeReadyStatusBarRuntime(pi);
+  runtime.onAmbientStatus = dependencies.onAmbientStatus;
   runtime.auto = createMergeReadyAutoRepair({
     exec: (command, args, options) => pi.exec(command, args, options),
     ...(pi.sendUserMessage === undefined
@@ -551,6 +554,7 @@ function applyMergeReadyStatusBarText(
 
   renderMergeReadyStatusBarKey(options.ctx, options.text);
   rearmMergeReadyStatusBarTimer(runtime);
+  runtime.onAmbientStatus?.(runtime.unknown ? null : runtime.lastStatus);
 }
 
 function renderMergeReadyStatusBarKey(ctx: MergeReadyStatusBarSyncContext, text?: string): void {
@@ -909,6 +913,7 @@ function createMergeReadyStatusBarRuntime(owner?: object): MergeReadyStatusBarRu
     ownerSeq: 0,
     diagnosticsEnabled: false,
     getStatus: getMergeReadyStatus,
+    onAmbientStatus: undefined,
     auto: null,
     lastStatus: null,
     unknown: false,

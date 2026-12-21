@@ -24,7 +24,7 @@ const STATUS = 'pi-cmux-junction:status';
 const NOTIFY = 'pi-cmux-junction:notify';
 const AMBIENT = 'merge-ready';
 const AMBIENT_PRODUCER = 'pi-merge-ready';
-const url = (number: number) => `https://github.com/team/repo/pull/${number}`;
+const url = (number: number, repo = 'team/repo') => `https://github.com/${repo}/pull/${number}`;
 
 type TargetRegistration = Parameters<MergeReadyTargetsAPI['registerTool']>[0];
 type TargetInfo = Awaited<ReturnType<TargetRegistration['execute']>>['details']['targets'][number];
@@ -35,14 +35,19 @@ type Checkout = {
   read: () => MergeReadyProviderReadResult | Promise<MergeReadyProviderReadResult>;
 };
 
-function found(number: number, headRefName: string, checks: 'passing' | 'failing' = 'passing') {
+function found(
+  number: number,
+  headRefName: string,
+  checks: 'passing' | 'failing' = 'passing',
+  repo?: string,
+) {
   return {
     kind: 'found',
     pullRequest: {
       number,
       title: 'Feature',
       lifecycle: 'open',
-      url: url(number),
+      url: url(number, repo),
       headRefName,
       baseRefName: 'main',
     },
@@ -202,7 +207,7 @@ function createHarness(mode: NonNullable<MergeReadyCommandContext['mode']> = 'tu
   const waitForText = (target: TargetInfo, status: string) =>
     vi.waitFor(
       () => {
-        expect(text(target)).toBe(`${status} · ${target.label}`);
+        expect(text(target)).toBe(status);
       },
       { interval: 1 },
     );
@@ -280,8 +285,8 @@ describe('merge_ready_targets', () => {
     await h.waitForText(a, '✅ #7 Ready');
     await h.waitForText(b, '✅ #7 Ready');
     expect(a.label).not.toBe(b.label);
-    expect(h.pill(a)).toBe(`✅ [PR #7](${url(7)}) Ready · ${a.label}`);
-    expect(h.pill(b)).toBe(`✅ [PR #7](${url(7)}) Ready · ${b.label}`);
+    expect(h.pill(a)).toBe(`✅ [PR #7](${url(7)}) Ready`);
+    expect(h.pill(b)).toBe(`✅ [PR #7](${url(7)}) Ready`);
     expect(h.callsFor(left.cwd)[0]?.[0]).toMatchObject({ mode: 'ambient', cwd: left.cwd });
     expect(h.callsFor(right.cwd)[0]?.[0]).toMatchObject({ mode: 'ambient', cwd: right.cwd });
 
@@ -297,15 +302,48 @@ describe('merge_ready_targets', () => {
         NOTIFY,
         expect.objectContaining({
           producer: `pi-${h.key(a)}`,
-          subtitle: `${a.label} · team/repo PR #7`,
+          subtitle: 'team/repo PR #7',
+          body: 'team/repo PR #7 · ❌ Required checks are failing',
         }),
       ],
     ]);
     await h.execute({ action: 'remove', cwd: a.cwd });
     expect(h.pill(a)).toBeUndefined();
     expect(h.text(a)).toBeUndefined();
-    expect(h.pill(b)).toBe(`✅ [PR #7](${url(7)}) Ready · ${b.label}`);
-    expect(h.text(b)).toBe(`✅ #7 Ready · ${b.label}`);
+    expect(h.pill(b)).toBe(`✅ [PR #7](${url(7)}) Ready`);
+    expect(h.text(b)).toBe('✅ #7 Ready');
+  });
+
+  it('only names repositories while a PR number is shared across repositories', async () => {
+    const h = createHarness();
+    const left = h.checkout('left');
+    const right = h.checkout('right');
+    right.state.read = () => found(7, right.state.branch, 'passing', 'team/other');
+    await h.fire('session_start');
+    const a = await h.add(left.cwd);
+    await h.waitForText(a, '✅ #7 Ready');
+    const b = await h.add(right.cwd);
+    await h.waitForText(b, '✅ #7 Ready · team/other');
+    expect(h.text(a)).toBe('✅ #7 Ready · team/repo');
+    expect(h.pill(a)).toBe(`✅ [PR #7](${url(7)}) Ready · team/repo`);
+    expect(h.pill(b)).toBe(`✅ [PR #7](${url(7, 'team/other')}) Ready · team/other`);
+
+    await h.execute({ action: 'remove', cwd: b.cwd });
+    expect(h.text(a)).toBe('✅ #7 Ready');
+    expect(h.pill(a)).toBe(`✅ [PR #7](${url(7)}) Ready`);
+
+    h.ambient.state.branch = 'ambient-other';
+    h.ambient.state.read = () => found(7, h.ambient.state.branch, 'passing', 'team/other');
+    await h.fire('turn_end');
+    expect(h.footer.get(AMBIENT)).toBe('✅ #7 Ready');
+    expect(h.text(a)).toBe('✅ #7 Ready · team/repo');
+    expect(h.pill(a)).toBe(`✅ [PR #7](${url(7)}) Ready · team/repo`);
+
+    h.ambient.state.branch = 'ambient-no-pr';
+    h.ambient.state.read = () => ({ kind: 'absent' });
+    await h.fire('turn_end');
+    expect(h.text(a)).toBe('✅ #7 Ready');
+    expect(h.pill(a)).toBe(`✅ [PR #7](${url(7)}) Ready`);
   });
 
   it('follows a directory through no PR, a different checked-out branch, and a lost path', async () => {
@@ -314,7 +352,7 @@ describe('merge_ready_targets', () => {
     side.state.read = () => ({ kind: 'absent' });
     await h.fire('session_start');
     const target = await h.add(side.cwd);
-    await h.waitForText(target, '❔ No PR');
+    await h.waitForText(target, `❔ No PR · ${target.label}`);
     expect(h.pill(target)).toBeUndefined();
     side.state.branch = 'feature/new';
     side.state.read = () => found(9, side.state.branch);
@@ -327,7 +365,7 @@ describe('merge_ready_targets', () => {
     );
     rmSync(side.cwd, { recursive: true });
     await tick();
-    await h.waitForText(target, '❔ Unknown');
+    await h.waitForText(target, `❔ Unknown · ${target.label}`);
     expect(h.pill(target)).toBe(`❔ Unknown · ${target.label}`);
     expect((await h.execute({ action: 'remove', cwd: target.cwd })).targets).toEqual([]);
     expect(h.pill(target)).toBeUndefined();
@@ -380,7 +418,7 @@ describe('merge_ready_targets', () => {
     stale.resolve(found(99, side.state.branch));
     await tick(0);
     expect(h.text(first)).toBeUndefined();
-    expect(h.text(current)).toBe(`✅ #8 Ready · ${current.label}`);
+    expect(h.text(current)).toBe('✅ #8 Ready');
     expect(h.pill(first)).toBeUndefined();
     expect(h.pill(current)).toContain(url(8));
 
@@ -421,7 +459,7 @@ describe('merge_ready_targets', () => {
       await tick(0);
       expect(h.text(first)).toBeUndefined();
       expect(h.pill(first)).toBeUndefined();
-      expect(h.text(current)).toBe(`✅ #8 Ready · ${current.label}`);
+      expect(h.text(current)).toBe('✅ #8 Ready');
       expect(h.pill(current)).toContain(url(8));
     },
   );
@@ -451,7 +489,7 @@ describe('merge_ready_targets', () => {
     );
     const c = await h.add(broken.cwd);
     const d = await h.add(good.cwd);
-    await h.waitForText(c, '❔ Unknown');
+    await h.waitForText(c, `❔ Unknown · ${c.label}`);
     await h.waitForText(d, '✅ #7 Ready');
     expect(h.text(a)).toBeUndefined();
     expect(h.text(b)).toBeUndefined();
@@ -464,7 +502,7 @@ describe('merge_ready_targets', () => {
     slow.resolve(found(7, two.state.branch));
     await h.waitForText(b, '✅ #7 Ready');
     await tick(TIMEOUT);
-    await h.waitForText(a, '❔ Unknown');
+    await h.waitForText(a, `❔ Unknown · ${a.label}`);
     broken.state.read = () => found(9, broken.state.branch);
     good.state.read = () => found(10, good.state.branch);
     await tick();
@@ -502,7 +540,7 @@ describe('merge_ready_targets', () => {
       await vi.waitFor(() => expect(h.callsFor(stuck.cwd)).toHaveLength(1), { interval: 1 });
       if (i === 0) {
         await tick(TIMEOUT);
-        await h.waitForText(target, '❔ Unknown');
+        await h.waitForText(target, `❔ Unknown · ${target.label}`);
       }
       await h.execute({ action: 'remove', cwd: stuck.cwd });
       expect(h.text(target)).toBeUndefined();

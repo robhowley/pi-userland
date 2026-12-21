@@ -68,7 +68,7 @@ type CreateMergeReadyCmuxPublisherOptions = {
   cwd: string;
   mode?: string;
   projectTrusted: boolean;
-  target?: { producer: string; label: string };
+  producer?: string;
   env?: NodeJS.ProcessEnv;
   events?: MergeReadyCmuxEventEmitter;
 };
@@ -214,7 +214,7 @@ export function createMergeReadyCmuxPublisher(
     return null;
   }
 
-  const producer = options.target?.producer ?? PRODUCER;
+  const producer = options.producer ?? PRODUCER;
   let lastRequested: string | null = null;
   let attention: MergeReadyAttention | null = null;
   let closed = false;
@@ -248,13 +248,7 @@ export function createMergeReadyCmuxPublisher(
     attention = next;
     if (previous === null || !samePullRequest(previous, next)) return;
     const notification = createAttentionNotification(previous, next);
-    if (notification === null) return;
-    if (options.target) {
-      const { label } = options.target;
-      notification.subtitle = `${label} · ${notification.subtitle}`;
-      notification.body = `${label} · ${notification.body}`;
-    }
-    emit(NOTIFY_EVENT, { producer, ...notification });
+    if (notification !== null) emit(NOTIFY_EVENT, { producer, ...notification });
   };
 
   return {
