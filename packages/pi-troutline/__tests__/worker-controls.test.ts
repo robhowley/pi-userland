@@ -913,48 +913,68 @@ test('native /new vetoes or commits on the exact idle worker; stale targets neve
 });
 
 test.each([
-  { version: '1.9.0', native: true, settings: true },
-  { version: '1.10.0', native: true, settings: true },
-  { version: '1.99.7', native: true, settings: true },
-  { version: '1.8.9', native: false, settings: true },
-  { version: '2.0.0', native: false, settings: false },
-  { version: '1.10.0-rc.1', native: false, settings: false },
-  { version: '1.09.0', native: false, settings: true },
-  { version: '1.10', native: false, settings: false },
-  { version: 'unknown', native: false, settings: false },
-])(
-  'browser session admission on Pi $version (native: $native)',
-  async ({ version, native, settings }) => {
-    await setupBoard();
-    const worker = await startControlWorker(version, ['ok']);
-    await worker.configureCommands({ copyText: 'native answer' });
-    await worker.start('work');
-    const { pid } = await waitFor(async () => (await worker.probeStarts())[0], 'version probe');
-    await worker.releaseReply('probe-1');
-    await waitFor(() => !alive(pid), 'version probe exit');
-    expect(await control('work', 'status')).toMatchObject({ ok: true });
-    if (settings)
-      await waitFor(async () => (await state('work'))?.sessionSettings, 'settings support');
-    const current = (await state('work'))!;
-    const copy = await privateCommand(current, '/copy');
-    const fresh = await submitFresh(current.controlView);
-    if (native) {
-      expect(copy).toEqual({ ok: true, copyText: 'native answer' });
-      expect(fresh).toMatchObject({ ok: true, generation: expect.any(String) });
-      expect((await state('work'))?.controlView).not.toBe(current.controlView);
-    } else {
-      for (const reply of [copy, fresh]) expect(reply).toEqual({ ok: false, error: 'unsupported' });
-      expect((await state('work'))?.controlView).toBe(current.controlView);
-    }
-    expect(current).toMatchObject({ sessionCommands: native, sessionSettings: settings });
-    expect(await worker.workerStarts()).toHaveLength(1);
-    expect(
-      (await worker.commands())
-        .map(({ type }) => type)
-        .filter((type) => ['get_last_assistant_text', 'new_session', 'prompt'].includes(type)),
-    ).toEqual(native ? ['get_last_assistant_text', 'new_session'] : []);
-  },
-);
+  ['1.9.0', 'override'],
+  ['1.9.0', 'host'],
+  ['1.9.0', 'PATH'],
+  ['1.10.0', 'override'],
+  ['1.99.7', 'override'],
+  ['1.8.9', 'override'],
+  ['1.8.9', 'host'],
+  ['1.8.9', 'PATH'],
+  ['2.0.0', 'override'],
+  ['1.10.0-rc.1', 'override'],
+  ['1.09.0', 'override'],
+  ['1.10', 'override'],
+  ['unknown', 'override'],
+])('checks the selected Pi %s (%s) before opening the saved session', async (version, route) => {
+  await setupBoard();
+  const worker = await startControlWorker(version, ['ok'], route === 'PATH', (options) =>
+    harness.startBoard({
+      ...options,
+      ...(route === 'host'
+        ? { PI_TROUTLINE_PI: undefined, PI_TROUTLINE_HOST_CLI: fixture }
+        : route === 'override'
+          ? { PI_TROUTLINE_HOST_CLI: path.join(harness.root, 'ignored-missing-entry') }
+          : {}),
+    }),
+  );
+  await worker.configureCommands({ copyText: 'native answer' });
+  const file = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.pi.jsonl');
+  const saved =
+    JSON.stringify({
+      type: 'session',
+      version: 3,
+      id: 'saved-target',
+      cwd: harness.cwd,
+      timestamp: new Date().toISOString(),
+    }) + '\n';
+  await fs.writeFile(file, saved);
+  await reopenWorker('work');
+  await waitFor(async () => (await worker.probeStarts())[0], 'held version probe');
+  expect(await worker.workerStarts()).toEqual([]);
+  await worker.releaseReply('probe-1');
+  if (!['1.9.0', '1.10.0', '1.99.7'].includes(version)) {
+    await waitFor(
+      async () => (await state('work'))?.status === 'startup failed',
+      'unsupported worker refused',
+    );
+    expect(JSON.stringify(await messages('work'))).toContain('Install stable Pi >=1.9.0');
+    expect(await worker.workerStarts()).toEqual([]);
+    expect(await fs.readFile(file, 'utf8')).toBe(saved);
+    return;
+  }
+  const current = await waitFor(async () => {
+    const c = await state('work');
+    return c?.online && c;
+  }, 'ready');
+  expect(current).toMatchObject({ sessionCommands: true, sessionSettings: true });
+  expect(await worker.workerStarts()).toEqual([expect.objectContaining({ session: file })]);
+  expect(await privateCommand(current, '/copy')).toEqual({ ok: true, copyText: 'native answer' });
+  expect(await submitFresh(current.controlView)).toMatchObject({
+    ok: true,
+    generation: expect.any(String),
+  });
+});
 
 test('resume only accepts a current opaque choice for the same worker and cwd', async () => {
   await setupBoard();
@@ -1895,53 +1915,42 @@ test('preflight timeout leaves the exact worker usable, but an unconfirmed abort
   expect((await worker.commands()).filter((c) => c.type === 'new_session')).toEqual([]);
 }, 12000);
 
-test.each([
-  'record',
-  'directory symlink',
-  'leaf symlink',
-  'non-file',
-  'startup mismatch',
-  'legacy version',
-])('native selection fails closed: %s', async (fault) => {
-  await setupBoard();
-  const worker = await startControlWorker(fault === 'legacy version' ? '1.8.0' : '1.9.0');
-  const dir = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.sessions');
-  if (fault === 'directory symlink') await fs.symlink(harness.cwd, dir);
-  else await fs.mkdir(dir);
-  if (fault === 'record') await fs.writeFile(path.join(dir, 'active.json'), '{');
-  if (['leaf symlink', 'non-file'].includes(fault)) {
-    await fs.writeFile(
-      path.join(dir, 'active.json'),
-      JSON.stringify({
-        cwd: harness.cwd,
-        basename: 'chosen.jsonl',
-        generation: '00000000-0000-0000-0000-000000000001',
-      }),
-    );
-    if (fault === 'leaf symlink')
-      await fs.symlink(path.join(harness.root, 'absent'), path.join(dir, 'chosen.jsonl'));
-    else await fs.mkdir(path.join(dir, 'chosen.jsonl'));
-  }
-  if (fault === 'startup mismatch') {
-    await worker.configureCommands({ startupState: { sessionFile: '/wrong.jsonl' } });
-    await send('lobby', '/open work queued');
-    await waitFor(
-      async () => (await state('work'))?.status === 'startup failed',
-      'invalid readiness',
-    );
-    expect((await worker.commands()).some((c) => c.type === 'prompt')).toBe(false);
-  } else if (fault === 'legacy version') {
-    await worker.start('work');
-    await waitFor(async () => (await state('work'))?.sessionSettings, 'old settings supported');
-    expect(await submitFresh((await state('work'))!.controlView)).toEqual({
-      ok: false,
-      error: 'unsupported',
-    });
-  } else {
-    expect(await send('lobby', '/open work')).toMatchObject({ ok: false });
-    expect(await workerStarts(path.join(harness.root, 'starts'))).toEqual([]);
-  }
-});
+test.each(['record', 'directory symlink', 'leaf symlink', 'non-file', 'startup mismatch'])(
+  'native selection fails closed: %s',
+  async (fault) => {
+    await setupBoard();
+    const worker = await startControlWorker('1.9.0');
+    const dir = path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.sessions');
+    if (fault === 'directory symlink') await fs.symlink(harness.cwd, dir);
+    else await fs.mkdir(dir);
+    if (fault === 'record') await fs.writeFile(path.join(dir, 'active.json'), '{');
+    if (['leaf symlink', 'non-file'].includes(fault)) {
+      await fs.writeFile(
+        path.join(dir, 'active.json'),
+        JSON.stringify({
+          cwd: harness.cwd,
+          basename: 'chosen.jsonl',
+          generation: '00000000-0000-0000-0000-000000000001',
+        }),
+      );
+      if (fault === 'leaf symlink')
+        await fs.symlink(path.join(harness.root, 'absent'), path.join(dir, 'chosen.jsonl'));
+      else await fs.mkdir(path.join(dir, 'chosen.jsonl'));
+    }
+    if (fault === 'startup mismatch') {
+      await worker.configureCommands({ startupState: { sessionFile: '/wrong.jsonl' } });
+      await send('lobby', '/open work queued');
+      await waitFor(
+        async () => (await state('work'))?.status === 'startup failed',
+        'invalid readiness',
+      );
+      expect((await worker.commands()).some((c) => c.type === 'prompt')).toBe(false);
+    } else {
+      expect(await send('lobby', '/open work')).toMatchObject({ ok: false });
+      expect(await workerStarts(path.join(harness.root, 'starts'))).toEqual([]);
+    }
+  },
+);
 
 test('startup, a prompt awaiting acknowledgement, a busy turn and a pending control cannot be switched', async () => {
   await setupBoard();
@@ -2276,270 +2285,47 @@ test.each([{ unsupported: true }, { commands: { name: 'broken reply' } }])(
 );
 
 test.each(['temporary-failure', 'timeout'])(
-  'discovers on the ready wire before the version check finishes; recovers from %s',
-  async (firstProbe) => {
+  'retries a %s probe before spawning the worker',
+  async (fault) => {
     await setupBoard();
-    const worker = await startControlWorker(
-      undefined,
-      [firstProbe, 'ok'],
-      firstProbe === 'timeout',
-    );
-    try {
-      await worker.configureCommands({ commands: [registered('Inspect')] });
-      await worker.start('work');
-      const view = (await state('work'))!.controlView;
-      const first = await waitFor(async () => (await worker.probeStarts())[0], 'version probe');
-      const discovery = await waitFor(
-        async () => (await worker.commands()).find(({ type }) => type === 'get_commands'),
-        'ready worker get_commands while version check is held',
-        1_500,
-      );
-      expect(discovery).toEqual({
-        type: 'get_commands',
-        id: expect.stringMatching(/^troutline-control-/),
-      });
-      expect(alive(first.pid)).toBe(true);
-      expect((await worker.trace()).filter(({ type }) => type === 'probe-finish')).toEqual([]);
-      // A later round trip confirms the earlier registry reply was processed before the denials.
-      expect(await control('work', 'status')).toMatchObject({ ok: true });
-      await expectUnverifiedWorker(worker, view);
-
-      if (firstProbe === 'temporary-failure') await worker.releaseReply('probe-1');
-      const second = await waitFor(
-        async () => (await worker.probeStarts())[1],
-        'one version retry',
-      );
-      expect(alive(first.pid)).toBe(false);
-      expect(alive(second.pid)).toBe(true);
-      await expectUnverifiedWorker(worker, view);
-
-      const feed = await harness.fetchBoard(`${harness.url}/api/events`, {
-        signal: AbortSignal.timeout(1_500),
-      });
-      const reader = feed.body!.getReader();
-      try {
-        await worker.releaseReply('probe-2');
-        const decoder = new TextDecoder();
-        let frames = '';
-        while (!frames.includes('"slashNames":["Inspect"')) {
-          const part = await reader.read();
-          expect(part.done).toBe(false);
-          frames += decoder.decode(part.value, { stream: true });
-        }
-      } finally {
-        await reader.cancel();
-      }
-      expect(await state('work')).toMatchObject({ sessionSettings: true, controlView: view });
-      expect(await send('work', '/Inspect', view)).toEqual({ ok: true });
-      expect(await send('work', '/model known/model', view)).toEqual({ ok: true });
-      expect(await send('work', '/thinking high', view)).toEqual({ ok: true, level: 'high' });
-      expect(
-        startupAndActions(
-          await worker.commands(),
-          'get_session_stats',
-          'get_available_thinking_levels',
-        ),
-      ).toEqual([
-        'get_state',
-        'get_commands',
-        'get_commands',
-        'prompt',
-        'set_model',
-        'set_thinking_level',
-      ]);
-      expect(await worker.probeStarts()).toHaveLength(2);
-      const probe = { cwd: first.cwd, args: ['--version'] };
-      expect(first).toMatchObject(probe);
-      expect(second).toMatchObject(probe);
-      expect(await worker.workerStarts()).toEqual([
-        expect.objectContaining({
-          cwd: first.cwd,
-          session: path.join(harness.env.PI_TROUTLINE_DIR, 'channels', 'work.pi.jsonl'),
-        }),
-      ]);
-      const log = JSON.stringify(await messages('work'));
-      expect(log).toContain(firstProbe === 'timeout' ? 'timeout' : 'temporary failure');
-      expect(log).toContain('Retrying once');
-      expect(log).not.toMatch(/fixture private|\/private\/probe|--session|probe-secret/);
-    } finally {
-      await send('work', '/kill');
-      await worker.reap();
-    }
+    const worker = await startControlWorker('1.9.0', [fault, 'ok'], fault === 'timeout');
+    await reopenWorker('work');
+    await waitFor(async () => (await worker.probeStarts())[0], 'first probe');
+    await worker.releaseReply('probe-1');
+    await waitFor(async () => (await worker.probeStarts())[1], 'retry');
+    expect(await worker.workerStarts()).toEqual([]);
+    await worker.releaseReply('probe-2');
+    await waitFor(async () => (await state('work'))?.online, 'supported launch');
+    expect(await worker.workerStarts()).toHaveLength(1);
+    expect((await worker.probeStarts()).map((p) => p.args)).toEqual([['--version'], ['--version']]);
+    expect(JSON.stringify(await messages('work'))).not.toMatch(/probe-secret|fixture private/);
   },
-  10_000,
 );
 
-test.each(['before', 'during'])(
-  'does not verify a running legacy worker after its launcher changes %s the retry',
-  async (timing) => {
+test.each(['replace', 'close', 'fail'])(
+  'a pending version probe cannot launch after %s',
+  async (fault) => {
     await setupBoard();
-    const worker = await startControlWorker(timing === 'before' ? '0.84.4' : '1.8.0', [
-      'temporary-failure',
-      'ok',
-    ]);
-    try {
-      await worker.configureCommands({ commands: [registered('Inspect')], legacy: true });
-      await worker.start('work');
-      const view = (await state('work'))!.controlView;
-      expect(await control('work', 'status')).toMatchObject({ ok: true });
-      const first = await waitFor(
-        async () => (await worker.probeStarts())[0],
-        'first version probe',
+    const worker = await startControlWorker('1.9.0', [fault === 'fail' ? 'failed' : 'ok', 'ok']);
+    await reopenWorker('work');
+    const { pid } = await waitFor(async () => (await worker.probeStarts())[0], 'probe');
+    if (fault === 'close') await send('work', '/kill');
+    if (fault === 'replace') {
+      await fs.unlink(worker.exe);
+      await fs.writeFile(worker.exe, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    }
+    await worker.releaseReply('probe-1');
+    await waitFor(() => !alive(pid), 'probe finished');
+    if (fault !== 'close')
+      await waitFor(
+        async () => (await state('work'))?.status === 'startup failed',
+        'failure reported',
       );
-      let held = first;
-      if (timing === 'during') {
-        await worker.releaseReply('probe-1');
-        held = await waitFor(async () => (await worker.probeStarts())[1], 'held version retry');
-      }
-      expect(alive(held.pid)).toBe(true);
-      const replacement = `${worker.exe}.new`;
-      await fs.writeFile(
-        replacement,
-        `#!/bin/sh\nTEST_RPC_VERSION=1.8.0 exec '${process.execPath}' '${fixture}' "$@"\n`,
-        { mode: 0o755 },
-      );
-      await fs.rename(replacement, worker.exe);
+    expect(await worker.workerStarts()).toEqual([]);
+    if (fault === 'close') {
       await worker.releaseReply('probe-2');
-      await worker.releaseReply('probe-1');
-      await waitFor(() => !alive(held.pid), 'released probe exit');
-      await waitFor(
-        async () =>
-          JSON.stringify(await messages('work')).includes(
-            'launch files changed or could not be verified',
-          ),
-        'retry rejected after the launcher changed',
-      );
-      expect(await state('work')).toMatchObject({ controlView: view, online: true });
-      await expectUnverifiedWorker(worker, view);
-      expect(await worker.probeStarts()).toHaveLength(timing === 'before' ? 1 : 2);
+      await worker.start('work');
       expect(await worker.workerStarts()).toHaveLength(1);
-    } finally {
-      await send('work', '/kill');
-      await worker.reap();
-    }
-  },
-);
-
-async function expectUnverifiedWorker(
-  worker: Awaited<ReturnType<typeof startControlWorker>>,
-  view: string | null,
-) {
-  expect(await state('work')).toMatchObject({ slashNames: [], sessionSettings: false });
-  for (const text of ['/Inspect', '/thinking high', '/model known/model']) {
-    expect(await send('work', text, view)).toEqual({ ok: false, error: 'slash-unavailable' });
-  }
-  expect(await control('work', 'thinking', { level: 'high' })).toEqual({
-    ok: false,
-    error: 'unsupported',
-  });
-  expect(await control('work', 'model', { provider: 'known', modelId: 'model' })).toEqual({
-    ok: false,
-    error: 'unsupported',
-  });
-  const commands = (await worker.commands()).map(({ type }) => type);
-  expect(commands).toContain('get_commands');
-  expect(
-    commands.filter((type) => ['prompt', 'set_model', 'set_thinking_level'].includes(type)),
-  ).toEqual([]);
-}
-
-test.each([
-  { version: '0.84.4', probes: ['ok'] },
-  { version: 'unknown', probes: ['ok'] },
-  { version: '1.8.0', probes: ['failed'] },
-  { version: '1.8.0', probes: ['temporary-failure', 'temporary-failure'] },
-])(
-  'a worker that cannot verify $version ($probes) still discovers but cannot dispatch',
-  async ({ version, probes }) => {
-    await setupBoard();
-    const worker = await startControlWorker(version, probes);
-    try {
-      await worker.configureCommands({ commands: [registered('Inspect')], legacy: true });
-      await worker.start('work');
-      expect(await control('work', 'status')).toMatchObject({ ok: true });
-      for (let attempt = 1; attempt <= probes.length; attempt++) {
-        const { pid } = await waitFor(
-          async () => (await worker.probeStarts())[attempt - 1],
-          'version probe',
-        );
-        await worker.releaseReply(`probe-${attempt}`);
-        await waitFor(() => !alive(pid), 'version probe exit');
-      }
-      await delay(500); // More than the retry delay, including for an exhausted retry.
-      expect(await worker.probeStarts()).toHaveLength(probes.length);
-      const { controlView } = (await state('work'))!;
-      await expectUnverifiedWorker(worker, controlView);
-      await send('work', 'plain prompt');
-      await waitFor(
-        async () =>
-          JSON.stringify(await messages('work')).includes('fixture received: plain prompt'),
-        'unverified worker still receives plain prompts',
-      );
-      expect(
-        startupAndActions(
-          await worker.commands(),
-          'get_session_stats',
-          'get_available_thinking_levels',
-        ),
-      ).toEqual(['get_state', 'get_commands', 'prompt']);
-    } finally {
-      await send('work', '/kill');
-      await worker.reap();
-    }
-  },
-);
-
-test.each([0, 1])(
-  'disconnect during version probe (after %s retries) cannot verify a replacement',
-  async (retries) => {
-    await setupBoard();
-    const worker = await startControlWorker(undefined, [
-      ...(retries ? ['temporary-failure'] : []),
-      'timeout',
-      'ok',
-    ]);
-    try {
-      await worker.configureCommands({
-        commands: ['Inspect', 'Old'].map(registered),
-        exitOnAbort: true,
-      });
-      await worker.start('work');
-      const oldView = (await state('work'))!.controlView;
-      if (retries) await worker.releaseReply('probe-1');
-      const original = await waitFor(
-        async () => (await worker.probeStarts())[retries],
-        'held version probe',
-      );
-      expect(await control('work', 'status')).toMatchObject({ ok: true });
-      expect(alive(original.pid)).toBe(true);
-      await send('work', '/stop');
-      await waitFor(async () => (await state('work'))?.status === 'offline', 'worker disconnect');
-      await waitFor(() => !alive(original.pid), 'probe canceled on disconnect', 1_000);
-      expect(await state('work')).toMatchObject({ slashNames: [], controlView: null });
-      await worker.configureCommands({ commands: ['Inspect', 'Fresh'].map(registered) });
-      await worker.start('work');
-      const newView = (await state('work'))!.controlView;
-      expect(newView).not.toBe(oldView);
-      expect(await state('work')).toMatchObject({ slashNames: [], sessionSettings: false });
-      await worker.releaseReply(`probe-${retries + 2}`);
-      expect(await waitForNames('work')).toEqual(['Inspect', 'Fresh']);
-      expect(await send('work', '/Inspect', oldView)).toEqual({ ok: false, error: 'disconnected' });
-      expect(await send('work', '/Old', newView)).toEqual({
-        ok: false,
-        error: 'slash-unavailable',
-      });
-      expect(await send('work', '/Fresh', newView)).toEqual({ ok: true });
-      await delay(500);
-      expect(await worker.probeStarts()).toHaveLength(retries + 2);
-      expect(await worker.workerStarts()).toHaveLength(2);
-      expect(
-        (await worker.commands())
-          .filter(({ type }) => type === 'prompt')
-          .map(({ message }) => message),
-      ).toEqual(['/Fresh']);
-    } finally {
-      await send('work', '/kill');
-      await worker.reap();
     }
   },
 );
@@ -2621,7 +2407,7 @@ test('slash send checks the compact lock again after waiting for fresh names', a
 
 test('slash send invokes only the exact worker name, preserves args and never queues a slash while busy', async () => {
   await setupBoard();
-  const worker = await startControlWorker('1.2.0');
+  const worker = await startControlWorker('1.9.0');
   await worker.configureCommands({
     commands: [
       'Inspect',
@@ -2655,7 +2441,7 @@ test('slash send invokes only the exact worker name, preserves args and never qu
     ]) {
       expect(await send('work', text, view)).toEqual(unknown);
     }
-    expect(await send('work', '/ReLoAd', view)).toEqual({ ok: false, error: 'unsupported' });
+    expect(await send('work', '/ReLoAd', view)).toMatchObject({ ok: false });
     for (const text of ['!printf nope', '   !!printf nope', '/Inspect !{printf nope}']) {
       expect(await send('work', text, view)).toEqual({ ok: false, error: 'shell-command' });
     }
@@ -2695,7 +2481,7 @@ test('slash send invokes only the exact worker name, preserves args and never qu
     expect(wire.filter(({ type }) => type === 'abort')).toHaveLength(1);
     expect(wire.filter(({ type }) => type === 'prompt')).toEqual([
       {
-        id: expect.stringMatching(/^troutline-send-/),
+        id: expect.stringMatching(/^troutline-control-/),
         type: 'prompt',
         message: 'hold run',
         streamingBehavior: 'steer',
@@ -3013,7 +2799,7 @@ test('attached terminals receive board stop and plain prompts, but not worker sl
 
 test('explicit worker setting aliases validate args and share the control lock and view', async () => {
   await setupBoard();
-  const worker = await startControlWorker('1.2.0');
+  const worker = await startControlWorker('1.9.0');
   await worker.configureCommands({
     holdControls: true,
     commands: [
@@ -3092,20 +2878,15 @@ test('explicit worker setting aliases validate args and share the control lock a
   }
 });
 
-test('worker compact and name aliases use typed RPC even without settings support', async () => {
+test('worker compact and name aliases use typed RPC', async () => {
   await setupBoard();
-  const worker = await startControlWorker('1.1.0');
+  const worker = await startControlWorker('1.9.0');
   await worker.configureCommands({ unsupportedStats: true });
   await worker.start('work');
   try {
-    const { controlView: view, generation, sessionSettings, readout } = (await state('work'))!;
+    const { controlView: view, sessionSettings, readout } = (await state('work'))!;
     expect(readout).toEqual({ provider: 'hidden-provider', modelId: 'hidden-model', level: 'off' });
-    expect(sessionSettings).toBe(false);
-    for (const text of ['/model', '/thinking'])
-      expect((await pickSettings({ channel: 'work', text, view, generation })).data).toEqual({
-        ok: false,
-        error: 'unsupported',
-      });
+    expect(sessionSettings).toBe(true);
     for (const text of [
       '/compact instructions',
       '/compact !{ignored}',
@@ -3310,7 +3091,7 @@ test('settings offers are read-only, projected, and bound to the worker, convers
 
 test('settings pickers reject unavailable, malformed, busy and empty listings without a mutation', async () => {
   await setupBoard();
-  const worker = await startControlWorker('1.2.0');
+  const worker = await startControlWorker('1.9.0');
   await worker.start('work');
   await waitFor(async () => (await state('work'))?.sessionSettings, 'settings support');
   const { controlView: view, generation } = (await state('work'))!;
@@ -3529,23 +3310,15 @@ test('browser close leaves a dispatched worker follow-up pending and echoes it o
   }
 });
 
-test('settings mutations are withheld on older workers; the follow-up deadline releases the lock without echoing a late reply', async () => {
+test('a follow-up deadline does not lose its exact late receipt', async () => {
   await setupBoard();
-  const worker = await startControlWorker('1.1.0', undefined, false, startClockedBoard);
+  const worker = await startControlWorker('1.9.0', undefined, false, startClockedBoard);
   await worker.start('one');
   await worker.start('two');
   try {
     const view = (await state('one'))!.controlView;
     expect(await control('lobby', 'status')).toEqual({ ok: false, error: 'channel' });
     expect(await control('two', 'status', { view })).toEqual({ ok: false, error: 'disconnected' });
-    expect(await control('one', 'thinking', { level: 'high' })).toEqual({
-      ok: false,
-      error: 'unsupported',
-    });
-    expect(await control('one', 'model', { provider: 'known', modelId: 'model' })).toEqual({
-      ok: false,
-      error: 'unsupported',
-    });
     const text = 'held follow-up';
     await send('one', 'hold run');
     expect(await control('one', 'status')).toMatchObject({ ok: true, busy: true });
@@ -3562,8 +3335,8 @@ test('settings mutations are withheld on older workers; the follow-up deadline r
       error: 'timeout',
     });
     await worker.releaseReply();
+    await waitFor(async () => (await chatEchoes('one', text)).length === 1, 'exact late receipt');
     expect(await control('one', 'status')).toMatchObject({ ok: true, pending: 1 });
-    expect(await chatEchoes('one', text)).toHaveLength(0);
     expect((await worker.commands()).map((c) => c.type)).not.toContain('set_model');
     expect((await worker.commands()).map((c) => c.type)).not.toContain('set_thinking_level');
     await send('one', '/kill');

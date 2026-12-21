@@ -159,7 +159,8 @@ export async function setup(script = boardScript) {
         if (err.code !== 'ESRCH') throw err;
       }
     }
-    await fs.rm(root, { recursive: true, force: true });
+    // A fixture draining its last pipe frame can finish a write after the board exits.
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
   }
 
   return {

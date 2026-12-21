@@ -1250,7 +1250,7 @@ test('/followup and /clearqueue use the exact shared member and view without abo
 });
 
 test.each(['accepted', 'rejected', 'timed out'] as const)(
-  '/followup writes history only on acceptance and keeps an unconfirmed draft (%s)',
+  '/followup writes history only on acceptance and does not restore a written unconfirmed draft (%s)',
   async (outcome) => {
     await setupBoard();
     const worker = await startControlWorker('1.9.0', undefined, false, (options) =>
@@ -1279,7 +1279,7 @@ test.each(['accepted', 'rejected', 'timed out'] as const)(
     else await worker.releaseReply('prompt');
     await submitted;
     const accepted = outcome === 'accepted';
-    expect(browser.node('input').value).toBe(accepted ? '' : command);
+    expect(browser.node('input').value).toBe(outcome === 'rejected' ? command : '');
     expect(browser.node('controlResult').textContent).toBe(
       accepted
         ? 'Pi queued the follow-up.'
@@ -1289,11 +1289,13 @@ test.each(['accepted', 'rejected', 'timed out'] as const)(
     );
     expect(await humanPromptIds(text)).toHaveLength(accepted ? 1 : 0);
     if (outcome === 'timed out') {
-      await waitFor(async () => (await member()).status === 'offline', 'unconfirmed worker closes');
-      const offline = await sharedRoom('work');
-      expect(await roomSend(offline, '/open --nick review', 'review')).toEqual({ ok: true });
-      await waitFor(async () => (await member()).online, 'replacement ready');
-      expect(await humanPromptIds(text)).toEqual([]);
+      expect((await member()).controlView).toBe(room.members[1]!.controlView);
+      await worker.releaseReply('prompt');
+      await waitFor(
+        async () => (await humanPromptIds(text)).length === 1,
+        'late native acceptance',
+      );
+      expect((await member()).controlView).toBe(room.members[1]!.controlView);
     }
     expect(await attempts()).toHaveLength(1);
   },

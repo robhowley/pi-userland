@@ -6,7 +6,17 @@ import { Socket } from 'node:net';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
-const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
+function trace(direction, record) {
+  if (process.env.TEST_RPC_TRAFFIC)
+    fs.appendFileSync(
+      process.env.TEST_RPC_TRAFFIC,
+      JSON.stringify({ pid: process.pid, direction, record }) + '\n',
+    );
+}
+const send = (msg) => {
+  trace('out', msg);
+  return process.stdout.write(JSON.stringify(msg) + '\n');
+};
 const { TEST_RPC_GATE: gate, TEST_RPC_WIRE: wire, TEST_STUBBORN_PID: pidFile } = process.env;
 const holdReply = async (marker, timeout = 8000) => {
   const deadline = Date.now() + timeout;
@@ -35,7 +45,7 @@ if (process.argv.includes('--version')) {
       process.exit(outcome === 'temporary-failure' ? 75 : 1);
     }
   }
-  process.stdout.write(`${process.env.TEST_RPC_VERSION || '1.8.0'}\n`);
+  process.stdout.write(`${process.env.TEST_RPC_VERSION || '1.9.0'}\n`);
   process.exit(0);
 }
 const session = process.argv[process.argv.indexOf('--session') + 1];
@@ -164,6 +174,7 @@ if (process.env.TEST_RPC_UI) {
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const request = JSON.parse(line);
   fs.appendFileSync(wire, `${line}\n`);
+  trace('in', request);
   const response = { type: 'response', command: request.type, id: request.id, success: true };
   const reply = (data) => send({ ...response, data });
   const commandConfig = config();
@@ -195,7 +206,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         process.stderr.write(`${process.env.TEST_RPC_STARTUP_STDERR}\n`);
       }
       for (const event of commandConfig.startupUi ?? []) send(event);
-      while (!fs.existsSync(gate)) await delay(15);
+      while (!process.stdin.readableEnded && !fs.existsSync(gate)) await delay(15);
+      if (process.stdin.readableEnded) break;
       const verdict = fs.readFileSync(gate, 'utf8');
       if (verdict === 'reject') {
         send({ ...response, success: false, error: 'fixture-rejected-RPC-payload-91e1' });
@@ -308,6 +320,17 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     } else respond();
   } else if (request.type === 'prompt') {
     if (!ready) throw new Error('Received a prompt before get_state succeeded');
+    if (commandConfig.preparationRace) {
+      if (request.message === 'A') {
+        busy = true; // Preparation precedes agent_start on the real wire.
+        void holdReply('reject-A').then(() => {
+          busy = false;
+          send({ ...response, success: false, error: 'preparation failed' });
+        });
+        continue;
+      }
+      if (request.message === 'B') await holdReply('admit-B');
+    }
     if (commandConfig.holdPrompt) await holdReply('prompt');
     if (request.images) {
       if (commandConfig.imageOutcome === 'reject') {
@@ -413,7 +436,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       queue[request.streamingBehavior === 'followUp' ? 'followUp' : 'steering'].push(
         request.message,
       );
-      reply({ disposition: 'queued' });
+      if (commandConfig.holdQueuedReceipts)
+        void holdReply('queued-acks').then(() => reply({ disposition: 'queued' }));
+      else reply({ disposition: 'queued' });
       continue;
     }
     if (commandConfig.breakAfterDispatch === request.message) process.exit(31);
@@ -450,11 +475,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     }
     const lateAck = commandConfig.settleBeforeAck === request.message;
     const heldAck = commandConfig.holdStartedAck === request.message;
-    if (heldAck && commandConfig.legacyPromptAck) {
+    if (heldAck && commandConfig.unrelatedPromptReplies) {
       send({ ...response, id: `${request.id}-unrelated` });
       send({ ...response, command: 'get_state' });
       send({ ...response, success: 'true' });
-      void holdReply('ack').then(() => reply());
+      send({ ...response, data: { disposition: 'unexpected' } });
+      void holdReply('ack').then(() => reply({ disposition: 'started' }));
     } else if (heldAck) void holdReply('ack').then(() => reply({ disposition: 'started' }));
     else if (!lateAck) reply({ disposition: 'started' });
     if (commandConfig.holdStreamingStart === request.message) {
@@ -481,6 +507,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
       await holdReply('ack');
       reply({ disposition: 'started' });
     }
+  } else if (['steer', 'follow_up'].includes(request.type)) {
+    queue[request.type === 'steer' ? 'steering' : 'followUp'].push(request.message);
+    reply({ disposition: 'queued' });
   } else if (request.type === 'abort') {
     if (commandConfig.holdAbort) await holdReply('abort');
     if (commandConfig.exitOnAbort) process.exit(0);
@@ -534,6 +563,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     reply();
   } else if (request.type === 'compact') {
     if (commandConfig.holdCompactStart) await holdReply('compact-start');
+    if (commandConfig.pauseCompactOutput) {
+      process.stdout.cork();
+      void holdReply('stdout').then(() => process.stdout.uncork());
+    }
     compacting = true;
     if (!commandConfig.omitCompactStart) send({ type: 'compaction_start', reason: 'manual' });
     const respond = async () => {
