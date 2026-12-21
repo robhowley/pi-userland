@@ -3,6 +3,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, test, vi } from 'vitest';
 import { sessionReadout } from '../server/control-protocol.mjs';
+import * as irc from '../web/irc.js';
 import { alive, cliScript, extension, harness, openFrom, setupBoard } from './board-fixture.ts';
 import { draftKey, mountIrc, submitGate } from './browser-fixture.ts';
 import { waitFor } from './harness.mjs';
@@ -2573,10 +2574,202 @@ test.each([
     gate.resolve();
     await opening;
     expect(storage.get('pi_troutline_channel')).toBe('work');
+    expect(node('controlResult').textContent).toBe('');
     expect(focus).toHaveBeenCalledTimes(width <= 480 || moved ? 0 : 1);
     expect(document.activeElement).toBe(moved ? node('log') : width <= 480 ? node('body') : input);
   },
 );
+
+test.each([
+  {
+    text: 'hello',
+    prompt: { ok: false, error: 'needs-reply', blocked: [{ nick: 'work', error: 'needs-reply' }] },
+    notice: 'Prompt not sent. work: Answer or cancel the Pi dialog before sending more work.',
+    member: primary,
+  },
+  {
+    text: 'review: hello',
+    prompt: { ok: false, error: 'unknown' },
+    notice: 'Delivery unknown. Check this Pi session before resending.',
+    member: guest,
+  },
+  {
+    text: 'missing: hello',
+    prompt: { ok: false, error: 'stale' },
+    notice: 'Prompt not sent. Target changed.',
+  },
+  {
+    text: 'review: hello again',
+    initialText: 'review: hello',
+    prompt: { ok: false, error: 'stale' },
+    notice: 'Prompt not sent. Target changed.',
+    member: guest,
+  },
+  {
+    text: 'hello after guest removal',
+    initialText: 'review: hello',
+    nextMembers: [primary],
+    prompt: { ok: false, error: 'stale' },
+    notice: 'Prompt not sent. Target changed.',
+  },
+  {
+    text: 'hello after guest replacement',
+    initialText: 'review: hello',
+    nextMembers: [primary, { ...guest, id: 'replacement', targetToken: 'replacement-token' }],
+    clearPromptFirst: true,
+    prompt: { ok: false, error: 'stale' },
+    notice: 'Prompt not sent. Target changed.',
+  },
+  {
+    text: 'hello after removing the list',
+    initialText: 'review,work: hello',
+    prompt: { ok: false, error: 'stale' },
+    notice: 'Prompt not sent. Target changed.',
+  },
+  {
+    text: '\\review,work: literal text',
+    initialText: 'review,work: hello',
+    prompt: { ok: true, disposition: 'started', promptAccepted: true },
+    notice: 'Prompt: Pi started a new turn.',
+    member: primary,
+  },
+  {
+    text: 'work: hello instead',
+    initialText: 'review: hello',
+    prompt: { ok: true, disposition: 'started', promptAccepted: true },
+    notice: 'Prompt: Pi started a new turn.',
+    member: primary,
+  },
+  {
+    text: 'oversized prompt',
+    repeat: 3000,
+    prompt: { ok: false, error: 'invalid' },
+    notice: 'Prompt not sent. Enter a valid name, prompt',
+    member: primary,
+  },
+  {
+    text: 'hello',
+    prompt: { ok: true, disposition: 'queued', promptAccepted: false },
+    notice: 'Prompt: queued by the board.',
+    member: primary,
+  },
+  {
+    text: 'hello',
+    prompt: { ok: true, disposition: 'queued', promptAccepted: true },
+    notice: 'Prompt: queued in Pi.',
+    member: primary,
+  },
+  {
+    text: 'review,work: hello again',
+    initialText: 'review: hello',
+    prompt: { ok: false, error: 'stale' },
+    notice: 'Prompt not sent. Target changed.',
+    list: [guest, primary],
+  },
+  {
+    text: 'review,work: hello',
+    prompt: {
+      ok: true,
+      disposition: 'unknown',
+      promptAccepted: false,
+      row: {
+        recipients: [
+          { nick: 'review', memberId: guest.id, outcome: 'unknown' },
+          { nick: 'work', memberId: primary.id, outcome: 'held' },
+        ],
+      },
+    },
+    notice: 'Prompt: review: delivery unknown; work: board-held at receipt.',
+    list: [guest, primary],
+  },
+])(
+  '/open switches to the committed shared room for "$text" and shows $notice',
+  async ({
+    text,
+    prompt,
+    notice,
+    member,
+    list,
+    initialText,
+    repeat,
+    nextMembers,
+    clearPromptFirst,
+  }) => {
+    const gate = submitGate();
+    const send = vi.fn(async (_body: Record<string, unknown>) => {
+      await gate.promise;
+      return { ok: true, switchTo: 'work', prompt };
+    });
+    const { node, select, submit, type, storage, roster } = await mountIrc({
+      channels: [lobby, shared],
+      send,
+    });
+    await select('work');
+    type('saved work draft');
+    await select('lobby');
+    const revision = nextMembers ? shared.revision + 1 : shared.revision;
+    if (initialText) {
+      type('/open work ' + initialText);
+      roster([
+        lobby,
+        {
+          ...shared,
+          revision,
+          members: nextMembers ?? [
+            primary,
+            { ...guest, generation: 'rotated', controlView: 'rotated', targetToken: 'rotated' },
+          ],
+        },
+      ]);
+      if (clearPromptFirst) type('/open work');
+    }
+    const command = '/open work ' + text.repeat(repeat ?? 1);
+    const opening = submit(command);
+    const fence = (m: typeof primary) => ({
+      memberId: m.id,
+      targetToken: m.targetToken,
+      generation: m.generation,
+      view: m.controlView,
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(storage.get('pi_troutline_channel')).toBe('lobby');
+    type('newer lobby draft');
+    gate.resolve();
+    await opening;
+    const body = send.mock.calls[0]![0];
+    expect(body).toMatchObject({
+      channel: 'lobby',
+      text: command,
+      roomId: shared.roomId,
+      revision,
+    });
+    if (member) expect(body).toMatchObject(fence(member));
+    else {
+      expect(body).not.toHaveProperty('memberId');
+      expect(body).not.toHaveProperty('targetToken');
+    }
+    if (list) expect(body['recipients']).toEqual(list.map(fence));
+    else expect(body).not.toHaveProperty('recipients');
+    expect(storage.get('pi_troutline_channel')).toBe('work');
+    expect(node('input').value).toBe('saved work draft');
+    expect(node('controlResult').textContent).toContain(notice);
+    await select('lobby');
+    expect(node('input').value).toBe('newer lobby draft');
+    expect(send).toHaveBeenCalledTimes(1);
+  },
+);
+
+test('an /open prompt is not restored for replay after a lost command receipt', async () => {
+  const send = vi.fn(async () => {
+    throw Error('lost command receipt');
+  });
+  const { node, submit } = await mountIrc({ send });
+  await submit('/open fresh --cwd "/fixture cwd" hello');
+  expect(node('input').value).toBe('');
+  expect(node('controlResult').textContent).toContain('Delivery unknown');
+  await submit();
+  expect(send).toHaveBeenCalledTimes(1);
+});
 
 test('stale close receipt cannot clear identical new typing in the lobby; number shortcuts also select offline rooms in button order', async () => {
   const gate = submitGate(),
@@ -3906,6 +4099,92 @@ test.each([
   const saved = reloaded.node('log').children.find((el) => el.querySelector('.chat-body'))!;
   expect(saved.querySelector('.chat-body')?.textContent).toBe('held prompt');
 });
+
+test.each(['queued', 'started', 'handled', 'unknown'])(
+  'a recalled draft receipt (%s) settles the originating draft after switching channels',
+  async (outcome) => {
+    const gate = submitGate();
+    const queueDraft = vi.fn(async (body: Record<string, unknown>) => {
+      if (body['action'] === 'recall')
+        return { ok: true, draftId: 'recalled', text: 'original held message' };
+      await gate.promise;
+      return outcome === 'unknown'
+        ? { ok: false, error: 'unknown' }
+        : { ok: true, disposition: outcome };
+    });
+    const room = { ...primary, roomId: shared.roomId, recallablePromptIds: ['first', 'second'] };
+    const rows = room.recallablePromptIds.map((id, i) => ({
+      id,
+      channel: room.name,
+      roomId: room.roomId,
+      roomSequence: i + 1,
+      generation: room.generation,
+      kind: 'chat',
+      assistant: false,
+      author: 'rob',
+      text: id,
+      presentation: 'board-held',
+    }));
+    const createIrc = irc.createIrc;
+    const hooked = vi
+      .spyOn(irc, 'createIrc')
+      .mockImplementationOnce((board, ...args) =>
+        createIrc(Object.assign(board, { queueDraft }), ...args),
+      );
+    const mounted = mountIrc({
+      channels: [lobby, room],
+      initialChannel: room.name,
+      history: async (channel) => (channel === room.name ? rows : []),
+    });
+    hooked.mockRestore();
+    const { node, select, roster, type } = await mounted;
+    const recallButtons = () =>
+      node('log').children.flatMap((row) => row.querySelector('.queue-recall') ?? []);
+    expect(recallButtons()).toHaveLength(2);
+    await recallButtons()[0]!.onclick!();
+    roster([lobby, { ...room, recallablePromptIds: ['second'] }]);
+    const draft = node('queueDraft');
+    const draftText = node('queueDraftText');
+    const send = node('queueDraftSend');
+    expect(draft.hidden).toBe(false);
+    expect(draftText.value).toBe('original held message');
+    draftText.value = 'edited held message';
+    const sending = send.onclick!();
+    expect(queueDraft).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: 'send',
+        channel: 'work',
+        id: 'recalled',
+        text: 'edited held message',
+      }),
+      expect.anything(),
+    );
+    expect(send.disabled).toBe(true);
+    type('newer work draft');
+    await select('lobby');
+    type('newer lobby draft');
+    gate.resolve();
+    await sending;
+    expect(node('input').value).toBe('newer lobby draft');
+    expect(node('controlResult').textContent).toBe('');
+    await select('work');
+    expect(node('input').value).toBe('newer work draft');
+    expect(recallButtons()).toHaveLength(1);
+    if (outcome === 'unknown') {
+      expect(draft.hidden).toBe(false);
+      expect(draftText.value).toBe('edited held message');
+      expect(node('queueDraftNotice').textContent).toContain('Could not confirm delivery');
+      expect(send.disabled).toBe(true);
+      expect(recallButtons()[0]!.disabled).toBe(true);
+      await send.onclick!();
+    } else {
+      expect(draft.hidden).toBe(true);
+      expect(draftText.value).toBe('');
+      expect(recallButtons()[0]!.disabled).toBe(false);
+    }
+    expect(queueDraft).toHaveBeenCalledTimes(2);
+  },
+);
 
 test.each(['unknown', 'held'])(
   'mixed list receipts preserve the other recipient (%s) through handoff and outcome eviction',

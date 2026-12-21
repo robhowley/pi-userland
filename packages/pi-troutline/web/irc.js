@@ -96,6 +96,47 @@ export function createIrc(board, history, selectRoom) {
       ? { roomId: target.roomId, memberId: target.memberId, targetToken: target.targetToken }
       : {};
   }
+  function promptFence({ memberId, targetToken, controlView, generation }) {
+    return { memberId, targetToken, view: controlView ?? null, generation: generation ?? null };
+  }
+
+  function openPromptText(text) {
+    const argument = /^\/open\s+([\s\S]+)$/i.exec(text.trim())?.[1];
+    if (!argument || /^--nick(?:\s|$)/.test(argument)) return;
+    return /^\S+(?:\s+--cwd\s+(?:"[^"]+"|\S+))?(?:\s+([\s\S]+))?$/.exec(argument)?.[1];
+  }
+
+  function sharedOpenPrompt(room, text, previousDraft) {
+    if (!room?.members) return;
+    const previous = previousDraft?.roomId === room.roomId ? previousDraft.openPrompt : undefined;
+    const prompt = openPromptText(text);
+    if (!prompt) return previous;
+    const { nick, nicks, escaped } = addressPrompt(prompt);
+    const single = nick ?? primaryTarget(room).nick;
+    if (previous && !nicks && (previous.multiple || previous.members[0].nick !== single)) {
+      // As with ordinary chat, deleting a list or a stale direct address is not a new choice.
+      const canChangeAddress = nick
+        ? room.members.some((m) => m.nick === nick)
+        : previous.multiple
+          ? escaped
+          : room.members.some((m) => m.id === previous.members[0].fence?.memberId);
+      if (!canChangeAddress) return { ...previous, blocked: true };
+    }
+    const members = (nicks ?? [single]).map((name) => {
+      const pinned = previous?.members.find((m) => m.nick === name);
+      if (pinned) return pinned;
+      const member = room.members.find((m) => m.nick === name);
+      return { nick: name, fence: member?.targetToken && promptFence(memberTarget(room, member)) };
+    });
+    return { multiple: !!nicks, members };
+  }
+
+  function openPromptFields(prompt) {
+    // An absent fence is a prompt refusal, not permission to pick a different member.
+    if (!prompt || prompt.blocked || prompt.members.some((m) => !m.fence)) return;
+    const fences = prompt.members.map((m) => m.fence);
+    return prompt.multiple ? { recipients: fences } : fences[0];
+  }
   // A fresh channel snapshot has new objects, so its first status is always applied.
 
   let startupTimer;
@@ -1956,6 +1997,7 @@ export function createIrc(board, history, selectRoom) {
       kickAddress,
       chatRecipient,
       noticeRecipient,
+      openPrompt: sharedOpenPrompt(target, text, previousDraft),
       recalledPrompt: previousDraft?.recalledPrompt,
       retryPrompt: previousDraft?.retryPrompt,
     };
@@ -2307,12 +2349,13 @@ export function createIrc(board, history, selectRoom) {
     }[result?.outcome];
   }
 
-  function deliveryLabel(row) {
+  function deliveryLabel(row, atReceipt = false) {
     const queued = queuedPromptIds.has(row.id);
     if (row.recipients?.length) {
       if (!row.recipients.every((r) => r.outcome)) return '';
       return row.recipients
         .map(({ memberId, nick, outcome, disposition, error }) => {
+          if (outcome === 'held' && atReceipt) return nick + ': board-held at receipt';
           const label =
             outcome === 'held'
               ? (boardOutcomeLabel(row.id, memberId) ?? (queued ? 'board-held at receipt' : ''))
@@ -2538,17 +2581,18 @@ export function createIrc(board, history, selectRoom) {
     draft.notice = 'Sending…';
     renderQueueDraft();
     const result = await queueDraftRequest('send', draft.target, draft.id, text);
+    if (recalledDraft !== draft) return;
     draft.sending = false;
-    const current =
-      at === navigation && connection === connectionEpoch && queueDraftCurrent(draft.target);
-    if (current && result?.ok && ['queued', 'started', 'handled'].includes(result.disposition)) {
+    if (result?.ok && ['queued', 'started', 'handled'].includes(result.disposition)) {
       recalledDraft = undefined;
+      el('queueDraftText').value = '';
       renderQueueDraft();
-      showControlResult(
-        result.disposition === 'queued'
-          ? 'Edited message queued.'
-          : 'Pi accepted the edited message.',
-      );
+      if (at === navigation && connection === connectionEpoch && queueDraftCurrent(draft.target))
+        showControlResult(
+          result.disposition === 'queued'
+            ? 'Edited message queued.'
+            : 'Pi accepted the edited message.',
+        );
       return;
     }
     if (!result || result.ok || result.error === 'unknown') {
@@ -3801,6 +3845,35 @@ export function createIrc(board, history, selectRoom) {
     notice(success ? data.whois : data?.error === 'stale' ? whoisStale : whoisUnreachable);
   }
 
+  const uncertainDeliveryErrors = ['unknown', 'timeout', 'disconnected'];
+
+  function showOpenPromptResult(prompt) {
+    if (
+      prompt.ok === false &&
+      typeof prompt.error === 'string' &&
+      !uncertainDeliveryErrors.includes(prompt.error)
+    ) {
+      const reason = prompt.blocked?.length
+        ? prompt.blocked
+            .map(({ nick, error }) => nick + ': ' + (controlErrors[error] || error))
+            .join(' ')
+        : controlErrors[prompt.error] || prompt.error;
+      showControlResult('Prompt not sent. ' + reason, true);
+      return;
+    }
+    const status = prompt.ok
+      ? prompt.row?.recipients?.length
+        ? deliveryLabel(prompt.row, true)
+        : {
+            queued: prompt.promptAccepted === false ? 'queued by the board' : 'queued in Pi',
+            started: 'Pi started a new turn',
+            handled: 'Pi handled the prompt',
+            submitted: 'submitted to the terminal',
+          }[prompt.disposition]
+      : undefined;
+    showControlResult(status ? 'Prompt: ' + status + '.' : controlErrors.unknown, !status);
+  }
+
   async function postPrompt(prompt, body, gate) {
     let status = 'delivery unknown',
       error = controlErrors.unknown,
@@ -3842,7 +3915,7 @@ export function createIrc(board, history, selectRoom) {
         typeof result.error === 'string' &&
         (gate
           ? refusedLocally || definitePromptRejections.has(result.error)
-          : !['unknown', 'timeout', 'disconnected'].includes(result.error))
+          : !uncertainDeliveryErrors.includes(result.error))
       ) {
         status = 'not sent';
         stale = !!(prompt.roomId || prompt.quote) && result.error === 'stale';
@@ -3965,12 +4038,7 @@ export function createIrc(board, history, selectRoom) {
       targets.some((t, i) => !sameCommandTarget(t, now[i]))
     )
       return;
-    const recipients = targets.map(({ memberId, targetToken, controlView, generation }) => ({
-      memberId,
-      targetToken,
-      view: controlView ?? null,
-      generation: generation ?? null,
-    }));
+    const recipients = targets.map(promptFence);
     const submissionId = newSubmissionId();
     const body = JSON.stringify({
       channel,
@@ -4321,11 +4389,13 @@ export function createIrc(board, history, selectRoom) {
       };
       return submitChatPrompt(request, prompt, body, { targets: [target] });
     }
+    const openingWithPrompt = cmd === '/open' && !!openPromptText(text);
     const payload = {
       channel: submittedChannel,
       view,
       generation: sharedCompact || cmd === '/invite' ? (generation ?? null) : generation,
       ...targetFence(target),
+      ...(openingWithPrompt && openPromptFields(draft?.openPrompt)),
       ...(shared && lifecycle ? { revision: target.revision } : {}),
       ...(roomClose ? { confirm: true } : {}),
       text,
@@ -4334,7 +4404,7 @@ export function createIrc(board, history, selectRoom) {
     const utf8 = new TextEncoder();
     const smallRequest = shared || privateSession || picker || cmd === '/invite';
     if (
-      ((shared || cmd === '/invite') && utf8.encode(text).length > 32768) ||
+      (!openingWithPrompt && (shared || cmd === '/invite') && utf8.encode(text).length > 32768) ||
       utf8.encode(JSON.stringify(payload)).length > (smallRequest ? 65536 : 8 * 1024 * 1024)
     )
       return { ok: false, error: 'invalid' };
@@ -4423,9 +4493,10 @@ export function createIrc(board, history, selectRoom) {
         : undefined;
     if (kickUnknown) data.error = retryNotice;
     const writtenOutcomeUnknown =
-      target.type === 'owned' &&
-      ['/followup', '/compact'].includes(cmd) &&
-      ['unknown', 'timeout'].includes(data.error);
+      (openingWithPrompt && uncertainDeliveryErrors.includes(data.error)) ||
+      (target.type === 'owned' &&
+        ['/followup', '/compact'].includes(cmd) &&
+        ['unknown', 'timeout'].includes(data.error));
     if (data.error === 'stale' && (cmd === '/abort' || cmd === '/stop')) {
       // A receipt describes the submitted command, not the current composer or replacement lease.
       if (current()) showControlResult(controlErrors.stale, true);
@@ -4718,6 +4789,7 @@ export function createIrc(board, history, selectRoom) {
         );
       } else if (!data.generation) {
         if (slap) showSlap(data.slapTarget);
+        else if (cmd === '/open' && data.prompt) showOpenPromptResult(data.prompt);
         else if (data.openAll) {
           const { started, blocked } = data.openAll;
           const summary =

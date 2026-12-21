@@ -107,10 +107,12 @@ export function roomService(dataDir, shutdown) {
     store,
     changed,
     watch,
+    converting = 0,
     draining = false;
   const cwds = loadCwdSuggestions();
   const active = new Map(),
     stopping = new Map(),
+    reservedStarts = new Set(),
     terminals = new Map(),
     joiningOrClosing = new Set(),
     offlineTokens = new Map(),
@@ -292,14 +294,17 @@ export function roomService(dataDir, shutdown) {
     if (queueOutcomes.length > 128) queueOutcomes.shift();
   }
   function dropHeld(id, a) {
-    let count = a.queue.length + a.startupRequests.size;
+    let count = a.startupRequests.size;
     if (a.reservingImage && !a.reservingImage.cancelled) {
       a.reservingImage.cancelled = true;
       count++;
     }
-    for (const q of a.queue.splice(0)) finishHold(q, id, 'dropped');
+    for (const q of a.queue.splice(0)) {
+      if (q.recalling) continue; // The pending recall owns the receipt, not stop/clear.
+      finishHold(q, id, 'dropped');
+      count++;
+    }
     a.startupRequests.clear();
-    a.drafts.clear();
     publish();
     return count;
   }
@@ -340,16 +345,30 @@ export function roomService(dataDir, shutdown) {
     return (
       cohort.length +
         [...stopping.values()].filter((a) => a.shared).length +
+        converting +
+        reservedStarts.size +
         launches +
         Number(enrolling) <=
-        8 && cohort.filter((a) => !a.bound).length + launches <= 2
+        8 && cohort.filter((a) => !a.bound).length + reservedStarts.size + launches <= 2
     );
+  }
+  async function saveMembers(room, members) {
+    if (!room.shared) converting++;
+    try {
+      await save(room, { ...room, shared: true, members });
+      const id = room.members[0].id,
+        primary = active.get(id) ?? stopping.get(id);
+      if (primary) primary.shared = true;
+    } finally {
+      if (!room.shared) converting--;
+    }
   }
   function wake(room, member) {
     const { id, nick } = member;
     if (member.attached) throw Error('A terminal must attach itself.');
     if (draining || stopping.has(id)) throw Error('closing');
     if (active.has(id)) return active.get(id).ready;
+    reservedStarts.delete(id);
     if (room.shared && !capacity(1)) throw Error('capacity');
     const a = {
       shared: room.shared,
@@ -373,6 +392,7 @@ export function roomService(dataDir, shutdown) {
     a.ready = (async () => {
       try {
         await app.workers.get('agent').retry(Agent({ id }), ctx);
+        if (active.get(id) !== a) throw Error('Worker was stopped');
         const start = withAbortSignal(a.startup.signal, ctx);
         a.requested = true;
         const ref = await app.host.get(Owned, { id }, start);
@@ -404,7 +424,7 @@ export function roomService(dataDir, shutdown) {
         return a;
       } catch (error) {
         if (active.get(id) === a) {
-          discard(id, a);
+          await stop(member);
           await notice(room, `${nick} failed to start. Nothing was replayed.`);
         }
         throw error;
@@ -513,6 +533,18 @@ export function roomService(dataDir, shutdown) {
   }
   async function releaseReceipt(a) {
     if (--a.receipts === 0) for (const line of a.lines.splice(0)) await store.append(line, ctx);
+  }
+  async function withReceipts(entries, submit) {
+    for (const { a } of entries) a.receipts++;
+    const result = await submit().catch(() => fail('unknown'));
+    for (const { a, textRow } of entries) {
+      if (textRow) {
+        a.pendingTextRows.delete(textRow.promise);
+        textRow.resolve();
+      }
+    }
+    const releases = await Promise.allSettled(entries.map(({ a }) => releaseReceipt(a)));
+    return result.ok && releases.some((r) => r.status === 'rejected') ? fail('unknown') : result;
   }
   async function invoke(id, a, action, method, timeout) {
     const clock = sessionDeadline(action, {
@@ -681,18 +713,16 @@ export function roomService(dataDir, shutdown) {
       entries = targets.map((m) => {
         if (m.attached) {
           const a = terminals.get(m.id);
-          a.receipts++;
           return { m, a, sessionId: a.sessionId };
         }
         const ready = wake(room, m),
           a = active.get(m.id);
-        a.receipts++;
         const earlierImage = a.imageReservation;
         const textRow = ordinary && !image ? Promise.withResolvers() : undefined;
         if (textRow) a.pendingTextRows.add(textRow.promise);
         return { m, ready, a, earlierImage, textRow, sessionId: a.state?.sessionId ?? m.sessionId };
       });
-    try {
+    return withReceipts(entries, async () => {
       const outcomes = await Promise.all(
         entries.map(async (entry) => {
           const { m, ready, a } = entry;
@@ -837,15 +867,7 @@ export function roomService(dataDir, shutdown) {
         disposition: result.disposition ?? 'unknown',
         promptAccepted: outcomes.every((o) => o.outcome === 'accepted'),
       };
-    } finally {
-      for (const { a, textRow } of entries) {
-        if (textRow) {
-          a.pendingTextRows.delete(textRow.promise);
-          textRow.resolve();
-        }
-      }
-      for (const { a } of entries) await releaseReceipt(a);
-    }
+    });
     function fields(outcomes) {
       const first = targets[0];
       return {
@@ -893,13 +915,25 @@ export function roomService(dataDir, shutdown) {
       const [, name, quoted, cwd, prompt] = match;
       const dest = roster()[roomName(name)];
       if (dest?.shared) {
-        if (args.length !== 1 || dest.id !== body.roomId || dest.revision !== body.revision)
+        if (quoted || cwd || dest.id !== body.roomId || dest.revision !== body.revision)
           return fail('stale');
         if (dest.closed) {
           await save(dest, { ...dest, closed: false });
           for (const m of dest.members) offlineTokens.delete(m.id);
         }
-        return { ...ok, switchTo: dest.name };
+        const opened = { ...ok, switchTo: dest.name };
+        if (!prompt) return opened;
+        // Use exactly the submitted destination fences, including named/list recipients.
+        const result = dest.closed
+          ? fail('stale')
+          : await send({
+              ...body,
+              channel: dest.name,
+              text: prompt,
+              author,
+              quoteConversation: undefined,
+            }).catch(() => fail('unknown'));
+        return { ...opened, prompt: result };
       }
       if (
         room.shared &&
@@ -907,8 +941,24 @@ export function roomService(dataDir, shutdown) {
       )
         return fail('stale');
       const opened = await open(name, quoted || cwd || room.cwd, !!(quoted || cwd), false, author);
-      if (prompt) void dispatch(opened, [opened.members[0]], prompt, {}).catch(console.error);
-      return { ...ok, switchTo: opened.name };
+      const result = { ...ok, switchTo: opened.name };
+      if (!prompt) return result;
+      if (opened.shared) return { ...result, prompt: fail('stale') };
+      const primary = opened.members[0];
+      return {
+        ...result,
+        prompt: await dispatch(
+          opened,
+          [primary],
+          prompt,
+          {
+            author,
+            submissionId: body.submissionId,
+            targetToken: view(opened, primary).targetToken,
+          },
+          { ordinary: true },
+        ).catch(() => fail('unknown')),
+      };
     }
     if (cmd === '/help') {
       await notice(room, BOARD_HELP, { presentation: 'command-reference' });
@@ -1035,18 +1085,23 @@ export function roomService(dataDir, shutdown) {
         return fail('busy');
       if (!capacity(1, !room.shared)) return fail('capacity');
       const invited = makeMember(nick);
-      await save(room, { ...room, shared: true, members: [...room.members, invited] });
-      if (a) a.shared = true;
+      reservedStarts.add(invited.id);
+      let committed = false;
       try {
+        await saveMembers(room, [...room.members, invited]);
+        committed = true;
         const current = roster()[room.name];
         await highlighted(current, '', nick, ' invited.');
         await wake(current, invited);
         return ok;
-      } catch {
+      } catch (error) {
+        if (!committed) throw error;
         return {
           ...fail(nick + ' is a member but could not start. Use /open --nick ' + nick + '.'),
           inviteCommitted: true,
         };
+      } finally {
+        reservedStarts.delete(invited.id);
       }
     }
     if (cmd === '/kill' && room.shared && args[0] !== '--nick') {
@@ -1289,11 +1344,11 @@ export function roomService(dataDir, shutdown) {
           { generation: q.sessionId, presentation: { type: 'queue-recall', rowId: q.id } },
         );
         const index = a.queue.indexOf(q);
-        if (index < 0 || !current() || !a.drafts.has(draftId)) return fail('stale');
-        a.queue.splice(index, 1);
+        if (index >= 0) a.queue.splice(index, 1);
         return { ok: true, draftId, text: q.text };
       } catch (error) {
         a.drafts.delete(draftId);
+        if (!a.queue.includes(q)) finishHold(q, member.id, 'dropped');
         throw error;
       } finally {
         q.recalling = false;
@@ -1399,20 +1454,24 @@ export function roomService(dataDir, shutdown) {
       });
       if (!payload) return fail('unsupported');
     }
+    if (action === 'prompt')
+      return withReceipts([{ a: t }], async () => {
+        const result = await terminalRequest(t, action, payload);
+        if (!result.ok) return result;
+        return {
+          ...result,
+          row: await append(room, {
+            kind: 'chat',
+            assistant: false,
+            author: body.author?.trim() || 'rob',
+            text: body.text,
+            ...(body.submissionId ? { submissionId: body.submissionId } : {}),
+          }),
+        };
+      });
     const result = await terminalRequest(t, action, payload);
     if (action === 'status' && result.ok)
       return { ok: true, sessionStatus: { ...result, nick: t.nick ?? room.name, state: t.status } };
-    if (action === 'prompt' && result.ok)
-      return {
-        ...result,
-        row: await append(room, {
-          kind: 'chat',
-          assistant: false,
-          author: body.author?.trim() || 'rob',
-          text: body.text,
-          ...(body.submissionId ? { submissionId: body.submissionId } : {}),
-        }),
-      };
     return result;
   }
   async function terminalRequest(t, action, payload) {
@@ -1425,7 +1484,12 @@ export function roomService(dataDir, shutdown) {
         t.pending.set(id, { resolve, action });
       });
       t.events.emit({ id, action, payload });
-      return await answer;
+      const result = await answer;
+      return !result.ok &&
+        result.error === 'unverified' &&
+        ['prompt', 'steer', 'followup'].includes(action)
+        ? fail('unknown')
+        : result;
     } finally {
       clearTimeout(timer);
       t.pending.delete(id);
@@ -1504,6 +1568,18 @@ export function roomService(dataDir, shutdown) {
                 members: room.members.map((m) => old?.members?.find((o) => o.id === m.id) ?? m),
               };
             d.rooms[name] = room;
+          }, call);
+          return null;
+        },
+        withdrawGuest: async ({ name, roomId, memberId, wasSolo }, call) => {
+          await rooms.change((d) => {
+            const r = d.rooms[name];
+            if (r?.id !== roomId) return;
+            const index = r.members.findIndex((m) => m.id === memberId && m.attached);
+            if (index < 0) return;
+            r.members.splice(index, 1);
+            if (wasSolo && r.members.length === 1) r.shared = false;
+            r.revision++;
           }, call);
           return null;
         },
@@ -1597,6 +1673,7 @@ export function roomService(dataDir, shutdown) {
           ) {
             if (a.state && member.sessionId !== state.sessionId) {
               dropHeld(id, a);
+              a.drafts.clear();
               a.token = randomUUID();
               a.view = randomUUID();
             }
@@ -1655,8 +1732,9 @@ export function roomService(dataDir, shutdown) {
       );
       return {
         request: events,
-        attach: async ({ channel, cwd, nick, sessionId }) => {
-          if (draining || t.closed || t.channel) throw Error('Detached or already attached.');
+        attach: async ({ channel, cwd, nick, sessionId }, call) => {
+          const detached = () => t.closed || draining || call.abortSignal?.aborted;
+          if (detached() || t.channel) throw Error('Detached or already attached.');
           const name = roomName(channel),
             old = roster()[name];
           let key = '#' + name;
@@ -1686,15 +1764,19 @@ export function roomService(dataDir, shutdown) {
             // Close must also see guests whose roster write is still registering their lease.
             joiningOrClosing.add(name);
             try {
-              await save(old, {
-                ...old,
-                shared: true,
-                members: existing ? old.members : [...old.members, member],
-              });
+              await saveMembers(old, existing ? old.members : [...old.members, member]);
+              if (detached() && !existing) {
+                await store.withdrawGuest(
+                  { name, roomId: old.id, memberId: key, wasSolo: !old.shared },
+                  ctx,
+                );
+                const id = old.members[0].id,
+                  primary = active.get(id) ?? stopping.get(id);
+                if (primary) primary.shared = roster()[name].shared;
+              }
             } finally {
               joiningOrClosing.delete(name);
             }
-            if (primary) primary.shared = true;
           } else {
             if ((old && old.type !== 'attached') || terminals.has(key))
               throw Error('Channel is occupied.');
@@ -1707,7 +1789,7 @@ export function roomService(dataDir, shutdown) {
               topic: 'Terminal session in ' + cwd,
             });
           }
-          if (t.closed || draining) throw Error('Detached');
+          if (detached()) throw Error('Detached');
           t.status = 'idle';
           terminals.set(key, t);
           publish();
@@ -1715,7 +1797,7 @@ export function roomService(dataDir, shutdown) {
             roster()[name],
             nick ? 'Terminal attached as ' : 'Terminal attached to ',
             nick ? '@' + nick : '#' + name,
-          );
+          ).catch(console.error); // The lease already owns this attachment.
           return name;
         },
         selected: async (id) => terminals.get(t.key) === t && t.pending.has(id),

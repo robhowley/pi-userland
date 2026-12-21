@@ -344,6 +344,7 @@ export const StoredRooms = local('troutline.rooms', {
     rooms: map(SavedRoom),
     channels,
     change: method(obj({ name: str(), previous: opt(int()), room: SavedRoom })),
+    withdrawGuest: method(obj({ name: str(), roomId: str(), memberId: str(), wasSolo: bool() })),
     append: method(obj(lineFields), row),
     reserveLine: method(str(), int()),
     commitImage: method(obj({ row, roomId: str(), memberId: str(), targetToken: str() }), row),

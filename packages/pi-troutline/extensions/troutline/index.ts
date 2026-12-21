@@ -5,6 +5,7 @@ import { VERSION, type ExtensionAPI, type ExtensionContext } from '@earendil-wor
 import type { Reference } from '@earendil-works/chord';
 import { BACKGROUND_CONTEXT as background } from '@earendil-works/chord/context';
 import { cwdSuggestions } from '../../server/cwd-suggestions.mjs';
+import { sanitizeChannel } from '../../server/commands.mjs';
 import { connectBoard } from '../../server/host-client.mjs';
 import { Terminal, HostControl } from '../../server/contracts.mjs';
 import {
@@ -225,7 +226,7 @@ export default function troutline(pi: ExtensionAPI) {
           const current: Attachment = {
             client,
             ref,
-            channel: '',
+            channel: sanitizeChannel(sub || path.basename(ctx.cwd)),
             activity: 'idle',
             writing: false,
             readoutRevision: 0,
@@ -267,14 +268,7 @@ export default function troutline(pi: ExtensionAPI) {
                 .catch(() => {});
             });
           }, background);
-          current.channel = await ref.attach(
-            {
-              channel: sub || path.basename(ctx.cwd),
-              cwd: ctx.cwd,
-              ...(nick ? { nick, sessionId: ctx.sessionManager.getSessionId() } : {}),
-            },
-            client.context(),
-          );
+          // attach may publish this receiver before its RPC result reaches the terminal.
           attachment = current;
           client.socket.once('close', () => {
             if (current !== attachment) return;
@@ -283,6 +277,15 @@ export default function troutline(pi: ExtensionAPI) {
             ctx.ui.setStatus('troutline', undefined);
             ctx.ui.notify('Troutline disconnected. Run /troutline to attach again.', 'warning');
           });
+          await ref.attach(
+            {
+              channel: current.channel,
+              cwd: ctx.cwd,
+              ...(nick ? { nick, sessionId: ctx.sessionManager.getSessionId() } : {}),
+            },
+            client.context(),
+          );
+          if (attachment !== current) return;
           await publishReadout(ctx);
           if (!ctx.isIdle()) await bridgeStatus('busy');
           ctx.ui.setStatus('troutline', 'IRC #' + current.channel);

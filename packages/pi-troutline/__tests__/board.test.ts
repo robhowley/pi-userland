@@ -398,88 +398,112 @@ test('an occupied loopback port reports actionable startup feedback and a retry 
   );
 }, 15000);
 
-test('stop cancels a native startup prompt without replaying it on the next Return', async () => {
-  await setupBoard();
-  await harness.configureLocalProvider();
-  const gate = path.join(harness.root, 'startup-gate');
-  await fs.writeFile(gate, '');
-  await fs.writeFile(
-    path.join(harness.env.PI_CODING_AGENT_DIR, 'extensions', 'gate.ts'),
-    `import fs from 'node:fs';import path from 'node:path';import {setTimeout as delay} from 'node:timers/promises';export default pi=>pi.on('session_start',async(_,ctx)=>{ctx.ui.setStatus('starting','Loading');const gate=path.join(process.env.TMPDIR,'startup-gate');fs.writeFileSync(gate+'.waiting','');const end=Date.now()+10000;while(fs.existsSync(gate)&&Date.now()<end)await delay(10);});`,
-  );
-  await harness.startBoard();
-  const c = await harness.chord();
-  try {
-    expect(await c.send({ channel: 'lobby', text: '/open work SMOKE-P' })).toMatchObject({
-      ok: true,
-    });
-    await waitFor(
-      () => fs.stat(gate + '.waiting').catch(() => false),
-      'SDK startup before binding',
+test.each([false, true])(
+  'combined /open prompt is first at native startup unless stopped (stop: %s)',
+  async (stop) => {
+    await setupBoard();
+    await harness.configureLocalProvider();
+    const gate = path.join(harness.root, 'startup-gate');
+    await fs.writeFile(gate, '');
+    await fs.writeFile(
+      path.join(harness.env.PI_CODING_AGENT_DIR, 'extensions', 'gate.ts'),
+      `import fs from 'node:fs';import path from 'node:path';import {setTimeout as delay} from 'node:timers/promises';export default pi=>pi.on('session_start',async(_,ctx)=>{ctx.ui.setStatus('starting','Loading');const gate=path.join(process.env.TMPDIR,'startup-gate');fs.writeFileSync(gate+'.waiting','');const end=Date.now()+10000;while(fs.existsSync(gate)&&Date.now()<end)await delay(10);});`,
     );
-    const room = () => {
-      const r = c.board.channels.value.find((r) => r.name === 'work');
-      if (!r || !('generation' in r)) throw Error('missing solo room');
-      return r;
-    };
-    const send = (text: string) =>
-      c.send({ channel: 'work', view: room().controlView, generation: room().generation, text });
-    expect(await send('/stop')).toMatchObject({ ok: true });
-    await waitFor(
-      () => room().generation && room().readout,
-      'selected conversation and model before binding',
-    );
-    const cold = {
-      channel: 'work',
-      view: room().controlView,
-      generation: room().generation,
-      targetToken: room().targetToken,
-    };
-    expect(await c.send({ ...cold, targetToken: 'replaced', text: 'stale target' })).toMatchObject({
-      ok: false,
-      error: 'stale',
-    });
-    expect(await c.send({ ...cold, text: 'SMOKE-IMAGE', image: png })).toMatchObject({
-      ok: true,
-      disposition: 'queued',
-      promptAccepted: false,
-    });
-    const accepted = await c.send({ ...cold, text: 'SMOKE-R' });
-    expect(accepted).toMatchObject({ ok: true, disposition: 'queued', promptAccepted: false });
-    await fs.unlink(gate);
-    const log = await c.transcript('work');
-    await waitFor(
-      () => log.rows.value.some((r) => r.text === 'Fresh review reply') && !room().busy,
-      'next startup input completed',
-    );
-    expect(log.rows.value.filter((r) => r.presentation === 'screenshot')).toMatchObject([
-      { text: 'SMOKE-IMAGE\n[image attached]' },
-    ]);
-    expect(log.rows.value.filter((r) => r.assistant).map((r) => r.text)).toEqual([
-      'Image received',
-      'Fresh review reply',
-    ]);
-    const exported = (await send('/export --jsonl')) as { content: string };
-    expect(exported.content).not.toContain('SMOKE-P');
-    expect(
-      exported.content
-        .trim()
-        .split('\n')
-        .map((l) => JSON.parse(l))
-        .filter((e) => e.message?.role === 'user')
-        .map((e) => e.message.content),
-    ).toEqual([
-      [
-        { type: 'text', text: 'SMOKE-IMAGE' },
-        { type: 'image', ...png },
-      ],
-      [{ type: 'text', text: 'SMOKE-R' }],
-    ]);
-  } finally {
-    await fs.rm(gate, { force: true });
-    await c.close();
-  }
-}, 20000);
+    await harness.startBoard();
+    const c = await harness.chord();
+    try {
+      expect(
+        await c.send({ channel: 'lobby', text: '/open work SMOKE-P', author: 'Lydia' }),
+      ).toMatchObject({
+        ok: true,
+        switchTo: 'work',
+        prompt: {
+          ok: true,
+          disposition: 'queued',
+          promptAccepted: false,
+          row: { author: 'Lydia', text: 'SMOKE-P', presentation: 'board-held' },
+        },
+      });
+      await waitFor(
+        () => fs.stat(gate + '.waiting').catch(() => false),
+        'SDK startup before binding',
+      );
+      const room = () => {
+        const r = c.board.channels.value.find((r) => r.name === 'work');
+        if (!r || !('generation' in r)) throw Error('missing solo room');
+        return r;
+      };
+      const selected = await waitFor(() => {
+        const r = room();
+        return r.startup && !r.online && r.generation && r.readout && r.targetToken && r;
+      }, 'selected conversation and model before binding');
+      const cold = {
+        channel: 'work',
+        view: selected.controlView,
+        generation: selected.generation,
+        targetToken: selected.targetToken,
+      };
+      if (stop)
+        expect(await c.send({ ...cold, text: '/stop' })).toMatchObject({
+          ok: true,
+          boardDropped: 1,
+        });
+      expect(
+        await c.send({ ...cold, targetToken: 'replaced', text: 'stale target' }),
+      ).toMatchObject({
+        ok: false,
+        error: 'stale',
+      });
+      expect(await c.send({ ...cold, text: 'SMOKE-IMAGE', image: png })).toMatchObject({
+        ok: true,
+        disposition: 'queued',
+        promptAccepted: false,
+      });
+      const accepted = await c.send({ ...cold, text: 'SMOKE-R' });
+      expect(accepted).toMatchObject({ ok: true, disposition: 'queued', promptAccepted: false });
+      await fs.unlink(gate);
+      const log = await c.transcript('work');
+      await waitFor(
+        () => log.rows.value.some((r) => r.text === 'Fresh review reply') && !room().busy,
+        'next startup input completed',
+      );
+      expect(log.rows.value.filter((r) => r.presentation === 'screenshot')).toMatchObject([
+        { text: 'SMOKE-IMAGE\n[image attached]' },
+      ]);
+      expect(log.rows.value.filter((r) => r.assistant).map((r) => r.text)).toEqual([
+        ...(stop ? [] : ['Primary initial reply']),
+        'Image received',
+        'Fresh review reply',
+      ]);
+      const settled = room();
+      const exported = (await c.send({
+        channel: 'work',
+        view: settled.controlView,
+        generation: settled.generation,
+        text: '/export --jsonl',
+      })) as { content: string };
+      expect(
+        exported.content
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l))
+          .filter((e) => e.message?.role === 'user')
+          .map((e) => e.message.content),
+      ).toEqual([
+        ...(stop ? [] : [[{ type: 'text', text: 'SMOKE-P' }]]),
+        [
+          { type: 'text', text: 'SMOKE-IMAGE' },
+          { type: 'image', ...png },
+        ],
+        [{ type: 'text', text: 'SMOKE-R' }],
+      ]);
+    } finally {
+      await fs.rm(gate, { force: true });
+      await c.close();
+    }
+  },
+  20000,
+);
 
 test('terminal leases isolate selected prompts and aborts from a same-name replacement', async () => {
   await setupBoard();

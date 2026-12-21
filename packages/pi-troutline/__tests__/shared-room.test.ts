@@ -65,6 +65,113 @@ async function board() {
   return harness.chord();
 }
 
+test('/open commits the switch separately from its authored, recipient-fenced prompt', async () => {
+  const c = await board();
+  try {
+    const room = await openShared(c, 'work', 'review');
+    const open = (prompt: string, fence = {}) =>
+      c.send({
+        ...fence,
+        channel: 'lobby',
+        text: '/open work ' + prompt,
+        author: 'Lydia',
+        roomId: room.roomId,
+        revision: room.revision!,
+      });
+    for (const [prompt, fence] of [
+      ['review: SMOKE-R', memberFence(room, 'work')],
+      ['missing: SMOKE-R', memberFence(room, 'review')],
+      ['work, review: SMOKE-R', {}],
+      ['SMOKE-R', {}],
+    ] as const)
+      expect(await open(prompt, fence)).toMatchObject({
+        ok: true,
+        switchTo: 'work',
+        prompt: { ok: false, error: 'stale' },
+      });
+    expect(await open('review: SMOKE-R', memberFence(room, 'review'))).toMatchObject({
+      ok: true,
+      switchTo: 'work',
+      prompt: {
+        ok: true,
+        promptAccepted: true,
+        row: {
+          author: 'Lydia',
+          text: 'SMOKE-R',
+          targetMemberId: recipient(room, 'review').memberId,
+        },
+      },
+    });
+    const log = await c.transcript('work');
+    await waitFor(
+      () => log.rows.value.some((r) => r.text === 'Fresh review reply') && !sharedRoom(c).busy,
+      'guest answered once',
+    );
+    expect(await nativeUsers(c, sharedRoom(c), 'work')).toEqual([]);
+    expect(await nativeUsers(c, sharedRoom(c), 'review')).toEqual([
+      [{ type: 'text', text: 'SMOKE-R' }],
+    ]);
+    expect(await open('SMOKE-P', memberFence(room, 'work'))).toMatchObject({
+      ok: true,
+      switchTo: 'work',
+      prompt: { ok: true, row: { targetMemberId: room.defaultMemberId, author: 'Lydia' } },
+    });
+    await waitFor(
+      () => log.rows.value.some((r) => r.text === 'Primary initial reply') && !sharedRoom(c).busy,
+      'default member answered',
+    );
+    expect(
+      await open('work, review: SMOKE-SELECT', {
+        recipients: ['work', 'review'].map((n) => recipient(room, n)),
+      }),
+    ).toMatchObject({
+      ok: true,
+      switchTo: 'work',
+      prompt: {
+        ok: true,
+        row: {
+          author: 'Lydia',
+          recipients: [
+            { nick: 'work', outcome: 'accepted' },
+            { nick: 'review', outcome: 'accepted' },
+          ],
+        },
+      },
+    });
+    expect(
+      await c.send({ channel: 'lobby', text: '/open solo ' + 'x'.repeat(32769) }),
+    ).toMatchObject({
+      ok: true,
+      switchTo: 'solo',
+      prompt: { ok: false, error: 'invalid' },
+    });
+    expect(c.board.channels.value.some((r) => r.name === 'solo')).toBe(true);
+    for (const nick of ['work', 'review'])
+      expect(
+        await c.send({ ...memberFence(sharedRoom(c), nick), text: '/kill --nick ' + nick }),
+      ).toMatchObject({ ok: true });
+    expect(
+      await c.send({ ...memberFence(sharedRoom(c), 'work'), text: '/kill', confirm: true }),
+    ).toMatchObject({ ok: true });
+    const closed = sharedRoom(c);
+    expect(closed.closed).toBe(true);
+    expect(
+      await c.send({
+        ...memberFence(closed, 'review'),
+        channel: 'lobby',
+        text: '/open work review: SMOKE-R',
+      }),
+    ).toMatchObject({
+      ok: true,
+      switchTo: 'work',
+      prompt: { ok: false, error: 'stale' },
+    });
+    expect(sharedRoom(c)).toMatchObject({ closed: false, online: false });
+  } finally {
+    await c.close();
+  }
+}, 20000);
+
 test('cross-room kick removes only the exact guest; a saved list cannot narrow or follow a reinvite', async () => {
   const c = await board();
   try {
