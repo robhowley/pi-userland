@@ -2966,16 +2966,16 @@ export function createIrc(board, history, selectRoom) {
   };
 
   function appendHistory(msgs, generation) {
-    if (generation) {
+    const previous = generation ? msgs.filter((m) => m.generation !== generation) : [];
+    if (previous.length) {
       const history = document.createElement('details');
       const label = document.createElement('summary');
       label.textContent = 'Previous conversation';
       history.appendChild(label);
       appendLog(history);
-      for (const m of msgs) if (m.generation !== generation) appendMsgDom(m, history);
-      msgs = msgs.filter((m) => m.generation === generation);
+      for (const m of previous) appendMsgDom(m, history);
     }
-    for (const m of msgs) appendMsgDom(m);
+    for (const m of msgs) if (!generation || m.generation === generation) appendMsgDom(m);
   }
 
   async function readHistory(name, signal) {

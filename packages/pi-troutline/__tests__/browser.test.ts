@@ -1649,6 +1649,30 @@ test.each(['row picker', 'target choice'])(
   },
 );
 
+test.each([
+  { label: 'empty', hasMessage: false },
+  { label: 'current-only', hasMessage: true },
+])('omits Previous conversation for $label history', async ({ hasMessage }) => {
+  const row = {
+    id: 'current',
+    channel: 'work',
+    generation: work.generation,
+    author: 'rob',
+    kind: 'chat',
+    text: 'current marker',
+  };
+  const { node, select } = await mountIrc({
+    channels: [lobby, work],
+    history: async (channel) => (channel === 'work' && hasMessage ? [row] : []),
+  });
+  await select('work');
+  const log = node('log');
+  expect(log.children.some((el) => el.tagName === 'details')).toBe(false);
+  expect(log.children.flatMap((el) => el.querySelector('.chat-body')?.textContent ?? [])).toEqual(
+    hasMessage ? ['current marker'] : [],
+  );
+});
+
 test('a generation change separates previous rows before the first new message and never steals focus or a draft', async () => {
   const gate = submitGate(),
     old = { ...work, generation: 'old' },
