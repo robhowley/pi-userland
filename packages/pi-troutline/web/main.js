@@ -5,7 +5,7 @@ import { BACKGROUND_CONTEXT as ctx, withAbortSignal } from '@earendil-works/chor
 import { HostProvider, useHost, useHold, useLive, useWatch } from '@earendil-works/chord/react';
 import { startPage } from '@earendil-works/chord/web';
 import { RoomBoard, Transcript } from '../server/contracts.mjs';
-import { createIrc } from './irc.js';
+import { createIrc, isScreenshotMarker } from './irc.js';
 import '../server/chat-markdown.js';
 import './style.css';
 
@@ -40,7 +40,10 @@ function RoomClient() {
   useEffect(() => {
     if (!irc || !rows) return;
     const previous = last.current.channel === channel ? last.current.through : 0;
-    for (const row of rows) if (row.roomSequence > previous) irc.onMessage(row);
+    for (const row of rows) {
+      // A verified screenshot can fill an earlier reserved sequence. The log dedups its ID.
+      if (row.roomSequence > previous || isScreenshotMarker(row)) irc.onMessage(row);
+    }
     last.current = { channel, through: rows.at(-1)?.roomSequence ?? 0 };
   }, [channel, rows]);
   return null;

@@ -69,6 +69,12 @@ const Lines = defineTable('troutline.lines', {
   columns: { channel: str(), sequence: int(), value: str() },
   key: ['channel', 'sequence'],
 });
+// Reservations never appear in the transcript, including to older readers.
+const LineReservations = defineTable('troutline.line-reservations', {
+  version: 1,
+  columns: { channel: str(), sequence: int() },
+  key: ['channel'],
+});
 const byChannel = (channel) =>
   query(Lines)
     .where((r) => eq(r.channel, channel))
@@ -286,7 +292,11 @@ export function roomService(dataDir, shutdown) {
     if (queueOutcomes.length > 128) queueOutcomes.shift();
   }
   function dropHeld(id, a) {
-    const count = a.queue.length + a.startupRequests.size;
+    let count = a.queue.length + a.startupRequests.size;
+    if (a.reservingImage && !a.reservingImage.cancelled) {
+      a.reservingImage.cancelled = true;
+      count++;
+    }
     for (const q of a.queue.splice(0)) finishHold(q, id, 'dropped');
     a.startupRequests.clear();
     a.drafts.clear();
@@ -347,6 +357,7 @@ export function roomService(dataDir, shutdown) {
       view: randomUUID(),
       token: randomUUID(),
       queue: [],
+      pendingTextRows: new Set(),
       drafts: new Map(),
       calls: new Set(),
       writing: 0,
@@ -483,14 +494,13 @@ export function roomService(dataDir, shutdown) {
       if (q.cold) q.sessionId ??= a.state.sessionId;
       await deliver(id, a, q);
       outcome = 'handed-off';
-      await q.recordImage?.();
     } catch (error) {
-      outcome ??= error.notSent ? 'failed' : 'unknown';
-      if (active.get(id) === a) {
+      outcome = error.message === 'cancelled' ? 'dropped' : error.notSent ? 'failed' : 'unknown';
+      if (outcome !== 'dropped' && active.get(id) === a) {
         const { room, member } = locate(id);
         await notice(
           room,
-          `${member.nick}: ${outcome === 'handed-off' ? 'Pi accepted the image, but the board could not record its marker.' : outcome === 'failed' ? 'Queued prompt was not accepted as submitted.' : 'Queued prompt not confirmed.'} Nothing was replayed.`,
+          `${member.nick}: ${error.imageMarker ? 'Pi accepted the image, but the board could not record its marker.' : outcome === 'failed' ? 'Queued prompt was not accepted as submitted.' : 'Queued prompt not confirmed.'} Nothing was replayed.`,
         );
       }
     } finally {
@@ -534,6 +544,17 @@ export function roomService(dataDir, shutdown) {
     a.writing++;
     if (q.image) a.imageWriting = true;
     try {
+      let imageRow;
+      if (q.imageRow) {
+        a.reservingImage = q;
+        try {
+          imageRow = await q.imageRow;
+          while (a.clearing && !q.cancelled) await a.clearing.promise;
+        } finally {
+          a.reservingImage = undefined;
+        }
+        if (q.cancelled) throw Object.assign(Error('cancelled'), { notSent: true });
+      }
       const current = q.room && roster()[q.room.name];
       if (
         active.get(id) !== a ||
@@ -546,6 +567,7 @@ export function roomService(dataDir, shutdown) {
             !current.members.some((m) => m.id === id && m.sessionId === q.sessionId)))
       )
         throw Object.assign(Error('stale'), { notSent: true });
+      q.dispatched = true;
       const reply = await invoke(
         id,
         a,
@@ -567,7 +589,22 @@ export function roomService(dataDir, shutdown) {
         throw Object.assign(Error(reply.error), {
           notSent: !['timeout', 'disconnected', 'unknown', 'unverified'].includes(reply.error),
         });
-      return reply;
+      if (!imageRow) return reply;
+      if (reply.disposition !== 'started') throw Error('unverified');
+      try {
+        const row = await store.commitImage(
+          {
+            row: imageRow,
+            roomId: q.room.id,
+            memberId: id,
+            targetToken: q.token,
+          },
+          ctx,
+        );
+        return { ...reply, row };
+      } catch {
+        throw Object.assign(Error('unknown'), { imageMarker: true });
+      }
     } finally {
       a.writing--;
       if (q.image) a.imageWriting = false;
@@ -650,7 +687,10 @@ export function roomService(dataDir, shutdown) {
         const ready = wake(room, m),
           a = active.get(m.id);
         a.receipts++;
-        return { m, ready, a, sessionId: a.state?.sessionId ?? m.sessionId };
+        const earlierImage = a.imageReservation;
+        const textRow = ordinary && !image ? Promise.withResolvers() : undefined;
+        if (textRow) a.pendingTextRows.add(textRow.promise);
+        return { m, ready, a, earlierImage, textRow, sessionId: a.state?.sessionId ?? m.sessionId };
       });
     try {
       const outcomes = await Promise.all(
@@ -675,7 +715,8 @@ export function roomService(dataDir, shutdown) {
             };
           }
           const starting = !a.bound;
-          const waitForBinding = starting && !ordinary;
+          // A starting worker's earlier holds must drain before a later native prompt.
+          const waitForBinding = starting && !ordinary && !(mode === 'prompt' && a.queue.length);
           try {
             if (waitForBinding) {
               a.startupRequests.add(rowId);
@@ -715,22 +756,54 @@ export function roomService(dataDir, shutdown) {
               (a.state && a.state.sessionId !== entry.sessionId)
             )
               return { memberId: m.id, nick: m.nick, outcome: 'not sent', error: 'stale' };
-            if (
+            const hold =
               !a.bound ||
-              (ordinary && a.imageWriting) ||
               (mode === 'followUp' && room.shared && a.state.status === 'compacting') ||
               (mode === 'prompt' &&
-                (['model', 'compact'].includes(a.action) ||
+                (a.imageWriting ||
+                  ['model', 'compact'].includes(a.action) ||
                   a.state?.status === 'compacting' ||
                   (!waitForBinding && a.queue.length) ||
                   a.admitting ||
-                  (image && (a.writing || a.state.busy))))
-            ) {
-              if (a.queue.length >= 4)
-                return { memberId: m.id, nick: m.nick, outcome: 'not sent', error: 'capacity' };
-              if (image) q.recordImage = () => record([]);
+                  (image && (a.writing || a.state.busy))));
+            if (hold && a.queue.length >= 4)
+              return { memberId: m.id, nick: m.nick, outcome: 'not sent', error: 'capacity' };
+            let reserveBeforeReceipt = false;
+            if (image) {
+              const row = transcriptRow(room, fields([]));
+              const earlier = [...a.pendingTextRows];
+              if (entry.earlierImage) earlier.push(entry.earlierImage);
+              // Earlier ordinary text writes its real receipt row first. Later holds
+              // then wait for this reservation, not for the image's native turn.
+              const reserve = () => store.reserveLine(room.name, ctx);
+              reserveBeforeReceipt = !earlier.length;
+              q.imageRow = (
+                reserveBeforeReceipt ? reserve() : Promise.all(earlier).then(reserve)
+              ).then(
+                (roomSequence) => ({ ...row, roomSequence }),
+                () => {
+                  throw Object.assign(Error('failed'), { notSent: true });
+                },
+              );
+              const reserved = q.imageRow
+                .catch(() => {})
+                .then(() => {
+                  if (a.imageReservation === reserved) a.imageReservation = undefined;
+                });
+              a.imageReservation = reserved;
+            }
+            if (hold) {
               a.queue.push(q);
               publish();
+              try {
+                if (reserveBeforeReceipt) await q.imageRow;
+              } catch (error) {
+                const i = a.queue.indexOf(q);
+                if (i !== -1) a.queue.splice(i, 1);
+                publish();
+                void flush(m.id, a).catch(console.error);
+                throw error;
+              }
               return { memberId: m.id, nick: m.nick, outcome: 'held', disposition: 'queued' };
             }
             const reply = await deliver(m.id, a, q);
@@ -739,6 +812,7 @@ export function roomService(dataDir, shutdown) {
               nick: m.nick,
               outcome: 'accepted',
               disposition: reply.disposition,
+              ...(image ? { row: reply.row } : {}),
             };
           } catch (e) {
             return {
@@ -752,7 +826,10 @@ export function roomService(dataDir, shutdown) {
       );
       if (!multiple && outcomes[0].error) return fail(outcomes[0].error);
       const result = outcomes[0];
-      const row = image && result.outcome === 'held' ? null : await record(outcomes);
+      if (!image && mode === 'prompt') {
+        for (const { earlierImage } of entries) if (earlierImage) await earlierImage;
+      }
+      const row = image ? result.row : await append(room, fields(outcomes));
       return {
         ok: true,
         ...(row ? { row } : {}),
@@ -761,11 +838,17 @@ export function roomService(dataDir, shutdown) {
         promptAccepted: outcomes.every((o) => o.outcome === 'accepted'),
       };
     } finally {
+      for (const { a, textRow } of entries) {
+        if (textRow) {
+          a.pendingTextRows.delete(textRow.promise);
+          textRow.resolve();
+        }
+      }
       for (const { a } of entries) await releaseReceipt(a);
     }
-    function record(outcomes) {
+    function fields(outcomes) {
       const first = targets[0];
-      return append(room, {
+      return {
         id: rowId,
         kind: 'chat',
         assistant: false,
@@ -785,7 +868,7 @@ export function roomService(dataDir, shutdown) {
               generation: entries[0].sessionId ?? null,
               ...(room.shared ? { targetMemberId: first.id, nickAtWrite: first.nick } : {}),
             }),
-      });
+      };
     }
   }
   async function send(body) {
@@ -1121,7 +1204,7 @@ export function roomService(dataDir, shutdown) {
     const action = { '/abort': 'stop', '/slap': 'stop', '/session': 'status' }[cmd] ?? cmd.slice(1);
     const queueControl = action === 'stop' || action === 'clearqueue';
     if (queueControl && a.clearing) return fail('pending');
-    const alreadyDispatched = Number(!!a.admitting);
+    const alreadyDispatched = Number(!!a.admitting?.dispatched);
     let boardDropped = 0;
     if (action === 'stop') {
       if (!a.state.busy && !a.state.waiting && !a.queue.length && !a.writing && !a.action)
@@ -1138,7 +1221,7 @@ export function roomService(dataDir, shutdown) {
       ? ''
       : argument;
     if (exclusive) a.action = action;
-    if (queueControl) a.clearing = true;
+    if (queueControl) a.clearing = Promise.withResolvers();
     try {
       const result = await invoke(member.id, a, action, (context) =>
         a.ref.control(
@@ -1172,7 +1255,10 @@ export function roomService(dataDir, shutdown) {
         : result;
     } finally {
       if (exclusive) a.action = undefined;
-      if (queueControl) a.clearing = false;
+      if (queueControl) {
+        a.clearing.resolve();
+        a.clearing = undefined;
+      }
       void flush(member.id, a).catch(console.error);
     }
   }
@@ -1381,8 +1467,19 @@ export function roomService(dataDir, shutdown) {
     });
     host.serve(StoredRooms, (_, self) => {
       const rooms = self.document(Directory),
-        lines = self.table(Lines);
+        lines = self.table(Lines),
+        reservations = self.table(LineReservations);
       changed = self.writable(0);
+      async function nextSequence(tx, channel) {
+        const latest = await tx.page(lines, byChannel(channel), 1);
+        const cursor = await tx.get(reservations, { channel });
+        return Math.max(latest.items[0]?.sequence ?? 0, cursor?.sequence ?? 0) + 1;
+      }
+      function putLine(tx, row, sequence) {
+        const result = { ...row, roomSequence: sequence };
+        tx.put(lines, { channel: row.channel, sequence, value: JSON.stringify(result) });
+        return result;
+      }
       return {
         rooms: self.derive([rooms], ([d]) => d.rooms),
         channels: self.derive([rooms, changed], ([d]) => channels(d.rooms)),
@@ -1420,13 +1517,32 @@ export function roomService(dataDir, shutdown) {
           }, call);
           return null;
         },
-        append: async (row, call) =>
+        append: (row, call) =>
+          self.tx(async (tx) => putLine(tx, row, await nextSequence(tx, row.channel)), call),
+        reserveLine: (channel, call) =>
           self.tx(async (tx) => {
-            const recent = await tx.page(lines, byChannel(row.channel), 1);
-            const sequence = (recent.items[0]?.sequence ?? 0) + 1;
-            const result = { ...row, roomSequence: sequence };
-            tx.put(lines, { channel: row.channel, sequence, value: JSON.stringify(result) });
-            return result;
+            const sequence = await nextSequence(tx, channel);
+            tx.put(reservations, { channel, sequence });
+            return sequence;
+          }, call),
+        commitImage: ({ row, roomId, memberId, targetToken }, call) =>
+          self.tx(async (tx) => {
+            const { channel, roomSequence: sequence, generation } = row;
+            if (await tx.get(lines, { channel, sequence })) throw Error('Image slot already used.');
+            tx.check(() => {
+              const current = roster()[channel],
+                a = active.get(memberId);
+              if (
+                current?.id !== roomId ||
+                current.closed ||
+                !!current.shared !== !!row.roomId ||
+                a?.token !== targetToken ||
+                a.state?.sessionId !== generation ||
+                !current.members.some((m) => m.id === memberId && m.sessionId === generation)
+              )
+                throw Error('Image target changed.');
+            });
+            return putLine(tx, row, sequence);
           }, call),
       };
     });

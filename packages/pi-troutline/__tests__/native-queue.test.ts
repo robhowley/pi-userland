@@ -6,7 +6,7 @@ import { waitFor } from './harness.mjs';
 import { sdkRoom } from './sdk-test-room.ts';
 
 test.each(['ordinary run', 'retried run'])(
-  '24 busy Returns and a follow-up enter native Pi before any acknowledge (%s)',
+  '24 busy Returns reach Pi in arrival order while a follow-up has its own lane (%s)',
   async (kind) => {
     await setupBoard();
     await harness.configureLocalProvider();
@@ -41,22 +41,27 @@ test.each(['ordinary run', 'retried run'])(
           .map((l) => JSON.parse(l));
       const texts = Array.from({ length: 24 }, (_, i) => 'Return ' + i);
       let settled = 0;
-      for (const [i, text] of [...texts, 'afterwards'].entries()) {
-        requests.push(send(i === 24 ? '/followup ' + text : text).finally(() => settled++));
-        await waitFor(
-          async () => (await entries()).length === i + 1,
-          'next native input before receipt',
-        );
-      }
+      for (const text of [...texts, '/followup afterwards'])
+        requests.push(send(text).finally(() => settled++));
+      await waitFor(
+        async () => (await entries()).some(({ mode }) => mode === 'followUp'),
+        'follow-up enters its native lane without waiting for the gated Return',
+      );
       expect(await entries()).toEqual([
-        ...texts.map((text) => ({ text, mode: 'steer' })),
+        { text: texts[0], mode: 'steer' },
         { text: 'afterwards', mode: 'followUp' },
       ]);
       expect(settled).toBe(0);
+      // Outstanding admission includes both the native preflights and the local waiters.
+      for (let i = 24; i < 31; i++) requests.push(send('Return ' + i));
+      expect(await send('Return 31')).toMatchObject({ ok: false, error: 'capacity' });
       await fs.unlink(file('input-gate'));
       for (const receipt of await Promise.all(requests))
         expect(receipt).toMatchObject({ ok: true, promptAccepted: true, disposition: 'queued' });
-      expect(await send('/clearqueue')).toMatchObject({ ok: true, steering: 24, followUp: 1 });
+      expect(
+        (await entries()).filter(({ mode }) => mode === 'steer').map(({ text }) => text),
+      ).toEqual(Array.from({ length: 31 }, (_, i) => 'Return ' + i));
+      expect(await send('/clearqueue')).toMatchObject({ ok: true, steering: 31, followUp: 1 });
     } finally {
       await Promise.all(['input-gate', 'turn-gate'].map((k) => fs.rm(file(k), { force: true })));
       await Promise.allSettled(requests);
@@ -149,7 +154,7 @@ test.each(['prompt', 'followup'])(
   20000,
 );
 
-test('overlapping native preparations reject A without cancelling, duplicating or relabeling B', async () => {
+test('an earlier native refusal does not cancel, duplicate or relabel a waiting Return', async () => {
   const { h, send, rows } = await sdkRoom({
     configure: async (h) => {
       const dir = h.env.PI_CODING_AGENT_DIR;
@@ -190,10 +195,12 @@ test('overlapping native preparations reject A without cancelling, duplicating o
   const a = send('rejected A');
   await entered('A');
   const b = send('SMOKE-R');
-  await entered('B');
   try {
+    expect(await send('/session')).toMatchObject({ ok: true });
+    await expect(fs.stat(file('entered-B'))).rejects.toMatchObject({ code: 'ENOENT' });
     await fs.writeFile(file('release-A'), '');
     expect(await a).toMatchObject({ ok: false, error: 'failed' });
+    await entered('B');
     expect(rows().some((r) => r.text === 'rejected A' || r.text === 'SMOKE-R')).toBe(false);
     await fs.writeFile(file('release-B'), '');
     expect(await b).toMatchObject({ ok: true, promptAccepted: true, disposition: 'started' });

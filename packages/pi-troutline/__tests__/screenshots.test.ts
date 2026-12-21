@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { setup, waitFor } from './harness.mjs';
 import { jpeg, png, largePng } from './screenshot-fixtures.mjs';
@@ -299,6 +300,81 @@ async function sharedImages() {
   };
 }
 
+test('direct and held screenshots fill their original slots after newer rows are live', async () => {
+  const { c, room, guest, say, image, log, users } = await sharedImages();
+  const gate = path.join(h.root, 'input-gate');
+  let direct: ReturnType<typeof image> | undefined;
+  try {
+    await fs.writeFile(gate, '');
+    direct = image({ ...guest(), submissionId: 'direct-image' }, 'review: Return 1');
+    await waitFor(
+      () => fs.stat(path.join(h.root, 'inputs.jsonl')).catch(() => false),
+      'direct image at native input before acceptance',
+    );
+    const text = (await say('review: SMOKE-R')) as { row: { roomSequence: number; ts: string } };
+    expect(text).toMatchObject({ ok: true, promptAccepted: false });
+    const held = await image({ ...guest(), submissionId: 'held-image' }, 'review: SMOKE-IMAGE');
+    expect(held).toEqual({
+      ok: true,
+      messageId: expect.any(String),
+      disposition: 'queued',
+      promptAccepted: false,
+    });
+    const primary = (await c.send({ ...memberFence(room(), 'work'), text: 'SMOKE-P' })) as {
+      row: { roomSequence: number; ts: string };
+    };
+    expect(primary).toMatchObject({ ok: true, promptAccepted: true });
+    await waitFor(
+      () => log.rows.value.some((r) => r.text === 'Primary initial reply'),
+      'later unrelated reply while image is unconfirmed',
+    );
+    expect(log.rows.value.filter((r) => r.kind === 'chat').map((r) => r.text)).toEqual([
+      'SMOKE-R',
+      'SMOKE-P',
+      'Primary initial reply',
+    ]);
+    await fs.rm(gate);
+    const started = await direct;
+    expect(started).toMatchObject({ ok: true, disposition: 'started', promptAccepted: true });
+    await waitFor(
+      () => log.rows.value.some((r) => r.text === 'Image received') && !room().busy,
+      'both reserved images confirmed',
+    );
+    const markers = log.rows.value.filter((r) => r.presentation === 'screenshot');
+    expect(markers).toMatchObject([
+      {
+        id: started.messageId,
+        submissionId: 'direct-image',
+        roomSequence: text.row.roomSequence - 1,
+      },
+      {
+        id: held.messageId,
+        submissionId: 'held-image',
+        roomSequence: primary.row.roomSequence - 1,
+      },
+    ]);
+    expect(started).toMatchObject({ row: markers[0] });
+    expect(markers[1]!.roomSequence).toBe(text.row.roomSequence + 1);
+    expect(Date.parse(markers[0]!.ts)).toBeLessThanOrEqual(Date.parse(text.row.ts));
+    expect(Date.parse(markers[1]!.ts)).toBeLessThanOrEqual(Date.parse(primary.row.ts));
+    expect(await users(guest(), 'review')).toEqual([
+      [
+        { type: 'text', text: 'Return 1' },
+        { type: 'image', ...png },
+      ],
+      [{ type: 'text', text: 'SMOKE-R' }],
+      [
+        { type: 'text', text: 'SMOKE-IMAGE' },
+        { type: 'image', ...png },
+      ],
+    ]);
+  } finally {
+    await fs.rm(gate, { force: true });
+    await direct?.catch(() => {});
+    await c.close();
+  }
+}, 20000);
+
 test('busy text, large image and later Return drain FIFO in only the addressed native session', async () => {
   const { c, room, guest, say, image, log, users } = await sharedImages();
   const gate = path.join(h.root, 'turn-gate');
@@ -370,6 +446,133 @@ test.each(['clearqueue', 'kill'])(
       expect(log.rows.value.filter((r) => r.presentation === 'screenshot')).toEqual([]);
     } finally {
       await fs.rm(gate, { force: true });
+      await c.close();
+    }
+  },
+  20000,
+);
+
+test('restart leaves no queued marker and does not reuse its reserved slot', async () => {
+  const { board, c, channel, fence, post, log } = await nativeImages();
+  const gate = path.join(h.root, 'turn-gate');
+  try {
+    await fs.writeFile(gate, '');
+    const prior = (await c.send({ ...fence, text: 'SMOKE-GATE' })) as {
+      row: { id: string; roomSequence: number };
+    };
+    await waitFor(() => c.board.channels.value.find((r) => r.name === channel)?.busy, 'gated turn');
+    const held = (await (await post({ ...fence, text: 'abandoned', image: png })).json()) as {
+      messageId: string;
+    };
+    expect(held).toMatchObject({ ok: true, promptAccepted: false });
+    expect(log.rows.value.at(-1)).toMatchObject(prior.row);
+    board.child.kill('SIGTERM');
+    await board.closed;
+    await fs.rm(gate);
+    await h.startBoard();
+    const next = await h.chord();
+    try {
+      const history = await next.transcript(channel);
+      expect(history.rows.value.at(-1)).toMatchObject(prior.row);
+      expect(await next.send({ channel: 'lobby', text: '/open work' })).toMatchObject({ ok: true });
+      await waitFor(
+        () => (history.rows.value.at(-1)?.roomSequence ?? 0) > prior.row.roomSequence,
+        'next append',
+      );
+      expect(history.rows.value.at(-1)!.roomSequence).toBe(prior.row.roomSequence + 2);
+      expect(
+        history.rows.value.some((r) => r.id === held.messageId || r.text.includes('abandoned')),
+      ).toBe(false);
+    } finally {
+      await next.close();
+    }
+  } finally {
+    await fs.rm(gate, { force: true });
+    await c.close();
+  }
+}, 20000);
+
+test.each([false, true])(
+  'marker write failure never reports successful delivery (held: %s)',
+  async (held) => {
+    const { c, channel, fence, post, log, users } = await nativeImages();
+    const turn = path.join(h.root, 'turn-gate'),
+      input = path.join(h.root, 'input-gate');
+    let pending: Promise<unknown> | undefined;
+    try {
+      const room = () => c.board.channels.value.find((r) => r.name === channel)!;
+      await fs.writeFile(input, '');
+      if (held) {
+        await fs.writeFile(turn, '');
+        expect(await c.send({ ...fence, text: 'SMOKE-GATE' })).toMatchObject({ ok: true });
+        await waitFor(() => room().busy, 'gated turn');
+      }
+      const sending = post({ ...fence, text: 'Return 1', image: png }).then((r) => r.json());
+      pending = sending;
+      const receipt = held ? ((await sending) as { messageId: string }) : undefined;
+      if (receipt) {
+        expect(receipt).toMatchObject({ ok: true, promptAccepted: false, disposition: 'queued' });
+        await fs.rm(turn);
+      }
+      await waitFor(
+        () => fs.stat(path.join(h.root, 'inputs.jsonl')).catch(() => false),
+        'image preflight',
+      );
+      // Occupy the reserved slot in the disposable fixture store so the marker write must refuse it.
+      const db = new DatabaseSync(path.join(h.env.PI_TROUTLINE_DIR, 'server', 'store.sqlite'));
+      try {
+        const table = '"troutline.rooms:troutline.lines"';
+        const cursor = db
+          .prepare(
+            'SELECT sequence FROM "troutline.rooms:troutline.line-reservations" WHERE channel = ?',
+          )
+          .get(channel);
+        const sequence = Number(cursor?.['sequence']);
+        expect(sequence).toBeGreaterThan(0);
+        // The previous build parses every value from the unchanged transcript table as a row.
+        for (const line of db.prepare(`SELECT channel, sequence, value FROM ${table}`).all())
+          expect(JSON.parse(String(line['value']))).toMatchObject({
+            channel: line['channel'],
+            roomSequence: line['sequence'],
+            id: expect.any(String),
+          });
+        db.prepare(`INSERT INTO ${table} (channel, sequence, value, "$v") VALUES (?, ?, ?, 1)`).run(
+          channel,
+          sequence,
+          JSON.stringify({
+            id: 'occupied',
+            ts: new Date().toISOString(),
+            channel,
+            roomSequence: sequence,
+            kind: 'system',
+            author: 'system',
+            text: 'fixture row',
+          }),
+        );
+      } finally {
+        db.close();
+      }
+      await fs.rm(input);
+      if (receipt) {
+        const outcome = await waitFor(() => {
+          const current = room();
+          return (
+            'queueOutcomes' in current &&
+            current.queueOutcomes?.find((o) => o.id === receipt.messageId)
+          );
+        }, 'held image marker failure outcome');
+        expect(outcome.outcome).toBe('unknown');
+      } else expect(await sending).toEqual({ ok: false, error: 'unknown' });
+      await waitFor(() => !room().busy, 'native image turn settled');
+      expect((await users(fence)).at(-1)).toEqual([
+        { type: 'text', text: 'Return 1' },
+        { type: 'image', ...png },
+      ]);
+      expect(log.rows.value.some((r) => r.presentation === 'screenshot')).toBe(false);
+    } finally {
+      await fs.rm(turn, { force: true });
+      await fs.rm(input, { force: true });
+      await pending?.catch(() => {});
       await c.close();
     }
   },
@@ -489,7 +692,8 @@ test('identical held captions mark only the turn whose transformed native input 
   const gate = path.join(h.root, 'turn-gate');
   try {
     await fs.writeFile(gate, '');
-    expect(await say('review: SMOKE-GATE')).toMatchObject({ ok: true });
+    const prior = (await say('review: SMOKE-GATE')) as { row: { roomSequence: number } };
+    expect(prior).toMatchObject({ ok: true });
     await waitFor(() => room().members.find((m) => m.nick === 'review')?.busy, 'gated turn');
     const removed = await image(guest(), 'review: same caption', jpeg);
     const kept = await image(guest(), 'review: same caption', png);
@@ -527,18 +731,21 @@ test('identical held captions mark only the turn whose transformed native input 
         { id: kept.messageId, memberId: guest().memberId, outcome: 'handed-off' },
       ]),
     });
-    const replies = log.rows.value.filter((r) => r.text === 'Image received');
-    expect(markers()[0]!.roomSequence).toBeGreaterThan(replies[0]!.roomSequence);
-    expect(markers()[0]!.roomSequence).toBeLessThan(replies[1]!.roomSequence);
+    const abandoned = prior.row.roomSequence + 1;
+    expect(log.rows.value.some((r) => r.roomSequence === abandoned)).toBe(false);
+    expect(markers()[0]!.roomSequence).toBe(abandoned + 1);
   } finally {
     await fs.rm(gate, { force: true });
     await c.close();
   }
 }, 20000);
 
-test.each(['handled', 'drop'])(
+test.each([
+  ['handled', 'image-rejected'],
+  ['drop', 'image-dropped'],
+])(
   'native input extension %s cannot produce a false screenshot receipt',
-  async (action) => {
+  async (action, error) => {
     const dir = path.join(h.env.PI_CODING_AGENT_DIR, 'extensions');
     await fs.mkdir(dir, { recursive: true });
     await fs.writeFile(
@@ -561,7 +768,7 @@ test.each(['handled', 'drop'])(
       const native = await users(fence);
       expect(native.length).toBeLessThanOrEqual(1);
       expect(JSON.stringify(native)).not.toContain(png.data);
-      expect.soft(receipt, JSON.stringify({ native, receipt })).toMatchObject({ ok: false });
+      expect.soft(receipt, JSON.stringify({ native, receipt })).toMatchObject({ ok: false, error });
       expect(log.rows.value.filter((r) => r.presentation === 'screenshot')).toEqual([]);
     } finally {
       await c.close();

@@ -2,8 +2,96 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { draftKey, mountIrc, submitGate } from './browser-fixture.ts';
-import { waitFor } from './harness.mjs';
+import { setup, waitFor } from './harness.mjs';
+import { memberFence, nativeUsers, recipient, sharedRoom } from './room-test.ts';
 import { sdkRoom } from './sdk-test-room.ts';
+
+test.each(['/notice', 'work, review:'])(
+  '%s cannot bypass an earlier ordinary hold on a binding member',
+  async (address) => {
+    const h = await setup();
+    const gate = path.join(h.root, 'startup-gate');
+    try {
+      await h.configureLocalProvider();
+      await fs.writeFile(
+        path.join(h.env.PI_CODING_AGENT_DIR, 'extensions', 'bind-gate.ts'),
+        `import fs from 'node:fs';
+         import path from 'node:path';
+         import { setTimeout as delay } from 'node:timers/promises';
+         const gate = path.join(process.env.TMPDIR, 'startup-gate');
+         export default pi => pi.on('session_start', async () => {
+           if (!fs.existsSync(gate)) return;
+           fs.writeFileSync(gate + '.entered', '');
+           for (let i = 0; fs.existsSync(gate) && i < 1000; i++) await delay(10);
+         });`,
+      );
+      await h.startBoard();
+      const c = await h.chord();
+      let invite: ReturnType<typeof c.send> | undefined;
+      try {
+        expect(await c.send({ channel: 'lobby', text: '/open work' })).toMatchObject({ ok: true });
+        const solo = await waitFor(
+          () =>
+            c.board.channels.value.find((r) => r.name === 'work' && 'generation' in r && r.online),
+          'primary ready',
+        );
+        await fs.writeFile(gate, '');
+        invite = c.send({
+          channel: 'work',
+          view: solo.controlView,
+          generation: solo.generation,
+          text: '/invite review',
+        });
+        const room = () => sharedRoom(c);
+        await waitFor(
+          () => fs.stat(gate + '.entered').catch(() => false),
+          'guest in native startup before binding',
+        );
+        expect(
+          await c.send({ ...memberFence(room(), 'review'), text: 'review: SMOKE-R' }),
+        ).toMatchObject({
+          ok: true,
+          promptAccepted: false,
+          disposition: 'queued',
+        });
+        const later = await c.send({
+          ...memberFence(room(), 'work'),
+          text: address + ' SMOKE-SELECT',
+          recipients: [recipient(room(), 'work'), recipient(room(), 'review')],
+        });
+        expect(later).toMatchObject({
+          ok: true,
+          row: {
+            recipients: [
+              { nick: 'work', outcome: 'accepted' },
+              { nick: 'review', outcome: 'held' },
+            ],
+          },
+        });
+        await fs.rm(gate);
+        expect(await invite).toMatchObject({ ok: true });
+        const log = await c.transcript('work');
+        await waitFor(
+          () =>
+            log.rows.value.filter((r) => r.text === 'Selected recipients only').length === 2 &&
+            !room().busy,
+          'both recipients handled the later send',
+        );
+        expect(await nativeUsers(c, room(), 'review')).toEqual([
+          [{ type: 'text', text: 'SMOKE-R' }],
+          [{ type: 'text', text: 'SMOKE-SELECT' }],
+        ]);
+      } finally {
+        await fs.rm(gate, { force: true });
+        await invite?.catch(() => {});
+        await c.close();
+      }
+    } finally {
+      await h.cleanup();
+    }
+  },
+  15000,
+);
 
 test('live queue IDs invalidate the paste picker and keep arriving queued rows out', async () => {
   const room = { name: 'work', type: 'owned', online: true },

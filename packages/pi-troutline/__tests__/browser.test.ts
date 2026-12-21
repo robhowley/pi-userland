@@ -3055,6 +3055,7 @@ test.each([
     id,
     submissionId,
     channel: room.name,
+    roomSequence: 1,
     generation: room.generation,
     presentation: 'screenshot',
     author: 'rob',
@@ -3208,6 +3209,363 @@ test.each([
     );
   }
   expect(upload).toHaveBeenCalledTimes(1);
+});
+
+async function gatedScreenshots() {
+  const { png } = await import('./screenshot-fixtures.mjs');
+  const file = new File([Buffer.from(png.data, 'base64')], 'tiny.png', { type: png.mimeType });
+  const reads: (() => void)[] = [];
+  vi.stubGlobal(
+    'FileReader',
+    class {
+      result = 'data:image/png;base64,' + png.data;
+      onload?: () => void;
+      readAsDataURL() {
+        reads.push(() => this.onload!());
+      }
+    },
+  );
+  return {
+    reads,
+    paste(input: EventTarget) {
+      input.dispatchEvent(
+        Object.assign(new Event('paste', { cancelable: true }), {
+          clipboardData: { files: [file], getData: () => '' },
+        }),
+      );
+    },
+  };
+}
+
+function screenshotReply(data: unknown) {
+  return { json: async () => data };
+}
+
+const imageRejection = { ok: false, error: 'image-invalid' };
+
+test.each(['text', 'image'])(
+  'image read and HTTP admission both gate a later %s',
+  async (later) => {
+    const { paste, reads } = await gatedScreenshots();
+    const uploaded = submitGate(),
+      release = submitGate();
+    const transports: string[] = [];
+    const upload = async (_url: string, request: RequestInit) => {
+      const { text, memberId, targetToken } = JSON.parse(String(request.body));
+      expect([memberId, targetToken]).toEqual([guest.id, guest.targetToken]);
+      transports.push(text);
+      if (text !== 'review: first') return screenshotReply(imageRejection);
+      uploaded.resolve();
+      await release.promise;
+      return screenshotReply({
+        ok: true,
+        disposition: 'queued',
+        promptAccepted: false,
+        messageId: 'held-image',
+      });
+    };
+    vi.stubGlobal('fetch', upload);
+    const { node, select, submit, type } = await mountIrc({
+      channels: [lobby, { ...shared, online: true }],
+      initialChannel: 'work',
+      send: ({ text }) => {
+        transports.push(String(text));
+        return { ok: false, error: 'capacity' };
+      },
+    });
+    const input = node('input');
+    type('review: first');
+    paste(input);
+    const first = submit();
+    type('review: second');
+    if (later === 'image') paste(input);
+    const second = submit();
+    expect(input.value).toBe('');
+    expect(node('localPrompts').textContent.match(/\[sending\]/g)).toHaveLength(2);
+    expect(reads).toHaveLength(1);
+    expect(transports).toEqual([]);
+    await submit('unrelated primary');
+    expect(transports).toEqual(['unrelated primary']);
+    await select('lobby');
+    type('draft for somewhere else');
+    reads[0]!();
+    await uploaded.promise;
+    expect(transports).toEqual(['unrelated primary', 'review: first']);
+    expect(reads).toHaveLength(1);
+    release.resolve();
+    await first;
+    if (later === 'image') {
+      expect(reads).toHaveLength(2);
+      reads[1]!();
+    }
+    await second;
+    expect(transports).toEqual(['unrelated primary', 'review: first', 'review: second']);
+  },
+);
+
+test.each(['accepted', 'echo', 'rejected', 'uncertain', 'stale', 'offline'])(
+  'earlier Chord text gates a screenshot when admission is %s',
+  async (mode) => {
+    const { paste, reads } = await gatedScreenshots();
+    const release = submitGate();
+    const row = (submissionId: unknown) => ({
+      id: 'text-row',
+      roomSequence: 1,
+      channel: 'work',
+      roomId: shared.roomId,
+      generation: guest.generation,
+      targetMemberId: guest.id,
+      author: 'rob',
+      text: 'first',
+      kind: 'chat',
+      assistant: false,
+      presentation: 'board-held',
+      submissionId,
+    });
+    const send = vi.fn(async (body: Record<string, unknown>) => {
+      if (body['text'] !== 'review: first') return { ok: false, error: 'capacity' };
+      await release.promise;
+      if (mode === 'uncertain' || mode === 'echo') return { ok: false, error: 'unverified' };
+      if (mode === 'rejected') return { ok: false, error: 'capacity' };
+      return {
+        ok: true,
+        disposition: 'queued',
+        promptAccepted: false,
+        row: row(body['submissionId']),
+      };
+    });
+    const upload = vi.fn(async () => screenshotReply(imageRejection));
+    vi.stubGlobal('fetch', upload);
+    const { node, submit, type, roster, offline, message } = await mountIrc({
+      channels: [lobby, { ...shared, online: true }],
+      initialChannel: 'work',
+      send,
+    });
+    const first = submit('review: first');
+    type('review: second');
+    paste(node('input'));
+    const second = submit();
+    const third = submit('review: third');
+    expect(reads).toEqual([]);
+    expect(upload).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+    if (mode === 'stale')
+      roster([
+        lobby,
+        { ...shared, members: [primary, { ...guest, conversationId: 'replacement' }] },
+      ]);
+    if (mode === 'offline') offline();
+    if (mode === 'echo') {
+      const echo = row(send.mock.calls[0]![0]['submissionId']);
+      message(echo);
+      message(echo);
+      expect(
+        node('log').children.filter((n) => n.querySelector('.chat-body')?.textContent === 'first'),
+      ).toHaveLength(1);
+    }
+    release.resolve();
+    await first;
+    if (mode === 'accepted' || mode === 'echo' || mode === 'rejected') {
+      expect(reads).toHaveLength(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      reads[0]!();
+      await second;
+      await third;
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(2);
+    } else {
+      await second;
+      await third;
+      expect(reads).toEqual([]);
+      expect(upload).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(node('localPrompts').textContent.match(/\[not sent\]/g)).toHaveLength(2);
+      if (mode === 'uncertain') {
+        expect(node('localPrompts').textContent).toContain('Earlier delivery is unknown.');
+        expect(node('localPrompts').textContent).toContain('[delivery unknown]');
+        await submit('review: new submission');
+        expect(send.mock.calls.map(([body]) => body['text'])).toEqual([
+          'review: first',
+          'review: new submission',
+        ]);
+      }
+    }
+  },
+);
+
+test.each(['/clearqueue', '/new'])(
+  '%s cancels a reading image and waiting text without touching another recipient',
+  async (command) => {
+    const { paste, reads } = await gatedScreenshots();
+    const upload = vi.fn(async () => screenshotReply(imageRejection));
+    vi.stubGlobal('fetch', upload);
+    const send = vi.fn(async ({ text }) =>
+      text === '/clearqueue review'
+        ? { ok: true, steering: 1, followUp: 0, boardDropped: 0, alreadyDispatched: 0 }
+        : text === '/new review'
+          ? { ok: true, generation: 'replacement' }
+          : { ok: false, error: 'capacity' },
+    );
+    const { node, submit, type } = await mountIrc({
+      channels: [lobby, { ...shared, online: true }],
+      initialChannel: 'work',
+      send,
+    });
+    type('review: first');
+    paste(node('input'));
+    const first = submit();
+    const second = submit('review: second');
+    expect(reads).toHaveLength(1);
+    await submit('unrelated primary');
+    await submit(command + ' review');
+    if (command === '/clearqueue')
+      expect(node('controlResult').textContent).toContain(
+        '2 cancelled in this tab before sending.',
+      );
+    await second;
+    reads[0]!();
+    await first;
+    expect(upload).not.toHaveBeenCalled();
+    expect(send.mock.calls.map(([body]) => body.text)).toEqual([
+      'unrelated primary',
+      command + ' review',
+    ]);
+    expect(node('localPrompts').textContent.match(/\[not sent\]/g)).toHaveLength(3);
+  },
+);
+
+test('a cold solo Return cannot pass a waiting Return to a replacement incarnation', async () => {
+  const cold = {
+    ...primary,
+    online: false,
+    generation: null,
+    conversationId: null,
+    controlView: null,
+    status: 'offline',
+    targetToken: 'original-offline-token',
+  };
+  const release = submitGate();
+  const send = vi.fn(async (_body: Record<string, unknown>) => {
+    await release.promise;
+    return { ok: false, error: 'capacity' };
+  });
+  const { submit, roster, node } = await mountIrc({
+    channels: [lobby, cold],
+    initialChannel: 'work',
+    send,
+  });
+  const first = submit('start original');
+  const second = submit('queued at original');
+  expect(send.mock.calls.map(([body]) => body)).toMatchObject([
+    { text: 'start original', generation: null, view: null, targetToken: cold.targetToken },
+  ]);
+  roster([lobby, { ...cold, targetToken: 'replacement-offline-token' }]);
+  release.resolve();
+  await first;
+  await second;
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(node('localPrompts').textContent).toContain('queued at original [not sent]');
+});
+
+test('late image markers fill live and reconnect history gaps once, without replaying old chat', async () => {
+  const row = (id: string, roomSequence: number) => ({
+    id,
+    roomSequence,
+    channel: 'work',
+    roomId: shared.roomId,
+    kind: 'chat',
+    text: id,
+    author: 'rob',
+    assistant: false,
+    targetMemberId: guest.id,
+    generation: guest.generation,
+  });
+  const marker = (id: string, roomSequence: number) => ({
+    ...row(id, roomSequence),
+    presentation: 'screenshot',
+    text: id + '\n[image attached]',
+  });
+  const release = submitGate();
+  const base = row('snapshot', 10),
+    live = row('live', 14),
+    late = marker('late', 12);
+  let loads = 0;
+  const { node, message, offline, roster } = await mountIrc({
+    channels: [lobby, shared],
+    initialChannel: 'work',
+    history: async () => {
+      if (++loads === 1) return [base];
+      await release.promise;
+      return [base, late, live];
+    },
+  });
+  const log = node('log');
+  const texts = () =>
+    log.children.flatMap((el) => el.querySelector('.chat-body')?.textContent ?? []);
+  message(live);
+  const liveNode = log.children.at(-1)!;
+  log.clientHeight = 80;
+  log.scrollTop = 100;
+  log.scrollHeight = 400;
+  liveNode.getBoundingClientRect = () => {
+    const top = 120 + 20 * (log.children.indexOf(liveNode) - 1) - log.scrollTop;
+    return { top, bottom: top + 20 };
+  };
+  message(late);
+  expect(log.scrollTop).toBe(120);
+  message(late);
+  message(row('old text', 8));
+  message({ ...marker('wrong room', 9), roomId: 'another-room' });
+  message({ ...marker('wrong conversation', 11), generation: 'previous-guest' });
+  message({ ...marker('not a verified marker', 9), text: 'caption only' });
+  expect(texts()).toEqual(['snapshot', late.text, 'live']);
+  offline();
+  roster([lobby, shared]);
+  const during = marker('during reconnect', 11);
+  message(during);
+  message(during);
+  message(late);
+  message(row('ordinary reconnect replay', 13));
+  release.resolve();
+  await waitFor(() => node('historyNotice').hidden, 'reconnected history');
+  message(during);
+  expect(texts()).toEqual(['snapshot', during.text, late.text, 'live']);
+});
+
+test('a solo late screenshot stays out of Previous conversation and ignores another generation', async () => {
+  const row = (id: string, roomSequence: number, generation = work.generation) => ({
+    id,
+    roomSequence,
+    generation,
+    channel: 'work',
+    kind: 'chat',
+    author: 'rob',
+    assistant: false,
+    text: id,
+  });
+  const previous = row('archived', 4, 'previous');
+  const later = row('new turn', 8);
+  const { node, message } = await mountIrc({
+    channels: [lobby, work],
+    initialChannel: 'work',
+    history: async () => [previous, later],
+  });
+  const log = node('log');
+  const archived = log.children.find((el) => el.tagName === 'details')!;
+  archived.open = true;
+  message({
+    ...row('elsewhere', 6, 'previous'),
+    presentation: 'screenshot',
+    text: 'old\n[image attached]',
+  });
+  message({ ...row('between', 7), presentation: 'screenshot', text: 'new\n[image attached]' });
+  expect(archived.open).toBe(true);
+  expect(archived.children[0]?.textContent).toBe('Previous conversation');
+  expect(archived.children).toHaveLength(2);
+  expect(log.children.flatMap((el) => el.querySelector('.chat-body')?.textContent ?? [])).toEqual([
+    'new\n[image attached]',
+    'new turn',
+  ]);
 });
 
 test('an attached screenshot never dispatches its caption, alone or in a shared room', async () => {
@@ -3624,6 +3982,8 @@ test('named stop and clear distinguish dropped board holds, an in-flight admissi
       ok: true,
       boardDropped: 2,
       alreadyDispatched: 1,
+      workerDropped: 4,
+      workerInFlight: 1,
       ...(p['text'] === '/stop review' ? { retained: 3 } : { steering: 1, followUp: 0 }),
     }),
   });
@@ -3632,7 +3992,8 @@ test('named stop and clear distinguish dropped board holds, an in-flight admissi
   for (const detail of [
     'Stopped review',
     '2 board-held',
-    '1 already dispatched',
+    '1 already dispatched to the worker (may overlap worker counts)',
+    '4 cancelled before Pi; 1 already in Pi admission and not recalled',
     '3 retained in Pi',
   ])
     expect(stop).toContain(detail);
@@ -3643,7 +4004,8 @@ test('named stop and clear distinguish dropped board holds, an in-flight admissi
     '1 steering',
     '0 follow-up',
     '2 board-held',
-    '1 already dispatched',
+    '1 already dispatched to the worker (may overlap worker counts)',
+    '4 cancelled before Pi; 1 already in Pi admission and not recalled',
   ])
     expect(clear).toContain(detail);
 });
