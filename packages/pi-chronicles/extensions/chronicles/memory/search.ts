@@ -276,10 +276,7 @@ class Corpus {
     const locators = [...this.pendingChanges.values()];
     this.pendingChanges.clear();
     try {
-      await this.enqueue(() => this.ingest(locators));
-    } catch (error) {
-      this.issue = `Memory watcher reconciliation pending: ${message(error)}`;
-      this.invalidate();
+      await this.enqueueExact(locators, 'Memory watcher reconciliation pending');
     } finally {
       this.watchingChanges = false;
       if (this.fullRefresh || this.pendingChanges.size) this.schedule();
@@ -318,11 +315,11 @@ class Corpus {
     await writer?.close();
   }
 
-  private async reopenWriter(api: Native): Promise<void> {
+  private async reopenWriter(): Promise<void> {
     const problem = this.writerProblem;
     if (!problem) return;
     try {
-      await this.openWriter(api);
+      await this.openWriter(await this.native());
     } catch (error) {
       problem.failure = `writer reopen failed: ${message(error)}`;
     }
@@ -526,11 +523,11 @@ class Corpus {
       } finally {
         this.publishingScan = false;
       }
-      await this.reopenWriter(api);
+      await this.reopenWriter();
     });
   }
 
-  private async ingest(locators: readonly Locator[]): Promise<Summary> {
+  private async ingest(locators: readonly Locator[]): Promise<string[]> {
     const signal = this.lifetime.signal;
     signal.throwIfAborted();
     const view = this.view;
@@ -597,30 +594,38 @@ class Corpus {
       // A scan that started during exact ingestion must not overwrite it either.
       this.revision++;
     }
-    const warnings = [...records.values()].flatMap((candidate) =>
+    return [...records.values()].flatMap((candidate) =>
       candidate && !candidate.entry.admitted
         ? candidate.entry.diagnostics.map(({ text }) => compact(text))
         : [],
     );
-    await this.reopenWriter(api);
-    const writerWarning = this.writerWarning();
-    if (writerWarning) warnings.unshift(writerWarning);
-    // Acknowledge these locators only, independent of other pending corpus work.
-    return { partial: warnings.length > 0, warnings };
   }
 
-  async changed(bundle: MemoryBundle, path: string): Promise<Summary> {
-    this.revision++;
+  private enqueueExact(locators: readonly Locator[], pendingMessage: string): Promise<Summary> {
     this.exactPending++;
-    try {
-      return await this.enqueue(() => this.ingest([{ bundle: bundle.name, path }]));
-    } catch (error) {
-      this.issue = `Memory change is pending: ${message(error)}`;
-      this.invalidate();
-      return this.summary();
-    } finally {
-      this.exactPending--;
-    }
+    return this.enqueue(async () => {
+      let warnings: string[];
+      try {
+        warnings = await this.ingest(locators);
+      } catch (error) {
+        this.issue = `${pendingMessage}: ${message(error)}`;
+        this.invalidate();
+        return this.summary();
+      } finally {
+        this.exactPending--;
+      }
+      // Once the source is published or confirmed unchanged, only writer health is pending.
+      // Reopen in the same writer queue before acknowledging these locators.
+      await this.reopenWriter();
+      const writerWarning = this.writerWarning();
+      if (writerWarning) warnings.unshift(writerWarning);
+      return { partial: warnings.length > 0, warnings };
+    });
+  }
+
+  changed(bundle: MemoryBundle, path: string): Promise<Summary> {
+    this.revision++;
+    return this.enqueueExact([{ bundle: bundle.name, path }], 'Memory change is pending');
   }
 
   private problem(): string | undefined {
@@ -629,11 +634,7 @@ class Corpus {
       return 'Memory watcher unavailable; changes will be checked by background reconciliation.';
     if (
       this.view &&
-      (this.fullRefresh ||
-        this.publishingScan ||
-        this.pendingChanges.size ||
-        this.watchingChanges ||
-        this.exactPending)
+      (this.fullRefresh || this.publishingScan || this.pendingChanges.size || this.exactPending)
     )
       return PENDING;
     return undefined;

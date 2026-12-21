@@ -451,27 +451,39 @@ it('retains a previous complete view when reconciliation is incomplete, then con
   expect((await search.search('retainedneedle', registered)).hits).toEqual([]);
 });
 
+async function writerRefreshFault() {
+  const { createPersistentIndex: create, openPersistentWriter: reopen } =
+    await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+  let inject = false;
+  vi.mocked(createPersistentIndex).mockImplementationOnce(async (path) => {
+    const writer = await create(path);
+    const apply = writer.applyBatch.bind(writer);
+    vi.spyOn(writer, 'applyBatch').mockImplementation(async (ops) => {
+      const committed = await apply(ops);
+      if (!inject) return committed;
+      inject = false;
+      return { ...committed, refreshError: 'native writer refresh failed' };
+    });
+    return writer;
+  });
+  return {
+    inject: () => {
+      inject = true;
+    },
+    reopen,
+  };
+}
+
 it.each(['exact', 'full'] as const)(
   'keeps the %s commit visible while its writer cannot reopen',
   async (mode) => {
     withoutWatch();
     const source = bundle('source');
-    const { createPersistentIndex: create, openPersistentWriter: reopen } =
-      await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
-    let inject = false;
-    vi.mocked(createPersistentIndex).mockImplementationOnce(async (path) => {
-      const writer = await create(path);
-      const apply = writer.applyBatch.bind(writer);
-      vi.spyOn(writer, 'applyBatch').mockImplementation(async (ops) => {
-        const committed = await apply(ops);
-        return inject ? { ...committed, refreshError: 'native writer refresh failed' } : committed;
-      });
-      return writer;
-    });
+    const { inject, reopen } = await writerRefreshFault();
     await seed(source, markdown('coherentneedle', 'old'));
     expect(await search.refresh([source])).toEqual({ partial: false, warnings: [] });
     await writeFile(file(source), markdown('coherentneedle', 'committed'));
-    inject = true;
+    inject();
     const openWriter = vi.mocked(openPersistentWriter);
     openWriter.mockRejectedValue(new Error('writer reopen blocked'));
     const update = () =>
@@ -503,6 +515,61 @@ it.each(['exact', 'full'] as const)(
     await writeFile(file(source), markdown('coherentneedle', 'later'));
     expect(await update()).toEqual({ partial: false, warnings: [] });
     expect(await query()).toMatchObject({ hits: [{ historyCitations: [{ entryId: 'later' }] }] });
+  },
+);
+
+it.each(['RPC', 'watcher'] as const)(
+  'does not report source lag during a %s exact writer reopen unless another change is waiting',
+  async (mode) => {
+    const event = watched();
+    const source = bundle('source');
+    const { inject, reopen } = await writerRefreshFault();
+    await seed(source, markdown('coherentneedle', 'old'));
+    await seed(source, markdown('beforequeued'), 'queued.md');
+    expect(await search.refresh([source])).toEqual({ partial: false, warnings: [] });
+
+    const entered = latch();
+    const gate = latch();
+    unblock = gate.resolve;
+    vi.mocked(openPersistentWriter).mockImplementationOnce(async (path) => {
+      entered.resolve();
+      await gate.promise;
+      return reopen(path);
+    });
+    const notify = (path: string) =>
+      mode === 'RPC' ? search.changed([source], source, path) : event(path);
+    const query = (q: string) => search.search(q, [source]);
+    await writeFile(file(source), markdown('coherentneedle', 'committed'));
+    inject();
+    const first = notify('note.md');
+    await entered.promise;
+    const published = await query('coherentneedle');
+    expect(published).toMatchObject({
+      partial: true,
+      warnings: ['OKF committed, writer needs reopen: native writer refresh failed'],
+      hits: [{ historyCitations: [{ entryId: 'committed' }] }],
+    });
+    expect(published.freshness).toBeUndefined();
+
+    await writeFile(file(source, 'queued.md'), markdown('afterqueued'));
+    const second = notify('queued.md');
+    expect(await query('afterqueued')).toMatchObject({ freshness: 'lagging', hits: [] });
+    expect((await query('beforequeued')).hits).toHaveLength(1);
+    gate.resolve();
+    if (mode === 'RPC') {
+      expect(await first).toEqual({ partial: false, warnings: [] });
+      expect(await second).toEqual({ partial: false, warnings: [] });
+    }
+    await vi.waitFor(
+      async () =>
+        expect(await query('afterqueued')).toMatchObject({
+          partial: false,
+          warnings: [],
+          hits: [{ path: 'queued.md' }],
+        }),
+      { timeout: 5000 },
+    );
+    expect((await query('beforequeued')).hits).toEqual([]);
   },
 );
 
