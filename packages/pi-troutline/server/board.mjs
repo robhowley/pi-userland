@@ -99,6 +99,9 @@ const MAX_STARTUP_CANCELS = 16;
 const HANDSHAKE_ID = 'troutline-ready';
 const MAX_SWITCH_ACTIVITY_CHARS = 256 * 1024;
 const SHARED_RPC_LINE_BYTES = 1024 * 1024;
+const SCREENSHOT_BASE64_BYTES = Math.ceil(SCREENSHOT_BYTES / 3) * 4;
+const SHARED_SCREENSHOT_LINE_BYTES = SHARED_RPC_LINE_BYTES + SCREENSHOT_BASE64_BYTES;
+const screenshotEventPrefix = /^\s*\{\s*"type"\s*:\s*"(message_start|message_end|agent_end)"/;
 // get_entries carries the entire tree, even though the download is capped at 32 MiB.
 const JSONL_EXPORT_REPLY_BYTES = 40 * 1024 * 1024;
 const JSONL_REPLY_PREFIX_CHARS = 256;
@@ -1362,7 +1365,16 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         }
         continue;
       }
-      if (sharedFrame && !exportReply && lineBytes > SHARED_RPC_LINE_BYTES)
+      const largeScreenshot =
+        sharedFrame && !exportReply && lineBytes > SHARED_RPC_LINE_BYTES ? lineBytes : 0;
+      if (
+        largeScreenshot &&
+        (!worker.screenshotRun ||
+          lineBytes > SHARED_SCREENSHOT_LINE_BYTES ||
+          !screenshotEventPrefix.test(
+            buffer.slice(0, JSONL_REPLY_PREFIX_CHARS) + part.slice(0, JSONL_REPLY_PREFIX_CHARS),
+          ))
+      )
         return stopWorker('RPC line too large');
       if (!complete) {
         buffer += part;
@@ -1396,6 +1408,8 @@ function ensureRpcWorker(ch, { newChannel = false } = {}) {
         if (sharedFrame || held) return stopWorker('invalid RPC output');
         continue;
       }
+      if (largeScreenshot && !isLargeScreenshotEvent(event, largeScreenshot))
+        return stopWorker('RPC line too large');
       if (event.type === 'extension_ui_request' && !held?.verified) {
         const dialog = isDialogMethod(event.method);
         if (dialog && !worker.ready) startupDialogSeen = true;
@@ -1765,6 +1779,29 @@ function handleRpcEvent(ch, worker, ev) {
   }
 }
 
+function isLargeScreenshotEvent(event, frameBytes) {
+  const messages =
+    event.type === 'agent_end'
+      ? event.messages
+      : ['message_start', 'message_end'].includes(event.type)
+        ? [event.message]
+        : undefined;
+  if (!Array.isArray(messages)) return false;
+  let imageBytes = 0;
+  for (const message of messages) {
+    if (message?.role !== 'user' || !Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block?.type === 'image' && typeof block.data === 'string')
+        imageBytes += block.data.length;
+    }
+  }
+  return (
+    imageBytes > 0 &&
+    imageBytes <= SCREENSHOT_BASE64_BYTES &&
+    frameBytes - imageBytes <= SHARED_RPC_LINE_BYTES
+  );
+}
+
 function showWorkerActivity(ch, worker, turnStart) {
   const status = worker.compacting ? 'compacting' : worker.activity;
   setChannelStatus(ch, status, status !== 'idle', turnStart);
@@ -1778,17 +1815,20 @@ function blocksPrompt(target) {
   );
 }
 
-function canDeferPrompt(worker, shared = false) {
+function canDeferPrompt(worker, shared = false, admittingSharedPrompt = false) {
   if (!worker?.ready || worker.unconfirmedMutation || isWorkerSessionAction(worker.controlAction))
     return false;
   if (worker.compacting) return true;
-  // Outside compaction, do not add plain shared sends to a held batch during a run.
+  // Maintenance holds drain at idle; ordinary shared admission overlap is handled separately.
   if (shared && (worker.activity !== 'idle' || worker.reservation || worker.prompting))
     return false;
   const queue = worker.deferred;
   return (
     queue?.inFlight ||
-    queue?.messages.some(({ text }) => text !== undefined) ||
+    queue?.messages.some(
+      ({ text, sharedReturn, screenshot }) =>
+        text !== undefined && !(admittingSharedPrompt && (sharedReturn || screenshot)),
+    ) ||
     ['compact', 'model'].includes(worker.controlAction) ||
     (!shared && worker.delivering)
   );
@@ -1827,7 +1867,7 @@ async function withPromptPosition(ch, worker, check) {
   }
 }
 
-function deferPrompt(ch, worker, prompt, { position, id } = {}) {
+function deferPrompt(ch, worker, prompt, { position, id, sharedReturn } = {}) {
   const { text, quoteFence } = prompt;
   if (!quoteFence && !isPlainPrompt(text)) return rejected('invalid');
   if (worker.unconfirmedMutation) return rejected('unverified');
@@ -1856,6 +1896,7 @@ function deferPrompt(ch, worker, prompt, { position, id } = {}) {
     id,
     text,
     ...(recallable && { recallable, author: prompt.author }),
+    ...(sharedReturn && { sharedReturn }),
     ...(quoteFence && { quoteFence }),
     ...(prompt.mode && { mode: prompt.mode }),
   };
@@ -1876,11 +1917,18 @@ function deferAfterPreflight(ch, worker, prompt, position, state, shared = slots
   const messages = worker.deferred?.messages;
   const index = messages?.indexOf(position) ?? -1;
   if (index < 0 || isWorkerSessionAction(worker.controlAction)) return rejected('pending');
-  // Maintenance can end while the reply is in flight, after a newer Return joined.
+  // Maintenance can end during preflight. But Returns held behind this
+  // admission are not a reason to send the already-admitting prompt later.
+  const admittingSharedPrompt = worker.delivering === 'shared-prompt';
   if (
     state.compacting ||
-    canDeferPrompt(worker, shared) ||
-    messages.slice(index + 1).some(({ text }) => text !== undefined)
+    canDeferPrompt(worker, shared, admittingSharedPrompt) ||
+    messages
+      .slice(index + 1)
+      .some(
+        ({ text, sharedReturn, screenshot }) =>
+          text !== undefined && !(admittingSharedPrompt && (sharedReturn || screenshot)),
+      )
   )
     return deferPrompt(ch, worker, prompt, { position });
 }
@@ -1914,7 +1962,13 @@ function discardDeferredPrompts(ch, worker, { targetLost = false } = {}) {
   if (!queue && !unknown) return;
   worker.deferred = undefined;
   clearTimeout(queue?.timer);
-  const count = queue?.messages.filter(({ text }) => text !== undefined).length;
+  let count = 0;
+  for (const { text, screenshot } of queue?.messages ?? []) {
+    if (screenshot) {
+      screenshotRequests--;
+      deferredNotice(ch, 'Queued screenshot not sent. Nothing will be replayed.');
+    } else if (text !== undefined) count++;
+  }
   // Clear and abort discard held text, not the receipt for an already dispatched prompt.
   if (unknown) {
     worker.deferredWait = undefined;
@@ -1947,7 +2001,9 @@ async function flushDeferredPrompts(ch, worker) {
     worker.ui.waiting ||
     worker.registryPending ||
     worker.enrolling ||
-    (worker.reservation && (!worker.reservation.ack || !canSteer())) ||
+    (queue.messages[0]?.screenshot && (worker.run || worker.compactionRetry)) ||
+    (worker.reservation &&
+      (!worker.reservation.ack || (!canSteer() && !queue.messages[0]?.sharedReturn))) ||
     worker.prompting ||
     [...worker.replies.values()].some(({ expected }) => expected === 'abort');
   if (!current() || worker.unconfirmedMutation) return discardDeferredPrompts(ch, worker);
@@ -1968,10 +2024,13 @@ async function flushDeferredPrompts(ch, worker) {
       if (!state) return discardDeferredPrompts(ch, worker);
       if (blocked()) return;
       if (head !== queue.messages[0] || epoch !== worker.activityEpoch) continue;
-      const steer = canSteer() && (state.busy || worker.compactionRetry);
+      const steer =
+        !head.screenshot &&
+        (canSteer() || head.sharedReturn) &&
+        (state.busy || worker.compactionRetry);
       if (
         state.compacting ||
-        (steer ? shared && state.pending >= 4 : state.busy || state.pending)
+        (steer ? shared && state.pending >= 4 : state.busy || state.pending || worker.reservation)
       ) {
         // Some maintenance has no terminal RPC event (e.g. a branch summary).
         // Recheck a verified blocked state without expiring unsent text.
@@ -1988,6 +2047,54 @@ async function flushDeferredPrompts(ch, worker) {
         }
       }
       const prompt = queue.messages.shift();
+      if (prompt.screenshot) {
+        const { current: imageCurrent, selectionCurrent, model, image } = prompt.screenshot;
+        const liveModel = screenshotModel(reply.data);
+        queue.inFlight = prompt;
+        try {
+          if (!imageCurrent() || !selectionCurrent()) {
+            deferredNotice(ch, 'Queued screenshot not sent. Its destination changed.');
+          } else if (
+            !liveModel ||
+            liveModel.provider !== model.provider ||
+            liveModel.modelId !== model.modelId
+          ) {
+            deferredNotice(
+              ch,
+              'Queued screenshot not sent. The image model changed or no longer supports images.',
+            );
+          } else {
+            worker.delivering = 'shared-screenshot';
+            const result = await writeScreenshot(ch, worker, {
+              id: prompt.id,
+              text: prompt.text,
+              image,
+              current: imageCurrent,
+            }).catch(() => rejected('unknown'));
+            if (!result.ok) {
+              const reason =
+                {
+                  'image-rejected': 'Pi rejected the queued screenshot. It will not be retried.',
+                  'image-handled': 'Pi handled the queued screenshot without a verified image.',
+                  'image-dropped': 'Pi started the queued screenshot turn without an image.',
+                }[result.error] ??
+                'Queued screenshot delivery unknown. Check the original Pi before resending.';
+              deferredNotice(ch, reason);
+            }
+          }
+        } finally {
+          worker.delivering = false;
+          screenshotRequests--;
+          queue.inFlight = undefined;
+          broadcast('channels', getChannelList());
+        }
+        if (!current()) {
+          // /stop may have discarded this queue while Pi still owed the image reply.
+          if (currentTarget()) void flushDeferredPrompts(ch, worker);
+          return;
+        }
+        continue;
+      }
       const quoteCurrent = () =>
         !prompt.quoteFence ||
         currentConversationTarget(
@@ -3112,7 +3219,7 @@ async function invite(channel, body, raw) {
 
 // The receipt may expire before Pi emits the user event. Keep only the caption
 // and run state here, outside the request that holds the image.
-function trackScreenshot(ch, worker, text) {
+function trackScreenshot(ch, worker, text, id) {
   let finishReceipt;
   const receipt = new Promise((resolve) => {
     finishReceipt = resolve;
@@ -3137,6 +3244,7 @@ function trackScreenshot(ch, worker, text) {
         assistant: false,
         text: text ? `${text}\n${SCREENSHOT_MARKER}` : SCREENSHOT_MARKER,
         presentation: 'screenshot',
+        rowId: id,
       });
       finishReceipt({ ok: true, disposition: 'started', messageId });
     } catch {
@@ -3146,58 +3254,14 @@ function trackScreenshot(ch, worker, text) {
   return shot;
 }
 
-async function deliverScreenshot(body, { nick, payload: text }, image, res) {
-  const { channel: room, generation, view } = body;
-  const slot = nick === undefined ? undefined : fencedSlot(meta.channels[room], body, nick);
-  if (nick !== undefined && !slot) return stale();
-  const ch = slot?.name ?? room;
-  const worker = rpcWorkers.get(ch);
-  const current = () => {
-    const channel = meta.channels[room];
-    return (
-      listening &&
-      (slot
-        ? fencedSlot(channel, body, nick) === slot
-        : channel?.type === 'rpc' && !channel.shared && !slots.has(ch)) &&
-      worker?.ready &&
-      rpcWorkers.get(ch) === worker &&
-      worker.view === view &&
-      (generations.get(ch) ?? null) === generation &&
-      workerPipeOpen(worker)
-    );
-  };
-  if (!current()) return stale();
-  const epoch = worker.activityEpoch;
-  const occupied = () =>
-    worker.activityEpoch !== epoch ||
-    ownerInfo(ch).busy ||
-    worker.run ||
-    worker.control ||
-    worker.registryPending ||
-    worker.enrolling ||
-    worker.reservation ||
-    worker.pending.length ||
-    worker.deferred ||
-    worker.prompting ||
-    worker.ui.waiting ||
-    [...worker.replies.values()].some(({ expected }) => expected === 'abort');
-  if (worker.unconfirmedMutation) return rejected('unverified');
-  if (worker.delivering || occupied()) return rejected('busy');
-  worker.delivering = true;
-  let shot;
-  try {
-    const preflight = await rpc(worker, { type: 'get_state' });
-    if (!current() || res.destroyed) return stale();
-    const state = sameSession(worker, preflight.data);
-    if (!state || worker.unconfirmedMutation) return rejected('unverified');
-    const selection = selectionFor(ch);
-    if (selection.file !== worker.sessionFile || selection.generation !== generation)
-      return stale();
-    if (occupied() || state.busy || state.compacting || state.pending) return rejected('busy');
-    const input = preflight.data.model?.input;
-    if (!Array.isArray(input) || !input.includes('image')) return rejected('image-unsupported');
+function screenshotModel(data) {
+  const model = data?.model;
+  return Array.isArray(model?.input) && model.input.includes('image') && workerReadout(data);
+}
 
-    shot = trackScreenshot(ch, worker, text);
+async function writeScreenshot(ch, worker, { id, text, image, current }) {
+  const shot = trackScreenshot(ch, worker, text, id);
+  try {
     const reply = await rpc(worker, { type: 'prompt', message: text, images: [image] });
     if (!current()) return rejected('unknown');
     if (!reply.ok && reply.error === 'failed') return rejected('image-rejected');
@@ -3213,11 +3277,110 @@ async function deliverScreenshot(body, { nick, payload: text }, image, res) {
     if (!receipt.ok && !shot.run) worker.stopWorker('screenshot start could not be verified');
     return receipt;
   } finally {
-    // Once matched, observe the first user event or settlement even after HTTP expiry.
-    if (!shot?.run || !current()) shot?.observe('unknown');
-    worker.delivering = false;
-    void flushDeferredPrompts(ch, worker);
+    // Observe the first user event or settlement even after HTTP expiry.
+    if (!shot.run || !current()) shot.observe('unknown');
   }
+}
+
+async function deliverScreenshot(body, { nick, payload: text }, image, res, retain) {
+  const { channel: room, generation, view } = body;
+  const slot = nick === undefined ? undefined : fencedSlot(meta.channels[room], body, nick);
+  if (nick !== undefined && !slot) return stale();
+  const ch = slot?.name ?? room;
+  const worker = rpcWorkers.get(ch);
+  const sessionFile = worker?.sessionFile,
+    sessionId = worker?.sessionId;
+  const current = () => {
+    const channel = meta.channels[room];
+    return (
+      listening &&
+      (slot
+        ? fencedSlot(channel, body, nick) === slot
+        : channel?.type === 'rpc' && !channel.shared && !slots.has(ch)) &&
+      worker?.ready &&
+      rpcWorkers.get(ch) === worker &&
+      worker.view === view &&
+      worker.sessionFile === sessionFile &&
+      worker.sessionId === sessionId &&
+      (generations.get(ch) ?? null) === generation &&
+      workerPipeOpen(worker)
+    );
+  };
+  if (!current()) return stale();
+  function selectionCurrent() {
+    try {
+      const selection = selectionFor(ch);
+      return selection.file === sessionFile && selection.generation === generation;
+    } catch {
+      return false;
+    }
+  }
+  const incompatible = () =>
+    worker.ui.waiting ||
+    worker.registryPending ||
+    worker.enrolling ||
+    (worker.control && worker.controlAction !== 'compact') ||
+    [...worker.replies.values()].some(({ expected }) => expected === 'abort');
+  const occupied = (position) =>
+    ownerInfo(ch).busy ||
+    worker.run ||
+    worker.control ||
+    worker.reservation ||
+    worker.pending.length ||
+    (worker.deferred &&
+      (!position || worker.deferred.messages[0] !== position || worker.deferred.inFlight)) ||
+    worker.prompting;
+
+  const admit = async (position) => {
+    const defer = (model) => {
+      if (!model) return rejected('image-unsupported');
+      const id = randomUUID();
+      Object.assign(position, {
+        id,
+        text,
+        screenshot: { image, current, selectionCurrent, model },
+      });
+      retain();
+      broadcast('channels', getChannelList());
+      void flushDeferredPrompts(ch, worker);
+      return { ok: true, disposition: 'queued', messageId: id };
+    };
+    if (!selectionCurrent()) return stale();
+    if (worker.unconfirmedMutation) return rejected('unverified');
+    if (incompatible()) return rejected('busy');
+    if (worker.delivering && !['shared-prompt', 'shared-screenshot'].includes(worker.delivering))
+      return rejected('busy');
+    if (worker.delivering || occupied(position))
+      return position ? defer(worker.readout) : rejected('busy');
+
+    worker.delivering = slot ? 'shared-screenshot' : true;
+    const epoch = worker.activityEpoch;
+    try {
+      const preflight = await rpc(worker, { type: 'get_state' });
+      if (!current() || res.destroyed || !selectionCurrent()) return stale();
+      const state = sameSession(worker, preflight.data);
+      if (!state || worker.unconfirmedMutation) return rejected('unverified');
+      if (incompatible()) return rejected('busy');
+      // Clear/abort may have removed our as-yet empty position during the read.
+      if (position && !worker.deferred?.messages.includes(position)) return rejected('pending');
+      const model = screenshotModel(preflight.data);
+      if (
+        epoch !== worker.activityEpoch ||
+        occupied(position) ||
+        state.busy ||
+        state.compacting ||
+        state.pending
+      )
+        return position ? defer(model) : rejected('busy');
+      if (!model) return rejected('image-unsupported');
+      if (position) worker.deferred.messages.shift();
+      return await writeScreenshot(ch, worker, { id: randomUUID(), text, image, current });
+    } finally {
+      worker.delivering = false;
+      void flushDeferredPrompts(ch, worker);
+    }
+  };
+  return slot ? withPromptPosition(ch, worker, admit) : admit();
 }
 
 async function verifyReservation(key, worker, hold) {
@@ -3314,6 +3477,10 @@ async function deliverShared(
     return deferPrompt(key, worker, { ...prompt, mode });
   if (mode) return deliverWorkerPrompt(slot, worker, prompt, current, { mode });
   if (isWorkerSessionAction(worker.controlAction)) return rejected('busy');
+  if (!quote && !rowId && canQueueSharedReturn(worker)) {
+    // The earlier writer owns admission. This Return has not touched Pi stdin.
+    return deferPrompt(key, worker, prompt, { sharedReturn: true });
+  }
   if (!quote && canDeferPrompt(worker, true)) return deferPrompt(key, worker, prompt);
   return withPromptPosition(key, worker, async (position) => {
     if (worker.extensionCommands) {
@@ -3323,8 +3490,26 @@ async function deliverShared(
       });
       if (result) return result;
     }
-    return deliverWorkerPrompt(slot, worker, prompt, current, { position });
+    return deliverWorkerPrompt(slot, worker, prompt, current, { position, sharedPrompt: !quote });
   });
+}
+
+function canQueueSharedReturn(worker) {
+  if (
+    worker.compacting ||
+    worker.control ||
+    worker.registryPending ||
+    worker.enrolling ||
+    worker.unconfirmedMutation ||
+    [...worker.replies.values()].some(({ expected }) => expected === 'abort')
+  )
+    return false;
+  if (worker.delivering) return ['shared-prompt', 'shared-screenshot'].includes(worker.delivering);
+  const writing = worker.deferredWait;
+  return (
+    (writing && !worker.deferred?.startup && !writing.mode && !writing.quoteFence) ||
+    worker.deferred?.messages.some(({ sharedReturn, screenshot }) => sharedReturn || screenshot)
+  );
 }
 
 function workerPromptBusy(worker, { mode, position, quoteFence } = {}) {
@@ -3348,14 +3533,21 @@ function deliverWorkerPrompt(slot, worker, prompt, current, options) {
   );
 }
 
-async function deliverVerifiedPrompt(slot, worker, prompt, current, { mode, position }, expire) {
+async function deliverVerifiedPrompt(
+  slot,
+  worker,
+  prompt,
+  current,
+  { mode, position, sharedPrompt },
+  expire,
+) {
   const key = slot.name;
   if (
     workerPromptBusy(worker, { mode, position, quoteFence: prompt.quoteFence }) ||
     (mode && !slot.busy)
   )
     return rejected('busy');
-  worker.delivering = true;
+  worker.delivering = sharedPrompt ? 'shared-prompt' : true;
   const previous = worker.reservation;
   try {
     const preflight = await rpc(worker, { type: 'get_state' });
@@ -4540,8 +4732,7 @@ function renderHtml() {
       gap: 8px;
     }
     #localPrompts { display: contents; }
-    .prompt-recovery { color: var(--text); font-size: 12px; }
-    .prompt-recovery textarea { display: block; width: 100%; box-sizing: border-box; }
+    .prompt-error { color: var(--status); }
     #recipient:not([hidden]) { font:12px var(--font-mono); padding:2px 8px; overflow-wrap:anywhere; }
     body:has(#recipient:not([hidden])) .workspace { flex-direction: column; }
     body:has(#recipient:not([hidden])) .msg .nick { white-space: normal; overflow-wrap: anywhere; }
@@ -5067,7 +5258,6 @@ function renderHtml() {
     <button id="replyJumpDone" class="pill" type="button" hidden onclick="endReplyJump()">Back to room status</button>
     <div class="worker-ui-feedback" id="workerUiFeedback"></div>
   </section>
-  <div id="detachedPrompts" class="prompt-recovery" hidden></div>
   <div id="recipient" hidden></div>
   <dialog class="worker-ui" id="sessionDialog" aria-labelledby="sessionDialogTitle"></dialog>
   <dialog class="worker-ui" id="pasteDialog" aria-labelledby="pasteDialogTitle"></dialog>
@@ -5149,7 +5339,7 @@ function renderHtml() {
     }
     rosterNeedsRefresh = false;
     renderQueuedPrompts();
-    renderDetachedPrompts();
+    if (logChannel === 'lobby' && currentChannel === 'lobby') renderLocalPrompts();
   }
   function currentRoom() { return channels.find(c=>c.name===currentChannel); }
   function memberTarget(room, member) {
@@ -5462,6 +5652,7 @@ function renderHtml() {
   }
 
   const screenshotStarted = 'Pi started a turn with an image.';
+  const screenshotQueued = 'Screenshot queued at the board.';
   const screenshotBusyNotice = 'Answer any open Pi dialogs and try again when idle.';
   const screenshotStaleNotice = 'Screenshot not sent: target changed.';
   const screenshotRetryCheck = ' Check the Pi session before resending.';
@@ -5626,8 +5817,10 @@ function renderHtml() {
     else if (error) staged.notice = error;
     else if (shared && (!staged.fence.memberIds.includes(target.memberId) ||
         (text.trim() && chatRecipient && !sameChatRecipient(chatRecipient, target)))) staged.notice = screenshotStaleNotice;
+    else if (shared && ((staged.retryTarget && !sameCommandTarget(staged.retryTarget, target)) ||
+        (request.fence?.retryPrompt && !samePromptTargets(request.fence.retryPrompt, { target })))) staged.notice = screenshotStaleNotice;
     else if (!target.online || !target.controlView) staged.notice = controlErrors.offline;
-    else if (target.busy || target.waiting) staged.notice = screenshotBusyNotice;
+    else if ((!shared && target.busy) || target.waiting) staged.notice = screenshotBusyNotice;
     else staged.notice = '';
     if (staged.notice) return renderScreenshot();
     const fence = { channel: room.name, view: target.controlView, generation: target.generation ?? null, ...targetFence(target) };
@@ -5654,7 +5847,7 @@ function renderHtml() {
         staged.notice = screenshotStaleNotice;
         return;
       }
-      if (now.busy || now.waiting) {
+      if ((!shared && now.busy) || now.waiting) {
         staged.notice = screenshotBusyNotice;
         return;
       }
@@ -5666,7 +5859,9 @@ function renderHtml() {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
       });
       data = await res.json();
-      if (res.status >= 500 || (!(res.ok && data?.ok === true && data.disposition === 'started') && data?.ok !== false)) data = undefined;
+      const accepted = res.ok && data?.ok === true && typeof data.messageId === 'string' && data.messageId &&
+        (data.disposition === 'started' || (shared && data.disposition === 'queued'));
+      if (res.status >= 500 || (!accepted && data?.ok !== false)) data = undefined;
     } catch {
       // A lost HTTP receipt can still mean Pi received the whole prompt.
       data = request.clearedRevision !== undefined ? undefined : { ok: false, error: 'image-read' };
@@ -5679,10 +5874,9 @@ function renderHtml() {
         if (parked?.screenshot === staged) parked.screenshot = undefined;
         if (screenshot === staged) {
           screenshot = undefined;
-          screenshotNotice = screenshotStarted;
+          screenshotNotice = data.disposition === 'queued' ? screenshotQueued : screenshotStarted;
         }
       } else if (data || request.clearedRevision !== undefined) {
-        if (screenshot === staged && sameScreenshotTarget(staged.fence)) restoreDraft(request);
         const error = data?.error;
         const failures = {
           'image-rejected': 'Pi rejected the screenshot prompt.',
@@ -5695,14 +5889,43 @@ function renderHtml() {
           'image-unsupported': "This model doesn't advertise image input. Switch models.",
           stale: screenshotStaleNotice,
           busy: screenshotBusyNotice,
+          pending: 'Screenshot not sent. Another session action is running.',
+          capacity: 'Screenshot not sent. This Pi’s board queue is full.',
           unverified: "Couldn't verify Pi was ready. Screenshot not sent.",
           origin: 'Send screenshots from the board page.',
         };
-        if (Object.hasOwn(failures, error)) staged.notice = failures[error];
+        const definite = Object.hasOwn(failures, error);
+        if (definite) staged.notice = failures[error];
         else {
           staged.notice = '';
           staged.retryOutcome = error === 'image-dropped' ? 'Pi started a turn without an image.' :
             "Couldn't confirm Pi started with an image.";
+        }
+        if (!shared) {
+          if (screenshot === staged && sameScreenshotTarget(staged.fence)) restoreDraft(request);
+        } else if (request.clearedRevision !== undefined) {
+          staged.retryTarget = target;
+          const roomNow = channels.find(c => c.name === room.name);
+          const sameTarget = roomNow && sameCommandTarget(target, sendTarget(text, roomNow).target);
+          let restored;
+          if (definite && error !== 'stale' && sameTarget) {
+            if (screenshot === staged && sameScreenshotTarget(staged.fence)) restored = restoreDraft(request);
+            else {
+              const parked = drafts.get(room.name);
+              if (parked?.screenshot === staged && parked.revision === request.clearedRevision && !parked.text) {
+                Object.assign(parked, { text, fence: request.fence });
+                restored = true;
+              }
+            }
+          }
+          if (!restored) {
+            // Keep only text locally. Never restore a possibly written caption.
+            localPrompts.set(Symbol(), { channel: room.name, roomId: room.roomId, generation: fence.generation,
+              targetMemberId: target.memberId, nickAtWrite: target.nick, kind: 'chat', assistant: false,
+              author: localNick, draft: text || 'Screenshot (no caption)', status: definite ? 'not sent' : 'image unconfirmed',
+              error: definite ? staged.notice : staged.retryOutcome + screenshotRetryCheck, ts: new Date().toISOString() });
+            renderLocalPrompts();
+          }
         }
       }
       renderScreenshot();
@@ -6452,7 +6675,8 @@ function renderHtml() {
     const fence = kickAddress && kickAddress === previousDraft?.kickAddress ? previousDraft : {
       name:target?.name, generation:target?.generation, view:target?.controlView, ...targetFence(target), revision:target?.revision
     };
-    draftFor = { ...fence, text, kickAddress, chatRecipient, noticeRecipient, recalledPrompt: previousDraft?.recalledPrompt };
+    draftFor = { ...fence, text, kickAddress, chatRecipient, noticeRecipient,
+      recalledPrompt: previousDraft?.recalledPrompt, retryPrompt: previousDraft?.retryPrompt };
     renderRecipient();
     slashDismissed = undefined;
     if (el('controlResult').textContent === multilineCommandNotice) showControlResult('');
@@ -6879,50 +7103,6 @@ function renderHtml() {
     if (matchesLocalPrompt(row, localPrompts.get(row.submissionId))) return localPrompts.delete(row.submissionId);
   }
 
-  function promptRecovery(prompt, label, { showError = true } = {}) {
-    const recovery = document.createElement('details');
-    recovery.className = 'prompt-recovery';
-    const field = document.createElement('textarea');
-    field.readOnly = true;
-    field.rows = 3;
-    field.setAttribute('aria-label', 'Submitted draft');
-    field.value = prompt.draft;
-    recovery.append(workerUiText('summary', label));
-    if (showError && prompt.error) recovery.append(workerUiText('p', prompt.error));
-    recovery.append(field);
-    const canRestore = () => currentChannel === prompt.channel && currentRoom()?.roomId === prompt.roomId;
-    if (prompt.stale && canRestore()) {
-      const restore = workerUiText('button', 'Restore unsent draft');
-      restore.type = 'button';
-      restore.onclick = () => {
-        if (!canRestore() || localPrompts.get(prompt.submissionId) !== prompt) return;
-        if (composer.value || composing || screenshot) return showControlResult('Clear the composer before restoring this draft.');
-        composer.value = prompt.draft;
-        updateDraft();
-        draftFor.chatRecipient = prompt.chatRecipient !== undefined ? prompt.chatRecipient :
-          { roomId: prompt.roomId, members: [{ nick: prompt.nickAtWrite, memberId: prompt.targetMemberId }] };
-        draftFor.noticeRecipient = prompt.noticeRecipient;
-        draftFor.recalledPrompt = prompt.recalledPrompt;
-        renderRecipient();
-        localPrompts.delete(prompt.submissionId);
-        renderLocalPrompts();
-        renderDetachedPrompts();
-        composer.focus();
-      };
-      recovery.append(restore);
-    }
-    return recovery;
-  }
-
-  function renderDetachedPrompts() {
-    const recovery = el('detachedPrompts');
-    const rows = [...localPrompts.values()].filter(p => !p.receipt && p.status !== 'sending' &&
-      !channels.some(c => samePromptChannel(p, c.name, c.roomId, c.generation)));
-    recovery.hidden = !rows.length;
-    recovery.replaceChildren(...rows.map(p => promptRecovery(p, 'Copy draft for #' + p.channel +
-      (p.recipients ? ' → ' + p.recipients.map(r => r.nick).join(', ') : p.nickAtWrite ? ' → ' + p.nickAtWrite : '') + ' [' + p.status + ']')));
-  }
-
   function appendLog(node) {
     log.insertBefore(node, log.contains(localRows) ? localRows : null);
   }
@@ -6930,29 +7110,42 @@ function renderHtml() {
   function renderLocalPrompts() {
     localRows.replaceChildren();
     for (const [id, prompt] of localPrompts) {
-      if (!samePromptChannel(prompt, currentChannel, logRoomId, logGeneration)) continue;
       const { receipt } = prompt;
+      const failed = !receipt && prompt.status !== 'sending';
+      if (failed && currentChannel === 'lobby' && !channels.some(c =>
+          c.name === prompt.channel && c.roomId === prompt.roomId)) {
+        const nicks = prompt.recipients?.map(r => r.nick).join(', ') || prompt.nickAtWrite;
+        const origin = 'Original destination #' + prompt.channel + (nicks ? ' → ' + nicks : '');
+        appendSendEvent('lobby', origin, '[' + prompt.status + '] ' + prompt.error + '\\n' +
+          (prompt.quote ? prompt.text : prompt.draft), { parent: localRows, ts: prompt.ts, local: true });
+        continue;
+      }
+      // Failed text is otherwise visible only in the originating ordinary log.
+      if (failed ? prompt.channel !== currentChannel || prompt.roomId !== logRoomId :
+          !samePromptChannel(prompt, currentChannel, logRoomId, logGeneration)) continue;
       if (receipt && (displayed.has(receipt.id) || (!loadingHistory && logRoomId && receipt.roomSequence <= tailSequence))) {
         // Avoid drawing the receipt twice, but don't retire it based on a cached row.
         if (!previewIds.has(receipt.id)) localPrompts.delete(id);
         continue;
       }
-      if (prompt.recipients && !receipt) {
-        if (prompt.status === 'sending') appendMsgDom(prompt, localRows);
-        else {
-          const node = prompt.status === 'not sent' ? appendListRejection(prompt, localRows) :
-            appendSendEvent(prompt.channel, prompt.recipients.map(r => r.nick).join(', '),
-              'Delivery unconfirmed. Check before resending.', { parent: localRows, ts: prompt.ts });
-          node.appendChild(promptRecovery(prompt, 'Copy draft', { showError: false }));
-        }
+      if (prompt.restored) {
+        localPrompts.delete(id);
+        if (prompt.recipients) appendListRejection(prompt);
+        else appendSendEvent(prompt.channel, prompt.nickAtWrite || '',
+          'Not sent. ' + prompt.error, { ts: prompt.ts, local: true });
         continue;
       }
-      const node = appendMsgDom(receipt ?? prompt, localRows);
-      if (!receipt) {
+      if (failed && prompt.recipients && prompt.status === 'not sent') appendListRejection(prompt, localRows);
+      const node = appendMsgDom(receipt ?? (failed && !prompt.quote ? { ...prompt, text: prompt.draft } : prompt), localRows);
+      if (!receipt && (failed || !prompt.recipients)) {
         const label = workerUiText('span', ' [' + prompt.status + ']');
         label.className = 'prompt-suffix';
         node.querySelector('.chat-body').appendChild(label);
-        if (prompt.status !== 'sending') node.appendChild(promptRecovery(prompt, 'Copy draft'));
+        if (failed && !prompt.blocked?.length) {
+          const reason = workerUiText('span', ' ' + prompt.error);
+          reason.className = 'prompt-error';
+          node.appendChild(reason);
+        }
       }
     }
     if (localRows.childElementCount && !log.contains(localRows)) log.appendChild(localRows);
@@ -7364,11 +7557,13 @@ function renderHtml() {
     if (currentChannel !== name) {
       if (promptBrowse) restoreHistoryDraft();
       if (replyJump) clearReplyJump();
-      const parked = drafts.get(name);
+      const saved = drafts.get(name);
+      const retry = saved?.fence?.retryPrompt;
+      const parked = retry && retry.targets[0].roomId !== roomId ? undefined : saved;
       // Dismiss old typing focus, not a deliberate composer interaction while navigation was pending.
       if (narrow && activityAtStart === composerActivity && document.activeElement === composer) composer.blur();
-      if (jump || screenshot || currentRoom()?.members || roomId || draftFor?.roomId || draftFor?.recalledPrompt || parked) {
-        drafts.set(currentChannel,{text:composer.value,fence:draftFor,screenshot,
+      if (jump || screenshot || currentRoom()?.members || logRoomId || roomId || draftFor?.roomId || draftFor?.recalledPrompt || saved) {
+        drafts.set(currentChannel,{text:composer.value,fence:draftFor,screenshot,revision:draftRevision,
           ...(jump && {selection:[composer.selectionStart, composer.selectionEnd]})});
         composer.value=parked?.text || ''; draftFor=parked?.fence;draftRevision++;
         if (parked?.selection) composer.setSelectionRange(...parked.selection);
@@ -7466,7 +7661,6 @@ function renderHtml() {
       if (connection === connectionEpoch && (!roomId || !(msg.roomSequence <= (snapshot?.through ?? tailSequence)))) appendLiveHistory(msg);
     }
     renderLocalPrompts();
-    renderDetachedPrompts();
     if (reconciling && !disconnected && snapshot) {
       reconciling=false;controlsConnected=true;
       appendMsgDom({channel:name,kind:'system',text:'Reconnected. Catch-up is limited to the latest 120 rows.'});
@@ -7508,10 +7702,9 @@ function renderHtml() {
   const whoisStale = 'WHOIS target changed. Edit the command and try again.';
   const whoisUnreachable = 'WHOIS could not reach the board.';
 
-  function sendTarget(text) {
+  function sendTarget(text, room = currentRoom()) {
     const [token, named] = text.trimStart().split(/\\s+/, 2);
     const cmd = token.toLowerCase();
-    const room=currentRoom();
     const exporting = cmd === '/export' ? exportArgs(text, !!room?.members) : undefined;
     if (exporting?.error) return {error:exporting.error};
     if (cmd === '/kick') {
@@ -7567,7 +7760,7 @@ function renderHtml() {
       return member ? {target:memberTarget(room,member), exportFormat:exporting?.format} : {error:'Unknown member: '+(nick || '(missing)')+'.'};
     }
     if (cmd === slapCommand) return resolveSlap(text, channels);
-    const name = named && ['/open', '/kill'].includes(cmd) ? sanitizeTarget(named) : currentChannel;
+    const name = named && ['/open', '/kill'].includes(cmd) ? sanitizeTarget(named) : room?.name ?? currentChannel;
     return { target: channels.find(c => c.name === name) || { name }, exportFormat:exporting?.format };
   }
 
@@ -7630,28 +7823,59 @@ function renderHtml() {
           typeof row.text === 'string' && typeof row.author === 'string') {
         prompt.receipt = row;
         rememberSentPrompt(prompt, result);
-      } else if (response.status < 500 && result?.ok === false && typeof result.error === 'string' && result.error !== 'unknown') {
+      } else if (response.status < 500 && result?.ok === false && typeof result.error === 'string' && !['unknown', 'timeout'].includes(result.error)) {
         status = 'not sent';
         stale = !!(prompt.roomId || prompt.quote) && result.error === 'stale';
         if (prompt.recipients && Array.isArray(result.blocked)) blocked = result.blocked;
         error = stale ? 'The destination changed before sending.' :
-          result.error === 'pending' ? undefined : controlErrors[result.error] || result.error;
+          result.error === 'pending' ? 'Another session action is still running.' : controlErrors[result.error] || result.error;
       }
     } catch {
-      // The request may already have run. Keep the original text for explicit recovery, never replay it.
+      // The request may already have run. Keep the original text in the log, never replay it.
     }
     if (!localPrompts.has(prompt.submissionId)) return { status: 'accepted' }; // SSE or history already proved acceptance.
-    if (!prompt.receipt) {
-      Object.assign(prompt, { status, error, blocked, stale: stale && !prompt.quote });
-    }
+    if (!prompt.receipt) Object.assign(prompt, { status, error, blocked });
     if (stale) rosterNeedsRefresh = true;
     const pinned = logPinned();
     renderLocalPrompts();
-    renderDetachedPrompts();
     if (pinned) log.scrollTop = log.scrollHeight;
     if (stale) await refreshChatRoster();
     if (prompt.receipt || !localPrompts.has(prompt.submissionId)) return { status: 'accepted' };
     return { status, error, stale };
+  }
+
+  function samePromptTargets({ targets, revision }, route) {
+    const now = route.targets ?? [route.target];
+    return (revision === undefined || route.target?.revision === revision) &&
+      targets.length === now.length && targets.every((t, i) => sameCommandTarget(t, now[i]));
+  }
+
+  async function submitChatPrompt(request, prompt, body, retryPrompt) {
+    if (!consumeDraft(request)) return;
+    localPrompts.set(prompt.submissionId, prompt);
+    renderLocalPrompts();
+    log.scrollTop = log.scrollHeight;
+    const result = await postPrompt(prompt, body);
+    // A mixed list receipt is history. A missing or stale receipt cannot restore a draft.
+    if (result.status !== 'not sent' || result.stale) return;
+    const room = channels.find(c => c.name === request.channel);
+    if (!room || !samePromptTargets(retryPrompt, sendTarget(request.text, room))) return;
+    const { targets, revision } = retryPrompt;
+    const chatRecipient = prompt.roomId ? { roomId: prompt.roomId, revision, multiple: !!prompt.recipients,
+      members: targets.map(({ nick, memberId }) => ({nick, memberId})) } : request.fence?.chatRecipient;
+    const fence = { ...request.fence, retryPrompt, chatRecipient,
+      noticeRecipient: revision === undefined ? request.fence?.noticeRecipient : chatRecipient };
+    if (currentChannel === request.channel) {
+      if (screenshot || !restoreDraft({ ...request, fence })) return;
+    } else {
+      const parked = drafts.get(request.channel);
+      if (parked?.revision !== request.clearedRevision || parked.text || parked.screenshot) return;
+      Object.assign(parked, { text: request.text, fence });
+    }
+    prompt.restored = true;
+    const pinned = logPinned();
+    renderLocalPrompts();
+    if (pinned) log.scrollTop = log.scrollHeight;
   }
 
   async function sendSharedListDraft(request, targets, payload, connection, revision) {
@@ -7678,25 +7902,11 @@ function renderHtml() {
     const body = JSON.stringify({ channel, roomId, revision, recipients, text, author: localNick, submissionId });
     if (utf8.encode(body).length > 65536) return { ok: false, error: 'invalid' };
     const prompt = { submissionId, channel, roomId, recipients: targets.map(({ memberId, nick }) => ({ memberId, nick })),
-      kind: 'chat', assistant: false, author: localNick, text: payload, draft: text, chatRecipient: binding,
+      kind: 'chat', assistant: false, author: localNick, text: payload, draft: text,
       ...(revision !== undefined && { presentation: 'channel-notice' }),
       historyKey: revision === undefined ? promptHistoryKey(targets) : undefined, order: request.revision,
-      noticeRecipient: fence?.noticeRecipient, recalledPrompt: fence?.recalledPrompt, ts: new Date().toISOString(), status: 'sending' };
-    if (!consumeDraft(request)) return;
-    localPrompts.set(submissionId, prompt);
-    renderLocalPrompts();
-    log.scrollTop = log.scrollHeight;
-    const result = await postPrompt(prompt, body);
-    // Only admission failures can restore the whole draft. A dispatch receipt,
-    // even a mixed one, is history; a lost receipt is copy-only, never replayed.
-    if (result.status === 'not sent' && restoreDraft(request)) {
-      localPrompts.delete(submissionId);
-      renderLocalPrompts();
-      renderDetachedPrompts();
-      const pinned = logPinned();
-      appendListRejection(prompt);
-      if (pinned) log.scrollTop = log.scrollHeight;
-    }
+      ts: new Date().toISOString(), status: 'sending' };
+    return submitChatPrompt(request, prompt, body, { targets, revision });
   }
 
   async function sendRaw(request) {
@@ -7716,6 +7926,8 @@ function renderHtml() {
     }
     const { target: resolved, targets, payload: listPayload, error, blocked, exportFormat } = sendTarget(text);
     if (error) return { ok: false, error, blocked };
+    if ((plain || notice) && draft?.retryPrompt && !samePromptTargets(draft.retryPrompt, { target: resolved, targets }))
+      return { ok: false, error: 'The original destination changed. Clear and rewrite this draft to send it elsewhere.' };
     if (draft?.recalledPrompt && draft.recalledPrompt !== promptHistoryKey(targets ?? [resolved]))
       return { ok: false, error: recalledPromptChanged };
     if (targets) return sendSharedListDraft(request, targets, listPayload, connection, notice ? resolved.revision : undefined);
@@ -7779,10 +7991,10 @@ function renderHtml() {
       const channel = target.name;
       const body = JSON.stringify({ channel, view, generation, ...targetFence(target), text, author: localNick, submissionId });
       if (utf8.encode(body).length > (shared ? 65536 : 8 * 1024 * 1024)) return {ok:false,error:'invalid'};
-      const blocked = shared && target.waiting ? controlErrors['needs-reply'] : undefined;
+      if (shared && target.waiting) return { ok: false, error: 'needs-reply' };
       if (sharedChat) {
         if (draft?.chatRecipient === null) {
-          if (!blocked && !confirm('This draft started outside the shared room. Send it to ' + target.nick + ' in #' + channel + '?')) return;
+          if (!confirm('This draft started outside the shared room. Send it to ' + target.nick + ' in #' + channel + '?')) return;
         } else if (!sameChatRecipient(draft?.chatRecipient, target)) {
           return {ok:false,error:'The draft recipient changed. Check the roster before sending.'};
         }
@@ -7799,15 +8011,9 @@ function renderHtml() {
       }
       const prompt = { submissionId, channel, roomId: target.roomId, targetMemberId: target.memberId,
         generation: generation ?? null, nickAtWrite: target.nick, kind: 'chat', assistant: false, author: localNick, text: payload,
-        historyKey: promptHistoryKey([target]), order: request.revision, recalledPrompt: draft?.recalledPrompt,
-        noticeRecipient: draft?.noticeRecipient, ts: new Date().toISOString(), draft: text, status: blocked ? 'not sent' : 'sending', error: blocked };
-      if (!consumeDraft(request)) return;
-      localPrompts.set(submissionId, prompt);
-      renderLocalPrompts();
-      renderDetachedPrompts();
-      log.scrollTop = log.scrollHeight;
-      if (!blocked) await postPrompt(prompt, body);
-      return;
+        historyKey: promptHistoryKey([target]), order: request.revision,
+        ts: new Date().toISOString(), draft: text, status: 'sending' };
+      return submitChatPrompt(request, prompt, body, { targets: [target] });
     }
     const payload = { channel: submittedChannel, view, generation:sharedCompact || cmd==='/invite' ? generation ?? null : generation,
       ...targetFence(target), ...(shared && lifecycle ? {revision:target.revision}:{}), ...(roomClose?{confirm:true}:{}), text, author: localNick };
@@ -8095,14 +8301,12 @@ function renderHtml() {
       if (matchesLocalPrompt(msg, prompt)) {
         prompt.receipt = msg;
         renderLocalPrompts();
-        renderDetachedPrompts();
         if (pinned) log.scrollTop = log.scrollHeight;
       }
       return;
     }
     if (acceptPromptEcho(msg)) {
       renderLocalPrompts();
-      renderDetachedPrompts();
     }
     if (msg.channel !== currentChannel) return;
     if (!matchesLogFence(msg) || (logRoomId && msg.roomSequence <= tailSequence)) return;
@@ -8189,6 +8393,7 @@ let listening = false;
 let bonjourUrl;
 let activityRevision = 0;
 let activeRequests = 0;
+// One budget covers uploads, held originals, and writes waiting for Pi's receipt.
 let screenshotRequests = 0;
 
 async function handleRequest(req, res) {
@@ -8520,6 +8725,7 @@ async function routeRequest(req, res, url, base, local) {
       return rejectBody('image-invalid', 415);
     if (screenshotRequests >= 2) return rejectBody('busy', 429);
     screenshotRequests++;
+    let retained = false;
     try {
       const request = await readScreenshotBody(req);
       if (res.destroyed) return;
@@ -8559,9 +8765,14 @@ async function routeRequest(req, res, url, base, local) {
         return controlResponse(res, rejected('image-command'), 400);
       const image = parseScreenshot(body.image);
       if (!image) return controlResponse(res, rejected('image-invalid'), 400);
-      return controlResponse(res, await deliverScreenshot(body, route, image, res));
+      const { channel, roomId, memberId, targetToken, view, generation } = body;
+      const fence = { channel, roomId, memberId, targetToken, view, generation };
+      const receipt = await deliverScreenshot(fence, route, image, res, () => {
+        retained = true;
+      });
+      return controlResponse(res, receipt);
     } finally {
-      screenshotRequests--;
+      if (!retained) screenshotRequests--;
     }
   }
 

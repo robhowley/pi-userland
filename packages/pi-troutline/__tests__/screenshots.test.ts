@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 import { identityHeader } from './board-fetch.cjs';
 import { workerStarts, type SharedRoom } from './board-fixture.ts';
 import { setup, waitFor } from './harness.mjs';
-import { jpeg, png, screenshotFixture } from './screenshot-fixtures.mjs';
+import { jpeg, largePng, png, screenshotFixture } from './screenshot-fixtures.mjs';
 
 let h: Awaited<ReturnType<typeof setup>>;
 let fixture: Awaited<ReturnType<typeof screenshotFixture>>;
@@ -30,11 +30,12 @@ const starts = () => workerStarts(path.join(h.root, 'worker-starts'));
 const room = async (name: string) =>
   ((await h.request('/api/channels')) as SharedRoom[]).find((c) => c.name === name)!;
 
-async function openShared(name = 'work') {
+async function openShared(name = 'work'): Promise<SharedRoom> {
   await h.startBoard({
     ...fixture.options,
     TEST_RPC_STARTS: path.join(h.root, 'worker-starts'),
     TEST_SESSION_TRACE: '2',
+    TEST_RPC_UI: '1',
   });
   expect(await send(name, '/invite review', await open(name))).toEqual({ ok: true });
   const current = await waitFor(async () => {
@@ -60,7 +61,11 @@ function screenshotFence(room: SharedRoom, nick = room.name) {
   };
 }
 
-async function wireRoutes() {
+type WireRoute = {
+  pid: number;
+  record: { type: string; message?: string; images?: unknown[]; streamingBehavior?: string };
+};
+async function wireRoutes(): Promise<WireRoute[]> {
   return (await fs.readFile(h.env.TEST_PI_WIRE, 'utf8'))
     .trim()
     .split('\n')
@@ -95,7 +100,15 @@ async function imageRequest(body: unknown, headers = {}) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(7000),
   });
-  return { status: response.status, result: await response.json() };
+  return {
+    status: response.status,
+    result: (await response.json()) as {
+      ok: boolean;
+      messageId?: string;
+      disposition?: string;
+      error?: string;
+    },
+  };
 }
 
 const submit = async (fence: object, text = '', image = png) =>
@@ -287,6 +300,239 @@ test('sends a shared image and caption to exactly the text route and logs only a
   }
 });
 
+test('a valid large shared PNG is confirmed without logging image bytes', async () => {
+  const shared = await openShared();
+  const image = largePng();
+  expect(image.data.length).toBeGreaterThan(1024 * 1024);
+  await fixture.configure({ imageOutcome: 'large-user-frames' });
+  const result = await submit(screenshotFence(shared), 'large PNG', image);
+  expect(result).toMatchObject({ ok: true, disposition: 'started' });
+  expect(await history()).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: result.messageId, text: 'large PNG\n[image attached]' }),
+    ]),
+  );
+  await waitFor(
+    async () => (await room('work')).members[0]?.status === 'idle',
+    'large frames leave the original worker usable',
+  );
+  expect(JSON.stringify(await history())).not.toContain(image.data.slice(0, 200));
+  expect(await prompts()).toEqual([
+    expect.objectContaining({ message: 'large PNG', images: [{ type: 'image', ...image }] }),
+  ]);
+});
+
+test('large image-bearing events remain invalid outside a shared screenshot run', async () => {
+  const shared = await openShared();
+  const [primary] = await starts();
+  const gate = fixture.gate + '.ui-' + primary!.pid;
+  await fs.writeFile(
+    gate + '.tmp',
+    JSON.stringify([
+      {
+        type: 'message_start',
+        message: { role: 'user', content: [{ type: 'image', ...largePng() }] },
+      },
+    ]),
+  );
+  await fs.rename(gate + '.tmp', gate);
+  await waitFor(
+    async () => (await room(shared.name)).members[0]?.status === 'offline',
+    'oversized event rejected',
+  );
+  expect((await history()).some((row) => row.presentation === 'screenshot')).toBe(false);
+  expect(await prompts()).toEqual([]);
+});
+
+test('shared images join the original member FIFO between text Returns after /notice', async () => {
+  const shared = await openShared();
+  const fence = screenshotFence(shared);
+  const [primary, guest] = await starts();
+  await fixture.configure({ perPid: { [primary!.pid]: { holdPrompt: true } } });
+  const notice = send('work', '/notice context', {
+    roomId: shared.roomId,
+    revision: shared.revision,
+    submissionId: 'a'.repeat(32),
+    recipients: shared.members.map(({ id, targetToken, controlView, generation }) => ({
+      memberId: id,
+      targetToken,
+      view: controlView,
+      generation,
+    })),
+  });
+  await waitFor(async () => (await promptRoutes()).length === 2, 'both /notice writes are on wire');
+  const before = await promptRoutes();
+  try {
+    expect(await send('work', 'text before', fence)).toMatchObject({
+      ok: true,
+      disposition: 'queued',
+    });
+    const first = await submit(fence, 'work: repeated caption', png);
+    const secondText = await send('work', 'text after', fence);
+    expect(secondText).toMatchObject({ ok: true, disposition: 'queued' });
+    const second = await submit(fence, '', jpeg);
+    expect(first).toMatchObject({ ok: true, disposition: 'queued', messageId: expect.any(String) });
+    expect(second).toMatchObject({
+      ok: true,
+      disposition: 'queued',
+      messageId: expect.any(String),
+    });
+    expect(first.messageId).not.toBe(second.messageId);
+    expect(await send('work', 'over capacity', fence)).toEqual({ ok: false, error: 'capacity' });
+    expect(
+      (
+        await imageRequest({
+          ...screenshotFence(shared, 'review'),
+          text: 'review: byte budget',
+          image: png,
+        })
+      ).status,
+    ).toBe(429);
+    expect(await promptRoutes()).toEqual(before);
+    expect((await history()).filter((row) => row.presentation === 'screenshot')).toEqual([]);
+
+    await fs.writeFile(fixture.gate + '.prompt', '');
+    expect(await notice).toMatchObject({ ok: true, row: { presentation: 'channel-notice' } });
+    await waitFor(
+      async () => (await history()).some((row) => row.id === second.messageId),
+      'both images verified',
+    );
+    expect(
+      (await promptRoutes()).map(({ pid, record: { message, images, streamingBehavior } }) => [
+        pid,
+        message,
+        images,
+        streamingBehavior,
+      ]),
+    ).toEqual([
+      ...before.map(({ pid }) => [pid, 'context', undefined, 'steer']),
+      [primary!.pid, 'text before', undefined, 'steer'],
+      [primary!.pid, 'repeated caption', [{ type: 'image', ...png }], undefined],
+      [primary!.pid, 'text after', undefined, 'steer'],
+      [primary!.pid, '', [{ type: 'image', ...jpeg }], undefined],
+    ]);
+    expect(before.map(({ pid }) => pid).sort()).toEqual([primary!.pid, guest!.pid].sort());
+    const markers = (await history()).filter((row) => row.presentation === 'screenshot');
+    expect(markers.map(({ id, text }) => [id, text])).toEqual([
+      [first.messageId, 'repeated caption\n[image attached]'],
+      [second.messageId, '[image attached]'],
+    ]);
+    expect(JSON.stringify(markers)).not.toContain(png.data);
+    expect(JSON.stringify(markers)).not.toContain(jpeg.data);
+  } finally {
+    await fs.writeFile(fixture.gate + '.prompt', '');
+    await notice;
+  }
+});
+
+test.each([
+  'model changed',
+  'model lost images',
+  'stop',
+  'clear',
+  'image drop',
+  'worker loss',
+] as const)('a held shared screenshot has no false marker or replay after %s', async (outcome) => {
+  const shared = await openShared();
+  const fence = screenshotFence(shared, 'review');
+  const [, guest] = await starts();
+  expect(await send('work', 'review: hold run', fence)).toMatchObject({
+    ok: true,
+    disposition: 'started',
+  });
+  const queued = await submit(fence, 'review: held screenshot');
+  expect(queued).toMatchObject({ ok: true, disposition: 'queued' });
+  expect(await prompts()).toHaveLength(1);
+  expect(await send('work', '/new review', fence)).toEqual({ ok: false, error: 'pending' });
+  if (outcome === 'stop' || outcome === 'clear') {
+    expect(
+      await send('work', outcome === 'stop' ? '/stop review' : '/clearqueue review', fence),
+    ).toMatchObject({ ok: true });
+  } else {
+    await fixture.configure({
+      ...(outcome === 'model changed' && {
+        preState: { model: { provider: 'hidden-provider', id: 'replacement', input: ['image'] } },
+      }),
+      ...(outcome === 'model lost images' && { modelInput: ['text'] }),
+      ...(outcome === 'image drop' && { imageOutcome: 'drop' }),
+      ...(outcome === 'worker loss' && { imageOutcome: 'disconnect' }),
+    });
+    await fs.writeFile(
+      fixture.gate + '.ui-' + guest!.pid,
+      JSON.stringify([{ type: 'agent_settled' }]),
+    );
+  }
+  const dispatched = outcome === 'image drop' || outcome === 'worker loss';
+  await waitFor(
+    async () =>
+      (await history()).some(({ text }) =>
+        text.includes(
+          outcome === 'worker loss'
+            ? 'Queued screenshot delivery unknown.'
+            : outcome === 'image drop'
+              ? 'started the queued screenshot turn without an image'
+              : 'Queued screenshot not sent.',
+        ),
+      ),
+    'honest screenshot outcome',
+  );
+  expect((await history()).some((row) => row.id === queued.messageId)).toBe(false);
+  expect((await prompts()).map(({ message }) => message)).toEqual(
+    dispatched ? ['hold run', 'held screenshot'] : ['hold run'],
+  );
+});
+
+test('an image rejection wakes the shared Return queued after /stop', async () => {
+  const shared = await openShared();
+  const fence = screenshotFence(shared, 'review');
+  const [, guest] = await starts();
+  const post = (text: string) => send('work', `review: ${text}`, fence);
+  expect(await post('hold run')).toMatchObject({ ok: true, disposition: 'started' });
+  await fixture.configure({ preparationRace: true });
+  const image = await submit(fence, 'review: A');
+  expect(image).toMatchObject({ ok: true, disposition: 'queued' });
+  await fs.writeFile(
+    fixture.gate + '.ui-' + guest!.pid,
+    JSON.stringify([{ type: 'agent_settled' }]),
+  );
+  await waitFor(
+    async () => (await promptRoutes()).some(({ record }) => record.message === 'A'),
+    'image waiting for its reply on the original Pi',
+  );
+  expect(await post('discarded with stop')).toMatchObject({ ok: true, disposition: 'queued' });
+  expect(await send('work', '/stop review', fence)).toEqual({ ok: true });
+  expect(await post('after stop')).toMatchObject({ ok: true, disposition: 'queued' });
+  expect((await prompts()).map(({ message }) => message)).toEqual(['hold run', 'A']);
+
+  // This definitive rejection emits no activity event to wake the new queue.
+  await fs.writeFile(fixture.gate + '.reject-A', '');
+  await waitFor(
+    async () =>
+      (await history()).some(({ text }) => text.includes('Pi rejected the queued screenshot')),
+    'definite screenshot rejection',
+  );
+  await waitFor(
+    async () => (await history()).some(({ text }) => text === 'fixture received: after stop'),
+    'later Return delivered after releasing the image writer',
+    2000,
+  );
+  expect(
+    (await promptRoutes()).map(({ pid, record }) => [
+      pid,
+      record.message,
+      record.streamingBehavior,
+      record.images,
+    ]),
+  ).toEqual([
+    [guest!.pid, 'hold run', 'steer', undefined],
+    [guest!.pid, 'A', undefined, [{ type: 'image', ...png }]],
+    [guest!.pid, 'after stop', 'steer', undefined],
+  ]);
+  const rows = await history();
+  expect(rows.some(({ id }) => id === image.messageId)).toBe(false);
+  expect(rows.some(({ text }) => text.includes('1 queued prompt was not sent'))).toBe(true);
+});
+
 test('shared screenshots reject mismatched, stale and invalid routes without a fallback', async () => {
   const shared = await openShared();
   const primary = screenshotFence(shared);
@@ -339,9 +585,6 @@ test('shared screenshots reject mismatched, stale and invalid routes without a f
   });
 
   for (const [options, error] of [
-    [{ stateBusy: true }, 'busy'],
-    [{ compacting: true }, 'busy'],
-    [{ pending: 1 }, 'busy'],
     [{ preState: { sessionId: 'wrong' } }, 'unverified'],
     [{ modelInput: ['text'] }, 'image-unsupported'],
   ] as const) {
@@ -397,7 +640,15 @@ test('a shared worker stopped during image preflight never sends or wakes a repl
         .some(({ pid, record }) => pid === worker!.pid && record.type === 'get_state'),
     'guest preflight',
   );
-  expect(await submit(guest, 'review: competing image')).toEqual({ ok: false, error: 'busy' });
+  expect(await submit(guest, 'review: competing image')).toMatchObject({
+    ok: true,
+    disposition: 'queued',
+  });
+  expect(await send(shared.name, 'review: text behind both images', guest)).toMatchObject({
+    ok: true,
+    disposition: 'queued',
+  });
+  expect(await promptRoutes()).toEqual([]);
   expect(
     await send(shared.name, '/kill --nick review', { ...guest, revision: shared.revision }),
   ).toEqual({ ok: true });
@@ -407,6 +658,9 @@ test('a shared worker stopped during image preflight never sends or wakes a repl
     const current = await room(shared.name);
     return current.members[1]?.status === 'offline' && current;
   }, 'guest exited');
+  expect((await history()).filter((row) => row.kind === 'chat')).toEqual([
+    expect.objectContaining({ text: 'text behind both images', presentation: 'board-held' }),
+  ]);
   // A saved offline worker is normally eligible for text startup, not for an image.
   expect(
     await submit(
@@ -416,7 +670,6 @@ test('a shared worker stopped during image preflight never sends or wakes a repl
   ).toEqual({ ok: false, error: 'stale' });
   expect(await starts()).toHaveLength(2);
   expect(await promptRoutes()).toEqual([]);
-  expect((await history()).filter((row) => row.kind === 'chat')).toEqual([]);
 });
 
 test('a first text-only send uses the ordinary prompt path without an image', async () => {

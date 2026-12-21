@@ -347,24 +347,19 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         continue;
       }
       const { imageOutcome } = commandConfig;
+      const user = {
+        role: 'user',
+        content: [
+          { type: 'text', text: request.message },
+          ...(imageOutcome === 'drop' ? [] : request.images),
+        ],
+      };
       // Match the installed Pi order, including the normalized user event.
       const events = [
         { ...response, data: { disposition: 'started' } },
         { type: 'agent_start' },
-        ...(imageOutcome === 'missing-event'
-          ? []
-          : [
-              {
-                type: 'message_start',
-                message: {
-                  role: 'user',
-                  content: [
-                    { type: 'text', text: request.message },
-                    ...(imageOutcome === 'drop' ? [] : request.images),
-                  ],
-                },
-              },
-            ]),
+        ...(imageOutcome === 'missing-event' ? [] : [{ type: 'message_start', message: user }]),
+        ...(imageOutcome === 'large-user-frames' ? [{ type: 'message_end', message: user }] : []),
         {
           type: 'message_end',
           message: {
@@ -381,6 +376,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
             ],
           },
         },
+        ...(imageOutcome === 'large-user-frames' ? [{ type: 'agent_end', messages: [user] }] : []),
         { type: 'agent_settled' },
       ];
       if (imageOutcome === 'late-user-event') {

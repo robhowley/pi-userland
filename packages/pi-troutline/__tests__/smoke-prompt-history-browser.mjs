@@ -90,7 +90,7 @@ async function memberCommand(text, nick = 'work') {
   assert.equal(data.ok, true, text);
 }
 
-async function restoreAfterStaleSend(text, nick, newerDraft = '') {
+async function staleSendStaysInLog(text, nick, newerDraft = '') {
   const before = { posts: a.posts(), dialogs: a.dialogs.length, wire: (await prompts()).length };
   // Hold the real POST after the browser captures its fence. Let the real board
   // reject it, rather than replacing the response or mutating the roster in page state.
@@ -110,7 +110,7 @@ async function restoreAfterStaleSend(text, nick, newerDraft = '') {
   await a.key('Enter', 'Enter', 13);
   await a.until(`typeof window.releaseHistorySend === 'function'`, 'old conversation POST gated');
   assert.equal(a.posts(), before.posts);
-  if (newerDraft) await a.edit(newerDraft); // Force the list's explicit, not automatic, recovery path.
+  if (newerDraft) await a.edit(newerDraft);
   const member = (await room()).members.find((m) => m.nick === nick);
   await memberCommand(`/new ${nick}`, nick);
   const fresh = (await room()).members.find((m) => m.nick === nick);
@@ -121,52 +121,21 @@ async function restoreAfterStaleSend(text, nick, newerDraft = '') {
     'replacement conversation visible before releasing POST',
   );
   await a.dom('window.releaseHistorySend(); delete window.releaseHistorySend');
-  const recovery = `document.querySelector('#localPrompts .prompt-recovery')`;
+  const local = `document.querySelector('#localPrompts')`;
   await a.until(
-    `${recovery}?.querySelector('button')?.textContent === 'Restore unsent draft'`,
-    'stale draft recovery visible',
+    `${local}.textContent.includes(${q(text)}) && ${local}.textContent.includes('[not sent]')`,
+    'stale draft retained in the ordinary log',
   );
+  assert.equal(await a.dom(`!!${local}.querySelector('details, textarea, button')`), false);
   assert.equal(await a.dom('window.historySendResult?.ok'), false);
   assert.equal(await a.dom('window.historySendResult?.error'), 'stale');
   assert.equal(await a.dom(`${input}.value`), newerDraft);
-  assert.equal(a.posts(), before.posts + 1);
-  assert.equal((await prompts()).length, before.wire);
   if (newerDraft) await clear();
-  await a.dom(
-    `${recovery}.querySelector('summary').click(); ${recovery}.querySelector('button').click()`,
-  );
-  assert.equal(await a.dom(`${input}.value`), text);
-  assert.equal(a.posts(), before.posts + 1);
-  assert.equal(a.dialogs.length, before.dialogs);
-  return { ...before, posts: before.posts + 1 };
-}
-
-async function assertRestoredRecallBlocked(text, before) {
-  const notice = await a.dom('controlNoticeRevision');
   await a.key('Enter', 'Enter', 13);
-  await waitFor(
-    async () =>
-      a.posts() > before.posts ||
-      a.dialogs.length > before.dialogs ||
-      a.dom(
-        `controlNoticeRevision > ${notice} && document.getElementById('controlResult').textContent.includes('This recalled draft belongs to a different conversation')`,
-      ),
-    'restored recalled draft blocked or re-submitted',
-  );
-  if (a.posts() > before.posts) {
-    await waitFor(
-      async () => (await prompts()).length > before.wire,
-      'regression reached the fixture worker',
-    );
-    console.log(
-      'Regression: stale recalled draft was restored and dispatched to the new conversation.',
-    );
-  }
-  assert.equal(a.posts(), before.posts, 'restored stale recall must not POST');
-  assert.equal(a.dialogs.length, before.dialogs);
+  assert.equal(await a.dom(`${input}.value`), '');
+  assert.equal(a.posts(), before.posts + 1);
   assert.equal((await prompts()).length, before.wire);
-  assert.equal(await a.dom(`${input}.value`), text);
-  await clear();
+  assert.equal(a.dialogs.length, before.dialogs);
 }
 
 try {
@@ -409,31 +378,20 @@ try {
   const oldDM = 'review: original named recall';
   await send(a, oldDM);
   await arrow('Up', oldDM);
-  await assertRestoredRecallBlocked(oldDM, await restoreAfterStaleSend(oldDM, 'review'));
+  await staleSendStaysInLog(oldDM, 'review');
 
   const oldList = 'review, build: original list recall';
   await send(a, oldList);
   await arrow('Up', oldList);
-  await assertRestoredRecallBlocked(
-    oldList,
-    await restoreAfterStaleSend(oldList, 'build', 'leave this newer draft alone'),
-  );
+  await staleSendStaysInLog(oldList, 'build', 'leave this newer draft alone');
 
   const ordinary = 'review: ordinary unsent recovery';
   await a.edit(ordinary);
-  const restored = await restoreAfterStaleSend(ordinary, 'review');
-  const beforeOrdinary = await a.dom(sendResourceCount);
-  await a.key('Enter', 'Enter', 13);
-  await a.until(`${sendResourceCount} > ${beforeOrdinary}`, 'ordinary recovery receipt processed');
+  await staleSendStaysInLog(ordinary, 'review');
+  await send(a, ordinary); // Write a new draft for the newly selected conversation.
   await a.until(
     `${transcript}.includes('fixture received: ordinary unsent recovery')`,
-    'ordinary restored draft sent on Enter',
-  );
-  assert.equal(a.posts(), restored.posts + 1);
-  assert.equal(a.dialogs.length, restored.dialogs);
-  assert.deepEqual(
-    (await prompts()).slice(restored.wire).map((r) => r.message),
-    ['ordinary unsent recovery'],
+    'newly written draft sent on Enter',
   );
   await ready('work', ['work', 'review', 'build']);
 
