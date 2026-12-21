@@ -2,6 +2,8 @@ pub mod ingest;
 mod locking;
 mod query;
 pub mod schema;
+#[cfg(target_os = "macos")]
+mod store_directory;
 
 use anyhow::{Context, Result, bail};
 use ingest::Checkpoint;
@@ -27,10 +29,14 @@ pub const DOCSTORE_CACHE_BLOCKS_PER_SEGMENT: usize = 8;
 
 #[cfg(test)]
 type BeforeScanCommit = dyn FnMut(&Path, &IndexWriter<TantivyDocument>) -> Result<()>;
+#[cfg(test)]
+type BeforeDirectSnapshotCheck = dyn FnMut(&Path) -> Result<()>;
 
 pub struct Chronicles {
     pub(crate) dir: PathBuf,
     pub(crate) index: Index,
+    #[cfg(target_os = "macos")]
+    store_directory: store_directory::StoreDirectory,
     pub(crate) reader: IndexReader,
     reader_meta: Vec<u8>,
     pub(crate) fields: Fields,
@@ -39,6 +45,8 @@ pub struct Chronicles {
     fail_post_commit_reload: bool,
     #[cfg(test)]
     before_scan_commit: Option<Box<BeforeScanCommit>>,
+    #[cfg(test)]
+    before_direct_snapshot_check: Option<Box<BeforeDirectSnapshotCheck>>,
     #[cfg(test)]
     after_guarded_prepare: Option<Box<dyn FnMut() -> Result<()>>>,
     #[cfg(test)]
@@ -69,6 +77,10 @@ impl Chronicles {
             }
         }
         let directory = MmapDirectory::open(&dir)?;
+        #[cfg(target_os = "macos")]
+        let store_directory = store_directory::StoreDirectory::new(directory);
+        #[cfg(target_os = "macos")]
+        let directory = store_directory.clone();
         let index = if dir.join("meta.json").exists() { Index::open(directory) } else { Index::open_or_create(directory,schema.clone()) }.context("cannot open Tantivy index; preserve it and inspect permissions/format before rebuilding")?;
         if index.schema() != schema {
             bail!("SCHEMA_MISMATCH: incompatible Tantivy schema; use a new index directory");
@@ -109,6 +121,8 @@ impl Chronicles {
         Ok(Self {
             dir,
             index,
+            #[cfg(target_os = "macos")]
+            store_directory,
             reader,
             reader_meta,
             fields,
@@ -117,6 +131,8 @@ impl Chronicles {
             fail_post_commit_reload: false,
             #[cfg(test)]
             before_scan_commit: None,
+            #[cfg(test)]
+            before_direct_snapshot_check: None,
             #[cfg(test)]
             after_guarded_prepare: None,
             #[cfg(test)]

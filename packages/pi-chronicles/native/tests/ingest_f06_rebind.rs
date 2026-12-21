@@ -258,8 +258,13 @@ fn scan_rebinds_identical_replacement_after_peer_commit() {
     // One file per root makes visit order independent of directory enumeration.
     let request = json!({"op":"scan_history","roots":[peer_root,replacement_root],
         "historyPolicy":{"agentDir":project,"cwd":project,"projectTrusted":true}});
+    // Nonforced sliced backfill now yields before an existing-source transaction.
+    // Force selects the unchanged short window so the peer commit and rebind
+    // still exercise writer reuse in the same turn.
+    let mut same_window = request.clone();
+    same_window["force"] = json!(true);
     let start = engine
-        .handle(json!({"op":"_scan_start","request":request}))
+        .handle(json!({"op":"_scan_start","request":same_window}))
         .unwrap();
     assert_eq!(start, json!({"done":false}));
     let scan_lock = fs::File::open(index.join("scan.lock")).unwrap();
