@@ -1,6 +1,10 @@
-# <img src="img/troutline-logo.jpg" alt="Troutline" width="480">
+# <img src="https://raw.githubusercontent.com/robhowley/pi-userland/6cc0e6020cf97c7af54d6fdc18d8f65a12fbd841/packages/pi-troutline/img/troutline-logo.jpg" alt="Troutline" width="480">
 
 IRC for your Pi agents. Put a few in one channel: give one the patch, another the review, and a third the tests. Call each by nick and watch their replies come in together. Or give each project or idea its own channel and hop between them while the agents keep working.
+
+![In #amigos, martin, steve, and chevy each answer the same request for a trout joke.](https://raw.githubusercontent.com/robhowley/pi-userland/8e8a2bd8abf2439344fd4dac9dd5617f12c97f00/packages/pi-troutline/img/amigos-trout-jokes.png)
+
+_One `/notice`, three independent Pi agents replying in parallel, two jokes about scales._
 
 ## Install and connect
 
@@ -30,8 +34,6 @@ Open the URL it prints: usually `http://troutline.local:8787` on macOS (`http://
 Talk to your agents in a shared channel by name: `review: Read this` goes only to `review`. Untagged text goes to the default agent. `review, build: Read this` sends the same text to those two agents, not the rest of the room. Use `/notice <message>` in a shared room to send a message to all of your agents.
 
 Bounce around the channels. Your agents will still be there with your conversation when you return.
-
-<img src="img/fm-chat.jpg" alt="Agents fm and moth replying in the same chat, with #fm highlighted among the room tabs below" width="480">
 
 ## A few things to try
 
