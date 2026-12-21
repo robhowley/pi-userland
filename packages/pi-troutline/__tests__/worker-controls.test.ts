@@ -140,6 +140,33 @@ test('dialog choices display sanitized labels, but only the exact option can res
   }
 });
 
+test('real Chord worker initializes the configured Pi theme before loading extensions', async () => {
+  const { c, member, target } = await sdkRoom({
+    configure: async (h) => {
+      const dir = h.env.PI_CODING_AGENT_DIR;
+      const settings = path.join(dir, 'settings.json');
+      await fs.writeFile(
+        settings,
+        JSON.stringify({ ...JSON.parse(await fs.readFile(settings, 'utf8')), theme: 'light' }),
+      );
+      await fs.writeFile(
+        path.join(dir, 'extensions', 'themed-status.ts'),
+        `import { getSettingsListTheme } from '@earendil-works/pi-coding-agent';
+export default function (pi) {
+  const { cursor } = getSettingsListTheme();
+  pi.on('session_start', (_, ctx) => {
+    ctx.ui.setStatus('theme-proof', cursor + ctx.ui.theme.name);
+  });
+}`,
+      );
+    },
+  });
+  const revision = member().uiRevision;
+  if (revision === null) throw Error('Worker did not publish its startup UI');
+  const ui = await c.board.dialog({ ...target(), revision }, c.ctx);
+  expect(ui).toMatchObject({ ok: true, statuses: ['→ light'] });
+}, 12000);
+
 test('native startup UI hides details from the roster, bounds its FIFO, and leaves an unrelated question answerable', async () => {
   await setupBoard();
   await harness.configureLocalProvider();

@@ -25,6 +25,7 @@ import {
   createToolSearchExtension,
   getAgentDir,
   hasTrustRequiringProjectResources,
+  initTheme,
   ProjectTrustStore,
   SessionManager,
   SettingsManager,
@@ -70,6 +71,8 @@ async function openAgent(start, reports) {
     async ({ cwd, sessionManager, sessionStartEvent }) => {
       const projectTrusted = trust.get(cwd) ?? !hasTrustRequiringProjectResources(cwd);
       const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted });
+      // Pi extension factories can read the theme during resource loading.
+      initTheme(settingsManager.getTheme(), false);
       const services = await createAgentSessionServices({
         cwd,
         agentDir,
