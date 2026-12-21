@@ -226,7 +226,7 @@ export function registerMergeReadyTargets(
   pi.registerTool({
     name: TOOL_NAME,
     label: 'Merge Ready Targets',
-    description: `Add, remove, list, or clear session-local directories to monitor (up to ${MAX_TARGETS}). The Pi cwd is always implicit. Pass cwd only for add or remove. Extra targets are never auto-repaired. List text is limited to 50 KB for large paths.`,
+    description: `Add, remove, list, or clear session-local directories to monitor merge readiness (up to ${MAX_TARGETS}). The Pi cwd is always implicit. Pass cwd only for add or remove.`,
     parameters,
     prepareArguments: prepareTargetsArguments,
     executionMode: 'sequential',
