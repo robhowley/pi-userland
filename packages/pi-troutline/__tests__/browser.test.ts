@@ -1650,9 +1650,10 @@ test.each(['row picker', 'target choice'])(
 );
 
 test.each([
-  { label: 'empty', hasMessage: false },
-  { label: 'current-only', hasMessage: true },
-])('omits Previous conversation for $label history', async ({ hasMessage }) => {
+  { label: 'empty', hasMessage: false, hasJoin: false },
+  { label: 'current-only', hasMessage: true, hasJoin: false },
+  { label: 'startup-only', hasMessage: false, hasJoin: true },
+])('omits Previous conversation for $label history', async ({ hasMessage, hasJoin }) => {
   const row = {
     id: 'current',
     channel: 'work',
@@ -1661,16 +1662,30 @@ test.each([
     kind: 'chat',
     text: 'current marker',
   };
-  const { node, select } = await mountIrc({
+  const join = {
+    id: 'joined',
+    channel: 'work',
+    kind: 'system',
+    text: 'joined',
+    presentation: { type: 'worker-join', directory: 'workspace', cwd: '/workspace' },
+  };
+  const rows = [...(hasJoin ? [join] : []), ...(hasMessage ? [row] : [])];
+  const { node, select, message } = await mountIrc({
     channels: [lobby, work],
-    history: async (channel) => (channel === 'work' && hasMessage ? [row] : []),
+    history: async (channel) => (channel === 'work' ? rows : []),
   });
   await select('work');
   const log = node('log');
+  const joins = () => log.children.filter((el) => el.className.includes('bitchx-join'));
   expect(log.children.some((el) => el.tagName === 'details')).toBe(false);
+  expect(joins()).toHaveLength(hasJoin ? 1 : 0);
   expect(log.children.flatMap((el) => el.querySelector('.chat-body')?.textContent ?? [])).toEqual(
     hasMessage ? ['current marker'] : [],
   );
+  if (hasJoin) {
+    message({ ...join, id: 'joined-live' });
+    expect(joins()).toHaveLength(2);
+  }
 });
 
 test('a generation change separates previous rows before the first new message and never steals focus or a draft', async () => {

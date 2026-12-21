@@ -2935,12 +2935,17 @@ export function createIrc(board, history, selectRoom) {
     return room?.roomId === roomId && (room?.generation ?? null) === (generation ?? null);
   }
 
+  function matchesConversation(msg, generation) {
+    const rowGeneration = msg.generation ?? null;
+    // Unscoped system rows, such as joins, belong to the room, not a conversation.
+    return (
+      rowGeneration === (generation ?? null) || (rowGeneration === null && msg.kind === 'system')
+    );
+  }
+
   function matchesLogFence(msg) {
     // Shared rooms order all members' generations on the same room sequence.
-    return (
-      msg.roomId === logRoomId &&
-      (!!logRoomId || (msg.generation ?? null) === (logGeneration ?? null))
-    );
+    return msg.roomId === logRoomId && (!!logRoomId || matchesConversation(msg, logGeneration));
   }
 
   function appendLiveHistory(msg) {
@@ -2966,7 +2971,7 @@ export function createIrc(board, history, selectRoom) {
   };
 
   function appendHistory(msgs, generation) {
-    const previous = generation ? msgs.filter((m) => m.generation !== generation) : [];
+    const previous = generation ? msgs.filter((m) => !matchesConversation(m, generation)) : [];
     if (previous.length) {
       const history = document.createElement('details');
       const label = document.createElement('summary');
@@ -2975,7 +2980,7 @@ export function createIrc(board, history, selectRoom) {
       appendLog(history);
       for (const m of previous) appendMsgDom(m, history);
     }
-    for (const m of msgs) if (!generation || m.generation === generation) appendMsgDom(m);
+    for (const m of msgs) if (!generation || matchesConversation(m, generation)) appendMsgDom(m);
   }
 
   async function readHistory(name, signal) {
