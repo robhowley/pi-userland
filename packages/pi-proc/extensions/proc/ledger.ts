@@ -37,6 +37,7 @@ type Completion = {
 };
 
 export const deadlineErrorPrefix = 'Pi run timed out after ';
+export const parentExitError = 'Parent Pi process exited';
 
 const capacity = 64;
 // A full wave of launches can each reserve, record a PID, and mark running.
@@ -498,11 +499,11 @@ export class RunLedger {
   noteParentExit(runId: string): void {
     this.db()
       .prepare(
-        `UPDATE runs SET error = 'Parent Pi process exited', revision = revision + 1
-      WHERE run_id = ? AND status IN ('starting', 'running') AND error IS NOT 'Parent Pi process exited'
+        `UPDATE runs SET error = ?, revision = revision + 1
+      WHERE run_id = ? AND status IN ('starting', 'running') AND error IS NOT ?
         AND coalesce(error, '') NOT LIKE ?`,
       )
-      .run(runId, `${deadlineErrorPrefix}%`);
+      .run(parentExitError, runId, parentExitError, `${deadlineErrorPrefix}%`);
   }
 
   async discover(launcherSessionId: string): Promise<{ runs: RunRecord[]; partial: boolean }> {

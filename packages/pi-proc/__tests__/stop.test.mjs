@@ -275,6 +275,9 @@ test('graceful stop signals TERM, returns a terminal snapshot, and is idempotent
     assertStopped(stopped, fixture);
     assert.ok(existsSync(fixture.path + '.term'));
     assert.equal(stopped.runs[0].logPath, join(ledgerDir, 'runs', fixture.runId, 'stdout.log'));
+    assert.equal(readFileSync(join(ledgerDir, 'runs', fixture.runId, 'exit'), 'utf8'), '0');
+    const tree = await readRunTree(ctx.sessionManager.getSessionId());
+    assert.equal(tree.rows.find((row) => row.runId === fixture.runId).status, 'stopped');
     const { stoppedAt, ...saved } = state(fixture.runId);
     assert.ok(stoppedAt);
     assert.deepEqual(saved, terminal);
@@ -470,8 +473,10 @@ test('ignored TERM escalates after the fixed grace and confirms group death with
   assertStopped(await stop(fixture.runId), fixture);
   const elapsed = Date.now() - started;
   assert.ok(!existsSync(join(ledgerDir, 'runs', fixture.runId, 'exit')));
-  assert.ok(state(fixture.runId).stoppedAt, 'another ledger connection sees the explicit stop');
-  assert.equal(state(fixture.runId).status, 'failed');
+  const saved = state(fixture.runId);
+  assert.ok(saved.stoppedAt, 'another ledger connection sees the explicit stop');
+  assert.equal(saved.status, 'failed');
+  assert.equal(saved.error, 'Pi process exited without reporting completion');
   const tree = await readRunTree(ctx.sessionManager.getSessionId());
   assert.equal(tree.rows.find((row) => row.runId === fixture.runId).status, 'stopped');
   assert.ok(existsSync(fixture.path + '.term'));
@@ -538,19 +543,24 @@ test('concurrent cross-process stops are idempotent and detached work survives i
 }, 20000);
 
 test.each([
-  ['identity', 'exits', false],
-  ['identity', 'survives', false],
-  ['signal', 'exits', false],
-  ['signal', 'survives', false],
-  ['signal', 'exits', true],
+  ['identity', 'exits', null],
+  ['identity', 'survives', null],
+  ['signal', 'exits', null],
+  ['signal', 'survives', null],
+  ['signal', 'exits', 'ledger'],
+  ['signal', 'exits', 0],
+  ['signal', 'exits', 17],
 ])(
-  'a concurrent Linux kill causes an escalation %s error while group work %s (preexisting finish: %s)',
-  async (fault, ending, preexistingFinish) => {
+  'Linux stop with escalation %s error while group work %s (earlier completion: %s)',
+  async (fault, ending, earlierCompletion) => {
     const runId = randomUUID();
+    const launcherSessionId = ctx.sessionManager.getSessionId();
     const pid = 1073741824;
-    mkdirSync(join(ledgerDir, 'runs', runId), { recursive: true });
+    const dir = join(ledgerDir, 'runs', runId);
+    mkdirSync(dir, { recursive: true });
     seedRun(ledgerDir, {
       runId,
+      launcherSessionId,
       sessionId: randomUUID(),
       cwd: root,
       mode: 'detached',
@@ -583,7 +593,13 @@ test.each([
       if (path === `/proc/${pid}/cmdline`) {
         // The other stopper kills the group between our stat and argv reads.
         if (++identities === 2 && fault === 'identity') terminating = true;
-        if (identities === 1) statsAtVerification = stats.mock.calls.length;
+        if (identities === 1) {
+          if (typeof earlierCompletion === 'number') {
+            // The live wrapper publishes a normal exit during verification, before TERM.
+            writeFileSync(join(dir, 'exit'), String(earlierCompletion));
+          }
+          statsAtVerification = stats.mock.calls.length;
+        }
         return terminating ? '' : `/bin/sh\0-c\0script\0pi-proc:${runId}\0`;
       }
       return read(path, ...args);
@@ -592,7 +608,7 @@ test.each([
       .spyOn(childProcess, 'execFileSync')
       .mockImplementation((file, args, ...rest) => {
         if (file === '/bin/ps' && args.join(' ') === '-axo pid=,pgid=,stat=') {
-          if (identities === 0 && preexistingFinish) {
+          if (identities === 0 && earlierCompletion === 'ledger') {
             // The initial lookup is stale before the first identity verification.
             withRunDb(ledgerDir, (db) =>
               db
@@ -638,7 +654,16 @@ test.each([
         ending === 'exits' ? 'stopped' : 'failed',
         JSON.stringify(response),
       );
-      assert.equal(Boolean(state(runId).stoppedAt), ending === 'exits' && !preexistingFinish);
+      if (typeof earlierCompletion === 'number') {
+        const tree = await readRunTree(launcherSessionId);
+        const row = tree.rows.find((row) => row.runId === runId);
+        assert.equal(row.status, earlierCompletion === 0 ? 'finished' : 'failed');
+        assert.equal(row.exitCode, earlierCompletion);
+      }
+      assert.equal(
+        Boolean(state(runId).stoppedAt),
+        ending === 'exits' && earlierCompletion === null,
+      );
       if (ending === 'survives') {
         assert.equal(response.runs[0].status, 'running');
         assert.match(
@@ -655,7 +680,7 @@ test.each([
       Object.defineProperty(process, 'platform', platform);
       vi.useRealTimers();
       withRunDb(ledgerDir, (db) => db.prepare('DELETE FROM runs WHERE run_id = ?').run(runId));
-      rmSync(join(ledgerDir, 'runs', runId), { recursive: true, force: true });
+      rmSync(dir, { recursive: true, force: true });
     }
   },
 );
@@ -853,6 +878,40 @@ test('normal completion clears an unrefed deadline armed after wrapper release',
     clear.mockRestore();
   }
 });
+
+test.each([
+  ['before', 'ignore', 'failed', null],
+  ['after', 'ignore', 'failed', null],
+  ['before', 'graceful', 'finished', 0],
+  ['after', 'graceful', 'finished', 0],
+])(
+  'parent exit recorded %s explicit stop evidence preserves %s worker lifecycle',
+  async (order, behavior, display, exitCode) => {
+    const fixture = await launch({ behavior });
+    const { runId } = fixture;
+    if (order === 'before') ledger.noteParentExit(runId);
+    const noteStopped = RunLedger.prototype.noteStopped;
+    const evidence = vi
+      .spyOn(RunLedger.prototype, 'noteStopped')
+      .mockImplementationOnce(async function (initial) {
+        await noteStopped.call(this, initial);
+        if (order === 'after') ledger.noteParentExit(runId);
+      });
+    try {
+      const response = await stop(runId);
+      assertStopped(response, fixture);
+      const saved = state(runId);
+      assert.equal(saved.error, 'Parent Pi process exited');
+      assert.ok(saved.stoppedAt, 'cleanup was recorded independently');
+      const tree = await readRunTree(ctx.sessionManager.getSessionId());
+      const row = tree.rows.find((row) => row.runId === runId);
+      assert.equal(row.status, display);
+      assert.equal(row.exitCode, exitCode);
+    } finally {
+      evidence.mockRestore();
+    }
+  },
+);
 
 const runDeadlineMs = 1000;
 const timeoutError = `Pi run timed out after ${runDeadlineMs} ms`;

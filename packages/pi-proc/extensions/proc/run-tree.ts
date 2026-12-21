@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { deadlineErrorPrefix, type RunRecord } from './ledger.ts';
+import { deadlineErrorPrefix, parentExitError, type RunRecord } from './ledger.ts';
 
 export type RunTreeRun = {
   runId: string;
@@ -164,12 +164,14 @@ export async function projectRunTree(
     const ready = await lstat(join(dir, trackingReadyFile)).catch(() => undefined);
     if (!ready?.isFile()) row.trackingUnconfirmed = true;
     const timedOut = state.error?.startsWith(deadlineErrorPrefix);
-    if (state.stoppedAt || state.status === 'completed' || state.status === 'failed')
+    // Explicit cleanup does not replace the lifecycle after an independent parent exit.
+    const stopped = state.stoppedAt && state.error !== parentExitError;
+    if (stopped || state.status === 'completed' || state.status === 'failed')
       return {
         ...row,
         status: timedOut
           ? 'failed'
-          : state.stoppedAt
+          : stopped
             ? 'stopped'
             : state.status === 'completed'
               ? 'finished'

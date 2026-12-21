@@ -371,6 +371,7 @@ async function terminateGroup(
   initial: RunRecord,
   expiry?: RunExpiry,
 ): Promise<{ outcome: StopOutcome; error?: string | undefined; stopRecordError?: string }> {
+  const dir = join(runsDir, initial.runId);
   let outcome: StopOutcome = 'already_exited';
   let error: string | undefined;
   let signaled = false;
@@ -414,7 +415,7 @@ async function terminateGroup(
             !terminal.has(current.status) &&
             current.pid === initial.pid &&
             current.processIdentity === initial.processIdentity &&
-            !lstatSync(join(runsDir, initial.runId, 'exit'), { throwIfNoEntry: false });
+            !lstatSync(join(dir, 'exit'), { throwIfNoEntry: false });
         } catch (cause) {
           stopRecordError = String(cause);
         }
@@ -456,7 +457,13 @@ async function terminateGroup(
   if (outcome !== 'stopped') return { outcome, error };
   if (recordStop) {
     try {
-      await ledger.noteStopped(initial);
+      // The wrapper can publish a normal exit during verification. After group exit,
+      // a numeric marker is attributable to TERM only if the wrapper says it handled TERM.
+      if (
+        !lstatSync(join(dir, 'exit'), { throwIfNoEntry: false }) ||
+        lstatSync(join(dir, 'exit-term'), { throwIfNoEntry: false })?.isFile()
+      )
+        await ledger.noteStopped(initial);
     } catch (cause) {
       stopRecordError = String(cause);
     }

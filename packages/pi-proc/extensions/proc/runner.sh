@@ -33,6 +33,8 @@ if [ "$terminated" = 1 ]; then
     wait "$child"; final=$?
     [ "$final" = 127 ] || code=$final
   fi
+  # Only this path handled TERM. The trap can also run after a normal exit is published.
+  printf '' >"$dir/exit-term"
 fi
 printf "%s" "$code" >"$dir/exit.tmp" && mv "$dir/exit.tmp" "$dir/exit"
 exit "$code"
