@@ -85,7 +85,7 @@ function indexFor(source: MemoryBundle): string {
 it('round trips an imported BOM note with strict conformance and the BOM-free index fingerprint', async () => {
   const source = bundle('source');
   await mkdir(source.path);
-  const text = markdown('bomneedle');
+  const text = `${markdown('bomneedle')}naïve test 🧪\n`.replaceAll('\n', '\r\n');
   const original = `\uFEFF${text}`;
   await writeFile(note(source), original);
   const result = await search.search('bomneedle', [source]);
@@ -101,6 +101,11 @@ it('round trips an imported BOM note with strict conformance and the BOM-free in
   } finally {
     await reader.close();
   }
+  vi.mocked(validateOkfDocument).mockClear();
+  await writeFile(note(source), text);
+  expect(await search.search('bomneedle', [source])).toEqual(result);
+  expect(validateOkfDocument).not.toHaveBeenCalled();
+  await writeFile(note(source), original);
   const config = configFor(source);
   const { bundle: name, path } = result.hits[0]!;
   const { content } = await readKnowledge(config, { bundle: name, path });
@@ -854,25 +859,80 @@ it('preserves native degraded and fatal warnings and keys preflight by the effec
     'bundle-1/degraded.md',
     'bundle-1/fatal.md',
   ]);
+  validate.mockClear();
+  await inspect();
+  await search.search('degradedmarker', [source, earlier]);
+  expect(validate).not.toHaveBeenCalled();
+});
+
+it('keeps distinct preflights through a 12,000-document scan and caps entry count', () => {
+  const markdown = '';
+  const fingerprint = `sha256:${createHash('sha256').update(markdown).digest('hex')}`;
+  const validate = vi.fn<typeof validateOkfDocument>(() => ({
+    isValid: true,
+    isIndexable: true,
+    errors: [],
+  }));
+  const preflight = (i: number) =>
+    search['validateForScan']({ path: `bundle-0/${i}.md`, markdown }, fingerprint, validate);
+  for (let i = 0; i < 12_000; i++) preflight(i);
+  expect(validate).toHaveBeenCalledTimes(12_000);
+  validate.mockClear();
+  for (let i = 0; i < 12_000; i++) preflight(i);
+  expect(validate).not.toHaveBeenCalled();
+  for (let i = 12_000; i <= 24_000; i++) preflight(i);
+  validate.mockClear();
+  preflight(24_000);
+  preflight(0);
+  expect(validate.mock.calls).toEqual([[{ path: 'bundle-0/0.md', markdown }]]);
 });
 
 it.each([
-  { bound: 'entry count', count: 129, bodyBytes: 15 },
-  { bound: 'retained text', count: 3, bodyBytes: 750_000 },
-])('evicts old preflights at the $bound bound', async ({ count, bodyBytes }) => {
+  { payload: 'source markdown', oldestRetained: true },
+  { payload: 'diagnostics', oldestRetained: false },
+])('bounds retained strings for large $payload', async ({ payload, oldestRetained }) => {
   const source = bundle('source');
   await mkdir(source.path);
-  const body = 'x'.repeat(bodyBytes); // Missing frontmatter: no need to build postings for this fixture.
-  const files = Array.from({ length: count }, (_, i) =>
-    join(source.path, `${String(i).padStart(3, '0')}.md`),
-  );
-  await Promise.all(files.map((file) => writeFile(file, body)));
-  await search.search('x', [source]);
-  expect(validateOkfDocument).toHaveBeenCalledTimes(count);
-  // The newest input fits and is retained; the oldest input has been evicted.
-  await Promise.all(files.slice(1, -1).map((file) => rm(file)));
+  const files = ['01.md', '02.md', '03.md'];
+  const body = 'x'.repeat(1_500_000);
   const validate = vi.mocked(validateOkfDocument);
-  validate.mockClear();
-  await search.search('x', [source]);
-  expect(validate.mock.calls.map(([input]) => input.path)).toEqual(['bundle-0/000.md']);
+  if (payload === 'diagnostics') {
+    validate.mockImplementation(({ path }) => ({
+      isValid: false,
+      isIndexable: false,
+      errors: [{ code: 'ERR_OKF_PARSE', path, message: body }],
+    }));
+  }
+  try {
+    await Promise.all(
+      files.map((file) =>
+        writeFile(
+          join(source.path, file),
+          payload === 'source markdown' ? body : 'missing frontmatter',
+        ),
+      ),
+    );
+    const cold = await search.search('x', [source]);
+    expect(cold.hits).toEqual([]);
+    expect(cold.warnings).toHaveLength(3);
+    expect(validate).toHaveBeenCalledTimes(3);
+    // Keep the newest entries in place: probing an eviction in traversal order can evict others.
+    await rm(join(source.path, '01.md'));
+    validate.mockClear();
+    expect((await search.search('x', [source])).warnings).toEqual(cold.warnings.slice(1));
+    expect(validate).not.toHaveBeenCalled();
+    await writeFile(
+      join(source.path, '01.md'),
+      payload === 'source markdown' ? body : 'missing frontmatter',
+    );
+    await rm(join(source.path, '02.md'));
+    await rm(join(source.path, '03.md'));
+    validate.mockClear();
+    expect((await search.search('x', [source])).warnings).toEqual(cold.warnings.slice(0, 1));
+    expect(validate.mock.calls.map(([input]) => input.path)).toEqual(
+      oldestRetained ? [] : ['bundle-0/01.md'],
+    );
+  } finally {
+    validate.mockReset();
+  }
 });

@@ -28,8 +28,10 @@ const MAX_WARNINGS = 20;
 const MAX_WARNING_LENGTH = 500;
 // At most eight open files, each with a read buffer capped at 2 MiB + 1.
 const READ_BATCH_SIZE = 8;
-const MAX_PREFLIGHT_ENTRIES = 128;
-const MAX_PREFLIGHT_BYTES = 4 * 1024 * 1024;
+const MAX_PREFLIGHT_ENTRIES = 24_000;
+const MAX_PREFLIGHT_BYTES = 8 * 1024 * 1024;
+const MAX_REJECTED_ENTRIES = 128;
+const MAX_REJECTED_BYTES = 4 * 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT = 10; // okf-search-native 0.9
 const MAX_STALE_BACKFILL_HITS = 20;
 
@@ -52,6 +54,11 @@ interface Source {
   bundle: string;
   file: string;
   path: string;
+}
+
+interface ScannedDocument {
+  input: OkfDocumentInput;
+  fingerprint: string;
 }
 
 interface LiveView {
@@ -114,7 +121,7 @@ export class MemorySearch {
   // Scan preflight only. Each reconciliation still discovers and reads the sources.
   private readonly preflights = new Map<
     string,
-    { markdown: string; validation: OkfValidationResult; bytes: number }
+    { fingerprint: string; validation: OkfValidationResult; bytes: number }
   >();
   private preflightBytes = 0;
   // Healthy scans must not evict the evidence for unchanged rejected inputs.
@@ -149,15 +156,15 @@ export class MemorySearch {
 
   private rememberRejected({ path, markdown }: OkfDocumentInput): void {
     const bytes = 2 * (path.length + markdown.length);
-    if (bytes > MAX_PREFLIGHT_BYTES) return;
+    if (bytes > MAX_REJECTED_BYTES) return;
     const previous = this.rejected.get(path);
     if (previous !== undefined) {
       this.rejected.delete(path);
       this.rejectedBytes -= 2 * (path.length + previous.length);
     }
     while (
-      this.rejected.size >= MAX_PREFLIGHT_ENTRIES ||
-      this.rejectedBytes + bytes > MAX_PREFLIGHT_BYTES
+      this.rejected.size >= MAX_REJECTED_ENTRIES ||
+      this.rejectedBytes + bytes > MAX_REJECTED_BYTES
     ) {
       const [oldPath, oldMarkdown] = this.rejected.entries().next().value!;
       this.rejected.delete(oldPath);
@@ -169,7 +176,7 @@ export class MemorySearch {
 
   private async persistentSearch(
     key: string,
-    documents: readonly OkfDocumentInput[],
+    documents: readonly ScannedDocument[],
     options: OkfSearchOptions | undefined,
     query: string,
     warn: (text: string) => void,
@@ -226,7 +233,7 @@ export class MemorySearch {
     }
     this.views.set(key, view);
     const reader = view.reader;
-    const desired = new Map(documents.map((doc) => [doc.path.slice(0, -3), doc]));
+    const desired = new Map(documents.map((doc) => [doc.input.path.slice(0, -3), doc]));
     const changes = () => {
       const old = new Map<string, string>();
       let cursor: string | undefined;
@@ -237,17 +244,16 @@ export class MemorySearch {
       } while (cursor);
       const ops: OkfPersistentBatchOperation[] = [];
       const replaced = new Set<string>();
-      for (const [id, doc] of desired) {
+      for (const [id, { input, fingerprint }] of desired) {
         const previous = old.get(id);
         old.delete(id);
-        if (this.rejected.get(doc.path) === doc.markdown) {
-          exclude(doc);
+        if (this.rejected.get(input.path) === input.markdown) {
+          exclude(input);
           if (previous !== undefined) ops.push({ type: 'remove', documentId: id });
           continue;
         }
-        const fingerprint = `sha256:${createHash('sha256').update(doc.markdown, 'utf8').digest('hex')}`;
         if (previous !== fingerprint) {
-          ops.push({ type: 'upsert', input: doc });
+          ops.push({ type: 'upsert', input });
           if (previous !== undefined) replaced.add(id);
         }
       }
@@ -356,11 +362,12 @@ export class MemorySearch {
 
   private validateForScan(
     document: OkfDocumentInput,
+    fingerprint: string,
     validate: (input: OkfDocumentInput) => OkfValidationResult,
   ): OkfValidationResult {
-    const { path, markdown } = document;
+    const { path } = document;
     const previous = this.preflights.get(path);
-    if (previous?.markdown === markdown) return previous.validation;
+    if (previous?.fingerprint === fingerprint) return previous.validation;
 
     const validation = validate(document);
     // Budget retained string payload at two bytes per UTF-16 code unit.
@@ -369,7 +376,7 @@ export class MemorySearch {
         sum + code.length + path.length + (field?.length ?? 0) + message.length,
       0,
     );
-    const bytes = 2 * (path.length + markdown.length + diagnosticLength);
+    const bytes = 2 * (path.length + fingerprint.length + diagnosticLength);
     if (previous) {
       this.preflights.delete(path);
       this.preflightBytes -= previous.bytes;
@@ -383,7 +390,7 @@ export class MemorySearch {
         this.preflights.delete(oldestPath);
         this.preflightBytes -= oldest.bytes;
       }
-      this.preflights.set(path, { markdown, validation, bytes });
+      this.preflights.set(path, { fingerprint, validation, bytes });
       this.preflightBytes += bytes;
     }
     return validation;
@@ -455,7 +462,7 @@ export class MemorySearch {
         ),
       )
       .digest('hex');
-    const documents: OkfDocumentInput[] = [];
+    const documents: ScannedDocument[] = [];
     const markdownByPath = new Map<string, string>();
     const sources = new Map<string, Source>();
     const seen = new Set<string>();
@@ -490,7 +497,9 @@ export class MemorySearch {
           const markdown = read.value;
           const identity = `bundle-${bundleIndex}/${path}`;
           const document = { path: identity, markdown: stripLeadingBom(markdown) };
-          const validation = this.validateForScan(document, validateOkfDocument);
+          // Use the same BOM-normalized input fingerprint for validation and reconciliation.
+          const fingerprint = `sha256:${createHash('sha256').update(document.markdown, 'utf8').digest('hex')}`;
+          const validation = this.validateForScan(document, fingerprint, validateOkfDocument);
           if (!validation.isValid) {
             if (validation.isIndexable) paging.degraded.add(identity);
             warn(
@@ -499,7 +508,7 @@ export class MemorySearch {
             );
             if (!validation.isIndexable) continue;
           }
-          documents.push(document);
+          documents.push({ input: document, fingerprint });
           markdownByPath.set(identity, markdown);
           sources.set(identity, { bundle: bundle.name, file: resolve(configuredRoot, path), path });
         }
