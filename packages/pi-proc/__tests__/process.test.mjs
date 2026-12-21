@@ -1292,6 +1292,7 @@ test('parent exit keeps ownership until a cooperatively terminating process grou
     assert.ok(alive());
     const state = row(first.runId);
     assert.equal(state.exitCode, undefined);
+    assert.equal(state.stoppedAt, undefined, 'parent-exit TERM is not an explicit stop');
     assert.ok(!existsSync(join(runs, first.runId, 'exit')));
     // Model an observer recording the failure before the original group has exited.
     withRunDb(ledgerDir, (db) =>
@@ -1324,6 +1325,7 @@ test('parent exit keeps ownership until a cooperatively terminating process grou
     const resumed = await run({ sessionId: first.sessionId });
     assert.equal(resumed.status, 'completed');
     assert.equal(ownsSession(first.runId), 0);
+    assert.equal(row(first.runId).stoppedAt, undefined);
   } finally {
     writeFileSync(release, 'release');
   }

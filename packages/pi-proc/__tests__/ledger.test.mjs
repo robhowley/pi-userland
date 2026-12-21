@@ -151,7 +151,7 @@ test('Pi session startup upgrades an existing ledger without launching a run or 
         .prepare('SELECT * FROM runs')
         .all()
         .map((row) => ({ ...row })),
-      [{ ...history, resume_requested: null }],
+      [{ ...history, resume_requested: null, stopped_at: null }],
     );
     assert.equal(db.prepare('PRAGMA user_version').get().user_version, 1);
   });
@@ -182,7 +182,7 @@ test('startup upgrade retries a busy writer, reports exhaustion, and needs no wr
     blocker.exec('BEGIN IMMEDIATE');
     await assert.rejects(ledger.upgradeExisting(), /pi-proc ledger is busy/);
     await Promise.all([ledger.upgradeExisting(), nextTurn().then(() => blocker.exec('ROLLBACK'))]);
-    assert.equal(blocker.prepare('SELECT resume_requested FROM runs').all().length, 0);
+    assert.equal(blocker.prepare('SELECT resume_requested, stopped_at FROM runs').all().length, 0);
     blocker.exec('BEGIN IMMEDIATE');
     await ledger.upgradeExisting();
   } finally {
@@ -190,38 +190,74 @@ test('startup upgrade retries a busy writer, reports exhaustion, and needs no wr
   }
 });
 
-test('pre-column reads do not write; old prepared reads and inserts survive the first new write', async () => {
-  createPreColumnLedger();
-  const old = new DatabaseSync(path);
-  const history = randomUUID();
-  const oldLaunch = randomUUID();
-  const reader = client();
-  try {
-    const insert = old.prepare(legacyInsert);
-    const read = old.prepare('SELECT session_id, status, revision FROM runs WHERE run_id = ?');
-    const schema = () => old.prepare("SELECT sql FROM sqlite_schema WHERE name = 'runs'").get().sql;
-    const before = schema();
-    insert.run(history, 'history');
-    old.exec('BEGIN IMMEDIATE');
-    const saved = reader.read(history);
-    assert.equal(saved.resumeRequested, null);
-    assert.deepEqual(await reader.discover('launcher'), { runs: [saved], partial: false });
-    assert.equal(schema(), before);
-    old.exec('ROLLBACK');
+test.each([false, true])(
+  'pre-column reads do not write and old prepared statements survive upgrade (has resume column: %s)',
+  async (hasResume) => {
+    createPreColumnLedger();
+    if (hasResume)
+      sql((db) =>
+        db.exec(
+          'ALTER TABLE runs ADD COLUMN resume_requested INTEGER CHECK (resume_requested IN (0, 1))',
+        ),
+      );
+    const old = new DatabaseSync(path);
+    const history = randomUUID();
+    const oldLaunch = randomUUID();
+    const reader = client();
+    try {
+      const insert = old.prepare(legacyInsert);
+      const read = old.prepare('SELECT session_id, status, revision FROM runs WHERE run_id = ?');
+      const finish =
+        old.prepare(`UPDATE runs SET status = 'failed', exit_code = 17, revision = revision + 1
+      WHERE run_id = ? AND revision = ?`);
+      const schema = () =>
+        old.prepare("SELECT sql FROM sqlite_schema WHERE name = 'runs'").get().sql;
+      const before = schema();
+      insert.run(history, 'history');
+      old.exec('BEGIN IMMEDIATE');
+      const saved = reader.read(history);
+      assert.equal(saved.resumeRequested, null);
+      assert.equal(saved.stoppedAt, undefined);
+      assert.deepEqual(await reader.discover('launcher'), { runs: [saved], partial: false });
+      assert.equal(schema(), before);
+      old.exec('ROLLBACK');
 
-    const resumed = await reserve(start({ resumeRequested: true }));
-    assert.equal(old.prepare('PRAGMA user_version').get().user_version, 1);
-    assert.equal(read.get(resumed.runId).session_id, resumed.sessionId);
-    insert.run(oldLaunch, 'old client');
-    assert.equal(ledger.read(oldLaunch).resumeRequested, null);
-    assert.deepEqual(reader.read(history), saved);
-    assert.deepEqual(reader.read(resumed.runId), resumed);
-    assert.equal(resumed.resumeRequested, true);
-    assert.throws(() => old.exec('UPDATE runs SET resume_requested = 2'), /CHECK constraint/);
-  } finally {
-    old.close();
-  }
-});
+      const resumed = await reserve(start({ resumeRequested: true }));
+      assert.equal(old.prepare('PRAGMA user_version').get().user_version, 1);
+      assert.equal(read.get(resumed.runId).session_id, resumed.sessionId);
+      insert.run(oldLaunch, 'old client');
+      assert.equal(ledger.read(oldLaunch).resumeRequested, null);
+      assert.equal(ledger.read(oldLaunch).stoppedAt, undefined);
+      assert.deepEqual(reader.read(history), saved);
+      assert.deepEqual(reader.read(resumed.runId), resumed);
+      assert.equal(resumed.resumeRequested, true);
+      assert.throws(() => old.exec('UPDATE runs SET resume_requested = 2'), /CHECK constraint/);
+
+      const spawned = await ledger.recordPid(resumed, 123);
+      const running = await ledger.markRunning(spawned, 'identity');
+      await ledger.noteStopped(running);
+      const stopped = reader.read(resumed.runId);
+      assert.ok(stopped.stoppedAt);
+      assert.equal(stopped.revision, running.revision);
+      assert.equal(finish.run(resumed.runId, running.revision).changes, 1);
+      const finished = reader.read(resumed.runId);
+      assert.deepEqual(finished, {
+        ...stopped,
+        status: 'failed',
+        exitCode: 17,
+        revision: stopped.revision + 1,
+      });
+      await ledger.noteStopped(running);
+      assert.deepEqual(
+        reader.read(resumed.runId),
+        finished,
+        'repeat evidence does not change the finish or revision',
+      );
+    } finally {
+      old.close();
+    }
+  },
+);
 
 test('reads do not initialize storage; bootstrap publishes a private versioned WAL database', async () => {
   assert.equal(ledger.read(randomUUID()), undefined);

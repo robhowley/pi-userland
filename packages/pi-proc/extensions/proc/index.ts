@@ -367,10 +367,16 @@ async function claimDeadline(initial: RunRecord, { reason, stillRunning }: RunEx
   throw new Error('Run changed before its deadline could be recorded');
 }
 
-async function terminateGroup(initial: RunRecord, expiry?: RunExpiry) {
+async function terminateGroup(
+  initial: RunRecord,
+  expiry?: RunExpiry,
+): Promise<{ outcome: StopOutcome; error?: string | undefined; stopRecordError?: string }> {
+  const dir = join(runsDir, initial.runId);
   let outcome: StopOutcome = 'already_exited';
   let error: string | undefined;
   let signaled = false;
+  let recordStop = false;
+  let stopRecordError: string | undefined;
   const verify = () => {
     if (!initial.processIdentity) throw new Error('No process identity recorded for this run');
     try {
@@ -400,6 +406,20 @@ async function terminateGroup(initial: RunRecord, expiry?: RunExpiry) {
     if (!initial.pid && !terminal.has(initial.status))
       throw new Error('Run has not recorded a process group leader yet');
     if (groupAlive(initial.pid)) {
+      if (!expiry) {
+        // Stop can still clean a verified group whose wrapper already reported an exit.
+        // Check eligibility before verifying identity so no new I/O delays TERM.
+        try {
+          const current = requireRun(initial.runId);
+          recordStop =
+            !terminal.has(current.status) &&
+            current.pid === initial.pid &&
+            current.processIdentity === initial.processIdentity &&
+            !lstatSync(join(dir, 'exit'), { throwIfNoEntry: false });
+        } catch (cause) {
+          stopRecordError = String(cause);
+        }
+      }
       if (!signalGroup('SIGTERM')) return { outcome };
       // Cancellation cannot abandon cleanup once signaling has begun.
       if (!(await waitForExit(1000))) {
@@ -434,7 +454,27 @@ async function terminateGroup(initial: RunRecord, expiry?: RunExpiry) {
       error = `Cannot verify process group: ${String(confirmation)}`;
     }
   }
-  return { outcome, error };
+  if (outcome !== 'stopped') return { outcome, error };
+  if (recordStop) {
+    try {
+      // The wrapper can publish a normal exit during verification. After group exit,
+      // a numeric marker is attributable to TERM only if the wrapper says it handled TERM.
+      if (
+        !lstatSync(join(dir, 'exit'), { throwIfNoEntry: false }) ||
+        lstatSync(join(dir, 'exit-term'), { throwIfNoEntry: false })?.isFile()
+      )
+        await ledger.noteStopped(initial);
+    } catch (cause) {
+      stopRecordError = String(cause);
+    }
+  }
+  return {
+    outcome,
+    error,
+    ...(stopRecordError && {
+      stopRecordError: `Process group stopped; could not record explicit stop: ${stopRecordError}`,
+    }),
+  };
 }
 
 const stoppingGroups = new Map<string, ReturnType<typeof terminateGroup>>();
@@ -483,12 +523,20 @@ async function stopRun(initial: RunRecord, runningOnly?: true) {
       };
   }
   // If a deadline could not even claim the row, this explicit stop can still try.
-  const { outcome, error } = await stopGroup(initial).catch(() => stopGroup(initial));
+  const { outcome, error, stopRecordError } = await stopGroup(initial).catch(() =>
+    stopGroup(initial),
+  );
   // inspect reads the latest state. Never write an awaited/stale launch snapshot.
   try {
-    return { ...result(await inspect(initial.runId)), outcome, ...(error ? { error } : {}) };
+    const snapshot = result(await inspect(initial.runId));
+    if (stopRecordError) return { ...snapshot, outcome: 'failed' as const, error: stopRecordError };
+    return { ...snapshot, outcome, ...(error ? { error } : {}) };
   } catch (cause) {
     // A broken snapshot must not discard the other runs' stop results.
+    const diagnostic =
+      outcome === 'stopped'
+        ? `Process group stopped; using pre-stop status because the updated run snapshot could not be read: ${String(cause)}`
+        : `Cannot read run snapshot after stop: ${String(cause)}`;
     return {
       runId: initial.runId,
       sessionId: initial.sessionId,
@@ -501,10 +549,7 @@ async function stopRun(initial: RunRecord, runningOnly?: true) {
           }
         : {}),
       outcome: 'failed' as const,
-      error:
-        outcome === 'stopped'
-          ? `Process group stopped; using pre-stop status because the updated run snapshot could not be read: ${String(cause)}`
-          : `Cannot read run snapshot after stop: ${String(cause)}`,
+      error: stopRecordError ? `${diagnostic}; ${stopRecordError}` : diagnostic,
     };
   }
 }

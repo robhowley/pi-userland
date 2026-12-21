@@ -24,6 +24,7 @@ export type RunRecord = State & {
   revision: number;
   ownsSession: boolean;
   resumeRequested: boolean | null;
+  stoppedAt?: string;
 };
 
 type Completion = {
@@ -36,12 +37,16 @@ type Completion = {
 };
 
 export const deadlineErrorPrefix = 'Pi run timed out after ';
+export const parentExitError = 'Parent Pi process exited';
 
 const capacity = 64;
 // A full wave of launches can each reserve, record a PID, and mark running.
 const reservationAttempts = capacity * 3 + 1;
 const batch = 128;
-const resumeColumn = 'resume_requested INTEGER CHECK (resume_requested IN (0, 1))';
+const optionalColumns = [
+  ['resume_requested', 'INTEGER CHECK (resume_requested IN (0, 1))', 'resumeRequested'],
+  ['stopped_at', 'TEXT', 'stoppedAt'],
+] as const;
 const schema = `
   CREATE TABLE runs (
     run_id TEXT PRIMARY KEY CHECK (length(run_id) = 36 AND run_id NOT GLOB '*[^0-9a-f-]*'),
@@ -60,7 +65,7 @@ const schema = `
     error TEXT,
     owns_session INTEGER NOT NULL CHECK (owns_session IN (0, 1)),
     revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    ${resumeColumn},
+    ${optionalColumns.map(([name, type]) => `${name} ${type}`).join(',\n    ')},
     CHECK (status <> 'running' OR pid IS NOT NULL)
   ) STRICT;
   CREATE INDEX runs_launcher ON runs(launcher_session_id, run_id);
@@ -72,20 +77,24 @@ const baseColumns = `run_id AS runId, parent_run_id AS parentRunId, launcher_ses
   session_id AS sessionId, cwd, mode, status, started_at AS startedAt, agent, pid,
   process_identity AS processIdentity, finished_at AS finishedAt, exit_code AS exitCode, error,
   owns_session AS ownsSession, revision`;
-const columns = `${baseColumns}, resume_requested AS resumeRequested`;
+const columns = `${baseColumns}, ${optionalColumns.map(([name, , key]) => `${name} AS ${key}`).join(', ')}`;
 
-function hasResumeColumn(db: DatabaseSync): boolean {
-  return !!db
-    .prepare("SELECT 1 FROM pragma_table_info('runs') WHERE name = 'resume_requested'")
-    .get();
+function runColumns(db: DatabaseSync) {
+  return new Set(
+    db
+      .prepare("SELECT name FROM pragma_table_info('runs')")
+      .all()
+      .map((row) => row['name']),
+  );
 }
 
 function readColumns(db: DatabaseSync): string {
-  return hasResumeColumn(db) ? columns : `${baseColumns}, NULL AS resumeRequested`;
+  const present = runColumns(db);
+  return `${baseColumns}, ${optionalColumns.map(([name, , key]) => `${present.has(name) ? name : 'NULL'} AS ${key}`).join(', ')}`;
 }
 
 function record(row: Record<string, SQLOutputValue>): RunRecord {
-  for (const key of ['agent', 'pid', 'processIdentity', 'finishedAt', 'error']) {
+  for (const key of ['agent', 'pid', 'processIdentity', 'finishedAt', 'error', 'stoppedAt']) {
     if (row[key] === null) delete row[key];
   }
   if (row['exitCode'] === null && (row['status'] === 'starting' || row['status'] === 'running')) {
@@ -253,11 +262,17 @@ export class RunLedger {
         throw new Error('Expected WAL for initialized pi-proc ledger');
       }
       db.prepare(`SELECT ${baseColumns} FROM runs LIMIT 0`).all();
-      if (!readOnly && !hasResumeColumn(db)) {
-        // Keep v1 so older binaries can still read and insert their explicit columns.
-        immediate(db, () => {
-          if (!hasResumeColumn(db)) db.exec(`ALTER TABLE runs ADD COLUMN ${resumeColumn}`);
-        });
+      if (!readOnly) {
+        const present = runColumns(db);
+        if (optionalColumns.some(([name]) => !present.has(name))) {
+          // Keep v1 so older binaries can still read and write their explicit columns.
+          immediate(db, () => {
+            const current = runColumns(db);
+            for (const [name, type] of optionalColumns) {
+              if (!current.has(name)) db.exec(`ALTER TABLE runs ADD COLUMN ${name} ${type}`);
+            }
+          });
+        }
       }
       privateEntry(`${this.path}-wal`);
       privateEntry(`${this.path}-shm`);
@@ -456,6 +471,25 @@ export class RunLedger {
     );
   }
 
+  noteStopped({ runId, pid, processIdentity }: RunRecord): Promise<void> {
+    const stoppedAt = new Date().toISOString();
+    // Attach evidence even if a finish won after TERM. Leave the lifecycle revision
+    // unchanged so pending finish and deadline writes can still use their snapshots.
+    return retryLedger(() => {
+      const { changes } = this.db()
+        .prepare(
+          `UPDATE runs SET stopped_at = ?
+          WHERE run_id = ? AND pid = ? AND process_identity = ? AND stopped_at IS NULL`,
+        )
+        .run(stoppedAt, runId, pid ?? null, processIdentity ?? null);
+      if (changes) return;
+      const current = this.read(runId);
+      if (current?.stoppedAt && current.pid === pid && current.processIdentity === processIdentity)
+        return;
+      throw new Error('Run changed before the explicit stop could be recorded');
+    });
+  }
+
   noteDeadline(expected: RunRecord, error: string, stillRunning?: () => boolean) {
     // Record the decision before TERM. A concurrent finish using the old revision
     // must re-read, and a failed write cannot send a signal or leave a false success.
@@ -465,11 +499,11 @@ export class RunLedger {
   noteParentExit(runId: string): void {
     this.db()
       .prepare(
-        `UPDATE runs SET error = 'Parent Pi process exited', revision = revision + 1
-      WHERE run_id = ? AND status IN ('starting', 'running') AND error IS NOT 'Parent Pi process exited'
+        `UPDATE runs SET error = ?, revision = revision + 1
+      WHERE run_id = ? AND status IN ('starting', 'running') AND error IS NOT ?
         AND coalesce(error, '') NOT LIKE ?`,
       )
-      .run(runId, `${deadlineErrorPrefix}%`);
+      .run(parentExitError, runId, parentExitError, `${deadlineErrorPrefix}%`);
   }
 
   async discover(launcherSessionId: string): Promise<{ runs: RunRecord[]; partial: boolean }> {
