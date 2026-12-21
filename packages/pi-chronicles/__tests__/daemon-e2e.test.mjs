@@ -637,6 +637,7 @@ test(
         join(knowledgeDir, 'lesson.md'),
         `---\ntype: lesson\nsources:\n  - resource: "${resource}"\n---\n# Velvetmango 🦀\nThe prior investigation found a velvetmango issue.\n`,
       );
+      await first.request('knowledge_refresh', { bundles: bundled, registeredBundles: bundled });
       const indexed = await first.request('knowledge_search', {
         query: 'velvetmango',
         bundles: bundled,
@@ -648,7 +649,7 @@ test(
       const key = createHash('sha256')
         .update(JSON.stringify(bundled.map((b) => [b.name, resolve(b.path)])))
         .digest('hex');
-      const path = join(indexDir, 'okf', 'okf-live', key);
+      const path = join(indexDir, 'okf', 'okf-single-v1', key);
       const addon = await import('okf-search-native');
       await assert.rejects(
         addon.openPersistentWriter(path),
