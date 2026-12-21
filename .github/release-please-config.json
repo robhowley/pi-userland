@@ -1,6 +1,20 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "packages": {
+    "packages/pi-chronicles": {
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "native/Cargo.toml",
+          "jsonpath": "$.package.version"
+        },
+        {
+          "type": "toml",
+          "path": "native/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value === 'pi-chronicles')].version"
+        }
+      ]
+    },
     "packages/pi-cmux-junction": {
       "extra-files": [
         {
