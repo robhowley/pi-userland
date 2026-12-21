@@ -26,7 +26,6 @@ import { DaemonClient } from '../extensions/chronicles/daemon-client.js';
 import chronicles from '../extensions/chronicles/index.js';
 import type { MemoryBundle } from '../extensions/chronicles/memory/config.js';
 import type { writeParameters } from '../extensions/chronicles/memory/parameters.js';
-import { MemorySearch } from '../extensions/chronicles/memory/search.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:fs/promises')>();
@@ -49,7 +48,6 @@ let personal: string;
 let archive: string;
 let nested: string;
 let file: string;
-let search: MemorySearch;
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'chronicles-knowledge-save-'));
@@ -77,31 +75,28 @@ beforeEach(async () => {
       },
     }),
   );
-  search = new MemorySearch(join(directory, 'index'));
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.clearAllMocks();
   vi.unstubAllEnvs();
-  await search.close();
   await rm(directory, { recursive: true, force: true });
 });
 
 function registerSaveTool() {
-  // Loop the outgoing refresh RPC into the real reconciler without starting a daemon.
   const request = vi
     .spyOn(DaemonClient.prototype, 'request')
-    .mockImplementation(async (op, args, signal) => {
-      expect(op).toBe('knowledge_refresh');
-      const bundles = args?.['bundles'] as MemoryBundle[];
-      expect(args?.['registeredBundles']).toEqual(bundles);
+    .mockImplementation(async (op, args) => {
+      expect(op).toBe('knowledge_changed');
+      const bundles = args?.['registeredBundles'] as MemoryBundle[];
       expect(bundles.map(({ name, path }) => [name, path])).toEqual([
         ['archive', archive],
         ['nested', nested],
         ['personal', personal],
       ]);
-      return search.search('', bundles, { limit: 0 }, signal, bundles);
+      expect(args).toEqual({ registeredBundles: bundles, bundle: bundles[2], path: save.path });
+      return { partial: false, warnings: [] };
     });
   const registerTool = vi.fn<ExtensionAPI['registerTool']>();
   chronicles({
@@ -121,7 +116,7 @@ function registerSaveTool() {
 
 const version = () => lstat(file, { bigint: true });
 
-it('rejects a strictly valid but unindexable replacement before publication or refresh', async () => {
+it('rejects a strictly valid but unindexable replacement before publication or notification', async () => {
   const { execute, request } = registerSaveTool();
   await execute(save);
   const before = await version();
@@ -144,8 +139,9 @@ it('surfaces filesystem errors while resolving the exact save identity', async (
   request.mockClear();
   const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   const failure = Object.assign(new Error('synthetic path resolution failure'), { code: 'EIO' });
+  const target = await fs.realpath(file);
   vi.mocked(realpath).mockImplementation(async (...args) => {
-    if (args[0] === file) throw failure;
+    if (args[0] === target) throw failure;
     return fs.realpath(...args);
   });
   try {
@@ -157,7 +153,7 @@ it('surfaces filesystem errors while resolving the exact save identity', async (
   }
 });
 
-it('skips publication and refresh on three strictly valid, byte-identical saves', async () => {
+it('skips publication and notification on three strictly valid, byte-identical saves', async () => {
   const { execute, request } = registerSaveTool();
   const details = {
     action: 'save',
@@ -187,10 +183,10 @@ it('skips publication and refresh on three strictly valid, byte-identical saves'
   const identical = {
     replacements,
     renames: vi.mocked(rename).mock.calls.length,
-    refreshes: request.mock.calls.length,
+    notifications: request.mock.calls.length,
   };
   console.info('Identical saves:', identical);
-  expect.soft(identical).toEqual({ replacements: 0, renames: 0, refreshes: 0 });
+  expect.soft(identical).toEqual({ replacements: 0, renames: 0, notifications: 0 });
   expect.soft(last.mtimeNs).toBe(initial.mtimeNs);
   expect.soft(last.ctimeNs).toBe(initial.ctimeNs);
   expect(await readFile(file, 'utf8')).toBe(previous);
@@ -209,6 +205,57 @@ it('skips publication and refresh on three strictly valid, byte-identical saves'
   expect(rename).toHaveBeenCalledTimes(1);
   expect(request).toHaveBeenCalledTimes(1);
 });
+
+it.each(['replacement root', 'new nested owner', 'retargeted alias'] as const)(
+  'keeps the save but skips notification if the registry changes to a %s',
+  async (change) => {
+    const { execute, request } = registerSaveTool();
+    const alias = join(directory, 'alias');
+    const replacement = join(directory, 'replacement');
+    const parent = join(personal, 'new');
+    const path = 'new/note.md';
+    const register = async (root: string, newOwner?: string) =>
+      writeFile(
+        join(agent, 'settings.json'),
+        JSON.stringify({
+          'pi-chronicles': {
+            history: { enabled: false },
+            memory: {
+              bundles: {
+                personal: { path: root, description: 'Personal' },
+                ...(newOwner && { nested: { path: newOwner, description: 'New owner' } }),
+              },
+            },
+          },
+        }),
+      );
+    await mkdir(replacement);
+    if (change === 'retargeted alias') {
+      await symlink(personal, alias, 'dir');
+      await register(alias);
+    } else {
+      await register(personal);
+    }
+    const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    vi.mocked(rename).mockImplementationOnce(async (...args) => {
+      await fs.rename(...args);
+      if (change === 'replacement root') await register(replacement);
+      else if (change === 'new nested owner') await register(personal, parent);
+      else {
+        await rm(alias);
+        await symlink(replacement, alias, 'dir');
+      }
+    });
+    expect((await execute({ ...save, path })).details).toMatchObject({
+      changed: true,
+      indexWarning: expect.stringMatching(
+        /OKF file saved; index reconciliation pending: .*registration changed/u,
+      ),
+    });
+    expect(await readFile(join(parent, 'note.md'), 'utf8')).toBe(previous);
+    expect(request).not.toHaveBeenCalled();
+  },
+);
 
 it('still rejects identical bytes that fail strict validation or target guards', async () => {
   const { execute, request } = registerSaveTool();

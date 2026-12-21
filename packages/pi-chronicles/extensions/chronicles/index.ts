@@ -6,6 +6,7 @@ import { HistoryFilters, historySearchArgs, statusText } from './history-tools.j
 import { historyPolicy, loadOptions } from './options.js';
 import { blockedMemoryWrite, blockedMemoryWriteWithInvalidConfig } from './memory/access.js';
 import {
+  canonicalBundlePath,
   loadMemoryConfig,
   memoryConfigFromOptions,
   resolveBundleSelection,
@@ -239,7 +240,7 @@ export async function unifiedSearch(
   const initialOffset = previous?.position ?? args.historyOffset ?? 0;
   const initialBatchSize = Math.min(50, Math.max(20, limit * 4));
   const firstNative = historyBatchArgs(initialBatchSize, initialOffset);
-  // Start the first history page while OKF reconciles its independent index.
+  // Start the first history page alongside the independent knowledge search.
   // Subsequent pages, if needed, can exclude sessions linked by memory.
   let initialHistoryError: unknown;
   const historyPage = doHistory
@@ -269,7 +270,6 @@ export async function unifiedSearch(
     config && !previous
       ? (async () => {
           try {
-            if (!continuation) await ensureMemorySetup(config);
             signal?.throwIfAborted();
             const selected = resolveBundleSelection(config, args.bundles);
             const options = knowledgeOptions(args, limit);
@@ -514,10 +514,13 @@ export default function chronicles(pi: ExtensionAPI): void {
   pi.on('session_start', async (_event, ctx) => {
     try {
       const optionsFor = actionOptions(ctx);
-      track(ctx, optionsFor);
+      const { memory } = track(ctx, optionsFor);
       const config = memoryConfigFromOptions(optionsFor());
       if (config.enabled) await ensureMemorySetup(config);
       lastNotice = '';
+      if (config.bundles.length) {
+        void memory.register(config.bundles).catch((error) => warn(error, ctx));
+      }
     } catch (error) {
       warn(error, ctx);
     }
@@ -675,7 +678,6 @@ export default function chronicles(pi: ExtensionAPI): void {
         if (config) {
           if (!config.enabled) throw new Error('Curated knowledge is disabled.');
           resolveBundleSelection(config, args.bundles);
-          if (!args.page.cursor) await ensureMemorySetup(config);
         }
         const flush = mode === 'knowledge' ? { issues: [] } : await runtime.flush(signal, 'search');
         const run = await openPage(args, ctx, optionsFor(), config, signal);
@@ -788,6 +790,25 @@ export default function chronicles(pi: ExtensionAPI): void {
       };
     },
   });
+  // Changing any owning root can give the saved path to another bundle, even
+  // when the selected bundle's name and configured path are unchanged.
+  function registrationIdentity(
+    { agentDir, cwd, projectTrusted }: ReturnType<typeof loadOptions>,
+    config: MemoryConfig,
+  ) {
+    return digest({
+      agentDir,
+      cwd,
+      projectTrusted,
+      bundles: config.bundles.map(({ name, path, readOnly }) => ({
+        name,
+        path,
+        root: canonicalBundlePath(path),
+        readOnly,
+      })),
+    });
+  }
+
   pi.registerTool({
     name: 'memory_write',
     label: 'Memory write',
@@ -799,14 +820,21 @@ export default function chronicles(pi: ExtensionAPI): void {
       if (!pi.getActiveTools().includes('memory_write')) throw new Error('memory_write disabled.');
       signal?.throwIfAborted();
       const { memory } = requireArchive();
-      const result = await writeMemory(configFor(ctx), args, signal);
-      // Publish through the single shared daemon, never open a writer in Pi. A durable file write has already
-      // succeeded, so report index failures separately without claiming rollback.
+      const settings = readOptions(ctx);
+      const config = memoryConfigFromOptions(settings);
+      const registration = registrationIdentity(settings, config);
+      const result = await writeMemory(config, args, signal);
+      // The file is already committed. Index failures cannot undo it.
       let indexWarning: string | undefined;
       if (result.changed) {
         const operation = result.action === 'delete' ? 'deleted' : 'saved';
         try {
-          const outcome = await memory.refresh(configFor(ctx).bundles, signal);
+          const liveSettings = readOptions(ctx);
+          const live = memoryConfigFromOptions(liveSettings);
+          const bundle = live.bundles.find(({ name }) => name === result.bundle);
+          if (!bundle || registration !== registrationIdentity(liveSettings, live))
+            throw new Error('Memory bundle registration changed during the write.');
+          const outcome = await memory.changed(live.bundles, bundle, result.path, signal);
           if (outcome.partial)
             indexWarning = `OKF file ${operation}; index reconciliation incomplete: ${outcome.warnings.join('; ') || 'no warning details'}`;
         } catch (error) {

@@ -5,9 +5,7 @@ import type { MemorySearchResult } from './search.js';
 
 export type MemoryRefreshResult = Pick<MemorySearchResult, 'partial' | 'warnings'>;
 
-/** Mmap search and all index mutations run in the shared daemon.
- * Pi only sends the selected bundle locations and the query over local IPC.
- */
+/** The daemon owns the index. Pi sends queries and source locators, never Markdown. */
 export class RemoteMemorySearch {
   constructor(private readonly runtime: ChroniclesRuntime) {}
 
@@ -28,6 +26,23 @@ export class RemoteMemorySearch {
       },
       signal,
     ) as Promise<MemorySearchResult>;
+  }
+
+  async register(registeredBundles: readonly MemoryBundle[]): Promise<void> {
+    await this.runtime.request('knowledge_register', { registeredBundles });
+  }
+
+  async changed(
+    registeredBundles: readonly MemoryBundle[],
+    bundle: MemoryBundle,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<MemoryRefreshResult> {
+    return this.runtime.request(
+      'knowledge_changed',
+      { registeredBundles, bundle, path },
+      signal,
+    ) as Promise<MemoryRefreshResult>;
   }
 
   async refresh(

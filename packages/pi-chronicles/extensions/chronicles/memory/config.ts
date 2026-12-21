@@ -96,7 +96,7 @@ export function memoryConfigFromOptions({
   const roots = new Map<string, string>();
   for (const [name, entry] of [...entries].sort(([a], [b]) => a.localeCompare(b))) {
     if ('path' in entry) {
-      const root = canonicalPath(entry.path);
+      const root = canonicalBundlePath(entry.path);
       const existing = roots.get(root);
       if (existing !== undefined) {
         throw new Error(
@@ -298,7 +298,7 @@ function allowedFields(value: Record<string, unknown>, names: string[], location
   }
 }
 
-function canonicalPath(path: string): string {
+export function canonicalBundlePath(path: string): string {
   try {
     for (let ancestor = path; ; ancestor = dirname(ancestor)) {
       try {
