@@ -7,6 +7,7 @@ import {
   type MergeReadyUrlStatusReaderFactory,
 } from './merge-ready.js';
 import { registerMergeReadyStatusBar, type MergeReadyStatusBarAPI } from './status-bar.js';
+import { registerMergeReadyTargets, type MergeReadyTargetsAPI } from './targets.js';
 import { registerMergeReadyStatusTool, type MergeReadyStatusToolAPI } from './tool.js';
 
 export * from './types.js';
@@ -38,11 +39,13 @@ export * from './commands.js';
 export * from './config.js';
 export * from './status-bar.js';
 export * from './tool.js';
+export type { MergeReadyTargetsParams } from './targets.js';
 export * from './auto-repair.js';
 
 export type MergeReadyExtensionAPI = MergeReadyCommandAPI &
   MergeReadyStatusBarAPI &
-  MergeReadyStatusToolAPI & {
+  MergeReadyStatusToolAPI &
+  MergeReadyTargetsAPI & {
     events?: { emit(channel: string, data: unknown): void };
   };
 
@@ -59,6 +62,7 @@ export default function (pi: MergeReadyExtensionAPI): void {
     sessionProviders = [...providers];
   });
 
+  registerMergeReadyTargets(pi, () => sessionProviders);
   registerMergeReadyStatusBar(pi, { getStatus });
   registerMergeReadyCommand(pi, { getStatus, createUrlStatusReader });
   registerMergeReadyStatusTool(pi, { getStatus });

@@ -192,6 +192,15 @@ Example response:
 
 The included `merge-ready-loop` skill handles requests such as "make this PR ready to merge." It works one returned blocker at a time, verifies local changes, and distinguishes local fixes from blockers source control has confirmed as cleared.
 
+### Watch PRs in other checkouts
+
+Ask Pi: “Watch the PR in `../other-worktree`.” Pi uses `merge_ready_targets` to follow the branch checked out in that directory.
+
+- **See updates:** Look for a labeled status in the Pi footer or the [cmux sidebar](#cmux).
+- **Manage watches:** Ask Pi to list watches, stop watching a directory, or clear all extra watches. You can watch up to eight extra directories. Watches reset when you switch sessions or reload Pi.
+
+Pi keeps watching its own checkout. Extra watches never trigger auto-repair.
+
 ## Configuration
 
 Configure the package in Pi's `settings.json`:

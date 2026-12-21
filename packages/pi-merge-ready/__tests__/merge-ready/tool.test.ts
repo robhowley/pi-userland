@@ -106,14 +106,11 @@ describe('merge_ready_status tool', () => {
 
     mergeReadyExtension(api as Parameters<typeof mergeReadyExtension>[0]);
 
-    expect(api.on.mock.calls.map(([event]) => event).sort()).toEqual([
+    expect([...new Set(api.on.mock.calls.map(([event]) => event))].sort()).toEqual([
       'agent_settled',
       'agent_start',
       'before_agent_start',
       'session_shutdown',
-      'session_shutdown',
-      'session_shutdown',
-      'session_start',
       'session_start',
       'turn_end',
     ]);
@@ -122,7 +119,9 @@ describe('merge_ready_status tool', () => {
       MERGE_READY_COMMAND_NAME,
       expect.objectContaining({ handler: expect.any(Function) }),
     );
-    expect(api.registerTool).toHaveBeenCalledTimes(1);
+    expect(api.registerTool).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'merge_ready_targets', execute: expect.any(Function) }),
+    );
 
     const tool = createRegisteredTool(getTool(MERGE_READY_STATUS_TOOL_NAME));
     const parameters = tool.parameters as {

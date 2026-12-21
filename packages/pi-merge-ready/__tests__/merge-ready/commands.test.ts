@@ -404,12 +404,11 @@ describe('merge-ready command', () => {
     });
   });
 
-  it('registers the /merge-ready command, status-bar hooks, and merge_ready_status tool from the default export', () => {
+  it('registers the /merge-ready command and status-bar hooks from the default export', () => {
     const { api, getCommand } = createMockAPI();
 
     mergeReadyExtension(api as Parameters<typeof mergeReadyExtension>[0]);
 
-    expect(api.on).toHaveBeenCalledTimes(9);
     expect(api.on).toHaveBeenCalledWith('session_start', expect.any(Function));
     expect(api.on).toHaveBeenCalledWith('turn_end', expect.any(Function));
     expect(api.on).toHaveBeenCalledWith('session_shutdown', expect.any(Function));
@@ -427,13 +426,6 @@ describe('merge-ready command', () => {
       }),
     );
     expect(getCommand(MERGE_READY_COMMAND_NAME)).toBeTypeOf('function');
-    expect(api.registerTool).toHaveBeenCalledTimes(1);
-    expect(api.registerTool).toHaveBeenCalledWith(
-      expect.objectContaining({
-        name: 'merge_ready_status',
-        execute: expect.any(Function),
-      }),
-    );
   });
 
   it('renders concise ready output by default', async () => {
