@@ -91,18 +91,20 @@ function summarize(
   view: View | undefined,
   bundles: readonly string[],
   issue: string | undefined,
+  writerWarning: string | undefined,
   hitWarnings: readonly Diagnostic[] = [],
 ): Summary {
   const freshness = !view ? 'unready' : issue ? 'lagging' : undefined;
   const warnings: string[] = [];
   if (!view) warnings.push(UNREADY);
   if (issue) warnings.push(compact(issue));
+  if (writerWarning) warnings.push(writerWarning);
   const diagnostics: Diagnostics = {
     texts: warnings,
     exclusions: [],
     count: warnings.length,
     excluded: false,
-    blocked: !!freshness,
+    blocked: !!freshness || !!writerWarning,
   };
   for (const name of bundles) {
     const recorded = view?.diagnostics.get(name);
@@ -164,6 +166,7 @@ async function loadNative(): Promise<Native> {
 class Corpus {
   private view: View | undefined;
   private writer: OkfPersistentWriter | undefined;
+  private writerProblem: { diagnostic: string; failure?: string } | undefined;
   private repair = false;
   private issue: string | undefined;
   private revision = 0;
@@ -304,6 +307,7 @@ class Corpus {
       this.writer = await (current
         ? api.openPersistentWriter(this.indexPath)
         : api.createPersistentIndex(this.indexPath));
+      this.writerProblem = undefined;
     }
     return this.writer;
   }
@@ -312,6 +316,24 @@ class Corpus {
     const writer = this.writer;
     this.writer = undefined;
     await writer?.close();
+  }
+
+  private async reopenWriter(api: Native): Promise<void> {
+    const problem = this.writerProblem;
+    if (!problem) return;
+    try {
+      await this.openWriter(api);
+    } catch (error) {
+      problem.failure = `writer reopen failed: ${message(error)}`;
+    }
+  }
+
+  private writerWarning(): string | undefined {
+    const problem = this.writerProblem;
+    return (
+      problem &&
+      compact(problem.failure ? `${problem.diagnostic}; ${problem.failure}` : problem.diagnostic)
+    );
   }
 
   private async inventory(api: Native): Promise<Map<string, string>> {
@@ -345,8 +367,8 @@ class Corpus {
     ops: OkfPersistentBatchOperation[],
   ): Promise<void> {
     if (!ops.length) return;
+    let refreshError: string | undefined;
     try {
-      let refreshError: string | undefined;
       try {
         ({ refreshError } = await writer.applyBatch(ops));
       } catch (error) {
@@ -385,11 +407,23 @@ class Corpus {
           };
         }
       }
-      if (refreshError) await this.closeWriter();
     } catch (error) {
       // A rejected commit can be uncertain. Never join its inventory to old source metadata.
       await this.closeWriter();
       throw error;
+    }
+    if (refreshError !== undefined) {
+      // The commit is durable. Writer recovery must not prevent publishing its reader.
+      const problem = {
+        diagnostic: `OKF committed, writer needs reopen: ${refreshError}`,
+        failure: '',
+      };
+      this.writerProblem = problem;
+      try {
+        await this.closeWriter();
+      } catch (error) {
+        problem.failure = `writer close failed: ${message(error)}`;
+      }
     }
   }
 
@@ -458,7 +492,8 @@ class Corpus {
     await this.enqueue(async () => {
       signal.throwIfAborted();
       if (revision !== this.revision) return;
-      const writer = await this.openWriter(api);
+      // A known committed generation can be checked without repairing its writer first.
+      let writer = this.writerProblem ? undefined : await this.openWriter(api);
       const old = await this.inventory(api);
       if (revision !== this.revision) return;
       const ops: OkfPersistentBatchOperation[] = [];
@@ -469,6 +504,10 @@ class Corpus {
       for (const id of old.keys()) {
         if (!found.get(`${id}.md`)?.input) ops.push({ type: 'remove', documentId: id });
       }
+      if (ops.length && !writer) {
+        writer = await this.openWriter(api);
+        if (revision !== this.revision) return;
+      }
       const openReader = !this.view || this.repair || !!ops.length;
       this.repair ||= !!ops.length;
       this.publishingScan =
@@ -476,7 +515,7 @@ class Corpus {
         (previous.size !== found.size ||
           [...found].some(([path, { entry }]) => previous.get(path) !== entry));
       try {
-        await this.commit(api, writer, old, found, ops);
+        if (writer) await this.commit(api, writer, old, found, ops);
         const entries = new Map([...found].map(([path, { entry }]) => [path, entry]));
         await this.publish(api, entries, scopes, openReader);
         if (revision === this.revision) {
@@ -487,6 +526,7 @@ class Corpus {
       } finally {
         this.publishingScan = false;
       }
+      await this.reopenWriter(api);
     });
   }
 
@@ -562,6 +602,9 @@ class Corpus {
         ? candidate.entry.diagnostics.map(({ text }) => compact(text))
         : [],
     );
+    await this.reopenWriter(api);
+    const writerWarning = this.writerWarning();
+    if (writerWarning) warnings.unshift(writerWarning);
     // Acknowledge these locators only, independent of other pending corpus work.
     return { partial: warnings.length > 0, warnings };
   }
@@ -601,6 +644,7 @@ class Corpus {
       this.view,
       this.bundles.map(({ name }) => name),
       this.problem(),
+      this.writerWarning(),
     );
   }
 
@@ -636,7 +680,7 @@ class Corpus {
     return {
       hits,
       bundles: names,
-      ...summarize(view, names, this.problem(), hitWarnings),
+      ...summarize(view, names, this.problem(), this.writerWarning(), hitWarnings),
     };
   }
 

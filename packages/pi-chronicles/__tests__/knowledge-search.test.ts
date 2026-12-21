@@ -451,6 +451,61 @@ it('retains a previous complete view when reconciliation is incomplete, then con
   expect((await search.search('retainedneedle', registered)).hits).toEqual([]);
 });
 
+it.each(['exact', 'full'] as const)(
+  'keeps the %s commit visible while its writer cannot reopen',
+  async (mode) => {
+    withoutWatch();
+    const source = bundle('source');
+    const { createPersistentIndex: create, openPersistentWriter: reopen } =
+      await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+    let inject = false;
+    vi.mocked(createPersistentIndex).mockImplementationOnce(async (path) => {
+      const writer = await create(path);
+      const apply = writer.applyBatch.bind(writer);
+      vi.spyOn(writer, 'applyBatch').mockImplementation(async (ops) => {
+        const committed = await apply(ops);
+        return inject ? { ...committed, refreshError: 'native writer refresh failed' } : committed;
+      });
+      return writer;
+    });
+    await seed(source, markdown('coherentneedle', 'old'));
+    expect(await search.refresh([source])).toEqual({ partial: false, warnings: [] });
+    await writeFile(file(source), markdown('coherentneedle', 'committed'));
+    inject = true;
+    const openWriter = vi.mocked(openPersistentWriter);
+    openWriter.mockRejectedValue(new Error('writer reopen blocked'));
+    const update = () =>
+      mode === 'exact' ? search.changed([source], source, 'note.md') : search.refresh([source]);
+    const query = () => search.search('coherentneedle', [source]);
+    const warning = expect.stringMatching(
+      /^OKF committed, writer needs reopen: .*writer reopen blocked/u,
+    );
+
+    expect(await update()).toEqual({ partial: true, warnings: [warning] });
+    expect(openWriter).toHaveBeenCalledWith(indexFor([source]));
+    expect(await query()).toMatchObject({
+      partial: true,
+      warnings: [warning],
+      hits: [{ historyCitations: [{ entryId: 'committed' }] }],
+    });
+    expect((await query()).freshness).toBeUndefined();
+    // An unchanged source is still committed, even when a second repair attempt fails.
+    expect(await update()).toEqual({ partial: true, warnings: [warning] });
+
+    openWriter.mockImplementation(reopen);
+    expect(await update()).toEqual({ partial: false, warnings: [] });
+    expect(await query()).toMatchObject({
+      partial: false,
+      warnings: [],
+      hits: [{ historyCitations: [{ entryId: 'committed' }] }],
+    });
+
+    await writeFile(file(source), markdown('coherentneedle', 'later'));
+    expect(await update()).toEqual({ partial: false, warnings: [] });
+    expect(await query()).toMatchObject({ hits: [{ historyCitations: [{ entryId: 'later' }] }] });
+  },
+);
+
 it('does not attach new provenance when a committed write cannot open its reader', async () => {
   withoutWatch();
   const source = bundle('source');
