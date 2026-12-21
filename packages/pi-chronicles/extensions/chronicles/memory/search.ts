@@ -1,7 +1,7 @@
 import { hash } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
-import { lstat, mkdir } from 'node:fs/promises';
-import { dirname, join, resolve, sep } from 'node:path';
+import { lstat, mkdir, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type {
   OkfPersistentBatchOperation,
   OkfPersistentReader,
@@ -10,7 +10,11 @@ import type {
   OkfSearchOptions,
 } from 'okf-search-native';
 import type { MemoryBundle } from './config.js';
-import { isReadableKnowledgePath, MAX_SELECTED_BUNDLES } from './limits.js';
+import {
+  isReadableKnowledgePath,
+  isSearchableMemoryDirectory,
+  MAX_SELECTED_BUNDLES,
+} from './limits.js';
 import { isSectionIdRejection, rejectedUpserts, SECTION_ID_LIMIT } from './persistence-check.js';
 import type { HistoryCitation } from './provenance.js';
 import {
@@ -29,6 +33,7 @@ const MAX_CORPORA = 8;
 const MAX_WARNINGS = 20;
 const MAX_WARNING_LENGTH = 500;
 const WATCH_DEBOUNCE_MS = 150;
+const MAX_WATCH_CHANGES = 128;
 const RECONCILE_INTERVAL_MS = 60_000;
 const PENDING = 'Memory index has pending source changes.';
 const UNREADY = 'Memory index is not ready; the first complete reconciliation is pending.';
@@ -58,6 +63,7 @@ type Summary = Pick<
 >;
 interface Diagnostics {
   texts: string[];
+  exclusions: string[];
   count: number;
   excluded: boolean;
   blocked: boolean;
@@ -74,7 +80,8 @@ function compact(text: string): string {
 }
 
 function addDiagnostic(summary: Diagnostics, { text, kind }: Diagnostic): void {
-  if (summary.texts.length < MAX_WARNINGS) summary.texts.push(compact(text));
+  const group = kind === 'exclusion' ? summary.exclusions : summary.texts;
+  if (group.length < MAX_WARNINGS) group.push(compact(text));
   summary.count++;
   summary.excluded ||= kind === 'exclusion';
   summary.blocked ||= kind === undefined || kind === 'degraded';
@@ -92,6 +99,7 @@ function summarize(
   if (issue) warnings.push(compact(issue));
   const diagnostics: Diagnostics = {
     texts: warnings,
+    exclusions: [],
     count: warnings.length,
     excluded: false,
     blocked: !!freshness,
@@ -104,6 +112,10 @@ function summarize(
     diagnostics.excluded ||= recorded.excluded;
     diagnostics.blocked ||= recorded.blocked;
   }
+  for (const name of bundles) {
+    const recorded = view?.diagnostics.get(name);
+    if (recorded) warnings.push(...recorded.exclusions.slice(0, MAX_WARNINGS - warnings.length));
+  }
   for (const warning of hitWarnings) addDiagnostic(diagnostics, warning);
   if (diagnostics.count > warnings.length)
     warnings.push(`${diagnostics.count - warnings.length} additional indexing warnings omitted.`);
@@ -115,11 +127,16 @@ function summarize(
   };
 }
 
-function searchableEvent(filename: string | null): boolean {
-  if (!filename) return true;
-  // Ignore the guarded save's hidden temporary file and other pruned folders.
-  const parts = filename.split(sep);
-  return !parts.some((part) => part.startsWith('.') || part === 'node_modules');
+interface Locator {
+  bundle: string;
+  path: string;
+}
+
+interface WatchedRoot {
+  scope: Scope;
+  watcher: FSWatcher;
+  dev: number;
+  ino: number;
 }
 
 // Require selector support before opening this versioned index. An older
@@ -154,7 +171,11 @@ class Corpus {
   private tail = Promise.resolve();
   private scan: Promise<Summary> | undefined;
   private wake: NodeJS.Timeout | undefined;
-  private readonly watchers = new Map<string, FSWatcher>();
+  private fullRefresh = true;
+  private publishingScan = false;
+  private watchingChanges = false;
+  private readonly pendingChanges = new Map<string, Locator>();
+  private readonly watchers = new Map<string, WatchedRoot>();
   private readonly periodic: NodeJS.Timeout;
   private readonly lifetime = new AbortController();
   private closing: Promise<void> | undefined;
@@ -173,38 +194,92 @@ class Corpus {
     if (this.lifetime.signal.aborted || this.wake) return;
     this.wake = setTimeout(() => {
       this.wake = undefined;
-      void this.refresh();
+      if (this.fullRefresh || this.repair || !this.view) void this.refresh();
+      else void this.ingestWatchChanges();
     }, delay).unref();
   }
 
-  private watch(scopes: readonly Scope[]): void {
-    const roots = new Set(scopes.map(({ root }) => root));
-    for (const [root, watcher] of this.watchers) {
-      if (roots.has(root)) continue;
-      watcher.close();
-      this.watchers.delete(root);
+  private invalidate(key?: string, locator?: Locator): void {
+    if (this.lifetime.signal.aborted) return;
+    this.revision++;
+    if (locator && key !== undefined && !this.fullRefresh) this.pendingChanges.set(key, locator);
+    if (!locator || this.pendingChanges.size > MAX_WATCH_CHANGES) {
+      this.pendingChanges.clear();
+      this.fullRefresh = true;
     }
-    const invalidate = () => {
-      if (this.lifetime.signal.aborted) return;
-      this.revision++;
-      this.issue = PENDING;
-      this.schedule();
-    };
-    for (const root of roots) {
-      if (this.watchers.has(root)) continue;
+    this.schedule();
+  }
+
+  private watchEvent(scope: Scope, filename: string | null): void {
+    if (!filename || isAbsolute(filename)) return this.invalidate();
+    const parts = filename.split(sep);
+    if (parts.some((part) => !part || part === '.' || part === '..')) return this.invalidate();
+    // The final rename emits the real locator independently of the hidden save temp file.
+    if (
+      !parts.slice(0, -1).every(isSearchableMemoryDirectory) ||
+      (!isSearchableMemoryDirectory(parts.at(-1)!) && !filename.endsWith('.md'))
+    )
+      return;
+    const file = join(scope.root, filename);
+    if (scope.excludedRoots.some((root) => file.startsWith(`${root}${sep}`))) return;
+    if (scope.excludedRoots.includes(file) || !isReadableKnowledgePath(parts.join('/')))
+      return this.invalidate();
+    const path = parts.join('/');
+    this.invalidate(`${scope.id}/${path}`, { bundle: scope.bundle.name, path });
+  }
+
+  private unwatch(root: string): void {
+    const previous = this.watchers.get(root);
+    this.watchers.delete(root);
+    previous?.watcher.close();
+  }
+
+  private async watch(scopes: readonly Scope[]): Promise<void> {
+    const roots = new Set(scopes.map(({ root }) => root));
+    for (const root of this.watchers.keys()) if (!roots.has(root)) this.unwatch(root);
+    for (const scope of scopes) {
+      const { root } = scope;
       try {
+        const { dev, ino } = await stat(root);
+        this.lifetime.signal.throwIfAborted();
+        const previous = this.watchers.get(root);
+        // A new directory at the same path does not inherit the old subscription.
+        if (previous?.dev === dev && previous.ino === ino) {
+          previous.scope = scope;
+          continue;
+        }
+        this.unwatch(root);
         const watcher = watch(root, { recursive: true, persistent: false }, (_event, filename) => {
-          if (searchableEvent(filename)) invalidate();
+          const current = this.watchers.get(root);
+          if (current?.watcher === watcher) this.watchEvent(current.scope, filename);
         });
-        watcher.on('error', () => {
-          watcher.close();
-          this.watchers.delete(root);
-          invalidate();
-        });
-        this.watchers.set(root, watcher);
+        const lost = () => {
+          if (this.watchers.get(root)?.watcher !== watcher) return;
+          this.unwatch(root);
+          this.invalidate();
+        };
+        this.watchers.set(root, { scope, watcher, dev, ino });
+        watcher.on('error', lost).on('close', lost);
       } catch {
-        // A missing/replaced root or an unavailable watcher is retried by reconciliation.
+        this.unwatch(root);
+        // Reconciliation still works; the view reports lag until a later scan re-arms the watch.
       }
+    }
+  }
+
+  private async ingestWatchChanges(): Promise<void> {
+    if (this.watchingChanges || !this.pendingChanges.size) return;
+    this.watchingChanges = true;
+    const locators = [...this.pendingChanges.values()];
+    this.pendingChanges.clear();
+    try {
+      await this.enqueue(() => this.ingest(locators));
+    } catch (error) {
+      this.issue = `Memory watcher reconciliation pending: ${message(error)}`;
+      this.invalidate();
+    } finally {
+      this.watchingChanges = false;
+      if (this.fullRefresh || this.pendingChanges.size) this.schedule();
     }
   }
 
@@ -266,7 +341,7 @@ class Corpus {
     api: Native,
     writer: OkfPersistentWriter,
     old: ReadonlyMap<string, string>,
-    changes: ReadonlyMap<string, Candidate>,
+    changes: ReadonlyMap<string, Candidate | undefined>,
     ops: OkfPersistentBatchOperation[],
   ): Promise<void> {
     if (!ops.length) return;
@@ -298,7 +373,10 @@ class Corpus {
             ...entry,
             admitted: false,
             diagnostics: [
-              ...entry.diagnostics.map(({ text }) => ({ text, kind: 'exclusion' as const })),
+              ...entry.diagnostics.map(({ text }) => ({
+                text,
+                kind: 'excluded-metadata' as const,
+              })),
               {
                 text: `${entry.bundle}/${entry.path}: skipped: ${SECTION_ID_LIMIT}.`,
                 kind: 'exclusion',
@@ -332,7 +410,7 @@ class Corpus {
     for (const entry of warned) {
       let summary = diagnostics.get(entry.bundle);
       if (!summary) {
-        summary = { texts: [], count: 0, excluded: false, blocked: false };
+        summary = { texts: [], exclusions: [], count: 0, excluded: false, blocked: false };
         diagnostics.set(entry.bundle, summary);
       }
       for (const diagnostic of entry.diagnostics) addDiagnostic(summary, diagnostic);
@@ -360,7 +438,11 @@ class Corpus {
       .then(() => this.summary())
       .finally(() => {
         this.scan = undefined;
-        if (revision !== this.revision) this.schedule();
+        if (revision !== this.revision) {
+          // A full walk fenced out after discovery must retry independently of any exact events.
+          this.fullRefresh = true;
+          this.schedule();
+        }
       });
     return this.scan;
   }
@@ -370,16 +452,9 @@ class Corpus {
     const api = await this.native();
     const scopes = await resolveScopes(this.bundles);
     signal.throwIfAborted();
-    this.watch(scopes);
+    await this.watch(scopes);
     const previous = this.view?.entries;
     const found = await scanSources(scopes, previous ?? new Map(), api.validateOkfDocument, signal);
-    if (
-      revision === this.revision &&
-      previous &&
-      (previous.size !== found.size ||
-        [...found].some(([path, { entry }]) => previous.get(path) !== entry))
-    )
-      this.issue ??= PENDING;
     await this.enqueue(async () => {
       signal.throwIfAborted();
       if (revision !== this.revision) return;
@@ -396,111 +471,136 @@ class Corpus {
       }
       const openReader = !this.view || this.repair || !!ops.length;
       this.repair ||= !!ops.length;
-      await this.commit(api, writer, old, found, ops);
-      const entries = new Map([...found].map(([path, { entry }]) => [path, entry]));
-      await this.publish(api, entries, scopes, openReader);
-      if (revision === this.revision) this.issue = undefined;
+      this.publishingScan =
+        !!previous &&
+        (previous.size !== found.size ||
+          [...found].some(([path, { entry }]) => previous.get(path) !== entry));
+      try {
+        await this.commit(api, writer, old, found, ops);
+        const entries = new Map([...found].map(([path, { entry }]) => [path, entry]));
+        await this.publish(api, entries, scopes, openReader);
+        if (revision === this.revision) {
+          this.issue = undefined;
+          this.fullRefresh = false;
+          this.pendingChanges.clear();
+        }
+      } finally {
+        this.publishingScan = false;
+      }
     });
   }
 
+  private async ingest(locators: readonly Locator[]): Promise<Summary> {
+    const signal = this.lifetime.signal;
+    signal.throwIfAborted();
+    const view = this.view;
+    if (!view || this.repair) throw new Error('A complete reconciliation is required.');
+    const api = await this.native();
+    const scopes = await resolveScopes(this.bundles);
+    if (
+      scopes.some(({ root, excludedRoots }, index) => {
+        const previous = view.scopes[index]!;
+        return (
+          root !== previous.root || excludedRoots.join('\0') !== previous.excludedRoots.join('\0')
+        );
+      })
+    )
+      throw new Error('Memory bundle ownership changed; a complete reconciliation is required.');
+
+    const records = new Map<string, Candidate | undefined>();
+    const read = (scope: Scope, path: string) =>
+      readExactSource(scope, path, view.entries, api.validateOkfDocument, signal);
+    for (const { bundle, path } of locators) {
+      const scope = scopes.find((scope) => scope.bundle.name === bundle)!;
+      let { identity, candidate } = await read(scope, path);
+      if (!candidate && !view.entries.has(identity)) {
+        // A vanished .md directory is indistinguishable from a file by name alone.
+        const equivalent = (value: string) => value.normalize('NFC').toLowerCase();
+        const key = equivalent(identity);
+        const aliases = [];
+        for (const existing of view.entries.keys()) {
+          const folded = equivalent(existing);
+          if (folded.startsWith(`${key}/`)) throw new Error('A memory directory disappeared.');
+          if (folded === key) aliases.push(existing);
+        }
+        if (aliases.length > 1) throw new Error('Memory change path spelling is ambiguous.');
+        // Confirm absence under an alternate spelling rather than assuming deletion.
+        if (aliases.length === 1)
+          ({ identity, candidate } = await read(scope, aliases[0]!.slice(scope.id.length + 1)));
+      }
+      records.set(identity, candidate);
+    }
+
+    const old = new Map<string, string>();
+    const ops: OkfPersistentBatchOperation[] = [];
+    let entries: Map<string, Entry> | undefined;
+    for (const [identity, candidate] of records) {
+      const existing = view.entries.get(identity);
+      if (existing === candidate?.entry) continue;
+      entries ??= new Map(view.entries);
+      const id = identity.slice(0, -3);
+      if (existing?.admitted) old.set(id, existing.fingerprint);
+      if (candidate?.input) ops.push({ type: 'upsert', input: candidate.input });
+      else if (existing?.admitted) ops.push({ type: 'remove', documentId: id });
+    }
+    if (entries) {
+      if (ops.length) {
+        const writer = await this.openWriter(api);
+        this.repair = true;
+        await this.commit(api, writer, old, records, ops);
+      }
+      for (const [identity, candidate] of records) {
+        if (candidate) entries.set(identity, candidate.entry);
+        else entries.delete(identity);
+      }
+      await this.publish(api, entries, scopes, !!ops.length);
+      // A scan that started during exact ingestion must not overwrite it either.
+      this.revision++;
+    }
+    const warnings = [...records.values()].flatMap((candidate) =>
+      candidate && !candidate.entry.admitted
+        ? candidate.entry.diagnostics.map(({ text }) => compact(text))
+        : [],
+    );
+    // Acknowledge these locators only, independent of other pending corpus work.
+    return { partial: warnings.length > 0, warnings };
+  }
+
   async changed(bundle: MemoryBundle, path: string): Promise<Summary> {
-    // Fence an in-progress scan before waiting for serialized index work.
     this.revision++;
     this.exactPending++;
     try {
-      return await this.enqueue(async () => {
-        const signal = this.lifetime.signal;
-        signal.throwIfAborted();
-        const view = this.view;
-        if (!view || this.repair) {
-          this.schedule();
-          return this.summary();
-        }
-        const api = await this.native();
-        const scopes = await resolveScopes(this.bundles);
-        if (
-          scopes.some(({ root, excludedRoots }, index) => {
-            const previous = view.scopes[index]!;
-            return (
-              root !== previous.root ||
-              excludedRoots.join('\0') !== previous.excludedRoots.join('\0')
-            );
-          })
-        )
-          throw new Error(
-            'Memory bundle ownership changed; a complete reconciliation is required.',
-          );
-        const scope = scopes.find(({ bundle: registered }) => registered.name === bundle.name)!;
-        let { identity, candidate } = await readExactSource(
-          scope,
-          path,
-          view.entries,
-          api.validateOkfDocument,
-          signal,
-        );
-        if (!candidate && !view.entries.has(identity)) {
-          // A delete can name a vanished file with different spelling. Remove a
-          // previous ID only after confirming absence at its original locator too.
-          const equivalent = (value: string) => value.normalize('NFC').toLowerCase();
-          const possible = [...view.entries.keys()].filter(
-            (key) => equivalent(key) === equivalent(identity),
-          );
-          if (possible.length > 1) throw new Error('Memory change path spelling is ambiguous.');
-          if (possible.length === 1) {
-            ({ identity, candidate } = await readExactSource(
-              scope,
-              possible[0]!.slice(scope.id.length + 1),
-              view.entries,
-              api.validateOkfDocument,
-              signal,
-            ));
-          }
-        }
-        const existing = view.entries.get(identity);
-        const id = identity.slice(0, -3);
-        if (existing !== candidate?.entry) {
-          const ops: OkfPersistentBatchOperation[] = candidate?.input
-            ? [{ type: 'upsert', input: candidate.input }]
-            : existing?.admitted
-              ? [{ type: 'remove', documentId: id }]
-              : [];
-          const records = new Map(candidate ? [[identity, candidate]] : []);
-          const writer = await this.openWriter(api);
-          this.repair = !!ops.length;
-          await this.commit(
-            api,
-            writer,
-            new Map(existing?.admitted ? [[id, existing.fingerprint]] : []),
-            records,
-            ops,
-          );
-          const entries = new Map(view.entries);
-          if (candidate) entries.set(identity, candidate.entry);
-          else entries.delete(identity);
-          await this.publish(api, entries, scopes, !!ops.length);
-        }
-        // This acknowledges the exact locator, not unrelated corpus warnings or
-        // watch events. Search still exposes corpus lag until reconciliation.
-        const warnings =
-          candidate && !candidate.entry.admitted
-            ? candidate.entry.diagnostics.map(({ text }) => compact(text))
-            : [];
-        return { partial: warnings.length > 0, warnings };
-      });
+      return await this.enqueue(() => this.ingest([{ bundle: bundle.name, path }]));
     } catch (error) {
       this.issue = `Memory change is pending: ${message(error)}`;
-      this.schedule();
+      this.invalidate();
       return this.summary();
     } finally {
       this.exactPending--;
     }
   }
 
+  private problem(): string | undefined {
+    if (this.issue) return this.issue;
+    if (this.view && this.watchers.size < this.bundles.length)
+      return 'Memory watcher unavailable; changes will be checked by background reconciliation.';
+    if (
+      this.view &&
+      (this.fullRefresh ||
+        this.publishingScan ||
+        this.pendingChanges.size ||
+        this.watchingChanges ||
+        this.exactPending)
+    )
+      return PENDING;
+    return undefined;
+  }
+
   private summary(): Summary {
     return summarize(
       this.view,
       this.bundles.map(({ name }) => name),
-      this.issue ?? (this.exactPending ? PENDING : undefined),
+      this.problem(),
     );
   }
 
@@ -536,12 +636,7 @@ class Corpus {
     return {
       hits,
       bundles: names,
-      ...summarize(
-        view,
-        names,
-        this.issue ?? (this.exactPending ? PENDING : undefined),
-        hitWarnings,
-      ),
+      ...summarize(view, names, this.problem(), hitWarnings),
     };
   }
 
@@ -550,8 +645,8 @@ class Corpus {
       this.lifetime.abort();
       clearInterval(this.periodic);
       clearTimeout(this.wake);
-      for (const watcher of this.watchers.values()) watcher.close();
-      this.watchers.clear();
+      for (const root of this.watchers.keys()) this.unwatch(root);
+      this.pendingChanges.clear();
       this.closing = (async () => {
         await this.scan;
         await this.tail;

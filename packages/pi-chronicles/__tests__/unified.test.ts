@@ -581,6 +581,17 @@ describe('explicit continuation', () => {
       return JSON.parse(response.content[0]!.text.split('\n')[1]!);
     };
     try {
+      expect(await page()).toMatchObject({
+        knowledge: { hits: [], warnings: [expect.stringContaining('not ready')] },
+        page: { status: 'retry' },
+      });
+      await vi.waitFor(
+        async () =>
+          expect(await memory.refresh(cfg.bundles)).toMatchObject({
+            completeWithExclusions: true,
+          }),
+        { timeout: 5000 },
+      );
       const first = await page();
       expect(first).toMatchObject({
         knowledge: { hits: [{ path: 'decisions/a.md' }], warnings: [exclusion, warning] },
@@ -592,15 +603,18 @@ describe('explicit continuation', () => {
         page: { status: 'done' },
       });
       await writeFile(join(folder, 'broken.md'), Buffer.from([0xff]));
-      const incomplete = await page();
-      expect(incomplete).toMatchObject({
-        knowledge: {
-          hits: [{ path: 'decisions/a.md' }],
-          warnings: [expect.stringContaining('broken.md'), exclusion, warning],
-        },
-        page: { status: 'retry' },
+      await memory.refresh(cfg.bundles);
+      await vi.waitFor(async () => {
+        const incomplete = await page();
+        expect(incomplete).toMatchObject({
+          knowledge: {
+            hits: [{ path: 'decisions/a.md' }],
+            warnings: [expect.stringContaining('broken.md'), exclusion, warning],
+          },
+          page: { status: 'retry' },
+        });
+        expect(incomplete.history).not.toHaveProperty('nextOffset');
       });
-      expect(incomplete.history).not.toHaveProperty('nextOffset');
     } finally {
       await memory.close();
     }

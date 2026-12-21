@@ -637,13 +637,19 @@ test(
         join(knowledgeDir, 'lesson.md'),
         `---\ntype: lesson\nsources:\n  - resource: "${resource}"\n---\n# Velvetmango 🦀\nThe prior investigation found a velvetmango issue.\n`,
       );
-      await first.request('knowledge_refresh', { bundles: bundled, registeredBundles: bundled });
-      const indexed = await first.request('knowledge_search', {
-        query: 'velvetmango',
-        bundles: bundled,
-        registeredBundles: bundled,
-        options: { limit: 5 },
-      });
+      const lookup = () =>
+        first.request('knowledge_search', {
+          query: 'velvetmango',
+          bundles: bundled,
+          registeredBundles: bundled,
+          options: { limit: 5 },
+        });
+      let indexed = await lookup();
+      // The initial watch may fence a scan that overlaps source notifications.
+      for (let i = 0; indexed.freshness === 'unready' && i < 100; i++) {
+        await delay(30);
+        indexed = await lookup();
+      }
       assert.equal(indexed.hits.length, 1, JSON.stringify(indexed.warnings));
       assert.equal(indexed.hits[0].historyCitations[0].sourceId, historical.sourceId);
       const key = createHash('sha256')
@@ -833,7 +839,12 @@ test(
         '---\ntype: lesson\n---\n# Quincetrail\nA synthetic knowledge note.\n',
       );
       await client.request('knowledge_refresh', { bundles });
-      assert.equal((await client.request('knowledge_search', query)).hits.length, 1);
+      let visible = await client.request('knowledge_search', query);
+      for (let i = 0; visible.freshness === 'unready' && i < 100; i++) {
+        await delay(30);
+        visible = await client.request('knowledge_search', query);
+      }
+      assert.equal(visible.hits.length, 1, JSON.stringify(visible.warnings));
       assert.equal(
         existsSync(join(indexDir, 'writer.lock')),
         false,

@@ -662,12 +662,19 @@ it.runIf(daemonBuilt)(
     };
     const execute = (args: typeof save) =>
       write.execute('fixture', args, undefined, undefined, ctx);
-    const query = async (args: Parameters<typeof search.execute>[1]) => {
+    const queryNow = async (args: Parameters<typeof search.execute>[1]) => {
       const result = await search.execute('fixture', args, undefined, undefined, ctx);
       const content = result.content[0];
       if (content?.type !== 'text') throw new Error('Expected a text result');
       return JSON.parse(content.text.split('\n')[1]!);
     };
+    const query = (args: Parameters<typeof search.execute>[1]) =>
+      vi.waitFor(async () => {
+        const result = await queryNow(args);
+        // The file system can deliver notifications after explicit refresh returns.
+        expect(result.knowledge.warnings).not.toContain('Memory index has pending source changes.');
+        return result;
+      });
     const client = new DaemonClient({ indexDir: join(temp, 'index'), autoStart: false });
     const note = join(personal, save.path);
     const broken = join(personal, 'broken.md');
@@ -686,7 +693,23 @@ it.runIf(daemonBuilt)(
       await refresh(); // Start with a fully published empty view.
       expect((await execute(save)).details).toMatchObject({ changed: true, conformance: 'strict' });
       expect(await client.request('ping')).toHaveProperty('pid');
-      expect((await query(args)).knowledge.hits).toMatchObject([{ path: 'note.md' }]);
+      const { hits } = (await queryNow(args)).knowledge;
+      expect(hits).toMatchObject([{ bundle: 'personal', path: 'note.md' }]);
+      const read = tool<typeof ReadParameters>('memory_read');
+      const page = await read.execute(
+        'fixture',
+        {
+          source: 'knowledge',
+          bundle: hits[0].bundle,
+          path: hits[0].path,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const original = page.content[0];
+      if (original?.type !== 'text') throw new Error('Expected a text result');
+      expect(JSON.parse(original.text.split('\n')[1]!).content).toBe(save.markdown);
       await expect(execute({ ...save, markdown: tooLong })).rejects.toThrow('No file was changed.');
       expect(await readFile(note, 'utf8')).toBe(save.markdown);
       await writeFile(note, tooLong);
@@ -837,20 +860,26 @@ it.runIf(daemonBuilt)(
       expect(admitted.details).toMatchObject({ path, changed: true });
       expect(admitted.details).not.toHaveProperty('indexWarning');
       const search = tool<typeof SearchParameters>('memory_search');
-      const result = await search.execute(
-        'fixture',
-        { source: 'knowledge', query: 'aliasneedle' },
-        undefined,
-        undefined,
-        ctx,
+      const lookup = async () => {
+        const result = await search.execute(
+          'fixture',
+          { source: 'knowledge', query: 'aliasneedle' },
+          undefined,
+          undefined,
+          ctx,
+        );
+        const text = result.content[0];
+        if (text?.type !== 'text') throw new Error('Expected a text result');
+        return JSON.parse(text.text.split('\n')[1]!).knowledge;
+      };
+      expect(await lookup()).toMatchObject({ hits: [{ path: `${discovery}/note.md` }] });
+      await vi.waitFor(async () =>
+        expect(await lookup()).toMatchObject({
+          hits: [{ path: `${discovery}/note.md` }],
+          warnings: [],
+          partial: false,
+        }),
       );
-      const text = result.content[0];
-      if (text?.type !== 'text') throw new Error('Expected a text result');
-      expect(JSON.parse(text.text.split('\n')[1]!).knowledge).toMatchObject({
-        hits: [{ path: `${discovery}/note.md` }],
-        warnings: [],
-        partial: false,
-      });
     } finally {
       await client.request('shutdown').catch(() => undefined);
       await client.close();

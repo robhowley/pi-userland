@@ -1,5 +1,6 @@
 import { hash } from 'node:crypto';
-import { watch } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { watch, type FSWatcher } from 'node:fs';
 import {
   mkdir,
   mkdtemp,
@@ -87,10 +88,26 @@ const indexFor = (bundles: MemoryBundle[]) =>
     'okf-single-v1',
     hash('sha256', JSON.stringify(bundles.map(({ name, path }) => [name, path]).sort()), 'hex'),
   );
-const withoutWatch = () =>
-  vi.mocked(watch).mockImplementation(() => {
-    throw new Error('watch unavailable');
-  });
+function watched() {
+  type Emit = (event: 'change' | 'rename', filename: string | null) => void;
+  const listeners = new Map<unknown, Emit>();
+  vi.mocked(watch).mockImplementation(((filename: unknown, _options: unknown, callback: Emit) => {
+    listeners.set(filename, callback);
+    const watcher = Object.assign(new EventEmitter(), {
+      close() {
+        watcher.emit('close');
+      },
+    });
+    return watcher as unknown as FSWatcher;
+  }) as typeof watch);
+  return (name: string | null, event: 'change' | 'rename' = 'rename', root?: string) => {
+    const emit = root === undefined ? listeners.values().next().value : listeners.get(root);
+    emit!(event, name);
+  };
+}
+
+// Healthy subscriptions with no spontaneous test events.
+const withoutWatch = watched;
 
 const degraded = markdown('degradedneedle').replace(
   'type: decision',
@@ -222,6 +239,7 @@ it('shares one selection-independent index, filters before top 1, and does no wa
 });
 
 it('isolates nested ownership, registration removals, and the same name at a different root', async () => {
+  withoutWatch();
   const parent = bundle('parent');
   const child = bundle('child', join(parent.path, 'nested'));
   const other = bundle('parent', join(directory, 'other-root'));
@@ -354,48 +372,58 @@ it('does not treat inaccessible or unauthorized change paths as deletion', async
   });
 });
 
-it('uses previous hits, citations, and diagnostics while an older scan is blocked; exact write fences it', async () => {
-  withoutWatch();
-  const a = bundle('a');
-  const b = bundle('b');
-  const registered = [a, b];
-  await seed(a, markdown('previousneedle', 'old'));
-  await seed(b, degraded);
-  const healthy = await search.refresh(registered);
-  expect(healthy.warnings).toEqual([expect.stringContaining('degraded metadata')]);
-  const entered = latch();
-  const gate = latch();
-  unblock = () => gate.resolve();
-  const { readdir: original } =
-    await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-  const blockedRoot = await realpath(b.path);
-  vi.mocked(readdir).mockImplementation((async (...args: Parameters<typeof readdir>) => {
-    if (args[0] === blockedRoot) {
-      entered.resolve();
-      await gate.promise;
+it.each(['RPC', 'watch'] as const)(
+  'keeps the previous view while an older scan is blocked; %s exact ingestion fences it',
+  async (notification) => {
+    const event = watched();
+    const a = bundle('a');
+    const b = bundle('b');
+    const registered = [a, b];
+    await seed(a, markdown('previousneedle', 'old'));
+    await seed(b, degraded);
+    const healthy = await search.refresh(registered);
+    expect(healthy.warnings).toEqual([expect.stringContaining('degraded metadata')]);
+    const entered = latch();
+    const gate = latch();
+    unblock = () => gate.resolve();
+    const { readdir: original } =
+      await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const blockedRoot = await realpath(b.path);
+    vi.mocked(readdir).mockImplementation((async (...args: Parameters<typeof readdir>) => {
+      if (args[0] === blockedRoot) {
+        entered.resolve();
+        await gate.promise;
+      }
+      return original(...args);
+    }) as typeof readdir);
+    const scan = search.refresh(registered);
+    await entered.promise;
+    await writeFile(file(a), markdown('exactneedle', 'new'));
+    await writeFile(file(b), markdown('newb'));
+    const read = (term: string) => search.search(term, registered);
+    expect(await read('previousneedle')).toMatchObject({
+      warnings: healthy.warnings,
+      hits: [{ historyCitations: [{ entryId: 'old' }] }],
+    });
+    if (notification === 'RPC') {
+      expect(await search.changed(registered, a, 'note.md')).toMatchObject({ partial: false });
+    } else {
+      event('note.md', 'rename', await realpath(a.path));
+      expect(await read('previousneedle')).toMatchObject({ freshness: 'lagging' });
     }
-    return original(...args);
-  }) as typeof readdir);
-  const scan = search.refresh(registered);
-  await entered.promise;
-  await writeFile(file(a), markdown('exactneedle', 'new'));
-  await writeFile(file(b), markdown('newb'));
-  const read = (term: string) => search.search(term, registered);
-  expect(await read('previousneedle')).toMatchObject({
-    warnings: healthy.warnings,
-    hits: [{ historyCitations: [{ entryId: 'old' }] }],
-  });
-  expect(await search.changed(registered, a, 'note.md')).toMatchObject({ partial: false });
-  expect(await read('exactneedle')).toMatchObject({
-    warnings: healthy.warnings,
-    hits: [{ historyCitations: [{ entryId: 'new' }] }],
-  });
-  unblock();
-  await scan;
-  expect((await read('previousneedle')).hits).toEqual([]);
-  expect((await read('exactneedle')).hits).toHaveLength(1);
-  expect((await search.refresh(registered)).warnings).toEqual([]);
-});
+    await vi.waitFor(async () =>
+      expect(await read('exactneedle')).toMatchObject({
+        warnings: healthy.warnings,
+        hits: [{ historyCitations: [{ entryId: 'new' }] }],
+      }),
+    );
+    unblock();
+    await scan;
+    expect((await read('previousneedle')).hits).toEqual([]);
+    expect((await read('exactneedle')).hits).toHaveLength(1);
+    expect((await search.refresh(registered)).warnings).toEqual([]);
+  },
+);
 
 it('retains a previous complete view when reconciliation is incomplete, then converges', async () => {
   withoutWatch();
@@ -442,6 +470,141 @@ it('does not attach new provenance when a committed write cannot open its reader
   expect(await search.search('coherentneedle', [source])).toMatchObject({
     hits: [{ historyCitations: [{ entryId: 'new' }] }],
   });
+});
+
+it('ingests a guarded atomic save, file rename, and deletion through the real watcher without a walk', async () => {
+  const source = bundle('source');
+  await seed(source, markdown('oldsibling'), 'sibling.md');
+  await search.refresh([source]);
+  await vi.waitFor(async () =>
+    expect((await search.search('oldsibling', [source])).partial).toBe(false),
+  );
+  const walked = vi.mocked(readdir).mock.calls.length;
+  const opened = vi.mocked(open).mock.calls.length;
+  const save = (term: string) =>
+    writeMemory(config([source]), {
+      bundle: source.name,
+      path: 'note.md',
+      markdown: markdown(term, 'new'),
+    });
+  expect(await save('watchold')).toMatchObject({ changed: true });
+  await vi.waitFor(async () =>
+    expect((await search.search('watchold', [source])).hits).toHaveLength(1),
+  );
+  expect(await save('watchnew')).toMatchObject({ changed: true });
+  // Deliberately omit knowledge_changed. Only the watcher can publish the tool's rename.
+  await vi.waitFor(
+    async () =>
+      expect(await search.search('watchnew', [source])).toMatchObject({
+        partial: false,
+        hits: [{ path: 'note.md', historyCitations: [{ entryId: 'new' }] }],
+      }),
+    { timeout: 5000 },
+  );
+  await rename(file(source), file(source, 'moved.md'));
+  await vi.waitFor(
+    async () =>
+      expect(await search.search('watchnew', [source])).toMatchObject({
+        partial: false,
+        hits: [{ path: 'moved.md' }],
+      }),
+    { timeout: 5000 },
+  );
+  await rm(file(source, 'moved.md'));
+  await vi.waitFor(
+    async () =>
+      expect(await search.search('watchnew', [source])).toMatchObject({ partial: false, hits: [] }),
+    { timeout: 5000 },
+  );
+  expect(vi.mocked(readdir).mock.calls.slice(walked)).toEqual([]);
+  const corpusReads = vi
+    .mocked(open)
+    .mock.calls.slice(opened)
+    .map(([path]) => String(path))
+    .filter((path) => path.startsWith(`${source.path}/`) && path.endsWith('.md'));
+  expect(corpusReads).toContain(file(source));
+  expect(corpusReads).not.toContain(file(source, 'sibling.md'));
+});
+
+it('reports pending named events, then publishes exact diagnostics in walk order', async () => {
+  const event = watched();
+  const source = bundle('source');
+  await seed(source, degraded, 'z.md');
+  await seed(source, degraded, 'a.md');
+  await seed(source, markdown('badpath'), 'invalid\\path.md');
+  await mkdir(file(source, 'a'));
+  await search.refresh([source]);
+  const term = 'degradedneedle';
+  const query = () => search.search(term, [source]);
+  expect((await query()).warnings).toEqual([
+    expect.stringContaining('/a.md: degraded metadata'),
+    expect.stringContaining('/invalid\\path.md: skipped: invalid knowledge path'),
+    expect.stringContaining('/z.md: degraded metadata'),
+  ]);
+  await seed(source, degraded, 'a/sub.md');
+  event('a/sub.md');
+  expect(await query()).toMatchObject({
+    freshness: 'lagging',
+    hits: [expect.anything(), expect.anything()],
+  });
+  await vi.waitFor(
+    async () =>
+      expect((await query()).warnings).toEqual([
+        expect.stringContaining('/a/sub.md: degraded metadata'),
+        expect.stringContaining('/a.md: degraded metadata'),
+        expect.stringContaining('/invalid\\path.md: skipped: invalid knowledge path'),
+        expect.stringContaining('/z.md: degraded metadata'),
+      ]),
+    { timeout: 5_000 },
+  );
+  expect((await query()).freshness).toBeUndefined();
+  await rm(file(source, 'a/sub.md'));
+  event('a/sub.md');
+  await vi.waitFor(async () => expect((await query()).warnings).toHaveLength(3), {
+    timeout: 5_000,
+  });
+}, 15_000);
+
+it('reconciles from source after a watch burst exceeds the exact-path buffer', async () => {
+  const event = watched();
+  const source = bundle('source');
+  await seed(source, markdown('overflowold'));
+  await search.refresh([source]);
+  const walked = vi.mocked(readdir).mock.calls.length;
+  // The changed file's own event is missing. A bounded overflow must recover anyway.
+  await writeFile(file(source), markdown('overflownew'));
+  for (let i = 0; i < 129; i++) event(`change-${i}.md`);
+  expect(await search.search('overflowold', [source])).toMatchObject({
+    freshness: 'lagging',
+    hits: [{ path: 'note.md' }],
+  });
+  await vi.waitFor(
+    async () =>
+      expect(await search.search('overflownew', [source])).toMatchObject({
+        partial: false,
+        hits: [{ path: 'note.md' }],
+      }),
+    { timeout: 5_000 },
+  );
+  expect(vi.mocked(readdir).mock.calls.length).toBeGreaterThan(walked);
+}, 10_000);
+
+it('reports lag when a root cannot be watched, and recovers when a later scan re-arms it', async () => {
+  vi.mocked(watch).mockImplementation(() => {
+    throw new Error('watch unavailable');
+  });
+  const source = bundle('source');
+  await seed(source, markdown('unwatchedneedle'));
+  expect(await search.refresh([source])).toMatchObject({
+    freshness: 'lagging',
+    warnings: [expect.stringContaining('watcher unavailable')],
+  });
+  expect(await search.search('unwatchedneedle', [source])).toMatchObject({
+    freshness: 'lagging',
+    hits: [{ path: 'note.md' }],
+  });
+  watched();
+  expect(await search.refresh([source])).toEqual({ partial: false, warnings: [] });
 });
 
 it('reconciles external edits, renames, deletes and new directories via filesystem events', async () => {

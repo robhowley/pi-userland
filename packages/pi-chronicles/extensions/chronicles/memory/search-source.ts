@@ -28,7 +28,7 @@ export interface Scope {
 
 export interface Diagnostic {
   text: string;
-  kind?: 'degraded' | 'exclusion' | 'citation-cap';
+  kind?: 'degraded' | 'excluded-metadata' | 'exclusion' | 'citation-cap';
 }
 
 export interface Entry {
