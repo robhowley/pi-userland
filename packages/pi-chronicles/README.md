@@ -116,4 +116,11 @@ pnpm --filter @robhowley/pi-chronicles test:native
 pnpm --filter @robhowley/pi-chronicles test:integration
 ```
 
+After the normal package build, run the synthetic backfill pilot from
+`packages/pi-chronicles` (Python 3.11+):
+
+```sh
+python3 scripts/benchmark-backfill.py --package . --binary "native/bin/$(node -p 'process.platform + "-" + process.arch')/pi-chronicles"
+```
+
 [MIT](LICENSE)

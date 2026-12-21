@@ -40,6 +40,8 @@ pub struct Chronicles {
     #[cfg(test)]
     before_scan_commit: Option<Box<BeforeScanCommit>>,
     #[cfg(test)]
+    after_guarded_prepare: Option<Box<dyn FnMut() -> Result<()>>>,
+    #[cfg(test)]
     scan_window_elapsed: Duration,
 }
 
@@ -115,6 +117,8 @@ impl Chronicles {
             fail_post_commit_reload: false,
             #[cfg(test)]
             before_scan_commit: None,
+            #[cfg(test)]
+            after_guarded_prepare: None,
             #[cfg(test)]
             scan_window_elapsed: ingest::SCAN_WINDOW_ELAPSED,
         })
