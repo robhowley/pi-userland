@@ -196,7 +196,7 @@ The included `merge-ready-loop` skill handles requests such as "make this PR rea
 
 Ask Pi: “Watch the PR in `../other-worktree`.” Pi uses `merge_ready_targets` to follow the branch checked out in that directory.
 
-- **See updates:** Look for a labeled status in the Pi footer or the [cmux sidebar](#cmux).
+- **See updates:** Look for the PR number and status in the Pi footer or the [cmux sidebar](#cmux). If PRs in different repos share a number, an extra watch shows its repo too.
 - **Manage watches:** Ask Pi to list watches, stop watching a directory, or clear all extra watches. You can watch up to eight extra directories. Watches reset when you switch sessions or reload Pi.
 
 Pi keeps watching its own checkout. Extra watches never trigger auto-repair.

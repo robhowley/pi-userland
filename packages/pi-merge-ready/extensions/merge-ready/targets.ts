@@ -12,6 +12,7 @@ import {
   type MergeReadyStatusBarAPI,
   type MergeReadyStatusBarContext,
 } from './status-bar.js';
+import { parseGitHubPullRequestUrl } from './target.js';
 import type { MergeReadyStatus } from './types.js';
 
 export type MergeReadyTargetsParams =
@@ -78,6 +79,7 @@ type Target = {
   reservation: symbol;
   timer?: ReturnType<typeof setTimeout>;
   controller?: AbortController;
+  status?: MergeReadyStatus | null;
   lastText?: string;
   cmux: ReturnType<typeof createMergeReadyCmuxPublisher>;
 };
@@ -85,6 +87,7 @@ type Target = {
 type Session = {
   ctx: MergeReadyStatusBarContext;
   targets: Map<string, Target>;
+  ambientStatus?: MergeReadyStatus | null;
   ttlMs?: number;
 };
 
@@ -108,10 +111,16 @@ function prepareTargetsArguments(raw: unknown): MergeReadyTargetsParams {
   throw new Error('Expected add or remove with a string cwd, or list or clear without cwd.');
 }
 
+function pullRequestRepo(status: MergeReadyStatus | null | undefined): string | undefined {
+  if (!status?.pr) return undefined;
+  const { owner, repo } = parseGitHubPullRequestUrl(status.pr.url) ?? status.target;
+  return owner && repo ? `${owner}/${repo}` : undefined;
+}
+
 export function registerMergeReadyTargets(
   pi: MergeReadyTargetsAPI & MergeReadyStatusBarAPI,
   providers: () => readonly MergeReadyProvider[],
-): void {
+): (status: MergeReadyStatus | null) => void {
   let session: Session | undefined;
   let nextId = 0;
   // Pi reloads the module on session replacement. Only capacity tokens survive, never the list.
@@ -182,7 +191,12 @@ export function registerMergeReadyTargets(
     const status = await Promise.race([read, stopped]);
     clearTimeout(deadline);
     try {
-      if (isCurrent(active, target)) publish(active.ctx, target, status);
+      if (isCurrent(active, target)) {
+        target.status = status;
+        repaint(active);
+        if (status) target.cmux?.observeAttention(status);
+        else target.cmux?.observeUnknown();
+      }
     } finally {
       // The display deadline doesn't stop a non-cooperative read or free its reservation.
       await read;
@@ -200,21 +214,32 @@ export function registerMergeReadyTargets(
     }
   }
 
-  function publish(
-    ctx: MergeReadyStatusBarContext,
-    target: Target,
-    status: MergeReadyStatus | null,
-  ) {
-    const text = `${renderMergeReadyBadge(status)} · ${target.label}`;
-    if (target.lastText !== text) {
-      target.lastText = text;
-      setFooter(ctx, target, text);
+  function repaint(active: Session): void {
+    const targets = [...active.targets.values()];
+    const statuses = [active.ambientStatus, ...targets.map(({ status }) => status)];
+    for (const target of targets) {
+      const { status } = target;
+      if (status === undefined) continue;
+      const repo = pullRequestRepo(status);
+      const number = status?.pr?.number;
+      const collision =
+        repo &&
+        statuses.some((other) => {
+          if (other?.pr?.number !== number) return false;
+          const otherRepo = pullRequestRepo(other);
+          return otherRepo && otherRepo.toLowerCase() !== repo.toLowerCase();
+        });
+      const label = number === undefined ? target.label : collision ? repo : undefined;
+      const badge = renderMergeReadyBadge(status);
+      const text = label ? `${badge} · ${label}` : badge;
+      if (target.lastText !== text) {
+        target.lastText = text;
+        setFooter(active.ctx, target, text);
+      }
+      target.cmux?.enqueue(
+        status ? createMergeReadyCmuxAction(status, text) : { kind: 'set', value: text },
+      );
     }
-    target.cmux?.enqueue(
-      status ? createMergeReadyCmuxAction(status, text) : { kind: 'set', value: text },
-    );
-    if (status) target.cmux?.observeAttention(status);
-    else target.cmux?.observeUnknown();
   }
 
   pi.on('session_start', (_event, ctx) => {
@@ -262,7 +287,10 @@ export function registerMergeReadyTargets(
         if (ambient) {
           message = `Pi cwd is always monitored implicitly: ${ambientCwd}`;
         } else if (params.action === 'remove') {
-          if (target) remove(active, target);
+          if (target) {
+            remove(active, target);
+            repaint(active);
+          }
           message = target ? `Removed ${cwd}` : `Not monitoring ${cwd}`;
         } else if (target) {
           message = `Already monitoring ${target.label}: ${cwd}`;
@@ -301,7 +329,7 @@ export function registerMergeReadyTargets(
               ...(active.ctx.mode === undefined ? {} : { mode: active.ctx.mode }),
               projectTrusted,
               // Each Junction snapshot replaces everything for its producer.
-              target: { producer: `pi-${key}`, label },
+              producer: `pi-${key}`,
               ...(events === undefined ? {} : { events }),
             }),
           };
@@ -328,4 +356,10 @@ export function registerMergeReadyTargets(
       };
     },
   });
+
+  return (status) => {
+    if (!session) return;
+    session.ambientStatus = status;
+    repaint(session);
+  };
 }

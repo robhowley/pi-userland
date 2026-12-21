@@ -62,8 +62,8 @@ export default function (pi: MergeReadyExtensionAPI): void {
     sessionProviders = [...providers];
   });
 
-  registerMergeReadyTargets(pi, () => sessionProviders);
-  registerMergeReadyStatusBar(pi, { getStatus });
+  const onAmbientStatus = registerMergeReadyTargets(pi, () => sessionProviders);
+  registerMergeReadyStatusBar(pi, { getStatus, onAmbientStatus });
   registerMergeReadyCommand(pi, { getStatus, createUrlStatusReader });
   registerMergeReadyStatusTool(pi, { getStatus });
 
