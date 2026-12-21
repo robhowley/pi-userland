@@ -31,6 +31,8 @@ Give Pi this prompt:
 
 Run `/proc ls` to see launches from this conversation and their tracked descendants, including finished runs and detached workers. Run `/proc ps` to see only verified running runs and their ancestors. To stop a running worker in either view, select it and press `k`.
 
+The ledger shows **Stopped** separately from **Failed** when `pi_process stop` or `k` sent a verified signal and confirmed the group exited, without an exit marker or final status already present before signaling. Deadline cleanup, parent exit, and an already-gone group do not by themselves count as an explicit stop. A recorded deadline takes precedence even if it was recorded after the explicit stop. Tool results and completion notifications keep their existing lifecycle statuses and exit codes; a stop still reports its outcome separately.
+
 <details>
 <summary>See the process ledger</summary>
 
@@ -136,7 +138,7 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 ## Under the hood
 
 - The SQLite store is `<agentDir>/pi-proc/ledger/` by default, or `$PI_PROC_HOME/ledger/` if set. `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile; `PI_PROC_HOME` does not affect agent lookup.
-- `ledger.sqlite` tracks run status, parent runs, and which sessions are in use. Pi upgrades an existing ledger at session startup and creates a missing store only on the first launch. Prompts and logs stay in `runs/<runId>/`. pi-proc doesn't delete old runs.
+- `ledger.sqlite` tracks run status, parent runs, and which sessions are in use. Pi upgrades an existing ledger at session startup and creates a missing store only on the first launch. Explicit stop evidence is a nullable addition to SQLite schema v1: older clients can still read and write their existing columns, and historical runs are not reclassified. Prompts and logs stay in `runs/<runId>/`. pi-proc doesn't delete old runs.
 - Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` marks that launch with `!`.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.

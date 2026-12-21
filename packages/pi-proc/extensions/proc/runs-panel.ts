@@ -17,6 +17,7 @@ const statuses = {
   running: { mark: '◷', color: 34 },
   failed: { mark: '✕', color: 'error' },
   finished: { mark: '✓', color: 'success' },
+  stopped: { mark: '■', color: 'muted' },
   unknown: { mark: '?', color: 'toolOutput' },
 } as const;
 
@@ -68,6 +69,7 @@ function formatDuration(ms: number): string {
 
 function runDetails(run: RunTree['rows'][number], showResumed: boolean): string[] {
   const details = [];
+  if (run.status === 'stopped') details.push('stopped');
   if (showResumed && run.resumeRequested) details.push('resumed');
   if (run.mode === 'detached') details.push('detached');
   return details;
@@ -312,7 +314,7 @@ export function registerRunsCommand(
                 }
               }
               const shownRows: RunTree['rows'] | undefined = liveOnly ? [] : undefined;
-              const counts = { running: 0, failed: 0, finished: 0, unknown: 0 };
+              const counts = { running: 0, failed: 0, finished: 0, stopped: 0, unknown: 0 };
               const nextWidths = { agent: 0, duration: 0, details: 0, trackingUnconfirmed: false };
               // Count and size all shown runs once, so scrolling cannot shift columns.
               for (const [i, row] of snapshot.rows.entries()) {

@@ -8,7 +8,7 @@ export type RunTreeRun = {
   runId: string;
   agent?: string;
   mode: 'sync' | 'async' | 'detached';
-  status: 'running' | 'failed' | 'finished' | 'unknown';
+  status: 'running' | 'failed' | 'finished' | 'stopped' | 'unknown';
   exitCode?: number | null;
   durationMs?: number;
   trackingUnconfirmed?: true;
@@ -163,16 +163,23 @@ export async function projectRunTree(
     // A missing or unreadable acknowledgement affects child tracking, not run status.
     const ready = await lstat(join(dir, trackingReadyFile)).catch(() => undefined);
     if (!ready?.isFile()) row.trackingUnconfirmed = true;
-    if (state.status === 'completed' || state.status === 'failed')
+    const timedOut = state.error?.startsWith(deadlineErrorPrefix);
+    if (state.stoppedAt || state.status === 'completed' || state.status === 'failed')
       return {
         ...row,
-        status: state.status === 'completed' ? 'finished' : 'failed',
+        status: timedOut
+          ? 'failed'
+          : state.stoppedAt
+            ? 'stopped'
+            : state.status === 'completed'
+              ? 'finished'
+              : 'failed',
         exitCode: Number.isSafeInteger(state.exitCode) ? state.exitCode! : null,
         // A recorded finish is when the exit was observed, not necessarily when it happened.
         ...(finishedAtMs === undefined ? {} : { durationMs: finishedAtMs - startedAtMs }),
       };
     // Deadline cleanup still needs group exit evidence even if the wrapper wrote an exit code.
-    if (!state.error?.startsWith(deadlineErrorPrefix)) {
+    if (!timedOut) {
       try {
         const exitCode = await readExit(dir);
         if (exitCode !== undefined)

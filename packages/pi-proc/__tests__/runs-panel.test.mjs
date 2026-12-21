@@ -450,14 +450,14 @@ const selectedRuns = (view) =>
 
 test('ps keeps running rows and their ancestors, refreshes them, and leaves history to ls', async () => {
   const branch = [
-    {},
+    { status: 'stopped' },
     { agent: 'Completed sibling', depth: 1, durationMs: 80_000 },
     { agent: 'Intermediate', status: 'unknown', depth: 1, resumeRequested: true },
     { agent: 'Worker', status: 'running', depth: 2, resumeRequested: true },
     { agent: 'Unknown sibling', status: 'unknown', depth: 2 },
     { agent: 'Live root', status: 'running' },
     { agent: 'Completed child', depth: 1 },
-    { agent: 'Archived root' },
+    { agent: 'Archived root', status: 'stopped' },
   ];
   const rows = finishedRows(37).map((row, i) => ({ ...row, ...branch[i] }));
   const after = rows.map((row) => (row.agent === 'Worker' ? { ...row, status: 'finished' } : row));
@@ -471,10 +471,10 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   await tick();
   const panel = h.host.panel;
   const first = h.view();
-  assert.match(first, /Current session +2 running · 1 finished · 1 unknown/);
+  assert.match(first, /Current session +2 running · 1 stopped · 1 unknown/);
   assert.match(
     first,
-    /✓ Director +00000000 prompt  stdout  stderr +│\n│ {6}↳ \? Intermediate +00000002 prompt  stdout  stderr +│\n│ {8}↳ ◷ Worker +00000003 prompt  stdout  stderr +│\n│ {4}◷ Live root +00000005 prompt  stdout  stderr +│/,
+    /■ Director +00000000 prompt  stdout  stderr stopped +│\n│ {6}↳ \? Intermediate +00000002 prompt  stdout  stderr +│\n│ {8}↳ ◷ Worker +00000003 prompt  stdout  stderr +│\n│ {4}◷ Live root +00000005 prompt  stdout  stderr +│/,
   );
   assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll|resumed/);
   assert.doesNotMatch(first, runRange);
@@ -502,12 +502,12 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   const history = h.open();
   await tick();
   const full = h.view(100);
-  assert.match(full, /Current session +1 running · 34 finished · 2 unknown/);
+  assert.match(full, /Current session +1 running · 32 finished · 2 stopped · 2 unknown/);
   assert.match(full, /Completed sibling +00000001 +01:20/);
   assert.match(full, /Unknown sibling +00000004/);
   assert.match(full, /Worker +00000003 .* resumed/);
   assert.match(full, /Completed child +00000006/);
-  assert.match(full, /Archived root +00000007/);
+  assert.match(full, /■ Archived root +00000007 .* stopped/);
   h.host.panel.handleInput('\x1b');
   await history;
   assert.deepEqual(readTree.mock.calls, [[conversation], [conversation], [conversation]]);

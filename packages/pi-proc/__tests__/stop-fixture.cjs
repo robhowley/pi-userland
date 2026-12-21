@@ -15,7 +15,13 @@ if (process.argv[2] === '--descendant') {
   }, 10);
   setTimeout(() => process.exit(0), 20000);
 } else {
-  const { path, behavior, descendant, detached = false } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const {
+    path,
+    behavior,
+    descendant,
+    detached = false,
+    exitCode = 0,
+  } = JSON.parse(fs.readFileSync(0, 'utf8'));
   process.on('SIGTERM', () => {
     fs.writeFileSync(path + '.term', 'TERM');
     if (behavior !== 'ignore') process.exit(0);
@@ -36,7 +42,7 @@ if (process.argv[2] === '--descendant') {
     fs.renameSync(path + '.ready.tmp', path + '.ready');
   }, 10);
   setInterval(() => {
-    if (fs.existsSync(path + '.release')) process.exit(0);
+    if (fs.existsSync(path + '.release')) process.exit(exitCode);
   }, 10);
   setTimeout(() => process.exit(0), 20000);
 }
