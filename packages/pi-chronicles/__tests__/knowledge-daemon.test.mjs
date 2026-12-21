@@ -5,7 +5,7 @@ import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -65,12 +65,31 @@ test(
       const note = join(source, 'note.md');
       const removed = join(source, 'removed.md');
       await writeFile(note, markdown('velvetmango'));
+      const time = 1_760_000_000;
+      await utimes(note, time, time);
       await writeFile(removed, markdown('coralpanda'));
       const firstPid = await launch();
       assert.equal((await search('velvetmango')).hits.length, 1);
-      await writeFile(note, markdown('cobaltquartz'));
-      assert.equal((await search('cobaltquartz')).hits.length, 1);
+      // This process changes the source, not the daemon. Same metadata is not a cache hit.
+      const before = await stat(note, { bigint: true });
+      await writeFile(note, markdown('cobaltquill'));
+      await utimes(note, time, time);
+      const after = await stat(note, { bigint: true });
+      assert.deepEqual(
+        [after.ino, after.size, after.mtimeNs],
+        [before.ino, before.size, before.mtimeNs],
+      );
+      assert.equal((await search('cobaltquill')).hits.length, 1);
       assert.equal((await search('velvetmango')).hits.length, 0);
+
+      const moved = join(source, 'moved.md');
+      await rename(note, moved);
+      await writeFile(join(source, 'added.md'), markdown('amberjay'));
+      assert.deepEqual(
+        (await search('cobaltquill')).hits.map((hit) => hit.file),
+        [moved],
+      );
+      assert.equal((await search('amberjay')).hits.length, 1);
 
       // A corrupt sibling gives a deterministic incomplete scan even with a privileged test user.
       const broken = join(source, 'broken.md');
@@ -94,20 +113,22 @@ test(
       const committed = await openPersistentReader(indexPath);
       try {
         assert.equal(committed.lookup('bundle-0/removed'), null);
+        assert.equal(committed.lookup('bundle-0/note'), null);
+        assert.ok(committed.lookup('bundle-0/moved'));
       } finally {
         await committed.close();
       }
 
       await stop('SIGKILL');
       assert.notEqual(await launch(), firstPid);
-      await rm(note);
+      await rm(moved);
       await writeFile(broken, Buffer.from([0xff]));
       const reopened = await refresh();
       assert.equal(reopened.partial, true);
       const persisted = await openPersistentReader(indexPath);
       try {
         assert.equal(
-          persisted.search('cobaltquartz').length,
+          persisted.search('cobaltquill').length,
           1,
           'recovered daemon retains already committed inventory',
         );
