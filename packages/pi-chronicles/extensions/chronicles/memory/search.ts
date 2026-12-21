@@ -26,6 +26,8 @@ import { inspectHistoryCitations, type HistoryCitation } from './provenance.js';
 const MAX_LIVE_VIEWS = 8;
 const MAX_WARNINGS = 20;
 const MAX_WARNING_LENGTH = 500;
+// At most eight open files, each with a read buffer capped at 2 MiB + 1.
+const READ_BATCH_SIZE = 8;
 const MAX_PREFLIGHT_ENTRIES = 128;
 const MAX_PREFLIGHT_BYTES = 4 * 1024 * 1024;
 const DEFAULT_SEARCH_LIMIT = 10; // okf-search-native 0.9
@@ -67,7 +69,11 @@ function message(error: unknown): string {
 }
 
 async function readMarkdown(file: string, signal?: AbortSignal): Promise<string> {
-  const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const handle = await open(
+    file,
+    // A file replaced by a FIFO before open must not block the read batch.
+    constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+  );
   try {
     signal?.throwIfAborted();
     const info = await handle.stat();
@@ -465,6 +471,40 @@ export class MemorySearch {
         continue;
       }
 
+      const pending: { file: string; path: string }[] = [];
+      const flush = async (): Promise<void> => {
+        if (!pending.length) return;
+        signal?.throwIfAborted();
+        // Wait for every handle to close, including on abort, before advancing the queue.
+        const reads = await Promise.allSettled(
+          pending.map(({ file }) => readMarkdown(file, signal)),
+        );
+        for (const [i, read] of reads.entries()) {
+          signal?.throwIfAborted();
+          const { path } = pending[i]!;
+          if (read.status === 'rejected') {
+            scanIncomplete = true;
+            warn(`${bundle.name}/${path}: skipped: ${message(read.reason)}`);
+            continue;
+          }
+          const markdown = read.value;
+          const identity = `bundle-${bundleIndex}/${path}`;
+          const document = { path: identity, markdown: stripLeadingBom(markdown) };
+          const validation = this.validateForScan(document, validateOkfDocument);
+          if (!validation.isValid) {
+            if (validation.isIndexable) paging.degraded.add(identity);
+            warn(
+              `${bundle.name}/${path}: ${validation.isIndexable ? 'degraded metadata' : 'skipped'}: ${validation.errors.map((error) => error.message).join('; ')}`,
+              validation.isIndexable ? 'degraded' : undefined,
+            );
+            if (!validation.isIndexable) continue;
+          }
+          documents.push(document);
+          markdownByPath.set(identity, markdown);
+          sources.set(identity, { bundle: bundle.name, file: resolve(configuredRoot, path), path });
+        }
+        pending.length = 0;
+      };
       const visit = async (directory: string): Promise<void> => {
         signal?.throwIfAborted();
         let entries;
@@ -484,6 +524,7 @@ export class MemorySearch {
           const file = join(directory, entry.name);
           if (entry.isDirectory()) {
             if (isSearchableMemoryDirectory(entry.name) && !excludedRoots.has(file)) {
+              if (pending.length) await flush();
               await visit(file);
             }
             continue;
@@ -500,36 +541,16 @@ export class MemorySearch {
           seen.add(file);
           const path = relative(root, file).split(sep).join('/');
           if (!isReadableKnowledgePath(path)) {
+            if (pending.length) await flush();
             warn(`${bundle.name}/${path}: skipped: invalid knowledge path.`);
             continue;
           }
-          const identity = `bundle-${bundleIndex}/${path}`;
-          let markdown: string;
-          try {
-            markdown = await readMarkdown(file, signal);
-          } catch (error) {
-            signal?.throwIfAborted();
-            scanIncomplete = true;
-            warn(`${bundle.name}/${path}: skipped: ${message(error)}`);
-            continue;
-          }
-          signal?.throwIfAborted();
-          const document = { path: identity, markdown: stripLeadingBom(markdown) };
-          const validation = this.validateForScan(document, validateOkfDocument);
-          if (!validation.isValid) {
-            if (validation.isIndexable) paging.degraded.add(identity);
-            warn(
-              `${bundle.name}/${path}: ${validation.isIndexable ? 'degraded metadata' : 'skipped'}: ${validation.errors.map((error) => error.message).join('; ')}`,
-              validation.isIndexable ? 'degraded' : undefined,
-            );
-            if (!validation.isIndexable) continue;
-          }
-          documents.push(document);
-          markdownByPath.set(identity, markdown);
-          sources.set(identity, { bundle: bundle.name, file: resolve(configuredRoot, path), path });
+          pending.push({ file, path });
+          if (pending.length === READ_BATCH_SIZE) await flush();
         }
       };
       await visit(root);
+      if (pending.length) await flush();
     }
 
     signal?.throwIfAborted();

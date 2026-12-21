@@ -594,6 +594,116 @@ it('queues the source scan and drains active operations before closing handles',
   await (await openPersistentWriter(indexFor(source))).close();
 });
 
+it('keeps depth-first warning order even when a later read fails before the first closes', async () => {
+  const source = bundle('source');
+  await mkdir(join(source.path, '03-child'), { recursive: true });
+  await Promise.all([
+    writeFile(join(source.path, '01.md'), 'missing frontmatter'),
+    writeFile(join(source.path, '02.md'), Buffer.from([0xff])),
+    writeFile(join(source.path, '03-child', 'note.md'), 'missing frontmatter'),
+    writeFile(join(source.path, '04.md'), Buffer.from([0xff])),
+  ]);
+  let finishFirst!: () => void;
+  const pause = new Promise<void>((resolve) => {
+    finishFirst = resolve;
+  });
+  let finishSecond!: () => void;
+  const secondClosed = new Promise<void>((resolve) => {
+    finishSecond = resolve;
+  });
+  const { open: realOpen } =
+    await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  vi.mocked(open).mockImplementation(async (...args) => {
+    const handle = await realOpen(...args);
+    const file = String(args[0]);
+    const close = handle.close.bind(handle);
+    if (file.endsWith('01.md') || file.endsWith('02.md')) {
+      vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+        if (file.endsWith('01.md')) await pause;
+        await close();
+        if (file.endsWith('02.md')) finishSecond();
+      });
+    }
+    return handle;
+  });
+  const result = search.search('needle', [source]);
+  try {
+    expect(await Promise.race([secondClosed.then(() => true), delay(500, false)])).toBe(true);
+    expect(vi.mocked(open).mock.calls.map(([file]) => file)).toEqual([
+      join(source.path, '01.md'),
+      join(source.path, '02.md'),
+    ]);
+    finishFirst();
+    expect((await result).warnings.map((warning) => warning.split(':')[0])).toEqual([
+      'source/01.md',
+      'source/02.md',
+      'source/03-child/note.md',
+      'source/04.md',
+    ]);
+  } finally {
+    finishFirst();
+    await Promise.allSettled([result]);
+    vi.mocked(open).mockReset();
+  }
+});
+
+it('bounds reads and drains an aborted batch before the next scan opens any files', async () => {
+  const source = bundle('source');
+  await mkdir(source.path);
+  await Promise.all(
+    Array.from({ length: 10 }, (_, i) =>
+      writeFile(join(source.path, `${i}.md`), markdown('needle')),
+    ),
+  );
+  let batchOpened!: () => void;
+  const opened = new Promise<void>((resolve) => {
+    batchOpened = resolve;
+  });
+  let resume!: () => void;
+  const pause = new Promise<void>((resolve) => {
+    resume = resolve;
+  });
+  const { open: realOpen } =
+    await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  let active = 0;
+  let count = 0;
+  vi.mocked(open).mockImplementation(async (...args) => {
+    count++;
+    const handle = await realOpen(...args);
+    if (++active === 8) batchOpened();
+    const close = handle.close.bind(handle);
+    vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+      await pause;
+      await close();
+      active--;
+    });
+    return handle;
+  });
+  const controller = new AbortController();
+  const first = search.search('needle', [source], undefined, controller.signal);
+  const settled = first.then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  let next: ReturnType<MemorySearch['search']> | undefined;
+  try {
+    expect(await Promise.race([opened.then(() => true), delay(500, false)])).toBe(true);
+    controller.abort();
+    next = search.search('needle', [source]);
+    expect(await Promise.race([settled, delay(30, 'draining')])).toBe('draining');
+    expect(count).toBe(8);
+    resume();
+    expect(await settled).toBe(controller.signal.reason);
+    expect((await next).hits).toHaveLength(10);
+    expect(count).toBe(18);
+    expect(active).toBe(0);
+  } finally {
+    resume();
+    await Promise.allSettled([first, next]);
+    vi.mocked(open).mockReset();
+  }
+});
+
 it('evicts only the least recently used selection and can reopen its persisted index', async () => {
   const sources = Array.from({ length: 9 }, (_, index) => bundle(`bundle-${index}`));
   for (const source of sources) {
