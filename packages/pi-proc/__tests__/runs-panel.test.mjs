@@ -453,7 +453,13 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
     { status: 'stopped' },
     { agent: 'Completed sibling', depth: 1, durationMs: 80_000 },
     { agent: 'Intermediate', status: 'unknown', depth: 1, resumeRequested: true },
-    { agent: 'Worker', status: 'running', depth: 2, resumeRequested: true },
+    {
+      agent: 'Worker',
+      status: 'running',
+      depth: 2,
+      resumeRequested: true,
+      trackingUnconfirmed: true,
+    },
     { agent: 'Unknown sibling', status: 'unknown', depth: 2 },
     { agent: 'Live root', status: 'running' },
     { agent: 'Completed child', depth: 1 },
@@ -474,8 +480,9 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.match(first, /Current session +2 running · 1 stopped · 1 unknown/);
   assert.match(
     first,
-    /■ Director +00000000 prompt  stdout  stderr stopped +│\n│ {6}↳ \? Intermediate +00000002 prompt  stdout  stderr +│\n│ {8}↳ ◷ Worker +00000003 prompt  stdout  stderr +│\n│ {4}◷ Live root +00000005 prompt  stdout  stderr +│/,
+    /■ Director +00000000 prompt  stdout  stderr stopped +│\n│ {6}↳ \? Intermediate +00000002 prompt  stdout  stderr +│\n│ {8}↳ ◷ Worker +00000003 prompt  stdout  stderr  ! +│\n│ {4}◷ Live root +00000005 prompt  stdout  stderr +│/,
   );
+  assert.match(first, /! Child tracking unconfirmed/);
   assert.doesNotMatch(first, /sibling|Completed child|Archived root|Duration|scroll|resumed/);
   assert.doesNotMatch(first, runRange);
 
@@ -505,7 +512,7 @@ test('ps keeps running rows and their ancestors, refreshes them, and leaves hist
   assert.match(full, /Current session +1 running · 32 finished · 2 stopped · 2 unknown/);
   assert.match(full, /Completed sibling +00000001 +01:20/);
   assert.match(full, /Unknown sibling +00000004/);
-  assert.match(full, /Worker +00000003 .* resumed/);
+  assert.match(full, /Worker +00000003 .* ! resumed/);
   assert.match(full, /Completed child +00000006/);
   assert.match(full, /■ Archived root +00000007 .* stopped/);
   h.host.panel.handleInput('\x1b');

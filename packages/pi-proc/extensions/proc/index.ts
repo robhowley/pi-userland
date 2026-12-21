@@ -42,7 +42,13 @@ import {
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
 import { deadlineErrorPrefix, RunLedger, type RunRecord, type State } from './ledger.ts';
-import { projectRunTree, readExit, trackingReadyFile, type RunTree } from './run-tree.ts';
+import {
+  projectRunTree,
+  readExit,
+  trackingDisabledFile,
+  trackingReadyFile,
+  type RunTree,
+} from './run-tree.ts';
 import { registerRunsCommand } from './runs-panel.ts';
 
 const managedRunEnv = 'PI_PROC_MANAGED_RUN';
@@ -2247,16 +2253,20 @@ export default function piProc(pi: ExtensionAPI) {
             sessionId,
             ...args,
           ];
+          const binary = process.env['PI_PROC_BIN'];
+          // Pi can strip --agent-dir and its value before native argument parsing.
+          if (binary === undefined && !cli.includes('--agent-dir')) {
+            try {
+              const { noExtensions, extensions, diagnostics, unknownFlags } = parseArgs(cli);
+              if (noExtensions && !extensions?.length && !diagnostics.length && !unknownFlags.size)
+                writeFileSync(join(dir, trackingDisabledFile), '', { mode: 0o600, flag: 'wx' });
+            } catch {
+              // This is display evidence only. Launch even if it cannot be recorded.
+            }
+          }
           const child = spawn(
             '/bin/sh',
-            [
-              '-c',
-              shellScript,
-              `pi-proc:${runId}`,
-              dir,
-              process.env['PI_PROC_BIN'] || 'pi',
-              ...cli,
-            ],
+            ['-c', shellScript, `pi-proc:${runId}`, dir, binary || 'pi', ...cli],
             {
               cwd,
               detached: true,

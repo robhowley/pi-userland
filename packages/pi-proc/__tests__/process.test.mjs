@@ -258,6 +258,52 @@ test('launch intent survives completion and failure without a predecessor run', 
   }
 });
 
+test('launch records expected missing tracking only for unambiguous default Pi argv', async () => {
+  const bin = join(root, 'tracking-bin');
+  mkdirSync(bin);
+  symlinkSync(binary, join(bin, 'pi'));
+  const cases = [
+    { args: ['--no-extensions'], disabled: true },
+    { args: ['-ne', '--', '-e', 'message'], disabled: true },
+    { args: ['--', '--no-extensions'] },
+    { args: ['--name', '--no-extensions'] },
+    { args: ['-ne', '-e', './unrelated.ts'] },
+    { args: ['-ne', '--extension', 'npm:unrelated'] },
+    { args: ['-ne', '--extension=builtin:example'] },
+    { args: ['-ne', '--unknown', 'value'] },
+    { args: ['-ne', '--thinking', 'invalid'] },
+    { args: ['-ne', '--agent-dir', 'profile'] },
+    { args: ['-ne', '--name', '--agent-dir', 'profile', '--api-key', '-e', './unrelated.ts'] },
+    { args: ['-ne'], override: binary },
+    { args: ['-ne'], override: 'pi' },
+  ];
+  vi.stubEnv('PATH', `${bin}:${process.env.PATH}`);
+  const expected = new Map();
+  try {
+    for (const { args, disabled = false, override } of cases) {
+      vi.stubEnv('PI_PROC_BIN', override);
+      const result = await run({ args });
+      const dir = join(runs, result.runId);
+      const message = JSON.stringify({ args, override });
+      assert.equal(result.status, 'completed', message);
+      assert.deepEqual(JSON.parse(result.result).argv.slice(3), args, message);
+      assert.equal(existsSync(join(dir, 'tracking-ready')), false, message);
+      const mark = join(dir, 'tracking-disabled');
+      assert.equal(existsSync(mark), disabled, message);
+      if (disabled) assert.equal(statSync(mark).mode & 0o777, 0o600);
+      expected.set(result.runId, { disabled, message });
+    }
+  } finally {
+    vi.unstubAllEnvs();
+  }
+  const { rows } = await readRunTree(ctx.sessionManager.getSessionId());
+  for (const [runId, { disabled, message }] of expected) {
+    const projected = rows.find((row) => row.runId === runId);
+    assert.equal(projected?.status, 'finished', message);
+    assert.equal(projected.trackingUnconfirmed, disabled ? undefined : true, message);
+  }
+});
+
 test('async fork owns a new destination even while its source is owned', async () => {
   const sourceRelease = gate();
   const forkRelease = gate();
