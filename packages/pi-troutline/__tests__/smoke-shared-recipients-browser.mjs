@@ -159,6 +159,7 @@ try {
     false,
   );
 
+  await a.edit(''); // Start a new draft, not a retarget of the restored one.
   await configure({
     perPid: {
       [pids[0]]: { rejectPrompt: 'mixed result' },
@@ -324,17 +325,83 @@ try {
     `currentChannel === 'work' && !loadingHistory && ${systemRows}.some(row => row.textContent.includes('review:') && row.textContent.includes('Nothing sent.'))`,
     'local rejection in the original room',
   );
-  await a.dom(`(() => {
-    const recovery = document.querySelector('#log .prompt-recovery');
-    recovery.open = true;
-    recovery.querySelector('button').click();
-  })()`);
-  assert.equal(await a.dom(input), late);
+  const local = `document.querySelector('#localPrompts')`;
+  await a.until(
+    `${local}.textContent.includes(${JSON.stringify(late)})`,
+    'full stale draft remains selectable in the log',
+  );
+  assert.equal(await a.dom(input), '');
+  const recoveryFurniture = `!!document.querySelector('#localPrompts :is(details, textarea, button), #detachedPrompts')`;
+  assert.equal(await a.dom(recoveryFurniture), false);
   assert.deepEqual(await humanRows('delayed admission rejection'), []);
   assert.equal(a.dialogs.length, 2, 'only moved-draft cancel and accept asked for confirmation');
   assert.equal((await prompts()).length, 11, 'no replay, fallthrough or other send');
+  await send('/open --nick review', 'review');
+  await ready(['work', 'review']);
+  await a.until(`currentRoom()?.members.find(m => m.nick === 'review')?.online`, 'review restored');
+  const beforeNotice = (await prompts()).length;
+  await configure({ perPid: { [pids[0]]: { holdPrompt: true } } });
+  await a.send('/notice smoke context');
+  await waitFor(async () => (await prompts()).length === beforeNotice + 2, 'notice on both wires');
+  await a.send('worked');
+  await a.send('work: next');
+  await visible('next [queued]');
+  assert.equal((await prompts()).length, beforeNotice + 2);
+  await fs.writeFile(gate + '.prompt', '');
+  await visible('fixture received: next');
+  assert.deepEqual(
+    (await prompts()).slice(beforeNotice).map((r) => [r.message, r.streamingBehavior]),
+    [
+      ['smoke context', 'steer'],
+      ['smoke context', 'steer'],
+      ['worked', 'steer'],
+      ['next', 'steer'],
+    ],
+  );
+  assert.equal((await humanRows('worked')).length, 1);
+  assert.equal((await humanRows('smoke context'))[0]?.presentation, 'channel-notice');
+  await visible('[notice(#work)]');
+
+  await configure({ rejectPrompt: 'definite reject' });
+  const rejected = '  work: definite reject  ';
+  await a.edit(rejected);
+  await a.key('Enter', 'Enter', 13);
+  await a.until(
+    `${input} === ${JSON.stringify(rejected)} && ${transcript}.includes('Pi rejected the prompt.')`,
+    'definite rejection restores the exact draft',
+  );
+  assert.equal(await a.dom(recoveryFurniture), false);
+  await a.send('/view plain');
+  await a.until(`localStorage.getItem('pi_troutline_view') === 'plain'`, 'plain view still works');
+
+  await fs.rm(gate + '.prompt');
+  await configure({ holdPrompt: true, breakAfterDispatch: 'uncertain send' });
+  const uncertain = '  work: uncertain send  ';
+  await a.send(uncertain);
+  await waitFor(
+    async () => (await prompts()).some((r) => r.message === 'uncertain send'),
+    'prompt reached Pi before loss',
+  );
+  await a.edit('newer typing');
+  await fs.writeFile(gate + '.prompt', '');
+  await a.until(
+    `${local}.textContent.includes(${JSON.stringify(uncertain)}) && ${local}.textContent.includes('Delivery unknown. Check this Pi session before resending.')`,
+    'honest inline unknown outcome',
+  );
+  assert.equal(await a.dom(input), 'newer typing');
+  assert.equal(await a.dom(recoveryFurniture), false);
+  await a.dom(`switchChannel('lobby');`);
+  await a.until(`currentChannel === 'lobby' && !loadingHistory`, 'leave room');
+  assert.equal(await a.dom(`${transcript}.includes('uncertain send')`), false);
+  await a.dom(`switchChannel('work');`);
+  await a.until(
+    `currentChannel === 'work' && !loadingHistory && ${local}.textContent.includes('uncertain send')`,
+    'unknown retained only at origin',
+  );
+  assert.equal(await a.dom(input), 'newer typing');
+  assert.equal((await prompts()).filter((r) => r.message === 'uncertain send').length, 1);
   console.log(
-    'PASS: Chrome recipient fences, draft recovery, private BitchX rejection, clean chat and named/color-coded shared send events after reload, single-image routing, default/single/escape, fresh and replaced sessions.',
+    'PASS: network-fenced Chrome, ordered Return overlap after /notice, exact wire writes, definite rejection restore, inline unknown outcome, newer typing, navigation, plain view, and shared recipient fences.',
   );
 } finally {
   try {

@@ -20,6 +20,7 @@ try {
     ...fixture.options,
     TEST_RPC_STARTS: startsFile,
     TEST_SESSION_TRACE: '2',
+    TEST_RPC_UI: '1',
   });
   await h.request('/api/send', { channel: 'lobby', text: '/open work' });
   const worker = () =>
@@ -777,7 +778,116 @@ try {
     delivered,
     'no separate prompt or fallback reached any worker',
   );
-  console.log('Offline Chromium screenshot smoke passed (solo and shared)');
+  await dom("document.getElementById('screenshotRemove').click()");
+  assert((await send('/open --nick _team', await teamFence('_team'))).ok);
+  await waitFor(async () => (await member('_team')).online, 'original primary reopened');
+  const livePrimary = (await starts()).at(-1).pid;
+  teamPids.add(livePrimary);
+  const settlePrimary = () =>
+    fs.writeFile(fixture.gate + '.ui-' + livePrimary, JSON.stringify([{ type: 'agent_settled' }]));
+  const queued = 'Screenshot queued at the board.';
+  await fixture.configure({});
+  assert((await send('hold run', await teamFence('_team'))).ok);
+  await until('primaryTarget().busy', 'shared default streaming');
+  const beforeQueue = (await teamPrompts()).length;
+  const beforeButtons = await dom(`${buttons}.length`);
+  await stage('paste');
+  await edit('  _team: queued in Chromium  ');
+  await dom(`(() => {
+    const original = window.fetch;
+    window.fetch = async (route, init) => {
+      if (route !== '/api/screenshot') return original(route, init);
+      window.fetch = original;
+      const response = await original(route, init);
+      window.imageQueueReceipt = await response.clone().json();
+      await new Promise(resolve => { window.releaseQueueReceipt = resolve; });
+      return response;
+    };
+  })()`);
+  await key();
+  await until('!!window.releaseQueueReceipt', 'queued board receipt without Pi stdin');
+  const firstId = await dom('window.imageQueueReceipt.messageId');
+  assert(firstId);
+  assert.equal(await dom('window.imageQueueReceipt.disposition'), 'queued');
+  await edit('newer Chromium typing');
+  await dom('window.releaseQueueReceipt()');
+  await until(shows(queued), 'queued receipt visible');
+  assert.equal(await dom(`${field}.value`), 'newer Chromium typing');
+  assert.equal((await teamPrompts()).length, beforeQueue);
+  assert.equal(
+    await dom(`${buttons}.length`),
+    beforeButtons,
+    'queued bytes do not produce a preview yet',
+  );
+  const localImage = (id) =>
+    `screenshotStorage('readonly', store => store.index('messageId').get(${JSON.stringify(id)})).then(row => row?.blob?.size ?? 0)`;
+  await until(
+    `(${localImage(firstId)}).then(size => size > 0)`,
+    'queue receipt safely stored the local original',
+  );
+  await edit('');
+  await stage('drop', undefined, jpeg);
+  await key();
+  await until(`${label} === '' && ${shows(queued)}`, 'image-only default queued');
+  assert.equal((await teamPrompts()).length, beforeQueue);
+  await settlePrimary();
+  await until(
+    `${buttons}.length === ${beforeButtons + 2}`,
+    'both queued previews appear only after verified marker',
+  );
+  assert.deepEqual(
+    (await teamPrompts())
+      .slice(beforeQueue)
+      .map(({ pid, record }) => [pid, record.message, record.images]),
+    [
+      [livePrimary, 'queued in Chromium', [{ type: 'image', ...png }]],
+      [livePrimary, '', [{ type: 'image', ...jpeg }]],
+    ],
+  );
+
+  await until('!primaryTarget().busy', 'queued images settled');
+  assert((await send('hold run', await teamFence('_team'))).ok);
+  await until('primaryTarget().busy', 'hold another browser queue');
+  const beforeLost = (await teamPrompts()).length;
+  await stage('paste');
+  await edit('_team: queued in Chromium'); // Same Pi caption as the first image, different attempt and receipt.
+  await dom(`(() => {
+    const original = window.fetch;
+    window.fetch = async (route, init) => {
+      if (route !== '/api/screenshot') return original(route, init);
+      window.fetch = original;
+      window.lostImageQueueReceipt = await (await original(route, init)).json();
+      throw new Error('fixture lost screenshot receipt');
+    };
+  })()`);
+  await key();
+  await until(shows(warning), 'lost shared receipt warning');
+  const lost = await dom('window.lostImageQueueReceipt.messageId');
+  assert(lost);
+  assert.equal(await dom(`${field}.value`), '', 'unknown caption never restored for replay');
+  assert.equal(await dom(localImage(lost)), 0, 'no acknowledged ID to store in this browser');
+  assert.equal((await teamPrompts()).length, beforeLost);
+  const local = `document.querySelector('#localPrompts')`;
+  assert(await dom(`${local}.textContent.includes('_team: queued in Chromium')`));
+  assert.equal(await dom(`!!${local}.querySelector('details, textarea, button')`), false);
+  await dom(`${tab('lobby')}.click()`);
+  await until(`currentChannel === 'lobby' && !loadingHistory`, 'leave shared screenshot draft');
+  assert.equal(await dom(`${log}.textContent.includes('queued in Chromium')`), false);
+  await settlePrimary();
+  await waitFor(
+    async () => (await teamPrompts()).length === beforeLost + 1,
+    'lost receipt never replayed',
+  );
+  await dom(`${tab('_team')}.click()`);
+  await until(
+    `currentChannel === '_team' && !loadingHistory && displayed.get(${JSON.stringify(lost)})?.node.textContent.includes('queued in Chromium\\n[image attached]') && ${buttons}.length === ${beforeButtons + 2}`,
+    'actual verified literal marker, without a local preview',
+  );
+  assert.equal(await dom(`${buttons}.length`), beforeButtons + 2);
+  assert.equal(await dom(`${field}.value`), '');
+  console.log(
+    'Offline Chromium screenshot smoke passed (solo, shared FIFO, verified previews, and lost receipt)',
+  );
 } finally {
   if (chrome?.pid && chrome.exitCode === null && chrome.signalCode === null) {
     process.kill(-chrome.pid, 'SIGKILL');

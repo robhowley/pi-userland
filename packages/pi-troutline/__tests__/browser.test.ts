@@ -1511,11 +1511,11 @@ test.each([
       loss.resolve();
       await sent;
       expect(node('localPrompts').textContent).toContain('[delivery unknown]');
-      const recovery = node('localPrompts').children[0]!.children.find(
-        (el) => el.tagName === 'details',
+      expect(node('localPrompts').textContent).toContain(text);
+      expect(node('localPrompts').textContent).toContain('Check this Pi session before resending.');
+      expect(node('localPrompts').children[0]!.children.map((el) => el.tagName)).not.toEqual(
+        expect.arrayContaining(['details']),
       );
-      expect(recovery?.children.find((el) => el.tagName === 'textarea')?.value).toBe(text);
-      expect(recovery?.textContent).not.toContain('Restore unsent draft');
       await submit(); // Blank Enter cannot retry the unknown attempt.
     }
     type('newer text');
@@ -1564,46 +1564,135 @@ test.each([
   }
 });
 
-test('an optimistic shared prompt rejected as pending keeps copyable text without an error notice', async () => {
+test.each([
+  ['rejected', 'untouched', 'restored'],
+  ['rejected', 'parked', 'restored'],
+  ['rejected', 'newer', 'kept'],
+  ['unknown', 'untouched', 'kept'],
+  ['unknown', 'parked', 'kept'],
+] as const)(
+  'shared %s submission with an %s composer leaves the draft %s',
+  async (outcome, change, expected) => {
+    await setupBoard();
+    const worker = await startControlWorker('1.9.0');
+    await enroll(worker, 'work');
+    const channels = (await harness.request('/api/channels')) as { name: string }[];
+    const receipt = submitGate();
+    const posts = vi.fn(async () => {
+      await receipt.promise;
+      if (outcome === 'unknown') throw new Error('lost HTTP reply');
+      return Response.json({ ok: false, error: 'busy' }, { status: 409 });
+    });
+    const { event, node, run } = await loadBrowser(
+      (route) => (route === '/api/send' ? posts() : harness.fetchBoard(harness.url + route)),
+      'work',
+    );
+    event('channels', channels);
+    await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
+    const text = '  review: my first draft\n';
+    const input = node('input');
+    const submit = () => run('composerKey(key)', { key: draftKey('Enter') });
+    input.value = text;
+    run('updateDraft()');
+    const sent = submit();
+    expect(input.value).toBe('');
+    expect(node('localPrompts').textContent).toContain('[sending]');
+    if (change === 'newer') {
+      input.value = 'my next draft';
+      run('updateDraft()');
+    } else if (change === 'parked') {
+      await run("switchChannel('lobby')");
+    }
+    receipt.resolve();
+    await sent;
+    if (change === 'parked') {
+      expect(input.value).toBe('');
+      expect(node('log').textContent).not.toContain(text);
+      await run("switchChannel('work')");
+    }
+    const reason =
+      outcome === 'unknown'
+        ? 'Delivery unknown. Check this Pi session before resending.'
+        : 'Wait for the session and any queued work to finish.';
+    const { children } = node(expected === 'restored' ? 'log' : 'localPrompts');
+    const row = children.find((el) => (el.textContent || el.innerHTML)?.includes(reason));
+    expect(row).toBeDefined();
+    expect(
+      row!.children.filter((el) => ['details', 'textarea', 'button'].includes(el.tagName)),
+    ).toEqual([]);
+    expect(row!.textContent).not.toContain('Copy draft');
+    if (expected === 'restored') {
+      expect(input.value).toBe(text);
+      expect(run('draftFor.chatRecipient.members[0].nick')).toBe('review');
+      if (change === 'untouched') {
+        const room = await sharedRoom('work');
+        expect(await roomSend(room, '/new review', 'review')).toMatchObject({ ok: true });
+        event('channels', await harness.request('/api/channels'));
+        await submit();
+        expect(node('controlResult').textContent).toContain('The original destination changed.');
+        expect(input.value).toBe(text);
+      }
+    } else {
+      expect(row!.textContent).toContain(text);
+      expect(row!.textContent).toContain(
+        outcome === 'unknown' ? '[delivery unknown]' : '[not sent]',
+      );
+      expect(input.value).toBe(change === 'newer' ? 'my next draft' : '');
+      if (!input.value) await submit(); // Nothing to auto-replay.
+    }
+    event(
+      'channels',
+      channels.filter((ch) => ch.name !== 'work'),
+    );
+    await waitFor(
+      () => run("currentChannel === 'lobby' && !loadingHistory"),
+      'origin no longer available',
+    );
+    expect(input.value).toBe('');
+    const fallback = node('localPrompts').children[0];
+    if (expected === 'kept') {
+      expect(fallback?.innerHTML).toContain('Original destination #work → review');
+      expect(fallback?.innerHTML).toContain(text);
+      expect(fallback?.innerHTML).toContain(reason);
+      expect(fallback?.children).toEqual([]);
+    } else {
+      expect(fallback).toBeUndefined();
+    }
+    expect(posts).toHaveBeenCalledOnce();
+  },
+);
+
+test('a rejected draft confirmed from solo does not move to the lobby if its shared room disappears', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
-  await enroll(worker, 'work');
-  const channels = (await harness.request('/api/channels')) as { name: string }[];
-  const receipt = submitGate();
-  const posts = vi.fn(async () => {
-    await receipt.promise;
-    return Response.json({ ok: false, error: 'pending' }, { status: 409 });
-  });
+  await worker.start('work');
+  const posts = vi.fn(() => Response.json({ ok: false, error: 'busy' }));
   const { event, node, run } = await loadBrowser(
-    (route) => (route === '/api/send' ? posts() : harness.fetchBoard(harness.url + route)),
+    async (route) => (route === '/api/send' ? posts() : harness.fetchBoard(harness.url + route)),
     'work',
   );
-  event('channels', channels);
-  await waitFor(() => run('controlsConnected && !loadingHistory'), 'room loaded');
-  const text = '  review: my first draft\n';
   const input = node('input');
+  const text = 'review: written before enrolment';
   input.value = text;
   run('updateDraft()');
-  const sent = run('composerKey(key)', { key: draftKey('Enter') });
-  expect(input.value).toBe('');
-  expect(node('localPrompts').textContent).toContain('[sending]');
-  input.value = 'my next draft';
-  run('updateDraft()');
-  receipt.resolve();
-  await sent;
-  const row = node('localPrompts').children[0]!;
-  expect(row.textContent).toContain('[not sent]');
-  const recovery = row.children.find((el) => el.tagName === 'details');
-  expect(recovery?.children.map((el) => el.tagName)).toEqual(['summary', 'textarea']);
-  expect(recovery?.children[1]?.value).toBe(text);
-  expect(node('controlNotice').hidden).toBe(true);
-  expect(input.value).toBe('my next draft');
+  expect(run('draftFor.chatRecipient')).toBeNull();
+  await enroll(worker, 'work');
+  const channels = (await harness.request('/api/channels')) as { name: string }[];
+  event('channels', channels);
+  await waitFor(
+    () => run('controlsConnected && !loadingHistory && logRoomId'),
+    'shared room loaded',
+  );
+  await run('handleSubmit({preventDefault(){}})', { confirm: () => true });
+  expect(posts).toHaveBeenCalledOnce();
+  expect(input.value).toBe(text);
   event(
     'channels',
     channels.filter((ch) => ch.name !== 'work'),
   );
-  expect(node('detachedPrompts').children[0]?.children[1]?.value).toBe(text);
-  expect(posts).toHaveBeenCalledOnce();
+  await waitFor(() => run("currentChannel === 'lobby' && !loadingHistory"), 'removed room');
+  expect(input.value).toBe('');
+  expect(node('log').textContent).not.toContain(text);
 });
 
 test('two shared drafts in flight keep their own recipients and reconcile in receipt order', async () => {
@@ -2537,7 +2626,7 @@ test.each([
   },
 );
 
-test('a stale shared send refreshes without replay and restores exact text without replacing a newer draft', async () => {
+test('a stale shared send refreshes without replay and retains exact text without replacing a newer draft', async () => {
   await setupBoard();
   const worker = await startControlWorker('1.9.0');
   const room = await enroll(worker, 'work', 'review');
@@ -2592,21 +2681,19 @@ test('a stale shared send refreshes without replay and restores exact text witho
   expect((await worker.commands()).filter((r) => r.type === 'prompt')).toEqual([]);
   expect(posts).toHaveLength(1);
   expect(node('localPrompts').textContent).toContain('[not sent]');
-  const recovery = node('localPrompts').children[0]!.children.find(
-    (el) => el.tagName === 'details',
-  )!;
-  const restore = recovery.children.find((el) => el.textContent === 'Restore unsent draft')!;
-  restore.onclick!();
+  expect(node('localPrompts').textContent).toContain(exact);
+  expect(node('localPrompts').textContent).toContain('The destination changed before sending.');
+  expect(node('localPrompts').children[0]!.children.some((el) => el.tagName === 'details')).toBe(
+    false,
+  );
   expect(input.value).toBe('newer draft');
   type('');
-  restore.onclick!();
-  expect(input.value).toBe(exact);
-  expect(posts).toHaveLength(1);
   await submit();
+  expect(input.value).toBe('');
   expect(confirm).not.toHaveBeenCalled();
-  expect(posts).toHaveLength(2);
-  expect(posts.at(-1)).toMatchObject({ text: exact, targetToken: fresh.targetToken });
-  expect(await humanPromptIds('recover\n  exactly')).toHaveLength(1);
+  expect(posts).toHaveLength(1);
+  expect(fresh.targetToken).not.toBe(before.targetToken);
+  expect(await humanPromptIds('recover\n  exactly')).toEqual([]);
 });
 
 test('shared browser uses local nick completion and scan, keeps fenced drafts through navigation, and reconciles a bounded tail', async () => {
@@ -2734,8 +2821,8 @@ test('shared browser uses local nick completion and scan, keeps fenced drafts th
   expect(input.value).toBe('Review: retained');
   await press('Enter');
   expect(posts).toEqual([]);
-  expect(input.value).toBe('');
-  expect(node('localPrompts').children.at(-1)?.textContent).toContain('[not sent]');
+  expect(input.value).toBe('Review: retained');
+  expect(node('controlResult').textContent).toContain('Answer or cancel the Pi dialog');
   type('Review: edited');
   room = {
     ...room,
@@ -6522,12 +6609,9 @@ test('same-channel generation replaces an in-flight history fetch and separates 
   expect(posts.at(-1)).toMatchObject({ channel: 'work', view: 'next', generation: 'fresh' });
   finish({ ok: false, error: 'disconnected' });
   await rejected;
-  expect(input.value).toBe('');
-  expect(browser.node('localPrompts').textContent).toContain('[not sent]');
-  const recovery = browser
-    .node('localPrompts')
-    .children[0]?.children.find((el) => el.tagName === 'details');
-  expect(recovery?.children.find((el) => el.tagName === 'textarea')?.value).toBe('rejected draft');
+  expect(input.value).toBe('rejected draft');
+  expect(browser.node('localPrompts').children).toEqual([]);
+  expect(log.children.at(-1)?.innerHTML).toContain('Not sent.');
 });
 
 test('/session ignores late status and preserves the draft after navigation or a replacement view', async () => {
@@ -7240,7 +7324,10 @@ test('browser submits exact compact unless an alternative suggestion is chosen',
   expect(input.value).toBe('');
   reply(Response.json({ ok: false, error: 'pending' }));
   await prompt;
-  expect(node('localPrompts').textContent).toContain('[not sent]');
+  expect(input.value).toBe('ordinary text moves out of the composer');
+  expect(node('log').children.at(-1)?.innerHTML).toContain(
+    'Another session action is still running.',
+  );
   expect(node('controlNotice').hidden).toBe(true);
 
   type('/name Before leaving');

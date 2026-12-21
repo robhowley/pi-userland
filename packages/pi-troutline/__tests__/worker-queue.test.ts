@@ -806,12 +806,11 @@ test('shared native admission racing compaction is rejected once, without joinin
   input.value = 'newer draft';
   browser.run('updateDraft()');
   await waitFor(async () => (await prompts()).length === 2, 'native prompt dispatched');
-  expect(await post('competing native prompt')).toEqual({ ok: false, error: 'busy' });
+  expect(await post('held first')).toEqual({ ok: true, disposition: 'queued' });
   expect(await newSession()).toEqual({ ok: false, error: 'pending' });
   await emitMemberEvents(pid, { type: 'compaction_start', reason: 'threshold' });
   await waitFor(async () => (await status()) === 'compacting', 'auto-compaction begins');
-  for (const text of ['held first', 'held second'])
-    expect(await post(text)).toEqual({ ok: true, disposition: 'queued' });
+  expect(await post('held second')).toEqual({ ok: true, disposition: 'queued' });
   expect((await state('work'))?.queuedPromptIds).toEqual([
     ...(await humanPromptIds('held first')),
     ...(await humanPromptIds('held second')),
@@ -824,10 +823,8 @@ test('shared native admission racing compaction is rejected once, without joinin
   const local = browser.node('localPrompts');
   expect(local.textContent).toContain('[not sent]');
   expect(local.textContent).toContain('Pi rejected the prompt.');
-  const recovery = local.children[0]?.children.find((el) => el.tagName === 'details');
-  expect(recovery?.children.find((el) => el.tagName === 'textarea')?.value).toBe(
-    'review: racing prompt',
-  );
+  expect(local.textContent).toContain('review: racing prompt');
+  expect(local.children[0]?.children.some((el) => el.tagName === 'details')).toBe(false);
   expect(await humanPromptIds('racing prompt')).toEqual([]);
   expect((await prompts()).map(({ message }) => message)).toEqual(['hold run', 'racing prompt']);
   await emitMemberEvents(
@@ -916,13 +913,13 @@ test.each([false, true])(
       async () => (await wire('get_state')).length > reads,
       'first Return checking state',
     );
-    expect(await roomSend(room, 'review: outside maintenance', 'review')).toEqual({
-      ok: false,
-      error: 'busy',
+    expect(await roomSend(room, 'review: second', 'review')).toEqual({
+      ok: true,
+      disposition: 'queued',
     });
     await emitMemberEvents(pid, { type: 'compaction_start', reason: 'manual' });
     await waitFor(async () => (await status()) === 'compacting', 'member compacts');
-    for (const text of ['second', 'third', 'fourth']) {
+    for (const text of ['third', 'fourth']) {
       expect(await roomSend(room, `review: ${text}`, 'review')).toEqual({
         ok: true,
         disposition: 'queued',
