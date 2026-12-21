@@ -1,7 +1,7 @@
 import { hash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath, stat } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { TextDecoder } from 'node:util';
 import type { OkfDocumentInput, validateOkfDocument } from 'okf-search-native';
 import type { MemoryBundle } from './config.js';
@@ -23,6 +23,7 @@ export interface Scope {
   bundle: MemoryBundle;
   id: string;
   root: string;
+  directory: string | undefined;
   excludedRoots: readonly string[];
 }
 
@@ -33,7 +34,6 @@ export interface Diagnostic {
 
 export interface Entry {
   bundle: string;
-  file: string;
   path: string;
   fingerprint: string;
   admitted: boolean;
@@ -63,17 +63,38 @@ async function resolveRoot(path: string): Promise<string> {
 }
 
 export async function resolveScopes(bundles: readonly MemoryBundle[]): Promise<Scope[]> {
-  const roots = await Promise.all(bundles.map(({ path }) => resolveRoot(path)));
-  if (new Set(roots).size !== roots.length)
+  const directories = await Promise.all(
+    bundles.map(async ({ path }) => {
+      const root = await resolveRoot(path);
+      const info = await stat(root, { bigint: true }).catch(() => undefined);
+      const directory = info?.isDirectory()
+        ? `${info.dev}:${info.ino}:${info.birthtimeNs}`
+        : undefined;
+      return { root, directory };
+    }),
+  );
+  const roots = directories.map(({ root }) => root);
+  const ids = directories.flatMap(({ directory }) => directory ?? []);
+  if (new Set(roots).size !== roots.length || new Set(ids).size !== ids.length)
     throw new Error('Memory bundles must have distinct physical roots.');
   return bundles.map((bundle, ordinal) => {
-    const root = roots[ordinal]!;
+    const { root, directory } = directories[ordinal]!;
     const excludedRoots = roots.filter(
       (other) =>
         within(root, other) && relative(root, other).split(sep).every(isSearchableMemoryDirectory),
     );
-    return { bundle, root, excludedRoots, id: bundleId(ordinal) };
+    return { bundle, root, directory, excludedRoots, id: bundleId(ordinal) };
   });
+}
+
+export function hitLocator(scope: Scope, nativePath: string) {
+  if (!nativePath.startsWith(`${scope.id}/`)) return undefined;
+  const path = nativePath.slice(scope.id.length + 1);
+  if (!isReadableKnowledgePath(path) || path.includes('\0')) return undefined;
+  const physical = join(scope.root, path);
+  if (scope.excludedRoots.some((root) => root === physical || within(root, physical)))
+    return undefined;
+  return { bundle: scope.bundle.name, path, file: join(scope.bundle.path, path) };
 }
 
 async function readMarkdown(
@@ -146,7 +167,6 @@ async function readCandidate(
   const label = `${scope.bundle.name}/${path}`;
   const entry: Entry = {
     bundle: scope.bundle.name,
-    file: resolve(scope.bundle.path, path),
     path,
     fingerprint,
     admitted: validation.isIndexable,
@@ -229,7 +249,6 @@ export async function scanSources(
             entry: {
               bundle: scope.bundle.name,
               path,
-              file,
               fingerprint: '',
               admitted: false,
               citations: [],

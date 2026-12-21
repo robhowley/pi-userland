@@ -67,10 +67,10 @@ test(
     const changed = (path) =>
       client.request('knowledge_changed', { registeredBundles: bundles, bundle: fixture, path });
     let stop;
-    async function launch() {
+    async function launch(...nodeArgs) {
       const env = { ...process.env };
       delete env.PI_CHRONICLES_BIN;
-      const child = spawn(process.execPath, [daemonScript, '--index-dir', indexDir], {
+      const child = spawn(process.execPath, [...nodeArgs, daemonScript, '--index-dir', indexDir], {
         env,
         stdio: 'inherit',
       });
@@ -181,8 +181,51 @@ test(
       }
 
       await stop('SIGKILL');
-      await launch();
-      await waitFor(async () => (await search('cobaltquill')).hits.length === 1);
+      const edited = markdown('postrestart').replace(
+        'type: decision',
+        'type: decision\nsources:\n  - resource: pi-chronicles://entry/session/restarted',
+      );
+      await writeFile(moved, edited);
+      await rm(join(fixture.path, 'added.md'));
+      const preload = join(temp, 'block-walk.mjs');
+      const released = join(temp, 'allow-walk');
+      await writeFile(
+        preload,
+        `
+        import { existsSync, realpathSync } from 'node:fs';
+        import fs from 'node:fs/promises';
+        import { syncBuiltinESMExports } from 'node:module';
+        const source = realpathSync(${JSON.stringify(fixture.path)});
+        const readdir = fs.readdir;
+        fs.readdir = (path, ...args) => {
+          if (path === source && !existsSync(${JSON.stringify(released)}))
+            throw new Error('restart source walk blocked');
+          return readdir(path, ...args);
+        };
+        syncBuiltinESMExports();
+      `,
+      );
+      await launch(`--import=${preload}`);
+      const pending = await refresh();
+      assert.equal(pending.freshness, 'lagging');
+      assert.ok(
+        pending.warnings.some((warning) => warning.includes('restart source walk blocked')),
+      );
+      const restarted = await search('cobaltquill');
+      assert.equal(restarted.freshness, 'lagging');
+      assert.equal(restarted.metadataPending, true);
+      assert.equal(restarted.hits[0]?.file, moved);
+      assert.equal(restarted.hits[0]?.path, 'moved.md');
+      assert.equal(Object.hasOwn(restarted.hits[0], 'historyCitations'), false);
+      assert.equal((await search('amberjay')).hits.length, 1);
+      assert.equal((await search('postrestart')).hits.length, 0);
+      await writeFile(released, '');
+      await waitFor(async () => !(await refresh()).partial);
+      const updated = await search('postrestart');
+      assert.equal(updated.hits[0]?.historyCitations[0]?.entryId, 'restarted');
+      assert.equal(updated.metadataPending, undefined);
+      assert.equal((await search('cobaltquill')).hits.length, 0);
+      assert.equal((await search('amberjay')).hits.length, 0);
 
       const nested = { name: 'nested', path: join(fixture.path, 'nested') };
       const other = Array.from({ length: 99 }, (_, i) => ({

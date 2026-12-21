@@ -2,6 +2,7 @@ import { hash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { watch, type FSWatcher } from 'node:fs';
 import {
+  cp,
   mkdir,
   mkdtemp,
   open,
@@ -24,6 +25,7 @@ import {
 } from 'okf-search-native';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { MemoryBundle, MemoryConfig } from '../extensions/chronicles/memory/config.js';
+import { readKnowledge } from '../extensions/chronicles/memory/read.js';
 import { MemorySearch } from '../extensions/chronicles/memory/search.js';
 import { writeMemory } from '../extensions/chronicles/memory/write.js';
 
@@ -122,6 +124,19 @@ function latch() {
   return { promise, resolve };
 }
 
+async function blockWalk() {
+  const entered = latch();
+  const gate = latch();
+  unblock = gate.resolve;
+  const fs = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  vi.mocked(readdir).mockImplementation((async (...args: Parameters<typeof readdir>) => {
+    entered.resolve();
+    await gate.promise;
+    return fs.readdir(...args);
+  }) as typeof readdir);
+  return { entered: entered.promise, release: gate.resolve };
+}
+
 async function seed(source: MemoryBundle, body: string, path = 'note.md'): Promise<void> {
   await mkdir(source.path, { recursive: true });
   await writeFile(file(source, path), body);
@@ -165,7 +180,11 @@ it('automatically builds a versioned corpus, ignoring legacy roots, and opens it
   }
   await search.close();
   search = new MemorySearch(indexRoot);
-  expect((await search.search('actualneedle', [source])).freshness).toBe('unready');
+  expect(await search.search('actualneedle', [source])).toMatchObject({
+    freshness: 'lagging',
+    metadataPending: true,
+    hits: [{ path: 'note.md' }],
+  });
   expect(await search.refresh([source])).toMatchObject({ partial: false });
   expect((await search.search('actualneedle', [source])).hits).toHaveLength(1);
   const unchanged = await openPersistentReader(legacy);
@@ -176,29 +195,286 @@ it('automatically builds a versioned corpus, ignoring legacy roots, and opens it
   }
 });
 
-it('won’t serve partial initial walks or empty native CURRENT, then recovers', async () => {
+it('serves the committed scoped reader while the restart walk and publication are blocked', async () => {
+  withoutWatch();
+  const parent = bundle('parent');
+  const nested = bundle('nested', file(parent, 'nested'));
+  const registered = [parent, nested];
+  const query = (term: string, selected = nested) =>
+    search.search(term, [selected], { limit: 1 }, undefined, registered);
+  for (let i = 0; i < 12; i++) await seed(parent, markdown('sharedneedle'), `${i}.md`);
+  await seed(nested, markdown('sharedneedle', 'old'));
+  await seed(nested, markdown('deletedneedle'), 'deleted.md');
+  await seed(nested, degraded, 'warning.md');
+  await search.refresh(registered);
+  await search.close();
+
+  await seed(nested, markdown('newneedle', 'new'));
+  await rm(file(nested, 'deleted.md'));
+  await rm(file(nested, 'warning.md'));
+  await seed(nested, degraded, 'new-warning.md');
+  const walk = await blockWalk();
+  const publishEntered = latch();
+  const publish = latch();
+  unblock = () => {
+    walk.release();
+    publish.resolve();
+  };
+  vi.mocked(openPersistentWriter).mockClear();
+  search = new MemorySearch(indexRoot);
+  const catchup = search.refresh(registered);
+  await walk.entered;
+  const pending = await query('sharedneedle');
+  expect(pending).toMatchObject({
+    freshness: 'lagging',
+    metadataPending: true,
+    partial: true,
+    warnings: expect.arrayContaining([expect.stringContaining('diagnostics are pending')]),
+    hits: [{ bundle: 'nested', path: 'note.md', file: file(nested) }],
+  });
+  expect(pending.hits[0]).not.toHaveProperty('historyCitations');
+  expect(pending.warnings).not.toEqual(
+    expect.arrayContaining([expect.stringContaining('warning.md')]),
+  );
+  expect(await readKnowledge(config(registered), pending.hits[0]!)).toMatchObject({
+    bundle: nested.name,
+    path: 'note.md',
+    content: expect.stringContaining('newneedle'),
+  });
+  expect((await query('sharedneedle', parent)).hits[0]?.bundle).toBe('parent');
+  expect((await query('deletedneedle', parent)).hits).toEqual([]);
+  expect((await query('deletedneedle')).hits).toHaveLength(1);
+  expect((await query('newneedle')).hits).toEqual([]);
+  expect(vi.mocked(openPersistentWriter)).not.toHaveBeenCalled();
+  expect(await search.search('sharedneedle', [parent])).toMatchObject({
+    freshness: 'unready',
+    hits: [],
+  });
+
+  const native = await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+  vi.mocked(openPersistentReader).mockImplementationOnce(async (path) => {
+    publishEntered.resolve();
+    await publish.promise;
+    return native.openPersistentReader(path);
+  });
+  walk.release();
+  await publishEntered.promise;
+  // The batch has committed, but its new reader and metadata have not been published.
+  expect(await query('sharedneedle')).toEqual(pending);
+  expect((await query('newneedle')).hits).toEqual([]);
+  publish.resolve();
+  const warnings = [expect.stringContaining('/new-warning.md: degraded metadata')];
+  expect(await catchup).toEqual({ partial: true, warnings });
+  const updated = await query('newneedle');
+  expect(updated).toMatchObject({
+    warnings,
+    hits: [{ historyCitations: [{ entryId: 'new' }] }],
+  });
+  expect(updated.freshness).toBeUndefined();
+  expect(updated.metadataPending).toBeUndefined();
+  expect((await query('deletedneedle')).hits).toEqual([]);
+  expect((await query('sharedneedle')).hits).toEqual([]);
+});
+
+it.each(['missing', 'interrupted', 'unpublished batch'] as const)(
+  'does not serve a %s initial publication, then recovers',
+  async (initial) => {
+    withoutWatch();
+    const source = bundle('source');
+    const missing = bundle('zzz');
+    const registered = [source, missing];
+    await seed(source, markdown('initialneedle'));
+    if (initial !== 'missing') {
+      // A native target can exist before Chronicles publishes a complete view.
+      await mkdir(indexFor(registered), { recursive: true });
+      const writer = await createPersistentIndex(indexFor(registered));
+      if (initial === 'unpublished batch')
+        await writer.applyBatch([
+          {
+            type: 'upsert',
+            input: { path: 'bundle-0/note.md', markdown: markdown('initialneedle') },
+          },
+        ]);
+      await writer.close();
+    }
+    expect(await search.refresh(registered)).toMatchObject({
+      partial: true,
+      freshness: 'unready',
+      warnings: [
+        expect.stringContaining('not ready'),
+        expect.stringContaining('cannot read bundle'),
+      ],
+    });
+    expect(
+      (await search.search('initialneedle', [source], undefined, undefined, registered)).hits,
+    ).toEqual([]);
+    await mkdir(missing.path);
+    expect(await search.refresh(registered)).toEqual({ partial: false, warnings: [] });
+    expect(
+      (await search.search('initialneedle', [source], undefined, undefined, registered)).hits,
+    ).toHaveLength(1);
+  },
+);
+
+it('serves a published empty corpus during restart even when the catch-up writer is blocked', async () => {
+  withoutWatch();
+  const source = bundle('empty');
+  await mkdir(source.path);
+  expect(await search.refresh([source])).toEqual({ partial: false, warnings: [] });
+  await search.close();
+  await seed(source, markdown('firstneedle'));
+
+  const { openPersistentWriter: reopen } =
+    await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+  const entered = latch();
+  const writer = latch();
+  unblock = writer.resolve;
+  vi.mocked(openPersistentWriter).mockImplementationOnce(async (path) => {
+    entered.resolve();
+    await writer.promise;
+    return reopen(path);
+  });
+  search = new MemorySearch(indexRoot);
+  const catchup = search.refresh([source]);
+  await entered.promise;
+  expect(await search.search('firstneedle', [source])).toMatchObject({
+    hits: [],
+    freshness: 'lagging',
+    metadataPending: true,
+  });
+  writer.resolve();
+  expect(await catchup).toEqual({ partial: false, warnings: [] });
+  expect((await search.search('firstneedle', [source])).hits).toHaveLength(1);
+});
+
+it.each(['foreign copy', 'replaced directory', 'retargeted alias', 'invalid CURRENT'] as const)(
+  'does not reopen a committed index with a %s',
+  async (fault) => {
+    withoutWatch();
+    const physical = bundle('physical');
+    let source = physical;
+    await seed(physical, markdown('foreignneedle'));
+    if (fault === 'retargeted alias') {
+      source = bundle('alias');
+      await symlink(physical.path, source.path);
+    }
+    expect(await search.refresh([source])).toEqual({ partial: false, warnings: [] });
+    await search.close();
+    const previous = indexFor([source]);
+    if (fault === 'foreign copy') {
+      source = bundle('foreign');
+      await cp(previous, indexFor([source]), { recursive: true });
+    } else if (fault === 'replaced directory') {
+      await rename(physical.path, `${physical.path}-retired`);
+    } else if (fault === 'retargeted alias') {
+      const target = bundle('replacement');
+      await mkdir(target.path);
+      await rm(source.path);
+      await symlink(target.path, source.path);
+    } else {
+      await writeFile(join(previous, 'CURRENT'), 'invalid target');
+    }
+    await seed(source, markdown('localneedle'));
+    const walk = await blockWalk();
+    search = new MemorySearch(indexRoot);
+    const catchup = search.refresh([source]);
+    await walk.entered;
+    expect(await search.search('foreignneedle', [source])).toMatchObject({
+      freshness: 'unready',
+      hits: [],
+    });
+    walk.release();
+    if (fault === 'invalid CURRENT') {
+      expect(await catchup).toMatchObject({ freshness: 'unready' });
+    } else {
+      expect(await catchup).toEqual({ partial: false, warnings: [] });
+      expect((await search.search('foreignneedle', [source])).hits).toEqual([]);
+      expect((await search.search('localneedle', [source])).hits).toHaveLength(1);
+      await search.close();
+      search = new MemorySearch(indexRoot);
+      expect(await search.search('localneedle', [source])).toMatchObject({
+        hits: [{ file: file(source) }],
+      });
+    }
+  },
+);
+
+it('invalidates the old binding before committing for replacement roots', async () => {
   withoutWatch();
   const source = bundle('source');
-  const missing = bundle('zzz');
-  const registered = [source, missing];
-  await seed(source, markdown('initialneedle'));
-  // Model termination after empty initialization but before the first Markdown commit.
-  await mkdir(indexFor(registered), { recursive: true });
-  const empty = await createPersistentIndex(indexFor(registered));
-  await empty.close();
-  expect(await search.refresh(registered)).toMatchObject({
-    partial: true,
+  const archived = `${source.path}-archived`;
+  await seed(source, markdown('originalroot'));
+  await search.refresh([source]);
+  await rename(source.path, archived);
+  await seed(source, markdown('replacementroot'));
+  const native = await vi.importActual<typeof import('okf-search-native')>('okf-search-native');
+  vi.mocked(openPersistentReader)
+    .mockImplementationOnce(native.openPersistentReader) // inventory
+    .mockRejectedValueOnce(new Error('publication interrupted'));
+  expect(await search.refresh([source])).toMatchObject({ freshness: 'unready' });
+  const committed = await native.openPersistentReader(indexFor([source]));
+  try {
+    expect(committed.search('replacementroot')).toHaveLength(1);
+  } finally {
+    await committed.close();
+  }
+  await search.close();
+  await rm(source.path, { recursive: true });
+  await rename(archived, source.path);
+  const walk = await blockWalk();
+  search = new MemorySearch(indexRoot);
+  const catchup = search.refresh([source]);
+  await walk.entered;
+  expect(await search.search('replacementroot', [source])).toMatchObject({
     freshness: 'unready',
-    warnings: [expect.stringContaining('not ready'), expect.stringContaining('cannot read bundle')],
+    hits: [],
   });
+  walk.release();
+  expect(await catchup).toEqual({ partial: false, warnings: [] });
+  expect((await search.search('originalroot', [source])).hits).toHaveLength(1);
+});
+
+it('publishes exact writes and deletions while unrelated restart metadata is still pending', async () => {
+  withoutWatch();
+  const source = bundle('source');
+  await seed(source, markdown('oldnote', 'old'));
+  await seed(source, markdown('oldnote', 'unrelated'), 'unrelated.md');
+  await seed(source, markdown('deletenote'), 'delete.md');
+  await search.refresh([source]);
+  await search.close();
+  const walk = await blockWalk();
+  search = new MemorySearch(indexRoot);
+  const catchup = search.refresh([source]);
+  await walk.entered;
+  const settings = config([source]);
+  const args = { bundle: source.name, path: 'note.md' };
   expect(
-    (await search.search('initialneedle', [source], undefined, undefined, registered)).hits,
-  ).toEqual([]);
-  await mkdir(missing.path);
-  expect(await search.refresh(registered)).toEqual({ partial: false, warnings: [] });
-  expect(
-    (await search.search('initialneedle', [source], undefined, undefined, registered)).hits,
-  ).toHaveLength(1);
+    await writeMemory(settings, { ...args, markdown: markdown('newnote', 'new') }),
+  ).toMatchObject({ changed: true });
+  expect(await search.changed([source], source, args.path)).toEqual({
+    partial: false,
+    warnings: [],
+  });
+  expect(await search.search('newnote', [source])).toMatchObject({
+    metadataPending: true,
+    hits: [{ path: args.path, historyCitations: [{ entryId: 'new' }] }],
+  });
+  const unrelated = await search.search('oldnote', [source]);
+  expect(unrelated.hits).toEqual([expect.objectContaining({ path: 'unrelated.md' })]);
+  expect(unrelated.hits[0]).not.toHaveProperty('historyCitations');
+  await writeMemory(settings, { ...args, path: 'delete.md', action: 'delete' });
+  expect(await search.changed([source], source, 'delete.md')).toEqual({
+    partial: false,
+    warnings: [],
+  });
+  expect((await search.search('deletenote', [source])).hits).toEqual([]);
+  walk.release();
+  await catchup;
+  expect(await search.refresh([source])).toEqual({ partial: false, warnings: [] });
+  expect(await search.search('oldnote', [source])).toMatchObject({
+    partial: false,
+    hits: [{ path: 'unrelated.md', historyCitations: [{ entryId: 'unrelated' }] }],
+  });
 });
 
 it('shares one selection-independent index, filters before top 1, and does no warm query I/O', async () => {
@@ -289,7 +565,7 @@ it('publishes real guarded writes, edits, and deletes with only exact-path inges
     await writeMemory(settings, { ...args, markdown: markdown('exactold', 'old') }),
   ).toMatchObject({ changed: true });
   await notify();
-  expect((await query('exactold')).hits[0]?.historyCitations[0]?.entryId).toBe('old');
+  expect((await query('exactold')).hits[0]?.historyCitations?.[0]?.entryId).toBe('old');
   expect(
     await writeMemory(settings, { ...args, markdown: markdown('exactold', 'old') }),
   ).toMatchObject({ changed: false });
@@ -298,7 +574,7 @@ it('publishes real guarded writes, edits, and deletes with only exact-path inges
   ).toMatchObject({ changed: true });
   await notify();
   await notify(); // Delayed notification must not replay previous Markdown.
-  expect((await query('exactnew')).hits[0]?.historyCitations[0]?.entryId).toBe('new');
+  expect((await query('exactnew')).hits[0]?.historyCitations?.[0]?.entryId).toBe('new');
   expect((await query('exactold')).hits).toEqual([]);
   expect(await writeMemory(settings, { ...args, action: 'delete' })).toMatchObject({
     changed: true,

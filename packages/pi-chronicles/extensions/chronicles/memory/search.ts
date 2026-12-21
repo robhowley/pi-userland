@@ -1,6 +1,6 @@
 import { hash } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
-import { lstat, mkdir, stat } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type {
   OkfPersistentBatchOperation,
@@ -19,6 +19,7 @@ import { isSectionIdRejection, rejectedUpserts, SECTION_ID_LIMIT } from './persi
 import type { HistoryCitation } from './provenance.js';
 import {
   errorCode,
+  hitLocator,
   message,
   readExactSource,
   resolveScopes,
@@ -36,7 +37,8 @@ const WATCH_DEBOUNCE_MS = 150;
 const MAX_WATCH_CHANGES = 128;
 const RECONCILE_INTERVAL_MS = 60_000;
 const PENDING = 'Memory index has pending source changes.';
-const UNREADY = 'Memory index is not ready; the first complete reconciliation is pending.';
+const UNREADY = 'Memory index is not ready; a complete reconciliation is pending.';
+const METADATA_PENDING = 'Memory citations and indexing diagnostics are pending.';
 
 type Native = typeof import('okf-search-native');
 type ScopedOptions = OkfSearchOptions & { where: { bundlesAny: string[] } };
@@ -44,7 +46,8 @@ export type MemoryFreshness = 'unready' | 'lagging';
 export interface MemoryHit extends OkfSearchHit {
   bundle: string;
   file: string;
-  historyCitations: HistoryCitation[];
+  /** Omitted when citations for this committed hit are not yet known. */
+  historyCitations?: HistoryCitation[];
 }
 
 export interface MemorySearchResult {
@@ -53,13 +56,14 @@ export interface MemorySearchResult {
   warnings: string[];
   partial: boolean;
   freshness?: MemoryFreshness;
+  metadataPending?: true;
   /** There were native exclusions, but no warning that makes the ranked page incomplete. */
   completeWithExclusions?: true;
 }
 
 type Summary = Pick<
   MemorySearchResult,
-  'partial' | 'warnings' | 'freshness' | 'completeWithExclusions'
+  'partial' | 'warnings' | 'freshness' | 'metadataPending' | 'completeWithExclusions'
 >;
 interface Diagnostics {
   texts: string[];
@@ -73,6 +77,33 @@ interface View {
   entries: ReadonlyMap<string, Entry>;
   scopes: readonly Scope[];
   diagnostics: ReadonlyMap<string, Diagnostics>;
+  metadataPending?: true;
+}
+
+function scopeBinding(scopes: readonly Scope[]): string | undefined {
+  if (scopes.some(({ directory }) => !directory)) return undefined;
+  return hash(
+    'sha256',
+    JSON.stringify(
+      scopes.map(({ bundle, root, directory, excludedRoots }) => [
+        bundle.name,
+        bundle.path,
+        root,
+        directory,
+        excludedRoots,
+      ]),
+    ),
+    'hex',
+  );
+}
+
+function* inventoryEntries(reader: OkfPersistentReader) {
+  let cursor: string | undefined;
+  do {
+    const page = reader.listInventory({ limit: 1000, ...(cursor ? { cursor } : {}) });
+    yield* page.entries;
+    cursor = page.nextCursor;
+  } while (cursor);
 }
 
 function compact(text: string): string {
@@ -94,9 +125,11 @@ function summarize(
   writerWarning: string | undefined,
   hitWarnings: readonly Diagnostic[] = [],
 ): Summary {
-  const freshness = !view ? 'unready' : issue ? 'lagging' : undefined;
+  const metadataPending = view?.metadataPending;
+  const freshness = !view ? 'unready' : issue || metadataPending ? 'lagging' : undefined;
   const warnings: string[] = [];
   if (!view) warnings.push(UNREADY);
+  if (metadataPending) warnings.push(METADATA_PENDING);
   if (issue) warnings.push(compact(issue));
   if (writerWarning) warnings.push(writerWarning);
   const diagnostics: Diagnostics = {
@@ -125,6 +158,7 @@ function summarize(
     warnings,
     partial: diagnostics.count > 0,
     ...(freshness && { freshness }),
+    ...(metadataPending && { metadataPending }),
     ...(diagnostics.excluded && !diagnostics.blocked && { completeWithExclusions: true }),
   };
 }
@@ -137,8 +171,6 @@ interface Locator {
 interface WatchedRoot {
   scope: Scope;
   watcher: FSWatcher;
-  dev: number;
-  ino: number;
 }
 
 // Require selector support before opening this versioned index. An older
@@ -165,6 +197,9 @@ async function loadNative(): Promise<Native> {
 /** One writer, one pinned published view, one reconciliation loop per corpus. */
 class Corpus {
   private view: View | undefined;
+  private readonly restoring: Promise<void>;
+  private readonly marker: string;
+  private binding: string | undefined;
   private writer: OkfPersistentWriter | undefined;
   private writerProblem: { diagnostic: string; failure?: string } | undefined;
   private repair = false;
@@ -189,8 +224,91 @@ class Corpus {
     private readonly native: () => Promise<Native>,
     interval: number,
   ) {
+    this.marker = join(indexPath, 'chronicles-published');
+    this.restoring = this.restore().catch((error: unknown) => {
+      if (errorCode(error) !== 'ENOENT' && !this.lifetime.signal.aborted)
+        this.issue = `Cannot reopen published memory index: ${message(error)}`;
+    });
     this.periodic = setInterval(() => void this.refresh(), interval).unref();
     this.schedule(0);
+  }
+
+  // CURRENT identifies the native target, not completion: creation publishes an empty target.
+  // Chronicles only applies batches within that target. One marker binds its first complete
+  // publication (including an empty corpus) to the registered bundles and physical roots.
+  private async publishedBinding(binding: string): Promise<string> {
+    const current = await readFile(join(this.indexPath, 'CURRENT'), 'utf8');
+    return hash('sha256', `${binding}\0${current}`, 'hex');
+  }
+
+  private async restore(): Promise<void> {
+    const marker = await readFile(this.marker, 'utf8');
+    const scopes = await resolveScopes(this.bundles);
+    const binding = scopeBinding(scopes);
+    if (!binding || marker !== (await this.publishedBinding(binding))) return;
+    const reader = await (await this.native()).openPersistentReader(this.indexPath);
+    try {
+      this.lifetime.signal.throwIfAborted();
+      if (
+        marker !== (await this.publishedBinding(binding)) ||
+        binding !== scopeBinding(await resolveScopes(this.bundles))
+      )
+        return;
+      this.lifetime.signal.throwIfAborted();
+      this.binding = binding;
+      this.view = {
+        reader,
+        scopes,
+        entries: new Map(),
+        diagnostics: new Map(),
+        metadataPending: true,
+      };
+    } finally {
+      if (this.view?.reader !== reader) await reader.close();
+    }
+  }
+
+  private async checkedScopes(): Promise<Scope[]> {
+    const scopes = await resolveScopes(this.bundles).catch(async (error: unknown) => {
+      await this.dropView();
+      throw error;
+    });
+    const old = this.view?.scopes;
+    if (
+      old &&
+      scopes.some(({ root, directory, excludedRoots }, i) => {
+        const previous = old[i]!;
+        // A temporarily inaccessible root still has a pinned view. A new owner does not.
+        return (
+          root !== previous.root ||
+          (directory !== undefined && directory !== previous.directory) ||
+          excludedRoots.join('\0') !== previous.excludedRoots.join('\0')
+        );
+      })
+    )
+      await this.dropView();
+    return scopes;
+  }
+
+  private async dropView(): Promise<void> {
+    const previous = this.view;
+    this.view = undefined;
+    await previous?.reader.close();
+  }
+
+  private async invalidateMarker(): Promise<void> {
+    try {
+      await unlink(this.marker);
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error;
+    }
+    // A commit for different roots must not survive a crash with the old binding.
+    const dir = await open(this.indexPath, 'r');
+    try {
+      await dir.sync();
+    } finally {
+      await dir.close();
+    }
   }
 
   private schedule(delay = WATCH_DEBOUNCE_MS): void {
@@ -237,21 +355,19 @@ class Corpus {
     previous?.watcher.close();
   }
 
-  private async watch(scopes: readonly Scope[]): Promise<void> {
+  private watch(scopes: readonly Scope[]): void {
     const roots = new Set(scopes.map(({ root }) => root));
     for (const root of this.watchers.keys()) if (!roots.has(root)) this.unwatch(root);
     for (const scope of scopes) {
-      const { root } = scope;
+      const { root, directory } = scope;
+      const previous = this.watchers.get(root);
+      if (directory && previous?.scope.directory === directory) {
+        previous.scope = scope;
+        continue;
+      }
+      this.unwatch(root);
+      if (!directory) continue;
       try {
-        const { dev, ino } = await stat(root);
-        this.lifetime.signal.throwIfAborted();
-        const previous = this.watchers.get(root);
-        // A new directory at the same path does not inherit the old subscription.
-        if (previous?.dev === dev && previous.ino === ino) {
-          previous.scope = scope;
-          continue;
-        }
-        this.unwatch(root);
         const watcher = watch(root, { recursive: true, persistent: false }, (_event, filename) => {
           const current = this.watchers.get(root);
           if (current?.watcher === watcher) this.watchEvent(current.scope, filename);
@@ -261,7 +377,7 @@ class Corpus {
           this.unwatch(root);
           this.invalidate();
         };
-        this.watchers.set(root, { scope, watcher, dev, ino });
+        this.watchers.set(root, { scope, watcher });
         watcher.on('error', lost).on('close', lost);
       } catch {
         this.unwatch(root);
@@ -334,25 +450,22 @@ class Corpus {
   }
 
   private async inventory(api: Native): Promise<Map<string, string>> {
-    if (this.view && !this.repair) {
+    const view = this.repair ? undefined : this.view;
+    if (view && !view.metadataPending) {
       return new Map(
-        [...this.view.entries].flatMap(([path, entry]) =>
+        [...view.entries].flatMap(([path, entry]) =>
           entry.admitted ? [[path.slice(0, -3), entry.fingerprint]] : [],
         ),
       );
     }
-    const reader = await api.openPersistentReader(this.indexPath);
+    const reader = view?.reader ?? (await api.openPersistentReader(this.indexPath));
     try {
       const result = new Map<string, string>();
-      let cursor: string | undefined;
-      do {
-        const page = reader.listInventory({ limit: 1000, ...(cursor ? { cursor } : {}) });
-        for (const item of page.entries) result.set(item.documentId, item.fingerprint);
-        cursor = page.nextCursor;
-      } while (cursor);
+      for (const { documentId, fingerprint } of inventoryEntries(reader))
+        result.set(documentId, fingerprint);
       return result;
     } finally {
-      await reader.close();
+      if (!view) await reader.close();
     }
   }
 
@@ -429,6 +542,8 @@ class Corpus {
     entries: ReadonlyMap<string, Entry>,
     scopes: readonly Scope[],
     openReader: boolean,
+    binding: string,
+    metadataPending?: true,
   ): Promise<void> {
     const diagnostics = new Map<string, Diagnostics>();
     const warned = [...entries.values()].filter(({ diagnostics }) => diagnostics.length);
@@ -449,8 +564,31 @@ class Corpus {
     const previous = this.view?.reader;
     const reader =
       !openReader && previous ? previous : await api.openPersistentReader(this.indexPath);
+    try {
+      if (scopeBinding(await this.checkedScopes()) !== binding) {
+        this.invalidate();
+        throw new Error('Memory bundle ownership changed during publication.');
+      }
+      if (this.binding !== binding) {
+        // A partial marker cannot match the digest, and is discarded on reconciliation.
+        await writeFile(this.marker, await this.publishedBinding(binding), {
+          flag: 'wx',
+          mode: 0o600,
+        });
+        this.binding = binding;
+      }
+    } catch (error) {
+      if (reader !== previous) await reader.close();
+      throw error;
+    }
     // Install reader, diagnostics and provenance in one synchronous operation.
-    this.view = { reader, scopes, entries, diagnostics };
+    this.view = {
+      reader,
+      scopes,
+      entries,
+      diagnostics,
+      ...(metadataPending && { metadataPending }),
+    };
     this.repair = false;
     if (previous && reader !== previous) await previous.close();
   }
@@ -480,19 +618,20 @@ class Corpus {
 
   private async reconcile(revision: number): Promise<void> {
     const signal = this.lifetime.signal;
+    await this.restoring;
     const api = await this.native();
-    const scopes = await resolveScopes(this.bundles);
+    const scopes = await this.enqueue(() => this.checkedScopes());
     signal.throwIfAborted();
-    await this.watch(scopes);
+    this.watch(scopes);
     const previous = this.view?.entries;
     const found = await scanSources(scopes, previous ?? new Map(), api.validateOkfDocument, signal);
     await this.enqueue(async () => {
       signal.throwIfAborted();
       if (revision !== this.revision) return;
-      // A known committed generation can be checked without repairing its writer first.
-      let writer = this.writerProblem ? undefined : await this.openWriter(api);
+      // A pinned generation supplies inventory without acquiring the writer lease.
+      let writer = this.writer;
+      if (!this.view && !this.writerProblem) writer = await this.openWriter(api);
       const old = await this.inventory(api);
-      if (revision !== this.revision) return;
       const ops: OkfPersistentBatchOperation[] = [];
       for (const [path, { entry, input }] of found) {
         const id = path.slice(0, -3);
@@ -501,8 +640,16 @@ class Corpus {
       for (const id of old.keys()) {
         if (!found.get(`${id}.md`)?.input) ops.push({ type: 'remove', documentId: id });
       }
-      if (ops.length && !writer) {
-        writer = await this.openWriter(api);
+      if (ops.length && !writer) writer = await this.openWriter(api);
+      const binding = scopeBinding(scopes);
+      if (!binding || binding !== scopeBinding(await this.checkedScopes())) {
+        this.invalidate();
+        throw new Error('Memory bundle ownership changed during reconciliation.');
+      }
+      if (revision !== this.revision) return;
+      if (this.binding !== binding) {
+        this.binding = undefined;
+        await this.invalidateMarker();
         if (revision !== this.revision) return;
       }
       const openReader = !this.view || this.repair || !!ops.length;
@@ -514,7 +661,7 @@ class Corpus {
       try {
         if (writer) await this.commit(api, writer, old, found, ops);
         const entries = new Map([...found].map(([path, { entry }]) => [path, entry]));
-        await this.publish(api, entries, scopes, openReader);
+        await this.publish(api, entries, scopes, openReader, binding);
         if (revision === this.revision) {
           this.issue = undefined;
           this.fullRefresh = false;
@@ -530,18 +677,13 @@ class Corpus {
   private async ingest(locators: readonly Locator[]): Promise<string[]> {
     const signal = this.lifetime.signal;
     signal.throwIfAborted();
+    await this.restoring;
     const view = this.view;
     if (!view || this.repair) throw new Error('A complete reconciliation is required.');
     const api = await this.native();
-    const scopes = await resolveScopes(this.bundles);
-    if (
-      scopes.some(({ root, excludedRoots }, index) => {
-        const previous = view.scopes[index]!;
-        return (
-          root !== previous.root || excludedRoots.join('\0') !== previous.excludedRoots.join('\0')
-        );
-      })
-    )
+    const scopes = await this.checkedScopes();
+    const binding = scopeBinding(scopes);
+    if (!binding || binding !== this.binding)
       throw new Error('Memory bundle ownership changed; a complete reconciliation is required.');
 
     const records = new Map<string, Candidate | undefined>();
@@ -550,12 +692,22 @@ class Corpus {
     for (const { bundle, path } of locators) {
       const scope = scopes.find((scope) => scope.bundle.name === bundle)!;
       let { identity, candidate } = await read(scope, path);
-      if (!candidate && !view.entries.has(identity)) {
+      if (
+        !candidate &&
+        !view.entries.has(identity) &&
+        !(view.metadataPending && view.reader.lookup(identity.slice(0, -3)))
+      ) {
         // A vanished .md directory is indistinguishable from a file by name alone.
         const equivalent = (value: string) => value.normalize('NFC').toLowerCase();
         const key = equivalent(identity);
         const aliases = [];
-        for (const existing of view.entries.keys()) {
+        let paths: Iterable<string> = view.entries.keys();
+        if (view.metadataPending) {
+          const combined = new Set(paths);
+          for (const { path } of inventoryEntries(view.reader)) combined.add(path);
+          paths = combined;
+        }
+        for (const existing of paths) {
           const folded = equivalent(existing);
           if (folded.startsWith(`${key}/`)) throw new Error('A memory directory disappeared.');
           if (folded === key) aliases.push(existing);
@@ -573,16 +725,25 @@ class Corpus {
     let entries: Map<string, Entry> | undefined;
     for (const [identity, candidate] of records) {
       const existing = view.entries.get(identity);
-      if (existing === candidate?.entry) continue;
-      entries ??= new Map(view.entries);
+      if (existing && existing === candidate?.entry) continue;
       const id = identity.slice(0, -3);
-      if (existing?.admitted) old.set(id, existing.fingerprint);
-      if (candidate?.input) ops.push({ type: 'upsert', input: candidate.input });
-      else if (existing?.admitted) ops.push({ type: 'remove', documentId: id });
+      const fingerprint = existing?.admitted
+        ? existing.fingerprint
+        : view.metadataPending
+          ? view.reader.lookup(id)?.fingerprint
+          : undefined;
+      if (!existing && !candidate && !fingerprint) continue;
+      entries ??= new Map(view.entries);
+      if (fingerprint) old.set(id, fingerprint);
+      if (candidate?.input && candidate.entry.fingerprint !== fingerprint)
+        ops.push({ type: 'upsert', input: candidate.input });
+      else if (!candidate?.input && fingerprint) ops.push({ type: 'remove', documentId: id });
     }
     if (entries) {
       if (ops.length) {
         const writer = await this.openWriter(api);
+        if (scopeBinding(await this.checkedScopes()) !== binding)
+          throw new Error('Memory bundle ownership changed during ingestion.');
         this.repair = true;
         await this.commit(api, writer, old, records, ops);
       }
@@ -590,7 +751,7 @@ class Corpus {
         if (candidate) entries.set(identity, candidate.entry);
         else entries.delete(identity);
       }
-      await this.publish(api, entries, scopes, !!ops.length);
+      await this.publish(api, entries, scopes, !!ops.length, binding, view.metadataPending);
       // A scan that started during exact ingestion must not overwrite it either.
       this.revision++;
     }
@@ -630,6 +791,7 @@ class Corpus {
 
   private problem(): string | undefined {
     if (this.issue) return this.issue;
+    if (this.view?.metadataPending) return PENDING;
     if (this.view && this.watchers.size < this.bundles.length)
       return 'Memory watcher unavailable; changes will be checked by background reconciliation.';
     if (
@@ -649,32 +811,46 @@ class Corpus {
     );
   }
 
-  search(query: string, names: string[], options?: OkfSearchOptions): MemorySearchResult {
+  async search(
+    query: string,
+    names: string[],
+    options?: OkfSearchOptions,
+    signal?: AbortSignal,
+  ): Promise<MemorySearchResult> {
+    await this.restoring;
+    signal?.throwIfAborted();
     const view = this.view;
     const hits: MemoryHit[] = [];
     const hitWarnings: Diagnostic[] = [];
     if (view) {
       const selected = new Set(names);
+      const scopes = new Map(
+        view.scopes
+          .filter(({ bundle }) => selected.has(bundle.name))
+          .map((scope) => [scope.id, scope]),
+      );
       const scoped: ScopedOptions = {
         ...options,
         where: {
           ...options?.where,
-          bundlesAny: view.scopes
-            .filter(({ bundle }) => selected.has(bundle.name))
-            .map(({ id }) => id),
+          bundlesAny: [...scopes.keys()],
         },
       };
       for (const hit of view.reader.search(query, scoped)) {
+        const scope = scopes.get(hit.path.slice(0, hit.path.indexOf('/')));
+        const locator = scope && hitLocator(scope, hit.path);
         const source = view.entries.get(hit.path);
-        if (!source?.admitted || !selected.has(source.bundle))
+        if (
+          !locator ||
+          hit.documentId !== hit.path.slice(0, -3) ||
+          (source ? !source.admitted : !view.metadataPending)
+        )
           throw new Error('Memory index returned a hit outside the published selection.');
-        if (source.citationWarning) hitWarnings.push(source.citationWarning);
+        if (source?.citationWarning) hitWarnings.push(source.citationWarning);
         hits.push({
           ...hit,
-          bundle: source.bundle,
-          path: source.path,
-          file: source.file,
-          historyCitations: structuredClone(source.citations),
+          ...locator,
+          ...(source && { historyCitations: structuredClone(source.citations) }),
         });
       }
     }
@@ -693,6 +869,7 @@ class Corpus {
       for (const root of this.watchers.keys()) this.unwatch(root);
       this.pendingChanges.clear();
       this.closing = (async () => {
+        await this.restoring;
         await this.scan;
         await this.tail;
         try {
@@ -805,7 +982,7 @@ export class MemorySearch {
   ): Promise<MemorySearchResult> {
     signal?.throwIfAborted();
     const names = this.selection(bundles, registered);
-    return this.corpus(registered).search(query, names, options);
+    return this.corpus(registered).search(query, names, options, signal);
   }
 
   close(): Promise<void> {

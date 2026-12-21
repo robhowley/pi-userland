@@ -305,7 +305,7 @@ export async function unifiedSearch(
                 snippet,
                 score,
                 conformance,
-                historyCitations: historyCitations ?? [],
+                ...(historyCitations && { historyCitations }),
                 read: {
                   source: 'knowledge',
                   bundle,
@@ -320,6 +320,8 @@ export async function unifiedSearch(
               bundles: search.bundles,
               warnings: search.warnings,
               partial: search.partial,
+              ...(search.freshness && { freshness: search.freshness }),
+              ...(search.metadataPending && { metadataPending: true }),
             };
             if (continuation) knowledgeNeedsRetry = knowledgeSearchNeedsRetry(search);
             if (search.partial)
