@@ -127,6 +127,41 @@ it('round trips an imported BOM note with strict conformance and the BOM-free in
   );
 });
 
+it.each(['grows', 'shrinks'])(
+  'fingerprints only the bytes read when a file %s after stat',
+  async (change) => {
+    const source = bundle('source');
+    await mkdir(source.path);
+    const text = `${markdown('actualneedle')}non-ASCII: café 🧪\n`;
+    await writeFile(note(source), change === 'grows' ? 'x' : 'x'.repeat(8000));
+    const { open: realOpen } =
+      await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    vi.mocked(open).mockImplementationOnce(async (...args) => {
+      const handle = await realOpen(...args);
+      const stat = handle.stat.bind(handle);
+      vi.spyOn(handle, 'stat').mockImplementationOnce(async () => {
+        const stale = await stat();
+        await writeFile(note(source), `\uFEFF${text}`);
+        return stale;
+      });
+      return handle;
+    });
+    const first = await search.search('actualneedle', [source]);
+    expect(first).toMatchObject({ hits: [{ path: 'note.md' }], warnings: [] });
+    vi.mocked(validateOkfDocument).mockClear();
+    expect(await search.search('actualneedle', [source])).toEqual(first);
+    expect(validateOkfDocument).not.toHaveBeenCalled();
+    const reader = await openPersistentReader(indexFor(source));
+    try {
+      expect(reader.lookup('bundle-0/note')?.fingerprint).toBe(
+        `sha256:${createHash('sha256').update(text).digest('hex')}`,
+      );
+    } finally {
+      await reader.close();
+    }
+  },
+);
+
 it('uses a reachable save identity without requiring rejected default selections to pass', async () => {
   const source = bundle('source');
   const earlier = Array.from({ length: 100 }, (_, i) => bundle(`earlier-${i}`));

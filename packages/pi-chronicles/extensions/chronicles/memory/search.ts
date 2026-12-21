@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, hash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, readdir, realpath, stat, mkdir, access } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -75,7 +75,10 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function readMarkdown(file: string, signal?: AbortSignal): Promise<string> {
+async function readMarkdown(
+  file: string,
+  signal?: AbortSignal,
+): Promise<{ markdown: string; normalizedMarkdown: string; fingerprint: string }> {
   const handle = await open(
     file,
     // A file replaced by a FIFO before open must not block the read batch.
@@ -105,9 +108,14 @@ async function readMarkdown(file: string, signal?: AbortSignal): Promise<string>
     }
     signal?.throwIfAborted();
     if (length > MAX_DOCUMENT_BYTES) throw new Error('larger than the 2 MiB file limit');
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+    const markdown = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
       bytes.subarray(0, length),
     );
+    const normalizedMarkdown = stripLeadingBom(markdown);
+    // Valid UTF-8 round trips exactly. Omit the same three BOM bytes without re-encoding.
+    const start = normalizedMarkdown.length === markdown.length ? 0 : 3;
+    const fingerprint = `sha256:${hash('sha256', bytes.subarray(start, length), 'hex')}`;
+    return { markdown, normalizedMarkdown, fingerprint };
   } finally {
     await handle.close();
   }
@@ -494,11 +502,9 @@ export class MemorySearch {
             warn(`${bundle.name}/${path}: skipped: ${message(read.reason)}`);
             continue;
           }
-          const markdown = read.value;
+          const { markdown, normalizedMarkdown, fingerprint } = read.value;
           const identity = `bundle-${bundleIndex}/${path}`;
-          const document = { path: identity, markdown: stripLeadingBom(markdown) };
-          // Use the same BOM-normalized input fingerprint for validation and reconciliation.
-          const fingerprint = `sha256:${createHash('sha256').update(document.markdown, 'utf8').digest('hex')}`;
+          const document = { path: identity, markdown: normalizedMarkdown };
           const validation = this.validateForScan(document, fingerprint, validateOkfDocument);
           if (!validation.isValid) {
             if (validation.isIndexable) paging.degraded.add(identity);
