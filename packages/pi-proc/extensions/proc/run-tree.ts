@@ -27,11 +27,23 @@ type ReadRun = {
 };
 
 export const trackingReadyFile = 'tracking-ready';
+export const trackingDisabledFile = 'tracking-disabled';
 
 const batchSize = 256;
 const maxProbes = 64;
 const probeBudgetMs = 100;
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
+
+async function trackingUnconfirmed(dir: string, status: RunTreeRun['status']): Promise<boolean> {
+  try {
+    return !(await lstat(join(dir, trackingReadyFile))).isFile();
+  } catch (error) {
+    // Only a missing acknowledgement on a running or successful run can be expected.
+    if (!missing(error) || (status !== 'running' && status !== 'finished')) return true;
+  }
+  const disabled = await lstat(join(dir, trackingDisabledFile)).catch(() => undefined);
+  return !disabled?.isFile();
+}
 
 export async function readExit(dir: string): Promise<number | undefined> {
   let file;
@@ -160,9 +172,6 @@ export async function projectRunTree(
       ...(agent === undefined ? {} : { agent }),
       ...(state.resumeRequested ? { resumeRequested: true } : {}),
     };
-    // A missing or unreadable acknowledgement affects child tracking, not run status.
-    const ready = await lstat(join(dir, trackingReadyFile)).catch(() => undefined);
-    if (!ready?.isFile()) row.trackingUnconfirmed = true;
     const timedOut = state.error?.startsWith(deadlineErrorPrefix);
     // Explicit cleanup does not replace the lifecycle after an independent parent exit.
     const stopped = state.stoppedAt && state.error !== parentExitError;
@@ -237,6 +246,8 @@ export async function projectRunTree(
       }
       seen.add(run);
       const row = await project(run);
+      if (await trackingUnconfirmed(join(runsDir, row.runId), row.status))
+        row.trackingUnconfirmed = true;
       active ||= row.status === 'running';
       branch.push({ ...row, depth });
       await pushChildren(run.state.runId, depth + 1);

@@ -9,6 +9,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -274,6 +275,51 @@ test('marks only the run with unconfirmed child tracking, independently of statu
   const other = await readRunTree(otherSession);
   assert.equal(other.rows[0].runId, unrelated);
   assert.equal(other.rows[0].trackingUnconfirmed, true);
+});
+
+test('an intentional omission only suppresses missing acknowledgements for running or successful runs', async () => {
+  const running = { status: 'running', pid: process.pid };
+  const stopped = run({ status: 'failed', exitCode: 143 }, false);
+  db.prepare('UPDATE runs SET stopped_at = ? WHERE run_id = ?').run(
+    '2026-12-10T12:01:00.000Z',
+    stopped,
+  );
+  const cases = [
+    [stopped, 'stopped', true],
+    [run({ ...running, processIdentity: 'live' }, false), 'running', undefined],
+    [run({}, false), 'finished', undefined],
+    [run(running, false), 'finished', undefined, '0'],
+    [run(running, false), 'failed', true, '31'],
+    [run(running, false), 'unknown', true],
+    [run({ status: 'starting' }, false), 'unknown', true],
+    [run({ status: 'failed' }, false), 'failed', true],
+    [run({ status: 'failed' }), 'failed', undefined],
+  ];
+  for (const [id, , , exit] of cases) {
+    writeFileSync(join(runs, id, 'tracking-disabled'), '');
+    if (exit !== undefined) marker(id, exit);
+  }
+  const tree = await projectRunTree(runs, session, await ledger.discover(session), () => true);
+  assert.equal(tree.partial, false);
+  const rows = new Map(tree.rows.map((row) => [row.runId, row]));
+  for (const [id, status, unconfirmed] of cases) {
+    const row = rows.get(id);
+    assert.equal(row.status, status);
+    assert.equal(row.trackingUnconfirmed, unconfirmed);
+  }
+});
+
+test('an unusable tracking marker is not evidence of intentional omission', async () => {
+  const broken = run({}, false);
+  const disabled = run({}, false);
+  writeFileSync(join(runs, broken, 'tracking-disabled'), '');
+  symlinkSync('missing-target', join(runs, broken, 'tracking-ready'));
+  mkdirSync(join(runs, disabled, 'tracking-disabled'));
+
+  const { rows, partial } = await readRunTree(session);
+  assert.equal(partial, false);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every((row) => row.status === 'finished' && row.trackingUnconfirmed));
 });
 
 test('projects valid exit evidence without changing ledger rows or run files', async () => {

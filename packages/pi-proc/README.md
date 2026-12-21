@@ -137,7 +137,8 @@ Frontmatter sets defaults; the body appends system instructions. Explicit parame
 
 - The SQLite store is `<agentDir>/pi-proc/ledger/` by default, or `$PI_PROC_HOME/ledger/` if set. `<agentDir>` is Pi's config directory (`PI_CODING_AGENT_DIR`, default `~/.pi/agent`). Children inherit the profile; `PI_PROC_HOME` does not affect agent lookup.
 - `ledger.sqlite` tracks run status, parent runs, and which sessions are in use. Pi upgrades an existing ledger at session startup and creates a missing store only on the first launch. Prompts and logs stay in `runs/<runId>/`. pi-proc doesn't delete old runs.
-- Choose another executable with `PI_PROC_BIN`. A custom launcher must `exec` Pi in the same profile and run store to preserve ancestry. A launcher that forks and waits still runs Pi, but its descendants are not linked to the launch and `/proc ls` marks that launch with `!`.
+- The default executable is native `pi` on `PATH`. A launcher set through `PI_PROC_BIN` must `exec` Pi in the same profile and run store to preserve ancestry. If it forks and waits instead, its descendants are not linked to the launch.
+- `/proc ls` and `/proc ps` show `!` when child tracking is unconfirmed. For running or successful launches using the default `pi`, a missing acknowledgement is expected with `--no-extensions` or `-ne` only when no `-e` or `--extension` source was passed and the arguments are unambiguous. Profile overrides via `--agent-dir` still warn when there is no acknowledgement.
 - Results include the last 24 KiB of stdout, 4 KiB of stderr, and failure diagnostics. `logPath` points to full stdout; stderr is alongside it.
 - At most 64 active runs per state root.
 - You cannot resume a session while its previous process group is still running.
