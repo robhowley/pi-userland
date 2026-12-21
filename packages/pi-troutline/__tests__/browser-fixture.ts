@@ -1,16 +1,88 @@
-import { runInNewContext } from 'node:vm';
-import { expect, vi } from 'vitest';
-import { harness } from './board-fixture.ts';
+import { createIrc } from '../web/irc.js';
+import '../server/chat-markdown.js';
+import { vi } from 'vitest';
 
-export async function loadBrowser(
-  fetch: (route: string, init?: RequestInit) => Promise<Response>,
-  initialChannel: string | null = null,
-  initialStorage: Record<string, string> = {},
-  loadMarkdown = false,
+// Rendering tests drive the same roster and transcript callbacks as the Chord page.
+export async function mountIrc({
+  channels = [{ name: 'lobby', type: 'lobby', status: 'open' }],
+  initialChannel = null,
+  send = vi.fn(),
+  dialog = vi.fn(),
+  history = async () => [],
+  cwds = [],
+  initialStorage = {},
   viewportWidth = 1024,
+}: {
+  channels?: ({ name: string; type: string } & Record<string, unknown>)[];
+  initialChannel?: string | null;
+  send?: (body: Record<string, unknown>) => unknown;
+  dialog?: (body: Record<string, unknown>) => unknown;
+  cwds?: string[];
+  initialStorage?: Record<string, string>;
+  viewportWidth?: number;
+  history?: (name: string, signal: AbortSignal) => Promise<unknown[]>;
+} = {}) {
+  const { browser, document, node, storage } = createDom(
+    initialChannel,
+    initialStorage,
+    viewportWidth,
+  );
+  for (const key of [
+    'window',
+    'document',
+    'localStorage',
+    'matchMedia',
+    'Option',
+    'setInterval',
+  ] as const)
+    vi.stubGlobal(key, browser[key]);
+  vi.stubGlobal('location', new URL('http://127.0.0.1/'));
+  const board = {
+    channels: { value: channels },
+    cwds: { value: cwds },
+    send,
+    dialog,
+  };
+  const irc = createIrc(board, history, () => {});
+  await irc.start();
+  irc.roster(board.channels.value, board);
+  const input = node('input');
+  const type = (value: string, caret = value.length) => {
+    input.focus();
+    input.value = value;
+    input.setSelectionRange(caret, caret);
+    input.oninput!();
+  };
+  const submit = (value?: string) => {
+    if (value !== undefined) type(value);
+    return input.form!.onsubmit!(new Event('submit', { cancelable: true }));
+  };
+  return {
+    document,
+    window: browser.window,
+    type,
+    submit,
+    key: (key: string, options?: DraftKeyOptions) => input.onkeydown!(draftKey(key, options)),
+    select: (channel: string) =>
+      node('bitchxWindows').children.find((button) => button.value === channel)!.onclick!(),
+    node,
+    storage,
+    offline: irc.offline,
+    roster: (rooms: typeof channels) => {
+      board.channels.value = rooms;
+      irc.roster(rooms, board);
+    },
+    message: irc.onMessage,
+    markdown: (text: string) =>
+      Reflect.get(globalThis, 'renderAssistantMarkdown')(text) as typeof document.body,
+  };
+}
+
+function createDom(
+  initialChannel: string | null,
+  initialStorage: Record<string, string>,
+  viewportWidth: number,
 ) {
-  const html = await (await harness.fetchBoard(`${harness.url}/`)).text();
-  const script = html.match(/<script>([\s\S]*?)<\/script>/)![1]!;
   const focus: { current?: Element } = {};
   class Element extends EventTarget {
     // Keep the exported browser fixture's event types nameable in TypeScript declarations.
@@ -55,7 +127,12 @@ export async function loadBrowser(
     }
     attributes = new Map<string, string>();
     classList = { add: vi.fn(), remove: vi.fn() };
+    form?: Element;
+    onsubmit?: (event: Event) => void | Promise<void>;
     onclick?: () => void | Promise<void>;
+    oninput?: () => void;
+    onkeyup?: () => void;
+    onkeydown?: (event: unknown) => void | Promise<void>;
     getAttribute = (name: string) => this.attributes.get(name) ?? null;
     setAttribute = this.attributes.set.bind(this.attributes);
     removeAttribute = this.attributes.delete.bind(this.attributes);
@@ -142,7 +219,6 @@ export async function loadBrowser(
     ...Object.entries(initialStorage),
     ['pi_troutline_channel', initialChannel],
   ]);
-  const listeners = new Map<string, (event: { data: string }) => void>();
   const document = Object.assign(new EventTarget(), {
     body: node('body'),
     getElementById: node,
@@ -172,51 +248,14 @@ export async function loadBrowser(
       setItem: storage.set.bind(storage),
     },
     Option: class {},
-    EventSource: class {
-      addEventListener = listeners.set.bind(listeners);
-    },
     setTimeout,
     clearTimeout,
     setInterval: () => 1,
     clearInterval: vi.fn(),
     performance: { now: () => 0 },
-    fetch,
     URL,
-    location: new URL(harness.url),
   };
-  if (loadMarkdown) {
-    const asset = html.match(/<script src="([^"]+)"><\/script>/)?.[1];
-    expect(asset).toBe('/chat-markdown.js');
-    const response = await harness.fetchBoard(harness.url + asset);
-    expect(response.headers.get('content-type')).toBe('text/javascript; charset=utf-8');
-    runInNewContext(await response.text(), browser);
-  }
-  await runInNewContext(script, browser);
-  return {
-    html,
-    document,
-    node,
-    storage,
-    run: (js: string, context = {}) => runInNewContext(js, Object.assign(browser, context)),
-    event: (name: string, data?: unknown) => listeners.get(name)!({ data: JSON.stringify(data) }),
-  };
-}
-
-export function submitBrowserCommand(
-  browser: Awaited<ReturnType<typeof loadBrowser>>,
-  text: string,
-) {
-  const input = browser.node('input');
-  input.focus();
-  input.value = text;
-  input.setSelectionRange(text.length, text.length);
-  browser.run('updateDraft()');
-  return browser.run('composerKey(event)', { event: draftKey('Enter') });
-}
-
-export function browserStartupLine(browser: Awaited<ReturnType<typeof loadBrowser>>) {
-  const phase = browser.node('workerStartupPhase').textContent;
-  return phase ? phase + browser.node('workerStartupTime').textContent : undefined;
+  return { browser, document, node, storage };
 }
 
 export function submitGate() {
@@ -242,43 +281,4 @@ export function draftKey(key: string, { isTrusted = true, ...overrides }: DraftK
     code: key === 'Enter' ? 'Enter' : '',
     ...overrides,
   });
-}
-
-export async function connectBrowserFeed(
-  browser: Awaited<ReturnType<typeof loadBrowser>>,
-  events = ['status', 'channels', 'message'],
-) {
-  const res = await harness.fetchBoard(`${harness.url}/api/events`);
-  const reader = res.body!.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  const pump = (async () => {
-    for (let part = await reader.read(); !part.done; part = await reader.read()) {
-      buffer += decoder.decode(part.value, { stream: true });
-      for (let end; (end = buffer.indexOf('\n\n')) !== -1; ) {
-        const frame = buffer.slice(0, end);
-        buffer = buffer.slice(end + 2);
-        const event = /^event: ([\w-]+)\ndata: (.+)$/.exec(frame);
-        if (event && events.includes(event[1]!)) browser.event(event[1]!, JSON.parse(event[2]!));
-      }
-    }
-  })();
-  return async () => {
-    await reader.cancel();
-    await pump;
-  };
-}
-
-export const queueBrowser = () =>
-  loadBrowser(
-    (route, init) =>
-      harness.fetchBoard(harness.url + route, init as Parameters<typeof harness.fetchBoard>[1]),
-    'work',
-  );
-
-export function promptSuffix(browser: Awaited<ReturnType<typeof loadBrowser>>, id: string) {
-  return browser.run(
-    "displayed.get(id)?.node.querySelector('.chat-body')?.querySelector('.prompt-suffix')?.textContent",
-    { id },
-  );
 }

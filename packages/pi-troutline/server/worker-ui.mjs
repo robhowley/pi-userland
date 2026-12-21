@@ -71,7 +71,7 @@ export function createWorkerUi(changed, write) {
   }
 
   function send(id, answer) {
-    return write({ type: 'extension_ui_response', id, ...answer });
+    return write({ id, ...answer });
   }
 
   function remove(entry) {
@@ -82,7 +82,7 @@ export function createWorkerUi(changed, write) {
   function expire(entry) {
     if (dialogs.get(entry.id) !== entry) return;
     remove(entry);
-    if (!entry.piDeadline) void send(entry.id, { cancelled: true });
+    void send(entry.id, { cancelled: true });
     publish();
   }
 
@@ -164,6 +164,10 @@ export function createWorkerUi(changed, write) {
         setFeedback(widgets, widgetKey, widgetLines?.map(display));
       }
     },
+    dismiss(id) {
+      const entry = dialogs.get(id);
+      if (entry) expire(entry);
+    },
     expireDue() {
       const now = performance.now();
       for (const entry of dialogs.values()) if (now >= entry.deadline) expire(entry);
@@ -181,8 +185,7 @@ export function createWorkerUi(changed, write) {
       const entries = [...dialogs.values()];
       for (const entry of entries) remove(entry);
       for (const entry of entries) {
-        if (!entry.piDeadline || performance.now() < entry.deadline)
-          void send(entry.id, { cancelled: true });
+        void send(entry.id, { cancelled: true });
       }
       if (entries.length) publish();
     },

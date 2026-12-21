@@ -1,5 +1,3 @@
-// The attachment advertises this protocol independently of its Pi version.
-export const CONTROL_PROTOCOL = 1;
 export const THINKING_LEVELS = /** @type {const} */ ([
   'off',
   'minimal',
@@ -33,23 +31,12 @@ export function isCount(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** @param {unknown} value @returns {value is string} */
-export function isControlId(value) {
-  return typeof value === 'string' && /^troutline-control-[0-9a-f-]{36}$/.test(value);
-}
-
 /** @param {unknown} version */
 export function supportsSessionSettings(version) {
   // 1.2 is the oldest verified release. Do not assume the side effects of older,
   // unidentifiable or differently versioned hosts are the same.
   const match = typeof version === 'string' && /^1\.(\d+)\.\d+$/.exec(version);
   return !!match && Number(match[1]) >= 2;
-}
-
-/** @param {unknown} version */
-export function supportsWorkerSessionCommands(version) {
-  // Keep in sync with the self-contained, digest-checked reload-worker.mjs.
-  return typeof version === 'string' && /^1\.(?:9|[1-9]\d+)\.(?:0|[1-9]\d*)$/.test(version);
 }
 
 /** @param {string} text */

@@ -1,6 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { createHost, webSocketLink } from '@earendil-works/chord';
+import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
+import WebSocket from 'ws';
+import { RoomBoard, Transcript } from '../server/contracts.mjs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -9,8 +13,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { guardBoardFetch } from './board-fetch.cjs';
 
-// Link this immutable script into each private store instead of creating a new executable.
-export const rpcLauncher = fileURLToPath(new URL('./rpc-launcher.sh', import.meta.url));
 export const boardScript = fileURLToPath(new URL('../server/board.mjs', import.meta.url));
 
 /** @param {AbortSignal} [wake] Interrupt one polling delay when progress is reported. */
@@ -56,37 +58,22 @@ export async function setup(script = boardScript) {
     PI_TROUTLINE_PORT: String(port),
     PI_TROUTLINE_DIR: path.join(root, 'board'),
     NODE_OPTIONS: `--require ${JSON.stringify(fileURLToPath(new URL('./loopback.cjs', import.meta.url)))}`,
-    TEST_RPC_NODE: process.execPath,
-    TEST_RPC_FIXTURE: fileURLToPath(new URL('./rpc-fixture.mjs', import.meta.url)),
     TEST_BOARD_SCRIPT: await fs.realpath(script),
     TEST_BOARD_PID: pidFile,
     TEST_BOARD_TOKEN: randomUUID(),
     TEST_BOARD_BINDS: path.join(root, 'binds'),
     TEST_BONJOUR_LOG: path.join(root, 'bonjour.jsonl'),
-    TEST_PI_WIRE: path.join(root, 'pi-wire.jsonl'),
   };
 
   const fetchBoard = guardBoardFetch(url, env.TEST_BOARD_TOKEN);
 
-  /** @param {string} route @param {unknown} [body] */
-  async function request(route, body) {
-    if (route === '/api/attach') {
-      const { troutlineStoreId } = await request('/api/health');
-      body = { troutlineStoreId, ...body };
-    }
-    const res = await fetchBoard(url + route, {
-      ...(body === undefined
-        ? {}
-        : {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-          }),
+  async function advanceClock(ms) {
+    const res = await fetchBoard(url + '/__test/tick/' + ms, {
       signal: AbortSignal.timeout(1000),
     });
     if (!res.ok) {
       await res.body?.cancel();
-      throw new Error(`${route}: HTTP ${res.status}`);
+      throw new Error(`Board clock: HTTP ${res.status}`);
     }
     return res.json();
   }
@@ -116,22 +103,65 @@ export async function setup(script = boardScript) {
   async function startBoard(changes = {}) {
     await releasePort();
     const board = launch(process.execPath, [script], changes);
-    // Startup output wakes the probe; only an authenticated, healthy HTTP response is ready.
-    const output = new AbortController();
-    board.child.stdout.once('data', () => output.abort());
-    board.child.stdout.resume();
+    let output = '';
+    board.child.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk));
     await waitFor(
       async () => {
         if (board.child.exitCode !== null) throw new Error(`Board exited: ${board.stderr()}`);
-        return (await request('/api/health').catch(() => undefined))?.ok;
+        return output.includes('Troutline: ' + url + '/_chord/invite#');
       },
-      'board HTTP health',
+      'owned Chord board listening',
       5000,
-      output.signal,
     );
     return board;
   }
 
+  async function configureLocalProvider() {
+    const extensions = path.join(agent, 'extensions');
+    await fs.mkdir(extensions, { recursive: true });
+    await fs.copyFile(
+      new URL('./smoke-shared-provider.mjs', import.meta.url),
+      path.join(extensions, 'provider.ts'),
+    );
+    await fs.writeFile(
+      path.join(agent, 'settings.json'),
+      JSON.stringify({
+        defaultProvider: 'board-proof',
+        defaultModel: 'markers',
+        compaction: { enabled: false, keepRecentTokens: 16 },
+      }),
+    );
+  }
+  async function chord() {
+    const h = createHost({}),
+      socket = new WebSocket(url.replace('http:', 'ws:') + '/chord', {
+        headers: {
+          authorization:
+            'Bearer ' +
+            (await fs.readFile(path.join(env.PI_TROUTLINE_DIR, 'owner-token'), 'utf8')).trim(),
+        },
+        handshakeTimeout: 2500,
+      });
+    socket.on('error', () => {});
+    try {
+      await h.load([], ctx);
+      h.connect(webSocketLink(socket), { principal: { kind: 'server' } }, ctx);
+      const board = await h.get(RoomBoard, {}, ctx);
+      return {
+        board,
+        host: h,
+        ctx,
+        socket,
+        send: (body) => board.send(body, ctx),
+        transcript: (channel) => h.get(Transcript, { channel }, ctx),
+        close: () => h.close(ctx),
+      };
+    } catch (error) {
+      socket.terminate();
+      await h.close(ctx);
+      throw error;
+    }
+  }
   async function cleanup() {
     await releasePort();
     for (const { child, closed } of children.reverse()) {
@@ -159,7 +189,6 @@ export async function setup(script = boardScript) {
         if (err.code !== 'ESRCH') throw err;
       }
     }
-    // A fixture draining its last pipe frame can finish a write after the board exits.
     await fs.rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 25 });
   }
 
@@ -170,9 +199,11 @@ export async function setup(script = boardScript) {
     port,
     url,
     fetchBoard,
-    request,
+    advanceClock,
     launch,
     startBoard,
+    chord,
+    configureLocalProvider,
     releasePort,
     cleanup,
   };

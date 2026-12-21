@@ -1,7 +1,7 @@
 {
   "name": "@robhowley/pi-troutline",
   "version": "0.1.0",
-  "description": "IRC-style web UI for Pi RPC workers and attached terminal sessions.",
+  "description": "A Chord IRC room for native Pi agents and attached terminal sessions.",
   "private": true,
   "type": "module",
   "bin": {
@@ -11,6 +11,7 @@
   "files": [
     "extensions",
     "server",
+    "web",
     "README.md",
     "LICENSE"
   ],
@@ -30,20 +31,29 @@
   },
   "homepage": "https://github.com/robhowley/pi-userland/tree/main/packages/pi-troutline",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.19.0"
   },
   "scripts": {
-    "lint": "eslint extensions/ server/ __tests__/*.ts",
-    "format:check": "prettier --check extensions/ server/ __tests__/ README.md package.json tsconfig.json",
-    "format:write": "prettier --write extensions/ server/ __tests__/ README.md package.json tsconfig.json",
+    "build": "node __tests__/chord-build.mjs",
+    "test:chord": "node __tests__/chord-runtime.mjs",
+    "lint": "eslint extensions/ server/ web/ __tests__/*.ts __tests__/chord-*.mjs",
+    "format:check": "prettier --check extensions/ server/ web/ __tests__/ README.md package.json tsconfig.json",
+    "format:write": "prettier --write extensions/ server/ web/ __tests__/ README.md package.json tsconfig.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run __tests__"
   },
-  "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
+  "dependencies": {
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "esbuild": "0.28.2",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "ws": "8.21.0",
+    "marked": "18.0.11"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "1.9.0",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
     "@types/node": "^22.15.17"
   }
 }
