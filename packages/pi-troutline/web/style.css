@@ -123,6 +123,7 @@ body {
   display: contents;
 }
 .prompt-error {
+  grid-column: 1 / -1;
   color: var(--status);
 }
 #recipient:not([hidden]) {
@@ -180,7 +181,7 @@ body:has(#recipient:not([hidden])) .msg .nick {
 }
 .prompt-suffix {
   color: color-mix(in srgb, var(--text) 75%, var(--bg));
-  white-space: nowrap;
+  white-space: normal;
   -webkit-user-select: none;
   user-select: none;
 }

@@ -107,7 +107,8 @@ export function roomService(dataDir, shutdown) {
     stopping = new Map(),
     terminals = new Map(),
     joiningOrClosing = new Set(),
-    offlineTokens = new Map();
+    offlineTokens = new Map(),
+    queueOutcomes = []; // Last 128 board holds across rooms. Never store prompt text or image bytes here.
   const publish = () => changed?.set(changed.value + 1);
   const roster = () => store.rooms.value;
   function locate(id) {
@@ -205,6 +206,7 @@ export function roomService(dataDir, shutdown) {
         cwd: room.cwd,
         topic: room.topic,
         closed: room.closed,
+        queueOutcomes: queueOutcomes.filter((x) => x.roomId === room.id).map((x) => x.result),
         queuedPromptIds: queues.map((q) => q.id),
         recallablePromptIds: queues.filter((q) => q.recallable && !q.recalling).map((q) => q.id),
       };
@@ -279,6 +281,18 @@ export function roomService(dataDir, shutdown) {
       sessionId: member.sessionId ?? null,
     };
   }
+  function finishHold(q, memberId, outcome) {
+    queueOutcomes.push({ roomId: q.room.id, result: { id: q.id, memberId, outcome } });
+    if (queueOutcomes.length > 128) queueOutcomes.shift();
+  }
+  function dropHeld(id, a) {
+    const count = a.queue.length + a.startupRequests.size;
+    for (const q of a.queue.splice(0)) finishHold(q, id, 'dropped');
+    a.startupRequests.clear();
+    a.drafts.clear();
+    publish();
+    return count;
+  }
   function discard(id, a) {
     if (active.get(id) !== a) return;
     active.delete(id);
@@ -286,9 +300,7 @@ export function roomService(dataDir, shutdown) {
     for (const clock of a.calls) clock.abort();
     a.startup.abort();
     a.ref?.release();
-    a.drafts.clear();
-    a.queue.length = 0;
-    publish();
+    dropHeld(id, a);
   }
   async function stop(member) {
     const id = member.id;
@@ -363,6 +375,7 @@ export function roomService(dataDir, shutdown) {
         if (active.get(id) !== a) throw Error('Worker was stopped');
         a.bound = true;
         publish();
+        void flush(id, a).catch(console.error);
         const startupMs = Date.now() - a.startedAt;
         await notice(
           room,
@@ -434,7 +447,8 @@ export function roomService(dataDir, shutdown) {
     const v = view(room, member);
     return (
       (!room.shared
-        ? !fields.roomId
+        ? !fields.roomId &&
+          (fields.targetToken === undefined || fields.targetToken === v.targetToken)
         : fields.roomId === room.id &&
           fields.memberId === member.id &&
           fields.targetToken === v.targetToken) &&
@@ -448,9 +462,11 @@ export function roomService(dataDir, shutdown) {
       a.admitting ||
       a.action ||
       a.clearing ||
-      !a.ref ||
-      a.state?.busy ||
-      a.state?.waiting ||
+      !a.bound ||
+      !a.state ||
+      a.state.busy ||
+      a.state.waiting ||
+      a.startupRequests.size ||
       !a.queue.length ||
       a.queue[0].recalling ||
       active.get(id) !== a
@@ -461,15 +477,24 @@ export function roomService(dataDir, shutdown) {
     a.admitting = q;
     a.receipts++;
     publish();
+    let outcome;
     try {
+      // A new worker may not have announced its first conversation when text was held.
+      if (q.cold) q.sessionId ??= a.state.sessionId;
       await deliver(id, a, q);
+      outcome = 'handed-off';
       await q.recordImage?.();
-    } catch {
+    } catch (error) {
+      outcome ??= error.notSent ? 'failed' : 'unknown';
       if (active.get(id) === a) {
         const { room, member } = locate(id);
-        await notice(room, `${member.nick}: queued prompt not confirmed. Nothing was replayed.`);
+        await notice(
+          room,
+          `${member.nick}: ${outcome === 'handed-off' ? 'Pi accepted the image, but the board could not record its marker.' : outcome === 'failed' ? 'Queued prompt was not accepted as submitted.' : 'Queued prompt not confirmed.'} Nothing was replayed.`,
+        );
       }
     } finally {
+      finishHold(q, id, outcome);
       a.admitting = undefined;
       publish();
       await releaseReceipt(a);
@@ -507,8 +532,20 @@ export function roomService(dataDir, shutdown) {
   }
   async function deliver(id, a, q) {
     a.writing++;
+    if (q.image) a.imageWriting = true;
     try {
-      if (active.get(id) !== a || q.sessionId !== a.state.sessionId) throw Error('stale');
+      const current = q.room && roster()[q.room.name];
+      if (
+        active.get(id) !== a ||
+        q.sessionId !== a.state?.sessionId ||
+        (q.room &&
+          (current?.closed ||
+            current?.id !== q.room.id ||
+            current.shared !== q.room.shared ||
+            a.token !== q.token ||
+            !current.members.some((m) => m.id === id && m.sessionId === q.sessionId)))
+      )
+        throw Object.assign(Error('stale'), { notSent: true });
       const reply = await invoke(
         id,
         a,
@@ -519,19 +556,21 @@ export function roomService(dataDir, shutdown) {
               text: q.text,
               mode: q.mode,
               sessionId: q.sessionId,
-              ...(q.image ? { image: q.image } : {}),
+              pendingLimit: a.shared ? 4 : 32,
+              ...(q.image ? { image: q.image, imageModel: q.imageModel } : {}),
             },
             context,
           ),
-        q.cold ? 30000 : undefined,
+        q.cold || (a.shared && q.ordinary) ? 30000 : undefined,
       );
       if (!reply.ok)
         throw Object.assign(Error(reply.error), {
-          notSent: !['timeout', 'disconnected', 'unknown'].includes(reply.error),
+          notSent: !['timeout', 'disconnected', 'unknown', 'unverified'].includes(reply.error),
         });
       return reply;
     } finally {
       a.writing--;
+      if (q.image) a.imageWriting = false;
       void flush(id, a).catch(console.error);
     }
   }
@@ -540,7 +579,7 @@ export function roomService(dataDir, shutdown) {
     targets,
     text,
     body,
-    { mode = 'prompt', multiple = false, image, notice: all = false } = {},
+    { mode = 'prompt', multiple = false, ordinary = false, image, notice: all = false } = {},
   ) {
     if (
       (!image && !text.trim()) ||
@@ -548,10 +587,31 @@ export function roomService(dataDir, shutdown) {
       (text && !isPlainPrompt(text) && !text.startsWith('/'))
     )
       return fail('invalid');
-    if ((image || body.quoteConversation) && targets.some((m) => !active.get(m?.id)?.bound))
-      return fail('offline');
-    if (image && (multiple || targets.length !== 1)) return fail('image-recipient-list');
     if (targets.some((m) => !m)) return fail('no-such-nick');
+    if (image && (multiple || targets.length !== 1)) return fail('image-recipient-list');
+    if (body.quoteConversation && targets.some((m) => !active.get(m.id)?.bound))
+      return fail('offline');
+    if (image) {
+      const member = targets[0],
+        a = active.get(member.id);
+      if (!member.sessionId || !a?.ref || a.state?.sessionId !== member.sessionId)
+        return fail('offline');
+      if (
+        [...active.values()].reduce(
+          (n, a) => n + Number(!!a.imageWriting) + a.queue.filter((q) => q.image).length,
+          0,
+        ) >= 2
+      )
+        return fail('capacity');
+    }
+    // Before binding, two solo workers may both have a null view and generation.
+    if (
+      ordinary &&
+      !room.shared &&
+      !active.get(targets[0].id)?.bound &&
+      body.targetToken !== view(room, targets[0]).targetToken
+    )
+      return fail('stale');
     const blocked = targets.flatMap((m) => {
       const a = active.get(m.id);
       const error = m.attached
@@ -560,13 +620,17 @@ export function roomService(dataDir, shutdown) {
           : 'offline'
         : stopping.has(m.id)
           ? 'closing'
-          : image && a?.state && !a.state.images
-            ? 'image-unsupported'
-            : a?.state?.waiting
-              ? 'needs-reply'
-              : a?.queue.length >= 4 || (room.shared && a?.state?.pending >= 4)
-                ? 'capacity'
-                : null;
+          : a?.clearing || (ordinary && a?.action && !['model', 'compact'].includes(a.action))
+            ? 'pending'
+            : image && (!a?.state?.images || !a.state.readout)
+              ? 'image-unsupported'
+              : a?.state?.waiting
+                ? 'needs-reply'
+                : a &&
+                    (a.queue.length + a.startupRequests.size >= 4 ||
+                      a.writing + (a.state?.busy ? a.state.pending : 0) >= (room.shared ? 4 : 32))
+                  ? 'capacity'
+                  : null;
       return error ? [{ nick: m.nick, error }] : [];
     });
     if (blocked.length) return { ...fail(blocked[0].error), blocked };
@@ -611,18 +675,33 @@ export function roomService(dataDir, shutdown) {
             };
           }
           const starting = !a.bound;
-          if (starting) a.startupRequests.add(rowId);
+          const waitForBinding = starting && !ordinary;
           try {
-            await ready;
+            if (waitForBinding) {
+              a.startupRequests.add(rowId);
+              await ready;
+            } else if (starting) void ready.catch(() => {});
             entry.sessionId ??= a.state?.sessionId;
             const q = {
               id: rowId,
+              room,
+              token: a.token,
+              ordinary,
               sessionId: entry.sessionId,
+              ...(image
+                ? {
+                    imageModel: {
+                      provider: a.state.readout.provider,
+                      modelId: a.state.readout.modelId,
+                    },
+                  }
+                : {}),
               cold: starting,
               text,
               image,
               mode,
               recallable:
+                !!entry.sessionId &&
                 !image &&
                 !multiple &&
                 mode === 'prompt' &&
@@ -631,19 +710,19 @@ export function roomService(dataDir, shutdown) {
               author: body.author?.trim() || 'rob',
             };
             if (
-              (starting && !a.startupRequests.delete(rowId)) ||
+              (waitForBinding && !a.startupRequests.delete(rowId)) ||
               active.get(m.id) !== a ||
-              a.state.sessionId !== entry.sessionId
+              (a.state && a.state.sessionId !== entry.sessionId)
             )
               return { memberId: m.id, nick: m.nick, outcome: 'not sent', error: 'stale' };
-            if (image && !room.shared && (a.writing || a.state.busy))
-              return { memberId: m.id, nick: m.nick, outcome: 'not sent', error: 'busy' };
             if (
+              !a.bound ||
+              (ordinary && a.imageWriting) ||
               (mode === 'followUp' && room.shared && a.state.status === 'compacting') ||
               (mode === 'prompt' &&
                 (['model', 'compact'].includes(a.action) ||
-                  a.state.status === 'compacting' ||
-                  a.queue.length ||
+                  a.state?.status === 'compacting' ||
+                  (!waitForBinding && a.queue.length) ||
                   a.admitting ||
                   (image && (a.writing || a.state.busy))))
             ) {
@@ -853,6 +932,7 @@ export function roomService(dataDir, shutdown) {
       if (cmd === '/followup' && !view(room, targets[0]).busy) return fail('idle');
       return dispatch(room, targets, route.payload, body, {
         multiple,
+        ordinary: !multiple && cmd !== '/followup' && !body.quoteConversation,
         notice: cmd === '/notice',
         mode: cmd === '/followup' ? 'followUp' : 'prompt',
         image: body.image,
@@ -958,11 +1038,21 @@ export function roomService(dataDir, shutdown) {
       return ok;
     }
     if (a && !a.bound && (cmd === '/abort' || cmd === '/stop')) {
-      a.startupRequests.clear();
-      if (a.ref && a.state?.waiting)
-        await a.ref.control({ sessionId: a.state.sessionId, action: 'stop', argument: '' }, ctx);
-      return ok;
+      const boardDropped = dropHeld(member.id, a);
+      const result =
+        a.ref && a.state?.waiting
+          ? await a.ref.control({ sessionId: a.state.sessionId, action: 'stop', argument: '' }, ctx)
+          : { ok: true, retained: 0 };
+      return { ...result, boardDropped, alreadyDispatched: 0 };
     }
+    if (a && !a.bound && cmd === '/clearqueue')
+      return {
+        ok: true,
+        boardDropped: dropHeld(member.id, a),
+        alreadyDispatched: 0,
+        steering: 0,
+        followUp: 0,
+      };
     if (cmd === '/part') {
       if (
         member.id === primary.id ||
@@ -1029,13 +1119,15 @@ export function roomService(dataDir, shutdown) {
       });
     }
     const action = { '/abort': 'stop', '/slap': 'stop', '/session': 'status' }[cmd] ?? cmd.slice(1);
+    const queueControl = action === 'stop' || action === 'clearqueue';
+    if (queueControl && a.clearing) return fail('pending');
+    const alreadyDispatched = Number(!!a.admitting);
+    let boardDropped = 0;
     if (action === 'stop') {
       if (!a.state.busy && !a.state.waiting && !a.queue.length && !a.writing && !a.action)
         return fail(cmd === '/slap' && !room.shared ? '#' + room.name + ' is idle.' : 'idle');
       for (const call of a.calls) call.silence();
-      a.queue.length = 0;
-      a.drafts.clear();
-      publish();
+      boardDropped = dropHeld(member.id, a);
     }
     const exclusive = !['stop', 'clearqueue', 'status'].includes(action);
     if (exclusive && a.action) return fail('pending');
@@ -1046,7 +1138,7 @@ export function roomService(dataDir, shutdown) {
       ? ''
       : argument;
     if (exclusive) a.action = action;
-    if (action === 'clearqueue') a.clearing = true;
+    if (queueControl) a.clearing = true;
     try {
       const result = await invoke(member.id, a, action, (context) =>
         a.ref.control(
@@ -1059,10 +1151,9 @@ export function roomService(dataDir, shutdown) {
           context,
         ),
       );
-      if (action === 'clearqueue' && result.ok) {
-        a.queue.length = 0;
-        a.drafts.clear();
-        publish();
+      if (queueControl) {
+        if (action === 'clearqueue' && result.ok) boardDropped = dropHeld(member.id, a);
+        return { ...result, boardDropped, alreadyDispatched };
       }
       if (result.ok && result.generation) {
         const transition = {
@@ -1081,7 +1172,7 @@ export function roomService(dataDir, shutdown) {
         : result;
     } finally {
       if (exclusive) a.action = undefined;
-      if (action === 'clearqueue') a.clearing = false;
+      if (queueControl) a.clearing = false;
       void flush(member.id, a).catch(console.error);
     }
   }
@@ -1134,7 +1225,13 @@ export function roomService(dataDir, shutdown) {
     if (!text || !isPlainPrompt(text) || Buffer.byteLength(text) > 32768) return fail('invalid');
     a.drafts.delete(body.id);
     try {
-      const result = await dispatch(room, [member], text, { author: draft.author });
+      const result = await dispatch(
+        room,
+        [member],
+        text,
+        { ...body, author: draft.author },
+        { ordinary: true },
+      );
       if (!result.ok && !['unknown', 'timeout', 'disconnected'].includes(result.error) && current())
         a.drafts.set(body.id, draft);
       return result;
@@ -1383,8 +1480,7 @@ export function roomService(dataDir, shutdown) {
             (!member.materialized && state.materialized)
           ) {
             if (a.state && member.sessionId !== state.sessionId) {
-              a.queue.length = 0;
-              a.drafts.clear();
+              dropHeld(id, a);
               a.token = randomUUID();
               a.view = randomUUID();
             }

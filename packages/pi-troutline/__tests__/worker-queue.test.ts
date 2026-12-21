@@ -470,7 +470,18 @@ test('clear while the first held input is at Pi drops only the remaining board h
       () => fs.stat(admit + '.entered').catch(() => false),
       'first held prompt reached Pi',
     );
-    expect(await send('/clearqueue')).toMatchObject({ ok: true, steering: 0, followUp: 0 });
+    expect(await send('/clearqueue')).toMatchObject({
+      ok: true,
+      boardDropped: 1,
+      alreadyDispatched: 1,
+      steering: 0,
+      followUp: 0,
+    });
+    expect(room()).toMatchObject({
+      queueOutcomes: expect.arrayContaining([
+        { id: second.row.id, memberId: member().id, outcome: 'dropped' },
+      ]),
+    });
     expect(room().queuedPromptIds).toEqual([first.row.id]);
     expect(room().recallablePromptIds).toEqual([]);
     await fs.rm(admit);
@@ -480,6 +491,11 @@ test('clear while the first held input is at Pi drops only the remaining board h
     );
     expect(room().queuedPromptIds).toEqual([]);
     const { content } = (await send('/export --jsonl')) as { content: string };
+    expect(room()).toMatchObject({
+      queueOutcomes: expect.arrayContaining([
+        { id: first.row.id, memberId: member().id, outcome: 'handed-off' },
+      ]),
+    });
     const users = content
       .trim()
       .split('\n')

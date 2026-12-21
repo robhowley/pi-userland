@@ -111,6 +111,54 @@ test('solo PNG and captionless JPEG have exact native content, separate public m
   }
 }, 12000);
 
+test('busy solo image holds its caption behind native steering and produces one image-bearing turn', async () => {
+  const { c, channel, fence, post, log, users } = await nativeImages();
+  const gate = path.join(h.root, 'turn-gate');
+  await fs.writeFile(gate, '');
+  const say = (text: string) => c.send({ ...fence, text });
+  try {
+    expect(await say('SMOKE-GATE')).toMatchObject({ ok: true });
+    await waitFor(() => c.board.channels.value.find((r) => r.name === channel)?.busy, 'busy');
+    expect(await say('SMOKE-NATIVE')).toMatchObject({
+      disposition: 'queued',
+      promptAccepted: true,
+    });
+    const receipt = (await (await post({ ...fence, text: 'SMOKE-IMAGE', image: png })).json()) as {
+      messageId: string;
+    };
+    expect(receipt).toMatchObject({ disposition: 'queued', promptAccepted: false });
+    expect(log.rows.value.filter((r) => r.presentation === 'screenshot')).toEqual([]);
+    expect(await say('SMOKE-EDIT')).toMatchObject({ disposition: 'queued', promptAccepted: false });
+    await fs.rm(gate);
+    await waitFor(
+      () =>
+        log.rows.value.some((r) => r.text === 'Edited input received') &&
+        !c.board.channels.value.find((r) => r.name === channel)?.busy,
+      'FIFO drained',
+    );
+    expect(await users(fence)).toEqual([
+      [{ type: 'text', text: 'SMOKE-GATE' }],
+      [{ type: 'text', text: 'SMOKE-NATIVE' }],
+      [
+        { type: 'text', text: 'SMOKE-IMAGE' },
+        { type: 'image', ...png },
+      ],
+      [{ type: 'text', text: 'SMOKE-EDIT' }],
+    ]);
+    expect(log.rows.value.filter((r) => r.presentation === 'screenshot')).toMatchObject([
+      { id: receipt.messageId },
+    ]);
+    expect(c.board.channels.value.find((r) => r.name === channel)).toMatchObject({
+      queueOutcomes: expect.arrayContaining([
+        { id: receipt.messageId, memberId: expect.any(String), outcome: 'handed-off' },
+      ]),
+    });
+  } finally {
+    await fs.rm(gate, { force: true });
+    await c.close();
+  }
+}, 20000);
+
 test('shared screenshots follow exact address prefixes into only the selected native conversation', async () => {
   const { c, channel, fence, post, log, users } = await nativeImages();
   try {
@@ -370,30 +418,62 @@ test('images require a live exact member, view, generation and image-capable mod
   }
 }, 20000);
 
-test('loss during native image input preflight cannot deliver to or wake the replacement', async () => {
-  const { c, guest, say, image, log, users, room } = await sharedImages();
-  const gate = path.join(h.root, 'input-gate');
-  try {
-    await fs.writeFile(gate, '');
-    const old = guest(),
-      pending = image(old, 'review: Return 1');
-    await waitFor(
-      () => fs.stat(path.join(h.root, 'inputs.jsonl')).catch(() => false),
-      'native extension input hook before provider',
-    );
-    expect(await say('/kill --nick review')).toMatchObject({ ok: true });
-    expect(await pending).toMatchObject({ ok: false });
-    await fs.unlink(gate);
-    expect(room().members.find((m) => m.nick === 'review')!.online).toBe(false);
-    expect(await say('/open --nick review')).toMatchObject({ ok: true });
-    expect(guest().view).not.toBe(old.view);
-    expect(await users(guest(), 'review')).toEqual([]);
-    expect(log.rows.value.filter((r) => r.kind === 'chat')).toEqual([]);
-  } finally {
-    await fs.rm(gate, { force: true });
-    await c.close();
-  }
-}, 20000);
+test.each([false, true])(
+  'loss during image preflight cannot deliver to the replacement (board held: %s)',
+  async (held) => {
+    const { c, guest, say, image, log, users, room } = await sharedImages();
+    const gate = path.join(h.root, 'input-gate'),
+      run = path.join(h.root, 'turn-gate');
+    try {
+      await fs.writeFile(gate, '');
+      if (held) {
+        await fs.writeFile(run, '');
+        expect(await say('review: SMOKE-GATE')).toMatchObject({ ok: true });
+        await waitFor(
+          () => room().members.some((m) => m.nick === 'review' && m.busy),
+          'guest busy',
+        );
+      }
+      const old = guest(),
+        pending = image(old, 'review: Return 1');
+      if (held) {
+        expect(await pending).toMatchObject({ ok: true, disposition: 'queued' });
+        await fs.rm(run);
+      }
+      await waitFor(
+        () => fs.stat(path.join(h.root, 'inputs.jsonl')).catch(() => false),
+        'native extension input hook before provider',
+      );
+      expect(await say('/kill --nick review')).toMatchObject({ ok: true });
+      if (held) {
+        const { messageId } = await pending;
+        await waitFor(
+          () =>
+            room().queueOutcomes?.some(
+              (q) => q.id === messageId && q.memberId === old.memberId && q.outcome === 'unknown',
+            ),
+          'lost admission remains unknown',
+        );
+      } else expect(await pending).toMatchObject({ ok: false });
+      await fs.unlink(gate);
+      expect(room().members.find((m) => m.nick === 'review')!.online).toBe(false);
+      expect(await say('/open --nick review')).toMatchObject({ ok: true });
+      expect(guest().view).not.toBe(old.view);
+      expect(await users(guest(), 'review')).toEqual(
+        held ? [[{ type: 'text', text: 'SMOKE-GATE' }]] : [],
+      );
+      expect(log.rows.value.filter((r) => r.presentation === 'screenshot')).toEqual([]);
+      expect(
+        (await fs.readFile(path.join(h.root, 'inputs.jsonl'), 'utf8')).trim().split('\n'),
+      ).toHaveLength(1);
+    } finally {
+      await fs.rm(run, { force: true });
+      await fs.rm(gate, { force: true });
+      await c.close();
+    }
+  },
+  20000,
+);
 
 test('identical held captions mark only the turn whose transformed native input still has an image', async () => {
   const dir = path.join(h.env.PI_CODING_AGENT_DIR, 'extensions');
@@ -416,6 +496,10 @@ test('identical held captions mark only the turn whose transformed native input 
     for (const receipt of [removed, kept])
       expect(receipt).toMatchObject({ ok: true, disposition: 'queued' });
     expect(removed.messageId).not.toBe(kept.messageId);
+    expect(await image(guest(), 'review: exceeds resident limit')).toMatchObject({
+      ok: false,
+      error: 'capacity',
+    });
     const markers = () => log.rows.value.filter((r) => r.presentation === 'screenshot');
     expect(markers()).toEqual([]);
     await fs.rm(gate);
@@ -437,6 +521,12 @@ test('identical held captions mark only the turn whose transformed native input 
     expect(markers()).toMatchObject([
       { id: kept.messageId, text: 'same caption\n[image attached]' },
     ]);
+    expect(room()).toMatchObject({
+      queueOutcomes: expect.arrayContaining([
+        { id: removed.messageId, memberId: guest().memberId, outcome: 'failed' },
+        { id: kept.messageId, memberId: guest().memberId, outcome: 'handed-off' },
+      ]),
+    });
     const replies = log.rows.value.filter((r) => r.text === 'Image received');
     expect(markers()[0]!.roomSequence).toBeGreaterThan(replies[0]!.roomSequence);
     expect(markers()[0]!.roomSequence).toBeLessThan(replies[1]!.roomSequence);

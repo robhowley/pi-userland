@@ -93,6 +93,8 @@ export function createIrc(board, history, selectRoom) {
   let navigation = 0;
   let displayed = new Map();
   let queuedPromptIds = new Set();
+  let queueOutcomes = [];
+  const nativeQueueReceipts = new Map();
   let loadingHistory,
     historyFailed = false;
   let previewIds = new Set();
@@ -108,7 +110,8 @@ export function createIrc(board, history, selectRoom) {
   let draftRevision = 0;
   let draftFor;
   let screenshot,
-    screenshotNotice = '';
+    screenshotNotice = '',
+    queuedScreenshot;
   let slashMatches = [];
   let slashKind;
   let slashIndex = 0;
@@ -156,17 +159,18 @@ export function createIrc(board, history, selectRoom) {
   const screenshotFile = el('screenshotFile');
   const screenshotViewer = el('screenshotViewer');
   const screenshotMarkerText = '[image attached]';
+  const screenshotImage = el('screenshotImage');
   let screenshotView;
   el('screenshotClose').onclick = () => screenshotViewer.close();
   screenshotViewer.addEventListener('close', () => {
-    if (screenshotView?.url && !screenshotViewer.open) clearScreenshotViewer();
+    if (screenshotView?.opened && !screenshotViewer.open) clearScreenshotViewer();
   });
   window.addEventListener('pagehide', clearScreenshotViewer);
   window.addEventListener('pageshow', refreshScreenshotMarkers);
   window.addEventListener('focus', refreshScreenshotMarkers);
   let pickTarget;
   el('screenshotPick').onclick = () => {
-    pickTarget = screenshotTarget();
+    pickTarget = screenshotPlacement();
     if (pickTarget) screenshotFile.click();
   };
   screenshotFile.onchange = () => {
@@ -178,7 +182,7 @@ export function createIrc(board, history, selectRoom) {
     const clipboard = event.clipboardData;
     if (!clipboard?.files.length || clipboard.getData('text/plain')) return;
     event.preventDefault();
-    stageScreenshot(clipboard.files, screenshotTarget());
+    stageScreenshot(clipboard.files, screenshotPlacement());
   });
   const form = composer.form;
   form.addEventListener('dragover', (event) => {
@@ -187,7 +191,7 @@ export function createIrc(board, history, selectRoom) {
   form.addEventListener('drop', (event) => {
     if (!event.dataTransfer.files.length) return;
     event.preventDefault();
-    stageScreenshot(event.dataTransfer.files, screenshotTarget());
+    stageScreenshot(event.dataTransfer.files, screenshotPlacement());
   });
   composer.addEventListener('compositionstart', () => {
     draftRevision++;
@@ -197,6 +201,7 @@ export function createIrc(board, history, selectRoom) {
   });
   composer.addEventListener('compositionend', (event) => {
     composing = false;
+    updateScreenshotRecipient(composer.value);
     if (promptBrowse) {
       if (event.data || composer.value !== promptBrowse.entries[promptBrowse.index].text)
         promptBrowse = undefined;
@@ -409,14 +414,13 @@ export function createIrc(board, history, selectRoom) {
     if (
       !controlsConnected ||
       reconciling ||
-      loadingHistory ||
-      historyFailed ||
+      rosterNeedsRefresh ||
       logChannel !== currentChannel ||
       channel?.type !== 'owned' ||
       !channel.online
     )
       return;
-    // The caption may pick a member later, but not a replacement for that member.
+    // Readdressing can select another member from the staging roster, not a same-nick replacement.
     if (channel.members)
       return {
         channel: channel.name,
@@ -442,6 +446,58 @@ export function createIrc(board, history, selectRoom) {
     );
   }
 
+  function screenshotRecipient(nick) {
+    const member = currentRoom()?.members?.find((member) => member.nick === nick);
+    if (member) return { nick, id: member.id, generation: member.generation };
+  }
+
+  function sameScreenshotRecipient(pin, member) {
+    return pin && member?.id === pin.id && member.generation === pin.generation;
+  }
+
+  function screenshotPlacement() {
+    const fence = screenshotTarget();
+    if (!fence) return;
+    const { nick, nicks } = addressPrompt(composer.value);
+    return {
+      fence,
+      address: nicks ? null : nick,
+      recipient: fence.roomId && !nicks ? screenshotRecipient(nick ?? fence.channel) : undefined,
+    };
+  }
+
+  function updateScreenshotRecipient(text) {
+    if (!screenshot?.fence.roomId) return;
+    const { nick, nicks, payload } = addressPrompt(text);
+    if (payload && !isPlainPrompt(payload)) return;
+    const { address, fence, recipient } = screenshot;
+    screenshot.address = nicks ? null : nick;
+    if (nicks || nick === address || !sameScreenshotTarget(fence)) return;
+    const member = screenshotRecipient(nick ?? fence.channel);
+    if (!member || !fence.memberIds.includes(member.id) || member.nick === recipient?.nick) return;
+    // Removing the prefix is not consent to move an already stale attachment to the default.
+    if (
+      !nick &&
+      recipient &&
+      !sameScreenshotRecipient(recipient, screenshotRecipient(recipient.nick))
+    )
+      return;
+    screenshot.recipient = member;
+    screenshot.notice = '';
+    renderScreenshot();
+  }
+
+  function validScreenshotBlob(blob) {
+    return (
+      blob instanceof Blob &&
+      ['image/png', 'image/jpeg'].includes(blob.type) &&
+      blob.size > 0 &&
+      blob.size <= 4 * 1024 * 1024
+    );
+  }
+
+  const screenshotAttached =
+    'Attached terminals do not support screenshots. Remove the image to send text.';
   const screenshotStarted = 'Pi started a turn with an image.';
   const screenshotQueued = 'Screenshot queued at the board.';
   const screenshotBusyNotice = 'Answer any open Pi dialogs and try again when idle.';
@@ -453,63 +509,70 @@ export function createIrc(board, history, selectRoom) {
     const target = screenshotTarget();
     const picker = el('screenshotPick');
     picker.hidden = !target || !!screenshot;
-    const stale = screenshot && !sameScreenshotTarget(screenshot.fence);
+    const recipient = screenshot?.recipient;
+    const stale =
+      screenshot &&
+      !screenshot.unsupported &&
+      (!sameScreenshotTarget(screenshot.fence) ||
+        (recipient && !sameScreenshotRecipient(recipient, screenshotRecipient(recipient.nick))));
     el('screenshotDraft').hidden = !screenshot && !screenshotNotice;
     el('screenshotRemove').hidden = !screenshot;
-    el('screenshotRemove').disabled = !!screenshot?.sending;
     if (screenshot) composer.setAttribute('aria-describedby', 'screenshotLabel');
     else composer.removeAttribute('aria-describedby');
-    const label = screenshot
-      ? '[' +
-        (screenshot.file.type === 'image/png' ? 'PNG' : 'JPEG') +
-        ' · ' +
-        Math.ceil(screenshot.file.size / 1024) +
-        ' KiB → #' +
-        screenshot.fence.channel +
-        ']'
-      : '';
+    const label = !screenshot
+      ? ''
+      : screenshot.unsupported
+        ? '[Image not supported]'
+        : '[' +
+          (screenshot.file.type === 'image/png' ? 'PNG' : 'JPEG') +
+          ' · ' +
+          Math.ceil(screenshot.file.size / 1024) +
+          ' KiB → #' +
+          screenshot.fence.channel +
+          ']';
     if (el('screenshotLabel').textContent !== label) el('screenshotLabel').textContent = label;
+    if (
+      screenshotNotice === screenshotQueued &&
+      queuedScreenshot?.channel === currentChannel &&
+      queuedScreenshot.roomId === currentRoom()?.roomId
+    ) {
+      const outcome = boardOutcome(queuedScreenshot.id, queuedScreenshot.memberId);
+      if (outcome) screenshotNotice = 'Screenshot: ' + outcome + '.';
+    }
     const result = screenshot?.notice || screenshotNotice;
     const notice =
-      screenshot?.sending ||
-      [
-        screenshot?.retryOutcome ? screenshot.retryOutcome + screenshotRetryCheck : '',
-        stale && result === screenshotStaleNotice ? '' : result,
-        stale ? 'Screenshot target unavailable. Remove and reattach to change recipients.' : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
+      stale || result === screenshotStaleNotice
+        ? screenshotStaleNotice + ' Remove and reattach to use the current conversation.'
+        : result;
     if (el('screenshotNotice').textContent !== notice) el('screenshotNotice').textContent = notice;
     if (pinned) log.scrollTop = log.scrollHeight;
   }
 
   function removeScreenshot() {
-    if (screenshot?.sending) return;
-    screenshotNotice =
-      screenshot?.retryOutcome && composer.value.trim()
-        ? screenshot.retryOutcome + ' Check Pi before resending the text.'
-        : '';
+    screenshotNotice = '';
     screenshot = undefined;
     renderScreenshot();
     composer.focus();
   }
 
-  function stageScreenshot(files, fence) {
+  function stageScreenshot(files, placement) {
     if (screenshot) screenshot.notice = 'Remove the current screenshot first.';
-    else if (!sameScreenshotTarget(fence))
+    else if (!placement && currentRoom()?.type === 'attached') {
+      screenshot = {
+        fence: { channel: currentChannel },
+        unsupported: true,
+        notice: screenshotAttached,
+      };
+      draftRevision++;
+    } else if (!sameScreenshotTarget(placement?.fence))
       screenshotNotice = 'Open a room with a ready browser worker.';
-    else if (
-      files.length !== 1 ||
-      !['image/png', 'image/jpeg'].includes(files[0].type) ||
-      !files[0].size ||
-      files[0].size > 4194304
-    )
+    else if (files.length !== 1 || !validScreenshotBlob(files[0]))
       screenshotNotice = 'Choose one nonempty PNG or JPEG up to 4 MiB.';
     else {
       promptBrowse = undefined;
-      screenshot = { file: files[0], fence };
+      screenshot = { file: files[0], ...placement };
       screenshotNotice = '';
-      if (fence.roomId) closeSlash();
+      if (placement.fence.roomId) closeSlash();
       // A pending text receipt must not clear this newly staged caption.
       draftRevision++;
       composer.focus();
@@ -584,16 +647,34 @@ export function createIrc(board, history, selectRoom) {
         store.index('messageId').get(row.id),
       );
       if (screenshotView !== view) return;
-      const blob = entry?.blob instanceof Blob ? entry.blob : undefined;
-      if (!button.isConnected || !button.getClientRects().length || !blob) {
-        screenshotView = undefined;
-        if (button.isConnected && !blob) showMarker();
-        return;
+      const blob = entry?.blob;
+      if (!button.getClientRects().length) return clearScreenshotViewer();
+      try {
+        if (!validScreenshotBlob(blob)) throw new Error('Invalid local screenshot');
+        const reader = (view.reader = new FileReader());
+        const url = await new Promise((resolve, reject) => {
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = reader.onabort = reject;
+          reader.readAsDataURL(blob);
+        });
+        if (screenshotView !== view) return;
+        view.reader = undefined;
+        // Chord permits data: images, not blob: URLs. Only use a URL generated from the local blob.
+        screenshotImage.src = url;
+        await screenshotImage.decode();
+        if (screenshotView !== view) return;
+        if (!button.getClientRects().length) return clearScreenshotViewer();
+        const { naturalWidth: width, naturalHeight: height } = screenshotImage;
+        if (!width || !height || width > 4096 || height > 4096 || width * height > 12_000_000)
+          throw new Error('Invalid local screenshot dimensions');
+        el('screenshotCaption').textContent = caption.slice(0, -1);
+        screenshotViewer.showModal();
+        view.opened = true;
+      } catch {
+        if (screenshotView !== view) return;
+        clearScreenshotViewer();
+        if (button.isConnected) showMarker();
       }
-      view.url = URL.createObjectURL(blob);
-      el('screenshotCaption').textContent = caption.slice(0, -1);
-      el('screenshotImage').src = view.url;
-      screenshotViewer.showModal();
     };
     let check;
     return async () => {
@@ -610,22 +691,22 @@ export function createIrc(board, history, selectRoom) {
   function clearScreenshotViewer() {
     const view = screenshotView;
     screenshotView = undefined;
-    if (!view?.url) return;
+    if (!view) return;
+    if (view.reader && view.reader.readyState === FileReader.LOADING) view.reader.abort();
     screenshotViewer.close();
-    el('screenshotImage').removeAttribute('src');
+    screenshotImage.removeAttribute('src');
     el('screenshotCaption').textContent = '';
-    URL.revokeObjectURL(view.url);
-    const { button } = view;
-    (button.isConnected && button.getClientRects().length ? button : log).focus({
-      preventScroll: true,
-    });
+    if (view.opened) {
+      const { button } = view;
+      (button.getClientRects().length ? button : log).focus({ preventScroll: true });
+    }
   }
 
   async function sendScreenshot(request) {
     const { text } = request;
     const staged = screenshot;
-    if (staged.sending) return;
-    if (!sameScreenshotTarget(staged.fence)) return renderScreenshot();
+    if (staged.unsupported) staged.notice = screenshotAttached;
+    if (staged.unsupported || !sameScreenshotTarget(staged.fence)) return renderScreenshot();
     const imageLimits =
       'Use a supported PNG or JPEG: up to 4 MiB, 4,096 px per side, and 12 MP. Caption: up to 32 KiB.';
     const room = currentRoom();
@@ -635,23 +716,30 @@ export function createIrc(board, history, selectRoom) {
     const chatRecipient = request.fence?.chatRecipient;
     if (new TextEncoder().encode(text).length > 32768) staged.notice = imageLimits;
     else if (nicks) staged.notice = 'A screenshot caption can address only one recipient.';
-    else if (text.trim() && !isPlainPrompt(payload))
+    else if (payload.trim() && !isPlainPrompt(payload))
       staged.notice = 'Use a plain caption, not a command.';
     else if (error) staged.notice = error;
     else if (
       shared &&
-      (!staged.fence.memberIds.includes(target.memberId) ||
+      (!sameScreenshotRecipient(staged.recipient, target) ||
         (text.trim() && chatRecipient && !sameChatRecipient(chatRecipient, target)))
     )
       staged.notice = screenshotStaleNotice;
     else if (
       shared &&
-      ((staged.retryTarget && !sameCommandTarget(staged.retryTarget, target)) ||
-        (request.fence?.retryPrompt && !samePromptTargets(request.fence.retryPrompt, { target })))
+      request.fence?.retryPrompt &&
+      !samePromptTargets(request.fence.retryPrompt, { target })
     )
       staged.notice = screenshotStaleNotice;
-    else if (!target.online || !target.controlView) staged.notice = controlErrors.offline;
-    else if ((!shared && target.busy) || target.waiting) staged.notice = screenshotBusyNotice;
+    else if (target.type === 'attached') staged.notice = screenshotAttached;
+    else if (
+      !target.online ||
+      !target.controlView ||
+      !target.generation ||
+      (shared && !target.targetToken)
+    )
+      staged.notice = controlErrors.offline;
+    else if (target.waiting) staged.notice = screenshotBusyNotice;
     else staged.notice = '';
     if (staged.notice) return renderScreenshot();
     const fence = {
@@ -659,13 +747,42 @@ export function createIrc(board, history, selectRoom) {
       view: target.controlView,
       generation: target.generation ?? null,
       ...targetFence(target),
+      ...(!shared && target.targetToken && { targetToken: target.targetToken }),
     };
-    if (staged.retryOutcome && !confirm(staged.retryOutcome + ' Send this screenshot again?'))
-      return;
-    staged.sending = 'Preparing screenshot…';
-    closeSlash();
+    const prompt = {
+      submissionId: newSubmissionId(),
+      channel: room.name,
+      roomId: room.roomId,
+      generation: fence.generation,
+      targetMemberId: target.memberId,
+      nickAtWrite: target.nick,
+      kind: 'chat',
+      assistant: false,
+      author: localNick,
+      text: (payload ? payload + '\n' : '') + '[image]',
+      draft: text,
+      ts: new Date().toISOString(),
+      status: 'sending',
+      image: true,
+      imageMarker: (payload.trim() + '\n' + screenshotMarkerText).trim(),
+      queueMemberId: target.memberId ?? target.id,
+      imageFile: staged.file,
+    };
+    if (!consumeDraft(request)) return;
+    screenshot = undefined;
+    screenshotNotice = '';
     renderScreenshot();
-    let data;
+    localPrompts.set(prompt.submissionId, prompt);
+    renderLocalPrompts();
+    log.scrollTop = log.scrollHeight;
+
+    const connection = connectionEpoch;
+    const currentTarget = () => {
+      const dest = channels.find((c) => c.name === room.name);
+      return dest && (shared ? sendTarget(text, dest).target : dest);
+    };
+    let data,
+      uploading = false;
     try {
       const url = await new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -673,126 +790,141 @@ export function createIrc(board, history, selectRoom) {
         reader.onerror = reader.onabort = reject;
         reader.readAsDataURL(staged.file);
       });
-      // File reading is preparation, not an accepted send. Don't upload if the draft changed meanwhile.
-      if (request.navigation !== navigation || !sameScreenshotTarget(staged.fence)) {
-        staged.notice = screenshotStaleNotice;
-        return;
+      // Submit owns the file and caption. Later typing/navigation cannot replace either.
+      const now = currentTarget();
+      if (
+        connection !== connectionEpoch ||
+        !controlsConnected ||
+        reconciling ||
+        rosterNeedsRefresh ||
+        !sameCommandTarget(target, now) ||
+        !now.online
+      )
+        data = { ok: false, error: 'stale' };
+      else if (now.waiting) data = { ok: false, error: 'busy' };
+      else {
+        uploading = true;
+        const response = await fetch('/troutline/screenshot', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            ...fence,
+            text,
+            submissionId: prompt.submissionId,
+            image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) },
+          }),
+        });
+        data = await response.json();
       }
-      if (screenshot !== staged || !unchangedDraft(request)) return;
-      const now = shared ? sendTarget(text).target : currentRoom();
-      if (shared && !sameCommandTarget(target, now)) {
-        staged.notice = screenshotStaleNotice;
-        return;
-      }
-      if ((!shared && now.busy) || now.waiting) {
-        staged.notice = screenshotBusyNotice;
-        return;
-      }
-      const body = JSON.stringify({
-        ...fence,
-        text,
-        image: { mimeType: staged.file.type, data: url.slice(url.indexOf(',') + 1) },
-      });
-      if (!consumeDraft(request)) return;
-      staged.sending = 'Sending screenshot…';
-      renderScreenshot();
-      const response = await fetch('/troutline/screenshot', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body,
-      });
-      data = await response.json();
-      const accepted =
-        data?.ok === true &&
-        typeof data.messageId === 'string' &&
-        data.messageId &&
-        (data.disposition === 'started' || (shared && data.disposition === 'queued'));
-      if (!accepted && data?.ok !== false) data = undefined;
     } catch {
-      // A lost HTTP receipt can still mean Pi received the whole prompt.
-      data = request.clearedRevision !== undefined ? undefined : { ok: false, error: 'image-read' };
-    } finally {
-      staged.sending = false;
-      if (data?.ok === true) {
-        // Retire the submitted file even if its channel was parked or a new caption was typed.
-        if (typeof data.messageId === 'string' && data.messageId)
-          void saveLocalScreenshot(data.messageId, staged.file);
-        const parked = drafts.get(staged.fence.channel);
-        if (parked?.screenshot === staged) parked.screenshot = undefined;
-        if (screenshot === staged) {
-          screenshot = undefined;
-          screenshotNotice = data.disposition === 'queued' ? screenshotQueued : screenshotStarted;
-        }
-      } else if (data || request.clearedRevision !== undefined) {
-        const error = data?.error;
-        const failures = {
-          'image-rejected': 'Pi rejected the screenshot prompt.',
-          'image-read': "Couldn't read the screenshot. Reattach it.",
-          'image-invalid': imageLimits,
-          'image-size': imageLimits,
-          'image-command': 'Use a plain caption, not a command.',
-          'image-recipient-list': 'A screenshot caption can address only one recipient.',
-          'image-upload-timeout': 'Upload timed out. Try again.',
-          'image-unsupported': "This model doesn't advertise image input. Switch models.",
-          stale: screenshotStaleNotice,
-          busy: screenshotBusyNotice,
-          pending: 'Screenshot not sent. Another session action is running.',
-          capacity: 'Screenshot not sent. This Pi’s board queue is full.',
-          unverified: "Couldn't verify Pi was ready. Screenshot not sent.",
-          origin: 'Send screenshots from the board page.',
-        };
-        const definite = Object.hasOwn(failures, error);
-        if (definite) staged.notice = failures[error];
-        else {
-          staged.notice = '';
-          staged.retryOutcome =
-            error === 'image-dropped'
-              ? 'Pi started a turn without an image.'
-              : "Couldn't confirm Pi started with an image.";
-        }
-        if (!shared) {
-          if (screenshot === staged && sameScreenshotTarget(staged.fence)) restoreDraft(request);
-        } else if (request.clearedRevision !== undefined) {
-          staged.retryTarget = target;
-          const roomNow = channels.find((c) => c.name === room.name);
-          const sameTarget = roomNow && sameCommandTarget(target, sendTarget(text, roomNow).target);
-          let restored;
-          if (definite && error !== 'stale' && sameTarget) {
-            if (screenshot === staged && sameScreenshotTarget(staged.fence))
-              restored = restoreDraft(request);
-            else {
-              const parked = drafts.get(room.name);
-              if (
-                parked?.screenshot === staged &&
-                parked.revision === request.clearedRevision &&
-                !parked.text
-              ) {
-                Object.assign(parked, { text, fence: request.fence });
-                restored = true;
-              }
-            }
-          }
-          if (!restored) {
-            // Keep only text locally. Never restore a possibly written caption.
-            localPrompts.set(Symbol(), {
-              channel: room.name,
-              roomId: room.roomId,
-              generation: fence.generation,
-              targetMemberId: target.memberId,
-              nickAtWrite: target.nick,
-              kind: 'chat',
-              assistant: false,
-              author: localNick,
-              draft: text || 'Screenshot (no caption)',
-              status: definite ? 'not sent' : 'image unconfirmed',
-              error: definite ? staged.notice : staged.retryOutcome + screenshotRetryCheck,
-              ts: new Date().toISOString(),
-            });
-            renderLocalPrompts();
-          }
-        }
+      if (!uploading) data = { ok: false, error: 'image-read' };
+    }
+    if (prompt.receipt || !localPrompts.has(prompt.submissionId)) {
+      if (unchangedImageComposer()) {
+        screenshotNotice = screenshotStarted;
+        renderScreenshot();
       }
-      renderScreenshot();
+      return;
+    }
+    const started =
+      data?.disposition === 'started' &&
+      data.promptAccepted === true &&
+      data.row?.id === data.messageId &&
+      matchesLocalPrompt(data.row, prompt);
+    const held = data?.disposition === 'queued' && data.promptAccepted === false && !data.row;
+    if (
+      data?.ok === true &&
+      typeof data.messageId === 'string' &&
+      data.messageId &&
+      (started || held)
+    ) {
+      prompt.messageId = data.messageId;
+      storePromptImage(prompt, data.messageId);
+      if (data.row) prompt.receipt = data.row;
+      else prompt.status = data.disposition;
+      if (unchangedImageComposer()) {
+        queuedScreenshot =
+          data.disposition === 'queued'
+            ? {
+                channel: room.name,
+                roomId: room.roomId,
+                id: data.messageId,
+                memberId: prompt.queueMemberId,
+              }
+            : undefined;
+        screenshotNotice = queuedScreenshot ? screenshotQueued : screenshotStarted;
+        renderScreenshot();
+      }
+    } else {
+      const failures = {
+        'image-rejected': 'Pi rejected the screenshot prompt.',
+        'image-read': "Couldn't read the screenshot.",
+        'image-invalid': imageLimits,
+        'image-size': imageLimits,
+        'image-command': 'Use a plain caption, not a command.',
+        'image-recipient-list': 'A screenshot caption can address only one recipient.',
+        'image-upload-timeout': 'Upload timed out.',
+        'image-unsupported': "This model doesn't advertise image input. Switch models.",
+        stale: screenshotStaleNotice,
+        busy: screenshotBusyNotice,
+        offline: controlErrors.offline,
+        pending: 'Screenshot not sent. Another session action is running.',
+        capacity: 'Screenshot not sent. This Pi’s board queue is full.',
+        'needs-reply': screenshotBusyNotice,
+        origin: 'Send screenshots from the board page.',
+      };
+      const definite = data?.ok === false && Object.hasOwn(failures, data.error);
+      prompt.status = definite ? 'not sent' : 'delivery unknown';
+      prompt.error = definite
+        ? failures[data.error]
+        : (data?.error === 'image-dropped'
+            ? 'Pi started a turn without an image.'
+            : "Couldn't confirm Pi started with an image.") + screenshotRetryCheck;
+      if (definite && data.error !== 'stale' && unchangedImageComposer()) {
+        prompt.restoreImage = () => {
+          if (!localPrompts.has(prompt.submissionId)) return;
+          if (
+            !unchangedImageComposer() ||
+            !sameScreenshotTarget(staged.fence) ||
+            !sameCommandTarget(target, currentTarget()) ||
+            !restoreDraft(request)
+          ) {
+            delete prompt.restoreImage;
+            prompt.error += ' The draft or destination changed. Reattach the image to a new draft.';
+            renderLocalPrompts();
+            return;
+          }
+          screenshot = staged;
+          staged.notice = '';
+          localPrompts.delete(prompt.submissionId);
+          renderLocalPrompts();
+          renderScreenshot();
+          composer.focus();
+        };
+      }
+      if (definite) delete prompt.imageFile;
+      // Keep only the four most recent failed attachments for explicit restore or late confirmation.
+      const recoverable = [...localPrompts.values()].filter(
+        (p) => p.restoreImage || (p.status === 'delivery unknown' && p.imageFile),
+      );
+      for (const old of recoverable.slice(0, -4)) {
+        delete old.restoreImage;
+        delete old.imageFile;
+        old.error += ' This tab no longer has the original image. Reattach it if you retry.';
+      }
+    }
+    const pinned = logPinned();
+    renderLocalPrompts();
+    if (pinned) log.scrollTop = log.scrollHeight;
+
+    function unchangedImageComposer() {
+      return (
+        request.navigation === navigation &&
+        request.clearedRevision === draftRevision &&
+        !composing &&
+        !screenshot &&
+        !composer.value
+      );
     }
   }
 
@@ -1717,6 +1849,7 @@ export function createIrc(board, history, selectRoom) {
     draftRevision++;
     closeStaleSessionDialog();
     const text = composer.value;
+    if (!composing && !event?.isComposing) updateScreenshotRecipient(text);
     const { target, kickAddress } = sendTarget(text);
     const room = currentRoom();
     const plain = /^[^/!]/.test(text.trimStart());
@@ -1771,7 +1904,15 @@ export function createIrc(board, history, selectRoom) {
           members: names.map((nick) => {
             const pinned = previous.find((m) => m.nick === nick);
             const m = room.members.find((m) => m.nick === nick);
-            return pinned ?? { nick, memberId: m?.id };
+            return (
+              (!fromNotice && pinned) || {
+                nick,
+                memberId: m?.id,
+                targetToken: m?.targetToken,
+                view: m?.controlView,
+                generation: m?.generation,
+              }
+            );
           }),
         };
       }
@@ -1784,6 +1925,7 @@ export function createIrc(board, history, selectRoom) {
             name: target?.name,
             generation: target?.generation,
             view: target?.controlView,
+            targetToken: target?.targetToken,
             ...targetFence(target),
             revision: target?.revision,
           };
@@ -1836,10 +1978,7 @@ export function createIrc(board, history, selectRoom) {
       !event.shiftKey &&
       event.key.toLowerCase() === 'c'
     ) {
-      if (
-        composer.selectionStart !== composer.selectionEnd ||
-        (!composer.value && (!screenshot || screenshot.sending))
-      )
+      if (composer.selectionStart !== composer.selectionEnd || (!composer.value && !screenshot))
         return;
       event.preventDefault();
       composer.value = '';
@@ -2044,6 +2183,7 @@ export function createIrc(board, history, selectRoom) {
 
   const controlErrors = {
     stale: 'Target changed. Refresh and edit the draft before retrying.',
+    idle: 'Pi is already idle.',
     unknown: 'Delivery unknown. Check this Pi session before resending.',
     capacity: 'No capacity available. Wait for a member or queue slot.',
     invalid: 'Enter a valid name, prompt, thinking level, or provider/model ID.',
@@ -2103,7 +2243,7 @@ export function createIrc(board, history, selectRoom) {
           status.tokens +
           ' tokens'
         : '';
-    showControlResult(nick + 'Thinking: ' + status.level + counts + state);
+    showControlResult('Session snapshot · ' + nick + 'Thinking: ' + status.level + counts + state);
   }
 
   function logPinned() {
@@ -2135,15 +2275,60 @@ export function createIrc(board, history, selectRoom) {
     log.prepend(el('bitchxSplash').content.cloneNode(true));
   }
 
-  function setQueuedSuffix(node, queued) {
+  function boardOutcome(id, memberId) {
+    const result = queueOutcomes.find((q) => q.id === id && q.memberId === memberId);
+    return {
+      'handed-off': 'handed to Pi',
+      dropped: 'dropped before delivery',
+      failed: 'Pi refused delivery',
+      unknown: 'delivery unknown',
+    }[result?.outcome];
+  }
+
+  function deliveryLabel(row) {
+    if (row.recipients?.length) {
+      if (!row.recipients.every((r) => r.outcome)) return '';
+      return row.recipients
+        .map(({ memberId, nick, outcome, disposition, error }) => {
+          const label =
+            outcome === 'held'
+              ? boardOutcome(row.id, memberId) || 'board-held at receipt'
+              : outcome === 'accepted' && disposition === 'queued'
+                ? 'queued in Pi at receipt'
+                : outcome === 'unknown'
+                  ? 'delivery unknown'
+                  : outcome === 'not sent' && error
+                    ? 'not sent: ' + (controlErrors[error] || error)
+                    : outcome;
+          return nick + ': ' + label;
+        })
+        .join('; ');
+    }
+    if (row.presentation === 'board-held') {
+      const outcome = boardOutcome(row.id, row.targetMemberId ?? currentRoom()?.id);
+      if (outcome) return outcome;
+      return queuedPromptIds.has(row.id) ? 'queued' : 'board-held at receipt';
+    }
+    if (queuedPromptIds.has(row.id)) return 'queued';
+    if (matchesLocalPrompt(row, nativeQueueReceipts.get(row.id))) return 'queued in Pi at receipt';
+    return '';
+  }
+
+  function setDeliveryLabel(node, text) {
     const body = node?.querySelector('.chat-body');
     if (!body) return;
     const suffix = body.querySelector('.prompt-suffix');
-    if (queued && !suffix) {
-      const label = workerUiText('span', ' [queued]');
+    if (!text) {
+      if (suffix) body.removeChild(suffix);
+      return;
+    }
+    const label = suffix ?? workerUiText('span', '');
+    const content = ' [' + text + ']';
+    if (label.textContent !== content) label.textContent = content;
+    if (!suffix) {
       label.className = 'prompt-suffix';
       body.appendChild(label);
-    } else if (!queued && suffix) body.removeChild(suffix);
+    }
   }
 
   function renderQueuedPrompts() {
@@ -2156,14 +2341,26 @@ export function createIrc(board, history, selectRoom) {
     const next = new Set(matchesLog ? room.queuedPromptIds : undefined);
     const removed = [...queuedPromptIds].filter((id) => !next.has(id));
     const added = [...next].filter((id) => !queuedPromptIds.has(id));
-    if (!removed.length && !added.length) return;
+    const outcomes = (matchesLog && room.queueOutcomes) || [];
+    if (
+      !removed.length &&
+      !added.length &&
+      JSON.stringify(outcomes) === JSON.stringify(queueOutcomes)
+    )
+      return;
+    const changed = new Set([
+      ...removed,
+      ...added,
+      ...queueOutcomes.map((q) => q.id),
+      ...outcomes.map((q) => q.id),
+    ]);
     const pinned = logPinned();
-    for (const id of removed) setQueuedSuffix(displayed.get(id)?.node, false);
-    for (const id of added) {
-      const entry = displayed.get(id);
-      if (!entry?.row.recipients) setQueuedSuffix(entry?.node, true);
-    }
     queuedPromptIds = next;
+    queueOutcomes = outcomes;
+    for (const id of changed) {
+      const entry = displayed.get(id);
+      if (entry && !entry.recalled) setDeliveryLabel(entry.node, deliveryLabel(entry.row));
+    }
     if (next.has(pasteState?.rowId) || pasteState?.rows?.some((row) => next.has(row.id)))
       el('pasteDialog').close();
     renderLocalPrompts();
@@ -2355,18 +2552,40 @@ export function createIrc(board, history, selectRoom) {
     return (
       prompt.channel === name &&
       prompt.roomId === roomId &&
-      (!!roomId || prompt.generation === (generation ?? null))
+      (!!roomId || prompt.startingSession || prompt.generation === (generation ?? null))
     );
+  }
+
+  function newSubmissionId() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('');
+  }
+
+  function storePromptImage(prompt, messageId) {
+    if (!prompt.imageFile) return;
+    void saveLocalScreenshot(messageId, prompt.imageFile);
+    delete prompt.imageFile;
   }
 
   function matchesLocalPrompt(row, prompt) {
     return (
       prompt &&
       row?.submissionId === prompt.submissionId &&
+      (prompt.recipients ||
+        prompt.startingSession ||
+        prompt.generation === (row.generation ?? null)) &&
       samePromptChannel(prompt, row.channel, row.roomId, row.generation) &&
       row.targetMemberId === prompt.targetMemberId &&
       row.kind === 'chat' &&
       row.assistant === false &&
+      (!prompt.image ||
+        (row.presentation === 'screenshot' &&
+          typeof row.id === 'string' &&
+          !!row.id &&
+          row.text === prompt.imageMarker &&
+          (!prompt.roomId || (Number.isSafeInteger(row.roomSequence) && row.roomSequence > 0)) &&
+          (!prompt.messageId || prompt.messageId === row.id))) &&
       (!prompt.recipients ||
         (Array.isArray(row.recipients) &&
           row.text === prompt.text &&
@@ -2386,8 +2605,20 @@ export function createIrc(board, history, selectRoom) {
   }
 
   function acceptPromptEcho(row) {
-    if (matchesLocalPrompt(row, localPrompts.get(row.submissionId)))
-      return localPrompts.delete(row.submissionId);
+    const prompt = localPrompts.get(row.submissionId);
+    if (!matchesLocalPrompt(row, prompt)) return;
+    if (prompt.image) {
+      storePromptImage(prompt, row.id);
+      if (
+        queuedScreenshot?.id === row.id &&
+        row.channel === currentChannel &&
+        screenshotNotice === screenshotQueued
+      ) {
+        screenshotNotice = screenshotStarted;
+        renderScreenshot();
+      }
+    }
+    return localPrompts.delete(row.submissionId);
   }
 
   function appendLog(node) {
@@ -2398,7 +2629,7 @@ export function createIrc(board, history, selectRoom) {
     localRows.replaceChildren();
     for (const [id, prompt] of localPrompts) {
       const { receipt } = prompt;
-      const failed = !receipt && prompt.status !== 'sending';
+      const failed = !receipt && ['not sent', 'delivery unknown'].includes(prompt.status);
       if (
         failed &&
         currentChannel === 'lobby' &&
@@ -2445,20 +2676,37 @@ export function createIrc(board, history, selectRoom) {
           });
         continue;
       }
-      if (failed && prompt.recipients && prompt.status === 'not sent')
-        appendListRejection(prompt, localRows);
+      const queueLabel =
+        prompt.messageId &&
+        (boardOutcome(prompt.messageId, prompt.queueMemberId) ||
+          (prompt.status === 'queued' &&
+            !queuedPromptIds.has(prompt.messageId) &&
+            'board-held at receipt'));
       const node = appendMsgDom(
-        receipt ?? (failed && !prompt.quote ? { ...prompt, text: prompt.draft } : prompt),
+        receipt ??
+          ((failed || queueLabel) && !prompt.quote ? { ...prompt, text: prompt.draft } : prompt),
         localRows,
       );
-      if (!receipt && (failed || !prompt.recipients)) {
-        const label = workerUiText('span', ' [' + prompt.status + ']');
+      if (!receipt) {
+        const label = workerUiText('span', ' [' + (queueLabel || prompt.status) + ']');
         label.className = 'prompt-suffix';
         node.querySelector('.chat-body').appendChild(label);
-        if (failed && !prompt.blocked?.length) {
-          const reason = workerUiText('span', ' ' + prompt.error);
+        if (failed) {
+          const error = prompt.blocked?.length
+            ? prompt.blocked
+                .map(({ nick, error }) => nick + ': ' + (controlErrors[error] || error))
+                .join('; ')
+            : prompt.error;
+          const reason = workerUiText('span', ' ' + error);
           reason.className = 'prompt-error';
           node.appendChild(reason);
+        }
+        if (prompt.restoreImage) {
+          const restore = workerUiText('button', 'Restore image and caption');
+          restore.type = 'button';
+          restore.className = 'queue-recall';
+          restore.onclick = prompt.restoreImage;
+          node.appendChild(restore);
         }
       }
     }
@@ -2639,9 +2887,7 @@ export function createIrc(board, history, selectRoom) {
             : value;
       const text = state.origin + '\n\n' + quote;
       const generation = target.generation ?? null;
-      const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-        byte.toString(16).padStart(2, '0'),
-      ).join('');
+      const submissionId = newSubmissionId();
       const body = JSON.stringify({
         channel: target.name,
         view: target.controlView,
@@ -2898,34 +3144,20 @@ export function createIrc(board, history, selectRoom) {
     if (parent !== localRows && (m.id || m.kind === 'chat'))
       displayed.set(m.id || div, { row: m, node: div, refreshScreenshotMarker });
     void refreshScreenshotMarker?.();
-    if (!m.recipients && m.id && queuedPromptIds.has(m.id)) setQueuedSuffix(div, true);
+    if (m.kind === 'chat' && m.id) {
+      const label = deliveryLabel(m);
+      if (label) setDeliveryLabel(div, label);
+    }
     if (m.presentation === 'board-held') renderRecallButton(displayed.get(m.id));
     if (presentation?.type === 'queue-recall') {
       const entry = displayed.get(presentation.rowId);
       if (entry) {
         entry.recalled = true;
-        setQueuedSuffix(entry.node, false);
+        setDeliveryLabel(entry.node, '');
         const label = workerUiText('span', ' [recalled before delivery]');
         label.className = 'recalled-suffix';
         (entry.node.querySelector('.chat-body') || entry.node).appendChild(label);
         renderRecallButton(entry);
-      }
-    }
-    // Render exceptions from the saved receipt without rewriting the chat line or logging them twice.
-    for (const { nick, outcome, error } of m.recipients ?? []) {
-      if (outcome === 'unknown')
-        appendSendEvent(m.channel, nick, 'Delivery unconfirmed. Check before resending.', {
-          parent,
-          ts: m.ts,
-        });
-      if (outcome === 'not sent') {
-        const reason = controlErrors[error] || error;
-        appendSendEvent(
-          m.channel,
-          nick,
-          reason ? 'Prompt not sent (' + reason.replace(/\.$/, '') + ').' : 'Prompt not sent.',
-          { parent, ts: m.ts },
-        );
       }
     }
     return div;
@@ -3114,7 +3346,22 @@ export function createIrc(board, history, selectRoom) {
     if (!sameHistoryFence(room, fence)) return switchChannel(name);
     const pinned = logPinned(),
       scrollTop = log.scrollTop;
+    let anchor;
     if (snapshot) {
+      if (!pinned) {
+        // The snapshot recreates the rows, so keep a visible row by ID, not by DOM node.
+        const nextIds = new Set(snapshot.msgs.map((msg) => msg.id));
+        const { top } = log.getBoundingClientRect();
+        const bottom = top + log.clientHeight;
+        for (const [id, { node }] of displayed) {
+          if (!nextIds.has(id)) continue;
+          const bounds = node.getBoundingClientRect();
+          if (bounds.bottom > bounds.top && bounds.bottom > top && bounds.top < bottom) {
+            anchor = { id, offset: bounds.top - top };
+            break;
+          }
+        }
+      }
       if (pasteState?.rows) el('pasteDialog').close();
       if (connection === connectionEpoch) tailSequence = snapshot.through;
       for (const node of historyNodes) log.removeChild(node);
@@ -3153,7 +3400,14 @@ export function createIrc(board, history, selectRoom) {
     }
     renderRecipient();
     renderScreenshot();
-    log.scrollTop = pinned ? log.scrollHeight : scrollTop;
+    if (pinned) log.scrollTop = log.scrollHeight;
+    else {
+      const bounds = anchor && displayed.get(anchor.id)?.node.getBoundingClientRect();
+      log.scrollTop =
+        bounds && bounds.bottom > bounds.top
+          ? log.scrollTop + bounds.top - log.getBoundingClientRect().top - anchor.offset
+          : scrollTop;
+    }
   }
 
   async function loadChannels(signal) {
@@ -3383,11 +3637,24 @@ export function createIrc(board, history, selectRoom) {
         typeof row.author === 'string'
       ) {
         prompt.receipt = row;
+        if (!row.recipients && result.promptAccepted === true && result.disposition === 'queued') {
+          nativeQueueReceipts.set(row.id, {
+            submissionId: row.submissionId,
+            channel: row.channel,
+            roomId: row.roomId,
+            targetMemberId: row.targetMemberId,
+            generation: row.generation ?? null,
+          });
+          if (nativeQueueReceipts.size > historyCacheRows)
+            nativeQueueReceipts.delete(nativeQueueReceipts.keys().next().value);
+          const entry = displayed.get(row.id);
+          if (entry) setDeliveryLabel(entry.node, deliveryLabel(entry.row));
+        }
         rememberSentPrompt(prompt, result);
       } else if (
         result?.ok === false &&
         typeof result.error === 'string' &&
-        !['unknown', 'timeout'].includes(result.error)
+        !['unknown', 'timeout', 'disconnected'].includes(result.error)
       ) {
         status = 'not sent';
         stale = !!(prompt.roomId || prompt.quote) && result.error === 'stale';
@@ -3407,7 +3674,6 @@ export function createIrc(board, history, selectRoom) {
     const pinned = logPinned();
     renderLocalPrompts();
     if (pinned) log.scrollTop = log.scrollHeight;
-    if (stale) await refreshChatRoster();
     if (prompt.receipt || !localPrompts.has(prompt.submissionId)) return { status: 'accepted' };
     return { status, error, stale };
   }
@@ -3427,8 +3693,9 @@ export function createIrc(board, history, selectRoom) {
     renderLocalPrompts();
     log.scrollTop = log.scrollHeight;
     const result = await postPrompt(prompt, body);
-    // A mixed list receipt is history. A missing or stale receipt cannot restore a draft.
-    if (result.status !== 'not sent' || result.stale) return;
+    // Only an explicit /notice can restore its rejected command draft.
+    if (prompt.presentation !== 'channel-notice' || result.status !== 'not sent' || result.stale)
+      return;
     const room = channels.find((c) => c.name === request.channel);
     if (!room || !samePromptTargets(retryPrompt, sendTarget(request.text, room))) return;
     const { targets, revision } = retryPrompt;
@@ -3475,9 +3742,17 @@ export function createIrc(board, history, selectRoom) {
       binding.roomId !== roomId ||
       binding.revision !== revision ||
       binding.members.length !== targets.length ||
-      targets.some(
-        (t, i) => t.memberId !== binding.members[i].memberId || t.nick !== binding.members[i].nick,
-      )
+      targets.some((t, i) => {
+        const member = binding.members[i];
+        return (
+          t.memberId !== member.memberId ||
+          t.nick !== member.nick ||
+          (revision === undefined &&
+            (t.targetToken !== member.targetToken ||
+              t.controlView !== member.view ||
+              t.generation !== member.generation))
+        );
+      })
     ) {
       return {
         ok: false,
@@ -3504,9 +3779,7 @@ export function createIrc(board, history, selectRoom) {
       view: controlView ?? null,
       generation: generation ?? null,
     }));
-    const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-      byte.toString(16).padStart(2, '0'),
-    ).join('');
+    const submissionId = newSubmissionId();
     const body = JSON.stringify({
       channel,
       roomId,
@@ -3547,6 +3820,11 @@ export function createIrc(board, history, selectRoom) {
     const connection = connectionEpoch;
     const sharedChat =
       (plain || notice) && !!(currentRoom()?.roomId || draft?.roomId || draft?.chatRecipient);
+    if (
+      plain &&
+      (!controlsConnected || reconciling || rosterNeedsRefresh || !currentRoom() || !draft)
+    )
+      return { ok: false, error: 'Wait for a verified destination before sending.' };
     if (sharedChat && (disconnected || rosterNeedsRefresh)) {
       const refreshed = await refreshChatRoster();
       if (!unchangedDraft(request) || connection !== connectionEpoch) return;
@@ -3561,6 +3839,25 @@ export function createIrc(board, history, selectRoom) {
       exportFormat,
     } = sendTarget(text);
     if (error) return { ok: false, error, blocked };
+    if (plain && targets?.some((t) => t.waiting))
+      return {
+        ok: false,
+        error: 'needs-reply',
+        blocked: targets
+          .filter((t) => t.waiting)
+          .map((t) => ({ nick: t.nick, error: 'needs-reply' })),
+      };
+    if (
+      plain &&
+      (targets ?? [resolved]).some(
+        (t) =>
+          !['owned', 'attached'].includes(t.type) ||
+          (t.roomId && (!t.memberId || !t.targetToken)) ||
+          (t.type === 'attached' && (!t.online || !t.controlView)) ||
+          (t.type === 'owned' && !t.controlView && !t.targetToken),
+      )
+    )
+      return { ok: false, error: 'offline' };
     if (
       (plain || notice) &&
       draft?.retryPrompt &&
@@ -3730,24 +4027,26 @@ export function createIrc(board, history, selectRoom) {
     if (plain) {
       const payload = shared ? addressPrompt(text, target.name).payload : text.trim();
       const utf8 = new TextEncoder();
-      if (shared && (!isPlainPrompt(payload) || utf8.encode(text).length > 32768))
+      if (
+        !isPlainPrompt(payload) ||
+        utf8.encode(text).length > (target.type === 'attached' && !shared ? 65536 : 32768)
+      )
         return { ok: false, error: 'invalid' };
-      const submissionId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-        byte.toString(16).padStart(2, '0'),
-      ).join('');
+      const submissionId = newSubmissionId();
       const channel = target.name;
       const body = JSON.stringify({
         channel,
         view,
         generation,
         ...targetFence(target),
+        ...(!shared && target.targetToken && { targetToken: target.targetToken }),
         text,
         author: localNick,
         submissionId,
       });
       if (utf8.encode(body).length > (shared ? 65536 : 8 * 1024 * 1024))
         return { ok: false, error: 'invalid' };
-      if (shared && target.waiting) return { ok: false, error: 'needs-reply' };
+      if (target.waiting) return { ok: false, error: 'needs-reply' };
       if (sharedChat) {
         if (draft?.chatRecipient === null) {
           if (
@@ -3760,7 +4059,12 @@ export function createIrc(board, history, selectRoom) {
             )
           )
             return;
-        } else if (!sameChatRecipient(draft?.chatRecipient, target)) {
+        } else if (
+          !sameChatRecipient(draft?.chatRecipient, target) ||
+          draft.view !== target.controlView ||
+          draft.generation !== target.generation ||
+          draft.targetToken !== target.targetToken
+        ) {
           return {
             ok: false,
             error: 'The draft recipient changed. Check the roster before sending.',
@@ -3776,7 +4080,11 @@ export function createIrc(board, history, selectRoom) {
           now.waiting !== target.waiting
         )
           return;
-      } else if (staleDraft) {
+      } else if (
+        staleDraft ||
+        draft.view !== target.controlView ||
+        draft.targetToken !== target.targetToken
+      ) {
         if (draft.name !== channel && target.type === 'attached' && !view)
           return { ok: false, error: 'offline' };
         const destination =
@@ -3807,6 +4115,7 @@ export function createIrc(board, history, selectRoom) {
         roomId: target.roomId,
         targetMemberId: target.memberId,
         generation: generation ?? null,
+        startingSession: target.type === 'owned' && !generation && !view,
         nickAtWrite: target.nick,
         kind: 'chat',
         assistant: false,
@@ -4228,11 +4537,32 @@ export function createIrc(board, history, selectRoom) {
           appendMsgDom({ channel: currentChannel, kind: 'system', text: summary });
           if (pinned) log.scrollTop = log.scrollHeight;
         } else if (data.sessionStatus) showSessionStatus(data.sessionStatus);
-        else if (clearQueue)
+        else if (clearQueue || ['/stop', '/abort'].includes(cmd)) {
+          const nick = request.target?.nick || request.channel;
+          const boardCounts =
+            Number.isInteger(data.boardDropped) && Number.isInteger(data.alreadyDispatched)
+              ? ' ' +
+                data.boardDropped +
+                ' board-held dropped; ' +
+                data.alreadyDispatched +
+                ' already dispatched.'
+              : '';
           showControlResult(
-            'Cleared ' + data.steering + ' steering and ' + data.followUp + ' follow-up messages.',
+            clearQueue
+              ? nick +
+                  ': Cleared ' +
+                  data.steering +
+                  ' steering and ' +
+                  data.followUp +
+                  ' follow-up messages.' +
+                  boardCounts
+              : 'Stopped ' +
+                  nick +
+                  '.' +
+                  boardCounts +
+                  (Number.isInteger(data.retained) ? ' ' + data.retained + ' retained in Pi.' : ''),
           );
-        else if (token.toLowerCase() === '/followup')
+        } else if (token.toLowerCase() === '/followup')
           showControlResult(
             data.disposition === 'queued'
               ? 'Pi queued the follow-up.'
@@ -4269,6 +4599,7 @@ export function createIrc(board, history, selectRoom) {
       loadingHistory.pending.push(msg);
       const prompt = localPrompts.get(msg.submissionId);
       if (matchesLocalPrompt(msg, prompt)) {
+        if (prompt.image) storePromptImage(prompt, msg.id);
         prompt.receipt = msg;
         renderLocalPrompts();
         if (pinned) log.scrollTop = log.scrollHeight;

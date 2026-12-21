@@ -102,9 +102,11 @@ async function openAgent(start, reports) {
     slashNames = [],
     write = Promise.resolve(),
     scheduled = false,
-    controlling = false;
+    controlling = false,
+    admissions = 0;
   const questions = new Map();
   const choices = new Map();
+  let modelRevision = 0;
   const send = (method, value) => {
     const next = write.then(() => {
       if (!closed) return reports[method]({ ...value, incarnation: start.incarnation }, ctx);
@@ -285,7 +287,7 @@ async function openAgent(start, reports) {
       const abort = session.abort();
       ui.cancel();
       await abort;
-      return { ok: true };
+      return { ok: true, retained: session.pendingMessageCount };
     }
     if (action === 'status') {
       const stats = session.getSessionStats();
@@ -311,7 +313,11 @@ async function openAgent(start, reports) {
     try {
       if (choice) {
         const selected = choices.get(choice);
-        if (selected?.action !== action || selected.sessionId !== sessionId)
+        if (
+          selected?.action !== action ||
+          selected.sessionId !== sessionId ||
+          (action === 'thinking' && selected.modelRevision !== modelRevision)
+        )
           return refused('stale');
         if (
           action === 'resume' &&
@@ -348,7 +354,7 @@ async function openAgent(start, reports) {
           ok: true,
           choices: options.slice(0, 256).map(([value, label, savedId]) => {
             const key = randomUUID();
-            choices.set(key, { action, value, sessionId, savedId });
+            choices.set(key, { action, value, sessionId, savedId, modelRevision });
             return {
               value: key,
               label,
@@ -388,7 +394,11 @@ async function openAgent(start, reports) {
             (m) => m.provider + '/' + m.id === argument,
           );
           if (!model) return refused('settings-empty');
+          const previous = session.model;
           await session.setModel(model);
+          // Thinking choices depend on the model that offered them, even after a round trip.
+          if (previous?.provider !== session.model?.provider || previous?.id !== session.model?.id)
+            modelRevision++;
           break;
         }
         case 'thinking':
@@ -437,11 +447,17 @@ async function openAgent(start, reports) {
       return null;
     },
     control,
-    prompt({ text, sessionId, mode, image }) {
+    prompt({ text, sessionId, mode, image, imageModel, pendingLimit }) {
       if (session.sessionId !== sessionId) return refused('stale');
       if (ui.waiting) return refused('needs-reply');
       if (binding || controlling || session.isCompacting) return refused('busy');
       if (image && !session.model?.input.includes('image')) return refused('image-unsupported');
+      if (
+        image &&
+        (imageModel?.provider !== session.model.provider ||
+          imageModel?.modelId !== session.model.id)
+      )
+        return refused('stale');
       const slash = text.startsWith('/');
       if (slash) {
         const name = text.split(' ', 1)[0].slice(1);
@@ -461,6 +477,13 @@ async function openAgent(start, reports) {
           }
         }
       }
+      // Include concurrent preflights: the board's last activity report can lag a native receipt.
+      if (
+        !slash &&
+        admissions + (session.isStreaming ? session.pendingMessageCount : 0) >= pendingLimit
+      )
+        return refused('capacity');
+      admissions++;
       return new Promise((resolve) => {
         let stopObserving;
         const native = session;
@@ -492,7 +515,8 @@ async function openAgent(start, reports) {
         void run.then(
           () => {
             stopObserving?.();
-            resolve(image ? refused('unverified') : { ok: true, disposition: 'handled' });
+            // Completion without this prompt's preflight receipt is not evidence of acceptance.
+            resolve(refused('unverified'));
           },
           (error) => {
             stopObserving?.();
@@ -500,7 +524,7 @@ async function openAgent(start, reports) {
             resolve(refused('failed'));
           },
         );
-      });
+      }).finally(() => admissions--);
     },
     async dialog({ revision, token, answer }) {
       if (token) {

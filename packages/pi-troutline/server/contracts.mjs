@@ -110,13 +110,25 @@ const memberFields = {
   turnStart: union([num(), nul()]),
   startup: opt(obj({ id: str(), nick: str(), elapsedMs: num() })),
 };
+const queueFields = {
+  queuedPromptIds: arr(str()),
+  recallablePromptIds: arr(str()),
+  queueOutcomes: opt(
+    arr(
+      obj({
+        id: str(),
+        memberId: str(),
+        outcome: oneOf('handed-off', 'dropped', 'failed', 'unknown'),
+      }),
+    ),
+  ),
+};
 const channels = arr(
   union([
     obj({
       ...roomFields,
       ...memberFields,
-      queuedPromptIds: arr(str()),
-      recallablePromptIds: arr(str()),
+      ...queueFields,
     }),
     obj({
       ...roomFields,
@@ -127,8 +139,7 @@ const channels = arr(
       busy: bool(),
       waiting: bool(),
       status: str(),
-      queuedPromptIds: arr(str()),
-      recallablePromptIds: arr(str()),
+      ...queueFields,
     }),
     obj({
       ...roomFields,
@@ -293,7 +304,9 @@ export const Owned = remote('troutline.owned', {
         text: str(),
         sessionId: str(),
         mode: oneOf('prompt', 'steer', 'followUp'),
+        pendingLimit: int(),
         image: opt(Image),
+        imageModel: opt(obj({ provider: str(), modelId: str() })),
       }),
       reply,
     ),

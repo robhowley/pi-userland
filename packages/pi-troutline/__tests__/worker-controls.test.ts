@@ -7,6 +7,7 @@ import { harness, setupBoard } from './board-fixture.ts';
 import { waitFor } from './harness.mjs';
 import { workerUiProof } from './smoke-worker-ui.mjs';
 import { sdkRoom } from './sdk-test-room.ts';
+import { png } from './screenshot-fixtures.mjs';
 
 describe('native action deadlines', () => {
   beforeEach(() => {
@@ -520,13 +521,30 @@ test('named slap aborts the intended live native run and leaves the primary runn
       ok: false,
       error: 'stale',
     });
+    expect(await send('review: SMOKE-NATIVE', 'review')).toMatchObject({
+      disposition: 'queued',
+      promptAccepted: true,
+    });
+    expect(await send('review: not delivered', 'review', { image: png })).toMatchObject({
+      disposition: 'queued',
+      promptAccepted: false,
+    });
     slap = send('/slap review', 'review');
     const aborts = () => fs.readFile(path.join(h.root, 'aborts'), 'utf8').catch(() => '');
     await waitFor(async () => (await aborts()).includes(guest), 'guest abort signal');
     expect(await aborts()).toBe(guest + '\n');
     expect(member().busy).toBe(true);
     await fs.rm(gate);
-    expect(await slap).toMatchObject({ ok: true });
+    const stopped = await slap;
+    const status = (await send('/session review', 'review')) as {
+      sessionStatus: { pending: number };
+    };
+    expect(stopped).toMatchObject({
+      ok: true,
+      boardDropped: 1,
+      alreadyDispatched: 0,
+      retained: status.sessionStatus.pending,
+    });
     await waitFor(
       () =>
         rows().some(

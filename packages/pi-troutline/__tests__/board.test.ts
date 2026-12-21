@@ -9,6 +9,7 @@ import { HostControl, RoomBoard, Terminal } from '../server/contracts.mjs';
 import { browserLink } from '../server/host-client.mjs';
 import { alive, expectNoBonjour, extension, harness, lan, setupBoard } from './board-fixture.ts';
 import { boardScript, setup, waitFor } from './harness.mjs';
+import { png } from './screenshot-fixtures.mjs';
 
 test('Chord history returns only the latest 120 rows, preserving Unicode, long text and order after restart', async () => {
   await setupBoard();
@@ -404,7 +405,7 @@ test('stop cancels a native startup prompt without replaying it on the next Retu
   await fs.writeFile(gate, '');
   await fs.writeFile(
     path.join(harness.env.PI_CODING_AGENT_DIR, 'extensions', 'gate.ts'),
-    `import fs from 'node:fs';import path from 'node:path';import {setTimeout as delay} from 'node:timers/promises';export default pi=>pi.on('session_start',async()=>{const gate=path.join(process.env.TMPDIR,'startup-gate');fs.writeFileSync(gate+'.waiting','');const end=Date.now()+10000;while(fs.existsSync(gate)&&Date.now()<end)await delay(10);});`,
+    `import fs from 'node:fs';import path from 'node:path';import {setTimeout as delay} from 'node:timers/promises';export default pi=>pi.on('session_start',async(_,ctx)=>{ctx.ui.setStatus('starting','Loading');const gate=path.join(process.env.TMPDIR,'startup-gate');fs.writeFileSync(gate+'.waiting','');const end=Date.now()+10000;while(fs.existsSync(gate)&&Date.now()<end)await delay(10);});`,
   );
   await harness.startBoard();
   const c = await harness.chord();
@@ -424,16 +425,38 @@ test('stop cancels a native startup prompt without replaying it on the next Retu
     const send = (text: string) =>
       c.send({ channel: 'work', view: room().controlView, generation: room().generation, text });
     expect(await send('/stop')).toMatchObject({ ok: true });
-    const accepted = send('SMOKE-R');
+    await waitFor(
+      () => room().generation && room().readout,
+      'selected conversation and model before binding',
+    );
+    const cold = {
+      channel: 'work',
+      view: room().controlView,
+      generation: room().generation,
+      targetToken: room().targetToken,
+    };
+    expect(await c.send({ ...cold, targetToken: 'replaced', text: 'stale target' })).toMatchObject({
+      ok: false,
+      error: 'stale',
+    });
+    expect(await c.send({ ...cold, text: 'SMOKE-IMAGE', image: png })).toMatchObject({
+      ok: true,
+      disposition: 'queued',
+      promptAccepted: false,
+    });
+    const accepted = await c.send({ ...cold, text: 'SMOKE-R' });
+    expect(accepted).toMatchObject({ ok: true, disposition: 'queued', promptAccepted: false });
     await fs.unlink(gate);
-    expect(await accepted).toMatchObject({ ok: true });
     const log = await c.transcript('work');
     await waitFor(
       () => log.rows.value.some((r) => r.text === 'Fresh review reply') && !room().busy,
       'next startup input completed',
     );
-    expect(log.rows.value.filter((r) => r.kind === 'chat').map((r) => r.text)).toEqual([
-      'SMOKE-R',
+    expect(log.rows.value.filter((r) => r.presentation === 'screenshot')).toMatchObject([
+      { text: 'SMOKE-IMAGE\n[image attached]' },
+    ]);
+    expect(log.rows.value.filter((r) => r.assistant).map((r) => r.text)).toEqual([
+      'Image received',
       'Fresh review reply',
     ]);
     const exported = (await send('/export --jsonl')) as { content: string };
@@ -445,7 +468,13 @@ test('stop cancels a native startup prompt without replaying it on the next Retu
         .map((l) => JSON.parse(l))
         .filter((e) => e.message?.role === 'user')
         .map((e) => e.message.content),
-    ).toEqual([[{ type: 'text', text: 'SMOKE-R' }]]);
+    ).toEqual([
+      [
+        { type: 'text', text: 'SMOKE-IMAGE' },
+        { type: 'image', ...png },
+      ],
+      [{ type: 'text', text: 'SMOKE-R' }],
+    ]);
   } finally {
     await fs.rm(gate, { force: true });
     await c.close();
