@@ -3007,6 +3007,7 @@ test.each(['newer caption', 'member replaced', 'navigation', 'lost upload'])(
 test.each([
   'live then lost receipt',
   'queued then marker',
+  'queued then handed off before marker',
   'queued then dropped',
   'started with marker',
   'started without marker',
@@ -3163,11 +3164,26 @@ test.each([
       expect(node('screenshotNotice').textContent).toBe('Pi started a turn with an image.');
       message(marker);
     }
-    if (mode === 'queued then marker') {
+    if (mode.startsWith('queued then')) {
       roster([lobby, { ...room, queuedPromptIds: ['image-id'] }]);
       expect(node('localPrompts').textContent).toContain('[queued]');
+      expect(node('screenshotNotice').textContent).toBe('Screenshot queued at the board.');
+      if (mode === 'queued then handed off before marker') {
+        roster([
+          lobby,
+          {
+            ...room,
+            queueOutcomes: [{ id: 'image-id', memberId: room.id, outcome: 'handed-off' }],
+          },
+        ]);
+        expect(node('screenshotNotice').textContent).toBe('');
+        expect(node('screenshotDraft').hidden).toBe(true);
+        expect(node('localPrompts').children).toEqual([]);
+        roster([lobby, room]);
+        expect(node('localPrompts').children).toEqual([]);
+      }
       message(marker);
-      expect(node('screenshotNotice').textContent).toBe('Pi started a turn with an image.');
+      expect(node('screenshotNotice').textContent).toBe('');
     }
     if (mode === 'unknown then history') {
       expect(node('localPrompts').textContent).toContain('[delivery unknown]');
@@ -3489,50 +3505,116 @@ test('flat transcript lists keep literal trailing tabs, complex Markdown stays l
   expect(bodies().map((el) => el.textContent)).toEqual(inputs);
 });
 
-test('mixed list receipts keep one row with each named result; board outcomes cannot transfer between members', async () => {
-  const gate = submitGate();
-  const { node, submit, roster } = await mountIrc({
+test.each([
+  ['handed-off', ''],
+  ['failed', ' [Pi refused delivery]'],
+  ['dropped', ' [dropped before delivery]'],
+  ['unknown', ' [delivery unknown]'],
+])('a single board-held prompt leaving the queue: %s', async (outcome, suffix) => {
+  const room = { ...work, id: primary.id, roomId: shared.roomId };
+  const row = {
+    id: 'held',
+    channel: room.name,
+    roomId: room.roomId,
+    roomSequence: 1,
+    generation: room.generation,
+    kind: 'chat',
+    assistant: false,
+    author: 'rob',
+    text: 'held prompt',
+    presentation: 'board-held',
+  };
+  const { node, roster, message } = await mountIrc({
     initialChannel: 'work',
-    channels: [shared],
-    send: async (p) => {
-      await gate.promise;
-      return {
-        ok: true,
-        row: {
-          id: 'multi',
-          submissionId: p['submissionId'],
-          roomSequence: 1,
-          channel: 'work',
-          roomId: shared.roomId,
-          kind: 'chat',
-          assistant: false,
-          author: 'rob',
-          text: 'same',
-          recipients: [
-            { nick: 'work', memberId: primary.id, outcome: 'held' },
-            { nick: 'review', memberId: guest.id, outcome: 'unknown' },
-          ],
-        },
-      };
-    },
+    channels: [room],
   });
-  const sending = submit('work,review: same');
-  expect(node('localPrompts').children).toHaveLength(1);
-  expect(node('localPrompts').textContent).toContain('[sending]');
-  gate.resolve();
-  await sending;
-  roster([{ ...shared, queueOutcomes: [{ id: 'multi', memberId: guest.id, outcome: 'dropped' }] }]);
-  expect(node('localPrompts').textContent).toContain(
-    'work: board-held at receipt; review: delivery unknown',
-  );
-  roster([
-    { ...shared, queueOutcomes: [{ id: 'multi', memberId: primary.id, outcome: 'handed-off' }] },
-  ]);
-  expect(node('localPrompts').textContent).toContain(
-    'work: handed to Pi; review: delivery unknown',
-  );
-  expect(node('input').value).toBe('');
+  message(row);
+  const transcript = node('log').children.find((el) => el.querySelector('.chat-body'))!;
+  roster([{ ...room, queuedPromptIds: [row.id], recallablePromptIds: [row.id] }]);
+  expect(transcript.querySelector('.chat-body')?.textContent).toBe('held prompt [queued]');
+  expect(transcript.children.some((el) => el.textContent === 'Recall to edit')).toBe(true);
+  roster([{ ...room, queueOutcomes: [{ id: row.id, memberId: room.id, outcome }] }]);
+  expect(transcript.querySelector('.chat-body')?.textContent).toBe('held prompt' + suffix);
+  expect(transcript.children.some((el) => el.textContent === 'Recall to edit')).toBe(false);
+  expect(node('localPrompts').children).toEqual([]);
+
+  roster([room]); // The bounded roster no longer includes this outcome.
+  expect(transcript.querySelector('.chat-body')?.textContent).toBe('held prompt');
+  const reloaded = await mountIrc({
+    initialChannel: 'work',
+    channels: [room],
+    history: async () => [row],
+  });
+  const saved = reloaded.node('log').children.find((el) => el.querySelector('.chat-body'))!;
+  expect(saved.querySelector('.chat-body')?.textContent).toBe('held prompt');
 });
+
+test.each(['unknown', 'held'])(
+  'mixed list receipts preserve the other recipient (%s) through handoff and outcome eviction',
+  async (otherOutcome) => {
+    const gate = submitGate();
+    const row = {
+      id: 'multi',
+      roomSequence: 1,
+      channel: 'work',
+      roomId: shared.roomId,
+      kind: 'chat',
+      assistant: false,
+      author: 'rob',
+      text: 'same',
+      recipients: [
+        { nick: 'work', memberId: primary.id, outcome: 'held' },
+        { nick: 'review', memberId: guest.id, outcome: otherOutcome },
+      ],
+    };
+    let submissionId: unknown;
+    const { node, submit, roster, message } = await mountIrc({
+      initialChannel: 'work',
+      channels: [shared],
+      send: async (p) => {
+        await gate.promise;
+        submissionId = p['submissionId'];
+        return { ok: true, row: { ...row, submissionId } };
+      },
+    });
+    const sending = submit('work,review: same');
+    expect(node('localPrompts').children).toHaveLength(1);
+    expect(node('localPrompts').textContent).toContain('[sending]');
+    gate.resolve();
+    await sending;
+    const bodies = (id: string, getNode = node) =>
+      getNode(id).children.flatMap((el) => el.querySelector('.chat-body')?.textContent ?? []);
+    const reviewHeld = otherOutcome === 'held';
+    const settled = reviewHeld ? 'same' : 'same [review: delivery unknown]';
+    roster([{ ...shared, queuedPromptIds: [row.id] }]);
+    const otherLabel = reviewHeld ? 'board-held at receipt' : 'delivery unknown';
+    expect(bodies('localPrompts')).toEqual([
+      `same [work: board-held at receipt; review: ${otherLabel}]`,
+    ]);
+    const workOutcome = { id: row.id, memberId: primary.id, outcome: 'handed-off' };
+    roster([
+      { ...shared, queuedPromptIds: reviewHeld ? [row.id] : [], queueOutcomes: [workOutcome] },
+    ]);
+    expect(bodies('localPrompts')).toEqual([`same [review: ${otherLabel}]`]);
+    message({ ...row, submissionId });
+    expect(node('localPrompts').children).toEqual([]);
+    expect(bodies('log')).toEqual([`same [review: ${otherLabel}]`]);
+    if (reviewHeld) {
+      const reviewOutcome = { id: row.id, memberId: guest.id, outcome: 'handed-off' };
+      roster([{ ...shared, queueOutcomes: [workOutcome, reviewOutcome] }]);
+    }
+    expect(bodies('log')).toEqual([settled]);
+    roster([shared]); // The bounded roster no longer includes either outcome.
+    expect(bodies('log')).toEqual([settled]);
+    expect(node('input').value).toBe('');
+    const reloaded = await mountIrc({
+      initialChannel: 'work',
+      channels: [shared],
+      history: async () => [row],
+    });
+    expect(bodies('log', reloaded.node)).toEqual([settled]);
+  },
+);
 
 test('named stop and clear distinguish dropped board holds, an in-flight admission, and native queues', async () => {
   const { submit, node } = await mountIrc({

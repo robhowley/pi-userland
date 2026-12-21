@@ -515,7 +515,6 @@ export function createIrc(board, history, selectRoom) {
       !screenshot.unsupported &&
       (!sameScreenshotTarget(screenshot.fence) ||
         (recipient && !sameScreenshotRecipient(recipient, screenshotRecipient(recipient.nick))));
-    el('screenshotDraft').hidden = !screenshot && !screenshotNotice;
     el('screenshotRemove').hidden = !screenshot;
     if (screenshot) composer.setAttribute('aria-describedby', 'screenshotLabel');
     else composer.removeAttribute('aria-describedby');
@@ -536,9 +535,13 @@ export function createIrc(board, history, selectRoom) {
       queuedScreenshot?.channel === currentChannel &&
       queuedScreenshot.roomId === currentRoom()?.roomId
     ) {
-      const outcome = boardOutcome(queuedScreenshot.id, queuedScreenshot.memberId);
-      if (outcome) screenshotNotice = 'Screenshot: ' + outcome + '.';
+      const label = boardOutcomeLabel(queuedScreenshot.id, queuedScreenshot.memberId);
+      if (label !== undefined) {
+        screenshotNotice = label ? 'Screenshot: ' + label + '.' : '';
+        queuedScreenshot = undefined;
+      }
     }
+    el('screenshotDraft').hidden = !screenshot && !screenshotNotice;
     const result = screenshot?.notice || screenshotNotice;
     const notice =
       stale || result === screenshotStaleNotice
@@ -819,9 +822,10 @@ export function createIrc(board, history, selectRoom) {
     } catch {
       if (!uploading) data = { ok: false, error: 'image-read' };
     }
+    const held = data?.disposition === 'queued' && data.promptAccepted === false && !data.row;
     if (prompt.receipt || !localPrompts.has(prompt.submissionId)) {
       if (unchangedImageComposer()) {
-        screenshotNotice = screenshotStarted;
+        screenshotNotice = held ? '' : screenshotStarted;
         renderScreenshot();
       }
       return;
@@ -831,7 +835,6 @@ export function createIrc(board, history, selectRoom) {
       data.promptAccepted === true &&
       data.row?.id === data.messageId &&
       matchesLocalPrompt(data.row, prompt);
-    const held = data?.disposition === 'queued' && data.promptAccepted === false && !data.row;
     if (
       data?.ok === true &&
       typeof data.messageId === 'string' &&
@@ -2275,10 +2278,11 @@ export function createIrc(board, history, selectRoom) {
     log.prepend(el('bitchxSplash').content.cloneNode(true));
   }
 
-  function boardOutcome(id, memberId) {
+  function boardOutcomeLabel(id, memberId) {
     const result = queueOutcomes.find((q) => q.id === id && q.memberId === memberId);
+    // Empty suppresses a confirmed handoff; undefined means no retained outcome.
     return {
-      'handed-off': 'handed to Pi',
+      'handed-off': '',
       dropped: 'dropped before delivery',
       failed: 'Pi refused delivery',
       unknown: 'delivery unknown',
@@ -2286,13 +2290,14 @@ export function createIrc(board, history, selectRoom) {
   }
 
   function deliveryLabel(row) {
+    const queued = queuedPromptIds.has(row.id);
     if (row.recipients?.length) {
       if (!row.recipients.every((r) => r.outcome)) return '';
       return row.recipients
         .map(({ memberId, nick, outcome, disposition, error }) => {
           const label =
             outcome === 'held'
-              ? boardOutcome(row.id, memberId) || 'board-held at receipt'
+              ? (boardOutcomeLabel(row.id, memberId) ?? (queued ? 'board-held at receipt' : ''))
               : outcome === 'accepted' && disposition === 'queued'
                 ? 'queued in Pi at receipt'
                 : outcome === 'unknown'
@@ -2300,16 +2305,18 @@ export function createIrc(board, history, selectRoom) {
                   : outcome === 'not sent' && error
                     ? 'not sent: ' + (controlErrors[error] || error)
                     : outcome;
-          return nick + ': ' + label;
+          return label && nick + ': ' + label;
         })
+        .filter(Boolean)
         .join('; ');
     }
     if (row.presentation === 'board-held') {
-      const outcome = boardOutcome(row.id, row.targetMemberId ?? currentRoom()?.id);
-      if (outcome) return outcome;
-      return queuedPromptIds.has(row.id) ? 'queued' : 'board-held at receipt';
+      return (
+        boardOutcomeLabel(row.id, row.targetMemberId ?? currentRoom()?.id) ??
+        (queued ? 'queued' : '')
+      );
     }
-    if (queuedPromptIds.has(row.id)) return 'queued';
+    if (queued) return 'queued';
     if (matchesLocalPrompt(row, nativeQueueReceipts.get(row.id))) return 'queued in Pi at receipt';
     return '';
   }
@@ -2614,7 +2621,8 @@ export function createIrc(board, history, selectRoom) {
         row.channel === currentChannel &&
         screenshotNotice === screenshotQueued
       ) {
-        screenshotNotice = screenshotStarted;
+        screenshotNotice = '';
+        queuedScreenshot = undefined;
         renderScreenshot();
       }
     }
@@ -2676,12 +2684,20 @@ export function createIrc(board, history, selectRoom) {
           });
         continue;
       }
+      const outcome =
+        !receipt && prompt.messageId
+          ? boardOutcomeLabel(prompt.messageId, prompt.queueMemberId)
+          : undefined;
+      if (outcome === '') {
+        // A held screenshot has no receipt row. Only its saved marker belongs in the transcript.
+        localPrompts.delete(id);
+        continue;
+      }
       const queueLabel =
-        prompt.messageId &&
-        (boardOutcome(prompt.messageId, prompt.queueMemberId) ||
-          (prompt.status === 'queued' &&
-            !queuedPromptIds.has(prompt.messageId) &&
-            'board-held at receipt'));
+        outcome ??
+        (prompt.status === 'queued' &&
+          !queuedPromptIds.has(prompt.messageId) &&
+          'board-held at receipt');
       const node = appendMsgDom(
         receipt ??
           ((failed || queueLabel) && !prompt.quote ? { ...prompt, text: prompt.draft } : prompt),
