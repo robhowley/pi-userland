@@ -8,8 +8,8 @@ import { setup } from './harness.mjs';
 // Tests in a file run serially. Vitest isolates this binding between files.
 export let harness: Awaited<ReturnType<typeof setup>>;
 
-export async function setupBoard(script?: string, tmpdir?: string) {
-  harness = await setup(script, tmpdir);
+export async function setupBoard(script?: string) {
+  harness = await setup(script);
 }
 
 // The real terminal smoke also loads the installed SDK without this fixture.

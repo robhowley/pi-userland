@@ -33,8 +33,8 @@ export async function waitFor(get, description, ms = 5000, wake) {
   throw new Error(`Timed out waiting for ${description}`);
 }
 
-export async function setup(script = boardScript, tmpdir = os.tmpdir()) {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(tmpdir, 'pi-troutline-test-')));
+export async function setup(script = boardScript) {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'pi-troutline-test-')));
   const pidFile = path.join(root, 'board.pid');
   const cwd = path.join(root, 'project');
   const home = path.join(root, 'home');

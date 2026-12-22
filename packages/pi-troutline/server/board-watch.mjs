@@ -41,7 +41,7 @@ function fingerprint(dataDir) {
   return files.sort().join('\n');
 }
 
-export async function watchBoard(portless) {
+export async function watchBoard() {
   let dataDir = resolve(resolveBoardDir());
   let port = process.env.PI_TROUTLINE_PORT;
   let active, replaced;
@@ -53,7 +53,7 @@ export async function watchBoard(portless) {
   for (const signal of stopSignals) process.on(signal, stop);
 
   function start() {
-    const child = fork(fileURLToPath(import.meta.url), portless ? ['--portless'] : [], {
+    const child = fork(fileURLToPath(import.meta.url), {
       env: { ...process.env, PI_TROUTLINE_DIR: dataDir, PI_TROUTLINE_PORT: port },
       execArgv: [],
       stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
@@ -119,7 +119,7 @@ export async function watchBoard(portless) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const board = await foreground({ portless: process.argv[2] === '--portless' }, true);
+  const board = await foreground(true);
   if (board && process.connected) {
     const { port } = await board.app.http.listening(ctx);
     process.send({ port, dataDir: board.app.dataDir }, () => {});

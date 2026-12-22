@@ -1,33 +1,27 @@
 /* global URL, process, console */
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { defineFacet } from '@earendil-works/chord';
 import { inviteFacet, startServer } from '@earendil-works/chord/app';
-import { Http } from '@earendil-works/chord/http';
 import { pageScripts } from '@earendil-works/chord/surfaces';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
 import { resolveBoardDir } from './board-location.mjs';
 import { Agent } from './contracts.mjs';
 import { api, kinds } from './kit.mjs';
 import { browserLink } from './host-client.mjs';
-import { listenPortless } from './portless.mjs';
 import { roomService } from './rooms.mjs';
 
 const path = (relative) => fileURLToPath(new URL(relative, import.meta.url));
-const portlessHost = 'troutline.local';
 export async function startBoard({
   dataDir = resolveBoardDir(),
   port = Number(process.env.PI_TROUTLINE_PORT ?? 8787),
   host = '127.0.0.1',
-  portless = false,
 } = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw Error('Invalid Troutline port.');
-  if (portless && host !== '127.0.0.1') throw Error('Portless requires the loopback board.');
-  let closing, socket;
+  let closing;
   const close = () => {
     if (!closing) {
       room.close();
-      closing = socket ? socket.close().finally(() => app.close(ctx)) : app.close(ctx);
+      closing = app.close(ctx);
     }
     return closing;
   };
@@ -40,13 +34,7 @@ export async function startBoard({
       dataDir,
       root: { path: path('./plugins/'), installed: true },
       listen: { host, port },
-      api: api('server', {
-        rooms: room.facet,
-        invites: inviteFacet(),
-        portless: defineFacet((_host, scope) => {
-          if (portless) scope.contribute(Http, { hosts: [portlessHost] });
-        }),
-      }),
+      api: api('server', { rooms: room.facet, invites: inviteFacet() }),
       kinds,
       principal: {
         server: { kind: 'server' },
@@ -80,7 +68,6 @@ export async function startBoard({
     await app.basesBuilt;
     if (!app.web.base || app.workers.get('agent').built?.kind !== 'built')
       throw Error('Troutline base build failed');
-    if (portless) socket = await listenPortless(app.dataDir, (await app.http.listening(ctx)).port);
   } catch (error) {
     await app.close(ctx);
     throw error;
@@ -88,14 +75,13 @@ export async function startBoard({
   return {
     app,
     close,
-    socketPath: socket?.path,
     browserUrl: async () =>
       browserLink(new URL(app.ownerLink()).origin, readFileSync(app.ownerTokenFile, 'utf8').trim()),
   };
 }
 export const stopSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
-export async function foreground(options, managed = false) {
+export async function foreground(managed = false) {
   let board, ready, stopping;
   const stop = () => {
     if (stopping) return;
@@ -106,27 +92,20 @@ export async function foreground(options, managed = false) {
         process.exitCode = 1;
       });
   };
-  if (options) for (const signal of stopSignals) process.on(signal, stop);
   if (managed) {
+    for (const signal of stopSignals) process.on(signal, stop);
     process.once('disconnect', stop);
     process.channel?.unref(); // A host stop must still let the child exit on its own.
     if (!process.connected) stop();
   }
   try {
-    if (!stopping) board = await startBoard(options);
+    if (!stopping) board = await startBoard();
     if (!stopping) {
       const url = await board.browserUrl();
-      let portlessUrl;
-      if (board.socketPath && !stopping) {
-        const invite = new URL(await board.browserUrl());
-        portlessUrl = `https://${portlessHost}${invite.pathname}${invite.search}${invite.hash}`;
-      }
       if (!stopping) {
-        if (board.socketPath) console.log('Troutline portless socket: ' + board.socketPath);
         console.log('Troutline: ' + url);
-        if (portlessUrl) console.log('Troutline portless: ' + portlessUrl);
         ready = true;
-        if (!options) for (const signal of stopSignals) process.once(signal, stop);
+        if (!managed) for (const signal of stopSignals) process.once(signal, stop);
         return board;
       }
     }
@@ -135,9 +114,9 @@ export async function foreground(options, managed = false) {
     await board?.close();
     throw error;
   } finally {
-    if (!ready) {
+    if (managed && !ready) {
       for (const signal of stopSignals) process.removeListener(signal, stop);
-      if (managed) process.removeListener('disconnect', stop);
+      process.removeListener('disconnect', stop);
     }
   }
 }

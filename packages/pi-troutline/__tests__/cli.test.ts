@@ -8,9 +8,10 @@ import { boardScript, waitFor } from './harness.mjs';
 
 test.each([
   { args: ['--help'], code: 0 },
+  { args: ['--portless'], code: 2 },
   { args: ['-h'], code: 0 },
+  { args: ['--hot-reload', '--portless'], code: 2 },
   { args: ['--unknown'], code: 2 },
-  { args: ['--hot-reload', '--portless', '--unknown'], code: 2 },
   { args: ['--help', 'project'], code: 2 },
   { args: ['--portless', '--portless'], code: 2 },
   { args: ['--portless', 'open'], code: 2 },
@@ -19,7 +20,6 @@ test.each([
   { args: ['--hot-reload', 'open'], code: 2 },
   { args: ['open', '--hot-reload'], code: 2 },
   { args: ['open', 'project', 'extra'], code: 2 },
-  { args: ['open', 'project', '--portless'], code: 2 },
   { args: ['open', '--name'], code: 2 },
 ])('troutline $args prints usage without starting the board', async ({ args, code }) => {
   await setupBoard(cliScript);
@@ -46,10 +46,6 @@ test('troutline starts in the caller directory without watching despite the old 
     const c = await harness.chord();
     try {
       expect(c.board.channels.value[0]).toMatchObject({ cwd: await fs.realpath(harness.cwd) });
-      for (const name of ['hot-reload.json', 'portless.sock'])
-        await expect(fs.stat(path.join(harness.env.PI_TROUTLINE_DIR, name))).rejects.toMatchObject({
-          code: 'ENOENT',
-        });
       expect(await fs.readFile(harness.env.TEST_BOARD_PID, 'utf8')).toBe(String(board.child.pid));
     } finally {
       await c.close();

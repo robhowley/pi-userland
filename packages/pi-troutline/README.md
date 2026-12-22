@@ -25,35 +25,6 @@ troutline
 
 Open the sign-in URL it prints. Keep this link private: it grants control of the board. The server listens on `127.0.0.1:8787` by default. Set `PI_TROUTLINE_PORT` for a different port or `PI_TROUTLINE_DIR` for a different absolute data directory. From a project, `troutline open [name]` opens a new channel rooted in that directory.
 
-### Optional foreground flags
-
-- `troutline --hot-reload` watches the package's `server/` and `web/` source. A save stops the old board and its workers, then rebuilds and starts the board on the same port with the same data directory. Active turns can be interrupted. If the replacement fails to build, fix the source to try again. Use the new sign-in link if you didn't redeem the previous one.
-- `troutline --portless` prints a second private sign-in URL at `https://troutline.local` and opens `portless.sock` in the board's data directory for your local proxy. The normal TCP listener and sign-in URL stay available. The socket is private to the board's user. If the socket path already exists, startup refuses to replace it. After a crash, confirm no service owns the path before removing a leftover socket.
-
-Use either or both flags in any order. They don't apply to `troutline open` or the Pi extension. Neither flag enables LAN or Bonjour access.
-
-#### Use a local reverse proxy
-
-This setup is opt-in. Troutline doesn't run Caddy, change hostname resolution, or install certificates. Before opening the portless link, make sure `troutline.local` resolves to `127.0.0.1` on your machine and your browser trusts Caddy's local CA. HTTPS is required for the browser's secure sign-in cookie.
-
-Replace any earlier HTTP Caddy configuration with an HTTPS site on IPv4 loopback. For example:
-
-```caddyfile
-{
-    admin off
-    auto_https disable_redirects
-    skip_install_trust
-}
-
-https://troutline.local {
-    bind 127.0.0.1
-    tls internal
-    reverse_proxy "unix//absolute/path/to/troutline/portless.sock"
-}
-```
-
-Use the socket path Troutline prints and run Caddy as the board's user with permission to bind port 443. Keep Caddy's default proxy headers. Open the printed `https://troutline.local` sign-in URL as-is. Like the numeric link, it grants control of the board and must stay private.
-
 ## Start a hangout
 
 - In `#lobby`, type `/open patch` to create `#patch` with a fresh Pi agent.
