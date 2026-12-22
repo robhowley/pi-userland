@@ -51,8 +51,8 @@ importers:
         specifier: ^0.34.41
         version: 0.34.49
       okf-search-native:
-        specifier: ^0.9.0
-        version: 0.9.0
+        specifier: 0.10.0
+        version: 0.10.0
       yaml:
         specifier: ^2.8.1
         version: 2.9.0
@@ -2526,8 +2526,8 @@ packages:
     resolution: {integrity: sha512-rJgTQnkUnH1sFw8yT6VSU3zD3sWmu6sZhIseY8VX+GRu3P6F7Fu+JNDoXfklElbLJSnc3FUQHVe4cU5hj+BcUg==}
     engines: {node: '>=0.10.0'}
 
-  okf-search-native@0.9.0:
-    resolution: {integrity: sha512-YprYfh7OqCT48fkLT0rR/Gxa8SyrQZt/+Azud/Lu6JVLK6UASXeuPVzu2wBonA8fe8iCGZ3YSN1k7TnuysMWyA==}
+  okf-search-native@0.10.0:
+    resolution: {integrity: sha512-zBrHHA6FQ8N4a7vsNgYqO/V01/Fq3BUogNOPO91EB9O3L88Tz43CKs9+Z1v3kkp3EIBV2ElJmtVTWE2dP2VjLA==}
     engines: {node: '>=22.19.0'}
 
   once@1.4.0:
@@ -6283,7 +6283,7 @@ snapshots:
 
   object-assign@4.1.1: {}
 
-  okf-search-native@0.9.0: {}
+  okf-search-native@0.10.0: {}
 
   once@1.4.0:
     dependencies:
