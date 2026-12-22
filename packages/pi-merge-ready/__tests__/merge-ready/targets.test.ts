@@ -19,6 +19,15 @@ import { MERGE_READY_PROVIDER_COLLECTION_EVENT } from '../../extensions/merge-re
 import type { MergeReadyTargetsAPI } from '../../extensions/merge-ready/targets.js';
 import { createGitDiscoveryCalls } from './test-fixtures.js';
 
+// Keep real directory checks without racing native I/O against the fake poll deadline.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const { statSync } = await import('node:fs');
+  return {
+    ...(await importOriginal<typeof import('node:fs/promises')>()),
+    stat: async (path: string) => statSync(path),
+  };
+});
+
 const REMOTE = 'ssh://forge.example/team/repo.git';
 const STATUS = 'pi-cmux-junction:status';
 const NOTIFY = 'pi-cmux-junction:notify';
@@ -236,11 +245,6 @@ function createHarness(mode: NonNullable<MergeReadyCommandContext['mode']> = 'tu
 }
 
 async function tick(ms = TTL) {
-  // Let real directory I/O complete before the fake clock can cross an entire poll deadline.
-  while (ms > TIMEOUT / 2) {
-    await vi.advanceTimersByTimeAsync(TIMEOUT / 2);
-    ms -= TIMEOUT / 2;
-  }
   await vi.advanceTimersByTimeAsync(ms);
 }
 
