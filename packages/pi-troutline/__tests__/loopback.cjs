@@ -78,6 +78,14 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     )
       return listen.call(this, port, host, ...args);
 
+    if (
+      typeof port === 'string' &&
+      path.dirname(path.dirname(port)) === fs.realpathSync(process.env.PI_TROUTLINE_DIR) &&
+      /^\.p[\w-]{6}$/.test(path.basename(path.dirname(port))) &&
+      path.basename(port) === 's'
+    )
+      return listen.call(this, port, host, ...args);
+
     fs.appendFileSync(process.env.TEST_BOARD_BINDS, `${host}:${port}\n`);
     if (host !== '127.0.0.1') throw new Error(`Unexpected non-loopback test bind: ${host}`);
     const gate = process.env.TEST_BIND_GATE;
