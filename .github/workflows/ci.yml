@@ -16,31 +16,21 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pull-requests: read
     outputs:
       test-plan: ${{ steps.plan.outputs.plan }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@v4
         with:
           node-version: '22.19'
-      - name: Read package test filters
-        id: filters
-        run: |
-          filters=$(node scripts/test-packages.mjs --ci-filters)
-          echo "filters=$filters" >> "$GITHUB_OUTPUT"
-      - name: Detect package and root changes
-        uses: dorny/paths-filter@v4
-        id: paths
-        with:
-          base: ${{ github.ref }}
-          filters: ${{ steps.filters.outputs.filters }}
       - name: Plan package tests
         id: plan
         env:
-          TEST_PACKAGE_FILTERS: ${{ toJSON(steps.paths.outputs) }}
+          TEST_PACKAGE_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          TEST_PACKAGE_PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           plan=$(node scripts/test-packages.mjs --ci-plan)
           echo "plan=$plan" >> "$GITHUB_OUTPUT"

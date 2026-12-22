@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   mkdirSync,
@@ -99,59 +98,17 @@ test('Junction recovery refuses missing artifacts and validates the replaced bin
   );
 });
 
-test('CI routes native package and root changes to the declared workflows', () => {
+test('CI invokes the declared native workflows when selected by the plan', () => {
   const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const run = (mode, env = {}) => {
-    const result = spawnSync(process.execPath, ['scripts/test-packages.mjs', mode], {
-      cwd: new URL('..', import.meta.url),
-      env: { ...process.env, ...env },
-      encoding: 'utf8',
-    });
-    assert.equal(result.status, 0, result.stderr);
-    return JSON.parse(result.stdout);
-  };
-  const filters = run('--ci-filters');
-  const jobsFor = (file) => {
-    const matches = Object.fromEntries(
-      Object.entries(filters).map(([key, [pattern]]) => [
-        key,
-        String(
-          key === 'root'
-            ? !path.matchesGlob(file, pattern.slice(1))
-            : path.matchesGlob(file, pattern),
-        ),
-      ]),
-    );
-    return run('--ci-plan', { TEST_PACKAGE_FILTERS: JSON.stringify(matches) }).jobs;
-  };
-  const rootJobs = jobsFor('pnpm-lock.yaml');
-  assert.deepEqual(jobsFor('packages/pi-merge-ready/extensions/merge-ready/index.ts'), []);
-  for (const [component, job, examples] of [
-    [
-      'pi-remembrancer',
-      'remembrancer-native',
-      [
-        'native/session-reader/src/lib.rs',
-        'native/session-reader/Cargo.lock',
-        'extensions/remembrancer/index.ts',
-        '__tests__/native-reader.test.ts',
-      ],
-    ],
-    [
-      'pi-cmux-junction',
-      'junction-native',
-      [
-        'native/src/main.rs',
-        'native/Cargo.lock',
-        'extensions/cmux-junction/index.ts',
-        '__tests__/native-coordinator.test.ts',
-      ],
-    ],
+  for (const [component, job] of [
+    ['pi-remembrancer', 'remembrancer-native'],
+    ['pi-cmux-junction', 'junction-native'],
   ]) {
-    assert.ok(rootJobs.includes(job));
-    for (const file of ['package.json', 'scripts/build-native.mjs', ...examples]) {
-      assert.deepEqual(jobsFor(`packages/${component}/${file}`), [job]);
-    }
+    const manifest = readFileSync(
+      new URL(`../packages/${component}/package.json`, import.meta.url),
+      'utf8',
+    );
+    assert.equal(JSON.parse(manifest).ci.testJob, job);
     const invocation = workflow.match(new RegExp(`^  ${job}:\\n[\\s\\S]*?(?=^  [a-z-]+:)`, 'm'))[0];
     assert.ok(
       invocation.includes(

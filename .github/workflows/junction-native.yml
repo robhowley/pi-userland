@@ -19,10 +19,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15-intel
+          - runner: macos-26-intel
             key: darwin-x64
             target: x86_64-apple-darwin
-          - runner: macos-15
+          - runner: macos-26
             key: darwin-arm64
             target: aarch64-apple-darwin
           # Linux is a source-built development/test target, not an installed runtime promise.
@@ -70,7 +70,7 @@ jobs:
 
   assemble:
     needs: native
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
         with:
