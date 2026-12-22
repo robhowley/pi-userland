@@ -32,13 +32,18 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     const lookup = dns.lookup;
     dns.lookup = (host, options) => {
       if (host !== 'troutline.local') return lookup(host, options);
-      return Promise.resolve(options.family === 4 ? [{ address: '127.0.0.1', family: 4 }] : []);
+      if (options?.family !== 4 || options?.all !== true)
+        throw Error('The Bonjour readiness check must query only IPv4 and inspect all answers');
+      return Promise.resolve([{ address: '127.0.0.1', family: 4 }]);
     };
   }
   const spawn = childProcess.spawn;
   childProcess.spawn = function (command, args, options) {
     if (!/(^|\/)dns-sd$/.test(command)) return spawn(command, args, options);
-    const child = spawn(`${process.env.TEST_BONJOUR_LOG}.missing`, [], options);
+    const child =
+      process.env.TEST_BONJOUR === 'loopback'
+        ? spawn('/bin/sleep', ['30'], options)
+        : spawn(`${process.env.TEST_BONJOUR_LOG}.missing`, [], options);
     fs.appendFileSync(
       process.env.TEST_BONJOUR_LOG,
       JSON.stringify({ args, pid: child.pid }) + '\n',
