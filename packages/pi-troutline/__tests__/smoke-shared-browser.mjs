@@ -1,4 +1,4 @@
-/* global process, AbortController, URL, Buffer, setTimeout, clearTimeout */
+/* global process, URL, setTimeout, clearTimeout */
 // macOS Chrome, no ambient profile, no Playwright, no exposed debugging port.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -26,7 +26,15 @@ function fence(h, outbound, bundle) {
     ${outbound ? `(allow network-outbound (remote tcp "localhost:${outbound}"))` : ''}`;
 }
 
-export async function browser(h, name, chordUrl) {
+/** @param {{ spki?: string }} [options] A test-only pin for the named fixture certificate. */
+export async function browser(h, name, chordUrl, { spki } = {}) {
+  const destination = new URL(chordUrl);
+  assert(
+    spki
+      ? destination.protocol === 'https:' && destination.hostname === 'troutline.local'
+      : destination.origin === `http://127.0.0.1:${h.port}`,
+    'Chrome navigation must use the fixture board origin',
+  );
   const binary = process.env.TROUTLINE_TEST_CHROME || `/Applications/${testBinary}`;
   assert(
     path.isAbsolute(binary) && binary.endsWith('/' + testBinary),
@@ -47,7 +55,7 @@ export async function browser(h, name, chordUrl) {
     seatbelt,
     [
       '-p',
-      fence(h, h.port, path.resolve(chrome, '../../..')),
+      fence(h, Number(destination.port), path.resolve(chrome, '../../..')),
       chrome,
       // macOS rejects a second seatbelt initialization in Chrome helpers. All inherit the OS fence above.
       '--no-sandbox',
@@ -65,7 +73,12 @@ export async function browser(h, name, chordUrl) {
       '--password-store=basic',
       '--disable-quic',
       '--no-proxy-server',
-      '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
+      ...(spki
+        ? [
+            '--host-resolver-rules=MAP troutline.local 127.0.0.1, MAP * ~NOTFOUND',
+            `--ignore-certificate-errors-spki-list=${spki}`,
+          ]
+        : ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']),
       'about:blank',
     ],
     {

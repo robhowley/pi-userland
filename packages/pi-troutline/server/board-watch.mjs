@@ -7,6 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BACKGROUND_CONTEXT as ctx } from '@earendil-works/chord/context';
 import { resolveBoardDir } from './board-location.mjs';
 import { foreground, stopSignals } from './board.mjs';
+import { browserHttpsOptions } from './browser-https.mjs';
 
 const sources = ['.', '../web'].map((path) => fileURLToPath(new URL(path, import.meta.url)));
 const interval = 200;
@@ -119,7 +120,7 @@ export async function watchBoard() {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const board = await foreground(true);
+  const board = await foreground({ managed: true, browserHttps: browserHttpsOptions() });
   if (board && process.connected) {
     const { port } = await board.app.http.listening(ctx);
     process.send({ port, dataDir: board.app.dataDir }, () => {});
