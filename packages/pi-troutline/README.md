@@ -25,8 +25,6 @@ troutline
 
 Open the sign-in URL it prints. Keep this link private: it grants control of the board. The server listens on `127.0.0.1:8787` by default. Set `PI_TROUTLINE_PORT` for a different port or `PI_TROUTLINE_DIR` for a different absolute data directory. From a project, `troutline open [name]` opens a new channel rooted in that directory.
 
-Chord serves the board on loopback TCP. Its server and build tooling replace the old `--portless` Unix socket/Caddy setup, `--hot-reload` supervisor, and LAN/Bonjour advertisement. Those launch modes are retired.
-
 ## Start a hangout
 
 - In `#lobby`, type `/open patch` to create `#patch` with a fresh Pi agent.

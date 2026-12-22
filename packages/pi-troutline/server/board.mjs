@@ -79,24 +79,45 @@ export async function startBoard({
       browserLink(new URL(app.ownerLink()).origin, readFileSync(app.ownerTokenFile, 'utf8').trim()),
   };
 }
-export async function foreground() {
-  const board = await startBoard();
-  try {
-    console.log('Troutline: ' + (await board.browserUrl()));
-  } catch (error) {
-    await board.close();
-    throw error;
-  }
-  let closing = false;
+export const stopSignals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+
+export async function foreground(managed = false) {
+  let board, ready, stopping;
   const stop = () => {
-    if (!closing) {
-      closing = true;
+    if (stopping) return;
+    stopping = true;
+    if (ready)
       void board.close().catch((error) => {
         console.error(error);
         process.exitCode = 1;
       });
-    }
   };
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(signal, stop);
+  if (managed) {
+    for (const signal of stopSignals) process.on(signal, stop);
+    process.once('disconnect', stop);
+    process.channel?.unref(); // A host stop must still let the child exit on its own.
+    if (!process.connected) stop();
+  }
+  try {
+    if (!stopping) board = await startBoard();
+    if (!stopping) {
+      const url = await board.browserUrl();
+      if (!stopping) {
+        console.log('Troutline: ' + url);
+        ready = true;
+        if (!managed) for (const signal of stopSignals) process.once(signal, stop);
+        return board;
+      }
+    }
+    await board?.close();
+  } catch (error) {
+    await board?.close();
+    throw error;
+  } finally {
+    if (managed && !ready) {
+      for (const signal of stopSignals) process.removeListener(signal, stop);
+      process.removeListener('disconnect', stop);
+    }
+  }
 }
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) await foreground();
