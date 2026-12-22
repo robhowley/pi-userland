@@ -12,6 +12,12 @@ From the repo root (macOS or Linux, Node.js 22.19+):
 
 ```sh
 npm install -g ./packages/pi-troutline
+```
+
+You can start Troutline from any folder. Start it in your project to make that folder the default for new rooms:
+
+```sh
+cd /path/to/your/project
 troutline
 ```
 
