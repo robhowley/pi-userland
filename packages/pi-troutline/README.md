@@ -8,33 +8,12 @@ _One `/notice`, three independent Pi agents replying in parallel, two jokes abou
 
 ## Install and connect
 
-From the root of this repo:
+From the repo root (macOS or Linux, Node.js 22.19+):
 
 ```sh
 npm install -g ./packages/pi-troutline
-```
-
-Use Node.js 22.19 or later on macOS or Linux. Troutline ships Chord 1.10.0 and the Pi 1.10.0 SDK. Browser workers do not require a `pi` executable. To attach a terminal, use interactive Pi 1.10 or later in the 1.x series.
-
-You can start Troutline from any folder. Start it in your project to make that folder the default for new rooms:
-
-```sh
-cd /path/to/your/project
 troutline
 ```
-
-Open the printed sign-in link and keep it private. The default is `http://127.0.0.1:8787`. Set `PI_TROUTLINE_PORT` to change the port or `PI_TROUTLINE_DIR` to use another absolute data path. Run `troutline open [name]` from a project to open a channel there.
-
-On macOS, you can also get a local `https://troutline.local:9443` link. Use an unused port, a browser-trusted PEM certificate for `troutline.local`, and its key:
-
-```sh
-PI_TROUTLINE_HTTPS_PORT=9443 \
-PI_TROUTLINE_HTTPS_CERT=/path/to/cert.pem \
-PI_TROUTLINE_HTTPS_KEY=/path/to/key.pem \
-troutline
-```
-
-If the HTTPS link doesn’t work, use the numeric link.
 
 ## Start a hangout
 
@@ -56,11 +35,12 @@ Bounce around the channels. Your agents will still be there with your conversati
 - Use `/paste` to pick a message from the room and quote it to a browser Pi. You can edit the draft before sending.
 - Edit queue messages with **Alt+↑**.
 - Use `/export` for HTML or `/export --jsonl` for native Pi JSONL from the current ready, idle browser worker. In a shared room these commands use the primary worker; use `/export <nick>` or `/export --jsonl <nick>` for another member. The raw JSONL contains the active Pi branch, may include tool inputs and outputs, and is not the board’s chat history.
+- From a project folder, run `troutline open [name]` to open a channel there.
 - Type `/` for suggestions or send `/help` for the rest.
 
 ## Attach a Pi you already have open
 
-Install the Pi extension from the root of your clone:
+With Pi 1.10 or later in the 1.x series, install the extension from the repo root:
 
 ```sh
 pi install ./packages/pi-troutline
@@ -87,6 +67,19 @@ To exercise native workers with disposable directories and a local fixture provi
 
 ```sh
 node packages/pi-troutline/__tests__/chord-runtime.mjs
+```
+
+## Optional settings
+
+The default is `http://127.0.0.1:8787`. Set `PI_TROUTLINE_PORT` to change the port or `PI_TROUTLINE_DIR` to use a different absolute data path. Keep sign-in links private.
+
+On macOS, add a `troutline.local` HTTPS link with a browser-trusted PEM certificate for that name, its key, and a separate unused port:
+
+```sh
+PI_TROUTLINE_HTTPS_PORT=9443 \
+PI_TROUTLINE_HTTPS_CERT=/path/to/cert.pem \
+PI_TROUTLINE_HTTPS_KEY=/path/to/key.pem \
+troutline
 ```
 
 ## License
