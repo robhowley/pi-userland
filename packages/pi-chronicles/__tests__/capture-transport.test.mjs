@@ -325,7 +325,7 @@ test(
       const key = createHash('sha256')
         .update(JSON.stringify(registeredBundles.map(({ name, path }) => [name, path])))
         .digest('hex');
-      const reader = await openPersistentReader(path.join(index, 'okf', 'okf-single-v1', key));
+      const reader = await openPersistentReader(path.join(index, 'okf', 'index-v1', key));
       try {
         assert.equal(reader.search('newneedle')[0]?.documentId, 'bundle-1/note');
         assert.equal(reader.listInventory({ limit: 10 }).entries.length, 2);

@@ -655,7 +655,7 @@ test(
       const key = createHash('sha256')
         .update(JSON.stringify(bundled.map((b) => [b.name, resolve(b.path)])))
         .digest('hex');
-      const path = join(indexDir, 'okf', 'okf-single-v1', key);
+      const path = join(indexDir, 'okf', 'index-v1', key);
       const addon = await import('okf-search-native');
       await assert.rejects(
         addon.openPersistentWriter(path),

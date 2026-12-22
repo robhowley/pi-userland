@@ -979,7 +979,7 @@ export class MemorySearch {
       // Let the retired writer close before opening a possibly identical native root.
       const retiring = this.retiring;
       corpus = new Corpus(
-        join(this.indexRoot, 'okf-single-v1', key),
+        join(this.indexRoot, 'index-v1', key),
         bundles,
         async () => {
           await retiring;

@@ -58,7 +58,7 @@ test(
     const bundles = [fixture];
     const legacy = join(indexDir, 'okf', 'okf-live', 'previous-selection');
     const key = hash('sha256', JSON.stringify([[fixture.name, fixture.path]]), 'hex');
-    const indexPath = join(indexDir, 'okf', 'okf-single-v1', key);
+    const indexPath = join(indexDir, 'okf', 'index-v1', key);
     const client = new DaemonClient({ indexDir, autoStart: false, timeoutMs: 5000 });
     const search = (query, selected = bundles, registeredBundles = bundles, options) =>
       client.request('knowledge_search', { bundles: selected, registeredBundles, query, options });
@@ -244,7 +244,7 @@ test(
         'nested',
       );
       await waitFor(async () => (await search('nestedneedle')).hits[0]?.bundle === 'fixture');
-      assert.deepEqual((await readdir(join(indexDir, 'okf', 'okf-single-v1'))).sort().length, 2);
+      assert.deepEqual((await readdir(join(indexDir, 'okf', 'index-v1'))).sort().length, 2);
       await assert.rejects(
         search('nestedneedle', registeredBundles, registeredBundles),
         /Invalid memory bundle list/,

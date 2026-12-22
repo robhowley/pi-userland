@@ -87,7 +87,7 @@ const config = (bundles: MemoryBundle[]): MemoryConfig => ({
 const indexFor = (bundles: MemoryBundle[]) =>
   join(
     indexRoot,
-    'okf-single-v1',
+    'index-v1',
     hash('sha256', JSON.stringify(bundles.map(({ name, path }) => [name, path]).sort()), 'hex'),
   );
 function watched() {
@@ -511,7 +511,7 @@ it('shares one selection-independent index, filters before top 1, and does no wa
       validateOkfDocument,
     ].map((fn) => vi.mocked(fn).mock.calls.length),
   ).toEqual(io);
-  expect(await readdir(join(indexRoot, 'okf-single-v1'))).toHaveLength(1);
+  expect(await readdir(join(indexRoot, 'index-v1'))).toHaveLength(1);
 });
 
 it('isolates nested ownership, registration removals, and the same name at a different root', async () => {
@@ -542,7 +542,7 @@ it('isolates nested ownership, registration removals, and the same name at a dif
   await expect(
     search.search('childneedle', [child], undefined, undefined, [parent]),
   ).rejects.toThrow('not registered');
-  expect(await readdir(join(indexRoot, 'okf-single-v1'))).toHaveLength(3);
+  expect(await readdir(join(indexRoot, 'index-v1'))).toHaveLength(3);
 });
 
 it('publishes real guarded writes, edits, and deletes with only exact-path ingestion', async () => {
