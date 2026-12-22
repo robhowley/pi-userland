@@ -1,8 +1,11 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import {
+  access,
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   rm,
@@ -12,6 +15,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   CONFIG_DIR_NAME,
   type ExtensionAPI,
@@ -36,6 +40,30 @@ import type { readKnowledge } from '../extensions/chronicles/memory/read.js';
 import { RemoteMemorySearch } from '../extensions/chronicles/memory/remote.js';
 import { ensureMemorySetup } from '../extensions/chronicles/memory/setup.js';
 import { writeMemory } from '../extensions/chronicles/memory/write.js';
+
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>();
+  return {
+    ...fs,
+    readFileSync: vi.fn(fs.readFileSync),
+    readdirSync: vi.fn(fs.readdirSync),
+    writeFileSync: vi.fn(fs.writeFileSync),
+  };
+});
+vi.mock('node:fs/promises', async (original) => {
+  const fs = await original<typeof import('node:fs/promises')>();
+  return {
+    ...fs,
+    access: vi.fn(fs.access),
+    lstat: vi.fn(fs.lstat),
+    mkdir: vi.fn(fs.mkdir),
+    open: vi.fn(fs.open),
+    readdir: vi.fn(fs.readdir),
+    readFile: vi.fn(fs.readFile),
+    stat: vi.fn(fs.stat),
+    writeFile: vi.fn(fs.writeFile),
+  };
+});
 
 const markdown = '---\ntype: decision\n---\n# Work\nUse smaller tests.\n';
 let temp: string;
@@ -77,6 +105,7 @@ function registerChronicles(activeTools = ['memory_write']) {
     commandName,
     complete: (prefix: string) => command.getArgumentCompletions!(prefix),
     command: (args: string) => command.handler(args, ctx),
+    sessionStart: () => handlers.get('session_start')!({ reason: 'startup' }, ctx),
     beforeAgentStart: () =>
       handlers.get('before_agent_start')!({ systemPrompt: incomingPrompt }, ctx) as Promise<
         { systemPrompt: string } | undefined
@@ -114,6 +143,145 @@ it('leaves a valid prompt untouched and skips setup without active memory tools'
   expect(await beforeAgentStart()).toBeUndefined();
   expect(notify).not.toHaveBeenCalled();
   await expect(stat(join(agent, 'chronicles'))).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('schedules current knowledge at startup without waiting for the daemon', async () => {
+  const { sessionStart, notify } = registerChronicles();
+  let acknowledge!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    acknowledge = resolve;
+  });
+  const request = vi.spyOn(DaemonClient.prototype, 'request').mockReturnValue(pending);
+  try {
+    await sessionStart();
+    expect(request.mock.calls).toEqual([
+      [
+        'knowledge_register',
+        { registeredBundles: loadMemoryConfig(project, true).bundles },
+        undefined,
+      ],
+    ]);
+    expect(notify).not.toHaveBeenCalled();
+  } finally {
+    acknowledge();
+  }
+});
+
+it('searches directly before startup and warmed searches do no corpus or setup I/O', async () => {
+  const ready = { hits: [], bundles: ['personal'], warnings: [], partial: false };
+  const warning = 'The first complete knowledge index is not ready.';
+  const request = vi
+    .spyOn(DaemonClient.prototype, 'request')
+    .mockResolvedValueOnce({ ...ready, warnings: [warning], partial: true })
+    .mockResolvedValue(ready);
+  const { ctx, tool } = registerChronicles(allMemoryTools);
+  const search = tool<typeof SearchParameters>('memory_search');
+  const args = { source: 'knowledge', query: 'needle' } as const;
+  const run = () => search.execute('fixture', args, undefined, undefined, ctx);
+  const bundles = loadMemoryConfig(project, true).bundles;
+  const readsAndWrites = [
+    access,
+    lstat,
+    open,
+    stat,
+    readdir,
+    readFile,
+    mkdir,
+    writeFile,
+    readdirSync,
+    writeFileSync,
+  ];
+  for (const fn of [...readsAndWrites, readFileSync]) vi.mocked(fn).mockClear();
+
+  expect((await run()).content[0]).toMatchObject({ text: expect.stringContaining(warning) });
+  expect((await run()).content[0]).toMatchObject({
+    text: expect.stringContaining('"partial":false'),
+  });
+  expect(request.mock.calls).toEqual(
+    Array(2).fill([
+      'knowledge_search',
+      {
+        query: args.query,
+        bundles,
+        registeredBundles: bundles,
+        options: expect.objectContaining({ limit: 5 }),
+      },
+      undefined,
+    ]),
+  );
+  for (const fn of readsAndWrites) expect(fn).not.toHaveBeenCalled();
+  expect(vi.mocked(readFileSync).mock.calls.map(([path]) => path)).toEqual(
+    Array(2).fill(join(agent, 'settings.json')),
+  );
+  expect(existsSync(join(agent, 'chronicles'))).toBe(false);
+});
+
+it('uses live project trust and each profile registry for direct searches', async () => {
+  const profileSettings = (path: string) => ({
+    history: { enabled: false },
+    memory: {
+      bundles: { personal: false, shared: { path, description: 'Shared' } },
+    },
+  });
+  const a = join(temp, 'a');
+  const b = join(temp, 'b');
+  const nested = join(a, 'nested');
+  await settings(profileSettings(a));
+  const projectDir = join(project, CONFIG_DIR_NAME);
+  await mkdir(projectDir);
+  await writeFile(
+    join(projectDir, 'settings.json'),
+    JSON.stringify({
+      'pi-chronicles': { memory: { bundles: { nested: { path: nested, description: 'Nested' } } } },
+    }),
+  );
+  const request = vi
+    .spyOn(DaemonClient.prototype, 'request')
+    .mockResolvedValue({ hits: [], bundles: [], warnings: [], partial: false });
+  const first = registerChronicles(allMemoryTools);
+  const trust = vi.spyOn(first.ctx, 'isProjectTrusted').mockReturnValue(true);
+  const search = ({ ctx, tool }: typeof first) =>
+    tool<typeof SearchParameters>('memory_search').execute(
+      'fixture',
+      { source: 'knowledge', query: 'needle', bundles: ['shared'] },
+      undefined,
+      undefined,
+      ctx,
+    );
+  await search(first);
+  trust.mockReturnValue(false);
+  await search(first);
+  const secondAgent = join(temp, 'agent-b');
+  await mkdir(secondAgent);
+  await writeFile(
+    join(secondAgent, 'settings.json'),
+    JSON.stringify({ 'pi-chronicles': profileSettings(b) }),
+  );
+  vi.stubEnv('PI_CODING_AGENT_DIR', secondAgent);
+  const second = registerChronicles(allMemoryTools);
+  vi.spyOn(second.ctx, 'isProjectTrusted').mockReturnValue(false);
+  await search(second);
+  vi.stubEnv('PI_CODING_AGENT_DIR', agent);
+  trust.mockReturnValue(true);
+  await search(first);
+  const shared = (path: string) => ({
+    name: 'shared',
+    path,
+    description: 'Shared',
+    readOnly: false,
+  });
+  const firstRegistry = [
+    { name: 'nested', path: nested, description: 'Nested', readOnly: false },
+    shared(a),
+  ];
+  expect(
+    request.mock.calls.map(([op, args]) => [op, args?.['bundles'], args?.['registeredBundles']]),
+  ).toEqual([
+    ['knowledge_search', [shared(a)], firstRegistry],
+    ['knowledge_search', [shared(a)], [shared(a)]],
+    ['knowledge_search', [shared(b)], [shared(b)]],
+    ['knowledge_search', [shared(a)], firstRegistry],
+  ]);
 });
 
 it('offers recall without encouraging writes when memory_read and bash are active', async () => {
@@ -405,15 +573,22 @@ it('executes the registered write tool and guards generic writes and edits', asy
       },
     },
   });
-  const request = vi
-    .spyOn(DaemonClient.prototype, 'request')
-    .mockResolvedValue({ partial: true, warnings: ['skipped sample.md'] });
+  const note = { bundle: 'personal', path: 'note.md', markdown };
+  const file = join(personal, note.path);
+  const contentsAtNotification: (string | null)[] = [];
+  const request = vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async () => {
+    contentsAtNotification.push(
+      await readFile(file, 'utf8').catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }),
+    );
+    return { partial: true, warnings: ['skipped sample.md'] };
+  });
   const { ctx, tool, hook } = registerChronicles();
   const write = tool<typeof writeParameters>('memory_write');
   const execute = (args: Parameters<typeof write.execute>[1]) =>
     write.execute('fixture', args, undefined, undefined, ctx);
-  const note = { bundle: 'personal', path: 'note.md', markdown };
-  const file = join(personal, note.path);
   expect((await execute(note)).details).toMatchObject({
     changed: true,
     conformance: 'strict',
@@ -430,7 +605,14 @@ it('executes the registered write tool and guards generic writes and edits', asy
   );
   await expect(stat(join(personal, 'nested'))).rejects.toMatchObject({ code: 'ENOENT' });
   expect(request).toHaveBeenCalledTimes(1);
-  expect(request.mock.calls[0]?.[0]).toBe('knowledge_refresh');
+  const registeredBundles = loadMemoryConfig(project, true).bundles;
+  const bundle = registeredBundles.find(({ name }) => name === note.bundle)!;
+  const notification = [
+    'knowledge_changed',
+    { registeredBundles, bundle, path: note.path },
+    undefined,
+  ];
+  expect(request.mock.calls).toEqual([notification]);
 
   for (const toolName of ['write', 'edit']) {
     expect(await hook(toolName, file)).toMatchObject({
@@ -451,7 +633,8 @@ it('executes the registered write tool and guards generic writes and edits', asy
   });
   await expect(stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
   expect((await execute(deletion)).details).toMatchObject({ action: 'delete', changed: false });
-  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls).toEqual([notification, notification]);
+  expect(contentsAtNotification).toEqual([markdown, null]);
 
   request.mockRejectedValueOnce(new Error('daemon unreachable'));
   expect((await execute(note)).details).toMatchObject({
@@ -468,9 +651,9 @@ const daemonBuilt =
   );
 
 it.runIf(daemonBuilt)(
-  'isolates a direct edit in ordinary and paged tools through a fresh daemon',
+  'shows explicit refreshes of external edits in ordinary and paged tools through a fresh daemon',
   async () => {
-    const { ctx, tool } = registerChronicles(allMemoryTools);
+    const { ctx, refresh, tool } = registerChronicles(allMemoryTools);
     const write = tool<typeof writeParameters>('memory_write');
     const search = tool<typeof SearchParameters>('memory_search');
     const save = {
@@ -500,9 +683,42 @@ it.runIf(daemonBuilt)(
       (_, i) => `  - resource: 'pi-chronicles://entry/fixture/entry-${i}'`,
     );
     try {
+      // Exercise explicit reconciliation without spontaneous watch events. The search and
+      // daemon suites separately drive queued changes and automatic watch publication.
+      const preload = join(temp, 'explicit-refresh.mjs');
+      await writeFile(
+        preload,
+        `import fs from 'node:fs';
+         import { EventEmitter } from 'node:events';
+         import { syncBuiltinESMExports } from 'node:module';
+         fs.watch = () => Object.assign(new EventEmitter(), { close() {} });
+         syncBuiltinESMExports();`,
+      );
+      vi.stubEnv(
+        'NODE_OPTIONS',
+        `${process.env['NODE_OPTIONS'] ?? ''} --import=${pathToFileURL(preload).href}`.trim(),
+      );
+      await mkdir(personal, { recursive: true });
+      await refresh(); // Start with a fully published empty view.
       expect((await execute(save)).details).toMatchObject({ changed: true, conformance: 'strict' });
       expect(await client.request('ping')).toHaveProperty('pid');
-      expect((await query(args)).knowledge.hits).toMatchObject([{ path: 'note.md' }]);
+      const { hits } = (await query(args)).knowledge;
+      expect(hits).toMatchObject([{ bundle: 'personal', path: 'note.md' }]);
+      const read = tool<typeof ReadParameters>('memory_read');
+      const page = await read.execute(
+        'fixture',
+        {
+          source: 'knowledge',
+          bundle: hits[0].bundle,
+          path: hits[0].path,
+        },
+        undefined,
+        undefined,
+        ctx,
+      );
+      const original = page.content[0];
+      if (original?.type !== 'text') throw new Error('Expected a text result');
+      expect(JSON.parse(original.text.split('\n')[1]!).content).toBe(save.markdown);
       await expect(execute({ ...save, markdown: tooLong })).rejects.toThrow('No file was changed.');
       expect(await readFile(note, 'utf8')).toBe(save.markdown);
       await writeFile(note, tooLong);
@@ -511,6 +727,7 @@ it.runIf(daemonBuilt)(
         `${markdown.replace('type: decision\n', `type: decision\nsources:\n${sources.join('\n')}\n`)}sharedneedle\n`,
       );
       await writeFile(join(personal, 'healthy-b.md'), `${markdown}sharedneedle\n`);
+      await refresh();
       const ordinary = await query(args);
       expect(ordinary.knowledge).toMatchObject({
         hits: [{ path: expect.stringMatching(/^healthy-/u) }],
@@ -526,15 +743,21 @@ it.runIf(daemonBuilt)(
       });
       expect(first.page.status).toBe('more');
       await writeFile(broken, Buffer.from([0xff]));
+      await refresh();
       expect((await query(args)).knowledge).toMatchObject({
         hits: [{ path: expect.stringMatching(/^healthy-/u) }],
         warnings: expect.arrayContaining([expect.stringContaining('broken.md'), exclusion]),
+        freshness: 'lagging',
       });
-      expect(await paged(first.page.cursor)).toMatchObject({
-        knowledge: { hits: [], warnings: [expect.stringContaining('broken.md'), exclusion, cap] },
-        page: { status: 'retry' },
+      const retry = await paged(first.page.cursor);
+      expect(retry.knowledge).toMatchObject({
+        hits: [],
+        warnings: [expect.stringContaining('broken.md'), exclusion, cap],
+        freshness: 'lagging',
       });
+      expect(retry.page).toEqual({ mode: 'knowledge', status: 'retry' });
       await rm(broken);
+      await refresh();
       const second = await paged(first.page.cursor);
       expect(second.page.status).toBe('done');
       expect([first.knowledge.hits[0].path, second.knowledge.hits[0].path].sort()).toEqual([
@@ -545,6 +768,7 @@ it.runIf(daemonBuilt)(
         note,
         tooLong.replace('type: decision\n', 'type: decision\nstatus: bogus!\n'),
       );
+      await refresh();
       const metadata = expect.stringMatching(/^personal\/note\.md: degraded metadata:/u);
       const degraded = (await query(args)).knowledge;
       expect(degraded.hits).toMatchObject([{ path: expect.stringMatching(/^healthy-/u) }]);
@@ -566,6 +790,7 @@ it.runIf(daemonBuilt)(
         ['---\ntitle: No type\n---\n# Unrelated\n', 'skipped'],
       ] as const) {
         await writeFile(unrelated, text);
+        await refresh();
         expect(await paged(completed.page.cursor)).toMatchObject({
           knowledge: {
             hits: [],
@@ -580,9 +805,11 @@ it.runIf(daemonBuilt)(
         });
       }
       await rm(unrelated);
+      await refresh();
       expect((await paged(completed.page.cursor)).page.status).toBe('done');
 
       await writeFile(note, `${markdown}correctedtangerine\n`);
+      await refresh();
       expect((await query({ ...args, query: 'correctedtangerine' })).knowledge).toMatchObject({
         hits: [{ path: 'note.md' }],
         warnings: [],
@@ -611,7 +838,7 @@ it.runIf(daemonBuilt)(
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return skip();
       throw error;
     }
-    const { ctx, tool } = registerChronicles(allMemoryTools);
+    const { ctx, refresh, tool } = registerChronicles(allMemoryTools);
     const write = tool<typeof writeParameters>('memory_write');
     const save = (path: string, text: string) =>
       write.execute(
@@ -631,6 +858,7 @@ it.runIf(daemonBuilt)(
     };
     const client = new DaemonClient({ indexDir: join(temp, 'index'), autoStart: false });
     try {
+      await refresh();
       const path = `${alias}/note.md`;
       const note = join(parent, 'note.md');
       expect((await save(path, markdown)).details).toMatchObject({ path, changed: true });
@@ -645,20 +873,26 @@ it.runIf(daemonBuilt)(
       expect(admitted.details).toMatchObject({ path, changed: true });
       expect(admitted.details).not.toHaveProperty('indexWarning');
       const search = tool<typeof SearchParameters>('memory_search');
-      const result = await search.execute(
-        'fixture',
-        { source: 'knowledge', query: 'aliasneedle' },
-        undefined,
-        undefined,
-        ctx,
+      const lookup = async () => {
+        const result = await search.execute(
+          'fixture',
+          { source: 'knowledge', query: 'aliasneedle' },
+          undefined,
+          undefined,
+          ctx,
+        );
+        const text = result.content[0];
+        if (text?.type !== 'text') throw new Error('Expected a text result');
+        return JSON.parse(text.text.split('\n')[1]!).knowledge;
+      };
+      expect(await lookup()).toMatchObject({ hits: [{ path: `${discovery}/note.md` }] });
+      await vi.waitFor(async () =>
+        expect(await lookup()).toMatchObject({
+          hits: [{ path: `${discovery}/note.md` }],
+          warnings: [],
+          partial: false,
+        }),
       );
-      const text = result.content[0];
-      if (text?.type !== 'text') throw new Error('Expected a text result');
-      expect(JSON.parse(text.text.split('\n')[1]!).knowledge).toMatchObject({
-        hits: [{ path: `${discovery}/note.md` }],
-        warnings: [],
-        partial: false,
-      });
     } finally {
       await client.request('shutdown').catch(() => undefined);
       await client.close();

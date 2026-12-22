@@ -8,6 +8,7 @@ const source = [
   'extensions/chronicles/daemon-client.ts',
   'extensions/chronicles/native.ts',
   'extensions/chronicles/memory/search.ts',
+  'extensions/chronicles/memory/search-source.ts',
   'extensions/chronicles/memory/persistence-check.ts',
   'extensions/chronicles/memory/limits.ts',
   'extensions/chronicles/memory/provenance.ts',

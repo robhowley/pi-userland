@@ -13,12 +13,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { OkfDiagnostic } from 'okf-search-native';
 import { isDefaultPersonalBundle, type MemoryConfig } from './config.js';
-import {
-  isSearchableMemoryPath,
-  MAX_DOCUMENT_BYTES,
-  MAX_SELECTED_BUNDLES,
-  stripLeadingBom,
-} from './limits.js';
+import { isSearchableMemoryPath, MAX_DOCUMENT_BYTES, stripLeadingBom } from './limits.js';
 import { SECTION_ID_LIMIT, withScratchIndex } from './persistence-check.js';
 
 export interface MemoryWriteArgs {
@@ -309,13 +304,8 @@ export async function writeMemory(
     .split(sep)
     .join('/');
 
-  // Use the identity of the post-save all-bundle refresh when that selection is
-  // admitted. Otherwise check the bundle on its own, not an unreachable rank
-  // or an arbitrary larger selection. Search checks each actual selection.
-  const ordinal =
-    config.bundles.length <= MAX_SELECTED_BUNDLES
-      ? config.bundles.filter(({ name }) => name < bundle.name).length
-      : 0;
+  // The corpus uses the complete name-sorted registry, independent of selection size.
+  const ordinal = config.bundles.filter(({ name }) => name < bundle.name).length;
   const api = await import('okf-search-native');
   signal?.throwIfAborted();
   await withScratchIndex(api, async (check) => {

@@ -581,6 +581,17 @@ describe('explicit continuation', () => {
       return JSON.parse(response.content[0]!.text.split('\n')[1]!);
     };
     try {
+      expect(await page()).toMatchObject({
+        knowledge: { hits: [], warnings: [expect.stringContaining('not ready')] },
+        page: { status: 'retry' },
+      });
+      await vi.waitFor(
+        async () =>
+          expect(await memory.refresh(cfg.bundles)).toMatchObject({
+            completeWithExclusions: true,
+          }),
+        { timeout: 5000 },
+      );
       const first = await page();
       expect(first).toMatchObject({
         knowledge: { hits: [{ path: 'decisions/a.md' }], warnings: [exclusion, warning] },
@@ -592,18 +603,85 @@ describe('explicit continuation', () => {
         page: { status: 'done' },
       });
       await writeFile(join(folder, 'broken.md'), Buffer.from([0xff]));
-      const incomplete = await page();
-      expect(incomplete).toMatchObject({
-        knowledge: {
-          hits: [{ path: 'decisions/a.md' }],
-          warnings: [expect.stringContaining('broken.md'), exclusion, warning],
-        },
-        page: { status: 'retry' },
+      await memory.refresh(cfg.bundles);
+      await vi.waitFor(async () => {
+        const incomplete = await page();
+        expect(incomplete).toMatchObject({
+          knowledge: {
+            hits: [{ path: 'decisions/a.md' }],
+            warnings: [expect.stringContaining('broken.md'), exclusion, warning],
+          },
+          page: { status: 'retry' },
+        });
+        expect(incomplete.history).not.toHaveProperty('nextOffset');
       });
-      expect(incomplete.history).not.toHaveProperty('nextOffset');
     } finally {
       await memory.close();
     }
+  });
+
+  it('returns provisional read locators without advancing mixed or curated pages during metadata catch-up', async () => {
+    const cfg = await config();
+    const { memory, runtime } = stubs();
+    historyRecords(runtime, [entry('linked'), entry('independent'), entry('next')]);
+    const fixture = await memory.search('test', cfg.bundles);
+    vi.mocked(memory.search).mockResolvedValue({
+      ...fixture,
+      freshness: 'lagging',
+      metadataPending: true,
+      warnings: ['Memory citations and indexing diagnostics are pending.'],
+      partial: true,
+    });
+    const args = { query: 'test', limit: 1 };
+    const store = new Continuations();
+    const page = () =>
+      unifiedSearch(args, () => cfg, true, memory, runtime, undefined, {
+        run: store.open('history', undefined, 'scope', async () => {}),
+        flush: { issues: [] },
+      });
+    const pending = parsed(await unifiedSearch(args, () => cfg, true, memory, runtime));
+    expect(pending.knowledge).toMatchObject({
+      metadataPending: true,
+      freshness: 'lagging',
+      hits: [{ read: { source: 'knowledge', bundle: 'project', path: 'decisions/a.md' } }],
+    });
+    expect(pending.knowledge.hits[0]).not.toHaveProperty('linkedHistory');
+    expect(pending.history).not.toHaveProperty('nextOffset');
+    expect(JSON.parse((await page()).content[0]!.text.split('\n')[1]!)).toMatchObject({
+      page: { status: 'retry' },
+      knowledge: { metadataPending: true, hits: [{ path: 'decisions/a.md' }] },
+    });
+    const structured = await knowledgePage(
+      store.open('knowledge', undefined, 'scope', async () => {}),
+      args,
+      cfg,
+      memory,
+    );
+    expect(JSON.parse(structured.content[0]!.text.split('\n')[1]!)).toMatchObject({
+      page: { status: 'retry' },
+      knowledge: { metadataPending: true, hits: [] },
+    });
+
+    vi.mocked(memory.search).mockResolvedValue({
+      ...fixture,
+      hits: [
+        {
+          ...fixture.hits[0]!,
+          historyCitations: [
+            {
+              sourceId: 'linked',
+              entryId: 'entry',
+              resource: 'pi-chronicles://entry/linked/entry',
+            },
+          ],
+        },
+      ],
+    });
+    expect(JSON.parse((await page()).content[0]!.text.split('\n')[1]!)).toMatchObject({
+      page: { status: 'more' },
+      knowledge: { hits: [{ linkedHistory: [{ sourceId: 'linked' }] }] },
+      history: { sessions: [{ sourceId: 'independent' }] },
+    });
   });
 
   it('continues curated ranks with only citation truncation and retries other partial results in place', async () => {

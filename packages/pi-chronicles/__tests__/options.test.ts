@@ -541,13 +541,14 @@ describe('Chronicles enable settings', () => {
           else await expect(ext.search('knowledge')).rejects.toThrow('Curated memory is disabled.');
           expect(ext.file).toHaveBeenCalledTimes(history ? 1 : 0);
         }
-        if (enabled) expect((await stat(guidance)).isFile()).toBe(true);
+        if (enabled && action !== 'memory_search')
+          expect((await stat(guidance)).isFile()).toBe(true);
         else await expect(stat(guidance)).rejects.toMatchObject({ code: 'ENOENT' });
       };
       try {
         await run(true, true);
         expect(replaced).toBe(true);
-        await rm(memory, { recursive: true });
+        await rm(memory, { recursive: true, force: true });
         await run(false, false); // The next action sees the replacement.
         ext.isProjectTrusted.mockReturnValue(false);
         await run(true, false); // The now untrusted project cannot disable global memory.
@@ -749,6 +750,7 @@ describe('Chronicles enable settings', () => {
         }
         if (op === 'scan_history') return { scanned: 1 };
         if (op === 'status') return { indexDir };
+        if (op === 'knowledge_register') return {};
         if (op === 'knowledge_search')
           return { hits: [], bundles: [], warnings: [], partial: false };
         if (op === 'search') return { hits: [{ sourceId: 'fixture', entryId: 'one' }], total: 1 };

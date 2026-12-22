@@ -329,31 +329,34 @@ class EngineOwner {
           if (this.scans.get(key) === task) this.scans.delete(key);
         }
       }
-      case 'knowledge_search':
-      case 'knowledge_refresh': {
+      case 'knowledge_register':
+        this.knowledge.register(listBundles(args['registeredBundles']));
+        return { registered: true };
+      case 'knowledge_refresh':
+        return this.knowledge.refresh(listBundles(args['registeredBundles'] ?? args['bundles']));
+      case 'knowledge_changed': {
+        const registered = listBundles(args['registeredBundles']);
+        const [bundle] = listBundles([args['bundle']]);
+        const path = args['path'];
+        if (typeof path !== 'string') throw new Error('knowledge_changed requires a path string.');
+        // The source write already committed. Do not cancel exact ingestion on disconnect.
+        return this.knowledge.changed(registered, bundle!, path);
+      }
+      case 'knowledge_search': {
+        connection.throwIfAborted();
         const bundles = listBundles(args['bundles'], MAX_SELECTED_BUNDLES);
         // The ownership registry can be wider than the selected folders.
         const registered = listBundles(args['registeredBundles'] ?? args['bundles']);
-        const query = op === 'knowledge_refresh' ? '' : args['query'];
+        const query = args['query'];
         if (typeof query !== 'string') throw new Error('knowledge_search requires query string.');
         if (query.length > 8192) throw new Error('knowledge query exceeds 8192 characters.');
-        const options =
-          op === 'knowledge_refresh'
-            ? { limit: 0 }
-            : { ...(args['options'] as OkfSearchOptions | undefined) };
+        const options = { ...(args['options'] as OkfSearchOptions | undefined) };
         const serializedAsOf = (options as { asOf?: unknown }).asOf;
         if (typeof serializedAsOf === 'string') {
           options.asOf = new Date(serializedAsOf);
           if (Number.isNaN(options.asOf.getTime())) throw new Error('Invalid asOf date.');
         }
-        return this.knowledge.search(
-          query,
-          bundles,
-          options,
-          signal,
-          registered,
-          op === 'knowledge_search' ? connection : undefined,
-        );
+        return this.knowledge.search(query, bundles, options, signal, registered);
       }
       default:
         throw new Error(`Unknown daemon operation ${op}.`);

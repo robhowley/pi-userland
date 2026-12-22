@@ -24,6 +24,7 @@ export function knowledgeOptions(args: SearchInput, limit: number, asOf = args.a
 }
 
 export function knowledgeSearchNeedsRetry(result: MemorySearchResult): boolean {
+  if (result.metadataPending) return true;
   if (!result.partial || result.completeWithExclusions) return false;
   // Match full diagnostics to capped hits. A ': ' inside the locator would make the prefix ambiguous.
   return (
@@ -59,9 +60,12 @@ export async function knowledgePage(
     config.bundles,
   );
   signal?.throwIfAborted();
-  const { bundles, warnings, partial } = result;
+  const { bundles, warnings, partial, freshness, metadataPending } = result;
   if (knowledgeSearchNeedsRetry(result))
-    return run.response({ knowledge: { hits: [], warnings, partial } }, 'retry');
+    return run.response(
+      { knowledge: { hits: [], warnings, partial, freshness, metadataPending } },
+      'retry',
+    );
   const rows = result.hits.map(({ bundle, path, title, startLine, endLine, snippet, score }) => ({
     source: 'knowledge' as const,
     bundle,

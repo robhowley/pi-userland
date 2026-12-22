@@ -403,7 +403,9 @@ export function fitSearchResponse(
       for (const group of history.sessions) shown.add(group.sourceId);
       const omitted = scanned.sessions.find((group) => !shown.has(group.sourceId));
       const next = omitted ? scanned.firstOffsets.get(omitted.sourceId) : scanned.nextOffset;
-      if (next === undefined) delete history.nextOffset;
+      // The provisional join cannot know which sessions should be independent.
+      if (next === undefined || data.knowledge?.['metadataPending'] === true)
+        delete history.nextOffset;
       else history.nextOffset = next;
     }
     const output = JSON.stringify(data);

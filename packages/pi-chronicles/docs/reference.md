@@ -230,7 +230,7 @@ means the file change succeeded but index reconciliation did not finish.
 
 ### Local storage
 
-- Note indexes live under `okf/okf-live/` in the [archive directory](#choose-an-archive-or-add-session-roots) and can be rebuilt from the Markdown. Keep the indexes on a local filesystem with working OS locks.
+- Note indexes live under `okf/index-v1/` in the [archive directory](#choose-an-archive-or-add-session-roots), one per registered set of bundles. They can be rebuilt from the Markdown. Keep the indexes on a local filesystem with working OS locks.
 - `~/.pi/agent/chronicles/memory/` holds default `guidance.md` and `personal/`. It moves with `PI_CODING_AGENT_DIR`, independently of the index root. `index.md` and `log.md` are not searched.
 - `PI_CHRONICLES_BIN` can select an explicit history helper.
 - Known image and signature fields in recognized Pi content blocks are omitted from text indexing, not removed from raw records. Protect both the archive and its source files as sensitive data.
