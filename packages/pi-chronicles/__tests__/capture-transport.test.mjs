@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import children from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import fsSync, { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
@@ -10,6 +11,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { openPersistentReader } from 'okf-search-native';
 import { daemonSocket } from '../dist/extensions/chronicles/daemon-client.js';
 import { nativeBinary } from '../dist/extensions/chronicles/native.js';
@@ -236,64 +238,99 @@ test('a queued history write accepted before disconnect still commits', options,
 });
 
 test(
-  'queued detached knowledge search skips reconciliation but running search and accepted refresh commit',
+  'an admitted knowledge refresh survives disconnect and queries do not wait for indexing',
   options,
   async (t) => {
     await withDaemon(t, async ({ temp, index, request, result, releases }) => {
-      const bundles = {};
-      for (const name of ['active', 'abandoned', 'refresh', 'survivor']) {
+      const seed = async (name, term) => {
         const folder = path.join(temp, name);
-        await fs.mkdir(folder);
+        await fs.mkdir(folder, { recursive: true });
         await fs.writeFile(
           path.join(folder, 'note.md'),
-          `---\ntype: decision\n---\n# fixture${name}\n\nfixture${name}\n`,
+          `---\ntype: decision\n---\n# ${term}\n\n${term}\n`,
         );
-        bundles[name] = [{ name, path: folder }];
-      }
-      const reached = Promise.withResolvers();
-      const release = Promise.withResolvers();
-      releases.push(release.resolve);
-      const reads = [];
+        return { name, path: folder };
+      };
+      const updated = await seed('updated', 'oldneedle');
+      const sibling = await seed('sibling', 'oldneedle');
+      const cold = await seed('cold', 'coldneedle');
+      const registeredBundles = [sibling, updated];
+      const refresh = () => request('knowledge_refresh', { registeredBundles });
+      const search = (query, selected, registered = registeredBundles) =>
+        result(
+          request('knowledge_search', {
+            query,
+            bundles: [selected],
+            registeredBundles: registered,
+          }),
+        );
+      const locators = ({ hits }) => hits.map(({ bundle, path }) => [bundle, path]);
+
+      // Only the explicit refresh can publish the edit to the already committed corpus.
+      t.mock.method(fsSync, 'watch', () => Object.assign(new EventEmitter(), { close() {} }));
+      syncBuiltinESMExports();
+      assert.deepEqual(await result(refresh()), { partial: false, warnings: [] });
+      await seed(updated.name, 'newneedle');
+
+      const walks = new Map(
+        [updated, cold].map(({ path }) => {
+          const gate = { reached: Promise.withResolvers(), release: Promise.withResolvers() };
+          releases.push(gate.release.resolve);
+          return [path, gate];
+        }),
+      );
       const readdir = fs.readdir;
       t.mock.method(fs, 'readdir', async (folder, ...args) => {
-        reads.push(folder);
-        if (folder === bundles.active[0].path) {
-          reached.resolve();
-          await release.promise;
+        const gate = walks.get(folder);
+        if (gate) {
+          gate.reached.resolve();
+          await gate.release.promise;
         }
         return readdir(folder, ...args);
       });
       syncBuiltinESMExports();
-      const search = (name) =>
-        request('knowledge_search', { query: `fixture${name}`, bundles: bundles[name] });
-      const first = search('active');
-      await reached.promise;
-      await first.disconnect();
-      await search('abandoned').disconnect();
-      await request('knowledge_refresh', { bundles: bundles.refresh }).disconnect();
-      const alive = search('survivor');
-      await alive.admitted;
-      assert.deepEqual(reads, [bundles.active[0].path]);
-      release.resolve();
-      assert.equal((await result(alive)).hits.length, 1);
-      assert.deepEqual(
-        reads,
-        ['active', 'refresh', 'survivor'].map((name) => bundles[name][0].path),
-      );
-      for (const name of ['active', 'refresh']) {
-        const [[bundleName, bundlePath]] = bundles[name].map((bundle) => [
-          bundle.name,
-          bundle.path,
-        ]);
-        const key = createHash('sha256')
-          .update(JSON.stringify([[bundleName, bundlePath]]))
-          .digest('hex');
-        const reader = await openPersistentReader(path.join(index, 'okf', 'okf-live', key));
-        try {
-          assert.equal(reader.listInventory({ limit: 10 }).entries.length, 1, `${name} committed`);
-        } finally {
-          await reader.close();
-        }
+
+      const admitted = refresh();
+      await walks.get(updated.path).reached.promise;
+      await admitted.disconnect();
+      await result(request('knowledge_register', { registeredBundles: [cold] }));
+      await walks.get(cold.path).reached.promise;
+
+      // Both walks are still held. Only the corpus with no publication is unready.
+      const pending = await search('coldneedle', cold, [cold]);
+      assert.equal(pending.freshness, 'unready');
+      assert.equal(pending.partial, true);
+      assert.deepEqual(pending.hits, []);
+      const previous = await search('oldneedle', updated);
+      assert.notEqual(previous.freshness, 'unready');
+      assert.deepEqual(locators(previous), [['updated', 'note.md']]);
+      assert.deepEqual((await search('newneedle', updated)).hits, []);
+
+      for (const { release } of walks.values()) release.resolve();
+      let warmResult;
+      let coldResult;
+      for (let i = 0; i < 100; i++) {
+        warmResult = await search('newneedle', updated);
+        coldResult = await search('coldneedle', cold, [cold]);
+        if (warmResult.hits.length && coldResult.hits.length) break;
+        await delay(20, undefined, { signal: t.signal });
+      }
+      assert.deepEqual(locators(warmResult), [['updated', 'note.md']]);
+      assert.equal(warmResult.partial, false);
+      assert.deepEqual(locators(coldResult), [['cold', 'note.md']]);
+      assert.equal(coldResult.partial, false);
+      assert.deepEqual(locators(await search('oldneedle', updated)), []);
+      assert.deepEqual(locators(await search('oldneedle', sibling)), [['sibling', 'note.md']]);
+
+      const key = createHash('sha256')
+        .update(JSON.stringify(registeredBundles.map(({ name, path }) => [name, path])))
+        .digest('hex');
+      const reader = await openPersistentReader(path.join(index, 'okf', 'okf-single-v1', key));
+      try {
+        assert.equal(reader.search('newneedle')[0]?.documentId, 'bundle-1/note');
+        assert.equal(reader.listInventory({ limit: 10 }).entries.length, 2);
+      } finally {
+        await reader.close();
       }
     });
   },

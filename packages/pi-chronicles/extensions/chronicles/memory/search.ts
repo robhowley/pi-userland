@@ -208,6 +208,7 @@ class Corpus {
   private exactPending = 0;
   private tail = Promise.resolve();
   private scan: Promise<Summary> | undefined;
+  private requestedScan: Promise<Summary> | undefined;
   private wake: NodeJS.Timeout | undefined;
   private fullRefresh = true;
   private publishingScan = false;
@@ -229,7 +230,7 @@ class Corpus {
       if (errorCode(error) !== 'ENOENT' && !this.lifetime.signal.aborted)
         this.issue = `Cannot reopen published memory index: ${message(error)}`;
     });
-    this.periodic = setInterval(() => void this.refresh(), interval).unref();
+    this.periodic = setInterval(() => void this.scanOnce(), interval).unref();
     this.schedule(0);
   }
 
@@ -315,7 +316,7 @@ class Corpus {
     if (this.lifetime.signal.aborted || this.wake) return;
     this.wake = setTimeout(() => {
       this.wake = undefined;
-      if (this.fullRefresh || this.repair || !this.view) void this.refresh();
+      if (this.fullRefresh || this.repair || !this.view) void this.scanOnce();
       else void this.ingestWatchChanges();
     }, delay).unref();
   }
@@ -594,6 +595,16 @@ class Corpus {
   }
 
   refresh(): Promise<Summary> {
+    const scan = this.scan;
+    if (!scan) return this.scanOnce();
+    // The working scan may have already read the source before this request's edit.
+    return (this.requestedScan ??= scan.then(() => {
+      this.requestedScan = undefined;
+      return this.scanOnce();
+    }));
+  }
+
+  private scanOnce(): Promise<Summary> {
     if (this.scan) return this.scan;
     clearTimeout(this.wake);
     this.wake = undefined;
@@ -604,14 +615,14 @@ class Corpus {
         if (!this.lifetime.signal.aborted)
           this.issue = `Memory reconciliation failed: ${message(error)}`;
       })
-      .then(() => this.summary())
-      .finally(() => {
+      .then(() => {
         this.scan = undefined;
         if (revision !== this.revision) {
           // A full walk fenced out after discovery must retry independently of any exact events.
           this.fullRefresh = true;
           this.schedule();
         }
+        return this.summary();
       });
     return this.scan;
   }

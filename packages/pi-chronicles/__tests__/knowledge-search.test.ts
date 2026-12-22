@@ -694,12 +694,48 @@ it.each(['RPC', 'watch'] as const)(
       }),
     );
     unblock();
-    await scan;
+    expect(await scan).toMatchObject({
+      freshness: 'lagging',
+      warnings: ['Memory index has pending source changes.', ...healthy.warnings],
+    });
     expect((await read('previousneedle')).hits).toEqual([]);
     expect((await read('exactneedle')).hits).toHaveLength(1);
     expect((await search.refresh(registered)).warnings).toEqual([]);
   },
 );
+
+it('runs an explicit refresh after a walk that had already listed the source', async () => {
+  withoutWatch();
+  const source = bundle('source');
+  await seed(source, markdown('previousneedle'));
+  await search.refresh([source]);
+
+  const listed = latch();
+  const gate = latch();
+  unblock = gate.resolve;
+  const { readdir: original } =
+    await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  vi.mocked(readdir).mockImplementationOnce((async (...args: Parameters<typeof readdir>) => {
+    const entries = await original(...args);
+    listed.resolve();
+    await gate.promise;
+    return entries;
+  }) as typeof readdir);
+  const older = search.refresh([source]);
+  await listed.promise;
+  await seed(source, markdown('addedneedle'), 'added.md');
+  // The watcher has not delivered the edit, so a shared revision cannot prove a shared walk.
+  const requested = search.refresh([source]);
+  const alsoRequested = search.refresh([source]);
+  gate.resolve();
+  await older;
+  await expect(requested).resolves.toEqual({ partial: false, warnings: [] });
+  await expect(alsoRequested).resolves.toEqual({ partial: false, warnings: [] });
+  expect(await search.search('addedneedle', [source])).toMatchObject({
+    hits: [{ path: 'added.md' }],
+  });
+  expect(vi.mocked(readdir)).toHaveBeenCalledTimes(3);
+});
 
 it('retains a previous complete view when reconciliation is incomplete, then converges', async () => {
   withoutWatch();

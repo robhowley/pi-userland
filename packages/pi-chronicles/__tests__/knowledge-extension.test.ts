@@ -15,6 +15,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   CONFIG_DIR_NAME,
   type ExtensionAPI,
@@ -662,19 +663,12 @@ it.runIf(daemonBuilt)(
     };
     const execute = (args: typeof save) =>
       write.execute('fixture', args, undefined, undefined, ctx);
-    const queryNow = async (args: Parameters<typeof search.execute>[1]) => {
+    const query = async (args: Parameters<typeof search.execute>[1]) => {
       const result = await search.execute('fixture', args, undefined, undefined, ctx);
       const content = result.content[0];
       if (content?.type !== 'text') throw new Error('Expected a text result');
       return JSON.parse(content.text.split('\n')[1]!);
     };
-    const query = (args: Parameters<typeof search.execute>[1]) =>
-      vi.waitFor(async () => {
-        const result = await queryNow(args);
-        // The file system can deliver notifications after explicit refresh returns.
-        expect(result.knowledge.warnings).not.toContain('Memory index has pending source changes.');
-        return result;
-      });
     const client = new DaemonClient({ indexDir: join(temp, 'index'), autoStart: false });
     const note = join(personal, save.path);
     const broken = join(personal, 'broken.md');
@@ -689,11 +683,26 @@ it.runIf(daemonBuilt)(
       (_, i) => `  - resource: 'pi-chronicles://entry/fixture/entry-${i}'`,
     );
     try {
+      // Exercise explicit reconciliation without spontaneous watch events. The search and
+      // daemon suites separately drive queued changes and automatic watch publication.
+      const preload = join(temp, 'explicit-refresh.mjs');
+      await writeFile(
+        preload,
+        `import fs from 'node:fs';
+         import { EventEmitter } from 'node:events';
+         import { syncBuiltinESMExports } from 'node:module';
+         fs.watch = () => Object.assign(new EventEmitter(), { close() {} });
+         syncBuiltinESMExports();`,
+      );
+      vi.stubEnv(
+        'NODE_OPTIONS',
+        `${process.env['NODE_OPTIONS'] ?? ''} --import=${pathToFileURL(preload).href}`.trim(),
+      );
       await mkdir(personal, { recursive: true });
       await refresh(); // Start with a fully published empty view.
       expect((await execute(save)).details).toMatchObject({ changed: true, conformance: 'strict' });
       expect(await client.request('ping')).toHaveProperty('pid');
-      const { hits } = (await queryNow(args)).knowledge;
+      const { hits } = (await query(args)).knowledge;
       expect(hits).toMatchObject([{ bundle: 'personal', path: 'note.md' }]);
       const read = tool<typeof ReadParameters>('memory_read');
       const page = await read.execute(
@@ -738,11 +747,15 @@ it.runIf(daemonBuilt)(
       expect((await query(args)).knowledge).toMatchObject({
         hits: [{ path: expect.stringMatching(/^healthy-/u) }],
         warnings: expect.arrayContaining([expect.stringContaining('broken.md'), exclusion]),
+        freshness: 'lagging',
       });
-      expect(await paged(first.page.cursor)).toMatchObject({
-        knowledge: { hits: [], warnings: [expect.stringContaining('broken.md'), exclusion, cap] },
-        page: { status: 'retry' },
+      const retry = await paged(first.page.cursor);
+      expect(retry.knowledge).toMatchObject({
+        hits: [],
+        warnings: [expect.stringContaining('broken.md'), exclusion, cap],
+        freshness: 'lagging',
       });
+      expect(retry.page).toEqual({ mode: 'knowledge', status: 'retry' });
       await rm(broken);
       await refresh();
       const second = await paged(first.page.cursor);
