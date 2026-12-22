@@ -23,11 +23,9 @@ cd /path/to/your/project
 troutline
 ```
 
-Open the sign-in URL it prints. Keep this link private: it grants control of the board. The server listens on `127.0.0.1:8787` by default. Set `PI_TROUTLINE_PORT` for a different port or `PI_TROUTLINE_DIR` for a different absolute data directory. From a project, `troutline open [name]` opens a new channel rooted in that directory.
+Open the printed sign-in link and keep it private. The default is `http://127.0.0.1:8787`. Set `PI_TROUTLINE_PORT` to change the port or `PI_TROUTLINE_DIR` to use another absolute data path. Run `troutline open [name]` from a project to open a channel there.
 
-### Use `troutline.local` on macOS (optional)
-
-If you already have a PEM certificate for `troutline.local` that your browser trusts and its matching PEM private key, start the foreground board with a second, unused port from 1024 to 65535:
+On macOS, you can also get a local `https://troutline.local:9443` link. Use an unused port, a browser-trusted PEM certificate for `troutline.local`, and its key:
 
 ```sh
 PI_TROUTLINE_HTTPS_PORT=9443 \
@@ -36,11 +34,7 @@ PI_TROUTLINE_HTTPS_KEY=/path/to/key.pem \
 troutline
 ```
 
-Open the private `Troutline HTTPS:` sign-in link at `https://troutline.local:9443`. Keep `https://` and the port. Troutline advertises an IPv4 loopback address via Bonjour on this Mac only and checks the IPv4 answers before printing the link. It does not create certificates or change browser trust. If the link is missing, the name conflicts, or the browser cannot reach the board with a trusted certificate, use the numeric link instead.
-
-The numeric link, `troutline open`, and the Pi extension still use the original loopback port and data directory. `troutline --hot-reload` also accepts these settings and keeps both ports on restart. To go back to numeric only, restart without the three HTTPS settings.
-
-The named HTTPS port does not serve plaintext HTTP or WebSockets. Chord shares one Host allowlist across both listeners: `http://troutline.local:<numeric-port>` is refused, but if a direct client sends the exact HTTPS authority as its Host on the numeric port, Chord can serve the public sign-in page. If Origin checks pass but no credentials are supplied, the board page and the `/chord` WebSocket upgrade return `401`. Normal browsers send the authority from the URL and do not send Troutline’s named `Secure` cookie over plaintext HTTP.
+If the HTTPS link doesn’t work, use the numeric link.
 
 ## Start a hangout
 
