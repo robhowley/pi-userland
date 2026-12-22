@@ -27,9 +27,8 @@ if (entry && entry === process.env.TEST_BOARD_SCRIPT) {
     performance.now = () => Date.now() - origin;
   }
 
-  // Detect any attempted Bonjour registration without launching a real registrar.
+  // Stub Bonjour discovery without changing the platform Chord uses for its lock.
   if (process.env.TEST_BONJOUR) {
-    Object.defineProperty(process, 'platform', { value: 'darwin' });
     const lookup = dns.lookup;
     dns.lookup = (host, options) => {
       if (host !== 'troutline.local') return lookup(host, options);
