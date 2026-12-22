@@ -15,6 +15,7 @@ import test from 'node:test';
 import { URL } from 'node:url';
 
 const runner = readFileSync(new URL('./test-packages.mjs', import.meta.url), 'utf8');
+const lockfileScope = readFileSync(new URL('./lockfile-test-scope.rb', import.meta.url), 'utf8');
 const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
 const supportedTest = 'vitest run __tests__';
 
@@ -45,6 +46,7 @@ function fixture(
   mkdirSync(path.join(root, 'packages'));
   for (const [directory, manifest] of Object.entries(entries)) addPackage(directory, manifest);
   write('scripts/test-packages.mjs', runner);
+  write('scripts/lockfile-test-scope.rb', lockfileScope);
   write(
     'bin/pnpm',
     `#!${process.execPath}
@@ -57,9 +59,14 @@ process.exit(Number(process.env.STUB_STATUS ?? 0));
   chmodSync(path.join(root, 'bin/pnpm'), 0o755);
   const env = {
     ...process.env,
-    PATH: `${path.join(root, 'bin')}${path.delimiter}${path.dirname(process.execPath)}`,
+    PATH: [path.join(root, 'bin'), path.dirname(process.execPath), process.env.PATH].join(
+      path.delimiter,
+    ),
     TEST_CALLS: path.join(root, 'calls.jsonl'),
-    TEST_PACKAGE_FILTERS: '',
+    GITHUB_EVENT_NAME: '',
+    GITHUB_SHA: '',
+    TEST_PACKAGE_BASE: '',
+    TEST_PACKAGE_PR_HEAD: '',
     TEST_PACKAGE_NEEDS: '',
   };
   const run = (args = [], extraEnv = {}) =>
@@ -76,20 +83,63 @@ process.exit(Number(process.env.STUB_STATUS ?? 0));
       throw error;
     }
   };
-  const filters = () => {
-    const result = run(['--ci-filters']);
+  const git = (...args) => {
+    const result = spawnSync('git', args, { cwd: root, env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const head = () => git('rev-parse', 'HEAD');
+  const commit = (message = 'change') => {
+    git('add', '-A');
+    git(
+      '-c',
+      'user.email=test@example.com',
+      '-c',
+      'user.name=Test',
+      '-c',
+      'commit.gpgsign=false',
+      'commit',
+      '-qm',
+      message,
+      '--allow-empty',
+    );
+    return head();
+  };
+  let base;
+  const start = () => {
+    git('init', '-qb', 'main');
+    base = commit('base');
+    return base;
+  };
+  const event = (extra = {}) => ({
+    GITHUB_EVENT_NAME: 'push',
+    GITHUB_SHA: head(),
+    TEST_PACKAGE_BASE: base,
+    ...extra,
+  });
+  const currentPlan = (extra = {}) => {
+    const result = run(['--ci-plan'], event(extra));
     assert.equal(result.status, 0, result.stderr);
     return JSON.parse(result.stdout);
   };
   const plan = (files = ['packages/native/test.ts', 'packages/ordinary/test.ts']) => {
-    const result = run(['--ci-plan'], {
-      TEST_PACKAGE_FILTERS: JSON.stringify(filterResults(filters(), files)),
-    });
-    assert.equal(result.status, 0, result.stderr);
-    return JSON.parse(result.stdout);
+    if (base) git('reset', '--hard', base);
+    else start();
+    for (const file of files)
+      write(file, file === 'scripts/test-packages.mjs' ? `${runner}\n// edited\n` : 'new content');
+    commit();
+    return currentPlan();
   };
   const needs = (
-    selection = plan(),
+    selection = {
+      packages: [
+        { directory: 'future', testJob: 'future-tests', changed: false },
+        { directory: 'native', testJob: 'native-tests', changed: true },
+        { directory: 'ordinary', testJob: 'ordinary-package-tests', changed: true },
+      ],
+      jobs: ['native-tests'],
+      ordinaryTests: ['ordinary'],
+    },
     results = { 'future-tests': 'skipped', 'native-tests': 'success' },
   ) => ({
     changes: { result: 'success', outputs: { 'test-plan': JSON.stringify(selection) } },
@@ -98,22 +148,22 @@ process.exit(Number(process.env.STUB_STATUS ?? 0));
   });
   const ci = (dependencies = needs()) =>
     run(['--ci'], { TEST_PACKAGE_NEEDS: JSON.stringify(dependencies) });
-  return { root, write, addPackage, env, run, calls, filters, plan, needs, ci };
-}
-
-function filterResults(filters, files) {
-  return Object.fromEntries(
-    Object.entries(filters).map(([key, [pattern]]) => [
-      key,
-      String(
-        files.some((file) =>
-          pattern.startsWith('!')
-            ? !path.matchesGlob(file, pattern.slice(1))
-            : path.matchesGlob(file, pattern),
-        ),
-      ),
-    ]),
-  );
+  return {
+    root,
+    write,
+    addPackage,
+    env,
+    run,
+    calls,
+    git,
+    start,
+    commit,
+    event,
+    currentPlan,
+    plan,
+    needs,
+    ci,
+  };
 }
 
 function failsBeforeTests(f, result, expected) {
@@ -130,14 +180,6 @@ test('CI discovers ordinary test packages separately from declared jobs', (t) =>
   f.write('packages/looks-native/native/Cargo.toml', 'not routing metadata');
   f.write('packages/no-manifest/README.md', 'not a package');
   f.write('packages/not-a-directory', 'not a package');
-  assert.deepEqual(f.filters(), {
-    root: ['!packages/**'],
-    'package-future': ['packages/future/**'],
-    'package-looks-native': ['packages/looks-native/**'],
-    'package-native': ['packages/native/**'],
-    'package-ordinary': ['packages/ordinary/**'],
-    'package-shared': ['packages/shared/**'],
-  });
   assert.deepEqual(f.plan(['packages/native/native/src/main.rs', 'packages/shared/README.md']), {
     packages: [
       { directory: 'future', testJob: 'future-tests', changed: false },
@@ -158,7 +200,7 @@ for (const [files, ordinaryTests, jobs] of [
   [['packages/pi-merge-ready/README.md'], ['pi-merge-ready'], []],
   [['packages/pi-proc/a.ts', 'packages/pi-troutline/b.ts'], ['pi-proc', 'pi-troutline'], []],
   [['packages/native/native/src/main.rs'], [], ['native-tests']],
-  [['packages/no-tests/README.md'], [], []],
+  [['packages/shared-input.ts'], ['pi-merge-ready', 'pi-proc', 'pi-troutline'], ['native-tests']],
   [[], [], []],
   ...['pnpm-lock.yaml', '.github/workflows/ci.yml', 'scripts/test-packages.mjs'].map((file) => [
     [file],
@@ -182,6 +224,222 @@ for (const [files, ordinaryTests, jobs] of [
     assert.deepEqual(f.calls(), []);
   });
 }
+
+const lockfile = 'pnpm-lock.yaml';
+const ref = (version) => ({ specifier: version, version });
+const registryPackage = {
+  resolution: { integrity: `sha512-${Buffer.alloc(64, 0x61).toString('base64')}` },
+};
+
+function leafLock(owner, version) {
+  return {
+    lockfileVersion: '9.0',
+    settings: { autoInstallPeers: true, excludeLinksFromLockfile: false },
+    importers: { '.': {}, [`packages/${owner}`]: { dependencies: { leaf: ref(version) } } },
+    packages: { [`leaf@${version}`]: registryPackage },
+    snapshots: { [`leaf@${version}`]: {} },
+  };
+}
+
+function selection({ jobs, ordinaryTests }) {
+  return { jobs, ordinaryTests };
+}
+
+const all = { jobs: ['future-tests', 'native-tests'], ordinaryTests: ['ordinary'] };
+
+test('Git lockfile replacement selects an exclusive leaf owner and unions changed package paths', (t) => {
+  const f = fixture(t);
+  f.write(lockfile, JSON.stringify(leafLock('future', '1.0.0')));
+  f.start();
+  f.write('packages/ordinary/index.ts', 'ordinary source change');
+  f.commit();
+  assert.deepEqual(selection(f.currentPlan()), { jobs: [], ordinaryTests: ['ordinary'] });
+
+  f.write(lockfile, JSON.stringify(leafLock('future', '2.0.0')));
+  f.commit();
+  const scoped = f.currentPlan();
+  assert.deepEqual(selection(scoped), { jobs: ['future-tests'], ordinaryTests: ['ordinary'] });
+  for (const result of ['failure', 'skipped']) {
+    failsBeforeTests(
+      f,
+      f.ci(f.needs(scoped, { 'future-tests': result, 'native-tests': 'skipped' })),
+      new RegExp(`future-tests must succeed; got ${result}`),
+    );
+  }
+  f.write('packages/native/native/src/main.rs', 'native source change');
+  f.commit();
+  assert.deepEqual(selection(f.currentPlan()), all);
+});
+
+test('an exclusive leaf change also selects a different native owner; a root toolchain edit overrides it', (t) => {
+  const f = fixture(t);
+  f.write(lockfile, JSON.stringify(leafLock('native', '1.0.0')));
+  f.start();
+  f.write(lockfile, JSON.stringify(leafLock('native', '2.0.0')));
+  f.commit();
+  assert.deepEqual(selection(f.currentPlan()), { jobs: ['native-tests'], ordinaryTests: [] });
+  f.write('rust-toolchain.toml', 'new toolchain');
+  f.commit();
+  assert.deepEqual(selection(f.currentPlan()), all);
+});
+
+for (const variant of [
+  'shared importer',
+  'optional transitive edge',
+  'named peer context',
+  'hashed peer context',
+  'unknown section',
+  'malformed lockfile',
+  'duplicate keys',
+]) {
+  test(`lockfile change with ${variant} keeps full coverage`, (t) => {
+    const f = fixture(t);
+    const lock = (version) => {
+      const tree = leafLock('future', version);
+      if (variant === 'shared importer')
+        tree.importers['.'].devDependencies = { leaf: ref(version) };
+      if (variant === 'optional transitive edge' || variant.endsWith('peer context')) {
+        let peer = '';
+        if (variant === 'named peer context') peer = `(leaf@${version})`;
+        if (variant === 'hashed peer context') peer = '(xxxxxxxxxxxxxxxxxxxxxxxxxx)';
+        const consumer = `consumer@1.0.0${peer}`;
+        tree.importers['packages/native'] = { devDependencies: { consumer: ref(`1.0.0${peer}`) } };
+        tree.packages['consumer@1.0.0'] = registryPackage;
+        tree.snapshots[consumer] =
+          variant === 'optional transitive edge' ? { optionalDependencies: { leaf: version } } : {};
+      }
+      if (variant === 'unknown section') tree.overrides = { other: '1.0.0' };
+      return JSON.stringify(tree);
+    };
+    f.write(lockfile, lock('1.0.0'));
+    f.start();
+    let next = lock('2.0.0');
+    if (variant === 'malformed lockfile') next = next.slice(0, -1);
+    if (variant === 'duplicate keys') next = `{"lockfileVersion":"9.0",${next.slice(1)}`;
+    f.write(lockfile, next);
+    f.commit();
+    assert.deepEqual(selection(f.currentPlan()), all);
+  });
+}
+
+for (const side of ['base', 'head']) {
+  for (const [field, value] of [
+    ['specifier', 'file:../native'],
+    ['specifier', 'workspace:*'],
+    ['integrity', ''],
+    ['integrity', 'sha512-ZmFrZQ=='],
+  ]) {
+    test(`lockfile change with ${side} ${field} ${JSON.stringify(value)} keeps full coverage`, (t) => {
+      const f = fixture(t);
+      const lock = (version, invalid) => {
+        const tree = leafLock('future', version);
+        if (invalid && field === 'specifier') {
+          tree.importers['packages/future'].dependencies.leaf.specifier = value;
+        }
+        if (invalid && field === 'integrity') {
+          tree.packages[`leaf@${version}`] = { resolution: { integrity: value } };
+        }
+        return JSON.stringify(tree);
+      };
+      f.write(lockfile, lock('1.0.0', side === 'base'));
+      const base = f.start();
+      f.write(lockfile, lock('2.0.0', side === 'head'));
+      const head = f.commit();
+      assert.equal(f.git('diff', '--name-only', base, head), lockfile);
+      const result = f.run(['--ci-plan'], f.event());
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(selection(JSON.parse(result.stdout)), all);
+      assert.match(result.stderr, /running all package test suites/i);
+    });
+  }
+}
+
+test('a deletion or rename makes changed-path evidence broad', (t) => {
+  const f = fixture(t);
+  const file = 'packages/ordinary/shared.ts';
+  f.write(file, 'existing content');
+  const base = f.start();
+  f.git('rm', file);
+  f.commit();
+  assert.deepEqual(selection(f.currentPlan()), all);
+  f.git('reset', '--hard', base);
+  f.git('mv', file, 'packages/native/shared.ts');
+  f.commit();
+  assert.deepEqual(selection(f.currentPlan()), all);
+});
+
+test('PR planning diffs the actual merge tree against its event base, even after main moves', (t) => {
+  const f = fixture(t);
+  f.start();
+  f.git('switch', '-c', 'topic');
+  const transient = 'packages/future/transient.ts';
+  f.write(transient, 'PR edit later reverted');
+  f.commit();
+  f.git('rm', transient);
+  f.write('packages/ordinary/test.ts', 'PR edit');
+  const topic = f.commit();
+  f.git('switch', 'main');
+  f.write('packages/future/base-only.ts', 'base edit before event');
+  const base = f.commit();
+  f.git('switch', '--detach');
+  f.git(
+    '-c',
+    'user.email=test@example.com',
+    '-c',
+    'user.name=Test',
+    'merge',
+    '--no-commit',
+    '--no-ff',
+    topic,
+  );
+  f.write('packages/native/merge-only.ts', 'merge-only edit');
+  const merge = f.commit('synthetic PR merge');
+  f.git('switch', 'main');
+  f.write('packages/future/later.ts', 'main moved after event');
+  const moved = f.commit();
+  f.git('switch', '--detach', merge);
+
+  const event = {
+    GITHUB_EVENT_NAME: 'pull_request',
+    TEST_PACKAGE_BASE: base,
+    TEST_PACKAGE_PR_HEAD: topic,
+  };
+  assert.deepEqual(selection(f.currentPlan(event)), {
+    jobs: ['native-tests'],
+    ordinaryTests: ['ordinary'],
+  });
+  assert.deepEqual(selection(f.currentPlan({ ...event, TEST_PACKAGE_BASE: moved })), all);
+  f.git('switch', '--detach', topic);
+  assert.deepEqual(selection(f.currentPlan(event)), all, 'PR head is not the synthetic merge');
+});
+
+test('multi-commit pushes use the exact before SHA and ambiguous Git evidence keeps full coverage', (t) => {
+  const f = fixture(t);
+  const base = f.start();
+  f.write('packages/native/first.ts', 'first commit');
+  f.commit();
+  f.write('packages/ordinary/second.ts', 'second commit');
+  f.commit();
+  assert.deepEqual(selection(f.currentPlan()), {
+    jobs: ['native-tests'],
+    ordinaryTests: ['ordinary'],
+  });
+  for (const badBase of ['', 'not a sha', '0'.repeat(40), '1'.repeat(40)]) {
+    assert.deepEqual(selection(f.currentPlan({ TEST_PACKAGE_BASE: badBase })), all);
+  }
+  assert.deepEqual(selection(f.currentPlan({ GITHUB_SHA: base })), all);
+  assert.deepEqual(selection(f.currentPlan({ PATH: path.join(f.root, 'missing-bin') })), all);
+
+  const shallow = path.join(f.root, 'shallow');
+  f.git('clone', '--depth=1', `file://${f.root}`, shallow);
+  const result = spawnSync(process.execPath, ['scripts/test-packages.mjs', '--ci-plan'], {
+    cwd: shallow,
+    env: { ...f.env, ...f.event() },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(selection(JSON.parse(result.stdout)), all);
+});
 
 for (const hasOrdinary of [false, true]) {
   for (const result of ['success', 'skipped', 'failure', 'cancelled', 'unknown', undefined]) {
@@ -269,7 +527,7 @@ for (const value of [
 ]) {
   test(`CI rejects malformed metadata ${JSON.stringify(value)} but local tests ignore it`, (t) => {
     const f = fixture(t, { ordinary: { ci: value } });
-    for (const mode of ['--ci-filters', '--ci-plan', '--ci'])
+    for (const mode of ['--ci-plan', '--ci'])
       failsBeforeTests(f, f.run([mode]), /ci must be an object|invalid ci.testJob/);
     const local = f.run();
     assert.equal(local.status, 0, local.stderr);
@@ -284,37 +542,17 @@ test('an empty ci object leaves a package on the generic path', (t) => {
 
 test('CI declarations require the supported full package test script', (t) => {
   const f = fixture(t, { native: { ci: { testJob: 'native-tests' }, scripts: {} } });
-  failsBeforeTests(f, f.run(['--ci-filters']), /requires the supported package test script/);
+  failsBeforeTests(f, f.run(['--ci-plan']), /requires the supported package test script/);
 });
 
 test('the ordinary matrix refuses an unsupported test command rather than omitting it', (t) => {
   const f = fixture(t, { ordinary: { scripts: { test: 'different runner' } } });
   failsBeforeTests(
     f,
-    f.run(['--ci-plan'], { TEST_PACKAGE_FILTERS: '{}' }),
+    f.run(['--ci-plan']),
     /ordinary has an unsupported test script: different runner/,
   );
 });
-
-for (const value of [
-  '',
-  'null',
-  '[]',
-  '{',
-  '{}',
-  '{"root":true}',
-  '{"root":"false","package-future":"false","package-native":"true","package-ordinary":true}',
-  '{"root":"true","package-future":"false","package-native":"true"}',
-]) {
-  test(`plan rejects incomplete or malformed filter evidence ${value}`, (t) => {
-    const f = fixture(t);
-    failsBeforeTests(
-      f,
-      f.run(['--ci-plan'], { TEST_PACKAGE_FILTERS: value }),
-      /JSON|filters must be an object|Missing or invalid change result/,
-    );
-  });
-}
 
 const corruptions = {
   'failed detection': (needs) => {
@@ -384,8 +622,8 @@ const corruptions = {
 for (const [name, corrupt] of Object.entries(corruptions)) {
   test(`CI rejects ${name} before ordinary tests`, (t) => {
     const f = fixture(t);
-    const plan = f.plan();
-    const needs = f.needs(plan);
+    const needs = f.needs();
+    const plan = JSON.parse(needs.changes.outputs['test-plan']);
     corrupt(needs, plan);
     if (name !== 'missing plan' && name !== 'broken JSON plan' && needs.changes)
       needs.changes.outputs['test-plan'] = JSON.stringify(plan);
@@ -472,7 +710,7 @@ test('local execution propagates subprocess failure, spawn error and signal exit
 
 test('CI modes reject selectors rather than silently narrowing validation', (t) => {
   const f = fixture(t);
-  for (const mode of ['--ci', '--ci-plan', '--ci-filters'])
+  for (const mode of ['--ci', '--ci-plan'])
     failsBeforeTests(f, f.run([mode, 'ordinary']), /does not accept package selectors/);
 });
 
@@ -491,26 +729,13 @@ test('workflow plans, runs and verifies an ordinary job per changed test package
       encoding: 'utf8',
     });
   };
-  let result = runStep('Read package test filters');
+  f.start();
+  f.write('packages/added-without-ci-config/test.ts', 'ordinary change');
+  f.write('packages/native/test.ts', 'native change');
+  f.commit();
+  let result = runStep('Plan package tests', f.event());
   assert.equal(result.status, 0, result.stderr);
-  const filters = JSON.parse(readFileSync(output, 'utf8').trim().slice('filters='.length));
-  assert.deepEqual(filters, {
-    root: ['!packages/**'],
-    'package-added-without-ci-config': ['packages/added-without-ci-config/**'],
-    'package-future': ['packages/future/**'],
-    'package-native': ['packages/native/**'],
-    'package-ordinary': ['packages/ordinary/**'],
-  });
-  result = runStep('Plan package tests', {
-    TEST_PACKAGE_FILTERS: JSON.stringify(
-      filterResults(filters, [
-        'packages/added-without-ci-config/test.ts',
-        'packages/native/test.ts',
-      ]),
-    ),
-  });
-  assert.equal(result.status, 0, result.stderr);
-  const plan = JSON.parse(readFileSync(output, 'utf8').trim().split('\n')[1].slice('plan='.length));
+  const plan = JSON.parse(readFileSync(output, 'utf8').trim().slice('plan='.length));
   assert.deepEqual(plan.ordinaryTests, ['added-without-ci-config']);
   const matrix = workflow.match(
     /^ {2}ordinary-package-tests:\n[\s\S]*?(?=^ {2}package-tests:)/m,
@@ -557,8 +782,12 @@ test('workflow plans, runs and verifies an ordinary job per changed test package
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(f.calls().length, plan.ordinaryTests.length);
-  assert.match(changes, /filters: \$\{\{ steps.filters.outputs.filters \}\}/);
-  assert.match(changes, /TEST_PACKAGE_FILTERS: \$\{\{ toJSON\(steps.paths.outputs\) \}\}/);
+  assert.match(changes, /fetch-depth: 0/);
+  assert.match(
+    changes,
+    /TEST_PACKAGE_BASE: \$\{\{ github.event_name == 'pull_request' && github.event.pull_request.base.sha \|\| github.event.before \}\}/,
+  );
+  assert.match(changes, /TEST_PACKAGE_PR_HEAD: \$\{\{ github.event.pull_request.head.sha \}\}/);
   assert.match(changes, /test-plan: \$\{\{ steps.plan.outputs.plan \}\}/);
   assert.match(workflow, /run: node --test .*scripts\/test-packages.test.mjs/);
 });
