@@ -1,8 +1,6 @@
 /* global document, location, URL */
+import { Lexer, Tokenizer } from 'marked';
 (() => {
-  const { Lexer, Tokenizer } = globalThis.marked ?? {};
-  if (!Lexer || !Tokenizer) return;
-
   // Marked accepts missing cells, discards surplus cells and can consume prose
   // after a table. Count source separators (including escape parity) first.
   function pipeColumns(line) {

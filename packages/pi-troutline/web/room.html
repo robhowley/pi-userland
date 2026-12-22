@@ -1,0 +1,147 @@
+<h1 class="bitchx-top" id="bitchxTop">
+  <span id="bitchxTopChannel">#lobby</span> <span class="bitchx-delimiter">(+imn)</span
+  ><span id="bitchxTopTopic"></span>
+</h1>
+<template id="bitchxSplash">
+  <section class="startup-splash" aria-label="troutline startup">
+    <div class="startup-frame" aria-hidden="true">
+      <span class="startup-rule">╔═════════════════════════════════════╗</span>
+      <!-- prettier-ignore -->
+      <span>║
+║
+║
+║
+║
+║</span>
+      <!-- prettier-ignore -->
+      <div class="startup-logo"><span>  █               █  █  ▄
+ ███ █▀▄ ▄█▄ █ █ ███ █    █▀▄ ▄█▄
+  █  █   █ █ █ █  █  █  █ █ █ █▄█
+  █  █   █ █ █ █  █  █  █ █ █ █▀▀
+  ▀█ █   ▀█▀ ▀██  ▀█ ▀█ █ █ █ ▀██</span><span class="startup-shadow">
+                      ╕
+   ╚╝ ╚═╝          ╚╝            ╕
+   ║  ║            ║             ║
+      ║                          ║
+   ╚╝ ╚   ╚═╝ ╚═╝  ╚╝ ╚╝ ╚ ╚ ╚ ╚═╝</span></div>
+      <!-- prettier-ignore -->
+      <span> ║
+ ║
+ ║
+ ║
+ ║
+ ║</span>
+      <span class="startup-rule">╚═════════════════════════════════════╝</span>
+    </div>
+  </section>
+</template>
+
+<div class="board-main">
+  <div class="worker-startup">
+    <span id="workerStartupPhase" role="status"></span
+    ><span id="workerStartupTime" aria-live="off"></span>
+  </div>
+  <div class="workspace">
+    <div class="log" id="log" tabindex="0" role="region" aria-label="Channel log">
+      <div class="session-notice" id="historyNotice" hidden>
+        <span class="control-result" id="historyStatus" role="status"></span>
+        <button class="pill" id="historyRetry" type="button" hidden>Retry</button>
+      </div>
+      <div id="localPrompts"></div>
+    </div>
+  </div>
+  <div>
+    <div class="session-notice" id="controlNotice" hidden>
+      <p class="control-result" id="controlResult" role="status"></p>
+    </div>
+    <span id="controlSuccess" role="status"></span>
+    <div class="session-notice" id="newSessionNotice" hidden>
+      <p class="control-result" id="newSessionWait" role="status"></p>
+    </div>
+    <p class="msg system lobby-hint" id="lobbyHint" hidden>
+      Use <code>/open</code> to start a worker.
+    </p>
+    <div class="bitchx-windows-line">
+      <time id="bitchxClock"></time>
+      <span class="bitchx-identity" id="bitchxIdentity"></span>
+      <nav class="bitchx-windows" id="bitchxWindows" aria-label="Channel windows"></nav>
+    </div>
+    <div class="status-bar">
+      <div class="status-fields">
+        <div class="bitchx-telemetry" id="bitchxTelemetry">
+          <span id="bitchxWindow"></span>
+          <span id="bitchxModel"></span>
+          <span id="bitchxProvider" hidden></span>
+          <span id="bitchxContext" hidden></span>
+          <span id="bitchxState"></span>
+        </div>
+        <div class="extension-status" id="extensionStatus" hidden></div>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="liveResponses" class="live-responses" aria-label="Streaming replies" hidden></div>
+<section class="worker-ui" id="workerUi" aria-label="Pi extension UI" hidden>
+  <h2 id="workerUiHeading" aria-live="polite" tabindex="-1" hidden></h2>
+  <div id="workerUiDialog"></div>
+  <p class="control-result" id="workerUiResult" role="status"></p>
+  <button id="replyJumpDone" class="pill" type="button" hidden>Back to room status</button>
+  <div class="worker-ui-feedback" id="workerUiFeedback"></div>
+</section>
+<div id="recipient" hidden></div>
+<dialog class="worker-ui" id="sessionDialog" aria-labelledby="sessionDialogTitle"></dialog>
+<dialog class="worker-ui" id="pasteDialog" aria-labelledby="pasteDialogTitle"></dialog>
+<dialog id="screenshotViewer" aria-labelledby="screenshotTitle">
+  <header>
+    <strong id="screenshotTitle">Screenshot</strong>
+    <button class="screenshot-button" id="screenshotClose" type="button" autofocus>Close</button>
+  </header>
+  <img id="screenshotImage" alt="Screenshot" />
+  <p id="screenshotCaption" tabindex="0"></p>
+</dialog>
+<form class="composer">
+  <span class="bitchx-prompt" id="bitchxPrompt" aria-hidden="true">[#lobby] &gt;</span>
+  <div class="composer-entry">
+    <textarea
+      id="input"
+      rows="1"
+      aria-label="Message #lobby"
+      aria-autocomplete="list"
+      aria-controls="slashList"
+      autocomplete="off"
+      spellcheck="false"
+      enterkeyhint="send"
+    ></textarea>
+    <span class="bitchx-cursor" id="bitchxCursor" aria-hidden="true"></span>
+    <ul class="slash-list" id="slashList" role="listbox" aria-label="Slash commands" hidden></ul>
+  </div>
+  <input id="screenshotFile" type="file" accept="image/png,image/jpeg" hidden />
+  <button
+    class="screenshot-button"
+    id="screenshotPick"
+    type="button"
+    aria-label="Attach screenshot"
+    hidden
+  >
+    [+img]
+  </button>
+  <div class="screenshot-draft" id="screenshotDraft" hidden>
+    <span id="screenshotLabel" role="status"></span>
+    <button
+      class="screenshot-button"
+      id="screenshotRemove"
+      type="button"
+      aria-label="Remove screenshot"
+    >
+      [remove]
+    </button>
+    <p id="screenshotNotice" role="status"></p>
+  </div>
+</form>
+<section class="queue-draft" id="queueDraft" aria-label="Recalled message" hidden>
+  <label for="queueDraftText" id="queueDraftLabel"></label>
+  <textarea id="queueDraftText" rows="3" aria-describedby="queueDraftNotice"></textarea>
+  <button class="pill" id="queueDraftSend" type="button">Send edited message</button>
+  <button class="pill" id="queueDraftDiscard" type="button">Close draft</button>
+  <p class="control-result" id="queueDraftNotice" role="status"></p>
+</section>

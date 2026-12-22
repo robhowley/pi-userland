@@ -2,21 +2,17 @@
 // macOS Chrome, no ambient profile, no Playwright, no exposed debugging port.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
-import http from 'node:http';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { waitFor } from './harness.mjs';
 
 // The ordinary managed Chrome installation can read machine enrollment credentials even
 // with a fresh profile. Require the test distribution; never fall back to the user's app.
 const testBinary = 'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing';
-export const seatbelt = '/usr/bin/sandbox-exec';
+const seatbelt = '/usr/bin/sandbox-exec';
 
-export function fence(h, outbound, board = false, bundle) {
+function fence(h, outbound, bundle) {
   assert.equal(process.platform, 'darwin', 'This proof requires the macOS network sandbox');
   return `(version 1)(allow default)
     (deny network*)
@@ -27,98 +23,10 @@ export function fence(h, outbound, board = false, bundle) {
     (allow file-read* file-write* (subpath ${JSON.stringify(h.root)}))
     (allow file-write* (subpath "/dev"))
     (allow network* (subpath ${JSON.stringify(h.root)}))
-    ${board ? `(allow network-bind network-inbound (local tcp "localhost:${h.port}"))` : ''}
     ${outbound ? `(allow network-outbound (remote tcp "localhost:${outbound}"))` : ''}`;
 }
 
-// Preserve the real response bytes and EventSource stream. Browser writes cannot move
-// to a foreign responder between health and POST. Disconnecting this relay drops only
-// this profile's real sockets; Chrome must recover using the board's actual code.
-export async function relay(h) {
-  const key = randomUUID();
-  let online = true;
-  const traffic = [];
-  const sockets = new Set();
-  const server = http.createServer(async (req, res) => {
-    if (!online || req.headers['x-browser-proof'] !== key) return req.socket.destroy();
-    const controller = new AbortController();
-    res.on('close', () => controller.abort());
-    try {
-      const { method } = req;
-      const target = new URL(req.url, h.url);
-      assert.equal(target.origin, h.url);
-      assert(
-        method === 'GET'
-          ? [
-              '/',
-              '/chat-markdown.js',
-              '/favicon.png',
-              '/favicon.ico',
-              '/api/messages',
-              '/api/channels',
-              '/api/events',
-              '/api/worker-ui',
-            ].includes(target.pathname)
-          : method === 'POST' &&
-              ['/api/send', '/api/screenshot', '/api/control', '/api/worker-ui'].includes(
-                target.pathname,
-              ),
-      );
-      const headers = {};
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      if (method === 'POST') {
-        assert.equal(req.headers.origin, `http://127.0.0.1:${server.address().port}`);
-        headers.origin = h.url;
-        headers['content-type'] = req.headers['content-type'];
-      }
-      traffic.push([method, target.pathname]);
-      const upstream = await h.fetchBoard(target, {
-        method,
-        headers,
-        body: method === 'POST' ? Buffer.concat(chunks) : undefined,
-        signal: controller.signal,
-      });
-      res.statusCode = upstream.status;
-      for (const [name, value] of upstream.headers) {
-        if (
-          !['connection', 'transfer-encoding', 'keep-alive', 'x-troutline-test-board'].includes(
-            name,
-          )
-        )
-          res.setHeader(name, value);
-      }
-      res.flushHeaders();
-      if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), res);
-      else res.end();
-    } catch {
-      res.destroy();
-    }
-  });
-  server.on('connection', (socket) => {
-    sockets.add(socket);
-    socket.on('close', () => sockets.delete(socket));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const port = server.address().port;
-  function connected(value) {
-    online = value;
-    if (!online) for (const socket of sockets) socket.destroy();
-  }
-  return {
-    key,
-    port,
-    traffic,
-    connected,
-    close: () => {
-      connected(false);
-      return new Promise((r) => server.close(r));
-    },
-  };
-}
-
-export async function browser(h, name) {
+export async function browser(h, name, chordUrl) {
   const binary = process.env.TROUTLINE_TEST_CHROME || `/Applications/${testBinary}`;
   assert(
     path.isAbsolute(binary) && binary.endsWith('/' + testBinary),
@@ -135,12 +43,11 @@ export async function browser(h, name) {
   );
   const profile = path.join(h.root, name);
   await fs.mkdir(profile); // an existing directory is never a valid profile
-  const proxy = await relay(h);
   const child = spawn(
     seatbelt,
     [
       '-p',
-      fence(h, proxy.port, false, path.resolve(chrome, '../../..')),
+      fence(h, h.port, path.resolve(chrome, '../../..')),
       chrome,
       // macOS rejects a second seatbelt initialization in Chrome helpers. All inherit the OS fence above.
       '--no-sandbox',
@@ -243,7 +150,6 @@ export async function browser(h, name) {
         clearTimeout(timer);
       }
     }
-    await proxy.close();
     await waitFor(
       () => {
         try {
@@ -307,8 +213,10 @@ export async function browser(h, name) {
     }));
     await cdp('Page.enable');
     await cdp('Network.enable');
-    await cdp('Network.setExtraHTTPHeaders', { headers: { 'x-browser-proof': proxy.key } });
-    await cdp('Page.navigate', { url: `http://127.0.0.1:${proxy.port}` });
+    await cdp('Page.addScriptToEvaluateOnNewDocument', {
+      source: `const NativeSocket=WebSocket; window.WebSocket=class extends NativeSocket { constructor(...args){super(...args);window.testBoardSocket=this;if(window.testLinkDown)this.addEventListener('open',()=>this.close());} };`,
+    });
+    await cdp('Page.navigate', { url: chordUrl });
     await until(
       `document.querySelector('#input')?.getAttribute('aria-label') === 'Message #lobby' && document.querySelector('#bitchxWindows button')`,
       'board composer and channel windows',
@@ -317,5 +225,5 @@ export async function browser(h, name) {
     await close();
     throw new Error(`${name} startup failed: ${error.message}`);
   }
-  return { ...proxy, close, cdp, dom, until, edit, key, send, submit, dialogs, posts: () => posts };
+  return { close, cdp, dom, until, edit, key, send, submit, dialogs, posts: () => posts };
 }
