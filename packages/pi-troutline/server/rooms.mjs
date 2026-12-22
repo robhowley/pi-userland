@@ -153,7 +153,6 @@ export function roomService(dataDir, shutdown) {
         uiRevision: null,
         slashNames: [],
         readout: t?.readout ?? null,
-        liveText: '',
         turnStart: null,
       };
     }
@@ -179,7 +178,6 @@ export function roomService(dataDir, shutdown) {
       ...(a?.waitSeconds ? { newSessionWait: a.waitSeconds } : {}),
       slashNames: a?.state?.slashNames ?? [],
       readout: a?.state?.readout ?? null,
-      liveText: a?.state?.liveText ?? '',
       turnStart: a?.turnStart ?? null,
       ...(a && !a.bound
         ? { startup: { id: a.incarnation, nick: member.nick, elapsedMs: Date.now() - a.startedAt } }

@@ -3966,7 +3966,7 @@ test('the served terminal mounts a single labelled composer, status bar and pref
   ).toBe('#lobby (+imn)');
   const bar = html.slice(
     html.indexOf('<div class="status-bar">'),
-    html.indexOf('id="liveResponses"'),
+    html.indexOf('<section class="worker-ui"'),
   );
   expect([...bar.matchAll(/id="([^"]+)"/g)].map((m) => m[1])).toEqual([
     'bitchxTelemetry',
@@ -3979,10 +3979,10 @@ test('the served terminal mounts a single labelled composer, status bar and pref
   ]);
   expect(html.match(/id="lobbyHint"/g)).toHaveLength(1);
   expect(html).toContain('Use <code>/open</code> to start a worker.');
-  for (const label of ['Channel log', 'Channel windows', 'Streaming replies', 'Pi extension UI'])
+  for (const label of ['Channel log', 'Channel windows', 'Pi extension UI'])
     expect(html).toContain('aria-label="' + label + '"');
   expect(html).toContain('id="controlSuccess" role="status"');
-  expect(html).not.toMatch(/id="(?:sendButton|sessionPanel|nicklist)"/);
+  expect(html).not.toMatch(/id="(?:sendButton|sessionPanel|nicklist|liveResponses)"/);
   const splash = /<template id="bitchxSplash">([\s\S]*?)<\/template>/.exec(html)![1]!;
   expect(splash).toContain('aria-label="troutline startup"');
   expect(splash).toContain('╔' + '═'.repeat(37) + '╗');

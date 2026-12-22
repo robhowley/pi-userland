@@ -999,13 +999,6 @@ export function createIrc(board, history, selectRoom) {
     restoreStalePromptPreview();
     closeStaleSessionDialog();
     const cur = currentRoom();
-    const partial = (cur?.members ?? [cur])
-      .filter((m) => m?.liveText)
-      .map((m) => '<' + (m.nick || cur.name) + '> ' + m.liveText)
-      .join('\n');
-    const live = el('liveResponses');
-    if (live.textContent !== partial) live.textContent = partial;
-    live.hidden = !partial;
     renderWorkerStartup(cur);
     renderScreenshot();
     renderQueueDraft();
