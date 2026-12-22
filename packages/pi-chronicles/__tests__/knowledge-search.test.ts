@@ -906,9 +906,13 @@ it('does not attach new provenance when a committed write cannot open its reader
   });
 });
 
-it('ingests a guarded atomic save, file rename, and deletion through the real watcher without a walk', async () => {
+it.each(['', 'nested/'])('real watcher ingests edits without a walk (%j)', async (prefix) => {
   const source = bundle('source');
-  await seed(source, markdown('oldsibling'), 'sibling.md');
+  const note = `${prefix}note.md`;
+  const moved = `${prefix}moved.md`;
+  const sibling = `${prefix}sibling.md`;
+  if (prefix) await mkdir(file(source, prefix), { recursive: true });
+  await seed(source, markdown('oldsibling'), sibling);
   await search.refresh([source]);
   await vi.waitFor(async () =>
     expect((await search.search('oldsibling', [source])).partial).toBe(false),
@@ -918,7 +922,7 @@ it('ingests a guarded atomic save, file rename, and deletion through the real wa
   const save = (term: string) =>
     writeMemory(config([source]), {
       bundle: source.name,
-      path: 'note.md',
+      path: note,
       markdown: markdown(term, 'new'),
     });
   expect(await save('watchold')).toMatchObject({ changed: true });
@@ -931,23 +935,26 @@ it('ingests a guarded atomic save, file rename, and deletion through the real wa
     async () =>
       expect(await search.search('watchnew', [source])).toMatchObject({
         partial: false,
-        hits: [{ path: 'note.md', historyCitations: [{ entryId: 'new' }] }],
+        hits: [{ path: note, historyCitations: [{ entryId: 'new' }] }],
       }),
     { timeout: 5000 },
   );
-  await rename(file(source), file(source, 'moved.md'));
+  await rename(file(source, note), file(source, moved));
   await vi.waitFor(
     async () =>
       expect(await search.search('watchnew', [source])).toMatchObject({
         partial: false,
-        hits: [{ path: 'moved.md' }],
+        hits: [{ path: moved }],
       }),
     { timeout: 5000 },
   );
-  await rm(file(source, 'moved.md'));
+  await rm(file(source, moved));
   await vi.waitFor(
     async () =>
-      expect(await search.search('watchnew', [source])).toMatchObject({ partial: false, hits: [] }),
+      expect(await search.search('watchnew', [source])).toMatchObject({
+        partial: false,
+        hits: [],
+      }),
     { timeout: 5000 },
   );
   expect(vi.mocked(readdir).mock.calls.slice(walked)).toEqual([]);
@@ -956,8 +963,8 @@ it('ingests a guarded atomic save, file rename, and deletion through the real wa
     .mock.calls.slice(opened)
     .map(([path]) => String(path))
     .filter((path) => path.startsWith(`${source.path}/`) && path.endsWith('.md'));
-  expect(corpusReads).toContain(file(source));
-  expect(corpusReads).not.toContain(file(source, 'sibling.md'));
+  expect(corpusReads).toContain(file(source, note));
+  expect(corpusReads).not.toContain(file(source, sibling));
 });
 
 it('reports pending named events, then publishes exact diagnostics in walk order', async () => {

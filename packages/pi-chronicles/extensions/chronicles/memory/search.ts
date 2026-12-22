@@ -1,7 +1,7 @@
 import { hash } from 'node:crypto';
 import { watch, type FSWatcher } from 'node:fs';
 import { lstat, mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   OkfPersistentBatchOperation,
   OkfPersistentReader,
@@ -170,7 +170,7 @@ interface Locator {
 
 interface WatchedRoot {
   scope: Scope;
-  watcher: FSWatcher;
+  directories: Map<string, FSWatcher>;
 }
 
 // Require selector support before opening this versioned index. An older
@@ -353,7 +353,37 @@ class Corpus {
   private unwatch(root: string): void {
     const previous = this.watchers.get(root);
     this.watchers.delete(root);
-    previous?.watcher.close();
+    for (const watcher of previous?.directories.values() ?? []) watcher.close();
+  }
+
+  private watchDirectory(watched: WatchedRoot, directory: string): void {
+    const { root } = watched.scope;
+    const { directories } = watched;
+    const prefix = relative(root, directory);
+    try {
+      const watcher = watch(
+        directory,
+        { recursive: process.platform !== 'linux', persistent: false },
+        (_event, filename) => {
+          if (this.watchers.get(root) !== watched || directories.get(directory) !== watcher) return;
+          const path =
+            filename && prefix && !isAbsolute(filename) ? `${prefix}${sep}${filename}` : filename;
+          this.watchEvent(watched.scope, path);
+        },
+      );
+      const lost = () => {
+        if (this.watchers.get(root) !== watched || directories.get(directory) !== watcher) return;
+        this.unwatch(root);
+        this.invalidate();
+      };
+      const previous = directories.get(directory);
+      directories.set(directory, watcher);
+      watcher.on('error', lost).on('close', lost);
+      previous?.close();
+    } catch {
+      // Reconciliation still works; the view reports lag until a later scan re-arms the watch.
+      this.unwatch(root);
+    }
   }
 
   private watch(scopes: readonly Scope[]): void {
@@ -368,22 +398,11 @@ class Corpus {
       }
       this.unwatch(root);
       if (!directory) continue;
-      try {
-        const watcher = watch(root, { recursive: true, persistent: false }, (_event, filename) => {
-          const current = this.watchers.get(root);
-          if (current?.watcher === watcher) this.watchEvent(current.scope, filename);
-        });
-        const lost = () => {
-          if (this.watchers.get(root)?.watcher !== watcher) return;
-          this.unwatch(root);
-          this.invalidate();
-        };
-        this.watchers.set(root, { scope, watcher });
-        watcher.on('error', lost).on('close', lost);
-      } catch {
-        this.unwatch(root);
-        // Reconciliation still works; the view reports lag until a later scan re-arms the watch.
-      }
+      // Node's recursive Linux watcher can keep watching the old inode after an
+      // atomic replacement and omit the source name of the next rename.
+      const watched = { scope, directories: new Map<string, FSWatcher>() };
+      this.watchers.set(root, watched);
+      this.watchDirectory(watched, root);
     }
   }
 
@@ -635,7 +654,29 @@ class Corpus {
     signal.throwIfAborted();
     this.watch(scopes);
     const previous = this.view?.entries;
-    const found = await scanSources(scopes, previous ?? new Map(), api.validateOkfDocument, signal);
+    const visited = new Set<string>();
+    const found = await scanSources(
+      scopes,
+      previous ?? new Map(),
+      api.validateOkfDocument,
+      signal,
+      process.platform === 'linux'
+        ? ({ root }, directory) => {
+            if (directory === root) return;
+            const watched = this.watchers.get(root);
+            // Subscribe before listing, even if this directory replaced an older inode.
+            if (watched) this.watchDirectory(watched, directory);
+            visited.add(directory);
+          }
+        : undefined,
+    );
+    for (const { scope, directories } of this.watchers.values()) {
+      for (const [directory, watcher] of directories) {
+        if (directory === scope.root || visited.has(directory)) continue;
+        directories.delete(directory);
+        watcher.close();
+      }
+    }
     await this.enqueue(async () => {
       signal.throwIfAborted();
       if (revision !== this.revision) return;

@@ -201,6 +201,7 @@ export async function scanSources(
   previous: ReadonlyMap<string, Entry>,
   validate: typeof validateOkfDocument,
   signal: AbortSignal,
+  watchDirectory?: (scope: Scope, directory: string) => void,
 ): Promise<Map<string, Candidate>> {
   const found = new Map<string, Candidate>();
   for (const scope of scopes) {
@@ -227,6 +228,7 @@ export async function scanSources(
     };
     const visit = async (directory: string): Promise<void> => {
       signal.throwIfAborted();
+      watchDirectory?.(scope, directory);
       const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
         throw new Error(`${scope.bundle.name}: cannot read ${directory}: ${message(error)}`);
       });
