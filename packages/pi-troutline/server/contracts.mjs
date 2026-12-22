@@ -106,7 +106,6 @@ const memberFields = {
   newSessionWait: opt(int()),
   slashNames: arr(str()),
   readout: Readout,
-  liveText: str(),
   turnStart: union([num(), nul()]),
   startup: opt(obj({ id: str(), nick: str(), elapsedMs: num() })),
 };
@@ -275,7 +274,6 @@ export const Reports = remote('troutline.reports', {
         images: bool(),
         status: str(),
         busy: bool(),
-        liveText: str(),
         waiting: bool(),
         uiRevision: int(),
         readout: Readout,

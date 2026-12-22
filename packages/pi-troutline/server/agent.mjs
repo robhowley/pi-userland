@@ -152,7 +152,6 @@ async function openAgent(start, reports) {
         materialized: existsSync(session.sessionFile),
         status,
         busy: status !== 'idle',
-        liveText,
         pending: session.pendingMessageCount,
         images: !!session.model?.input.includes('image'),
         waiting: ui.waiting,

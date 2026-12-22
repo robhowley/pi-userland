@@ -890,12 +890,6 @@ button.needs-reply,
     min-width: 44px;
   }
 }
-.live-responses {
-  white-space: pre-wrap;
-  overflow: auto;
-  max-height: 8rem;
-  padding-inline: 0.5rem;
-}
 [hidden] {
   display: none !important;
 }

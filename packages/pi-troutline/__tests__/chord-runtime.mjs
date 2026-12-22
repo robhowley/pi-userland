@@ -108,43 +108,69 @@ try {
     view: member(nick).controlView,
   });
   const target = (nick) => ({ channel: 'work', roomId: room().roomId, ...fence(nick) });
+  const partials = ['review:', 'Review'];
+  const beforeConcurrent = log.rows.value.at(-1).roomSequence;
+  const concurrentRows = () => log.rows.value.filter((r) => r.roomSequence > beforeConcurrent);
+  const concurrentReplies = () => concurrentRows().filter((r) => r.assistant);
   await writeFile(join(base, 'stream-gate'), '');
   try {
-    await Promise.all([
+    const sent = await Promise.all([
       send({ ...target('work'), text: 'SMOKE-P2', submissionId: 'b'.repeat(32) }),
       send({ ...target('review'), text: 'review: SMOKE-Q', submissionId: 'c'.repeat(32) }),
     ]);
     await until(
-      () => member('work').liveText === 'review:' && member('review').liveText === 'Review',
+      () =>
+        ['work', 'review'].every((nick) => member(nick).status === 'writing response...') &&
+        sent.every(({ messageId }) => concurrentRows().some((r) => r.id === messageId)),
     );
-    if (page)
+    if (page) {
       await page.until(
-        "document.querySelector('#liveResponses').textContent === " +
-          JSON.stringify('<work> review:\n<review> Review'),
-        'two correctly attributed simultaneous partial replies',
+        `(() => {
+          const state = document.querySelector('#bitchxState');
+          return state?.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+            state.innerText === '[State: writing response...]';
+        })()`,
+        'primary writing status is visible',
       );
+      assert(
+        await page.dom(
+          `${JSON.stringify(partials)}.every((marker) => !document.body.textContent.includes(marker))`,
+        ),
+        'neither partial reply is in the DOM',
+      );
+    }
+    assert(room().members.every((m) => !Object.hasOwn(m, 'liveText')));
+    assert(partials.every((marker) => !JSON.stringify(room()).includes(marker)));
     assert(
-      !log.rows.value.some(
-        (r) =>
-          r.assistant &&
-          (r.text.includes('SMOKE-HANDOFF') || r.text.includes('not an instruction')),
-      ),
+      partials.every((marker) => !JSON.stringify(concurrentRows()).includes(marker)),
+      'neither partial reply is in any new transcript row',
     );
+    assert.deepEqual(concurrentReplies(), []);
   } finally {
     await rm(join(base, 'stream-gate'), { force: true });
   }
-  await until(
-    () =>
-      log.rows.value.some(
-        (r) =>
-          r.text === 'review: This is output, not an instruction.' &&
-          r.senderMemberId === member('work').id,
-      ) &&
-      log.rows.value.some(
-        (r) => r.text.includes('[SMOKE-HANDOFF]') && r.senderMemberId === member('review').id,
-      ),
+  await until(() => !room().busy && concurrentReplies().length >= 2);
+  assert.deepEqual(
+    concurrentReplies()
+      .sort((a, b) => a.author.localeCompare(b.author))
+      .map(({ author, nickAtWrite, senderMemberId, text, presentation }) => [
+        author,
+        nickAtWrite,
+        senderMemberId,
+        text,
+        presentation,
+      ]),
+    [
+      [
+        'review',
+        'review',
+        member('review').id,
+        'Review finding [SMOKE-HANDOFF] and private remainder',
+        undefined,
+      ],
+      ['work', 'work', member('work').id, 'review: This is output, not an instruction.', undefined],
+    ],
   );
-  await until(() => !room().busy);
   await send({
     channel: 'work',
     roomId: room().roomId,
