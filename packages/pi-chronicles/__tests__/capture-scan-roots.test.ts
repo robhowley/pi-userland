@@ -7,6 +7,8 @@ import { NativeError, type RpcClient } from '../extensions/chronicles/native.js'
 
 let directory: string;
 let runtime: ChroniclesRuntime | undefined;
+const queueFull = 'Chronicles request queue is full; retry shortly.';
+const queueRejection = () => Object.assign(new Error(queueFull), { code: 'BUSY' });
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'scan-roots-'));
@@ -171,6 +173,68 @@ it.each([1, 2])('preserves acknowledged results after known failure of batch %i'
   expect(request).toHaveBeenCalledTimes(batch);
 });
 
+it.each(['automatic', 'automatic with source issues', 'manual'])(
+  'preserves acknowledged batches after a later admission rejection (%s)',
+  async (mode) => {
+    const { value, request, onError } = fixture(129);
+    const warning = 'write committed; refresh failed';
+    const hasSourceIssues = mode !== 'automatic';
+    const failure = queueRejection();
+    request
+      .mockResolvedValueOnce({
+        added: 3,
+        scanned: 5,
+        busy: true,
+        deferred: 2,
+        ...(hasSourceIssues
+          ? {
+              errors: 1,
+              sources: [
+                { status: 'error', sourcePath: 'denied.jsonl', error: 'permission denied' },
+                { status: 'indexed', warning },
+              ],
+            }
+          : {}),
+      })
+      .mockRejectedValueOnce(failure);
+
+    const batchIssue = `batch 2 rejected: ${queueFull}`;
+    const sourceIssue = 'denied.jsonl (permission denied)';
+    if (mode === 'manual') {
+      const result = await value.syncHistory();
+      expect(result).toMatchObject({ added: 3, scanned: 5, warnings: [warning] });
+      expect(result.issues.join('\n')).toContain(batchIssue);
+      expect(result.issues.join('\n')).toContain(sourceIssue);
+      expect(result.issues.join('\n')).not.toContain('may have committed');
+      expect(onError).not.toHaveBeenCalled();
+    } else {
+      await expect(value.scan()).rejects.toMatchObject({
+        cause: failure,
+        report: { added: 3, scanned: 5 },
+      });
+      if (hasSourceIssues) {
+        expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(sourceIssue));
+        expect(onError.mock.lastCall?.[0]).toContain(warning);
+        expect(onError.mock.lastCall?.[0]).toContain('3 entries added, 5 files checked');
+        expect(onError.mock.lastCall?.[0]).not.toContain(queueFull);
+      } else expect(onError).not.toHaveBeenCalled();
+    }
+    const { scanIssue, lastError } = value.state();
+    expect(scanIssue).toContain(batchIssue);
+    expect(scanIssue).toContain('1 later root not dispatched');
+    expect(scanIssue).toContain('another scan is running; 2 deferred files');
+    expect(scanIssue).toContain('3 entries added, 5 files checked');
+    const { issues } = await value.flush(undefined, 'search');
+    expect(issues).toContain(scanIssue);
+    if (hasSourceIssues) {
+      expect(scanIssue).toContain(sourceIssue);
+      expect(lastError).toContain(warning);
+      expect(issues).toContain(warning);
+    }
+    expect(request).toHaveBeenCalledTimes(2);
+  },
+);
+
 it('reports zero acknowledged work if the first batch reply is lost', async () => {
   const { value, request } = fixture(65);
   request.mockRejectedValueOnce(new NativeError('OUTCOME_UNKNOWN', 'changes may have committed'));
@@ -208,59 +272,78 @@ it.each([false, true])('forces after a completed pass (source error=%s)', async 
   await expect(value.syncHistory()).resolves.toMatchObject({ issues: [] });
 });
 
-it('reports a joined definitive batch failure after the forced follow-up', async () => {
-  const { value, request, onError } = fixture(129);
-  const second = gate<unknown>();
-  request
-    .mockResolvedValueOnce({ added: 6, scanned: 4 })
-    .mockReturnValueOnce(second.promise)
-    .mockResolvedValue({ added: 0, scanned: 1, excluded: 1 });
-  const settled = expect(value.scan()).rejects.toThrow('batch 2 failed');
-  const command = value.syncHistory();
-  second.resolve(Promise.reject(new NativeError('INVALID_ARGUMENT', 'rejected by daemon')));
-  await settled;
-  const result = await command;
-  expect(result).toMatchObject({ added: 0, scanned: 3, excluded: 3 });
-  const issue = result.issues.join('\n');
-  expect(issue).toContain('batch 2 failed: rejected by daemon');
-  expect(issue).toContain('1 later root not dispatched');
-  expect(issue).toContain('6 entries added, 4 files checked');
-  expect(issue).not.toContain('may have committed');
-  expect(onError).not.toHaveBeenCalled();
-  expect(request.mock.calls.map(([, args]) => args?.['force'])).toEqual([
-    false,
-    false,
-    true,
-    true,
-    true,
-  ]);
-});
+it.each(['INVALID_ARGUMENT', 'BUSY'])(
+  'reports a joined definitive batch failure (%s) after the forced follow-up',
+  async (code) => {
+    const { value, request, onError } = fixture(129);
+    const second = gate<unknown>();
+    request
+      .mockResolvedValueOnce({ added: 6, scanned: 4 })
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValue({ added: 0, scanned: 1, excluded: 1 });
+    const batchIssue =
+      code === 'BUSY' ? `batch 2 rejected: ${queueFull}` : 'batch 2 failed: rejected by daemon';
+    const settled = expect(value.scan()).rejects.toThrow(batchIssue);
+    const command = value.syncHistory();
+    second.resolve(
+      Promise.reject(
+        code === 'BUSY' ? queueRejection() : new NativeError(code, 'rejected by daemon'),
+      ),
+    );
+    await settled;
+    const result = await command;
+    expect(result).toMatchObject({ added: 0, scanned: 3, excluded: 3 });
+    const issue = result.issues.join('\n');
+    expect(issue).toContain(batchIssue);
+    expect(issue).toContain('1 later root not dispatched');
+    expect(issue).toContain('6 entries added, 4 files checked');
+    expect(issue).not.toContain('may have committed');
+    expect(onError).not.toHaveBeenCalled();
+    expect(request.mock.calls.map(([, args]) => args?.['force'])).toEqual([
+      false,
+      false,
+      true,
+      true,
+      true,
+    ]);
+  },
+);
 
-it('notifies the joined issue if live sync fails before there is a command summary', async () => {
-  const { value, request, onError, roots } = fixture(65);
-  const reached = gate<void>();
-  const second = gate<unknown>();
-  const live = gate<unknown>();
-  request
-    .mockResolvedValueOnce({ added: 2, scanned: 2, errors: 1 })
-    .mockImplementationOnce(() => {
-      reached.resolve();
-      return second.promise;
-    })
-    .mockReturnValueOnce(live.promise)
-    .mockResolvedValue({ added: 0, scanned: 0, sources: [{ status: 'indexed' }] });
-  value.start(join(roots[0]!, 'current.jsonl'));
-  const settled = expect(value.scan()).rejects.toThrow('1 source errors');
-  await reached.promise;
-  const failed = expect(value.syncHistory()).rejects.toThrow('live request failed');
-  second.resolve({ added: 1, scanned: 1 });
-  await settled;
-  live.resolve(Promise.reject(new Error('live request failed')));
-  await failed;
-  expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('1 source errors'));
-  expect(onError).toHaveBeenCalledWith(expect.stringContaining('3 entries added, 3 files checked'));
-  await expect(value.syncHistory()).resolves.toMatchObject({ issues: [] });
-});
+it.each(['source error', 'admission rejection', 'both'])(
+  'notifies only substantive joined issues if live sync prevents the summary (%s)',
+  async (earlierIssue) => {
+    const { value, request, onError, roots } = fixture(65);
+    const reached = gate<void>();
+    const second = gate<unknown>();
+    const live = gate<unknown>();
+    const sourceError = earlierIssue !== 'admission rejection';
+    request
+      .mockResolvedValueOnce({ added: 2, scanned: 2, errors: sourceError ? 1 : 0 })
+      .mockImplementationOnce(() => {
+        reached.resolve();
+        return second.promise;
+      })
+      .mockReturnValueOnce(live.promise)
+      .mockResolvedValue({ added: 0, scanned: 0, sources: [{ status: 'indexed' }] });
+    value.start(join(roots[0]!, 'current.jsonl'));
+    const rejected = earlierIssue !== 'source error';
+    const settled = expect(value.scan()).rejects.toThrow(rejected ? queueFull : '1 source errors');
+    await reached.promise;
+    const failed = expect(value.syncHistory()).rejects.toThrow('live request failed');
+    second.resolve(rejected ? Promise.reject(queueRejection()) : { added: 1, scanned: 1 });
+    await settled;
+    live.resolve(Promise.reject(new Error('live request failed')));
+    await failed;
+    if (sourceError) {
+      expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('1 source errors'));
+      expect(onError.mock.lastCall?.[0]).toContain(
+        rejected ? '2 entries added, 2 files checked' : '3 entries added, 3 files checked',
+      );
+      expect(onError.mock.lastCall?.[0]).not.toContain(queueFull);
+    } else expect(onError).not.toHaveBeenCalled();
+    await expect(value.syncHistory()).resolves.toMatchObject({ issues: [] });
+  },
+);
 
 it('still forces after a joined unconfirmed single request', async () => {
   const { value, request } = fixture(64);
@@ -275,6 +358,37 @@ it('still forces after a joined unconfirmed single request', async () => {
   await expect(command).resolves.toMatchObject({ ...forced, issues: [] });
   expect(request.mock.calls.map(([, args]) => args?.['force'])).toEqual([false, true]);
 });
+
+it.each([undefined, 'OUTCOME_UNKNOWN'])(
+  'does not mute background errors mentioning queue admission (code=%s)',
+  async (code) => {
+    const { value, request, onError } = fixture(1);
+    const error = code
+      ? new NativeError(code, `Scan may have committed. ${queueFull}`)
+      : new Error(queueFull);
+    request.mockRejectedValueOnce(error);
+    await expect(value.scan()).rejects.toBe(error);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(`History scan failed: ${error.message}`);
+  },
+);
+
+it.each([false, true])(
+  'keeps source warnings on acknowledged background reports (error=%s)',
+  async (failed) => {
+    const { value, request, onError } = fixture(1);
+    const warning = 'write committed; refresh failed';
+    request.mockResolvedValueOnce({
+      busy: true,
+      errors: failed ? 1 : 0,
+      sources: [{ status: 'indexed', warning }],
+    });
+    if (failed) await expect(value.scan()).rejects.toThrow('1 source errors');
+    else await expect(value.scan()).resolves.toMatchObject({ busy: true });
+    expect(onError).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(warning));
+    if (failed) expect(onError.mock.lastCall?.[0]).toContain('1 source errors');
+    else expect(value.state().scanIssue).toContain('another scan is running');
+  },
+);
 
 it('preserves one request, the successful result and the rejection at the cap', async () => {
   const { value, request, policy, roots } = fixture(64);

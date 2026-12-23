@@ -73,6 +73,7 @@ interface LiveReport {
   warning: string | undefined;
 }
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const errorCode = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code;
 
 function firstSourceError(scan?: ScanReport): SourceReport | undefined {
   return scan?.sources?.find((source) => source.status === 'error');
@@ -118,18 +119,16 @@ class ScanBatchError extends Error {
     remaining: number,
     cause: unknown,
   ) {
-    const unknown =
-      typeof cause === 'object' &&
-      cause !== null &&
-      'code' in cause &&
-      cause.code === 'OUTCOME_UNKNOWN';
+    const code = errorCode(cause);
+    const outcome =
+      code === 'OUTCOME_UNKNOWN' ? 'not confirmed' : code === 'BUSY' ? 'rejected' : 'failed';
     const suffix = remaining
       ? `\n${remaining} later root${remaining === 1 ? '' : 's'} not dispatched.`
       : '';
-    const batchIssue = `Bulk scan incomplete: batch ${batch} ${unknown ? 'not confirmed' : 'failed'}: ${message(cause)}${suffix}`;
+    const batchIssue = `Bulk scan incomplete: batch ${batch} ${outcome}: ${message(cause)}${suffix}`;
     const issue = scanIssues(report, scanSourceIssue(report), batchIssue);
     super(`${issue}\n${acknowledgedScan(report)}`, { cause });
-    this.outcomeUnknown = unknown;
+    this.outcomeUnknown = code === 'OUTCOME_UNKNOWN';
     this.issue = issue;
   }
 }
@@ -157,7 +156,7 @@ export class ChroniclesRuntime {
   private scanTimer: ReturnType<typeof setInterval> | undefined;
   private syncing: Promise<LiveReport | undefined> | undefined;
   private manualSyncs = 0;
-  private joinedScanIssue: string | undefined;
+  private joinedScanIssue: { detail: string; notice: string | undefined } | undefined;
   private joinedWarning: string | undefined;
   private scanning: Promise<ScanReport> | undefined;
   private scanningForced = false;
@@ -294,10 +293,17 @@ export class ChroniclesRuntime {
     };
     this.syncing = work()
       .catch((error: unknown) => {
-        const text = force
-          ? `Current session sync unconfirmed; changes may have committed: ${message(error)}`
-          : message(error);
-        if (!generation.aborted) this.issue('sync', text);
+        const detail = message(error);
+        const text = !force
+          ? detail
+          : errorCode(error) === 'BUSY'
+            ? `Current session sync rejected: ${detail}`
+            : `Current session sync unconfirmed; changes may have committed: ${detail}`;
+        if (!generation.aborted) {
+          const changed = text !== this.lastSync?.issue;
+          this.lastSync = { issue: text, warning: undefined };
+          if (changed) this.notify(text);
+        }
         throw force && !generation.aborted ? new Error(text, { cause: error }) : error;
       })
       .finally(() => {
@@ -402,6 +408,9 @@ export class ChroniclesRuntime {
           scan = error.report;
           scanIssue = error.issue;
           reconcileLive = error.forced;
+        } else if (errorCode(error) === 'BUSY') {
+          scan = { scanned: 0 };
+          scanIssue = `Bulk scan rejected: ${message(error)}`;
         } else {
           scanIssue = `Bulk scan unconfirmed; changes may have committed: ${message(error)}`;
         }
@@ -437,7 +446,9 @@ export class ChroniclesRuntime {
         scanned: scan?.scanned,
         excluded: scan?.excluded,
         added: (live?.added ?? 0) + (scan?.added ?? 0),
-        issues: [liveIssue, scanIssue, this.joinedScanIssue].filter((issue) => issue !== undefined),
+        issues: [liveIssue, scanIssue, this.joinedScanIssue?.detail].filter(
+          (issue) => issue !== undefined,
+        ),
         warnings: [...new Set([live?.warning, firstScanWarning(scan), this.joinedWarning])].filter(
           (warning) => warning !== undefined,
         ),
@@ -445,7 +456,9 @@ export class ChroniclesRuntime {
     } catch (error) {
       if (!generation.aborted && !this.stopping) {
         // There is no command summary to carry the earlier scan outcome.
-        const notice = [this.joinedScanIssue, this.joinedWarning].filter(Boolean).join('\n');
+        const notice = [this.joinedScanIssue?.notice, this.joinedWarning]
+          .filter(Boolean)
+          .join('\n');
         this.joinedScanIssue = this.joinedWarning = undefined;
         if (notice) this.options.onError?.(notice);
       }
@@ -514,12 +527,31 @@ export class ChroniclesRuntime {
       })
       .catch((error: unknown) => {
         if (!generation.aborted && !this.stopping) {
-          if (error instanceof ScanBatchError) recordWarning(error.report);
+          const batch = error instanceof ScanBatchError ? error : undefined;
+          if (batch) recordWarning(batch.report);
           const detail = message(error);
-          // The command suppresses this notice; a forced recheck may not see the same error.
+          let notice: string | undefined = detail;
+          if (!force && errorCode(batch ? batch.cause : error) === 'BUSY') {
+            // Keep admission failures in status/search, but still notify about acknowledged source errors.
+            notice = undefined;
+            if (batch) {
+              const sourceIssue = scanSourceIssue(batch.report);
+              if (sourceIssue) notice = `${sourceIssue}\n${acknowledgedScan(batch.report)}`;
+            }
+          }
+          // The command joins earlier batch results; a forced recheck may not see them again.
           if (batched && !force && this.manualSyncs && !isUnconfirmedBatch(error))
-            this.joinedScanIssue ??= `Earlier history scan failed: ${detail}`;
-          this.issue('scan', `History scan failed: ${detail}`, warningToNotify);
+            this.joinedScanIssue ??= {
+              detail: `Earlier history scan failed: ${detail}`,
+              notice: notice ? `Earlier history scan failed: ${notice}` : undefined,
+            };
+          const issue = `History scan failed: ${detail}`;
+          const changed = issue !== this.scanIssue;
+          this.scanIssue = issue;
+          this.notify(
+            changed && notice ? `History scan failed: ${notice}` : undefined,
+            warningToNotify,
+          );
         }
         throw error;
       })
@@ -612,13 +644,6 @@ export class ChroniclesRuntime {
         .filter(Boolean)
         .join('\n'),
     };
-  }
-
-  private issue(kind: 'sync' | 'scan', issue: string, warning?: string) {
-    const previous = kind === 'sync' ? this.lastSync?.issue : this.scanIssue;
-    if (kind === 'sync') this.lastSync = { issue, warning: undefined };
-    else this.scanIssue = issue;
-    this.notify(issue !== previous ? issue : undefined, warning);
   }
 
   private notify(issue: string | undefined, warning?: string) {
