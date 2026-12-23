@@ -28,7 +28,9 @@
         }
       ]
     },
-    "packages/pi-merge-ready": {},
+    "packages/pi-merge-ready": {
+      "exclude-paths": ["packages/pi-merge-ready/__tests__/merge-ready"]
+    },
     "packages/pi-proc": {},
     "packages/pi-remembrancer": {},
     "packages/pi-openrouter": {},
