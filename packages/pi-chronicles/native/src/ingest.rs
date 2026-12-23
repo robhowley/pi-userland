@@ -386,12 +386,51 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn toggles(dir: &Path, project: bool) -> Result<Toggles> {
-    anyhow::ensure!(
-        dir.is_absolute() && dir.is_dir(),
-        "unknown settings directory: {}",
-        dir.display()
-    );
+// A lookup through a dangling link also reports NotFound. Find the nearest
+// existing entry without following its final link, then require a directory.
+fn source_cwd_absent(dir: &Path) -> Result<bool> {
+    // Strip trailing separators and `.` so lstat can see a link at the leaf.
+    let path: PathBuf = dir.components().collect();
+    // Fail closed if rebuilding the path changed any components.
+    if path == dir {
+        for ancestor in path.ancestors() {
+            if exists(ancestor)? {
+                if ancestor.is_dir() {
+                    return Ok(ancestor != path);
+                }
+                break;
+            } else if ancestor.ends_with("..") {
+                // The filesystem could not resolve this parent traversal.
+                break;
+            }
+        }
+    }
+    bail!("unknown settings directory: {}", dir.display())
+}
+
+enum SettingsScope {
+    Profile,
+    Project,
+    BulkSource,
+}
+
+fn toggles(dir: &Path, scope: SettingsScope) -> Result<Toggles> {
+    let unknown_dir = || format!("unknown settings directory: {}", dir.display());
+    anyhow::ensure!(dir.is_absolute(), "{}", unknown_dir());
+    match dir.metadata() {
+        Ok(meta) if meta.is_dir() => {}
+        Err(e)
+            if matches!(scope, SettingsScope::BulkSource)
+                && e.kind() == std::io::ErrorKind::NotFound =>
+        {
+            if source_cwd_absent(dir)? {
+                return Ok(Toggles::default());
+            }
+            // The cwd appeared during the check. Read its settings normally.
+        }
+        _ => bail!("{}", unknown_dir()),
+    }
+    let project = !matches!(scope, SettingsScope::Profile);
     let folder = if project {
         dir.join(".pi")
     } else {
@@ -480,9 +519,9 @@ impl HistoryPolicy {
             "unknown live project directory: {}",
             self.cwd.display()
         );
-        let global = toggles(&self.agent_dir, false)?;
+        let global = toggles(&self.agent_dir, SettingsScope::Profile)?;
         let live = if self.project_trusted || historical {
-            toggles(&self.cwd, true)?
+            toggles(&self.cwd, SettingsScope::Project)?
         } else {
             Toggles::default()
         };
@@ -495,7 +534,12 @@ impl HistoryPolicy {
         // Headers identify a cwd, not historical Pi trust. Neither reading nor ignoring
         // its project settings may turn a disabled global/source into a bulk opt-in.
         if historical {
-            let source = toggles(source_cwd, true)?;
+            let scope = if bulk {
+                SettingsScope::BulkSource
+            } else {
+                SettingsScope::Project
+            };
+            let source = toggles(source_cwd, scope)?;
             return Ok(global.history.unwrap_or(true)
                 && source.root.unwrap_or(true)
                 && source.history.unwrap_or(true));
@@ -2484,6 +2528,7 @@ mod tests {
     fn guarded_group_publication_is_atomic_and_restarts_from_committed_sources() {
         for (fault, sliced) in [
             ("none", false),
+            ("none", true),
             ("opt_out", false),
             ("settings_error", false),
             ("replace", false),
@@ -2494,8 +2539,7 @@ mod tests {
         ] {
             let temp = tempfile::tempdir().unwrap();
             let index = temp.path().join("index");
-            let project = temp.path().join("project");
-            std::fs::create_dir_all(project.join(".pi")).unwrap();
+            let project = temp.path().join("removed-project");
             let settings = project.join(".pi/settings.json");
             let meta = index.join("meta.json");
             let saved_meta = index.join("saved-meta.json");
@@ -2551,11 +2595,17 @@ mod tests {
                     0
                 );
                 match fault {
-                    "opt_out" => std::fs::write(
-                        &settings_at_publish,
-                        r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
-                    )?,
-                    "settings_error" => std::fs::write(&settings_at_publish, "not JSON")?,
+                    "opt_out" | "settings_error" => {
+                        std::fs::create_dir_all(settings_at_publish.parent().unwrap())?;
+                        std::fs::write(
+                            &settings_at_publish,
+                            if fault == "opt_out" {
+                                r#"{"pi-chronicles":{"history":{"enabled":false}}}"#
+                            } else {
+                                "not JSON"
+                            },
+                        )?;
+                    }
                     "replace" => {
                         let replacement = replaced.with_extension("tmp");
                         write_header(&replacement, replaced.parent().unwrap());
@@ -2816,7 +2866,7 @@ mod tests {
     }
 
     #[test]
-    fn guarded_first_large_source_rechecks_settings_after_prepare() {
+    fn guarded_first_large_source_rechecks_recreated_project_after_prepare() {
         check_single_publication("first", "opt_out");
     }
 
@@ -2838,8 +2888,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let index = temp.path().join("index");
         let project = temp.path().join("project");
-        std::fs::create_dir_all(project.join(".pi")).unwrap();
         let settings = project.join(".pi/settings.json");
+        if kind != "first" {
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        }
         let path = temp.path().join("session.jsonl");
         let meta = index.join("meta.json");
         let saved_meta = index.join("saved-meta.json");
@@ -2881,7 +2933,12 @@ mod tests {
             }
             _ => append_row(&path, &staged),
         }
-        let policy = json!({"agentDir":temp.path(),"cwd":project,"projectTrusted":true});
+        let live = if kind == "first" {
+            temp.path()
+        } else {
+            &project
+        };
+        let policy = json!({"agentDir":temp.path(),"cwd":live,"projectTrusted":true});
         let request = if kind == "live_append" {
             json!({"op":"sync","paths":[path],"historyPolicy":policy})
         } else {
@@ -2890,10 +2947,13 @@ mod tests {
         let (at_settings, at_meta, at_saved) = (settings.clone(), meta.clone(), saved_meta.clone());
         engine.after_guarded_prepare = Some(Box::new(move || {
             match fault {
-                "opt_out" => std::fs::write(
-                    &at_settings,
-                    r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
-                )?,
+                "opt_out" => {
+                    std::fs::create_dir_all(at_settings.parent().unwrap())?;
+                    std::fs::write(
+                        &at_settings,
+                        r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
+                    )?;
+                }
                 "settings_error" => std::fs::create_dir(&at_settings)?,
                 "publish_error" => {
                     std::fs::rename(&at_meta, &at_saved)?;

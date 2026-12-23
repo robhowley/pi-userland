@@ -52,10 +52,12 @@ fall back to another archive. Changing the index path does not move old data.
 For bulk backfill and live files from a different project, user history, the
 initiating project, and the project recorded in the log must all allow capture.
 An untrusted project cannot opt in, but its opt-out can exclude bulk work.
-Missing or inaccessible recorded project directories block capture, and
-incomplete headers are deferred. Policy is checked before queued writes and
-again before publication, but settings changes are not atomic with a commit.
-Opting back in can backfill then-eligible logs.
+During bulk backfill, a recorded project directory that no longer exists is
+treated as having no project settings. Live sync still requires the recorded
+directory to exist. Inaccessible or unverifiable directories and invalid or
+unreadable settings block capture. Incomplete headers are deferred. Policy is
+checked before queued writes and again before publication, but settings changes
+are not atomic with a commit. Opting back in can backfill then-eligible logs.
 
 ### Register a project bundle
 
