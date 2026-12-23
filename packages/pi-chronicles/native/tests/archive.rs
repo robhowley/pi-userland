@@ -198,6 +198,7 @@ fn automatic_scans_use_source_policy_before_ingest_or_rewrite() {
         Value::Null,
         json!({}),
         json!({"agentDir":"relative","cwd":live,"projectTrusted":true}),
+        json!({"agentDir":agent,"cwd":"relative","projectTrusted":true}),
     ] {
         let mut request = scan.clone();
         request["historyPolicy"] = invalid;
@@ -244,14 +245,41 @@ fn automatic_scans_use_source_policy_before_ingest_or_rewrite() {
     fs::create_dir(&settings).unwrap();
     assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
     fs::remove_dir(&settings).unwrap();
-    for unknown in [
-        Value::Null,
-        json!(""),
-        json!("relative"),
-        json!(tmp.path().join("gone")),
-    ] {
+    write_records(
+        &archive,
+        &[
+            json!({"type":"session","id":"archive"}),
+            message("a", None, "rejected"),
+        ],
+    );
+    assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
+    for unknown in [Value::Null, json!(42), json!(""), json!("relative")] {
         record(unknown, "rejected");
         assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
+    }
+    let file = tmp.path().join("not-a-project");
+    fs::write(&file, "").unwrap();
+    for invalid in [&file, &file.join("child")] {
+        record(json!(invalid), "rejected");
+        assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let dangling = tmp.path().join("dangling-project");
+        symlink(tmp.path().join("gone"), &dangling).unwrap();
+        for invalid in [
+            json!(dangling),
+            json!(dangling.join("child")),
+            json!(format!("{}/", dangling.display())),
+        ] {
+            record(invalid, "rejected");
+            assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
+        }
+        symlink(tmp.path().join("missing-settings"), &settings).unwrap();
+        record(json!(project), "rejected");
+        assert_eq!(engine.handle(scan.clone()).unwrap()["errors"], 1);
+        fs::remove_file(&settings).unwrap();
     }
     assert_eq!(search(&mut engine, "rejected")["total"], 0);
     assert_eq!(search(&mut engine, "oldallowed")["total"], 1);
@@ -305,6 +333,129 @@ fn automatic_scans_use_source_policy_before_ingest_or_rewrite() {
     .unwrap();
     assert_eq!(engine.handle(sync).unwrap()["added"], 2);
     assert_eq!(search(&mut engine, "onlylive")["total"], 1);
+}
+
+#[test]
+fn automatic_scans_index_saved_logs_from_absent_projects() {
+    let temp = TempDir::new().unwrap();
+    let agent = temp.path().join("agent");
+    let live = temp.path().join("live");
+    let former_workspace = temp.path().join("former-workspace");
+    let project = former_workspace.join("project");
+    let archive = temp.path().join("saved.jsonl");
+    fs::create_dir(&agent).unwrap();
+    fs::create_dir_all(live.join(".pi")).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    let entries = [
+        json!({"type":"session","id":"saved","cwd":project}),
+        message("saved-message", None, "savedworktree"),
+    ];
+    write_records(&archive, &entries);
+    fs::remove_dir_all(&former_workspace).unwrap();
+
+    let policy = json!({"agentDir":agent,"cwd":live,"projectTrusted":true});
+    let scan = json!({"op":"scan_history","roots":[archive],"historyPolicy":policy});
+    let mut engine = Chronicles::open(temp.path().join("index")).unwrap();
+    for key in ["agentDir", "cwd"] {
+        for invalid in [&project, &archive] {
+            let mut request = scan.clone();
+            request["historyPolicy"][key] = json!(invalid);
+            let report = engine.handle(request).unwrap();
+            assert_eq!(report["errors"], 1, "{key}: {report}");
+        }
+    }
+    let sync = engine
+        .handle(json!({"op":"sync","paths":[archive],"historyPolicy":policy}))
+        .unwrap();
+    assert_eq!(sync["sources"][0]["status"], "error", "{sync}");
+    assert_eq!(engine.status().unwrap()["sourceCount"], 0);
+
+    for settings in [agent.join("settings.json"), live.join(".pi/settings.json")] {
+        fs::write(&settings, "not JSON").unwrap();
+        let report = engine.handle(scan.clone()).unwrap();
+        assert_eq!(report["errors"], 1, "{report}");
+        fs::write(
+            &settings,
+            r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
+        )
+        .unwrap();
+        let report = engine.handle(scan.clone()).unwrap();
+        assert_eq!(report["excluded"], 1, "{report}");
+        assert_eq!(report["errors"], 0, "{report}");
+        fs::remove_file(settings).unwrap();
+    }
+
+    let forced_index = temp.path().join("forced-index");
+    let mut forced = Chronicles::open(&forced_index).unwrap();
+    let mut request = scan.clone();
+    request["force"] = json!(true);
+    let forced_report = forced.handle(request).unwrap();
+
+    assert_eq!(
+        engine
+            .handle(json!({"op":"_scan_start","request":scan}))
+            .unwrap(),
+        json!({"done":false})
+    );
+    let sliced_report = loop {
+        let step = engine.handle(json!({"op":"_scan_next"})).unwrap();
+        if step["done"] == true {
+            break step["result"].clone();
+        }
+    };
+    for (report, index) in [
+        (sliced_report, temp.path().join("index")),
+        (forced_report, forced_index),
+    ] {
+        assert_eq!(report["errors"], 0, "{report}");
+        assert_eq!(report["scanned"], 1, "{report}");
+        assert_eq!(report["indexed"], 1, "{report}");
+        assert_eq!(report["added"], 2, "{report}");
+        assert!(report["sources"][0].get("warning").is_none(), "{report}");
+        let mut reader = Chronicles::open(index).unwrap();
+        assert_eq!(search(&mut reader, "savedworktree")["total"], 1);
+        for (id, entry) in ["@header", "saved-message"].into_iter().zip(&entries) {
+            assert_eq!(
+                read_all(&mut reader, source_id(&report), id, 127),
+                entry.to_string().as_bytes()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn automatic_scan_defaults_only_after_resolved_parent_traversal() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let archive = root.join("saved.jsonl");
+    fs::create_dir(root.join("real")).unwrap();
+    fs::create_dir_all(root.join("project/.pi")).unwrap();
+    fs::write(
+        root.join("project/.pi/settings.json"),
+        r#"{"pi-chronicles":{"history":{"enabled":false}}}"#,
+    )
+    .unwrap();
+    let scan = json!({"op":"scan_history","roots":[archive],"historyPolicy":{
+        "agentDir":root,"cwd":root,"projectTrusted":true}});
+    let mut engine = Chronicles::open(root.join("index")).unwrap();
+    for (cwd, errors, excluded, added) in [
+        ("gone/../project", 1, 0, 0),
+        ("real/../project", 0, 1, 0),
+        ("real/../gone", 0, 0, 2),
+    ] {
+        write_records(
+            &archive,
+            &[
+                json!({"type":"session","id":"saved","cwd":root.join(cwd)}),
+                message("saved-message", None, "savedworktree"),
+            ],
+        );
+        let report = engine.handle(scan.clone()).unwrap();
+        assert_eq!(report["errors"], errors, "{cwd}: {report}");
+        assert_eq!(report["excluded"], excluded, "{cwd}: {report}");
+        assert_eq!(report["added"], added, "{cwd}: {report}");
+    }
 }
 
 #[cfg(unix)]
