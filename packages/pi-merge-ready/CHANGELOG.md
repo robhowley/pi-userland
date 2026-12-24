@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.3.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v2.2.0...pi-merge-ready-v2.3.0) (2026-12-24)
+
+
+### Features
+
+* **pi-merge-ready:** monitor multiple directories ([#355](https://github.com/robhowley/pi-userland/issues/355)) ([bd689ff](https://github.com/robhowley/pi-userland/commit/bd689ff807b7d9b97bd93f92fb3f357805152e76))
+
+
+### Bug Fixes
+
+* **pi-merge-ready:** simplify watched PR badges ([#359](https://github.com/robhowley/pi-userland/issues/359)) ([d30e80c](https://github.com/robhowley/pi-userland/commit/d30e80c81a2ec5a4b8422b37a114f831ca37e6b9))
+
 ## [2.2.0](https://github.com/robhowley/pi-userland/compare/pi-merge-ready-v2.1.0...pi-merge-ready-v2.2.0) (2026-12-15)
 
 

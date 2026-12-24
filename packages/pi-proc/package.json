@@ -1,6 +1,6 @@
 {
   "name": "@robhowley/pi-proc",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Burn down the orchestration runtime. Subagents, background tasks, and review loops all start with one primitive: a Pi process. The rest is a skill.",
   "type": "module",
   "license": "MIT",
