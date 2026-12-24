@@ -2,11 +2,18 @@ import { mkdtemp, rm, appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  ExtensionAPI,
+  ExtensionCommandContext,
+  ExtensionContext,
+  ExtensionToolContext,
+  ToolDefinition,
+} from '@earendil-works/pi-coding-agent';
 import { ChroniclesRuntime } from '../extensions/chronicles/capture.js';
+import { DaemonClient } from '../extensions/chronicles/daemon-client.js';
 import type { RpcClient } from '../extensions/chronicles/native.js';
 import chronicles, { SearchParameters, ReadParameters } from '../extensions/chronicles/index.js';
 import { historySearchArgs, statusText } from '../extensions/chronicles/history-tools.js';
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
 class FakeClient implements RpcClient {
   calls: { op: string; args: Record<string, unknown> }[] = [];
@@ -186,6 +193,147 @@ describe('persisted session capture', () => {
     await expect(capture.scan()).rejects.toThrow('1 source errors');
     expect(failed.closed).toBe(true);
   });
+});
+
+describe('history queue admission in Pi', () => {
+  const queueFull = 'Chronicles request queue is full; retry shortly.';
+  const rejection = () => Object.assign(new Error(queueFull), { code: 'BUSY' });
+  let directory: string;
+  let shutdown: (() => unknown) | undefined;
+
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'chronicles-admission-'));
+    vi.stubEnv('PI_CODING_AGENT_DIR', directory);
+    vi.stubEnv('PI_CHRONICLES_DIR', join(directory, 'index'));
+    vi.stubEnv('PI_CHRONICLES_SESSION_ROOTS', '');
+    await writeFile(
+      join(directory, 'settings.json'),
+      JSON.stringify({
+        'pi-chronicles': { history: { enabled: true }, memory: { enabled: false } },
+      }),
+    );
+    vi.useFakeTimers();
+  });
+
+  afterEach(async () => {
+    await shutdown?.();
+    shutdown = undefined;
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  function extension() {
+    const request = vi.spyOn(DaemonClient.prototype, 'request').mockImplementation(async (op) => {
+      switch (op) {
+        case 'scan_history':
+          return { added: 0, scanned: 1 };
+        case 'sync':
+          return { added: 3, sources: [{ status: 'indexed' }] };
+        case 'status':
+          return { entryCount: 1 };
+        case 'search':
+          return { hits: [{ sourceId: 'fixture', entryId: 'row' }], total: 1, offset: 0 };
+        default:
+          throw new Error(`Unexpected RPC: ${op}`);
+      }
+    });
+    const events = new Map<string, (event: object, ctx: ExtensionContext) => unknown>();
+    const registerCommand = vi.fn<ExtensionAPI['registerCommand']>();
+    const registerTool = vi.fn<ExtensionAPI['registerTool']>();
+    const notify = vi.fn();
+    const ctx = {
+      cwd: directory,
+      isProjectTrusted: () => true,
+      sessionManager: { getSessionFile: () => join(directory, 'sessions', 'fixture.jsonl') },
+      ui: { notify },
+    } as unknown as ExtensionCommandContext & ExtensionToolContext;
+    chronicles({
+      on: (event: string, handler: (event: object, ctx: ExtensionContext) => unknown) =>
+        events.set(event, handler),
+      registerCommand,
+      registerTool,
+    } as unknown as ExtensionAPI);
+    shutdown = () => events.get('session_shutdown')!({}, ctx);
+    const tool = registerTool.mock.calls.find(
+      ([value]) => value.name === 'memory_search',
+    )![0] as ToolDefinition<typeof SearchParameters>;
+    return {
+      async start() {
+        await events.get('session_start')!({}, ctx);
+        await vi.advanceTimersByTimeAsync(0);
+      },
+      command: (action: string) => registerCommand.mock.calls[0]![1].handler(action, ctx),
+      async search() {
+        const result = await tool.execute(
+          'search',
+          { query: 'fixture', source: 'history' },
+          undefined,
+          undefined,
+          ctx,
+        );
+        expect(result.details).toMatchObject({ history: 1 });
+        const content = result.content[0];
+        if (content?.type !== 'text') throw new Error('Expected text search results');
+        return JSON.parse(content.text.split('\n')[1]!);
+      },
+      request,
+      notify,
+    };
+  }
+
+  it('keeps an automatic admission rejection in status and search until a scan recovers', async () => {
+    const { start, command, search, request, notify } = extension();
+    request.mockRejectedValueOnce(rejection());
+    await start();
+    expect(notify).not.toHaveBeenCalled();
+
+    const diagnostic = `History scan failed: ${queueFull}`;
+    await command('status');
+    expect(notify).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining(`Last indexing issue: ${diagnostic}`),
+      'info',
+    );
+    notify.mockClear();
+    expect(await search()).toMatchObject({ partial: [diagnostic] });
+    expect(notify).not.toHaveBeenCalled();
+    expect(request.mock.calls.filter(([op]) => op === 'scan_history')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(request.mock.calls.filter(([op]) => op === 'scan_history')).toHaveLength(2);
+    expect(notify).not.toHaveBeenCalled();
+    await command('status');
+    expect(notify.mock.lastCall?.[0]).not.toContain('Last indexing issue');
+    expect(await search()).toMatchObject({ partial: [] });
+  });
+
+  it.each(['live', 'bulk'])(
+    'gives retry guidance for a manual %s admission rejection',
+    async (phase) => {
+      const { start, command, request, notify } = extension();
+      await start();
+      request.mockClear();
+      if (phase === 'bulk')
+        request.mockResolvedValueOnce({ added: 3, sources: [{ status: 'indexed' }] });
+      request.mockRejectedValueOnce(rejection());
+
+      await command('sync');
+      const expected =
+        phase === 'live'
+          ? `pi-chronicles: Current session sync rejected: ${queueFull}`
+          : `Historical sync incomplete: 3 entries added, bulk files checked: 0.\nBulk scan rejected: ${queueFull}`;
+      expect(notify).toHaveBeenCalledExactlyOnceWith(expected, 'warning');
+      expect(request.mock.calls.map(([op, args]) => [op, args?.['force']])).toEqual(
+        phase === 'live'
+          ? [['sync', true]]
+          : [
+              ['sync', true],
+              ['scan_history', true],
+            ],
+      );
+    },
+  );
 });
 
 describe('Pi integration surface', () => {
