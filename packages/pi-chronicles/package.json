@@ -1,6 +1,6 @@
 {
   "name": "@robhowley/pi-chronicles",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "One Pi memory package with a single shared writer daemon for Tantivy history and mmap-backed OKF knowledge.",
   "type": "module",

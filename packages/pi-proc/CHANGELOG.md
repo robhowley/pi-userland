@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.1](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.5.0...pi-proc-v1.5.1) (2026-12-24)
+
+
+### Bug Fixes
+
+* **pi-proc:** distinguish stopped runs from failures ([#366](https://github.com/robhowley/pi-userland/issues/366)) ([e8ad0f7](https://github.com/robhowley/pi-userland/commit/e8ad0f76218c7f39afbb6e7f9f3b3c3f80708fbd))
+* **pi-proc:** hide /proc warnings when launches disable all extensions ([#364](https://github.com/robhowley/pi-userland/issues/364)) ([aa7336b](https://github.com/robhowley/pi-userland/commit/aa7336b16d9996be98c08e1cef46538d15590408))
+
 ## [1.5.0](https://github.com/robhowley/pi-userland/compare/pi-proc-v1.4.0...pi-proc-v1.5.0) (2026-12-15)
 
 
